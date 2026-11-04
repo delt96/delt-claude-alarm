@@ -3,6 +3,7 @@ import { CONFIG_DIR } from '../shared/constants.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
 import { logger } from '../shared/logger.js';
 import { CodexAdapter } from './adapter.js';
+import { startDaemon } from './daemon-start.js';
 import { createAdapterShutdown } from './shutdown.js';
 import { resolveAdapterHub } from './hub-target.js';
 import { acquireLock, controlEndpoint } from './instance-lock.js';
@@ -84,12 +85,16 @@ async function takeLock(): Promise<boolean> {
   }
 }
 
-void takeLock().then((owned) => {
+void takeLock().then(async (owned) => {
   if (!owned) return;
   logStartup('Codex adapter');
+  const command = config.codex?.command ?? 'codex';
+  const daemon = await startDaemon(command);
+  if (daemon.ok) logger.info(`Codex daemon: ${daemon.status}`);
+  else if (!daemon.notFound) logger.warn(`Codex daemon could not be started: ${daemon.error}`);
   const { host, port } = resolveAdapterHub(config);
   adapter = new CodexAdapter({
-    command: config.codex?.command ?? 'codex',
+    command,
     hub: { host, port, token: hubTokenSource(process.env.CLAUDE_ALARM_HUB_TOKEN, config.hub.token) },
     onFirstConnect: (outcome) => send({ type: 'codex-first-connect', ...outcome }),
   });
