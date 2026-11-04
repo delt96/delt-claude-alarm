@@ -177,7 +177,7 @@ test('daemon lines', () => {
   assert.deepEqual(daemonLine({ kind: 'report', outcome: { connected: false, error: 'codex proxy exited (code 1)', notFound: false } }, 'codex', LOG),
     { text: 'Codex daemon: not connected (codex proxy exited (code 1)). Is Codex running? The adapter keeps retrying.', warning: true });
   assert.deepEqual(daemonLine({ kind: 'timeout' }, 'codex', LOG),
-    { text: `Codex daemon: no answer within 10s. The adapter keeps trying. See ${LOG}`, warning: true });
+    { text: `Codex daemon: no answer within 35s. The adapter keeps trying. See ${LOG}`, warning: true });
 });
 
 test('hub lines name the config file when the values come from it', () => {
@@ -265,7 +265,7 @@ test('no report within the limit is a warning, and the adapter is left running',
   const t = deps({ child, hub: s.hub, reportTimeoutMs: 50 });
   try {
     assert.equal(await startAdapter(t.d), 0);
-    assert.equal(t.out[1], `  Codex daemon: no answer within 10s. The adapter keeps trying. See ${LOG}`);
+    assert.equal(t.out[1], `  Codex daemon: no answer within 35s. The adapter keeps trying. See ${LOG}`);
     assert.equal(t.out[3], `  ${RESTART_HINT}`);
   } finally { await s.close(); }
 });

@@ -3,7 +3,8 @@ import type { ChildProcess } from 'node:child_process';
 import type { FirstConnect } from './adapter.js';
 import type { AdapterHub } from './hub-target.js';
 
-export const ADAPTER_REPORT_TIMEOUT_MS = 10_000;
+// The adapter starts the Codex daemon (up to DAEMON_START_TIMEOUT_MS) before its first connection (up to HANDSHAKE_TIMEOUT_MS).
+export const ADAPTER_REPORT_TIMEOUT_MS = 35_000;
 export const HUB_CHECK_TIMEOUT_MS = 3000;
 export const RESTART_HINT = 'After fixing this, restart the adapter: claude-alarm codex stop, then claude-alarm codex start (if the hub started the adapter, restart the hub instead)';
 
