@@ -230,3 +230,37 @@ test('a notice addressed to Telegram goes nowhere when no bot is set up', async 
     r.close();
   }
 });
+
+const replyFrom = (ch: { ws: WebSocket }, sessionId: string, content: string, extra: Record<string, unknown> = {}) =>
+  ch.ws.send(JSON.stringify({ type: 'reply', sessionId, content, ...extra }));
+
+test('a quiet reply reaches dashboards but not desktop or Telegram', async (t) => {
+  const tg = await telegramHub(t);
+  const notify = t.mock.method((tg.hub as any).notifier, 'notifyWithSession');
+  try {
+    const r = await noticeSetup(TG_PORT, 'reply-quiet');
+    replyFrom(r.ch, 'reply-quiet', 'Quiet answer', { quiet: true });
+    const got = await until(() => r.dash.inbox.find((m) => m.type === 'reply_from_session' && m.sessionId === 'reply-quiet'));
+    assert.equal(got.content, 'Quiet answer');
+    await settle();
+    assert.equal(notify.mock.callCount(), 0);
+    assert.deepEqual(tg.sent.filter((text) => text.includes('Quiet answer')), []);
+    r.close();
+  } finally {
+    await tg.hub.stop();
+  }
+});
+
+test('a reply without quiet still goes to desktop and Telegram', async (t) => {
+  const tg = await telegramHub(t);
+  const notify = t.mock.method((tg.hub as any).notifier, 'notifyWithSession');
+  try {
+    const r = await noticeSetup(TG_PORT, 'reply-loud');
+    replyFrom(r.ch, 'reply-loud', 'Loud answer');
+    await until(() => r.dash.inbox.find((m) => m.type === 'reply_from_session' && m.sessionId === 'reply-loud'));
+    await until(() => notify.mock.callCount() === 1);
+    r.close();
+  } finally {
+    await tg.hub.stop();
+  }
+});

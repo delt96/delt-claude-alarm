@@ -13,6 +13,7 @@ export interface CodexThread {
   status: CodexThreadStatus;
   parentThreadId?: string | null;
   ephemeral?: boolean;
+  threadSource?: string | null;
 }
 
 export interface AsyncQuestion {
@@ -39,6 +40,14 @@ export function codexSessionId(threadId: string): string {
 
 export function isTrackable(thread: CodexThread): boolean {
   return !thread.parentThreadId && !thread.ephemeral && thread.status.type !== 'notLoaded';
+}
+
+// Not originator: the daemon stamps every thread with the first client that initialized it, whoever started the thread.
+export const RUN_THREAD_SOURCE = 'claude-alarm-run';
+
+// A conversation `codex run` started answers the session that ran it, so its replies need not reach the user directly.
+export function isDelegated(thread: CodexThread): boolean {
+  return thread.threadSource === RUN_THREAD_SOURCE;
 }
 
 export function threadTitle(thread: CodexThread): string {
