@@ -56,6 +56,7 @@ test('a new task starts a writable thread that asks before leaving the sandbox, 
   assert.equal(start.cwd, 'C:\\w\\proj');
   assert.equal(start.sandbox, 'workspace-write');
   assert.equal(start.approvalPolicy, 'on-request');
+  assert.equal(start.threadSource, 'claude-alarm-run');
   assert.notEqual(start.ephemeral, true);
   assert.deepEqual(d.calls('thread/name/set')[0].params, { threadId: THREAD, name: 'Plan X Task 3' });
   const turn = d.calls('turn/start')[0].params;

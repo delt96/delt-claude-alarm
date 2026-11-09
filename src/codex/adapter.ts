@@ -18,6 +18,7 @@ import {
   codexSessionId,
   finalAnswer,
   hubStatus,
+  isDelegated,
   isTrackable,
   threadTitle,
   userInputShape,
@@ -59,6 +60,8 @@ interface Tracked {
   files: Map<string, FileChange[]>;
   // Items relayed as questions, by item id, with the turn they belong to.
   asked: Map<string, string>;
+  // A person sent this turn through the hub, so its outcome goes to them even in a conversation codex run started.
+  answerOwed: boolean;
 }
 
 type Report = (ok: boolean, reason?: string) => void;
@@ -317,6 +320,7 @@ export class CodexAdapter {
         unrelayed: false,
         files: new Map(),
         asked: new Map(),
+        answerOwed: false,
       });
       hub.onMessage((msg) => this.onHubMessage(thread.id, msg));
       hub.connect();
@@ -517,16 +521,19 @@ export class CodexAdapter {
     // The daemon announces name changes but not preview changes, so a title taken from the folder is re-read once text exists.
     if (!t.thread.name?.trim() && !t.thread.preview?.trim()) void this.refresh(threadId);
     if (t.thread.status.type !== 'active') void this.want(threadId, false);
+    const quiet = isDelegated(t.thread) && !t.answerOwed;
+    t.answerOwed = false;
+    const to = quiet ? 'dashboard' : undefined;
     if (turn.status === 'failed' || turn.error) {
-      this.notify(threadId, 'Codex task failed', turn.error?.message ?? 'The task ended with an error.', 'error');
+      this.notify(threadId, 'Codex task failed', turn.error?.message ?? 'The task ended with an error.', 'error', to);
       return;
     }
     if (turn.status === 'interrupted') {
-      this.notify(threadId, 'Codex task stopped', 'The task was interrupted.', 'info');
+      this.notify(threadId, 'Codex task stopped', 'The task was interrupted.', 'info', to);
       return;
     }
     const text = finalAnswer(unasked);
-    if (text) t.hub.send({ type: 'reply', sessionId: codexSessionId(threadId), content: text });
+    if (text) t.hub.send({ type: 'reply', sessionId: codexSessionId(threadId), content: text, ...(quiet ? { quiet } : {}) });
   }
 
   private onHubMessage(threadId: string, msg: ChannelMessage): void {
@@ -593,11 +600,13 @@ export class CodexAdapter {
       if (unsubscribed) t.unrelayed = true;
       if (running) {
         await rpc.request('turn/steer', { threadId, expectedTurnId: running, input });
+        t.answerOwed = true;
         if (report) report(true);
         else this.notify(threadId, 'Queued', 'Queued: Codex will read it after its current step.', 'info', source);
         return;
       }
       await rpc.request('turn/start', { threadId, input });
+      t.answerOwed = true;
       report?.(true);
     } catch (err) {
       this.abandonDelivery(t, wasUnrelayed);

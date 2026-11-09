@@ -86,7 +86,7 @@ export type ChannelMessage =
   | { type: 'session_command'; sessionId: string; requestId: string; kind: ControlKind }
   | { type: 'session_command_result'; sessionId: string; requestId: string; ok: boolean; reason?: string }
   | { type: 'notify'; sessionId: string; title: string; message: string; level?: NotifyLevel; to?: MessageSource }
-  | { type: 'reply'; sessionId: string; content: string }
+  | { type: 'reply'; sessionId: string; content: string; quiet?: boolean }
   | { type: 'message_to_session'; sessionId: string; content: string; source?: MessageSource }
   | { type: 'image_upload'; sessionId: string; imageData: string; mimeType: string; originalName?: string; content?: string }
   | { type: 'image_to_session'; sessionId: string; imagePath: string; mimeType: string; originalName?: string; content?: string; source?: MessageSource }

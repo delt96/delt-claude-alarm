@@ -1202,6 +1202,70 @@ function hubSends(threadId: string): any[] {
 const steering = (dm: FakeDaemon) =>
   dm.handle('thread/turns/list', () => ({ data: [{ id: 'u9', status: 'inProgress', items: [] }], nextCursor: null }));
 
+const delegated = (id: string, extra: Record<string, unknown> = {}) => thread(id, { threadSource: 'claude-alarm-run', ...extra });
+
+const finishTurn = (d: FakeDaemon, threadId: string, turnId: string, text: string) => {
+  d.notify('item/completed', { threadId, turnId, completedAtMs: 0, item: { type: 'agentMessage', id: `${turnId}-m`, text, phase: 'final_answer' } });
+  d.notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed', items: [], error: null } });
+};
+
+test('a reply from a conversation codex run started is quiet', async () => {
+  const d = await startAdapter([delegated('t1')]);
+  await session('codex:t1');
+  const toHub = hubSends('t1');
+  finishTurn(d, 't1', 'u1', 'Task done');
+  const reply = await until(() => toHub.find((m) => m.type === 'reply'));
+  assert.equal(reply.content, 'Task done');
+  assert.equal(reply.quiet, true);
+});
+
+test('a reply from any other conversation is not quiet', async () => {
+  const d = await startAdapter([thread('t1', { originator: 'claude-alarm-run', threadSource: null })]);
+  await session('codex:t1');
+  const toHub = hubSends('t1');
+  finishTurn(d, 't1', 'u1', 'Answer');
+  const reply = await until(() => toHub.find((m) => m.type === 'reply'));
+  assert.equal('quiet' in reply, false);
+});
+
+test('failed and stopped turns of a codex run conversation notify only the dashboard', async () => {
+  const d = await startAdapter([delegated('t1')]);
+  await session('codex:t1');
+  const toHub = hubSends('t1');
+  d.notify('turn/completed', { threadId: 't1', turn: { id: 'u1', status: 'failed', items: [], error: { message: 'boom' } } });
+  d.notify('turn/completed', { threadId: 't1', turn: { id: 'u2', status: 'interrupted', items: [], error: null } });
+  const notices = await until(() => {
+    const n = toHub.filter((m) => m.type === 'notify');
+    return n.length === 2 && n;
+  });
+  assert.deepEqual(notices.map((m) => [m.title, m.to]), [['Codex task failed', 'dashboard'], ['Codex task stopped', 'dashboard']]);
+});
+
+test('a turn a person started from the hub in a codex run conversation is answered out loud', async () => {
+  const d = await startAdapter([delegated('t1')]);
+  await session('codex:t1');
+  const toHub = hubSends('t1');
+  (adapter as any).onHubMessage('t1', { type: 'message_to_session', sessionId: 'codex:t1', content: 'one more thing', source: 'telegram' });
+  await until(() => d.calls('turn/start').length === 1);
+  finishTurn(d, 't1', 'turn-new', 'Sure');
+  const reply = await until(() => toHub.find((m) => m.type === 'reply'));
+  assert.equal('quiet' in reply, false);
+  finishTurn(d, 't1', 'u3', 'Later run turn');
+  const next = await until(() => toHub.filter((m) => m.type === 'reply')[1]);
+  assert.equal(next.quiet, true);
+});
+
+test('a failed turn a person started in a codex run conversation still notifies everywhere', async () => {
+  const d = await startAdapter([delegated('t1')]);
+  await session('codex:t1');
+  const toHub = hubSends('t1');
+  (adapter as any).onHubMessage('t1', { type: 'message_to_session', sessionId: 'codex:t1', content: 'try this', source: 'dashboard' });
+  await until(() => d.calls('turn/start').length === 1);
+  d.notify('turn/completed', { threadId: 't1', turn: { id: 'turn-new', status: 'failed', items: [], error: { message: 'boom' } } });
+  const n = await until(() => toHub.find((m) => m.type === 'notify'));
+  assert.equal('to' in n, false);
+});
+
 test('the Queued notice is addressed to where the message came from', async () => {
   await startAdapter([thread('t1', { status: active })], steering);
   await session('codex:t1', (s) => s.status === 'working');

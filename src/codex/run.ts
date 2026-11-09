@@ -2,7 +2,7 @@ import path from 'node:path';
 import { closeWithinLimit } from './shutdown.js';
 import { connectProxy, defaultSpawn, type SpawnFn } from './transport.js';
 import { RpcClient, type RpcId } from './rpc.js';
-import { finalAnswer, type AgentMessage } from './mapping.js';
+import { RUN_THREAD_SOURCE, finalAnswer, type AgentMessage } from './mapping.js';
 import { CHANNEL_SERVER_VERSION } from '../shared/constants.js';
 
 export interface CodexRunOptions {
@@ -110,6 +110,7 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     } else {
       const res = await rpc.request<{ thread: { id: string } }>('thread/start', {
         cwd: opts.cwd,
+        threadSource: RUN_THREAD_SOURCE,
         ...(opts.yolo ? yolo : { sandbox: 'workspace-write', approvalPolicy: 'on-request' }),
       });
       threadId = res.thread.id;
