@@ -853,11 +853,9 @@ export class TelegramBot {
     let text = s.replace(/\u0000/g, '').replace(
       /^(\|.+\|)\n\|[-| :]+\|\n((?:\|.+\|\n?)*)/gm,
       (_match, header: string, body: string) => {
-        const headerCells = header.split('|').filter((c: string) => c.trim()).map((c: string) => c.trim());
-        const headerLine = headerCells.join(' | ');
-        const bodyLines = body.trim().split('\n').map((row: string) => {
-          return row.split('|').filter((c: string) => c.trim()).map((c: string) => c.trim()).join(' | ');
-        });
+        const cells = (row: string) => row.trim().slice(1, -1).split('|').map((c) => c.trim());
+        const headerLine = cells(header).join(' | ');
+        const bodyLines = body.trim().split('\n').map((row: string) => cells(row).join(' | '));
         return `**${headerLine}**\n${bodyLines.join('\n')}`;
       },
     );

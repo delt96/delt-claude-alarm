@@ -2295,10 +2295,11 @@
     html = html.replace(/^### (.+)$/gm, '<h4>$1</h4>');
     html = html.replace(/^## (.+)$/gm, '<h3>$1</h3>');
     html = html.replace(/^# (.+)$/gm, '<h2>$1</h2>');
+    const cells = (row) => row.trim().slice(1, -1).split('|').map(c => c.trim());
     html = html.replace(/^(\|.+\|)\n\|[-| :]+\|\n((?:\|.+\|\n?)*)/gm, (_, header, body) => {
-      const ths = header.split('|').filter(c => c.trim()).map(c => `<th>${c.trim()}</th>`).join('');
+      const ths = cells(header).map(c => `<th>${c}</th>`).join('');
       const rows = body.trim().split('\n').map(row => {
-        const tds = row.split('|').filter(c => c.trim()).map(c => `<td>${c.trim()}</td>`).join('');
+        const tds = cells(row).map(c => `<td>${c}</td>`).join('');
         return `<tr>${tds}</tr>`;
       }).join('');
       return `<table><thead><tr>${ths}</tr></thead><tbody>${rows}</tbody></table>`;

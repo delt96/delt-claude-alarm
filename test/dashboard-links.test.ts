@@ -92,3 +92,11 @@ test('a bold bare url stays bold and links to the right address', () => {
 test('placeholder-shaped text in the input is not replaced by kept parts', () => {
   assert.equal(ctx.renderMarkdown('\uE0000\uE001 `c`'), '\uFFFD0\uFFFD <code>c</code>');
 });
+
+test('a table keeps empty cells so columns stay aligned', () => {
+  assert.equal(
+    ctx.renderMarkdown('| | 쪽수 | 깨진 그림 |\n|---|---|---|\n| 상원 | 113 | |\n'),
+    '<table><thead><tr><th></th><th>쪽수</th><th>깨진 그림</th></tr></thead>'
+      + '<tbody><tr><td>상원</td><td>113</td><td></td></tr></tbody></table>',
+  );
+});

@@ -50,3 +50,7 @@ test('a bold bare url stays bold and links to the right address', () => {
 test('placeholder-shaped text in the input is not replaced by kept parts', () => {
   assert.equal(md('\u0000CODE0\u0000 `c`'), 'CODE0 <code>c</code>');
 });
+
+test('a table keeps empty cells so columns stay aligned', () => {
+  assert.equal(md('| | 쪽수 | 깨진 그림 |\n|---|---|---|\n| 상원 | 113 | |'), '<b> | 쪽수 | 깨진 그림</b>\n상원 | 113 | ');
+});
