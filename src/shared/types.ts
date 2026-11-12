@@ -1,7 +1,13 @@
 import type { ControlKind } from './control-protocol.js';
 
+export const SESSION_STATUSES = ['idle', 'working', 'waiting_input'] as const;
+
 /** Session status */
-export type SessionStatus = 'idle' | 'working' | 'waiting_input';
+export type SessionStatus = (typeof SESSION_STATUSES)[number];
+
+export function isSessionStatus(value: unknown): value is SessionStatus {
+  return (SESSION_STATUSES as readonly unknown[]).includes(value);
+}
 
 export type AgentKind = 'claude' | 'codex';
 

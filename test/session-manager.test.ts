@@ -44,6 +44,23 @@ test('setPeerName ignores an unsafe value', () => {
   assert.equal(sm.get('a')?.peerName, undefined);
 });
 
+test('updateStatus sets a known status', () => {
+  const sm = new SessionManager();
+  sm.register(makeSession('a'));
+  assert.equal(sm.updateStatus('a', 'working')?.status, 'working');
+});
+
+test('updateStatus ignores a value that is not a status', () => {
+  const sm = new SessionManager();
+  sm.register(makeSession('a'));
+  sm.updateStatus('a', 'working');
+  const lastActivity = sm.get('a')!.lastActivity;
+  assert.equal(sm.updateStatus('a', undefined), undefined);
+  assert.equal(sm.updateStatus('a', 'done'), undefined);
+  assert.equal(sm.get('a')?.status, 'working');
+  assert.equal(sm.get('a')?.lastActivity, lastActivity);
+});
+
 test('register uses title as the display name when present', () => {
   const sm = new SessionManager();
   sm.register({ ...makeSession('c1'), title: 'Fix login bug', agentKind: 'codex' as const });
