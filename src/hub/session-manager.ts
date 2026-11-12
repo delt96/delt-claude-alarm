@@ -1,4 +1,4 @@
-import type { SessionControlState, SessionInfo, SessionStatus } from '../shared/types.js';
+import { isSessionStatus, type SessionControlState, type SessionInfo } from '../shared/types.js';
 import { isControlKind } from '../shared/control-protocol.js';
 import { isValidPeerName } from '../shared/peer-name.js';
 
@@ -37,7 +37,8 @@ export class SessionManager {
     return session;
   }
 
-  updateStatus(sessionId: string, status: SessionStatus): SessionInfo | undefined {
+  updateStatus(sessionId: string, status: unknown): SessionInfo | undefined {
+    if (!isSessionStatus(status)) return undefined;
     const session = this.sessions.get(sessionId);
     if (session) {
       session.status = status;

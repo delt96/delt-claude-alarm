@@ -18,7 +18,10 @@ import { POLL_MS, isControlKind } from '../shared/control-protocol.js';
 import { ContextTokenReporter } from './context-reporter.js';
 import { ASK_DROPPED, ASK_TOOL, ASK_UNSUPPORTED, askRequest, askResultText } from './ask.js';
 import { answerText } from '../shared/questions.js';
-import type { SessionStatus, NotifyLevel } from '../shared/types.js';
+import { SESSION_STATUSES, isSessionStatus, type NotifyLevel } from '../shared/types.js';
+
+const quotedStatuses = SESSION_STATUSES.map((s) => `"${s}"`);
+const STATUS_CHOICES = `${quotedStatuses.slice(0, -1).join(', ')} or ${quotedStatuses[quotedStatuses.length - 1]}`;
 
 const sessionId = randomUUID();
 const sessionName = process.env.CLAUDE_ALARM_SESSION_NAME ?? path.basename(process.cwd());
@@ -118,7 +121,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           status: {
             type: 'string',
-            enum: ['idle', 'working', 'waiting_input'],
+            enum: [...SESSION_STATUSES],
             description: 'Current session status',
           },
         },
@@ -181,7 +184,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'status': {
-      const status = args?.status as SessionStatus;
+      const status = args?.status;
+      if (!isSessionStatus(status)) {
+        const problem = status === undefined ? 'the status argument is missing' : `${JSON.stringify(status).slice(0, 60)} is not a status`;
+        return {
+          content: [{ type: 'text', text: `Status not updated: ${problem}. Use status with ${STATUS_CHOICES}.` }],
+          isError: true,
+        };
+      }
       logger.info(`Status update: ${status}`);
       hubClient.send({
         type: 'status',
