@@ -13,6 +13,7 @@ export interface CodexRunOptions {
   outputSchema?: unknown;
   yolo?: boolean;
   effort?: string;
+  model?: string;
   approvalTimeoutMs?: number;
   timeoutMs?: number;
   interruptGraceMs?: number;
@@ -185,6 +186,7 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     if (opts.outputSchema !== undefined) turnStart.outputSchema = opts.outputSchema;
     // Codex validates the value against the efforts the model advertises, so it is not checked here.
     if (opts.effort !== undefined) turnStart.effort = opts.effort;
+    if (opts.model !== undefined) turnStart.model = opts.model;
     const { turn } = await rpc.request<{ turn: { id: string } }>('turn/start', turnStart);
     const turnId = turn.id;
     progress(`turn ${turnId} started`);
@@ -276,6 +278,7 @@ const VALUE_FLAGS: Record<string, keyof RunArgs> = {
   '--name': 'name',
   '--output-schema': 'outputSchema',
   '--effort': 'effort',
+  '--model': 'model',
   '--approval-timeout': 'approvalTimeoutMs',
   '--timeout': 'timeoutMs',
 };
@@ -288,6 +291,7 @@ export interface RunArgs {
   name?: string;
   outputSchema?: string;
   effort?: string;
+  model?: string;
   approvalTimeoutMs?: number;
   timeoutMs?: number;
 }
@@ -343,6 +347,9 @@ Options:
   --effort <level>          Reasoning effort for this turn, one the model offers
                             (e.g. low, medium, high, xhigh). It carries over to
                             later turns on the thread.
+  --model <name>            Model for this turn (e.g. gpt-6.2-astra), in place of
+                            the default in ~/.codex/config.toml. It carries over
+                            to later turns on the thread.
   --timeout <min>           Interrupt the turn after this many minutes (default 60).
   --approval-timeout <min>  Without --yolo, how long an approval request waits for
                             an answer (on the dashboard, when the Codex adapter
@@ -393,6 +400,7 @@ export async function runFromCli(argv: string[], io: RunIo): Promise<number> {
       name: args.name,
       yolo: args.yolo,
       effort: args.effort,
+      model: args.model,
       outputSchema: args.outputSchema === undefined ? undefined : JSON.parse(await io.readFile(args.outputSchema)),
       approvalTimeoutMs: args.approvalTimeoutMs,
       timeoutMs: args.timeoutMs,

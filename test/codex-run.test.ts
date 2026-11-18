@@ -90,6 +90,19 @@ test('without an effort the turn carries none, so the thread keeps its own', asy
   assert.equal('effort' in d.calls('turn/start')[0].params, false);
 });
 
+test('a model is passed to the turn as given', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  await run(d, { model: 'gpt-6.2-astra' });
+  assert.equal(d.calls('turn/start')[0].params.model, 'gpt-6.2-astra');
+  assert.equal('model' in d.calls('thread/start')[0].params, false);
+});
+
+test('without a model the turn carries none, so Codex uses its configured default', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  await run(d);
+  assert.equal('model' in d.calls('turn/start')[0].params, false);
+});
+
 test('an effort on a follow-up goes to the new turn, not to the resume', async () => {
   const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
   await run(d, { threadId: THREAD, effort: 'low' });
@@ -289,6 +302,7 @@ test('run arguments are parsed with minutes turned into milliseconds', () => {
   assert.deepEqual(parseRunArgs(['--brief', '-']), { brief: '-' });
   assert.deepEqual(parseRunArgs(['--yolo', '--brief', 'b.md']), { brief: 'b.md', yolo: true });
   assert.deepEqual(parseRunArgs(['--brief', 'b.md', '--effort', 'high']), { brief: 'b.md', effort: 'high' });
+  assert.deepEqual(parseRunArgs(['--brief', 'b.md', '--model', 'gpt-6.2-astra']), { brief: 'b.md', model: 'gpt-6.2-astra' });
 });
 
 function cliIo(d: FakeDaemon | undefined, files: Record<string, string>, stdin = '') {
@@ -314,9 +328,10 @@ function cliIo(d: FakeDaemon | undefined, files: Record<string, string>, stdin =
 test('the CLI reads the brief and schema files, prints the result as JSON and exits 0 on completion', async () => {
   const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', '{"status":"DONE"}'));
   const c = cliIo(d, { 'brief.md': 'Implement it', 'schema.json': '{"type":"object"}' });
-  const code = await runFromCli(['--brief', 'brief.md', '--output-schema', 'schema.json', '--cwd', 'sub', '--yolo', '--effort', 'medium'], c.io);
+  const code = await runFromCli(['--brief', 'brief.md', '--output-schema', 'schema.json', '--cwd', 'sub', '--yolo', '--effort', 'medium', '--model', 'gpt-6.2-astra'], c.io);
   assert.equal(code, 0);
   assert.equal(d.calls('turn/start')[0].params.effort, 'medium');
+  assert.equal(d.calls('turn/start')[0].params.model, 'gpt-6.2-astra');
   assert.equal(d.calls('thread/start')[0].params.cwd, 'C:\\w\\proj\\sub');
   assert.equal(d.calls('thread/start')[0].params.sandbox, 'danger-full-access');
   assert.equal(d.calls('turn/start')[0].params.input[0].text, 'Implement it');
@@ -353,7 +368,7 @@ test('--help prints the usage, the result fields and exit codes to stdout and ex
     assert.equal(await runFromCli(argv, c.io), 0, argv.join(' '));
     assert.equal(c.err.length, 0);
     const text = c.out.join('');
-    for (const word of ['--brief', '--cwd', '--thread', '--name', '--output-schema', '--effort', '--approval-timeout', '--timeout', '--yolo',
+    for (const word of ['--brief', '--cwd', '--thread', '--name', '--output-schema', '--effort', '--model', '--approval-timeout', '--timeout', '--yolo',
       'threadId', 'status', 'finalText', 'result', 'approvals', 'completed', 'timedOut', 'EPERM']) {
       assert.ok(text.includes(word), `${argv.join(' ')}: missing ${word}`);
     }
@@ -362,7 +377,7 @@ test('--help prints the usage, the result fields and exit codes to stdout and ex
 
 test('run arguments without a brief, with unknown flags or bad numbers are rejected', () => {
   assert.throws(() => parseRunArgs([]), /--brief/);
-  assert.throws(() => parseRunArgs(['--brief', 'b', '--model', 'x']), /--model/);
+  assert.throws(() => parseRunArgs(['--brief', 'b', '--profile', 'x']), /--profile/);
   assert.throws(() => parseRunArgs(['--brief', 'b', '--timeout', 'soon']), /--timeout/);
   assert.throws(() => parseRunArgs(['--brief']), /--brief/);
 });
