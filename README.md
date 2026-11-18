@@ -99,7 +99,7 @@ The conversation header shows **/compact** and **/clear** buttons for a Claude C
 | `claude-alarm test` | Send test notification |
 | `claude-alarm codex enable` / `disable` | Start (or stop starting) the Codex adapter with the hub |
 | `claude-alarm codex start` / `stop` / `status` | Run the Codex adapter on its own, e.g. when Codex runs on another PC. `start` tells you whether the adapter reached Codex and whether the hub answers at the configured address; `stop` and `status` ask the running adapter itself |
-| `claude-alarm codex run --brief <file\|->` | Hand a task to Codex through the shared daemon and print the result as JSON (`--cwd`, `--thread`, `--name`, `--output-schema`, `--effort`, `--approval-timeout`, `--timeout`, `--yolo`; `claude-alarm codex run --help` explains each option, the result JSON and the exit codes) |
+| `claude-alarm codex run --brief <file\|->` | Hand a task to Codex through the shared daemon and print the result as JSON (`--cwd`, `--thread`, `--name`, `--output-schema`, `--effort`, `--model`, `--approval-timeout`, `--timeout`, `--yolo`; `claude-alarm codex run --help` explains each option, the result JSON and the exit codes) |
 | `claude-alarm statusline install [--replace]` | Report Claude's 5-hour and weekly usage to the dashboard through Claude Code's status line (`--replace` replaces an existing status line) |
 | `claude-alarm statusline uninstall` | Remove it, putting back a status line it replaced |
 | `claude-alarm mod install` / `uninstall` | Add (or remove) the Claude Code mod that lets the dashboard run /compact and /clear |
