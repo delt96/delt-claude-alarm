@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WorkflowScanner, parseScriptMeta } from '../src/channel/workflows.js';
+import { WorkflowScanner, gitRoot, parseScriptMeta } from '../src/channel/workflows.js';
 
 interface RunFixture {
   journal?: object[] | string;
@@ -327,4 +327,305 @@ test('odd files degrade to blank values', () => {
   assert.equal(list[0].runId, 'wf_a-1');
   assert.doesNotThrow(() => scanner.scan(path.join(sessionDir, 'missing')));
   assert.deepEqual(scanner.scan(path.join(sessionDir, 'missing')), []);
+});
+
+function usage(output: number, cacheRead = 0, cacheCreation = 0): object {
+  return { output_tokens: output, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheCreation };
+}
+
+function assistantLine(id: string, u: object, content: object[] = []): string {
+  return JSON.stringify({ type: 'assistant', message: { id, usage: u, content } }) + '\n';
+}
+
+function userLine(timestamp: string): string {
+  return JSON.stringify({ type: 'user', timestamp, message: { content: 'go' } }) + '\n';
+}
+
+function toolUse(name: string, input: object): object {
+  return { type: 'tool_use', name, input };
+}
+
+function agentFile(sessionDir: string, runId: string, agentId: string): string {
+  return path.join(sessionDir, 'subagents', 'workflows', runId, `agent-${agentId}.jsonl`);
+}
+
+function scannerWith(o: Partial<{ configDir: string; tmpDir: string; readBudgetBytes: number; now: () => number }>): WorkflowScanner {
+  return new WorkflowScanner({
+    configDir: o.configDir ?? path.join(os.tmpdir(), 'wf-scan-config-unused'),
+    tmpDir: o.tmpDir ?? path.join(os.tmpdir(), 'wf-scan-tmp-unused'),
+    now: o.now ?? (() => Date.now()),
+    readBudgetBytes: o.readBudgetBytes ?? 16 * 1024 * 1024,
+  });
+}
+
+function spyAgentReads(): { opened: string[]; bytes: () => number; reset: () => void; restore: () => void } {
+  const opened: string[] = [];
+  const fds = new Map<number, string>();
+  let bytes = 0;
+  const origOpen = fs.openSync;
+  const origRead = fs.readSync;
+  (fs as any).openSync = (p: any, ...rest: any[]) => {
+    const fd = (origOpen as any)(p, ...rest);
+    const s = String(p);
+    if (/agent-[^\\/]*\.jsonl$/.test(s)) {
+      opened.push(s);
+      fds.set(fd, s);
+    }
+    return fd;
+  };
+  (fs as any).readSync = (fd: any, ...rest: any[]) => {
+    const n = (origRead as any)(fd, ...rest);
+    if (fds.has(fd)) bytes += n;
+    return n;
+  };
+  return {
+    opened,
+    bytes: () => bytes,
+    reset: () => {
+      bytes = 0;
+      opened.length = 0;
+    },
+    restore: () => {
+      (fs as any).openSync = origOpen;
+      (fs as any).readSync = origRead;
+    },
+  };
+}
+
+test('tokens are summed once per message id', () => {
+  const sessionDir = makeSessionDir();
+  makeRun(sessionDir, 'wf_tok-1', {
+    journal: [{ type: 'launched' }],
+    agentLogs: {
+      a1: userLine('2026-11-25T03:00:00.000Z') + assistantLine('m1', usage(10, 100, 5)) + assistantLine('m1', usage(10, 100, 5)) + assistantLine('m1', usage(12, 100, 5)) + assistantLine('m2', usage(3)),
+    },
+  });
+  const [w] = newScanner().scan(sessionDir);
+  assert.equal(w.outputTokens, 15);
+  assert.equal(w.cacheReadTokens, 100);
+  assert.equal(w.cacheCreationTokens, 5);
+});
+
+test('a usage field that is not a number counts as 0', () => {
+  const sessionDir = makeSessionDir();
+  makeRun(sessionDir, 'wf_tok-2', {
+    journal: [{ type: 'launched' }],
+    agentLogs: { a1: assistantLine('m1', { output_tokens: 'x', cache_read_input_tokens: null }) + assistantLine('m2', usage(4, 2, 1)) },
+  });
+  const [w] = newScanner().scan(sessionDir);
+  assert.equal(w.outputTokens, 4);
+  assert.equal(w.cacheReadTokens, 2);
+  assert.equal(w.cacheCreationTokens, 1);
+});
+
+test('a partial last line is kept until its newline arrives', () => {
+  const sessionDir = makeSessionDir();
+  const line = assistantLine('m1', usage(7));
+  const half = Math.floor(line.length / 2);
+  makeRun(sessionDir, 'wf_part-1', { journal: [{ type: 'launched' }], agentLogs: { a1: line.slice(0, half) } });
+  const scanner = newScanner();
+  assert.equal(scanner.scan(sessionDir)[0].outputTokens, undefined);
+  fs.appendFileSync(agentFile(sessionDir, 'wf_part-1', 'a1'), line.slice(half));
+  assert.equal(scanner.scan(sessionDir)[0].outputTokens, 7);
+});
+
+test('a log bigger than the budget is read over several scans', () => {
+  const sessionDir = makeSessionDir();
+  const SIZE = 307_200;
+  const filler = (n: number): string => {
+    const head = '{"type":"user","pad":"';
+    const tail = '"}\n';
+    return head + 'x'.repeat(n - head.length - tail.length) + tail;
+  };
+  const last = assistantLine('m-last', usage(1000));
+  let text = '';
+  let full = 0;
+  for (let i = 0; text.length < SIZE - last.length - 4000; i++) {
+    text += filler(1500);
+    if (i % 5 === 0) {
+      text += assistantLine(`m${i}`, usage(1));
+      full += 1;
+    }
+  }
+  text += filler(SIZE - last.length - text.length);
+  text += last;
+  full += 1000;
+  assert.equal(Buffer.byteLength(text), SIZE);
+  makeRun(sessionDir, 'wf_big-1', { journal: [{ type: 'launched' }], agentLogs: { a1: text } });
+  const scanner = scannerWith({ readBudgetBytes: 64 * 1024 });
+  const spy = spyAgentReads();
+  let total = 0;
+  try {
+    for (let scan = 1; scan <= 5; scan++) {
+      spy.reset();
+      const [w] = scanner.scan(sessionDir);
+      assert.ok(spy.bytes() <= 65_536, `scan ${scan} read ${spy.bytes()}`);
+      total += spy.bytes();
+      if (scan < 5) assert.ok((w.outputTokens ?? 0) < full, `scan ${scan}`);
+      else assert.equal(w.outputTokens, full);
+    }
+  } finally {
+    spy.restore();
+  }
+  assert.equal(total, SIZE);
+});
+
+test('a line longer than 4 MiB is dropped and reading resumes at the next line', () => {
+  const sessionDir = makeSessionDir();
+  const huge = assistantLine('m-huge', { output_tokens: 999, pad: 'x'.repeat(5 * 1024 * 1024) });
+  makeRun(sessionDir, 'wf_huge-1', { journal: [{ type: 'launched' }], agentLogs: { a1: huge + assistantLine('m2', usage(2)) } });
+  assert.equal(newScanner().scan(sessionDir)[0].outputTokens, 2);
+});
+
+test('a run finished on first sight reads no agent log', () => {
+  const sessionDir = makeSessionDir();
+  const T = wholeSecond();
+  makeRun(sessionDir, 'wf_fin-1', {
+    json: { status: 'completed' },
+    jsonMtime: T,
+    journal: [{ type: 'launched' }],
+    journalMtime: T - 10,
+    agentLogs: { a1: assistantLine('m1', usage(5)) },
+  });
+  const spy = spyAgentReads();
+  try {
+    const [w] = newScanner(() => T).scan(sessionDir);
+    assert.equal(w.status, 'completed');
+    assert.equal(w.outputTokens, undefined);
+    assert.equal(w.targetRepo, undefined);
+    assert.deepEqual(spy.opened, []);
+  } finally {
+    spy.restore();
+  }
+});
+
+test('the remaining log is read once when a watched run ends, then frozen until it runs again', () => {
+  const sessionDir = makeSessionDir();
+  const J = wholeSecond();
+  makeRun(sessionDir, 'wf_frz-1', { journal: [{ type: 'launched' }], agentLogs: { a1: assistantLine('m1', usage(1)) } });
+  const scanner = newScanner(() => J);
+  const first = scanner.scan(sessionDir)[0];
+  assert.equal(first.status, 'running');
+  assert.equal(first.outputTokens, 1);
+
+  const journal = path.join(sessionDir, 'subagents', 'workflows', 'wf_frz-1', 'journal.jsonl');
+  const a1 = agentFile(sessionDir, 'wf_frz-1', 'a1');
+  fs.appendFileSync(a1, assistantLine('m2', usage(20)));
+  makeRun(sessionDir, 'wf_frz-1', { json: { status: 'completed' }, jsonMtime: J });
+  setMtime(journal, J - 10);
+  const ended = scanner.scan(sessionDir)[0];
+  assert.equal(ended.status, 'completed');
+  assert.equal(ended.outputTokens, 21);
+
+  fs.appendFileSync(a1, assistantLine('m3', usage(300)));
+  setMtime(a1, J + 150);
+  const spy = spyAgentReads();
+  try {
+    const frozen = scanner.scan(sessionDir)[0];
+    assert.equal(frozen.status, 'completed');
+    assert.equal(frozen.outputTokens, 21);
+    assert.deepEqual(spy.opened, []);
+  } finally {
+    spy.restore();
+  }
+
+  fs.appendFileSync(journal, JSON.stringify({ type: 'started', agentId: 'a9', label: 'again' }) + '\n');
+  setMtime(journal, J + 5000);
+  makeRun(sessionDir, 'wf_frz-1', { agentLogs: { a9: assistantLine('m9', usage(4000)) } });
+  const resumed = scanner.scan(sessionDir)[0];
+  assert.equal(resumed.status, 'running');
+  assert.equal(resumed.outputTokens, 4321);
+});
+
+test('a shrunk agent log is read again from the start', () => {
+  const sessionDir = makeSessionDir();
+  makeRun(sessionDir, 'wf_shr-1', { journal: [{ type: 'launched' }], agentLogs: { a1: assistantLine('m1', usage(10)) + userLine('2026-11-25T03:00:00.000Z') } });
+  const scanner = newScanner();
+  assert.equal(scanner.scan(sessionDir)[0].outputTokens, 10);
+  fs.writeFileSync(agentFile(sessionDir, 'wf_shr-1', 'a1'), assistantLine('m2', usage(3)));
+  assert.equal(scanner.scan(sessionDir)[0].outputTokens, 3);
+});
+
+test('target repo groups by git root, case-insensitively on Windows', () => {
+  const sessionDir = makeSessionDir();
+  const base = makeSessionDir();
+  const repoA = path.join(base, 'repoA');
+  const repoB = path.join(base, 'repoB');
+  const noRepo = path.join(base, 'plain');
+  const configDir = path.join(base, 'cfg');
+  const tmpDir = path.join(base, 'tmp');
+  const repoC = path.join(`${configDir}-alarm`, 'repoC');
+  fs.mkdirSync(path.join(repoA, '.git'), { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+  fs.writeFileSync(path.join(repoB, '.git'), 'gitdir: elsewhere\n');
+  fs.mkdirSync(noRepo, { recursive: true });
+  fs.mkdirSync(path.join(configDir, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(repoC, '.git'), { recursive: true });
+  const otherSpelling = process.platform === 'win32' ? 'c' + repoA.slice(1).replace(/\\/g, '/') : repoA;
+  const edits = [
+    toolUse('Edit', { file_path: path.join(repoA, 'src', 'a.ts') }),
+    toolUse('Write', { file_path: `${otherSpelling}/src/b.ts` }),
+    toolUse('NotebookEdit', { notebook_path: path.join(repoB, 'n.ipynb') }),
+    toolUse('Edit', { file_path: path.join(configDir, 'x.md') }),
+    toolUse('Edit', { file_path: path.join(configDir, 'y.md') }),
+    toolUse('Edit', { file_path: path.join(configDir, 'w.md') }),
+    toolUse('Edit', { file_path: path.join(tmpDir, 'y.md') }),
+    toolUse('Edit', { file_path: path.join(tmpDir, 'v.md') }),
+    toolUse('Edit', { file_path: path.join(tmpDir, 'u.md') }),
+    toolUse('Edit', { file_path: path.join(noRepo, 'z.ts') }),
+    toolUse('Read', { file_path: path.join(repoB, 'r1.ts') }),
+    toolUse('Read', { file_path: path.join(repoB, 'r2.ts') }),
+    toolUse('Edit', { file_path: 'relative/q.ts' }),
+  ];
+  makeRun(sessionDir, 'wf_t-1', {
+    journal: [{ type: 'launched' }],
+    agentLogs: { a1: edits.map((c, i) => assistantLine(`m${i}`, usage(1), [c])).join('') },
+  });
+  const scanner = scannerWith({ configDir, tmpDir });
+  const [w] = scanner.scan(sessionDir);
+  assert.equal(w.targetRepo, path.resolve(repoA));
+  makeRun(sessionDir, 'wf_c-2', {
+    journal: [{ type: 'launched' }],
+    agentLogs: { a1: assistantLine('c1', usage(1), [toolUse('Edit', { file_path: path.join(repoC, 'c.ts') })]) },
+  });
+  assert.equal(scanner.scan(sessionDir).find((x) => x.runId === 'wf_c-2')?.targetRepo, path.resolve(`${configDir}-alarm/repoC`));
+});
+
+test('gitRoot walks up to the folder holding .git and caches what it visited', () => {
+  const base = makeSessionDir();
+  const repo = path.join(base, 'r');
+  fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'a', 'b'), { recursive: true });
+  const cache = new Map<string, string | null>();
+  assert.equal(gitRoot(path.join(repo, 'a', 'b'), cache), repo);
+  assert.equal(cache.get(path.join(repo, 'a')), repo);
+  assert.equal(gitRoot(path.join(repo, 'a'), cache), repo);
+});
+
+test('startedAt is the script file, else the earliest agent meta file, else the first line of the earliest agent log', () => {
+  const sessionDir = makeSessionDir();
+  makeRun(sessionDir, 'wf_s-0', {
+    journal: [{ type: 'launched' }],
+    script: SCRIPT,
+    metas: { a1: Date.parse('2026-11-25T03:45:45.000Z'), a2: Date.parse('2026-11-25T04:10:52.000Z') },
+  });
+  setMtime(path.join(sessionDir, 'workflows', 'scripts', 'demo-wf_s-0.js'), Date.parse('2026-11-25T04:10:50.000Z'));
+  makeRun(sessionDir, 'wf_m-1', {
+    journal: [{ type: 'launched' }],
+    metas: { a1: Date.parse('2026-11-25T03:34:33.000Z'), a2: Date.parse('2026-11-25T03:40:00.000Z') },
+    agentLogs: { a1: userLine('2026-11-25T03:34:34.500Z'), a2: userLine('2026-11-25T03:40:01.000Z') },
+  });
+  makeRun(sessionDir, 'wf_n-2', {
+    journal: [{ type: 'launched' }],
+    agentLogs: {
+      a1: userLine('2026-11-25T03:40:00.000Z') + userLine('2026-11-25T03:00:00.000Z'),
+      a2: userLine('2026-11-25T03:34:33.774Z'),
+    },
+  });
+  const list = newScanner().scan(sessionDir);
+  assert.equal(list.find((w) => w.runId === 'wf_s-0')?.startedAt, Date.parse('2026-11-25T04:10:50.000Z'));
+  assert.equal(list.find((w) => w.runId === 'wf_m-1')?.startedAt, Date.parse('2026-11-25T03:34:33.000Z'));
+  assert.equal(list.find((w) => w.runId === 'wf_n-2')?.startedAt, Date.parse('2026-11-25T03:34:33.774Z'));
+  assert.deepEqual(list.map((w) => w.runId), ['wf_s-0', 'wf_n-2', 'wf_m-1']);
 });
