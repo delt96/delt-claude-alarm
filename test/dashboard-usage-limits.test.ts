@@ -107,7 +107,7 @@ test('a passed window in the panel says reset with an empty bar', () => {
 });
 
 test('the panel sits above the notifications; the header line is for phones only', () => {
-  assert.match(html, /<div class="notifications-panel">\s*<section class="usage-panel" id="usagePanel" hidden><\/section>\s*<div class="notif-header">/);
+  assert.match(html, /<div class="notifications-panel">\s*<section class="usage-panel" id="usagePanel" hidden><\/section>\s*<section class="workflows-panel" id="workflowsPanel" hidden><\/section>\s*<div class="notif-header">/);
   const mobileAt = html.indexOf('@media (max-width: 768px)');
   const desktop = html.slice(0, mobileAt);
   const mobile = html.slice(mobileAt);
