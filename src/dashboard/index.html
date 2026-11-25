@@ -106,7 +106,8 @@
   .wf-row + .wf-row { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
   .wf-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wf-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 3px; }
-  .wf-line > span:last-child { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .wf-line > span:first-child { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wf-line > span:last-child { flex-shrink: 0; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .wf-session, .wf-row .dim, .wf-line > span:last-child { color: var(--text-dim); }
   .wf-session { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wf-target { font-family: monospace; color: var(--text); }

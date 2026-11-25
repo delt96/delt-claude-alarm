@@ -19,6 +19,22 @@ test('the phone layout keeps the workflow panel visible and truncates long rows'
   }
 });
 
+test('workflow lines truncate left text and reserve space for right-hand values', () => {
+  const left = html.match(/\.wf-line > span:first-child\s*\{([^}]*)\}/)?.[1] ?? '';
+  const right = html.match(/\.wf-line > span:last-child\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(left, /min-width: 0;/);
+  assert.match(left, /flex: 1 1 auto;/);
+  assert.match(left, /overflow: hidden;/);
+  assert.match(left, /text-overflow: ellipsis;/);
+  assert.match(left, /white-space: nowrap;/);
+  assert.match(right, /flex-shrink: 0;/);
+
+  const { ctx, panel } = load({ workflows: [running] });
+  ctx.renderWorkflows(NOW);
+  assert.match(panel.innerHTML, /<div class="wf-line"><span>Backend law .*?<\/span><span>19\/21 · 58m<\/span><\/div>/);
+  assert.match(panel.innerHTML, /<div class="wf-line"><span><span class="wf-labels">.*?<\/span><\/span><span><span [^>]+>2\.9M out<\/span><\/span><\/div>/);
+});
+
 function load(opts: { sessions?: Record<string, any>; workflows?: any[]; noWorkflowState?: boolean } = {}) {
   const start = html.indexOf('  function formatTokens(n) {');
   const end = html.indexOf('  function bindSessionCards(el) {');
