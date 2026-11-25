@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkflowInfo, WorkflowPhase, WorkflowStatus } from '../shared/workflows.js';
+import { resolveClaudeSession, sessionDir } from './context-tokens.js';
+import { claudeConfigDir } from './peer-name.js';
 
 export interface ScanOptions {
   configDir: string;
@@ -689,5 +691,21 @@ export class WorkflowScanner {
     }
     if (c.startedAt !== undefined && info.startedAt === undefined) info.startedAt = c.startedAt;
     return info;
+  }
+}
+
+export function readWorkflows(
+  scanner: Pick<WorkflowScanner, 'scan'>,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): WorkflowInfo[] | undefined {
+  try {
+    const session = resolveClaudeSession(env);
+    if (!session) return undefined;
+    const dir = sessionDir(claudeConfigDir(env), session.cwd ?? cwd, session.sessionId);
+    if (!dir) return [];
+    return scanner.scan(dir, session.startedAt);
+  } catch {
+    return undefined;
   }
 }

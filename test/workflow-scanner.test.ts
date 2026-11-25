@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WorkflowScanner, gitRoot, parseScriptMeta } from '../src/channel/workflows.js';
+import { WorkflowScanner, gitRoot, parseScriptMeta, readWorkflows } from '../src/channel/workflows.js';
 
 interface RunFixture {
   journal?: object[] | string;
@@ -629,4 +629,26 @@ test('startedAt is the script file, else the earliest agent meta file, else the 
   assert.equal(list.find((w) => w.runId === 'wf_m-1')?.startedAt, Date.parse('2026-11-25T03:34:33.000Z'));
   assert.equal(list.find((w) => w.runId === 'wf_n-2')?.startedAt, Date.parse('2026-11-25T03:34:33.774Z'));
   assert.deepEqual(list.map((w) => w.runId), ['wf_s-0', 'wf_n-2', 'wf_m-1']);
+});
+
+test('readWorkflows: no session, no session dir, a throwing scanner', () => {
+  const dir = makeSessionDir();
+  const scanner = new WorkflowScanner({ configDir: dir, tmpDir: os.tmpdir(), now: Date.now, readBudgetBytes: 16 * 1024 * 1024 });
+  assert.equal(readWorkflows(scanner, { CLAUDE_CONFIG_DIR: dir }, 'C:\\w\\app'), undefined);
+  assert.deepEqual(readWorkflows(scanner, { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_SESSION_ID: 'sid-none' }, 'C:\\w\\app'), []);
+  fs.mkdirSync(path.join(dir, 'projects', 'C--w-app', 'sid-a'), { recursive: true });
+  const throwing = { scan: () => { throw new Error('boom'); } } as unknown as WorkflowScanner;
+  assert.equal(readWorkflows(throwing, { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_SESSION_ID: 'sid-a' }, 'C:\\w\\app'), undefined);
+});
+
+test('readWorkflows scans the session dir with the registry start time', () => {
+  const dir = makeSessionDir();
+  const sid = path.join(dir, 'projects', 'C--w-app', 'sid-a');
+  fs.mkdirSync(sid, { recursive: true });
+  fs.mkdirSync(path.join(dir, 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'sessions', '1.json'), JSON.stringify({ sessionId: 'sid-a', cwd: 'C:\\w\\app', startedAt: 1234 }));
+  const calls: unknown[][] = [];
+  const fake = { scan: (...args: unknown[]) => { calls.push(args); return []; } } as unknown as WorkflowScanner;
+  assert.deepEqual(readWorkflows(fake, { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_SESSION_ID: 'sid-a' }, 'C:\\elsewhere'), []);
+  assert.deepEqual(calls, [[sid, 1234]]);
 });

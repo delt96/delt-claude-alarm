@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { contextSize, findSession, readContextTokens, transcriptPath } from '../src/channel/context-tokens.js';
+import { contextSize, findSession, readContextTokens, sessionDir, transcriptPath } from '../src/channel/context-tokens.js';
 
 const SOCK = '\\\\.\\pipe\\LOCAL\\cc-msg-aaa';
 const reply = (input: number, read: number, write: number, extra: object = {}) =>
@@ -100,4 +100,25 @@ test('readContextTokens refuses a session id carrying path characters', () => {
   writeTranscript(dir, 'C--w-app', 'secret', [reply(1, 1, 1)]);
   writeRecord(dir, { sessionId: '../C--w-app/secret', cwd: 'C:\\w\\app', messagingSocketPath: SOCK });
   assert.equal(readContextTokens({ CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_MESSAGING_SOCKET: SOCK }, 'C:\\w\\app'), null);
+});
+
+test('findSession passes the registry start time', () => {
+  assert.deepEqual(findSession([{ sessionId: 's', cwd: 'C:\\w', startedAt: 1795492019516 }], { sessionId: 's' }), { sessionId: 's', cwd: 'C:\\w', startedAt: 1795492019516 });
+  const odd = findSession([{ sessionId: 's', startedAt: 'x' }], { sessionId: 's' });
+  assert.equal(odd?.startedAt, undefined);
+  assert.equal(odd !== undefined && 'startedAt' in odd, false);
+});
+
+test('sessionDir finds the session folder by slug, then anywhere under projects', () => {
+  const dir = configDir();
+  const slugDir = path.join(dir, 'projects', 'C--w-app', 'sid-a');
+  fs.mkdirSync(slugDir, { recursive: true });
+  assert.equal(sessionDir(dir, 'C:\\w\\app', 'sid-a'), slugDir);
+  const otherDir = path.join(dir, 'projects', 'C--other', 'sid-b');
+  fs.mkdirSync(otherDir, { recursive: true });
+  assert.equal(sessionDir(dir, 'C:\\w\\app', 'sid-b'), otherDir);
+  assert.equal(sessionDir(dir, 'C:\\w\\app', 'sid-none'), undefined);
+  fs.writeFileSync(path.join(dir, 'projects', 'C--w-app', 'sid-file'), 'x');
+  assert.equal(sessionDir(dir, 'C:\\w\\app', 'sid-file'), undefined);
+  assert.equal(sessionDir(path.join(dir, 'missing'), 'C:\\w\\app', 'sid-a'), undefined);
 });

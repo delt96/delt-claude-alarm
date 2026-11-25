@@ -6,6 +6,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { logger } from '../shared/logger.js';
 import { CHANNEL_SERVER_NAME, CHANNEL_SERVER_VERSION, CONTROL_DIR } from '../shared/constants.js';
@@ -16,6 +17,8 @@ import { readContextTokens, resolveClaudeSession } from './context-tokens.js';
 import { SessionControl } from './session-control.js';
 import { POLL_MS, isControlKind } from '../shared/control-protocol.js';
 import { ContextTokenReporter } from './context-reporter.js';
+import { WorkflowReporter } from './workflow-reporter.js';
+import { WorkflowScanner, readWorkflows } from './workflows.js';
 import { ASK_DROPPED, ASK_TOOL, ASK_UNSUPPORTED, askRequest, askResultText } from './ask.js';
 import { answerText } from '../shared/questions.js';
 import { SESSION_STATUSES, isSessionStatus, type NotifyLevel } from '../shared/types.js';
@@ -259,9 +262,17 @@ async function main() {
     hubClient.send({ type: 'peer_name', sessionId, peerName: next });
   };
   const contextTokens = new ContextTokenReporter(hubClient, sessionId, () => readContextTokens());
+  const workflowScanner = new WorkflowScanner({
+    configDir: claudeConfigDir(),
+    tmpDir: os.tmpdir(),
+    now: Date.now,
+    readBudgetBytes: 16 * 1024 * 1024,
+  });
+  const workflows = new WorkflowReporter(hubClient, sessionId, () => readWorkflows(workflowScanner));
   const refreshSessionFacts = () => {
     refreshPeerName();
     contextTokens.refresh();
+    workflows.refresh();
   };
   setTimeout(refreshSessionFacts, 2_000).unref();
   setInterval(refreshSessionFacts, 30_000).unref();
@@ -278,6 +289,8 @@ async function main() {
     if (msg.type === 'hub_info') {
       contextTokens.reset();
       contextTokens.refresh();
+      workflows.reset();
+      workflows.refresh();
       sessionControl.reset();
       sessionControl.refresh();
       return;
