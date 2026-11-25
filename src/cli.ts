@@ -19,6 +19,7 @@ import { adapterStatus, legacyNote, stopAdapter, type ControlDeps } from './code
 import { installStatusLine, uninstallStatusLine } from './statusline/install.js';
 import { installMod, isNpxPath, uninstallMod } from './mod/install.js';
 import { claudeConfigDir } from './channel/peer-name.js';
+import { workflowsCommand } from './workflows-cli.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -65,6 +66,7 @@ Usage:
                                 Remove the claude-alarm status line
   claude-alarm mod install      Let the dashboard run /compact and /clear in Claude Code sessions (a Claude Code mod)
   claude-alarm mod uninstall    Remove the claude-alarm mod from Claude Code settings
+  claude-alarm workflows [--json]   List running and recently finished Claude Code workflows of connected sessions
   claude-alarm help             Show this help
 
 Quick start:
@@ -625,6 +627,20 @@ async function main() {
 
   if (cmd === 'test') {
     await test();
+    return;
+  }
+
+  if (cmd === 'workflows') {
+    const config = loadConfig();
+    const host = config.hub.host ?? DEFAULT_HUB_HOST;
+    const port = config.hub.port ?? DEFAULT_HUB_PORT;
+    process.exitCode = await workflowsCommand(args.slice(1), {
+      fetch,
+      baseUrl: `http://${hubUrlHost(host)}:${port}`,
+      token: config.hub.token,
+      out: console.log,
+      err: console.error,
+    });
     return;
   }
 

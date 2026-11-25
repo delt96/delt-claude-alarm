@@ -76,6 +76,15 @@ A Usage card above the notifications shows how much of the 5-hour and weekly lim
 - **Codex**: read from the newest session files in `~/.codex/sessions` (or `CODEX_HOME`); nothing to install.
 - Values come from files on the PC running the hub. The card's last line says how old each reading is; hover a reset time for the full date.
 
+### Workflows
+
+A Workflows card under Usage lists the Claude Code workflows (multi-agent runs started with the Workflow tool) of connected sessions: running ones first with their current phase, finished/started agents, time so far, the agents running now and output tokens, then the ones that finished in the last 12 hours. A session card shows a `⚙` chip while one of its workflows runs. When a run completes or fails you get a notification like any other (desktop, webhooks, Telegram); a run you stopped, or one cut off because its session disconnected, shows only on the dashboard.
+
+- The session must run the claude-alarm MCP server (the channel server reads the run's files under `~/.claude/projects` every 30 seconds); the hub must be this version or newer.
+- `claude-alarm workflows` prints the same list in the terminal (`--json` for the hub's raw list).
+- The target repository after `→` is a guess from the files the agents edited.
+- The files read are Claude Code's own private format, not a documented API. After a Claude Code update the card may stay empty or show blank values until claude-alarm catches up.
+
 ### /compact and /clear
 
 The conversation header shows **/compact** and **/clear** buttons for a Claude Code session that runs the `alarm-control` mod. A channel message cannot run slash commands, so a small Claude Code mod that claude-alarm ships runs them inside the session.
@@ -103,6 +112,7 @@ The conversation header shows **/compact** and **/clear** buttons for a Claude C
 | `claude-alarm statusline install [--replace]` | Report Claude's 5-hour and weekly usage to the dashboard through Claude Code's status line (`--replace` replaces an existing status line) |
 | `claude-alarm statusline uninstall` | Remove it, putting back a status line it replaced |
 | `claude-alarm mod install` / `uninstall` | Add (or remove) the Claude Code mod that lets the dashboard run /compact and /clear |
+| `claude-alarm workflows [--json]` | List running and recently finished Claude Code workflows of connected sessions (`--json` prints the hub's list as JSON) |
 
 ## Tools Available to Claude
 
