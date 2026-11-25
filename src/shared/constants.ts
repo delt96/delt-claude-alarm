@@ -1,5 +1,6 @@
 import path from 'node:path';
 import os from 'node:os';
+import { WORKFLOWS_FEATURE } from './workflows.js';
 
 export const DEFAULT_HUB_HOST = '127.0.0.1';
 export const DEFAULT_HUB_PORT = 7900;
@@ -20,7 +21,7 @@ export const WS_PATH_CHANNEL = '/ws/channel';
 export const WS_PATH_DASHBOARD = '/ws/dashboard';
 export const WS_PATH_CODEX = '/ws/codex';
 
-export const HUB_FEATURES: readonly string[] = ['questions', 'context_tokens', 'session_control'];
+export const HUB_FEATURES: readonly string[] = ['questions', 'context_tokens', 'session_control', WORKFLOWS_FEATURE];
 
 export const CHANNEL_SERVER_NAME = 'claude-alarm';
 export const CHANNEL_SERVER_VERSION = '0.1.0';

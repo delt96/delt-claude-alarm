@@ -1,4 +1,5 @@
 import type { ControlKind } from './control-protocol.js';
+import type { HubWorkflow, WorkflowInfo } from './workflows.js';
 
 export const SESSION_STATUSES = ['idle', 'working', 'waiting_input'] as const;
 
@@ -89,6 +90,8 @@ export type ChannelMessage =
   | { type: 'peer_name'; sessionId: string; peerName?: string }
   | { type: 'context_tokens'; sessionId: string; tokens: number | null }
   | { type: 'session_control'; sessionId: string; control: SessionControlState | null }
+  | { type: 'workflows'; sessionId: string; workflows: WorkflowInfo[] }
+  | { type: 'workflows_list'; workflows: HubWorkflow[] }
   | { type: 'session_command'; sessionId: string; requestId: string; kind: ControlKind }
   | { type: 'session_command_result'; sessionId: string; requestId: string; ok: boolean; reason?: string }
   | { type: 'notify'; sessionId: string; title: string; message: string; level?: NotifyLevel; to?: MessageSource }
