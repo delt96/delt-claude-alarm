@@ -567,6 +567,7 @@ test('target repo groups by git root, case-insensitively on Windows', () => {
     toolUse('Edit', { file_path: path.join(repoA, 'src', 'a.ts') }),
     toolUse('Write', { file_path: `${otherSpelling}/src/b.ts` }),
     toolUse('NotebookEdit', { notebook_path: path.join(repoB, 'n.ipynb') }),
+    toolUse('Edit', { file_path: path.join(repoB, 'm.ts') }),
     toolUse('Edit', { file_path: path.join(configDir, 'x.md') }),
     toolUse('Edit', { file_path: path.join(configDir, 'y.md') }),
     toolUse('Edit', { file_path: path.join(configDir, 'w.md') }),
