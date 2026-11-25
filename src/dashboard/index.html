@@ -93,6 +93,27 @@
   .usage-mid .usage-pct { color: var(--yellow); }
   .usage-high .usage-pct { color: var(--red); }
   .usage-age { margin-top: 8px; font-size: 11px; }
+  .workflows-panel {
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  .workflows-panel[hidden] { display: none; }
+  .wf-row { cursor: pointer; }
+  .wf-row + .wf-row { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+  .wf-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wf-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 3px; }
+  .wf-line > span:last-child { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .wf-session, .wf-row .dim, .wf-line > span:last-child { color: var(--text-dim); }
+  .wf-session { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wf-target { font-family: monospace; color: var(--text); }
+  .wf-track { height: 5px; margin-top: 3px; border-radius: 3px; background: var(--border); overflow: hidden; }
+  .wf-fill { height: 100%; background: var(--blue); }
+  .wf-labels { font-family: monospace; font-size: 11px; color: var(--blue); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wf-done { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .header-right {
     display: flex;
     align-items: center;
@@ -315,6 +336,19 @@
   .token-chip.level-yellow { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.4); color: var(--yellow-text); }
   .token-chip.level-red { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.45); color: var(--red-text); }
   .token-delta, .token-note { font-weight: 500; opacity: 0.8; }
+  .workflow-chip {
+    display: inline-flex;
+    align-items: baseline;
+    font-size: 11px;
+    font-family: monospace;
+    font-weight: 600;
+    padding: 1px 8px;
+    border-radius: 10px;
+    border: 1px solid rgba(224,168,109,0.5);
+    background: rgba(224,168,109,0.1);
+    color: var(--accent);
+    white-space: nowrap;
+  }
   .no-sessions {
     color: var(--text-dim);
     font-size: 13px;
@@ -1179,6 +1213,7 @@
 
   <div class="notifications-panel">
     <section class="usage-panel" id="usagePanel" hidden></section>
+    <section class="workflows-panel" id="workflowsPanel" hidden></section>
     <div class="notif-header">
       <h2>Notifications</h2>
       <button class="notif-clear-all" id="notifClearAll">Clear all</button>
@@ -1212,6 +1247,8 @@
     questionDrafts: {},  // requestId -> { questionId: { choice, other } }
     composing: false,
     usageLimits: null,
+    workflows: [],
+    workflowChips: {},
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -1644,6 +1681,9 @@
         state.usageLimits = msg.limits || null;
         renderUsageLimits();
         break;
+      case 'workflows_list':
+        applyWorkflows(msg.workflows);
+        break;
       case 'permission_resolved': {
         const req = (state.permissionRequests[msg.sessionId] || []).find(r => r.requestId === msg.requestId);
         if (req && !req.resolved) {
@@ -1783,6 +1823,113 @@
     return `<span class="token-chip level-${level}" title="${esc(tip.join(', '))}">${tokens}${delta}${noteHtml}</span>`;
   }
 
+  // The dashboard esc() does not escape quotes; workflow text is untrusted and the page holds the authenticated socket.
+  function escAttr(s) {
+    return esc(s).replace(/"/g, '&quot;');
+  }
+
+  function formatDuration(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+    const s = Math.round(ms / 1000);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m`;
+    return `${Math.floor(m / 60)}h ${m % 60}m`;
+  }
+
+  function formatClock(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  const WORKFLOW_KEEP_MS = 12 * 60 * 60 * 1000;
+  const WORKFLOW_FINISHED_ROWS = 5;
+  const WORKFLOW_MARKS = { completed: '✓', failed: '✗', killed: '■', stopped: '■' };
+
+  function workflowChipHtml(sessionId) {
+    const mine = (state.workflows || []).filter((w) => w.sessionId === sessionId && w.status === 'running');
+    if (!mine.length) return '';
+    const sum = (key) => mine.reduce((n, w) => n + (typeof w[key] === 'number' ? w[key] : 0), 0);
+    const names = mine.map((w) => w.name).join(', ');
+    return `<span class="workflow-chip" title="${escAttr(names)}">⚙ ${mine.length} · ${sum('agentsFinished')}/${sum('agentsStarted')}</span>`;
+  }
+
+  function workflowSessionName(w) {
+    const s = state.sessions[w.sessionId];
+    return s ? sessionDisplayName(s) : w.session;
+  }
+
+  function workflowLine(left, right) {
+    if (!left && !right) return '';
+    return `<div class="wf-line"><span>${left}</span><span>${right}</span></div>`;
+  }
+
+  function workflowRowHtml(w, now) {
+    const sid = escAttr(w.sessionId);
+    if (w.status === 'running') {
+      const target = typeof w.targetRepo === 'string' && w.targetRepo ? w.targetRepo : '';
+      const base = target ? target.split(/[\\/]/).filter(Boolean).pop() || target : '';
+      const who = esc(workflowSessionName(w));
+      const session = base ? `${who} → <span class="wf-target" title="${escAttr(target)}">${esc(base)}</span> (guess)` : who;
+      const phases = Array.isArray(w.phases) ? w.phases : [];
+      let phase = '';
+      if (phases.length && w.currentPhase) {
+        const i = phases.findIndex((p) => p.title === w.currentPhase);
+        phase = esc(w.currentPhase) + (i >= 0 ? ` <span class="dim">${i + 1}/${phases.length} phases</span>` : '');
+      }
+      const started = w.agentsStarted || 0;
+      const done = w.agentsFinished || 0;
+      const elapsed = typeof w.startedAt === 'number' ? formatDuration(now - w.startedAt) : '';
+      const progress = [`${done}/${started}`, elapsed].filter(Boolean).join(' · ');
+      const pct = started > 0 ? Math.round((done / started) * 100) : 0;
+      const labels = Array.isArray(w.runningLabels) && w.runningLabels.length
+        ? `<span class="wf-labels">▶ ${w.runningLabels.map(esc).join(' · ')}</span>` : '';
+      const out = formatTokens(w.outputTokens);
+      const tip = `cache read ${w.cacheReadTokens || 0}, cache creation ${w.cacheCreationTokens || 0}`;
+      const tokens = out ? `<span title="${escAttr(tip)}">${out} out</span>` : '';
+      return `<div class="wf-row" data-session-id="${sid}">` +
+        `<div class="wf-name">${esc(w.name)}</div>` +
+        `<div class="wf-session">${session}</div>` +
+        workflowLine(phase, progress) +
+        `<div class="wf-track" aria-hidden="true"><div class="wf-fill" style="width:${pct}%"></div></div>` +
+        workflowLine(labels, tokens) +
+        '</div>';
+    }
+    const duration = formatDuration(typeof w.durationMs === 'number' ? w.durationMs : w.finishedAt - w.startedAt);
+    const parts = [`${WORKFLOW_MARKS[w.status] || '■'} ${w.name}`, formatClock(w.finishedAt), duration];
+    if (w.status === 'killed' || w.status === 'stopped') parts.push(w.status);
+    const line = parts.filter(Boolean).join(' · ');
+    const firstError = w.status === 'failed' && typeof w.error === 'string' ? w.error.split('\n')[0] : '';
+    const title = firstError ? ` title="${escAttr(`${line} · ${firstError}`)}"` : '';
+    return `<div class="wf-row wf-done" data-session-id="${sid}"${title}>${esc(line)}</div>`;
+  }
+
+  function renderWorkflows(now = Date.now()) {
+    const el = $('#workflowsPanel');
+    const list = state.workflows || [];
+    const live = list.filter((w) => w.status === 'running');
+    const ended = list
+      .filter((w) => w.status !== 'running' && !(typeof w.finishedAt === 'number' && w.finishedAt < now - WORKFLOW_KEEP_MS))
+      .slice(0, WORKFLOW_FINISHED_ROWS);
+    const rows = [...live, ...ended].map((w) => workflowRowHtml(w, now));
+    el.innerHTML = rows.length ? `<div class="usage-panel-title">Workflows</div>${rows.join('')}` : '';
+    el.hidden = !rows.length;
+  }
+
+  function applyWorkflows(list) {
+    state.workflows = Array.isArray(list) ? list : [];
+    renderWorkflows();
+    const chips = {};
+    let changed = false;
+    for (const id of Object.keys(state.sessions)) {
+      chips[id] = workflowChipHtml(id);
+      if (chips[id] !== (state.workflowChips[id] || '')) changed = true;
+    }
+    state.workflowChips = chips;
+    if (changed) renderSessions();
+  }
+
   function renderSessions() {
     const el = $('#sessionsList');
     const ids = getOrderedSessionIds();
@@ -1806,7 +1953,7 @@
         <div class="session-body">
           <div class="session-name" title="Double-click to rename">${esc(dispName)}${s.agentKind === 'codex' ? '<span class="agent-badge">Codex</span>' : ''}${unread ? `<span class="unread-badge">${unread}</span>` : ''}</div>
           ${cwdDisplay ? `<div class="session-cwd" title="${esc(s.cwd)}">${esc(cwdDisplay)} &middot; ${connTime}</div>` : `<div class="session-cwd">${connTime}</div>`}
-          <div class="session-chips"><span class="session-status ${s.status}">${s.status.replace('_', ' ')}</span>${tokenChipHtml(s)}</div>
+          <div class="session-chips"><span class="session-status ${s.status}">${s.status.replace('_', ' ')}</span>${tokenChipHtml(s)}${workflowChipHtml(s.id)}</div>
         </div>
         ${closeBtn}
       </div>`;
@@ -3322,6 +3469,12 @@
   }
 
   setInterval(() => renderUsageLimits(), 60_000);
+  setInterval(() => renderWorkflows(), 30_000);
+  $('#workflowsPanel').addEventListener('click', (e) => {
+    const row = e.target.closest('.wf-row');
+    const id = row && row.dataset.sessionId;
+    if (id && state.sessions[id]) selectSession(id);
+  });
   checkAuth().then((ok) => (ok ? connect() : showTokenForm()));
 })();
 </script>
