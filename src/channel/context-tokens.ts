@@ -65,6 +65,7 @@ export function sessionDir(configDir: string, cwd: string, sessionId: string): s
   const projects = path.join(configDir, 'projects');
   const direct = path.join(projects, projectSlug(cwd), sessionId);
   if (isDirectory(direct)) return direct;
+  if (fs.existsSync(`${direct}.jsonl`)) return undefined;
   try {
     for (const dir of fs.readdirSync(projects)) {
       const candidate = path.join(projects, dir, sessionId);

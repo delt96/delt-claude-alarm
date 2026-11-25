@@ -1,4 +1,12 @@
 export const WORKFLOWS_FEATURE = 'workflows';
+export const WORKFLOWS_PER_MESSAGE = 50;
+export const MAX_WORKFLOW_PARTS = 20;
+
+export interface WorkflowReportPart {
+  snapshot: number;
+  index: number;
+  count: number;
+}
 
 export type WorkflowStatus = 'running' | 'completed' | 'failed' | 'killed' | 'stopped';
 

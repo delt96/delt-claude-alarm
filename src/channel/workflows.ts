@@ -30,6 +30,11 @@ interface ParsedJournal {
   currentPhase?: string;
 }
 
+interface JournalLog extends ParsedJournal {
+  offset: number;
+  leftover?: Buffer;
+}
+
 interface ParsedJson {
   status?: unknown;
   error?: unknown;
@@ -58,6 +63,7 @@ interface AgentLog {
   firstLineSeen: boolean;
   firstTs?: number;
   usage: Map<string, Usage>;
+  editIds: Set<string>;
   repos: Map<string, number>;
 }
 
@@ -67,7 +73,7 @@ interface RepoCount {
 }
 
 interface RunState {
-  journal?: Cached<ParsedJournal>;
+  journal?: JournalLog;
   json?: Cached<ParsedJson | null>;
   script?: Cached<ScriptMeta> & { file: string };
   scriptMtimeMs?: number;
@@ -85,9 +91,7 @@ interface Classified {
   journalFile: string;
   journalStat?: FileStat;
   jsonStat?: FileStat;
-  entries: string[];
-  agentStats: Map<string, FileStat>;
-  lastWrite: number;
+  agentFiles?: { entries: string[]; stats: Map<string, FileStat>; lastWrite: number };
   status: 'finished' | 'stopped' | 'running';
   finishedAt?: number;
   startedAt?: number;
@@ -165,10 +169,12 @@ function statFile(file: string): FileStat | undefined {
   }
 }
 
-function listDir(dir: string): string[] {
+function listDir(dir: string, required = false): string[] {
   try {
     return fs.readdirSync(dir);
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (required && code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
     return [];
   }
 }
@@ -177,75 +183,76 @@ function isFiniteNumber(n: unknown): n is number {
   return typeof n === 'number' && Number.isFinite(n);
 }
 
-function stringLiteral(block: string, key: string, global: boolean): string[] {
-  const re = new RegExp(`\\b${key}\\s*:\\s*(['"\`])((?:\\\\.|(?!\\1)[^\\\\])*?)\\1`, global ? 'g' : '');
-  const out: string[] = [];
-  let m: RegExpExecArray | null;
-  if (!global) {
-    m = re.exec(block);
-    if (m) out.push(m[2]);
-    return out;
-  }
-  while ((m = re.exec(block)) !== null) out.push(m[2]);
-  return out;
+function literalValue(token: string | undefined): string | undefined {
+  return token && token.length > 1 && ['"', "'", '`'].includes(token[0]) && token.endsWith(token[0])
+    ? token.slice(1, -1) : undefined;
 }
 
 export function parseScriptMeta(text: string): ScriptMeta {
-  const start = text.indexOf('export const meta');
-  if (start < 0) return { phases: [] };
-  const lines = text.slice(start).split('\n');
-  const kept: string[] = [lines[0]];
-  for (let i = 1; i < lines.length; i++) {
-    kept.push(lines[i]);
-    if (/^\};?\s*$/.test(lines[i])) break;
+  const meta: ScriptMeta = { phases: [] };
+  const tokens: string[] = [];
+  for (const match of text.matchAll(/\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1|(?<unterminated>["'`][\s\S]*$)|[\w$]+|\S/g)) {
+    if (match.groups?.unterminated) break;
+    const [token] = match;
+    if (!token.startsWith('//') && !token.startsWith('/*')) tokens.push(token);
   }
-  const block = kept.join('\n');
-  const meta: ScriptMeta = { phases: stringLiteral(block, 'title', true) };
-  const [name] = stringLiteral(block, 'name', false);
-  if (name !== undefined) meta.name = name;
+  const declaration = tokens.findIndex((token, i) => token === 'export' && tokens[i + 1] === 'const' && tokens[i + 2] === 'meta');
+  if (declaration < 0) return meta;
+  const start = tokens.indexOf('{', declaration + 3);
+  if (start < 0) return meta;
+  const stack = ['{'];
+  let phasesAt = -1;
+  let hasName = false;
+  for (let i = start + 1; i < tokens.length && stack.length; i++) {
+    const token = tokens[i];
+    if ((tokens[i - 1] === '{' || tokens[i - 1] === ',') && stack.at(-1) === '{' && tokens[i + 1] === ':') {
+      const key = token.startsWith('`') ? token : literalValue(token) ?? token;
+      const value = literalValue(tokens[i + 2]);
+      if (stack.length === 1 && key === 'name' && !hasName) {
+        hasName = true;
+        if (value !== undefined) meta.name = value;
+      }
+      if (stack.length === 1 && key === 'phases' && tokens[i + 2] === '[') phasesAt = i + 2;
+      if (phasesAt >= 0 && i > phasesAt && key === 'title' && value !== undefined) meta.phases.push(value);
+    }
+    if (token === '{' || token === '[' || token === '(') stack.push(token);
+    if ((token === '}' && stack.at(-1) === '{') || (token === ']' && stack.at(-1) === '[') || (token === ')' && stack.at(-1) === '(')) {
+      stack.pop();
+      if (stack.length === 1 && token === ']') phasesAt = -1;
+    }
+  }
   return meta;
 }
 
-function parseJournal(text: string): ParsedJournal {
-  const j: ParsedJournal = {
-    phaseOrder: [],
-    phaseAgents: new Map(),
-    startOrder: [],
-    labels: new Map(),
-    results: new Set(),
-  };
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    let e: any;
-    try {
-      e = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!e || typeof e !== 'object' || typeof e.agentId !== 'string') continue;
-    if (e.type === 'started') {
-      if (!j.labels.has(e.agentId)) {
-        j.startOrder.push(e.agentId);
-        j.labels.set(e.agentId, typeof e.label === 'string' ? e.label : '');
-      }
-      if (typeof e.phase === 'string') {
-        const title = e.phase.slice(0, LABEL_MAX);
-        let set = j.phaseAgents.get(title);
-        if (!set) {
-          set = new Set();
-          j.phaseAgents.set(title, set);
-          j.phaseOrder.push(title);
-        }
-        set.add(e.agentId);
-        j.currentPhase = title;
-      } else {
-        j.currentPhase = undefined;
-      }
-    } else if (e.type === 'result') {
-      j.results.add(e.agentId);
-    }
+function parseJournalLine(j: ParsedJournal, line: Buffer): void {
+  let e: any;
+  try {
+    e = JSON.parse(line.toString('utf8'));
+  } catch {
+    return;
   }
-  return j;
+  if (!e || typeof e !== 'object' || typeof e.agentId !== 'string') return;
+  if (e.type === 'started') {
+    if (!j.labels.has(e.agentId)) {
+      j.startOrder.push(e.agentId);
+      j.labels.set(e.agentId, typeof e.label === 'string' ? e.label : '');
+    }
+    if (typeof e.phase === 'string') {
+      const title = e.phase.slice(0, LABEL_MAX);
+      let set = j.phaseAgents.get(title);
+      if (!set) {
+        set = new Set();
+        j.phaseAgents.set(title, set);
+        j.phaseOrder.push(title);
+      }
+      set.add(e.agentId);
+      j.currentPhase = title;
+    } else {
+      j.currentPhase = undefined;
+    }
+  } else if (e.type === 'result') {
+    j.results.add(e.agentId);
+  }
 }
 
 function readText(file: string, maxBytes?: number): string | undefined {
@@ -295,26 +302,20 @@ export class WorkflowScanner {
     this.skipKeys = [options.configDir, options.tmpDir].map((d) => caseKey(path.resolve(d)));
   }
 
-  scan(sessionDir: string, sessionStartedAt?: number): WorkflowInfo[] {
+  scan(sessionDir: string, sessionStartedAt?: number): WorkflowInfo[] | undefined {
     try {
       return this.scanUnsafe(sessionDir, sessionStartedAt);
     } catch {
-      return [];
+      return undefined;
     }
   }
 
   private scanUnsafe(sessionDir: string, sessionStartedAt?: number): WorkflowInfo[] {
-    if (this.sessionDir !== sessionDir) {
-      this.sessionDir = sessionDir;
-      this.runs = new Map();
-      this.gitCache = new Map();
-    }
-    this.budgetLeft = Math.max(0, this.options.readBudgetBytes);
     const runsRoot = path.join(sessionDir, 'subagents', 'workflows');
     const jsonRoot = path.join(sessionDir, 'workflows');
     const ids = new Set<string>();
-    for (const name of listDir(runsRoot)) if (RUN_ID.test(name)) ids.add(name);
-    for (const name of listDir(jsonRoot)) {
+    for (const name of listDir(runsRoot, true)) if (RUN_ID.test(name)) ids.add(name);
+    for (const name of listDir(jsonRoot, true)) {
       if (!name.endsWith('.json')) continue;
       const id = name.slice(0, -5);
       if (RUN_ID.test(id)) ids.add(id);
@@ -322,7 +323,7 @@ export class WorkflowScanner {
 
     const classified: Classified[] = [];
     for (const runId of ids) {
-      const c = this.classify(runId, runsRoot, jsonRoot, sessionStartedAt, true);
+      const c = this.classify(runId, runsRoot, jsonRoot, sessionStartedAt);
       if (c) classified.push(c);
     }
 
@@ -333,29 +334,34 @@ export class WorkflowScanner {
       .sort(compareReturned)
       .slice(0, FINISHED_MAX);
     const returned = [...running, ...ended];
-    const keep = new Set(returned.map((c) => c.runId));
-    for (const id of [...this.runs.keys()]) if (!keep.has(id)) this.runs.delete(id);
-
+    const sameSession = this.sessionDir === sessionDir;
+    const nextRuns = new Map<string, RunState>();
+    if (!sameSession) this.gitCache = new Map();
+    for (const [dir, root] of this.gitCache) if (root === null) this.gitCache.delete(dir);
+    this.budgetLeft = Math.max(0, this.options.readBudgetBytes);
     const scripts = listDir(path.join(jsonRoot, 'scripts'));
-    const infos = new Map<string, WorkflowInfo>();
-    for (let c of returned) {
-      const state = this.runs.get(c.runId) ?? {};
-      this.runs.set(c.runId, state);
+    for (const c of returned) {
+      const state = { ...(sameSession ? this.runs.get(c.runId) : undefined) };
+      nextRuns.set(c.runId, state);
       const json = c.jsonStat ? this.loadJson(state, c.jsonFile, c.jsonStat) : undefined;
-      if (c.status === 'finished' && !json) {
-        const again = this.classify(c.runId, runsRoot, jsonRoot, sessionStartedAt, false);
-        if (again) Object.assign(c, again);
-      }
-      const journal = c.journalStat ? this.loadJournal(state, c.journalFile, c.journalStat) : undefined;
+      if (c.status === 'finished' && !json) this.classifyWithoutJson(c, sessionStartedAt);
+      if (c.journalStat) this.loadJournal(state, c.journalFile, c.journalStat.size);
+    }
+    const infos = new Map<string, WorkflowInfo>();
+    for (const c of returned) {
+      const state = nextRuns.get(c.runId)!;
       const meta = this.loadScript(state, jsonRoot, scripts, c.runId);
-      this.readAgentLogs(state, c);
+      this.readAgentLogs(state, c, now);
       if (c.status === 'running') c.startedAt = this.runningStartedAt(state, c);
-      const info = this.build(c, json ?? undefined, journal, meta);
+      const info = this.build(c, c.jsonStat ? state.json?.value ?? undefined : undefined, c.journalStat ? state.journal : undefined, meta);
       this.addAgentFacts(info, state);
       infos.set(c.runId, info);
     }
     returned.sort(compareReturned);
-    return returned.map((c) => infos.get(c.runId)!);
+    const list = returned.map((c) => infos.get(c.runId)!);
+    this.runs = nextRuns;
+    this.sessionDir = sessionDir;
+    return list;
   }
 
   private classify(
@@ -363,7 +369,6 @@ export class WorkflowScanner {
     runsRoot: string,
     jsonRoot: string,
     sessionStartedAt: number | undefined,
-    useJson: boolean,
   ): Classified | undefined {
     const runDir = path.join(runsRoot, runId);
     const journalFile = path.join(runDir, 'journal.jsonl');
@@ -371,31 +376,45 @@ export class WorkflowScanner {
     const journalStat = statFile(journalFile);
     const jsonStat = statFile(jsonFile);
     if (!journalStat && !jsonStat) return undefined;
-    let lastWrite = journalStat?.mtimeMs ?? 0;
-    const entries = listDir(runDir);
-    const agentStats = new Map<string, FileStat>();
+    const c: Classified = { runId, runDir, jsonFile, journalFile, journalStat, jsonStat, status: 'running' };
+    if (jsonStat && (journalStat?.mtimeMs ?? 0) <= jsonStat.mtimeMs + FINISHED_SLACK_MS) {
+      c.status = 'finished';
+      c.finishedAt = jsonStat.mtimeMs;
+    } else {
+      this.classifyWithoutJson(c, sessionStartedAt);
+    }
+    return c;
+  }
+
+  private classifyWithoutJson(c: Classified, sessionStartedAt: number | undefined): void {
+    const { lastWrite } = this.agentFiles(c);
+    const stopped = isFiniteNumber(sessionStartedAt) && lastWrite < sessionStartedAt;
+    c.status = stopped ? 'stopped' : 'running';
+    c.finishedAt = stopped ? lastWrite : undefined;
+  }
+
+  private agentFiles(c: Classified): NonNullable<Classified['agentFiles']> {
+    if (c.agentFiles) return c.agentFiles;
+    let lastWrite = c.journalStat?.mtimeMs ?? 0;
+    const entries = listDir(c.runDir);
+    const stats = new Map<string, FileStat>();
     for (const name of entries) {
       if (!name.startsWith('agent-') || !name.endsWith('.jsonl')) continue;
-      const s = statFile(path.join(runDir, name));
+      const s = statFile(path.join(c.runDir, name));
       if (!s) continue;
-      agentStats.set(name, s);
+      stats.set(name, s);
       if (s.mtimeMs > lastWrite) lastWrite = s.mtimeMs;
     }
-    const base = { runId, runDir, jsonFile, journalFile, journalStat, jsonStat, entries, agentStats, lastWrite };
-    const journalMtime = journalStat?.mtimeMs ?? 0;
-    if (useJson && jsonStat && journalMtime <= jsonStat.mtimeMs + FINISHED_SLACK_MS) {
-      return { ...base, status: 'finished', finishedAt: jsonStat.mtimeMs };
-    }
-    if (isFiniteNumber(sessionStartedAt) && lastWrite < sessionStartedAt) {
-      return { ...base, status: 'stopped', finishedAt: lastWrite };
-    }
-    return { ...base, status: 'running', finishedAt: undefined };
+    return c.agentFiles = { entries, stats, lastWrite };
   }
 
   private loadJson(state: RunState, file: string, s: FileStat): ParsedJson | null {
     if (sameStat(state.json, s)) return state.json.value;
     const text = readText(file);
-    if (text === undefined) return null;
+    if (text === undefined) {
+      state.json = undefined;
+      return null;
+    }
     let value: ParsedJson | null = null;
     try {
       const parsed = JSON.parse(text);
@@ -407,13 +426,29 @@ export class WorkflowScanner {
     return value;
   }
 
-  private loadJournal(state: RunState, file: string, s: FileStat): ParsedJournal | undefined {
-    if (sameStat(state.journal, s)) return state.journal.value;
-    const text = readText(file);
-    if (text === undefined) return undefined;
-    const value = parseJournal(text);
-    state.journal = { size: s.size, mtimeMs: s.mtimeMs, value };
-    return value;
+  private loadJournal(state: RunState, file: string, size: number): void {
+    const prev = state.journal && size >= state.journal.offset ? state.journal : undefined;
+    if (prev && (prev.offset === size || this.budgetLeft <= 0)) return;
+    const j: JournalLog = {
+      offset: prev?.offset ?? 0,
+      leftover: prev?.leftover,
+      phaseOrder: [...(prev?.phaseOrder ?? [])],
+      phaseAgents: new Map(Array.from(prev?.phaseAgents ?? [], ([phase, agents]) => [phase, new Set(agents)])),
+      startOrder: [...(prev?.startOrder ?? [])],
+      labels: new Map(prev?.labels),
+      results: new Set(prev?.results),
+      currentPhase: prev?.currentPhase,
+    };
+    this.readChunks(j, file, size, (chunk) => {
+      const data = j.leftover ? Buffer.concat([j.leftover, chunk]) : chunk;
+      let start = 0;
+      for (let nl = data.indexOf(NEWLINE); nl >= 0; nl = data.indexOf(NEWLINE, start)) {
+        parseJournalLine(j, data.subarray(start, nl));
+        start = nl + 1;
+      }
+      j.leftover = start < data.length ? Buffer.from(data.subarray(start)) : undefined;
+    });
+    state.journal = j;
   }
 
   private loadScript(state: RunState, jsonRoot: string, entries: string[], runId: string): ScriptMeta | undefined {
@@ -438,25 +473,39 @@ export class WorkflowScanner {
     return value;
   }
 
-  private readAgentLogs(state: RunState, c: Classified): void {
+  private readAgentLogs(state: RunState, c: Classified, now: number): void {
     if (c.status === 'running') {
       state.seenRunning = true;
       state.frozen = false;
     }
     if (!state.seenRunning || state.frozen) return;
-    const agents = (state.agents ??= new Map());
+    const previousAgents = state.agents;
+    const { stats } = this.agentFiles(c);
     let allAtEnd = true;
-    for (const [name, stat] of c.agentStats) {
-      let a = agents.get(name);
-      if (!a) {
-        a = { offset: 0, skipping: false, firstLineSeen: false, usage: new Map(), repos: new Map() };
-        agents.set(name, a);
+    for (const [name, stat] of stats) {
+      const prev = previousAgents?.get(name);
+      const offset = prev?.offset ?? 0;
+      if (stat.size === offset) continue;
+      if (stat.size > offset && this.budgetLeft <= 0) {
+        allAtEnd = false;
+        continue;
       }
+      if (state.agents === previousAgents) {
+        state.agents = new Map(previousAgents);
+        if (state.repos) state.repos = new Map(Array.from(state.repos, ([key, repo]) => [key, { ...repo }]));
+      }
+      const a: AgentLog = {
+        offset, skipping: false, firstLineSeen: false, ...prev,
+        usage: new Map(prev?.usage), repos: new Map(prev?.repos), editIds: new Set(prev?.editIds),
+      };
+      state.agents!.set(name, a);
       if (stat.size < a.offset) this.resetAgent(state, a);
-      if (stat.size > a.offset) this.readAgent(state, a, path.join(c.runDir, name), stat.size);
+      this.readChunks(a, path.join(c.runDir, name), stat.size, (chunk) => this.consume(state, a, chunk));
       if (a.offset < stat.size) allAtEnd = false;
     }
-    if (c.status !== 'running' && allAtEnd) state.frozen = true;
+    if (allAtEnd && (c.status === 'stopped' || (c.status === 'finished' && now >= c.jsonStat!.mtimeMs + FINISHED_SLACK_MS))) {
+      state.frozen = true;
+    }
   }
 
   private resetAgent(state: RunState, a: AgentLog): void {
@@ -485,10 +534,11 @@ export class WorkflowScanner {
     a.firstTs = undefined;
     a.usage.clear();
     a.repos.clear();
+    a.editIds.clear();
   }
 
-  private readAgent(state: RunState, a: AgentLog, file: string, size: number): void {
-    if (this.budgetLeft <= 0) return;
+  private readChunks(log: { offset: number }, file: string, size: number, consume: (chunk: Buffer) => void): void {
+    if (log.offset >= size || this.budgetLeft <= 0) return;
     let fd: number;
     try {
       fd = fs.openSync(file, 'r');
@@ -496,17 +546,20 @@ export class WorkflowScanner {
       return;
     }
     try {
-      while (a.offset < size && this.budgetLeft > 0) {
-        const len = Math.min(READ_CHUNK_BYTES, this.budgetLeft, size - a.offset);
+      while (log.offset < size && this.budgetLeft > 0) {
+        const len = Math.min(READ_CHUNK_BYTES, this.budgetLeft, size - log.offset);
         const buf = Buffer.allocUnsafe(len);
-        const n = fs.readSync(fd, buf, 0, len, a.offset);
+        let n: number;
+        try {
+          n = fs.readSync(fd, buf, 0, len, log.offset);
+        } catch {
+          break;
+        }
         if (n <= 0) break;
-        a.offset += n;
+        log.offset += n;
         this.budgetLeft -= n;
-        this.consume(state, a, buf.subarray(0, n));
+        consume(buf.subarray(0, n));
       }
-    } catch {
-      return;
     } finally {
       try {
         fs.closeSync(fd);
@@ -570,17 +623,20 @@ export class WorkflowScanner {
     if (!Array.isArray(m.content)) return;
     for (const item of m.content) {
       if (!item || item.type !== 'tool_use' || !EDIT_TOOLS.has(item.name) || !item.input || typeof item.input !== 'object') continue;
-      this.countEdit(state, a, item.input.file_path ?? item.input.notebook_path);
+      const id = typeof item.id === 'string' ? item.id : undefined;
+      if (id !== undefined && a.editIds.has(id)) continue;
+      const counted = this.countEdit(state, a, item.input.file_path ?? item.input.notebook_path);
+      if (counted && id !== undefined) a.editIds.add(id);
     }
   }
 
-  private countEdit(state: RunState, a: AgentLog, p: unknown): void {
-    if (typeof p !== 'string' || !path.isAbsolute(p)) return;
+  private countEdit(state: RunState, a: AgentLog, p: unknown): boolean {
+    if (typeof p !== 'string' || !path.isAbsolute(p)) return false;
     const resolved = path.resolve(p);
     const fileKey = caseKey(resolved);
-    if (this.skipKeys.some((base) => isUnder(base, fileKey))) return;
+    if (this.skipKeys.some((base) => isUnder(base, fileKey))) return false;
     const root = gitRoot(path.dirname(resolved), this.gitCache);
-    if (!root) return;
+    if (!root) return false;
     const key = caseKey(root);
     a.repos.set(key, (a.repos.get(key) ?? 0) + 1);
     const repos = (state.repos ??= new Map());
@@ -592,12 +648,13 @@ export class WorkflowScanner {
     t.count++;
     const best = state.bestRepo !== undefined ? repos.get(state.bestRepo) : undefined;
     if (!best || t.count > best.count) state.bestRepo = key;
+    return true;
   }
 
   private runningStartedAt(state: RunState, c: Classified): number | undefined {
     if (state.scriptMtimeMs !== undefined) return state.scriptMtimeMs;
     let meta: number | undefined;
-    for (const name of c.entries) {
+    for (const name of this.agentFiles(c).entries) {
       if (!name.startsWith('agent-') || !name.endsWith('.meta.json')) continue;
       const s = statFile(path.join(c.runDir, name));
       if (s && (meta === undefined || s.mtimeMs < meta)) meta = s.mtimeMs;
@@ -666,6 +723,7 @@ export class WorkflowScanner {
     const runningLabels = startOrder
       .filter((a) => !results.has(a))
       .map((a) => (journal?.labels.get(a) ?? '').slice(0, LABEL_MAX))
+      .filter(Boolean)
       .slice(-RUNNING_LABELS_MAX);
 
     const info: WorkflowInfo = {

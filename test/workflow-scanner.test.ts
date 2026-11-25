@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { WorkflowScanner, gitRoot, parseScriptMeta, readWorkflows } from '../src/channel/workflows.js';
+import { WorkflowBook } from '../src/hub/workflows.js';
 
 interface RunFixture {
   journal?: object[] | string;
@@ -109,6 +110,28 @@ test('parseScriptMeta reads name and phase titles', () => {
   assert.deepEqual(parseScriptMeta(`export const meta = {\n  name: 'a',\n  phases: [{ title: 'P1' }],\n};${tail}`), { name: 'a', phases: ['P1'] });
   assert.deepEqual(parseScriptMeta(`export const meta = {\r\n  name: 'a',\r\n  phases: [{ title: 'P1' }],\r\n}\r\nagent('x', { title: 'not a phase' })`), { name: 'a', phases: ['P1'] });
   assert.deepEqual(parseScriptMeta('export const meta = {\n  name: `tick`,\n  phases: [{ title: `B` }],\n}\n'), { name: 'tick', phases: ['B'] });
+});
+
+test('parseScriptMeta bounds quoted keys and phase titles to their containers', () => {
+  assert.deepEqual(parseScriptMeta(`export const meta = { "name": "q", "phases": [{ "title": "P1" }] }
+agent('x', { title: 'not a phase' })`), { name: 'q', phases: ['P1'] });
+  assert.deepEqual(parseScriptMeta("export const meta = /* { */ { description: { name: 'nested', title: 'skip' }, // }\n"
+    + "'name': `q }`, phases: [{ 'title': 'P1', detail: 'it\\'s }' }, /* ] } */ { title: 'P2' }] }"),
+  { name: 'q }', phases: ['P1', 'P2'] });
+  assert.deepEqual(parseScriptMeta(`export const meta = { name: 'partial', phases: [{ title: 'P1' }, { title: 'cut`),
+    { name: 'partial', phases: ['P1'] });
+});
+
+test('unlabelled agents still count without taking a running label slot', () => {
+  const sessionDir = makeSessionDir();
+  makeRun(sessionDir, 'wf_labels-1', { journal: [
+    { type: 'started', agentId: 'a', phase: 'P1' },
+    { type: 'started', agentId: 'b', label: 'b', phase: 'P1' },
+  ] });
+  const [w] = newScanner().scan(sessionDir)!;
+  assert.equal(w.agentsStarted, 2);
+  assert.deepEqual(w.phases, [{ title: 'P1', started: 2, finished: 0 }]);
+  assert.deepEqual(w.runningLabels, ['b']);
 });
 
 test('a running run counts agents per phase and lists running labels', () => {
@@ -255,18 +278,38 @@ test('runs that are not returned are classified by stat only', () => {
   const sessionDir = makeSessionDir();
   const T = wholeSecond();
   makeManyRuns(sessionDir, T);
+  makeRun(sessionDir, 'wf_f-13', { agentLogs: { a1: '{}\n' } });
+  makeRun(sessionDir, 'wf_r-0', { agentLogs: { a1: assistantLine('m1', usage(1)) } });
   const scanner = newScanner(() => T);
+  scanner.scan(sessionDir);
+  makeRun(sessionDir, 'wf_r-0', { json: { status: 'completed' }, jsonMtime: T - 5000, journalMtime: T - 5000, journal: [{ type: 'launched' }] });
+  scanner.scan(sessionDir);
   const spy = spyOpens();
+  const listed: string[] = [];
+  const stats: string[] = [];
+  const readdir = fs.readdirSync;
+  const stat = fs.statSync;
+  fs.readdirSync = ((p: string, ...args: []) => {
+    listed.push(String(p));
+    return readdir(p, ...args);
+  }) as typeof fs.readdirSync;
+  fs.statSync = ((p: string, ...args: []) => {
+    stats.push(String(p));
+    return stat(p, ...args);
+  }) as typeof fs.statSync;
   try {
-    scanner.scan(sessionDir);
-    const hidden = spy.paths.filter((p) => /wf_f-(6|7|13)/.test(p));
-    assert.deepEqual(hidden, []);
-    assert.ok(spy.paths.length > 0);
-    spy.paths.length = 0;
-    scanner.scan(sessionDir);
+    const runs = ['wf_f-5', 'wf_f-6', 'wf_f-7', 'wf_f-13', 'wf_r-0'];
+    const list = scanner.scan(sessionDir)!;
+    assert.equal(list.find((w) => w.runId === 'wf_r-0')?.outputTokens, 1);
     assert.deepEqual(spy.paths, []);
+    for (const id of runs) {
+      assert.ok(!listed.some((p) => p.endsWith(id)), id);
+      assert.deepEqual(stats.filter((p) => p.includes(id)).map((p) => path.basename(p)).sort(), ['journal.jsonl', `${id}.json`], id);
+    }
   } finally {
     spy.restore();
+    fs.readdirSync = readdir;
+    fs.statSync = stat;
   }
 });
 
@@ -310,7 +353,7 @@ test('odd files degrade to blank values', () => {
   const sessionDir = makeSessionDir();
   const t = wholeSecond();
   makeRun(sessionDir, 'wf_a-1', {
-    journal: 'not json\n' + JSON.stringify({ type: 'started', agentId: 'a1', label: 'x', phase: 'P1' }) + '\n' + JSON.stringify({ type: 'result', agentId: 'a1' }),
+    journal: 'not json\n' + JSON.stringify({ type: 'started', agentId: 'a1', label: 'x', phase: 'P1' }) + '\n' + JSON.stringify({ type: 'result', agentId: 'a1' }) + '\n',
     journalMtime: t - 1000,
     json: '{',
     jsonMtime: t,
@@ -358,7 +401,7 @@ function scannerWith(o: Partial<{ configDir: string; tmpDir: string; readBudgetB
   });
 }
 
-function spyAgentReads(): { opened: string[]; bytes: () => number; reset: () => void; restore: () => void } {
+function spyAgentReads(match = /agent-[^\\/]*\.jsonl$/): { opened: string[]; bytes: () => number; reset: () => void; restore: () => void } {
   const opened: string[] = [];
   const fds = new Map<number, string>();
   let bytes = 0;
@@ -367,7 +410,8 @@ function spyAgentReads(): { opened: string[]; bytes: () => number; reset: () => 
   (fs as any).openSync = (p: any, ...rest: any[]) => {
     const fd = (origOpen as any)(p, ...rest);
     const s = String(p);
-    if (/agent-[^\\/]*\.jsonl$/.test(s)) {
+    fds.delete(fd);
+    if (match.test(s)) {
       opened.push(s);
       fds.set(fd, s);
     }
@@ -503,7 +547,8 @@ test('the remaining log is read once when a watched run ends, then frozen until 
   const sessionDir = makeSessionDir();
   const J = wholeSecond();
   makeRun(sessionDir, 'wf_frz-1', { journal: [{ type: 'launched' }], agentLogs: { a1: assistantLine('m1', usage(1)) } });
-  const scanner = newScanner(() => J);
+  let now = J;
+  const scanner = newScanner(() => now);
   const first = scanner.scan(sessionDir)[0];
   assert.equal(first.status, 'running');
   assert.equal(first.outputTokens, 1);
@@ -516,6 +561,9 @@ test('the remaining log is read once when a watched run ends, then frozen until 
   const ended = scanner.scan(sessionDir)[0];
   assert.equal(ended.status, 'completed');
   assert.equal(ended.outputTokens, 21);
+
+  now = J + 2000;
+  assert.equal(scanner.scan(sessionDir)![0].outputTokens, 21);
 
   fs.appendFileSync(a1, assistantLine('m3', usage(300)));
   setMtime(a1, J + 150);
@@ -544,6 +592,174 @@ test('a shrunk agent log is read again from the start', () => {
   assert.equal(scanner.scan(sessionDir)[0].outputTokens, 10);
   fs.writeFileSync(agentFile(sessionDir, 'wf_shr-1', 'a1'), assistantLine('m2', usage(3)));
   assert.equal(scanner.scan(sessionDir)[0].outputTokens, 3);
+});
+
+test('a finished run reads the final flush before freezing', () => {
+  const dir = makeSessionDir();
+  const J = wholeSecond();
+  let now = J;
+  const id = 'wf_flush-1';
+  makeRun(dir, id, { journal: [{ type: 'launched' }], journalMtime: J - 1000, agentLogs: { a: assistantLine('m1', usage(1)) } });
+  const scanner = newScanner(() => now);
+  assert.equal(scanner.scan(dir)![0].outputTokens, 1);
+  makeRun(dir, id, { json: { status: 'completed' }, jsonMtime: J });
+  now = J + 100;
+  assert.equal(scanner.scan(dir)![0].status, 'completed');
+  const log = agentFile(dir, id, 'a');
+  fs.appendFileSync(log, assistantLine('m2', usage(2)));
+  setMtime(log, J + 150);
+  now = J + 2500;
+  assert.equal(scanner.scan(dir)![0].outputTokens, 3);
+  fs.appendFileSync(log, assistantLine('m3', usage(3)));
+  const spy = spyAgentReads();
+  try {
+    assert.equal(scanner.scan(dir)![0].outputTokens, 3);
+    assert.deepEqual(spy.opened, []);
+  } finally {
+    spy.restore();
+  }
+});
+
+test('a new edit detects a repository initialized between scans', () => {
+  const dir = makeSessionDir();
+  const repo = path.join(makeSessionDir(), 'new-repo');
+  const edit = toolUse('Edit', { file_path: path.join(repo, 'a.ts') });
+  const id = 'wf_init-1';
+  makeRun(dir, id, { journal: [{ type: 'launched' }], agentLogs: { a: assistantLine('m1', usage(1), [edit]) } });
+  const scanner = newScanner();
+  assert.equal(scanner.scan(dir)![0].targetRepo, undefined);
+  fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+  fs.appendFileSync(agentFile(dir, id, 'a'), assistantLine('m2', usage(1), [edit]));
+  assert.equal(scanner.scan(dir)![0].targetRepo, repo);
+});
+
+test('repeated tool ids count once and become eligible again after a log shrinks', () => {
+  const dir = makeSessionDir();
+  const repoA = path.join(makeSessionDir(), 'a');
+  const repoB = path.join(makeSessionDir(), 'b');
+  for (const repo of [repoA, repoB]) fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+  const edit = (id: string, repo: string) => ({ ...toolUse('Edit', { file_path: path.join(repo, 'a.ts') }), id });
+  const a = edit('t1', repoA);
+  const id = 'wf_edits-1';
+  makeRun(dir, id, { journal: [{ type: 'launched' }], agentLogs: { a: [
+    assistantLine('m1', usage(1), [a]),
+    assistantLine('m2', usage(1), [a]),
+    assistantLine('m3', usage(1), [a, edit('t2', repoB), edit('t3', repoB)]),
+  ].join('') } });
+  const scanner = newScanner();
+  assert.equal(scanner.scan(dir)![0].targetRepo, repoB);
+  fs.writeFileSync(agentFile(dir, id, 'a'), assistantLine('m4', usage(1), [a]));
+  assert.equal(scanner.scan(dir)![0].targetRepo, repoA);
+});
+
+test('an unavailable root listing preserves tokens and the completion transition', () => {
+  const dir = makeSessionDir();
+  const J = wholeSecond();
+  const id = 'wf_retry-1';
+  const roots = [path.join(dir, 'subagents', 'workflows'), path.join(dir, 'workflows')];
+  const log = agentFile(dir, id, 'a');
+  makeRun(dir, id, { journal: [{ type: 'launched' }], journalMtime: J - 1000, agentLogs: { a: assistantLine('m1', usage(7)) } });
+  const scanner = newScanner(() => J);
+  const book = new WorkflowBook();
+  const report = () => {
+    const list = scanner.scan(dir);
+    return list && book.report('s1', 'app', list, J);
+  };
+  assert.deepEqual(report(), []);
+  assert.equal(book.all(J)[0].outputTokens, 7);
+  const readdir = fs.readdirSync;
+  for (const root of roots) {
+    fs.readdirSync = ((p: string, ...args: []) => {
+      if (p === root) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+      return readdir(p, ...args);
+    }) as typeof fs.readdirSync;
+    try {
+      assert.equal(report(), undefined);
+    } finally {
+      fs.readdirSync = readdir;
+    }
+  }
+  makeRun(dir, id, { json: { status: 'completed' }, jsonMtime: J });
+  const spy = spyAgentReads();
+  try {
+    assert.deepEqual(report()?.map((event) => event.kind), ['completed']);
+    assert.equal(book.all(J)[0].outputTokens, 7);
+    assert.ok(!spy.opened.includes(log));
+    assert.deepEqual(report(), []);
+  } finally {
+    spy.restore();
+  }
+});
+
+test('an internal scan error leaves prior journal and agent offsets intact', () => {
+  const dir = makeSessionDir();
+  const id = 'wf_rollback-1';
+  makeRun(dir, id, {
+    journal: [{ type: 'started', agentId: 'a', label: 'a' }],
+    agentLogs: { a: assistantLine('m1', usage(7)) },
+  });
+  const scanner = newScanner();
+  assert.equal(scanner.scan(dir)![0].outputTokens, 7);
+  const journal = path.join(dir, 'subagents', 'workflows', id, 'journal.jsonl');
+  const result = JSON.stringify({ type: 'result', agentId: 'a' }) + '\n';
+  fs.appendFileSync(journal, result);
+  const extra = assistantLine('m2', usage(2));
+  fs.appendFileSync(agentFile(dir, id, 'a'), extra);
+
+  const internal = scanner as unknown as { addAgentFacts: (...args: unknown[]) => void };
+  const addAgentFacts = internal.addAgentFacts;
+  internal.addAgentFacts = () => { throw new Error('internal error'); };
+  try {
+    assert.equal(scanner.scan(dir), undefined);
+  } finally {
+    internal.addAgentFacts = addAgentFacts;
+  }
+  const spy = spyAgentReads(/\.jsonl$/);
+  try {
+    const [w] = scanner.scan(dir)!;
+    assert.equal(w.outputTokens, 9);
+    assert.equal(w.agentsFinished, 1);
+    assert.deepEqual(spy.opened.map((file) => path.basename(file)), ['journal.jsonl', 'agent-a.jsonl']);
+    assert.equal(spy.bytes(), Buffer.byteLength(result) + Buffer.byteLength(extra));
+  } finally {
+    spy.restore();
+  }
+});
+
+test('a journal shares the read budget, reads only appended bytes and resets on shrink', () => {
+  const dir = makeSessionDir();
+  const id = 'wf_journal-1';
+  const line = (agentId: string) => JSON.stringify({ type: 'started', agentId, label: agentId, phase: 'P1' }) + '\n';
+  const initial = line('a') + (JSON.stringify({ type: 'result', agentId: 'a', result: 'x'.repeat(1000) }) + '\n').repeat(160);
+  makeRun(dir, id, { journal: initial, agentLogs: { a: assistantLine('m1', usage(7)) } });
+  const journal = path.join(dir, 'subagents', 'workflows', id, 'journal.jsonl');
+  const budget = 128 * 1024;
+  const scanner = scannerWith({ readBudgetBytes: budget });
+  const spy = spyAgentReads(/journal\.jsonl$/);
+  try {
+    const first = scanner.scan(dir)![0];
+    assert.equal(spy.bytes(), budget);
+    assert.equal(first.agentsStarted, 1);
+    assert.equal(first.outputTokens, undefined);
+    assert.equal(scanner.scan(dir)![0].outputTokens, 7);
+    assert.equal(spy.bytes(), Buffer.byteLength(initial));
+    spy.reset();
+    const append = line('b').slice(0, -1);
+    fs.appendFileSync(journal, append);
+    assert.equal(scanner.scan(dir)![0].agentsStarted, 1);
+    assert.equal(spy.bytes(), Buffer.byteLength(append));
+    spy.reset();
+    fs.appendFileSync(journal, '\n');
+    const grown = scanner.scan(dir)![0];
+    assert.equal(spy.bytes(), 1);
+    assert.deepEqual(grown.phases, [{ title: 'P1', started: 2, finished: 1 }]);
+    fs.writeFileSync(journal, line('c'));
+    const shrunk = scanner.scan(dir)![0];
+    assert.deepEqual(shrunk.phases, [{ title: 'P1', started: 1, finished: 0 }]);
+    assert.deepEqual(shrunk.runningLabels, ['c']);
+  } finally {
+    spy.restore();
+  }
 });
 
 test('target repo groups by git root, case-insensitively on Windows', () => {

@@ -2,7 +2,8 @@
 import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatWorkflowList, workflowsCommand } from '../src/workflows-cli.js';
+import { formatWorkflowList, resolveWorkflowsHub, workflowsCommand } from '../src/workflows-cli.js';
+import { DEFAULT_HUB_HOST, DEFAULT_HUB_PORT } from '../src/shared/constants.js';
 import type { HubWorkflow } from '../src/shared/workflows.js';
 
 const NOW = new Date(2026, 10, 25, 13, 0).getTime();
@@ -85,6 +86,35 @@ test('text output without a token sends no Authorization header', async () => {
   assert.equal(await workflowsCommand([], { fetch: f.fn, baseUrl: BASE, out: c.o, err: c.e }), 0);
   assert.deepEqual(c.out, ['No workflows.']);
   assert.equal((f.calls[0].init?.headers as Record<string, string> | undefined)?.Authorization, undefined);
+});
+
+test('a 200 with an unexpected body is an error', async () => {
+  for (const body of ['<html>', '{}', 'null']) {
+    const c = io();
+    const fetchBody: typeof fetch = async () => new Response(body, { status: 200 });
+    assert.equal(await workflowsCommand([], { fetch: fetchBody, baseUrl: BASE, out: c.o, err: c.e }), 1, body);
+    assert.deepEqual(c.err, ['Hub answered 200 with an unexpected body.']);
+    assert.deepEqual(c.out, []);
+  }
+});
+
+test('workflow hub target prefers environment, then config, then defaults', () => {
+  const config = { host: '127.0.0.2', port: 7981, token: 'config-token' };
+  assert.deepEqual(resolveWorkflowsHub(config, {
+    CLAUDE_ALARM_HUB_HOST: '::1', CLAUDE_ALARM_HUB_PORT: '7982', CLAUDE_ALARM_HUB_TOKEN: 'env-token',
+  }), { baseUrl: 'http://[::1]:7982', token: 'env-token', tokenFromEnv: true });
+  assert.deepEqual(resolveWorkflowsHub(config, {}), {
+    baseUrl: 'http://127.0.0.2:7981', token: 'config-token', tokenFromEnv: false,
+  });
+  assert.deepEqual(resolveWorkflowsHub({}, {}), {
+    baseUrl: `http://${DEFAULT_HUB_HOST}:${DEFAULT_HUB_PORT}`, token: undefined, tokenFromEnv: false,
+  });
+});
+
+test('a rejected environment token is attributed to its variable', async () => {
+  const c = io();
+  assert.equal(await workflowsCommand([], { fetch: fakeFetch({ status: 401 }).fn, baseUrl: BASE, tokenFromEnv: true, out: c.o, err: c.e }), 1);
+  assert.deepEqual(c.err, ['The hub rejected the token in CLAUDE_ALARM_HUB_TOKEN.']);
 });
 
 test('a hub that is not running is reported, exit 1', async () => {

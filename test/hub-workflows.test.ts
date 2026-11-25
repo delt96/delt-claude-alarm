@@ -91,14 +91,79 @@ test('hub relays workflows, announces the end and serves /api/workflows', async 
 
     b.send(JSON.stringify({ type: 'workflows', sessionId: 'b', workflows: [wf({ runId: 'wf_d-4', name: 'third' })] }));
     await settle();
+    const beforeDelete = dash.length;
     const del = await fetch(`http://127.0.0.1:${PORT}/api/sessions/b`, { method: 'DELETE', headers: { Authorization: 'Bearer t' } });
     assert.equal(del.status, 200);
     await settle();
     assert.equal(notifications(dash).pop().title, 'Workflow stopped: third');
     assert.equal(lastList(dash).find((w: any) => w.runId === 'wf_d-4')?.status, 'stopped');
+    const deleted = dash.slice(beforeDelete);
+    const disconnectedAt = deleted.findIndex((m) => m.type === 'session_disconnected' && m.sessionId === 'b');
+    const stoppedAt = deleted.findIndex((m) => m.type === 'notification' && m.title === 'Workflow stopped: third');
+    assert.ok(disconnectedAt >= 0 && stoppedAt > disconnectedAt);
+    const beforeMissing = dash.length;
+    const missing = await fetch(`http://127.0.0.1:${PORT}/api/sessions/missing`, { method: 'DELETE', headers: { Authorization: 'Bearer t' } });
+    assert.equal(missing.status, 404);
+    await settle();
+    assert.ok(!dash.slice(beforeMissing).some((m) => m.type === 'workflows_list'));
 
     b.close();
     d.close();
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('the hub applies only complete, valid workflow snapshots from the owning socket', async () => {
+  const hub = new HubServer({ hub: { host: '127.0.0.1', port: PORT, token: 't' } } as any);
+  await hub.start();
+  const calls: any[][] = [];
+  (hub as any).notifier.notifyWithSession = async (...args: any[]) => { calls.push(args); };
+  try {
+    const inbox: any[] = [];
+    const dashboard = await connect('/ws/dashboard', inbox);
+    let channel = await connect('/ws/channel', []);
+    const register = () => channel.send(JSON.stringify({ type: 'register', session: { id: 'a', name: 'a', status: 'idle', connectedAt: 0, lastActivity: 0, cwd: '/w/a', channelEnabled: true } }));
+    register();
+    const send = (snapshot: number, index: number, count: number, workflows: ReturnType<typeof wf>[]) => {
+      channel.send(JSON.stringify({ type: 'workflows', sessionId: 'a', workflows, part: { snapshot, index, count } }));
+    };
+    const rows = Array.from({ length: 51 }, (_, i) => wf({ runId: `wf_run-${i}` }));
+    send(1, 0, 2, rows.slice(0, 50));
+    await settle();
+    assert.deepEqual(lastList(inbox), []);
+    send(1, 1, 2, rows.slice(50));
+    await settle();
+    assert.equal(lastList(inbox).length, 51);
+
+    const done = wf({ runId: 'wf_run-1', status: 'completed', finishedAt: Date.now() });
+    const next = [done, ...rows.slice(2), wf({ runId: 'wf_new-1' })];
+    send(2, 0, 2, next.slice(0, 50));
+    send(2, 1, 21, next.slice(50));
+    await settle();
+    assert.ok(lastList(inbox).some((w: any) => w.runId === 'wf_run-0'));
+    assert.equal(notifications(inbox).length, 0);
+    send(3, 0, 2, next.slice(0, 50));
+    send(2, 1, 2, next.slice(50));
+    await settle();
+    assert.ok(lastList(inbox).some((w: any) => w.runId === 'wf_run-0'));
+    send(3, 1, 2, next.slice(50));
+    await settle();
+    assert.equal(lastList(inbox).length, 51);
+    assert.ok(!lastList(inbox).some((w: any) => w.runId === 'wf_run-0'));
+    assert.equal(calls.length, 1);
+
+    send(4, 0, 2, rows.slice(0, 50));
+    channel.close();
+    await settle();
+    channel = await connect('/ws/channel', []);
+    register();
+    send(4, 1, 2, rows.slice(50));
+    await settle();
+    assert.ok(!lastList(inbox).some((w: any) => w.status === 'running'));
+    assert.ok(!lastList(inbox).some((w: any) => w.runId === 'wf_run-0'));
+    channel.close();
+    dashboard.close();
   } finally {
     await hub.stop();
   }

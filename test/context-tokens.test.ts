@@ -122,3 +122,22 @@ test('sessionDir finds the session folder by slug, then anywhere under projects'
   assert.equal(sessionDir(dir, 'C:\\w\\app', 'sid-file'), undefined);
   assert.equal(sessionDir(path.join(dir, 'missing'), 'C:\\w\\app', 'sid-a'), undefined);
 });
+
+test('sessionDir skips the project walk when the direct transcript has no session folder', () => {
+  const dir = configDir();
+  const projects = path.join(dir, 'projects');
+  writeTranscript(dir, 'C--w-app', 'sid-a', []);
+  fs.mkdirSync(path.join(projects, 'C--other', 'sid-a'), { recursive: true });
+  let walked = false;
+  const readdir = fs.readdirSync;
+  fs.readdirSync = ((p: string, ...args: []) => {
+    if (p === projects) walked = true;
+    return readdir(p, ...args);
+  }) as typeof fs.readdirSync;
+  try {
+    assert.equal(sessionDir(dir, 'C:\\w\\app', 'sid-a'), undefined);
+    assert.equal(walked, false);
+  } finally {
+    fs.readdirSync = readdir;
+  }
+});

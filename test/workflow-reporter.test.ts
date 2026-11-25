@@ -51,3 +51,16 @@ test('reset sends the same list again after a hub reconnect', () => {
   r.refresh();
   assert.equal(sent.length, 2);
 });
+
+test('a 51-run snapshot sends two consecutive parts only once', () => {
+  const { sent, hub } = fakeHub(['workflows']);
+  const workflows = Array.from({ length: 51 }, (_, i) => ({ ...w1, runId: `wf_run-${i}` }));
+  const r = new WorkflowReporter(hub, 's1', () => workflows);
+  r.refresh();
+  r.refresh();
+  assert.deepEqual(sent.map((m) => m.workflows.length), [50, 1]);
+  assert.deepEqual(sent.map((m) => m.part.index), [0, 1]);
+  assert.deepEqual(sent.map((m) => m.part.count), [2, 2]);
+  assert.equal(sent[0].part.snapshot, sent[1].part.snapshot);
+  assert.deepEqual(sent.flatMap((m) => m.workflows), workflows);
+});

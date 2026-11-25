@@ -1,8 +1,7 @@
 import type { NotifyLevel } from '../shared/types.js';
-import { formatDuration, formatTokenCount } from '../shared/workflows.js';
+import { formatDuration, formatTokenCount, MAX_WORKFLOW_PARTS, WORKFLOWS_PER_MESSAGE } from '../shared/workflows.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowPhase, WorkflowStatus } from '../shared/workflows.js';
 
-const MAX_WORKFLOWS = 50;
 const MAX_PHASES = 30;
 const MAX_LABELS = 5;
 const KEEP_FINISHED_MS = 12 * 60 * 60 * 1000;
@@ -65,13 +64,43 @@ export function readWorkflowReport(raw: unknown): WorkflowInfo[] {
   const seen = new Set<string>();
   const out: WorkflowInfo[] = [];
   for (const item of raw) {
-    if (out.length >= MAX_WORKFLOWS) break;
+    if (out.length >= WORKFLOWS_PER_MESSAGE) break;
     const w = readWorkflow(item);
     if (!w || seen.has(w.runId)) continue;
     seen.add(w.runId);
     out.push(w);
   }
   return out;
+}
+
+export class WorkflowSnapshots {
+  private latest = -1;
+  private pending?: { count: number; next: number; workflows: WorkflowInfo[] };
+
+  receive(rawWorkflows: unknown, part: unknown): WorkflowInfo[] | undefined {
+    if (part === undefined) {
+      this.pending = undefined;
+      return readWorkflowReport(rawWorkflows);
+    }
+    if (!part || typeof part !== 'object') return undefined;
+    const { snapshot, index, count } = part as Record<string, unknown>;
+    if (!isCount(snapshot) || !isCount(index) || !isCount(count) || count < 2 || count > MAX_WORKFLOW_PARTS || index >= count) {
+      return undefined;
+    }
+    if (!Array.isArray(rawWorkflows) || rawWorkflows.length > WORKFLOWS_PER_MESSAGE) return undefined;
+    if (snapshot < this.latest) return undefined;
+    if (snapshot > this.latest) {
+      this.latest = snapshot;
+      this.pending = index === 0 ? { count, next: 0, workflows: [] } : undefined;
+    }
+    const pending = this.pending;
+    if (!pending || pending.count !== count || pending.next !== index) return undefined;
+    pending.workflows.push(...readWorkflowReport(rawWorkflows));
+    pending.next++;
+    if (pending.next < count) return undefined;
+    this.pending = undefined;
+    return pending.workflows;
+  }
 }
 
 function joinParts(parts: string[]): string {
@@ -98,7 +127,7 @@ export function workflowNotice(event: WorkflowEvent): { title: string; message: 
       };
     }
     case 'failed': {
-      const firstLine = w.error?.split('\n')[0] ?? '';
+      const firstLine = w.error?.split(/\r?\n/)[0] ?? '';
       const head = joinParts([`${w.agentsStarted} agents`, duration]);
       return {
         title: `Workflow failed: ${w.name}`,
@@ -131,31 +160,53 @@ interface Entry {
 
 export class WorkflowBook {
   private entries = new Map<string, Entry>();
+  private disconnected = new Set<string>();
+  private announced = new Map<string, { sessionId: string; at: number }>();
 
-  report(sessionId: string, session: string, workflows: WorkflowInfo[], _now: number): WorkflowEvent[] {
+  report(sessionId: string, session: string, workflows: WorkflowInfo[], now: number): WorkflowEvent[] {
+    this.disconnected.delete(sessionId);
     const events: WorkflowEvent[] = [];
     const reported = new Set<string>();
     for (const info of workflows) {
-      reported.add(info.runId);
-      const prev = this.entries.get(info.runId);
+      const key = JSON.stringify([sessionId, info.runId]);
+      if (reported.has(key)) continue;
+      reported.add(key);
+      const prev = this.entries.get(key) ?? this.takeOver(info.runId);
       const workflow: HubWorkflow = { ...info, sessionId, session };
       const everRunning = (prev?.everRunning ?? false) || info.status === 'running';
-      this.entries.set(info.runId, { workflow, everRunning });
+      this.entries.set(key, { workflow, everRunning });
       if (
         prev?.everRunning
         && (prev.workflow.status === 'running' || prev.workflow.status === 'stopped')
         && (info.status === 'completed' || info.status === 'failed' || info.status === 'killed')
       ) {
-        events.push({ kind: info.status, workflow: { ...workflow } });
+        const end = JSON.stringify([info.runId, info.status, info.finishedAt]);
+        const announced = this.announced.get(end);
+        if (!announced || announced.sessionId === sessionId || announced.at < now - KEEP_FINISHED_MS) {
+          this.announced.set(end, { sessionId, at: now });
+          events.push({ kind: info.status, workflow: { ...workflow } });
+        }
       }
     }
-    for (const [runId, entry] of this.entries) {
-      if (entry.workflow.sessionId === sessionId && !reported.has(runId)) this.entries.delete(runId);
+    for (const [key, entry] of this.entries) {
+      if (entry.workflow.sessionId === sessionId && !reported.has(key)) this.entries.delete(key);
     }
     return events;
   }
 
+  private takeOver(runId: string): Entry | undefined {
+    for (const owner of this.disconnected) {
+      const key = JSON.stringify([owner, runId]);
+      const entry = this.entries.get(key);
+      if (!entry) continue;
+      this.entries.delete(key);
+      return entry;
+    }
+    return undefined;
+  }
+
   disconnect(sessionId: string, now: number): WorkflowEvent[] {
+    this.disconnected.add(sessionId);
     const events: WorkflowEvent[] = [];
     for (const entry of this.entries.values()) {
       if (entry.workflow.sessionId !== sessionId || entry.workflow.status !== 'running') continue;
@@ -168,12 +219,19 @@ export class WorkflowBook {
   all(now: number): HubWorkflow[] {
     const running: HubWorkflow[] = [];
     const finished: HubWorkflow[] = [];
-    for (const [runId, entry] of this.entries) {
+    const owners = new Set<string>();
+    for (const [key, entry] of this.entries) {
       const w = entry.workflow;
+      if (w.status !== 'running' && (w.finishedAt ?? 0) < now - KEEP_FINISHED_MS) {
+        this.entries.delete(key);
+        continue;
+      }
+      owners.add(w.sessionId);
       if (w.status === 'running') running.push({ ...w });
-      else if ((w.finishedAt ?? 0) < now - KEEP_FINISHED_MS) this.entries.delete(runId);
       else finished.push({ ...w });
     }
+    for (const owner of this.disconnected) if (!owners.has(owner)) this.disconnected.delete(owner);
+    for (const [end, notice] of this.announced) if (notice.at < now - KEEP_FINISHED_MS) this.announced.delete(end);
     running.sort((x, y) => (y.startedAt ?? 0) - (x.startedAt ?? 0) || (x.runId < y.runId ? -1 : x.runId > y.runId ? 1 : 0));
     finished.sort((x, y) => (y.finishedAt ?? 0) - (x.finishedAt ?? 0));
     return [...running, ...finished.slice(0, MAX_FINISHED)];

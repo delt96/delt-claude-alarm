@@ -1,6 +1,16 @@
 import { formatDuration, formatTokenCount, type HubWorkflow } from './shared/workflows.js';
+import { DEFAULT_HUB_HOST, DEFAULT_HUB_PORT } from './shared/constants.js';
+import { hubUrlHost } from './shared/hub-url.js';
+import type { AppConfig } from './shared/types.js';
 
 const USAGE = 'Usage: claude-alarm workflows [--json]';
+
+export function resolveWorkflowsHub(config: Partial<AppConfig['hub']>, env: NodeJS.ProcessEnv = process.env) {
+  const host = hubUrlHost(env.CLAUDE_ALARM_HUB_HOST ?? config.host ?? DEFAULT_HUB_HOST);
+  const port = env.CLAUDE_ALARM_HUB_PORT ? parseInt(env.CLAUDE_ALARM_HUB_PORT, 10) : config.port ?? DEFAULT_HUB_PORT;
+  const token = env.CLAUDE_ALARM_HUB_TOKEN ?? config.token;
+  return { baseUrl: `http://${host}:${port}`, token, tokenFromEnv: env.CLAUDE_ALARM_HUB_TOKEN !== undefined };
+}
 
 function joinParts(parts: (string | undefined)[]): string {
   return parts.filter((p): p is string => typeof p === 'string' && p !== '').join(' · ');
@@ -65,7 +75,7 @@ export function formatWorkflowList(workflows: HubWorkflow[], now: number): strin
 
 export async function workflowsCommand(
   argv: string[],
-  deps: { fetch: typeof fetch; baseUrl: string; token?: string; out: (s: string) => void; err: (s: string) => void },
+  deps: { fetch: typeof fetch; baseUrl: string; token?: string; tokenFromEnv?: boolean; out: (s: string) => void; err: (s: string) => void },
 ): Promise<number> {
   const json = argv.length === 1 && argv[0] === '--json';
   if (argv.length > 1 || (argv.length === 1 && !json)) {
@@ -83,7 +93,8 @@ export async function workflowsCommand(
     return 1;
   }
   if (res.status === 401) {
-    deps.err('The hub rejected the token in ~/.claude-alarm/config.json (claude-alarm token).');
+    const source = deps.tokenFromEnv ? 'CLAUDE_ALARM_HUB_TOKEN' : '~/.claude-alarm/config.json (claude-alarm token)';
+    deps.err(`The hub rejected the token in ${source}.`);
     return 1;
   }
   if (!res.ok) {
@@ -91,8 +102,12 @@ export async function workflowsCommand(
     return 1;
   }
 
-  const body = await res.json().catch(() => ({})) as { workflows?: unknown };
-  const workflows = Array.isArray(body.workflows) ? body.workflows as HubWorkflow[] : [];
+  const body = await res.json().catch(() => undefined) as { workflows?: unknown } | undefined;
+  if (!Array.isArray(body?.workflows)) {
+    deps.err(`Hub answered ${res.status} with an unexpected body.`);
+    return 1;
+  }
+  const workflows = body.workflows as HubWorkflow[];
   deps.out(json ? JSON.stringify({ workflows }, null, 2) : formatWorkflowList(workflows, Date.now()));
   return 0;
 }

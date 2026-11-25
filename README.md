@@ -78,7 +78,7 @@ A Usage card above the notifications shows how much of the 5-hour and weekly lim
 
 ### Workflows
 
-A Workflows card under Usage lists the Claude Code workflows (multi-agent runs started with the Workflow tool) of connected sessions: running ones first with their current phase, finished/started agents, time so far, the agents running now and output tokens, then the ones that finished in the last 12 hours. A session card shows a `⚙` chip while one of its workflows runs. When a run completes or fails you get a notification like any other (desktop, webhooks, Telegram); a run you stopped, or one cut off because its session disconnected, shows only on the dashboard.
+A Workflows card under Usage lists the Claude Code workflows (multi-agent runs started with the Workflow tool) of connected sessions: running ones first with their current phase, finished/started agents, time so far, the agents running now and output tokens, then the ones that finished in the last 12 hours. A session card shows a `⚙` chip while one of its workflows runs. When a run completes or fails you get a notification like any other (desktop, webhooks, Telegram). A notice requires a 30-second scan to see the run running, so short runs or runs that end during a hub or channel restart may appear under finished runs without a notice. A run you stopped, or one cut off because its session disconnected, shows only on the dashboard.
 
 - The session must run the claude-alarm MCP server (the channel server reads the run's files under `~/.claude/projects` every 30 seconds); the hub must be this version or newer.
 - `claude-alarm workflows` prints the same list in the terminal (`--json` for the hub's raw list).

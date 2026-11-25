@@ -6,6 +6,19 @@ import vm from 'node:vm';
 
 const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
 
+test('the phone layout keeps the workflow panel visible and truncates long rows', () => {
+  const phone = html.indexOf('@media (max-width: 768px)');
+  assert.ok(phone >= 0);
+  assert.doesNotMatch(html.slice(phone), /\.workflows-panel\s*\{[^}]*display:\s*none/);
+  assert.match(html, /\.workflows-panel\[hidden\] \{ display: none; \}/);
+  for (const selector of ['wf-name', 'wf-session', 'wf-labels', 'wf-done']) {
+    const rule = html.match(new RegExp(`\\.${selector}\\s*\\{([^}]*)\\}`))?.[1] ?? '';
+    assert.match(rule, /overflow: hidden;/);
+    assert.match(rule, /text-overflow: ellipsis;/);
+    assert.match(rule, /white-space: nowrap;/);
+  }
+});
+
 function load(opts: { sessions?: Record<string, any>; workflows?: any[]; noWorkflowState?: boolean } = {}) {
   const start = html.indexOf('  function formatTokens(n) {');
   const end = html.indexOf('  function bindSessionCards(el) {');

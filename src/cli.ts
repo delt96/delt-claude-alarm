@@ -19,7 +19,7 @@ import { adapterStatus, legacyNote, stopAdapter, type ControlDeps } from './code
 import { installStatusLine, uninstallStatusLine } from './statusline/install.js';
 import { installMod, isNpxPath, uninstallMod } from './mod/install.js';
 import { claudeConfigDir } from './channel/peer-name.js';
-import { workflowsCommand } from './workflows-cli.js';
+import { resolveWorkflowsHub, workflowsCommand } from './workflows-cli.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -632,12 +632,9 @@ async function main() {
 
   if (cmd === 'workflows') {
     const config = loadConfig();
-    const host = config.hub.host ?? DEFAULT_HUB_HOST;
-    const port = config.hub.port ?? DEFAULT_HUB_PORT;
     process.exitCode = await workflowsCommand(args.slice(1), {
       fetch,
-      baseUrl: `http://${hubUrlHost(host)}:${port}`,
-      token: config.hub.token,
+      ...resolveWorkflowsHub(config.hub),
       out: console.log,
       err: console.error,
     });

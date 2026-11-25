@@ -27,7 +27,7 @@ import { readUsageLimits } from './usage-limits.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
 import { QuestionBook } from './questions.js';
-import { WorkflowBook, readWorkflowReport, workflowNotice } from './workflows.js';
+import { WorkflowBook, WorkflowSnapshots, workflowNotice } from './workflows.js';
 import type { WorkflowEvent } from './workflows.js';
 import { isEntryScript } from '../shared/entry.js';
 import { hubUrlHost } from '../shared/hub-url.js';
@@ -79,6 +79,7 @@ export class HubServer {
   private choiceRequests = new Map<string, { request: PendingChoiceRequest; choiceIds: Set<string> }>();
   private questions = new QuestionBook();
   private workflows = new WorkflowBook();
+  private workflowSnapshots = new WeakMap<WebSocket, WorkflowSnapshots>();
 
   private host: string;
   private port: number;
@@ -285,9 +286,9 @@ export class HubServer {
       this.channelAlive.delete(sessionId);
       this.expireChoices(sessionId);
       this.closeQuestions(sessionId, 'expired');
-      this.stopWorkflows(sessionId);
       if (session) {
         this.broadcastToDashboards({ type: 'session_disconnected', sessionId });
+        this.stopWorkflows(sessionId);
         this.jsonResponse(res, 200, { ok: true });
       } else {
         this.jsonResponse(res, 404, { error: 'Session not found' });
@@ -438,6 +439,7 @@ export class HubServer {
     });
 
     ws.on('close', () => {
+      this.workflowSnapshots.delete(ws);
       // Find and remove the session for this socket
       for (const [sessionId, sock] of this.channelSockets) {
         if (sock === ws) {
@@ -532,10 +534,18 @@ export class HubServer {
 
       case 'workflows': {
         // The generic ownership check above only runs when the message has a sessionId key.
-        if (typeof msg.sessionId !== 'string' || this.socketOwners.get(ws) !== msg.sessionId || !this.sessions.get(msg.sessionId)) break;
-        const label = this.getSessionLabel(this.sessions.get(msg.sessionId));
+        if (typeof msg.sessionId !== 'string' || this.socketOwners.get(ws) !== msg.sessionId) break;
+        const session = this.sessions.get(msg.sessionId);
+        if (!session) break;
+        let snapshots = this.workflowSnapshots.get(ws);
+        if (!snapshots) {
+          snapshots = new WorkflowSnapshots();
+          this.workflowSnapshots.set(ws, snapshots);
+        }
+        const workflows = snapshots.receive(msg.workflows, msg.part);
+        if (!workflows) break;
         const now = Date.now();
-        const events = this.workflows.report(msg.sessionId, label, readWorkflowReport(msg.workflows), now);
+        const events = this.workflows.report(msg.sessionId, this.getSessionLabel(session), workflows, now);
         this.broadcastWorkflows(now);
         this.announceWorkflows(events);
         break;

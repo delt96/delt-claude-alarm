@@ -41,7 +41,7 @@ test('failed and killed notices', () => {
   const b = new WorkflowBook();
   b.report('s1', 'app', [wf({ runId: 'wf_f-1' }), wf({ runId: 'wf_k-1' })], 1);
   const ev = b.report('s1', 'app', [
-    wf({ runId: 'wf_f-1', status: 'failed', durationMs: 4600, error: 'Error: boom' }),
+    wf({ runId: 'wf_f-1', status: 'failed', durationMs: 4600, error: 'Error: boom\r\n    at x' }),
     wf({ runId: 'wf_k-1', status: 'killed', durationMs: 4600 }),
   ], 2);
   assert.deepEqual(ev.map((e) => e.kind), ['failed', 'killed']);
@@ -91,6 +91,43 @@ test("a report replaces the session's own runs only", () => {
   b.report('s2', 'two', [wf({ runId: 'wf_c-1' })], 1);
   assert.deepEqual(b.report('s1', 'one', [wf({ runId: 'wf_a-1' })], 2), []);
   assert.deepEqual(b.all(2).map((w) => w.runId).sort(), ['wf_a-1', 'wf_c-1']);
+});
+
+test('live owners keep separate rows and announce the same run end once', () => {
+  const b = new WorkflowBook();
+  b.report('s1', 'one', [wf({})], 1);
+  b.report('s2', 'two', [wf({})], 2);
+  assert.deepEqual(b.all(2).map((w) => [w.sessionId, w.session, w.status]), [
+    ['s1', 'one', 'running'], ['s2', 'two', 'running'],
+  ]);
+  const done = wf({ status: 'completed', finishedAt: 3 });
+  assert.deepEqual(b.report('s1', 'one', [done], 3).map((e) => e.workflow.sessionId), ['s1']);
+  assert.deepEqual(b.report('s2', 'two', [done], 4), []);
+  assert.equal(b.all(4).length, 2);
+});
+
+test('a live owner does not inherit another owner\'s running history', () => {
+  const b = new WorkflowBook();
+  b.report('s1', 'one', [wf({})], 1);
+  b.report('s2', 'two', [wf({})], 2);
+  assert.deepEqual(b.report('s3', 'three', [wf({ status: 'completed', finishedAt: 3 })], 3), []);
+  assert.deepEqual(b.report('s2', 'two', [wf({ status: 'failed', finishedAt: 4 })], 4).map((e) => e.workflow.sessionId), ['s2']);
+  b.report('s2', 'two', [], 5);
+  assert.equal(b.all(5).find((w) => w.sessionId === 's1')?.status, 'running');
+});
+
+test('a finished entry hands over silently and a reporting owner is live again', () => {
+  const b = new WorkflowBook();
+  b.report('s1', 'one', [wf({})], 1);
+  const done = wf({ status: 'completed', finishedAt: 2 });
+  assert.equal(b.report('s1', 'one', [done], 2).length, 1);
+  b.disconnect('s1', 3);
+  assert.deepEqual(b.report('s2', 'two', [done], 4), []);
+  assert.deepEqual(b.all(4).map((w) => w.sessionId), ['s2']);
+  b.disconnect('s2', 5);
+  b.report('s2', 'two', [wf({})], 6);
+  b.report('s3', 'three', [wf({})], 7);
+  assert.deepEqual(b.all(7).map((w) => w.sessionId), ['s2', 's3']);
 });
 
 test('all orders and prunes', () => {
