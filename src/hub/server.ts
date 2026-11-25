@@ -27,6 +27,8 @@ import { readUsageLimits } from './usage-limits.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
 import { QuestionBook } from './questions.js';
+import { WorkflowBook, readWorkflowReport, workflowNotice } from './workflows.js';
+import type { WorkflowEvent } from './workflows.js';
 import { isEntryScript } from '../shared/entry.js';
 import { hubUrlHost } from '../shared/hub-url.js';
 import { isControlKind, isSafeId } from '../shared/control-protocol.js';
@@ -76,6 +78,7 @@ export class HubServer {
   // Codex approvals carry their own choices; a response is forwarded only in the mode of the request it answers.
   private choiceRequests = new Map<string, { request: PendingChoiceRequest; choiceIds: Set<string> }>();
   private questions = new QuestionBook();
+  private workflows = new WorkflowBook();
 
   private host: string;
   private port: number;
@@ -270,6 +273,8 @@ export class HubServer {
         sessions: this.sessions.count(),
         uptime: Date.now() - this.startTime,
       });
+    } else if (url.pathname === '/api/workflows' && req.method === 'GET') {
+      this.jsonResponse(res, 200, { workflows: this.workflows.all(Date.now()) });
     } else if (url.pathname.startsWith('/api/sessions/') && req.method === 'DELETE') {
       const sessionId = url.pathname.slice('/api/sessions/'.length);
       const ws = this.channelSockets.get(sessionId);
@@ -280,6 +285,7 @@ export class HubServer {
       this.channelAlive.delete(sessionId);
       this.expireChoices(sessionId);
       this.closeQuestions(sessionId, 'expired');
+      this.stopWorkflows(sessionId);
       if (session) {
         this.broadcastToDashboards({ type: 'session_disconnected', sessionId });
         this.jsonResponse(res, 200, { ok: true });
@@ -446,6 +452,7 @@ export class HubServer {
             type: 'session_disconnected',
             sessionId,
           });
+          this.stopWorkflows(sessionId);
           break;
         }
       }
@@ -520,6 +527,17 @@ export class HubServer {
       case 'session_control': {
         const updated = this.sessions.setControl(msg.sessionId, msg.control);
         if (updated) this.broadcastToDashboards({ type: 'session_updated', session: updated });
+        break;
+      }
+
+      case 'workflows': {
+        // The generic ownership check above only runs when the message has a sessionId key.
+        if (typeof msg.sessionId !== 'string' || this.socketOwners.get(ws) !== msg.sessionId || !this.sessions.get(msg.sessionId)) break;
+        const label = this.getSessionLabel(this.sessions.get(msg.sessionId));
+        const now = Date.now();
+        const events = this.workflows.report(msg.sessionId, label, readWorkflowReport(msg.workflows), now);
+        this.broadcastWorkflows(now);
+        this.announceWorkflows(events);
         break;
       }
 
@@ -790,6 +808,7 @@ export class HubServer {
     ws.send(JSON.stringify(questionsMsg));
     if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     else ws.send(JSON.stringify({ type: 'usage_limits', limits: this.usageLimits } satisfies ChannelMessage));
+    ws.send(JSON.stringify({ type: 'workflows_list', workflows: this.workflows.all(Date.now()) } satisfies ChannelMessage));
 
     ws.on('message', (data) => {
       try {
@@ -931,6 +950,34 @@ export class HubServer {
   private announceQuestion(sessionId: string, requestId: string, state: QuestionState, answers?: QuestionAnswers, source?: MessageSource): void {
     this.broadcastToDashboards({ type: 'question_resolved', sessionId, requestId, state, ...(answers ? { answers } : {}), ...(source ? { source } : {}) });
     void this.telegramBot?.resolveQuestion(sessionId, requestId, state, answers, source);
+  }
+
+  private stopWorkflows(sessionId: string): void {
+    const now = Date.now();
+    const events = this.workflows.disconnect(sessionId, now);
+    this.announceWorkflows(events);
+    this.broadcastWorkflows(now);
+  }
+
+  private broadcastWorkflows(now: number): void {
+    this.broadcastToDashboards({ type: 'workflows_list', workflows: this.workflows.all(now) });
+  }
+
+  private announceWorkflows(events: WorkflowEvent[]): void {
+    for (const e of events) {
+      const notice = workflowNotice(e);
+      if (notice.everywhere) {
+        void this.notifier.notifyWithSession(e.workflow.sessionId, e.workflow.session, `[${e.workflow.session}] ${notice.title}`, notice.message, notice.level);
+      }
+      this.broadcastToDashboards({
+        type: 'notification',
+        sessionId: e.workflow.sessionId,
+        title: notice.title,
+        message: notice.message,
+        level: notice.level,
+        timestamp: Date.now(),
+      });
+    }
   }
 
   private broadcastToDashboards(msg: ChannelMessage): void {
