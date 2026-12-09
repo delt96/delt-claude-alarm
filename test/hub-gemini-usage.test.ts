@@ -95,8 +95,14 @@ test('a read that ends after stop changes nothing', async () => {
   const hub = newHub(async () => { await settle(200); return A; });
   await hub.start();
   await settle(20);
+  const internals = hub as any;
+  const broadcasts: unknown[] = [];
+  const original = internals.broadcastToDashboards.bind(hub);
+  internals.broadcastToDashboards = (msg: unknown) => { broadcasts.push(msg); original(msg); };
   await hub.stop();
   await settle(400);
   process.off('unhandledRejection', onUnhandled);
   assert.deepEqual(unhandled, []);
+  assert.equal(internals.geminiLimits, null);
+  assert.deepEqual(broadcasts, []);
 });
