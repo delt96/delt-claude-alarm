@@ -14,7 +14,9 @@ import {
   WS_PATH_CODEX,
   UPLOADS_DIR,
   HUB_FEATURES,
+  AGY_NO_MESSAGES,
 } from '../shared/constants.js';
+import { AgyConversations, agyHookEffect, readAgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
 import { TelegramBot } from './telegram.js';
@@ -69,6 +71,7 @@ export class HubServer {
   private channelSockets = new Map<string, WebSocket>();
   // Track which channel connections are local
   private localChannels = new Set<string>();
+  private agyConversations = new AgyConversations();
   // All connected dashboard WebSockets
   private dashboardSockets = new Set<WebSocket>();
 
@@ -299,6 +302,7 @@ export class HubServer {
       this.channelSockets.delete(sessionId);
       this.localChannels.delete(sessionId);
       this.channelAlive.delete(sessionId);
+      this.agyConversations.forget(sessionId);
       this.expireChoices(sessionId);
       this.closeQuestions(sessionId, 'expired');
       if (session) {
@@ -310,6 +314,8 @@ export class HubServer {
       }
     } else if (url.pathname === '/api/send' && req.method === 'POST') {
       this.handleApiSend(req, res);
+    } else if (url.pathname === '/api/agy/hook' && req.method === 'POST') {
+      this.handleAgyHook(req, res);
     } else if (url.pathname === '/api/notify' && req.method === 'POST') {
       this.handleApiNotify(req, res);
     } else if (url.pathname === '/api/codex/folders' && req.method === 'GET') {
@@ -402,10 +408,43 @@ export class HubServer {
       this.jsonResponse(res, 404, { error: 'Session not connected' });
       return;
     }
+    const refusal = this.agyRefusal(sessionId);
+    if (refusal) {
+      this.jsonResponse(res, 409, { error: refusal });
+      return;
+    }
 
     const msg: ChannelMessage = { type: 'message_to_session', sessionId, content, source: 'api' };
     ws.send(JSON.stringify(msg));
     this.closeQuestions(sessionId, 'closed');
+    this.jsonResponse(res, 200, { ok: true });
+  }
+
+  private agyRefusal(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.agentKind === 'agy' ? AGY_NO_MESSAGES : undefined;
+  }
+
+  private async handleAgyHook(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const report = readAgyHookReport(await this.readBody(req));
+    if (!report) { this.jsonResponse(res, 400, { error: 'Invalid agy hook report' }); return; }
+
+    const route = this.agyConversations.route(report, this.sessions.getAll());
+    if ('needPid' in route) { this.jsonResponse(res, 200, { needPid: true }); return; }
+    if ('unknown' in route) { this.jsonResponse(res, 200, { ok: false }); return; }
+
+    const { sessionId } = route;
+    const effect = agyHookEffect(report);
+    if (effect.status) {
+      const updated = this.sessions.updateStatus(sessionId, effect.status);
+      if (updated) this.broadcastToDashboards({ type: 'session_updated', session: updated });
+    }
+    if (effect.error) {
+      const session = this.sessions.get(sessionId);
+      const label = this.getSessionLabel(session);
+      const title = 'agy turn ended with an error';
+      if (!session?.quietNotices) this.notifier.notifyWithSession(sessionId, label, `[${label}] ${title}`, effect.error, 'warning');
+      this.broadcastToDashboards({ type: 'notification', sessionId, title, message: effect.error, level: 'warning', timestamp: Date.now() });
+    }
     this.jsonResponse(res, 200, { ok: true });
   }
 
@@ -462,6 +501,7 @@ export class HubServer {
           this.channelSockets.delete(sessionId);
           this.localChannels.delete(sessionId);
           this.channelAlive.delete(sessionId);
+          this.agyConversations.forget(sessionId);
           this.expireChoices(sessionId);
           this.closeQuestions(sessionId, 'expired');
           logger.info(`Channel disconnected: ${sessionId}`);
@@ -840,7 +880,12 @@ export class HubServer {
         const msg = JSON.parse(data.toString()) as ChannelMessage;
         if (msg.type === 'message_to_session') {
           const channelWs = this.channelSockets.get(msg.sessionId);
-          if (channelWs?.readyState === WebSocket.OPEN) {
+          const refusal = this.agyRefusal(msg.sessionId);
+          if (refusal) {
+            logger.warn(`Message rejected for ${msg.sessionId}: ${refusal}`);
+            const rejected: ChannelMessage = { type: 'message_rejected', sessionId: msg.sessionId, reason: refusal };
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(rejected));
+          } else if (channelWs?.readyState === WebSocket.OPEN) {
             channelWs.send(JSON.stringify({ ...msg, source: 'dashboard' }));
             this.closeQuestions(msg.sessionId, 'closed');
           } else {
@@ -1027,6 +1072,11 @@ export class HubServer {
       reject('the session is not connected');
       return;
     }
+    const refusal = this.agyRefusal(sessionId);
+    if (refusal) {
+      reject(refusal);
+      return;
+    }
     if (!this.localChannels.has(sessionId)) {
       reject("this session is on another PC; images can only go to sessions on the hub's PC");
       return;
@@ -1099,6 +1149,7 @@ export class HubServer {
         logger.warn(`Telegram message not delivered to ${sessionId}: the session is not connected`);
         return false;
       }
+      if (this.agyRefusal(sessionId)) return false;
       const msg: ChannelMessage = { type: 'message_to_session', sessionId, content, source: 'telegram' };
       channelWs.send(JSON.stringify(msg));
       this.closeQuestions(sessionId, 'closed');
@@ -1111,6 +1162,7 @@ export class HubServer {
         logger.warn(`Telegram photo not delivered to ${sessionId}: the session is not connected`);
         return false;
       }
+      if (this.agyRefusal(sessionId)) return false;
       const msg: ChannelMessage = { type: 'image_to_session', sessionId, imagePath, mimeType, content: caption, source: 'telegram' };
       channelWs.send(JSON.stringify(msg));
       this.closeQuestions(sessionId, 'closed');
