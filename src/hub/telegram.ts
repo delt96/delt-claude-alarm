@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { logger } from '../shared/logger.js';
-import { UPLOADS_DIR } from '../shared/constants.js';
+import { UPLOADS_DIR, AGY_NO_MESSAGES } from '../shared/constants.js';
 import type { TelegramConfig, SessionInfo, PermissionChoice, MessageSource, Question, QuestionAnswers, QuestionRequest, QuestionState } from '../shared/types.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { permissionKey } from '../shared/permission-key.js';
@@ -307,7 +307,7 @@ export class TelegramBot {
     }
 
     // No reply context — check sessions count
-    const sessions = this.getSessions?.() ?? [];
+    const sessions = (this.getSessions?.() ?? []).filter((s) => s.agentKind !== 'agy');
 
     if (sessions.length === 0) {
       this.sendMessage('No active sessions connected.');
@@ -346,6 +346,10 @@ export class TelegramBot {
   }
 
   private deliverToSession(sessionId: string, content: string): boolean {
+    if (this.isAgySession(sessionId)) {
+      void this.sendMessage(`Not delivered: ${AGY_NO_MESSAGES}`);
+      return false;
+    }
     const delivered = this.onMessageToSession?.(sessionId, content) === true;
     if (!delivered) void this.sendMessage(`Not delivered: ${NO_LONGER_CONNECTED}`);
     return delivered;
@@ -363,6 +367,10 @@ export class TelegramBot {
   }
 
   private async deliverPhotoToSessionByFileId(sessionId: string, fileId: string, caption?: string): Promise<boolean> {
+    if (this.isAgySession(sessionId)) {
+      this.photoNotDelivered(AGY_NO_MESSAGES);
+      return false;
+    }
     try {
       const fileRes = await fetch(`${this.apiUrl}/getFile?file_id=${fileId}`);
       const fileData = fileRes.ok ? ((await fileRes.json()) as { ok: boolean; result?: { file_path: string } }) : undefined;
@@ -422,6 +430,10 @@ export class TelegramBot {
   private pendingSession(pending: { sessionIds: string[] }, idx: number): SessionInfo | undefined {
     const id = pending.sessionIds[idx];
     return id ? this.getSessions?.().find((s) => s.id === id) : undefined;
+  }
+
+  private isAgySession(sessionId: string): boolean {
+    return this.getSessions?.().find((s) => s.id === sessionId)?.agentKind === 'agy';
   }
 
   private getLabel(session: SessionInfo): string {

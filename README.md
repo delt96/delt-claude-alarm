@@ -22,6 +22,7 @@ Monitor and interact with multiple Claude Code sessions from a web dashboard. Ge
 - **Permission Relay** — Approve/deny tool calls from dashboard or phone
 - **Multi-Machine** — Remote hub access support
 - **Codex Sessions** — See and message OpenAI Codex conversations next to Claude sessions
+- **agy Sessions** — See Antigravity CLI (`agy`) windows and their Gemini usage next to Claude sessions
 
 ## Quick Start
 
@@ -70,10 +71,11 @@ Session cards show each Claude session's context size in a chip next to its stat
 
 ### Usage limits
 
-A Usage card above the notifications shows how much of the 5-hour and weekly limits Claude and Codex have used, with a bar and the reset time for each (on phones, a short line under the header).
+A Usage card above the notifications shows how much of the 5-hour and weekly limits Claude, Codex and Gemini have used, with a bar and the reset time for each (on phones, a short line under the header).
 
 - **Claude**: run `claude-alarm statusline install` once (needs a global install). Claude Code passes its limits to the status line, which saves them for the hub; the status line itself shows `5h 42% · 7d 18%`. Values refresh when a session on this PC gets a response, and appear only for subscription accounts. An existing status line is left alone unless you pass `--replace`.
 - **Codex**: read from the newest session files in `~/.codex/sessions` (or `CODEX_HOME`); nothing to install.
+- **Gemini**: read from `agy usage --json` at hub start and every 5 minutes; needs `agy` installed and logged in.
 - Values come from files on the PC running the hub. The card's last line says how old each reading is; hover a reset time for the full date.
 
 ### Workflows
@@ -112,6 +114,8 @@ The conversation header shows **/compact** and **/clear** buttons for a Claude C
 | `claude-alarm statusline install [--replace]` | Report Claude's 5-hour and weekly usage to the dashboard through Claude Code's status line (`--replace` replaces an existing status line) |
 | `claude-alarm statusline uninstall` | Remove it, putting back a status line it replaced |
 | `claude-alarm mod install` / `uninstall` | Add (or remove) the Claude Code mod that lets the dashboard run /compact and /clear |
+| `claude-alarm agy install` / `uninstall` | Show agy (Antigravity CLI) windows on the dashboard (or take claude-alarm out of agy's settings again) |
+| `claude-alarm gemini run --brief <file\|->` | Hand a task to agy headless and print the result as JSON (`--cwd`, `--conversation`, `--output-schema`, ...; `claude-alarm gemini run --help` explains each option, the result JSON and the exit codes) |
 | `claude-alarm workflows [--json]` | List running and recently finished Claude Code workflows of connected sessions (`--json` prints the hub's list as JSON) |
 
 ## Tools Available to Claude
@@ -246,6 +250,29 @@ claude-alarm hub start
 - **New Codex conversation from the dashboard**: click **+** in the session list. The Codex part appears only when a Codex adapter is connected to a running Codex daemon. Pick the PC if more than one is connected, type a folder on that PC or pick one of its recent Codex folders, and click **Create**. The new session is selected; send the first instruction from the message box.
 - Conversations created this way run with **full access and no approval prompts** (`danger-full-access`, approval policy `never`): Codex can run any command on that PC.
 - They stay on the dashboard until you close them with the session's **×** button (tap it, then tap **Close?** again). Closing only lets go of the conversation: it stays in Codex's history and can be continued in Codex. If Codex is still working, the task finishes first and the session drops off about a minute later. When the hub restarts, an adapter started by the hub restarts with it and these conversations drop off about a minute later.
+
+## agy Sessions (Antigravity CLI)
+
+claude-alarm can show Antigravity CLI (`agy`) windows on the dashboard, next to your Claude and Codex sessions.
+
+```bash
+claude-alarm agy install
+```
+
+Then restart open agy windows. `agy install` adds claude-alarm to three files under `~/.gemini` and keeps everything else in them (existing files are first copied to `.bak`; npx copies are refused; a file that is not valid JSON stops the install before anything is written):
+
+- `config/mcp_config.json`: an MCP server `claude-alarm` that runs `node <claude-alarm>/dist/cli.js serve --agent agy`
+- `config/hooks.json`: a hook named `claude-alarm` for `SessionStart`, `PreInvocation` and `Stop`
+- `antigravity-cli/settings.json`: the permission rule `mcp(claude-alarm/*)`, so agy can call claude-alarm's tools without asking
+
+The paths are absolute, and the install also pins the Node that ran it. If claude-alarm or Node moves (for example npm reinstalls it elsewhere, or a different Node version manager path), run `claude-alarm agy install` again. If the claude-alarm Hub was started before this version, restart it (`claude-alarm hub stop`, then `claude-alarm hub start -d`); an older Hub shows agy cards without the badge, has no hook route and drops dashboard messages silently.
+
+- Every agy window appears as a session named after its folder, with an **agy** badge. It shows as working while agy calls the model and as idle when the turn has fully ended (this comes from the hooks).
+- agy can call `notify`, `reply` and `status`, so its notifications reach the dashboard, desktop and Telegram. A turn that ends with an error sends an **agy turn ended with an error** warning.
+- The dashboard and Telegram cannot send messages or images to agy sessions yet; the input box is locked. Answer in the agy terminal.
+- Gemini's 5-hour and weekly usage shows in the Usage card (see [Usage limits](#usage-limits)).
+- `claude-alarm gemini run --brief <file|->` hands a task to agy headless and prints the result as JSON; `claude-alarm gemini run --help` explains each option, the result JSON and the exit codes. The run shows as a `gemini run` card on the dashboard, and its notices stay there instead of going to the desktop or Telegram.
+- `claude-alarm agy uninstall` removes only claude-alarm's entries from the three files; restart open agy windows afterwards.
 
 ## Permission Relay
 

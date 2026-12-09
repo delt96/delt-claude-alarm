@@ -14,7 +14,9 @@ import {
   WS_PATH_CODEX,
   UPLOADS_DIR,
   HUB_FEATURES,
+  AGY_NO_MESSAGES,
 } from '../shared/constants.js';
+import { AgyConversations, agyHookEffect, readAgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
 import { TelegramBot } from './telegram.js';
@@ -22,8 +24,9 @@ import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-super
 import { loadConfig, saveConfig } from '../shared/config.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
-import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits } from '../shared/types.js';
+import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
+import { readAgyLimits } from '../agy/usage.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
 import { QuestionBook } from './questions.js';
@@ -68,6 +71,7 @@ export class HubServer {
   private channelSockets = new Map<string, WebSocket>();
   // Track which channel connections are local
   private localChannels = new Set<string>();
+  private agyConversations = new AgyConversations();
   // All connected dashboard WebSockets
   private dashboardSockets = new Set<WebSocket>();
 
@@ -92,19 +96,32 @@ export class HubServer {
   private codexAlive = new WeakMap<WebSocket, boolean>();
   private codexCallTimeoutMs: number;
   private codexCalls = new Map<string, { adapterId: string; settle: (outcome: CodexCallOutcome) => void }>();
-  private readUsageLimits: () => UsageLimits;
+  private readUsageLimits: () => Omit<UsageLimits, 'gemini'>;
+  private readGeminiLimits: () => Promise<AgentLimits | null>;
+  private geminiIntervalMs: number;
+  private geminiTimer?: ReturnType<typeof setInterval>;
+  private geminiLimits: AgentLimits | null = null;
+  private geminiReading = false;
   private usageLimitsIntervalMs: number;
   private usageLimitsTimer?: ReturnType<typeof setInterval>;
-  private usageLimits: UsageLimits = { claude: null, codex: null };
+  private usageLimits: UsageLimits = { claude: null, codex: null, gemini: null };
   private usageLimitsKey = JSON.stringify(this.usageLimits);
 
   constructor(
     config?: Partial<AppConfig>,
-    options: { codexCallTimeoutMs?: number; readUsageLimits?: () => UsageLimits; usageLimitsIntervalMs?: number } = {},
+    options: {
+      codexCallTimeoutMs?: number;
+      readUsageLimits?: () => Omit<UsageLimits, 'gemini'>;
+      usageLimitsIntervalMs?: number;
+      readGeminiLimits?: () => Promise<AgentLimits | null>;
+      geminiIntervalMs?: number;
+    } = {},
   ) {
     this.codexCallTimeoutMs = options.codexCallTimeoutMs ?? 60_000;
     this.readUsageLimits = options.readUsageLimits ?? readUsageLimits;
     this.usageLimitsIntervalMs = options.usageLimitsIntervalMs ?? 30_000;
+    this.readGeminiLimits = options.readGeminiLimits ?? (() => readAgyLimits());
+    this.geminiIntervalMs = options.geminiIntervalMs ?? 5 * 60_000;
     this.host = config?.hub?.host ?? DEFAULT_HUB_HOST;
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
@@ -208,6 +225,7 @@ export class HubServer {
       // Stop heartbeat
       if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
       if (this.usageLimitsTimer) clearInterval(this.usageLimitsTimer);
+      if (this.geminiTimer) clearInterval(this.geminiTimer);
 
       // Stop telegram bot
       if (this.telegramBot) this.telegramBot.stopPolling();
@@ -284,6 +302,7 @@ export class HubServer {
       this.channelSockets.delete(sessionId);
       this.localChannels.delete(sessionId);
       this.channelAlive.delete(sessionId);
+      this.agyConversations.forget(sessionId);
       this.expireChoices(sessionId);
       this.closeQuestions(sessionId, 'expired');
       if (session) {
@@ -295,6 +314,8 @@ export class HubServer {
       }
     } else if (url.pathname === '/api/send' && req.method === 'POST') {
       this.handleApiSend(req, res);
+    } else if (url.pathname === '/api/agy/hook' && req.method === 'POST') {
+      this.handleAgyHook(req, res);
     } else if (url.pathname === '/api/notify' && req.method === 'POST') {
       this.handleApiNotify(req, res);
     } else if (url.pathname === '/api/codex/folders' && req.method === 'GET') {
@@ -387,10 +408,43 @@ export class HubServer {
       this.jsonResponse(res, 404, { error: 'Session not connected' });
       return;
     }
+    const refusal = this.agyRefusal(sessionId);
+    if (refusal) {
+      this.jsonResponse(res, 409, { error: refusal });
+      return;
+    }
 
     const msg: ChannelMessage = { type: 'message_to_session', sessionId, content, source: 'api' };
     ws.send(JSON.stringify(msg));
     this.closeQuestions(sessionId, 'closed');
+    this.jsonResponse(res, 200, { ok: true });
+  }
+
+  private agyRefusal(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.agentKind === 'agy' ? AGY_NO_MESSAGES : undefined;
+  }
+
+  private async handleAgyHook(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const report = readAgyHookReport(await this.readBody(req));
+    if (!report) { this.jsonResponse(res, 400, { error: 'Invalid agy hook report' }); return; }
+
+    const route = this.agyConversations.route(report, this.sessions.getAll());
+    if ('needPid' in route) { this.jsonResponse(res, 200, { needPid: true }); return; }
+    if ('unknown' in route) { this.jsonResponse(res, 200, { ok: false }); return; }
+
+    const { sessionId } = route;
+    const effect = agyHookEffect(report);
+    if (effect.status) {
+      const updated = this.sessions.updateStatus(sessionId, effect.status);
+      if (updated) this.broadcastToDashboards({ type: 'session_updated', session: updated });
+    }
+    if (effect.error) {
+      const session = this.sessions.get(sessionId);
+      const label = this.getSessionLabel(session);
+      const title = 'agy turn ended with an error';
+      if (!session?.quietNotices) this.notifier.notifyWithSession(sessionId, label, `[${label}] ${title}`, effect.error, 'warning');
+      this.broadcastToDashboards({ type: 'notification', sessionId, title, message: effect.error, level: 'warning', timestamp: Date.now() });
+    }
     this.jsonResponse(res, 200, { ok: true });
   }
 
@@ -447,6 +501,7 @@ export class HubServer {
           this.channelSockets.delete(sessionId);
           this.localChannels.delete(sessionId);
           this.channelAlive.delete(sessionId);
+          this.agyConversations.forget(sessionId);
           this.expireChoices(sessionId);
           this.closeQuestions(sessionId, 'expired');
           logger.info(`Channel disconnected: ${sessionId}`);
@@ -825,7 +880,12 @@ export class HubServer {
         const msg = JSON.parse(data.toString()) as ChannelMessage;
         if (msg.type === 'message_to_session') {
           const channelWs = this.channelSockets.get(msg.sessionId);
-          if (channelWs?.readyState === WebSocket.OPEN) {
+          const refusal = this.agyRefusal(msg.sessionId);
+          if (refusal) {
+            logger.warn(`Message rejected for ${msg.sessionId}: ${refusal}`);
+            const rejected: ChannelMessage = { type: 'message_rejected', sessionId: msg.sessionId, reason: refusal };
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(rejected));
+          } else if (channelWs?.readyState === WebSocket.OPEN) {
             channelWs.send(JSON.stringify({ ...msg, source: 'dashboard' }));
             this.closeQuestions(msg.sessionId, 'closed');
           } else {
@@ -868,6 +928,8 @@ export class HubServer {
     const reject = (reason: string) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'session_command_result', sessionId, requestId, ok: false, reason } satisfies ChannelMessage));
     };
+    const refusal = this.agyRefusal(sessionId);
+    if (refusal) return reject(refusal);
     const control = this.sessions.get(sessionId)?.control;
     if (!control) return reject('the session cannot run commands from the dashboard');
     if (control.busy) return reject('the session is busy');
@@ -908,6 +970,8 @@ export class HubServer {
 
   // "Answered" waits for the session to take the answer (a Claude channel notification, a Codex steer or turn), not for the model to read it.
   private answerQuestion(sessionId: string, requestId: string, raw: unknown, source: MessageSource): string {
+    const refusal = this.agyRefusal(sessionId);
+    if (refusal) return refusal;
     const open = this.questions.get(sessionId, requestId);
     if (!open) return 'the question is no longer open';
     if (open.sending) return 'the question is already being answered';
@@ -1012,6 +1076,11 @@ export class HubServer {
       reject('the session is not connected');
       return;
     }
+    const refusal = this.agyRefusal(sessionId);
+    if (refusal) {
+      reject(refusal);
+      return;
+    }
     if (!this.localChannels.has(sessionId)) {
       reject("this session is on another PC; images can only go to sessions on the hub's PC");
       return;
@@ -1084,6 +1153,7 @@ export class HubServer {
         logger.warn(`Telegram message not delivered to ${sessionId}: the session is not connected`);
         return false;
       }
+      if (this.agyRefusal(sessionId)) return false;
       const msg: ChannelMessage = { type: 'message_to_session', sessionId, content, source: 'telegram' };
       channelWs.send(JSON.stringify(msg));
       this.closeQuestions(sessionId, 'closed');
@@ -1096,6 +1166,7 @@ export class HubServer {
         logger.warn(`Telegram photo not delivered to ${sessionId}: the session is not connected`);
         return false;
       }
+      if (this.agyRefusal(sessionId)) return false;
       const msg: ChannelMessage = { type: 'image_to_session', sessionId, imagePath, mimeType, content: caption, source: 'telegram' };
       channelWs.send(JSON.stringify(msg));
       this.closeQuestions(sessionId, 'closed');
@@ -1244,7 +1315,7 @@ export class HubServer {
   private refreshUsageLimits(): boolean {
     let next: UsageLimits;
     try {
-      next = this.readUsageLimits();
+      next = { ...this.readUsageLimits(), gemini: this.geminiLimits };
     } catch (err) {
       logger.debug(`Usage limits read failed: ${(err as Error).message}`);
       return false;
@@ -1261,6 +1332,23 @@ export class HubServer {
     this.usageLimitsTimer = setInterval(() => {
       if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     }, this.usageLimitsIntervalMs);
+    void this.pollGemini();
+    this.geminiTimer = setInterval(() => void this.pollGemini(), this.geminiIntervalMs);
+  }
+
+  private async pollGemini(): Promise<void> {
+    if (this.geminiReading) return;
+    this.geminiReading = true;
+    try {
+      const limits = await this.readGeminiLimits();
+      if (this.stopping) return;
+      this.geminiLimits = limits;
+      if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
+    } catch (err) {
+      logger.debug(`Gemini limits read failed: ${(err as Error).message}`);
+    } finally {
+      this.geminiReading = false;
+    }
   }
 
   private startHeartbeat(): void {

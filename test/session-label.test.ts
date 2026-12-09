@@ -16,3 +16,7 @@ test('falls back to the cwd folder, then the name', () => {
   assert.equal(sessionLabel({ ...base, cwd: 'C:\\w\\api' }), 'api');
   assert.equal(sessionLabel(base), 'n');
 });
+
+test('agy sessions are prefixed', () => {
+  assert.equal(sessionLabel({ ...base, agentKind: 'agy', cwd: 'C:\\w\\gemini' }), 'agy · gemini');
+});

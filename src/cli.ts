@@ -5,7 +5,8 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken } from './shared/config.js';
 import { findCodex } from './codex/transport.js';
-import { runFromCli } from './codex/run.js';
+import { runFromCli, type RunIo } from './codex/run.js';
+import { geminiRunFromCli } from './agy/run.js';
 import { exitAfterFlush } from './codex/shutdown.js';
 import { PID_FILE, LOG_FILE, DEFAULT_HUB_HOST, DEFAULT_HUB_PORT, CODEX_PID_FILE, CODEX_LOG_FILE, CONFIG_DIR, CONFIG_FILE, STATUSLINE_ORIGINAL_FILE, CONTROL_DIR, MOD_SETTINGS_BACKUP_FILE } from './shared/constants.js';
 import { logger } from './shared/logger.js';
@@ -18,6 +19,7 @@ import { controlEndpoint, queryOwner, requestStop } from './codex/instance-lock.
 import { adapterStatus, legacyNote, stopAdapter, type ControlDeps } from './codex/control-cli.js';
 import { installStatusLine, uninstallStatusLine } from './statusline/install.js';
 import { installMod, isNpxPath, uninstallMod } from './mod/install.js';
+import { agyFiles, installAgy, uninstallAgy } from './agy/install.js';
 import { claudeConfigDir } from './channel/peer-name.js';
 import { resolveWorkflowsHub, workflowsCommand } from './workflows-cli.js';
 
@@ -59,6 +61,10 @@ Usage:
                                 (--model: the turn's model in place of the config.toml default, e.g. gpt-6.2-astra)
                                 (--yolo: no sandbox and no approvals, like codex --yolo)
                                 (claude-alarm codex run --help: every option, the result JSON and exit codes)
+  claude-alarm gemini run --brief <file|-> [--cwd <dir>] [--conversation <id>] [--output-schema <file>]
+                         [--effort <level>] [--model <name>] [--mode <plan|accept-edits|auto>] [--timeout <min>] [--yolo]
+                                Hand a task to agy (Antigravity CLI) headless and print the result as JSON
+                                (claude-alarm gemini run --help: every option, the result JSON and exit codes)
   claude-alarm statusline install [--replace]
                                 Show Claude 5-hour and weekly usage in the dashboard through Claude Code's status line
                                 (--replace: replace an existing status line; uninstall puts it back)
@@ -66,6 +72,8 @@ Usage:
                                 Remove the claude-alarm status line
   claude-alarm mod install      Let the dashboard run /compact and /clear in Claude Code sessions (a Claude Code mod)
   claude-alarm mod uninstall    Remove the claude-alarm mod from Claude Code settings
+  claude-alarm agy install      Show agy (Antigravity CLI) windows on the dashboard: adds claude-alarm to agy's MCP servers, hooks and permissions
+  claude-alarm agy uninstall    Remove claude-alarm from agy's settings
   claude-alarm workflows [--json]   List running and recently finished Claude Code workflows of connected sessions
   claude-alarm help             Show this help
 
@@ -296,6 +304,30 @@ function installModFromCli(): void {
   }
 }
 
+function agyFromCli(action: 'install' | 'uninstall'): void {
+  const files = agyFiles();
+  const result = action === 'install'
+    ? installAgy(files, { node: process.execPath, cli: path.join(__dirname, 'cli.js'), hook: path.join(__dirname, 'agy', 'hook.js') })
+    : uninstallAgy(files);
+  if (!result.ok) {
+    console.error(result.reason === 'npx'
+      ? 'Install claude-alarm globally first (npm i -g @delt/claude-alarm); an npx copy can move.'
+      : `${result.file} is not valid JSON; nothing was changed.`);
+    process.exitCode = 1;
+    return;
+  }
+  if (result.changed.length === 0) {
+    console.log(action === 'install' ? 'claude-alarm is already set up in agy.' : 'claude-alarm is not set up in agy.');
+    return;
+  }
+  for (const file of result.changed) console.log(`✓ ${file}`);
+  console.log('Restart open agy windows to pick this up.');
+  if (action === 'install') {
+    console.log('If claude-alarm or Node moves (e.g. npm reinstalls it elsewhere, or a Node version manager switches paths), run claude-alarm agy install again.');
+    console.log('If the claude-alarm Hub was started before this version, restart it: claude-alarm hub stop, then claude-alarm hub start -d.');
+  }
+}
+
 function ask(question: string): Promise<string> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   return new Promise((resolve) => {
@@ -484,13 +516,16 @@ function controlDeps(): ControlDeps {
   };
 }
 
-async function codexRun(argv: string[]): Promise<number> {
+const codexRun = (argv: string[]) => runWithSignals(argv, runFromCli);
+const geminiRun = (argv: string[]) => runWithSignals(argv, geminiRunFromCli);
+
+async function runWithSignals(argv: string[], run: (argv: string[], io: RunIo) => Promise<number>): Promise<number> {
   const abort = new AbortController();
   const stop = () => abort.abort();
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   try {
-    return await runFromCli(argv, {
+    return await run(argv, {
       readFile: (file) => fs.promises.readFile(file, 'utf-8'),
       readStdin: async () => {
         let text = '';
@@ -522,6 +557,16 @@ async function main() {
   if (cmd === 'serve') {
     // Start channel server (used by MCP)
     await import('./channel/server.js');
+    return;
+  }
+
+  if (cmd === 'agy' && (sub === 'install' || sub === 'uninstall')) {
+    agyFromCli(sub);
+    return;
+  }
+
+  if (cmd === 'agy' && sub === 'hook') {
+    await import('./agy/hook-main.js');
     return;
   }
 
@@ -559,6 +604,18 @@ async function main() {
     }
     else {
       console.error(`Unknown codex command: ${sub}`);
+      printUsage();
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (cmd === 'gemini') {
+    if (sub === 'run') {
+      const code = await geminiRun(args.slice(2));
+      exitAfterFlush(code, process.stdout, process.stderr);
+    } else {
+      console.error(sub ? `Unknown gemini command: ${sub}` : 'Missing gemini command (try: claude-alarm gemini run --help)');
       printUsage();
       process.exit(1);
     }

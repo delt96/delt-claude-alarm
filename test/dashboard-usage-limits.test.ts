@@ -123,6 +123,31 @@ test('on phones the strip takes its own row and the panels shrink to fit', () =>
   assert.match(mobile, /body:has\(#usageStrip:not\(\[hidden\]\)\) \.container \{[^}]*height: calc\(100vh - 119px\);/);
 });
 
+const GEMINI = { fiveHour: { usedPercent: 4.2, resetsAt: NOW + 3_600_000 }, sevenDay: { usedPercent: 4, resetsAt: NOW + 86_400_000 }, updatedAt: NOW - 120_000 };
+
+test('Gemini shows in the strip and the panel with its own age', () => {
+  const { ctx, strip, panel } = load({ claude: null, codex: null, gemini: GEMINI });
+  ctx.renderUsageLimits(NOW);
+  assert.equal(text(strip.innerHTML), 'Gemini 5h 4% · 7d 4%');
+  assert.match(noTitles(panel.innerHTML), /<span class="usage-name">Gemini<\/span>/);
+  assert.match(panel.innerHTML, /<div class="usage-age">Gemini 2 min ago<\/div>/);
+});
+
+test('the strip orders Claude, Codex, Gemini', () => {
+  const w = { fiveHour: { usedPercent: 10, resetsAt: null }, updatedAt: NOW };
+  const { ctx, strip, panel } = load({ claude: w, codex: w, gemini: w });
+  ctx.renderUsageLimits(NOW);
+  assert.equal(text(strip.innerHTML), 'Claude 5h 10%│Codex 5h 10%│Gemini 5h 10%');
+  assert.match(panel.innerHTML, /Claude just now · Codex just now · Gemini just now/);
+});
+
+test('gemini null leaves no Gemini text', () => {
+  const w = { fiveHour: { usedPercent: 10, resetsAt: null }, updatedAt: NOW };
+  const { ctx, strip, panel } = load({ claude: w, codex: null, gemini: null });
+  ctx.renderUsageLimits(NOW);
+  assert.doesNotMatch(strip.innerHTML + panel.innerHTML, /Gemini/);
+});
+
 test('the header keeps the strip on one line', () => {
   assert.match(html, /\.usage-strip \{[^}]*white-space: nowrap;[^}]*text-overflow: ellipsis;/);
   assert.match(html, /<h1>Claude Alarm<\/h1>\s*<div class="usage-strip" id="usageStrip" hidden><\/div>/);

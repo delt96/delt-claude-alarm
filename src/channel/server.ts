@@ -21,14 +21,19 @@ import { WorkflowReporter } from './workflow-reporter.js';
 import { WorkflowScanner, readWorkflows } from './workflows.js';
 import { ASK_DROPPED, ASK_TOOL, ASK_UNSUPPORTED, askRequest, askResultText } from './ask.js';
 import { answerText } from '../shared/questions.js';
+import { AGY_INSTRUCTIONS, agyRegistration, serveMode } from '../agy/serve-mode.js';
 import { SESSION_STATUSES, isSessionStatus, type NotifyLevel } from '../shared/types.js';
 
 const quotedStatuses = SESSION_STATUSES.map((s) => `"${s}"`);
 const STATUS_CHOICES = `${quotedStatuses.slice(0, -1).join(', ')} or ${quotedStatuses[quotedStatuses.length - 1]}`;
 
 const sessionId = randomUUID();
-const sessionName = process.env.CLAUDE_ALARM_SESSION_NAME ?? path.basename(process.cwd());
-let peerName = readPeerName();
+const mode = serveMode(process.argv, process.env);
+const sessionName = mode.agy ? path.basename(process.cwd()) : (process.env.CLAUDE_ALARM_SESSION_NAME ?? path.basename(process.cwd()));
+let peerName = mode.agy ? undefined : readPeerName();
+
+const AGY_REPLY_NOTE = ' The dashboard user sees only what you send with reply, not your terminal output. To ask them something, send the whole question with reply and say to answer in the agy terminal.';
+const AGY_NOTIFY_NOTE = ' Call it when a task is done or fails.';
 
 const server = new Server(
   {
@@ -36,14 +41,16 @@ const server = new Server(
     version: CHANNEL_SERVER_VERSION,
   },
   {
-    capabilities: {
-      experimental: {
-        'claude/channel': {},
-        'claude/channel/permission': {},
-      },
-      tools: {},
-    },
-    instructions: `Messages from the claude-alarm dashboard arrive as <channel source="claude-alarm" sender="...">. Read the message and act on it.
+    capabilities: mode.agy
+      ? { tools: {} }
+      : {
+          experimental: {
+            'claude/channel': {},
+            'claude/channel/permission': {},
+          },
+          tools: {},
+        },
+    instructions: mode.agy ? AGY_INSTRUCTIONS : `Messages from the claude-alarm dashboard arrive as <channel source="claude-alarm" sender="...">. Read the message and act on it.
 
 REPLYING:
 - The dashboard user ONLY sees messages sent via the reply tool — your terminal output is invisible to them. You MUST call reply with your response.
@@ -78,6 +85,7 @@ const hubClient = new HubClient(
   hubPort,
   hubToken,
   () => peerName,
+  mode.agy ? () => agyRegistration(mode, process.ppid) : undefined,
 );
 
 // --- Tools ---
@@ -87,7 +95,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'notify',
       description:
-        'Send a desktop notification to the user for an event that needs no answer, such as a finished task or an error. It appears as a system toast/popup and in the dashboard\'s notification list, not in the session\'s conversation. To ask the user something, use ask or reply instead.',
+        'Send a desktop notification to the user for an event that needs no answer, such as a finished task or an error. It appears as a system toast/popup and in the dashboard\'s notification list, not in the session\'s conversation.' + (mode.agy ? AGY_NOTIFY_NOTE : ' To ask the user something, use ask or reply instead.'),
       inputSchema: {
         type: 'object' as const,
         properties: {
@@ -105,7 +113,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'reply',
       description:
-        'Send a message to the web dashboard. Use this to communicate status updates, results, open questions that need the user\'s answer (use ask when they can pick from options), or any information the user should see in the monitoring dashboard. It appears in the session\'s conversation and, where enabled, is also forwarded as a desktop and Telegram notification.',
+        'Send a message to the web dashboard. Use this to communicate status updates, results, open questions that need the user\'s answer' + (mode.agy ? '' : ' (use ask when they can pick from options)') + ', or any information the user should see in the monitoring dashboard. It appears in the session\'s conversation and, where enabled, is also forwarded as a desktop and Telegram notification.' + (mode.agy ? AGY_REPLY_NOTE : ''),
       inputSchema: {
         type: 'object' as const,
         properties: {
@@ -114,7 +122,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ['content'],
       },
     },
-    ASK_TOOL,
+    ...(mode.agy ? [] : [ASK_TOOL]),
     {
       name: 'status',
       description:
@@ -149,6 +157,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         title,
         message,
         level,
+        ...(mode.run ? { to: 'dashboard' as const } : {}),
       });
       return {
         content: [{ type: 'text', text: `Notification sent: "${title}"` }],
@@ -162,6 +171,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         type: 'reply',
         sessionId,
         content,
+        ...(mode.run ? { quiet: true } : {}),
       });
       return {
         content: [{ type: 'text', text: 'Message sent to dashboard.' }],
@@ -169,6 +179,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'ask': {
+      if (mode.agy) return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
       const requestId = randomUUID();
       const built = askRequest(args, sessionId, requestId);
       if (!built.ok) {
@@ -227,31 +238,28 @@ const PermissionRequestSchema = z.object({
 });
 
 // Handle permission_request from Claude Code and forward to hub
-server.setNotificationHandler(
-  PermissionRequestSchema,
-  async (notification) => {
-    const { request_id, tool_name, description, input_preview } = notification.params;
-    logger.info(`Permission request [${request_id}]: ${tool_name} - ${description}`);
-    hubClient.send({
-      type: 'permission_request',
-      sessionId,
-      requestId: request_id,
-      toolName: tool_name,
-      description,
-      inputPreview: input_preview,
-      timestamp: Date.now(),
-    });
-  },
-);
+if (!mode.agy) {
+  server.setNotificationHandler(
+    PermissionRequestSchema,
+    async (notification) => {
+      const { request_id, tool_name, description, input_preview } = notification.params;
+      logger.info(`Permission request [${request_id}]: ${tool_name} - ${description}`);
+      hubClient.send({
+        type: 'permission_request',
+        sessionId,
+        requestId: request_id,
+        toolName: tool_name,
+        description,
+        inputPreview: input_preview,
+        timestamp: Date.now(),
+      });
+    },
+  );
+}
 
 // --- Startup ---
 
-async function main() {
-  logger.info(`Starting MCP channel server (session: ${sessionId})`);
-
-  // Connect to hub (non-blocking, will retry)
-  hubClient.connect();
-
+function startClaudeSession() {
   // The registry entry can be written after this MCP server starts, so re-check
   // shortly after boot, then poll to follow /rename.
   const refreshPeerName = () => {
@@ -344,6 +352,14 @@ async function main() {
       });
     }
   });
+}
+
+async function main() {
+  logger.info(`Starting MCP channel server (session: ${sessionId})`);
+
+  // Connect to hub (non-blocking, will retry)
+  hubClient.connect();
+  if (!mode.agy) startClaudeSession();
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

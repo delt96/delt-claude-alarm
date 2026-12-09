@@ -20,6 +20,7 @@ export default defineConfig([
       'cli': 'src/cli.ts',
       'channel/server': 'src/channel/server.ts',
       'statusline': 'src/statusline/main.ts',
+      'agy/hook': 'src/agy/hook-main.ts',
     },
     format: ['esm'],
     target: 'node18',
