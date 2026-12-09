@@ -69,6 +69,7 @@ test('agy mode offers notify, reply and status with agy instructions and no chan
   const byName = new Map(tools.map((t) => [t.name, t.description ?? '']));
   assert.match(byName.get('reply')!, /answer in the agy terminal\.$/);
   assert.match(byName.get('notify')!, / Call it when a task is done or fails\.$/);
+  for (const [name, description] of byName) assert.doesNotMatch(description, /use ask|ask tool|`ask`/i, name);
 });
 
 test('ask is refused as an unknown tool in agy mode', async () => {

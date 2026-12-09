@@ -33,7 +33,7 @@ export interface GeminiRunResult {
 
 const MINUTE = 60_000;
 const MODES = ['plan', 'accept-edits', 'auto'];
-const STDERR_DENIAL = /denied|requires? (approval|permission)/i;
+const STDERR_DENIAL = /auto-denied|requires? (approval|permission)/i;
 const STEP_DENIAL = /permission check failed|denied permission/i;
 
 const VALUE_FLAGS: Record<string, keyof GeminiRunArgs> = {
@@ -146,6 +146,7 @@ export async function runGeminiTask(opts: {
   let sawResult = false;
   let lastStderr: string | null = null;
   const deniedTools: GeminiRunResult['deniedTools'] = [];
+  const stderrDenials: GeminiRunResult['deniedTools'] = [];
 
   readline.createInterface({ input: child.stdout! }).on('line', (line) => {
     let event: any;
@@ -183,7 +184,7 @@ export async function runGeminiTask(opts: {
     if (!line.trim()) return;
     lastStderr = line;
     progress(`agy: ${line}`);
-    if (STDERR_DENIAL.test(line)) deniedTools.push({ tool: null, detail: line });
+    if (STDERR_DENIAL.test(line)) stderrDenials.push({ tool: null, detail: line });
   });
 
   child.stdin?.on('error', () => {});
@@ -226,7 +227,8 @@ export async function runGeminiTask(opts: {
     error,
     finalText,
     result: structured,
-    deniedTools,
+    // agy prints a stderr summary for the same denial a tool step already reported; stdout and stderr interleave, so decide here.
+    deniedTools: deniedTools.length > 0 ? deniedTools : stderrDenials,
     usage,
     durationMs: Date.now() - started,
     agy: { version: await versionPromise },

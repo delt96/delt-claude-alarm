@@ -77,13 +77,23 @@ test('denied tools are listed', async () => {
   const r = await runGeminiTask({ ...base, spawnFn: fakeSpawn('denied') });
   assert.equal(r.status, 'completed');
   assert.equal(r.finalText, null);
-  assert.equal(r.deniedTools.length, 2);
+  assert.equal(r.deniedTools.length, 1);
   assert.deepEqual(r.deniedTools[0], {
     tool: 'claude-alarm/status',
     detail: 'permission check failed for mcp "claude-alarm/status": user denied permission for mcp(claude-alarm/status)',
   });
-  assert.equal(r.deniedTools[1].tool, null);
-  assert.match(r.deniedTools[1].detail, /^jetski: no output produced.*auto-denied/);
+});
+
+test('a stderr denial line counts when no tool step was denied', async () => {
+  const r = await runGeminiTask({ ...base, spawnFn: fakeSpawn('denied-stderr-only') });
+  assert.equal(r.deniedTools.length, 1);
+  assert.equal(r.deniedTools[0].tool, null);
+  assert.match(r.deniedTools[0].detail, /^jetski: no output produced.*auto-denied/);
+});
+
+test('an unrelated stderr line with "denied" is not a denial', async () => {
+  const r = await runGeminiTask({ ...base, spawnFn: fakeSpawn('stderr-access-denied') });
+  assert.deepEqual(r.deniedTools, []);
 });
 
 test('an ordinary tool error is not a denial', async () => {

@@ -49,12 +49,34 @@ test('two agy windows bind their own conversations', () => {
   assert.deepEqual(book.route(report('c1', 20), sessions), { sessionId: 'A' });
 });
 
-test('a hook before the session registers binds on a later event', () => {
+test('a hook before the session registers binds on a later event without needPid', () => {
   const book = new AgyConversations();
   assert.deepEqual(book.route(report('c1', 10), []), { unknown: true });
   const sessions = [session('A', 'agy', 10)];
-  assert.deepEqual(book.route(report('c1'), sessions), { needPid: true });
-  assert.deepEqual(book.route(report('c1', 10), sessions), { sessionId: 'A' });
+  assert.deepEqual(book.route(report('c1'), sessions), { sessionId: 'A' });
+});
+
+test('no pid, then pid with no match, then the session registers: an event without pid binds without needPid', () => {
+  const book = new AgyConversations();
+  assert.deepEqual(book.route(report('c1'), []), { needPid: true });
+  assert.deepEqual(book.route(report('c1', 10), []), { unknown: true });
+  assert.deepEqual(book.route(report('c1'), [session('A', 'agy', 10)]), { sessionId: 'A' });
+  book.forget('A');
+  assert.deepEqual(book.route(report('c1'), [session('A', 'agy', 10)]), { needPid: true });
+});
+
+test('a remembered pid that still matches nothing answers unknown, not needPid', () => {
+  const book = new AgyConversations();
+  assert.deepEqual(book.route(report('c1', 10), []), { unknown: true });
+  assert.deepEqual(book.route(report('c1'), []), { unknown: true });
+  assert.deepEqual(book.route(report('c1'), [session('K', 'codex', 10)]), { unknown: true });
+});
+
+test('remembered pids are capped, oldest dropped', () => {
+  const book = new AgyConversations();
+  for (let i = 0; i < 501; i++) book.route(report(`c${i}`, 10), []);
+  assert.deepEqual(book.route(report('c0'), []), { needPid: true });
+  assert.deepEqual(book.route(report('c500'), []), { unknown: true });
 });
 
 test('a disconnect forgets the conversation', () => {

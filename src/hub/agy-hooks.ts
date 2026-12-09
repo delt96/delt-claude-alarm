@@ -32,18 +32,31 @@ export type AgyRoute = { sessionId: string } | { needPid: true } | { unknown: tr
 
 export class AgyConversations {
   private bound = new Map<string, string>();
+  // Remembered so a PID that matched no session yet is not looked up again for every later event.
+  private unmatchedPids = new Map<string, number>();
 
   route(report: AgyHookReport, sessions: SessionInfo[]): AgyRoute {
     const agy = sessions.filter((s) => s.agentKind === 'agy');
     const known = this.bound.get(report.conversationId);
     if (known !== undefined && agy.some((s) => s.id === known)) return { sessionId: known };
     if (known !== undefined) this.bound.delete(report.conversationId);
-    if (report.agyPid === undefined) return { needPid: true };
-    const matches = agy.filter((s) => s.agyPid === report.agyPid);
-    if (matches.length !== 1) return { unknown: true };
+    const pid = report.agyPid ?? this.unmatchedPids.get(report.conversationId);
+    if (pid === undefined) return { needPid: true };
+    const matches = agy.filter((s) => s.agyPid === pid);
+    if (matches.length !== 1) {
+      this.unmatchedPids.delete(report.conversationId);
+      this.unmatchedPids.set(report.conversationId, pid);
+      this.trim(this.unmatchedPids);
+      return { unknown: true };
+    }
+    this.unmatchedPids.delete(report.conversationId);
     this.bound.set(report.conversationId, matches[0].id);
-    while (this.bound.size > MAX_BINDINGS) this.bound.delete(this.bound.keys().next().value as string);
+    this.trim(this.bound);
     return { sessionId: matches[0].id };
+  }
+
+  private trim(map: Map<string, unknown>): void {
+    while (map.size > MAX_BINDINGS) map.delete(map.keys().next().value as string);
   }
 
   forget(sessionId: string): void {

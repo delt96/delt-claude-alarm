@@ -322,7 +322,10 @@ function agyFromCli(action: 'install' | 'uninstall'): void {
   }
   for (const file of result.changed) console.log(`✓ ${file}`);
   console.log('Restart open agy windows to pick this up.');
-  if (action === 'install') console.log('If claude-alarm moves (e.g. npm reinstalls it elsewhere), run claude-alarm agy install again.');
+  if (action === 'install') {
+    console.log('If claude-alarm or Node moves (e.g. npm reinstalls it elsewhere, or a Node version manager switches paths), run claude-alarm agy install again.');
+    console.log('If the claude-alarm Hub was started before this version, restart it: claude-alarm hub stop, then claude-alarm hub start -d.');
+  }
 }
 
 function ask(question: string): Promise<string> {
@@ -612,7 +615,7 @@ async function main() {
       const code = await geminiRun(args.slice(2));
       exitAfterFlush(code, process.stdout, process.stderr);
     } else {
-      console.error(`Unknown gemini command: ${sub}`);
+      console.error(sub ? `Unknown gemini command: ${sub}` : 'Missing gemini command (try: claude-alarm gemini run --help)');
       printUsage();
       process.exit(1);
     }

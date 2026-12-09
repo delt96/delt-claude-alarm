@@ -95,7 +95,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'notify',
       description:
-        'Send a desktop notification to the user for an event that needs no answer, such as a finished task or an error. It appears as a system toast/popup and in the dashboard\'s notification list, not in the session\'s conversation. To ask the user something, use ask or reply instead.' + (mode.agy ? AGY_NOTIFY_NOTE : ''),
+        'Send a desktop notification to the user for an event that needs no answer, such as a finished task or an error. It appears as a system toast/popup and in the dashboard\'s notification list, not in the session\'s conversation.' + (mode.agy ? AGY_NOTIFY_NOTE : ' To ask the user something, use ask or reply instead.'),
       inputSchema: {
         type: 'object' as const,
         properties: {
@@ -113,7 +113,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'reply',
       description:
-        'Send a message to the web dashboard. Use this to communicate status updates, results, open questions that need the user\'s answer (use ask when they can pick from options), or any information the user should see in the monitoring dashboard. It appears in the session\'s conversation and, where enabled, is also forwarded as a desktop and Telegram notification.' + (mode.agy ? AGY_REPLY_NOTE : ''),
+        'Send a message to the web dashboard. Use this to communicate status updates, results, open questions that need the user\'s answer' + (mode.agy ? '' : ' (use ask when they can pick from options)') + ', or any information the user should see in the monitoring dashboard. It appears in the session\'s conversation and, where enabled, is also forwarded as a desktop and Telegram notification.' + (mode.agy ? AGY_REPLY_NOTE : ''),
       inputSchema: {
         type: 'object' as const,
         properties: {

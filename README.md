@@ -265,7 +265,7 @@ Then restart open agy windows. `agy install` adds claude-alarm to three files un
 - `config/hooks.json`: a hook named `claude-alarm` for `SessionStart`, `PreInvocation` and `Stop`
 - `antigravity-cli/settings.json`: the permission rule `mcp(claude-alarm/*)`, so agy can call claude-alarm's tools without asking
 
-The paths are absolute. If claude-alarm moves (for example npm reinstalls it elsewhere), run `claude-alarm agy install` again.
+The paths are absolute, and the install also pins the Node that ran it. If claude-alarm or Node moves (for example npm reinstalls it elsewhere, or a different Node version manager path), run `claude-alarm agy install` again. If the claude-alarm Hub was started before this version, restart it (`claude-alarm hub stop`, then `claude-alarm hub start -d`); an older Hub shows agy cards without the badge, has no hook route and drops dashboard messages silently.
 
 - Every agy window appears as a session named after its folder, with an **agy** badge. It shows as working while agy calls the model and as idle when the turn has fully ended (this comes from the hooks).
 - agy can call `notify`, `reply` and `status`, so its notifications reach the dashboard, desktop and Telegram. A turn that ends with an error sends an **agy turn ended with an error** warning.

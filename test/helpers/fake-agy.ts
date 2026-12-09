@@ -56,6 +56,14 @@ rl.once('line', (line) => {
       'jetski: no output produced — a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. mcp(<target>)).\n',
     );
     result({ response: '', denied_actions: [{ action: 'mcp', display_name: 'McpTool' }] });
+  } else if (scenario === 'denied-stderr-only') {
+    process.stderr.write(
+      'jetski: no output produced — a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. mcp(<target>)).\n',
+    );
+    result({ response: '' });
+  } else if (scenario === 'stderr-access-denied') {
+    process.stderr.write('open C:\\x: Access is denied.\n');
+    result({ response: 'done' });
   }
   process.stdin.destroy();
 });
