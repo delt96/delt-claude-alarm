@@ -22,8 +22,9 @@ import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-super
 import { loadConfig, saveConfig } from '../shared/config.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
-import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits } from '../shared/types.js';
+import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
+import { readAgyLimits } from '../agy/usage.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
 import { QuestionBook } from './questions.js';
@@ -92,19 +93,32 @@ export class HubServer {
   private codexAlive = new WeakMap<WebSocket, boolean>();
   private codexCallTimeoutMs: number;
   private codexCalls = new Map<string, { adapterId: string; settle: (outcome: CodexCallOutcome) => void }>();
-  private readUsageLimits: () => UsageLimits;
+  private readUsageLimits: () => Omit<UsageLimits, 'gemini'>;
+  private readGeminiLimits: () => Promise<AgentLimits | null>;
+  private geminiIntervalMs: number;
+  private geminiTimer?: ReturnType<typeof setInterval>;
+  private geminiLimits: AgentLimits | null = null;
+  private geminiReading = false;
   private usageLimitsIntervalMs: number;
   private usageLimitsTimer?: ReturnType<typeof setInterval>;
-  private usageLimits: UsageLimits = { claude: null, codex: null };
+  private usageLimits: UsageLimits = { claude: null, codex: null, gemini: null };
   private usageLimitsKey = JSON.stringify(this.usageLimits);
 
   constructor(
     config?: Partial<AppConfig>,
-    options: { codexCallTimeoutMs?: number; readUsageLimits?: () => UsageLimits; usageLimitsIntervalMs?: number } = {},
+    options: {
+      codexCallTimeoutMs?: number;
+      readUsageLimits?: () => Omit<UsageLimits, 'gemini'>;
+      usageLimitsIntervalMs?: number;
+      readGeminiLimits?: () => Promise<AgentLimits | null>;
+      geminiIntervalMs?: number;
+    } = {},
   ) {
     this.codexCallTimeoutMs = options.codexCallTimeoutMs ?? 60_000;
     this.readUsageLimits = options.readUsageLimits ?? readUsageLimits;
     this.usageLimitsIntervalMs = options.usageLimitsIntervalMs ?? 30_000;
+    this.readGeminiLimits = options.readGeminiLimits ?? (() => readAgyLimits());
+    this.geminiIntervalMs = options.geminiIntervalMs ?? 5 * 60_000;
     this.host = config?.hub?.host ?? DEFAULT_HUB_HOST;
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
@@ -208,6 +222,7 @@ export class HubServer {
       // Stop heartbeat
       if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
       if (this.usageLimitsTimer) clearInterval(this.usageLimitsTimer);
+      if (this.geminiTimer) clearInterval(this.geminiTimer);
 
       // Stop telegram bot
       if (this.telegramBot) this.telegramBot.stopPolling();
@@ -1244,7 +1259,7 @@ export class HubServer {
   private refreshUsageLimits(): boolean {
     let next: UsageLimits;
     try {
-      next = this.readUsageLimits();
+      next = { ...this.readUsageLimits(), gemini: this.geminiLimits };
     } catch (err) {
       logger.debug(`Usage limits read failed: ${(err as Error).message}`);
       return false;
@@ -1261,6 +1276,23 @@ export class HubServer {
     this.usageLimitsTimer = setInterval(() => {
       if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     }, this.usageLimitsIntervalMs);
+    void this.pollGemini();
+    this.geminiTimer = setInterval(() => void this.pollGemini(), this.geminiIntervalMs);
+  }
+
+  private async pollGemini(): Promise<void> {
+    if (this.geminiReading) return;
+    this.geminiReading = true;
+    try {
+      const limits = await this.readGeminiLimits();
+      if (this.stopping) return;
+      this.geminiLimits = limits;
+      if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
+    } catch (err) {
+      logger.debug(`Gemini limits read failed: ${(err as Error).message}`);
+    } finally {
+      this.geminiReading = false;
+    }
   }
 
   private startHeartbeat(): void {

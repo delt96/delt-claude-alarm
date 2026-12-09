@@ -177,6 +177,7 @@ export type LimitWindows = Omit<AgentLimits, 'updatedAt'>;
 export interface UsageLimits {
   claude: AgentLimits | null;
   codex: AgentLimits | null;
+  gemini: AgentLimits | null;
 }
 
 /** App configuration stored in ~/.claude-alarm/config.json */

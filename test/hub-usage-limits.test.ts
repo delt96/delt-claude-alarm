@@ -21,7 +21,7 @@ function connect(inbox: any[]): Promise<WebSocket> {
 const limitsMsgs = (inbox: any[]) => inbox.filter((m) => m.type === 'usage_limits');
 
 test('hub sends usage limits on connect and only again when they change', async () => {
-  let current: UsageLimits = { claude: { fiveHour: { usedPercent: 42, resetsAt: null }, updatedAt: 1 }, codex: null };
+  let current: Omit<UsageLimits, 'gemini'> = { claude: { fiveHour: { usedPercent: 42, resetsAt: null }, updatedAt: 1 }, codex: null };
   let reads = 0;
   const hub = new HubServer({ hub: { host: '127.0.0.1', port: PORT, token: 't' } } as any, {
     readUsageLimits: () => {
@@ -36,7 +36,7 @@ test('hub sends usage limits on connect and only again when they change', async 
     const d = await connect(inbox);
     await settle();
     assert.equal(limitsMsgs(inbox).length, 1);
-    assert.deepEqual(limitsMsgs(inbox)[0].limits, current);
+    assert.deepEqual(limitsMsgs(inbox)[0].limits, { ...current, gemini: null });
 
     await settle(200);
     assert.ok(reads >= 3, `reads ${reads}`);
@@ -45,12 +45,12 @@ test('hub sends usage limits on connect and only again when they change', async 
     current = { ...current, codex: { sevenDay: { usedPercent: 35, resetsAt: 9 }, updatedAt: 2 } };
     await settle(200);
     assert.equal(limitsMsgs(inbox).length, 2);
-    assert.deepEqual(limitsMsgs(inbox)[1].limits, current);
+    assert.deepEqual(limitsMsgs(inbox)[1].limits, { ...current, gemini: null });
 
     const second: any[] = [];
     const d2 = await connect(second);
     await settle();
-    assert.deepEqual(limitsMsgs(second).map((m) => m.limits), [current]);
+    assert.deepEqual(limitsMsgs(second).map((m) => m.limits), [{ ...current, gemini: null }]);
     assert.equal(limitsMsgs(inbox).length, 2);
 
     d.close();
@@ -72,7 +72,7 @@ test('a failing reader does not break the hub or dashboards', async () => {
     const inbox: any[] = [];
     const d = await connect(inbox);
     await settle(200);
-    assert.deepEqual(limitsMsgs(inbox).map((m) => m.limits), [{ claude: null, codex: null }]);
+    assert.deepEqual(limitsMsgs(inbox).map((m) => m.limits), [{ claude: null, codex: null, gemini: null }]);
     assert.ok(inbox.some((m) => m.type === 'sessions_list'));
     d.close();
   } finally {
