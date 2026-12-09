@@ -928,6 +928,8 @@ export class HubServer {
     const reject = (reason: string) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'session_command_result', sessionId, requestId, ok: false, reason } satisfies ChannelMessage));
     };
+    const refusal = this.agyRefusal(sessionId);
+    if (refusal) return reject(refusal);
     const control = this.sessions.get(sessionId)?.control;
     if (!control) return reject('the session cannot run commands from the dashboard');
     if (control.busy) return reject('the session is busy');
@@ -968,6 +970,8 @@ export class HubServer {
 
   // "Answered" waits for the session to take the answer (a Claude channel notification, a Codex steer or turn), not for the model to read it.
   private answerQuestion(sessionId: string, requestId: string, raw: unknown, source: MessageSource): string {
+    const refusal = this.agyRefusal(sessionId);
+    if (refusal) return refusal;
     const open = this.questions.get(sessionId, requestId);
     if (!open) return 'the question is no longer open';
     if (open.sending) return 'the question is already being answered';
