@@ -2,14 +2,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { findOnPath } from '../codex/transport.js';
 
-// A Hub started before agy was installed keeps an old PATH, so also look where winget links it.
+const WINGET_PACKAGE_PREFIX = 'Google.AntigravityCLI_';
+
+// A Hub started from a terminal opened before agy was installed keeps an old PATH.
+// winget adds agy's package folder to the user PATH and may make no Links shim, so look in both places.
 export function agyCommand(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
   if (env.CLAUDE_ALARM_AGY_COMMAND) return env.CLAUDE_ALARM_AGY_COMMAND;
   const onPath = findOnPath('agy', platform, env);
   if (onPath) return onPath;
   if (platform === 'win32' && env.LOCALAPPDATA) {
-    const link = path.join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'agy.exe');
+    const winget = path.join(env.LOCALAPPDATA, 'Microsoft', 'WinGet');
+    const link = path.join(winget, 'Links', 'agy.exe');
     if (fs.existsSync(link)) return link;
+    const fromPackage = findInWingetPackages(path.join(winget, 'Packages'));
+    if (fromPackage) return fromPackage;
   }
   return 'agy';
+}
+
+function findInWingetPackages(packages: string): string | undefined {
+  let dirs: string[];
+  try {
+    dirs = fs.readdirSync(packages);
+  } catch {
+    return undefined;
+  }
+  for (const dir of dirs) {
+    if (!dir.startsWith(WINGET_PACKAGE_PREFIX)) continue;
+    const exe = path.join(packages, dir, 'agy.exe');
+    if (fs.existsSync(exe)) return exe;
+  }
+  return undefined;
 }
