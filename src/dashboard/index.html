@@ -1350,7 +1350,21 @@
   }
 
   function agentName(s) {
+    if (s && s.agentKind === 'agy') return 'agy';
     return s && s.agentKind === 'codex' ? 'Codex' : 'Claude';
+  }
+
+  function inputLock(s) {
+    return s && s.agentKind === 'agy'
+      ? "agy sessions can't take messages from the dashboard yet — answer in the agy terminal"
+      : null;
+  }
+
+  function applyInputLock(s) {
+    const lock = inputLock(s);
+    $('#msgInput').disabled = !!lock;
+    $('#sendBtn').disabled = !!lock;
+    $('#msgInput').placeholder = lock || 'Send a message to session... (Shift+Enter for new line)';
   }
 
   function normName(s) {
@@ -1376,7 +1390,7 @@
   // Built-in SendMessage only reaches sessions on the hub's own machine.
   function mentionTargets() {
     const selected = state.sessions[state.selectedSession];
-    if (!selected || !selected.isLocal || selected.agentKind === 'codex') return [];
+    if (!selected || !selected.isLocal || selected.agentKind === 'codex' || selected.agentKind === 'agy') return [];
     return Object.values(state.sessions).filter(s => s.id !== selected.id && s.isLocal && s.peerName);
   }
 
@@ -1755,7 +1769,7 @@
 
   function renderUsagePanel(limits, now) {
     const el = $('#usagePanel');
-    const agents = [['Claude', limits.claude], ['Codex', limits.codex]]
+    const agents = [['Claude', limits.claude], ['Codex', limits.codex], ['Gemini', limits.gemini]]
       .map(([name, l]) => ({ name, l, rows: usagePanelRows(name, l, now) }))
       .filter((a) => a.rows.length);
     const ages = agents.map((a) => `${esc(a.name)} ${typeof a.l.updatedAt === 'number' ? formatAge(now - a.l.updatedAt) : 'unknown'}`);
@@ -1776,7 +1790,7 @@
   function renderUsageLimits(now = Date.now()) {
     const el = $('#usageStrip');
     const limits = state.usageLimits || {};
-    const html = [usageAgentHtml('Claude', limits.claude, now), usageAgentHtml('Codex', limits.codex, now)]
+    const html = [usageAgentHtml('Claude', limits.claude, now), usageAgentHtml('Codex', limits.codex, now), usageAgentHtml('Gemini', limits.gemini, now)]
       .filter(Boolean)
       .join('<span class="usage-sep">│</span>');
     el.innerHTML = html;
@@ -1952,7 +1966,7 @@
       return `<div class="session-card${active}" data-id="${id}">
         <span class="drag-handle" title="Drag to reorder">&#10303;</span>
         <div class="session-body">
-          <div class="session-name" title="Double-click to rename">${esc(dispName)}${s.agentKind === 'codex' ? '<span class="agent-badge">Codex</span>' : ''}${unread ? `<span class="unread-badge">${unread}</span>` : ''}</div>
+          <div class="session-name" title="Double-click to rename">${esc(dispName)}${s.agentKind === 'codex' ? '<span class="agent-badge">Codex</span>' : s.agentKind === 'agy' ? '<span class="agent-badge">agy</span>' : ''}${unread ? `<span class="unread-badge">${unread}</span>` : ''}</div>
           ${cwdDisplay ? `<div class="session-cwd" title="${esc(s.cwd)}">${esc(cwdDisplay)} &middot; ${connTime}</div>` : `<div class="session-cwd">${connTime}</div>`}
           <div class="session-chips"><span class="session-status ${s.status}">${s.status.replace('_', ' ')}</span>${tokenChipHtml(s)}${workflowChipHtml(s.id)}</div>
         </div>
@@ -1961,6 +1975,7 @@
     }).join('');
     bindSessionCards(el);
     updateImageUI();
+    if (state.sessions[state.selectedSession]) applyInputLock(state.sessions[state.selectedSession]);
   }
 
   function bindSessionCards(el) {
@@ -2088,9 +2103,7 @@
     state.scrollToEnd = true;
     state.unread[id] = 0;
     if (!state.messages[id]) state.messages[id] = [];
-    $('#msgInput').disabled = false;
-    $('#sendBtn').disabled = false;
-    $('#msgInput').placeholder = 'Send a message to session... (Shift+Enter for new line)';
+    applyInputLock(state.sessions[id]);
     // Update active highlight + clear unread badge in place. A full renderSessions()
     // here would replace the card DOM mid-click and break the rename double-click.
     document.querySelectorAll('#sessionsList .session-card').forEach(c => {
@@ -2105,7 +2118,7 @@
 
   function updateImageUI() {
     const s = state.selectedSession ? state.sessions[state.selectedSession] : null;
-    const canImage = s && s.isLocal;
+    const canImage = s && s.isLocal && s.agentKind !== 'agy';
     $('#attachBtn').disabled = !canImage;
   }
 
