@@ -2104,6 +2104,7 @@
     state.unread[id] = 0;
     if (!state.messages[id]) state.messages[id] = [];
     applyInputLock(state.sessions[id]);
+    if (!canAttachImage(state.sessions[id])) clearPendingImage();
     // Update active highlight + clear unread badge in place. A full renderSessions()
     // here would replace the card DOM mid-click and break the rename double-click.
     document.querySelectorAll('#sessionsList .session-card').forEach(c => {
@@ -2118,8 +2119,11 @@
 
   function updateImageUI() {
     const s = state.selectedSession ? state.sessions[state.selectedSession] : null;
-    const canImage = s && s.isLocal && s.agentKind !== 'agy';
-    $('#attachBtn').disabled = !canImage;
+    $('#attachBtn').disabled = !canAttachImage(s);
+  }
+
+  function canAttachImage(s) {
+    return !!(s && s.isLocal && s.agentKind !== 'agy');
   }
 
   function renderMessages() {
@@ -2251,6 +2255,7 @@
   // --- Image handling ---
   function handleImageFile(file) {
     if (!file || !file.type.startsWith('image/')) return;
+    if (!canAttachImage(state.sessions[state.selectedSession])) return;
     if (file.size > 10 * 1024 * 1024) { alert('Image must be under 10MB'); return; }
     const reader = new FileReader();
     reader.onload = () => {
@@ -2280,7 +2285,7 @@
   document.addEventListener('paste', (e) => {
     if (!state.selectedSession) return;
     const s = state.sessions[state.selectedSession];
-    if (!s || !s.isLocal) return;
+    if (!canAttachImage(s)) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of items) {
@@ -2299,7 +2304,7 @@
     e.preventDefault();
     dragCounter++;
     const s = state.selectedSession ? state.sessions[state.selectedSession] : null;
-    if (s && s.isLocal) $('#dragOverlay').classList.add('active');
+    if (canAttachImage(s)) $('#dragOverlay').classList.add('active');
   });
   msgPanel.addEventListener('dragleave', (e) => {
     e.preventDefault();

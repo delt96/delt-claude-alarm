@@ -41,9 +41,10 @@ function load(sessions: Record<string, any>, selected: string | null = null) {
     workflowChipHtml: () => '',
     bindSessionCards: () => {},
     renderMessages: () => {},
+    clearPendingImage: () => {},
   };
   vm.createContext(ctx);
-  const names = ['sessionDisplayName', 'agentName', 'normName', 'folderName', 'sessionNames', 'mentionTargets', 'inputLock', 'applyInputLock', 'updateImageUI', 'selectSession', 'renderSessions'];
+  const names = ['sessionDisplayName', 'agentName', 'normName', 'folderName', 'sessionNames', 'mentionTargets', 'inputLock', 'applyInputLock', 'updateImageUI', 'canAttachImage', 'selectSession', 'renderSessions'];
   vm.runInContext(names.map(fnSource).join('\n'), ctx);
   return { ctx, nodes };
 }
@@ -122,4 +123,44 @@ test('mentionTargets is empty while an agy session is selected, and agy sessions
   assert.equal(load(sessions, 'a').ctx.mentionTargets().length, 0);
   const ids = Array.from(load(sessions, 'c1').ctx.mentionTargets(), (s: any) => s.id);
   assert.deepEqual(ids, ['c2']);
+});
+
+function loadImages(session: Record<string, unknown>) {
+  const preview = { classList: { add() {}, remove() {} }, src: '', textContent: '' };
+  const state: Record<string, any> = { selectedSession: 's1', sessions: { s1: session }, pendingImage: null };
+  const ctx: Record<string, any> = {
+    $: () => preview,
+    state,
+    alert() {},
+    FileReader: class {
+      onload: () => void = () => {};
+      result = 'data:image/png;base64,AAAA';
+      readAsDataURL() { this.onload(); }
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(['canAttachImage', 'handleImageFile', 'clearPendingImage'].map(fnSource).join('\n'), ctx);
+  return { ctx, state };
+}
+
+const png = { type: 'image/png', size: 10, name: 'a.png' };
+
+test('pasting or dropping an image is ignored for an agy session and works for Claude', () => {
+  const agy = loadImages({ id: 's1', isLocal: true, agentKind: 'agy' });
+  agy.ctx.handleImageFile(png);
+  assert.equal(agy.state.pendingImage, null);
+  const claude = loadImages({ id: 's1', isLocal: true });
+  claude.ctx.handleImageFile(png);
+  assert.equal(claude.state.pendingImage.name, 'a.png');
+});
+
+test('a staged image is dropped when an agy session is selected', () => {
+  const { ctx, nodes } = load({ a: sess('a', { agentKind: 'agy' }), c: sess('c') });
+  let cleared = 0;
+  ctx.clearPendingImage = () => { cleared++; };
+  ctx.selectSession('c');
+  assert.equal(cleared, 0);
+  ctx.selectSession('a');
+  assert.equal(cleared, 1);
+  assert.equal(nodes['#attachBtn'].disabled, true);
 });
