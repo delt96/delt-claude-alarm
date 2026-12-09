@@ -1,5 +1,5 @@
 import { writeSync } from 'node:fs';
-import { loadConfig } from '../shared/config.js';
+import { readSavedHub } from '../shared/config.js';
 import { resolveWorkflowsHub } from '../workflows-cli.js';
 import { findAgyAncestor, listProcesses } from './ancestry.js';
 import { runAgyHook } from './hook.js';
@@ -40,7 +40,7 @@ try {
     readStdin,
     write: (text) => { writeSync(1, text); },
     post: async (body) => {
-      hub ??= resolveWorkflowsHub(loadConfig().hub);
+      hub ??= resolveWorkflowsHub(readSavedHub());
       const res = await fetch(`${hub.baseUrl}/api/agy/hook`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(hub.token ? { Authorization: `Bearer ${hub.token}` } : {}) },

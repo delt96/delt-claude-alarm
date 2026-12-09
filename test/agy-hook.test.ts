@@ -1,6 +1,9 @@
 import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { runAgyHook, type HookIo } from '../src/agy/hook.js';
 
@@ -85,10 +88,10 @@ test('a failing post does not throw', async () => {
   assert.deepEqual(f.writes, ['{}']);
 });
 
-function runMain(stdin: string | null, limitMs: number) {
+function runMain(stdin: string | null, limitMs: number, home?: string) {
   return new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx', 'src/agy/hook-main.ts'], {
-      env: { ...process.env, CLAUDE_ALARM_HUB_PORT: '7978', CLAUDE_ALARM_HUB_HOST: '127.0.0.1' },
+      env: { ...process.env, ...(home ? { HOME: home, USERPROFILE: home } : {}), CLAUDE_ALARM_HUB_PORT: '7978', CLAUDE_ALARM_HUB_HOST: '127.0.0.1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -113,4 +116,21 @@ test('a stdin that never closes still ends before the hard limit', async () => {
   const r = await runMain(null, 10000);
   assert.equal(r.stdout, '{}');
   assert.equal(r.code, 0);
+});
+
+test('the hook never writes the hub config', async () => {
+  const body = '{"hookEventName":"PreInvocation","conversationId":"c1"}';
+  const missing = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hook-home-'));
+  await runMain(body, 5000, missing);
+  assert.equal(fs.existsSync(path.join(missing, '.claude-alarm')), false);
+
+  for (const content of ['{ not json', '{"hub":{"port":7978},"telegram":{"botToken":"keep"}}']) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hook-home-'));
+    fs.mkdirSync(path.join(home, '.claude-alarm'));
+    const file = path.join(home, '.claude-alarm', 'config.json');
+    fs.writeFileSync(file, content);
+    const r = await runMain(body, 5000, home);
+    assert.equal(r.stdout, '{}');
+    assert.equal(fs.readFileSync(file, 'utf8'), content);
+  }
 });

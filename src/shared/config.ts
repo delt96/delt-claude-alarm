@@ -73,6 +73,20 @@ export function readSavedToken(): string | undefined {
   }
 }
 
+export function readSavedHub(): Partial<AppConfig['hub']> {
+  try {
+    const hub = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'))?.hub;
+    if (!hub || typeof hub !== 'object') return {};
+    return {
+      ...(typeof hub.host === 'string' && hub.host !== '' ? { host: hub.host } : {}),
+      ...(Number.isInteger(hub.port) ? { port: hub.port } : {}),
+      ...(typeof hub.token === 'string' && hub.token !== '' ? { token: hub.token } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 export type TokenSource = string | (() => string | undefined);
 
 export function hubTokenSource(envToken: string | undefined, startToken: string | undefined): TokenSource | undefined {
