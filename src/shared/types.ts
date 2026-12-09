@@ -10,7 +10,7 @@ export function isSessionStatus(value: unknown): value is SessionStatus {
   return (SESSION_STATUSES as readonly unknown[]).includes(value);
 }
 
-export type AgentKind = 'claude' | 'codex';
+export type AgentKind = 'claude' | 'codex' | 'agy';
 
 export type MessageSource = 'dashboard' | 'telegram' | 'api';
 
@@ -50,6 +50,8 @@ export interface SessionInfo {
   isLocal?: boolean;
   peerName?: string;
   agentKind?: AgentKind;
+  agyPid?: number;
+  quietNotices?: boolean;
   title?: string;
   closable?: boolean;
   contextTokens?: number;
