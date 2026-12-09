@@ -525,6 +525,11 @@ async function main() {
     return;
   }
 
+  if (cmd === 'agy' && sub === 'hook') {
+    await import('./agy/hook-main.js');
+    return;
+  }
+
   if (cmd === 'init') {
     await init();
     return;
