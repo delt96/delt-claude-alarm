@@ -76,7 +76,7 @@ export async function diffSince(worktree: string, baseCommit: string): Promise<s
   const untracked = await git(worktree, 'ls-files', '--others', '--exclude-standard', '-z');
   for (const file of untracked.split('\0').filter((name) => name && !name.endsWith('/'))) {
     try {
-      diffs.push(await git(worktree, 'diff', '--no-index', ...diffOptions, '--', '/dev/null', file));
+      diffs.push(await git(worktree, '-c', 'core.safecrlf=false', 'diff', '--no-index', ...diffOptions, '--', '/dev/null', file));
     } catch (error) {
       const result = error as { code?: number; stdout?: string; stderr?: string };
       // --no-index exits with 1 when it successfully finds differences.
@@ -131,7 +131,8 @@ export async function removeRunWorktree(repoPath: string, runId: string): Promis
 
   unlinkWorktreeLinks(worktree);
   if (registered) {
-    await git(repoPath, 'worktree', 'remove', '--force', '--', registered);
+    // An interrupted worktree add can leave the registration locked during initialization.
+    await git(repoPath, 'worktree', 'remove', '--force', '--force', '--', registered);
     await git(repoPath, 'worktree', 'prune');
   } else {
     fs.rmSync(worktree, { recursive: true, force: true });

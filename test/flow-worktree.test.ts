@@ -110,6 +110,25 @@ test('includes staged, unstaged, and untracked changes in a worktree diff', asyn
   assert.match(git(repo, 'status', '--porcelain'), /^\?\? untracked\.txt$/m);
 });
 
+for (const { label, autocrlf, content, attributes } of [
+  { label: 'core.autocrlf=true', autocrlf: 'true', content: 'untracked text\n' },
+  { label: 'core.autocrlf=input', autocrlf: 'input', content: 'untracked text\r\n' },
+  { label: 'eol=crlf attributes', autocrlf: 'false', content: 'untracked text\n', attributes: true },
+]) {
+  test(`includes untracked text in a diff with ${label}`, async (t) => {
+    const { repo, base } = fixture(t);
+    git(repo, 'config', 'core.autocrlf', autocrlf);
+    if (attributes) {
+      fs.writeFileSync(path.join(repo, '.gitattributes'), 'untracked.txt text eol=crlf\n');
+      git(repo, 'add', '--', '.gitattributes');
+    }
+    fs.writeFileSync(path.join(repo, 'untracked.txt'), content);
+
+    assert.match(await diffSince(repo, base), /^\+untracked text\r?$/m);
+    assert.match(git(repo, 'status', '--porcelain'), /^\?\? untracked\.txt$/m);
+  });
+}
+
 test('returns a stable SHA-256 snapshot for a repository without intervening changes', async (t) => {
   const { repo } = fixture(t);
   const snapshot = await snapshotRepo(repo);
@@ -174,6 +193,19 @@ test('rejects cleanup before touching links if the run path is the main worktree
 
   await assert.rejects(removeRunWorktree(worktree, runId));
   assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+});
+
+test('cleans up a partial run with a worktree locked during initialization', async (t) => {
+  const { repo, runId, worktree, branch } = fixture(t);
+  await createRunWorktree(repo, runId);
+  const registration = git(worktree, 'rev-parse', '--absolute-git-dir').trim();
+  fs.writeFileSync(path.join(registration, 'locked'), 'initializing\n');
+  assert.match(git(repo, 'worktree', 'list', '--porcelain'), /^locked initializing$/m);
+
+  await removeRunWorktree(repo, runId);
+  assert.equal(fs.existsSync(worktree), false);
+  assert.equal(fs.existsSync(registration), false);
+  assert.equal(git(repo, 'branch', '--list', branch), '');
 });
 
 for (const partial of ['folder only', 'branch only', 'neither', 'registration without a folder']) {
