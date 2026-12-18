@@ -257,23 +257,23 @@ export async function hubStop({
   if (!Number.isSafeInteger(pid) || pid <= 0) return refuse();
 
   const headers = authHeaders(token);
-  let requested = false;
+  let shutdownAccepted = false;
   try {
     const status = await hubFetch(`${baseUrl}/api/status`, { headers, redirect: 'manual', signal: AbortSignal.timeout(3000) });
-    if (!status.ok) return refuse();
-    const body = await status.json().catch(() => null) as { pid?: unknown } | null;
-    if (body?.pid !== pid) return refuse();
-    requested = true;
-    const shutdown = await hubFetch(`${baseUrl}/api/shutdown`, {
-      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
-      redirect: 'manual', signal: AbortSignal.timeout(3000),
-    });
-    if (!shutdown.ok) return refuse();
-    await shutdown.arrayBuffer();
+    if (status.ok) {
+      const body = await status.json().catch(() => null) as { pid?: unknown } | null;
+      if (body?.pid !== pid) return refuse();
+      const shutdown = await hubFetch(`${baseUrl}/api/shutdown`, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
+        redirect: 'manual', signal: AbortSignal.timeout(3000),
+      });
+      shutdownAccepted = shutdown.ok;
+      if (shutdownAccepted) await shutdown.arrayBuffer();
+    }
   } catch (error) {
     logger.debug('Hub shutdown request failed:', error);
   }
-  if (requested) {
+  if (shutdownAccepted) {
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       if (!isProcessRunning(pid)) return stopped();

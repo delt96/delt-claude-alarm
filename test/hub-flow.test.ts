@@ -389,3 +389,39 @@ test('release only accepts a cookie-only decision and persists the abandoned att
   assert.equal(closed.steps.chat.attempts[0].termination, 'abandoned');
   assert.ok(closed.finishedAt);
 });
+
+test('release accepts visit zero for a run cancelled during its first attempt', async (t) => {
+  const fx = fixture(t, { clone: true });
+  fx.agent.script = (req) => {
+    req.onHandle?.({ kind: 'codex-turn', threadId: 'fake-thread', turnId: 'fake-turn' });
+    return FakeAgent.untilAborted(req, { terminationConfirmed: false });
+  };
+  await fx.start(fx.flow, { termination: { ...TERMINATION, confirmEnded: async () => 'unknown' } });
+  const input: StartInput = { ...INPUT, defId: 'design-then-implement', startKind: 'implement' };
+  const run = await startRun(input);
+  await until(() => fx.agent.calls, (calls) => calls.length === 1);
+  assert.equal((await post(`${RUNS}/${run.id}/cancel`)).status, 200);
+  const cancelled = await until(() => detail(run.id), (r) => r.steps.implement.attempts[0].termination === 'unconfirmed');
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.pauseSeq, 0);
+  assert.equal((await post(`${RUNS}/${run.id}/resolve`, { nodeId: 'implement', action: 'recheck' })).status, 200);
+  assert.equal((await detail(run.id)).steps.implement.attempts[0].termination, 'unconfirmed');
+  assert.equal((await post(RUNS, input)).status, 409);
+
+  const cookie = await socket(t);
+  const release = { runId: run.id, nodeId: 'implement', visit: 0, action: 'release' };
+  for (const visit of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const invalid = await decide(cookie, { ...release, visit });
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.error, /visit 값이 올바르지 않음/);
+  }
+  const invalidVersion = await decide(cookie, { ...release, visit: 1, artifactVersion: 0 });
+  assert.equal(invalidVersion.ok, false);
+  assert.match(invalidVersion.error, /artifactVersion 값이 올바르지 않음/);
+
+  const released = await decide(cookie, release);
+  assert.equal(released.ok, true, released.error);
+  assert.equal((await detail(run.id)).steps.implement.attempts[0].termination, 'abandoned');
+  const next = await startRun();
+  assert.equal(next.repoId, run.repoId);
+});

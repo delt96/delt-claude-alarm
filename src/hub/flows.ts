@@ -82,8 +82,8 @@ function oneOf<T extends string>(value: unknown, choices: readonly T[], field: s
   return choice;
 }
 
-function integer(value: unknown, field: string): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+function integer(value: unknown, field: string, minimum: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum) {
     throw bad(`${field} 값이 올바르지 않음`);
   }
   return value;
@@ -221,9 +221,9 @@ export class FlowManager {
       const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo } = value;
       if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
       await this.engine.decide(id(runId, 'runId'), {
-        nodeId: id(nodeId, 'nodeId'), visit: integer(visit, 'visit'),
+        nodeId: id(nodeId, 'nodeId'), visit: integer(visit, 'visit', 0),
         action: oneOf(action, DECISION_ACTIONS, 'action'),
-        artifactVersion: artifactVersion === undefined ? undefined : integer(artifactVersion, 'artifactVersion'),
+        artifactVersion: artifactVersion === undefined ? undefined : integer(artifactVersion, 'artifactVersion', 1),
         comment,
         reworkTo: reworkTo === undefined ? undefined : id(reworkTo, 'reworkTo'),
       });

@@ -111,6 +111,45 @@ test('a status PID mismatch skips shutdown, skips process lookup and preserves t
   assert.equal(fs.readFileSync(deps.pidFile, 'utf8'), '42');
 });
 
+for (const denial of [
+  { route: '/api/status', status: 401, requests: ['/api/status'] },
+  { route: '/api/shutdown', status: 404, requests: ['/api/status', '/api/shutdown'] },
+]) {
+  test(`${denial.route} returning ${denial.status} requires a matching port owner to stop the hub`, async (t) => {
+    for (const owner of [21, undefined, 42]) {
+      const { hubStop, deps, killed, messages } = await cliStop(t);
+      const requests: string[] = [];
+      const ports: number[] = [];
+      const code = await hubStop({
+        ...deps,
+        fetch: async (url) => {
+          const route = new URL(String(url)).pathname;
+          requests.push(route);
+          if (route === denial.route) return new Response(null, { status: denial.status });
+          assert.equal(route, '/api/status');
+          return Response.json({ pid: 42 });
+        },
+        ownerPid: async (port) => {
+          ports.push(port);
+          return owner;
+        },
+      });
+      assert.deepEqual(requests, denial.requests);
+      assert.deepEqual(ports, [PORT]);
+      if (owner === 42) {
+        assert.equal(code, 0);
+        assert.deepEqual(killed, [42]);
+        assert.equal(fs.existsSync(deps.pidFile), false);
+      } else {
+        assert.equal(code, 1);
+        assert.deepEqual(killed, []);
+        assert.equal(fs.readFileSync(deps.pidFile, 'utf8'), '42');
+        assert.equal(messages.at(-1), `허브를 확인할 수 없어 끝내지 않았다: PID 42, 포트 ${PORT}`);
+      }
+    }
+  });
+}
+
 test('fallback refuses a missing or different port owner and leaves the PID file intact', async (t) => {
   const { hubStop, deps, killed, messages } = await cliStop(t);
   for (const owner of [21, undefined]) {
