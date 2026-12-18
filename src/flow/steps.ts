@@ -1,0 +1,582 @@
+import { isRecord } from '../shared/usage-limits.js';
+import { jsonFromText, type AgentResult } from './agents.js';
+import { mainPath } from './definition.js';
+import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
+import { isBlank } from './text.js';
+import type {
+  Ai, ArtifactRecord, Attempt, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, StepKind, StepNode, StepState,
+} from './types.js';
+import type { WorktreeOps } from './worktree.js';
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+export type PauseBody = DistributiveOmit<Pause, 'visit'>;
+export type LimitPause = Extract<PauseBody, { kind: 'limit_wait' }>;
+
+export type StepOutcome =
+  | { type: 'done' }
+  | { type: 'pause'; pause: PauseBody }
+  | { type: 'fail'; error: string }
+  | { type: 'rework'; to: string; findings: ReviewFinding[] }
+  | { type: 'stale' };
+
+export type AgentCall = {
+  ai: Ai;
+  model: string;
+  effort: string;
+  limitKind: StepKind;
+  brief: string;
+  writes: boolean;
+  taskId?: string;
+  headBefore?: string;
+  threadRef?: { ai: Ai; id: string };
+  outputSchema?: object;
+  keepThread: boolean;
+  // The caller settles a completed attempt itself (after its commit), so a crash before that leaves it unfinished.
+  deferOutcome?: boolean;
+};
+
+export type CallResult = { type: 'ok'; attemptId: string; result: AgentResult } | { type: 'limit'; pause: LimitPause } | { type: 'stale' };
+
+export interface StepContext {
+  readonly runId: string;
+  readonly node: StepNode;
+  readonly fresh: boolean;
+  readonly worktree: string;
+  readonly repoPath: string;
+  readonly baseCommit: string;
+  readonly wt: WorktreeOps;
+  now(): number;
+  run(): FlowRun;
+  callAgent(call: AgentCall): Promise<CallResult>;
+  settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[] }): boolean;
+  progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
+  writeArtifact(attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[] }): ArtifactRecord | null;
+  readArtifact(record: ArtifactRecord): string;
+  takeHint(taskId: string): ReviewFinding[] | undefined;
+}
+
+export const BRIEF_HEAD = {
+  chat: '설계 대화 단계다. 사용자와 대화하며 작업을 함께 설계한다. 파일을 만들거나 고치지 말고 답만 한다.',
+  summary: '설계 대화를 끝낸다. 지금까지 합의한 내용을 설계 문서 하나로 정리해 마크다운 본문만 답한다. 파일을 만들거나 고치지 않는다.',
+  write: '작성 단계다. 아래 입력과 지시로 문서를 쓴다. 파일을 만들거나 고치지 말고 문서 본문(마크다운)만 답한다.',
+  implement: '구현 단계다. 지금 폴더(이 실행의 worktree)에서 아래 작업 하나를 구현한다. 커밋은 하지 않는다(허브가 작업마다 커밋한다).',
+  fix: '수정 단계다. 지금 폴더(이 실행의 worktree)에서 아래 지적을 고친다. 커밋은 하지 않는다(허브가 커밋한다).',
+  review: '리뷰 단계다. 아래 변경을 검토한다. 파일을 만들거나 고치지 않는다.',
+};
+
+const SEVERITIES = new Set(['critical', 'important', 'minor']);
+
+// Codex structured output needs every property required and no extra keys, so an absent file is null.
+export const REVIEW_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verdict', 'findings'],
+  properties: {
+    verdict: { type: 'string', enum: ['pass', 'reject'] },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['severity', 'title', 'detail', 'file'],
+        properties: {
+          severity: { type: 'string', enum: ['critical', 'important', 'minor'] },
+          title: { type: 'string' },
+          detail: { type: 'string' },
+          file: { type: ['string', 'null'] },
+        },
+      },
+    },
+  },
+};
+
+const REVIEW_FORMAT = [
+  '# 답 형식',
+  'JSON 객체 하나로만 답한다: {"verdict":"pass"|"reject","findings":[{"severity":"critical"|"important"|"minor","title":"...","detail":"...","file":"경로 또는 null"}]}',
+  '고쳐야 할 것이 있으면 verdict를 reject로 하고 findings에 적는다.',
+].join('\n');
+const REVIEW_SHAPE_ERROR = '리뷰 응답이 {verdict, findings} 형식이 아님';
+
+const DONE: StepOutcome = { type: 'done' };
+const STALE: StepOutcome = { type: 'stale' };
+const fail = (error: string): StepOutcome => ({ type: 'fail', error });
+const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+const short = (hash: string) => hash.slice(0, 12);
+
+export function parseReview(value: unknown): { verdict: 'pass' | 'reject'; findings: ReviewFinding[] } | null {
+  if (!isRecord(value) || (value.verdict !== 'pass' && value.verdict !== 'reject') || !Array.isArray(value.findings)) return null;
+  const findings: ReviewFinding[] = [];
+  for (const f of value.findings) {
+    if (!isRecord(f) || !SEVERITIES.has(f.severity as string) || typeof f.title !== 'string' || typeof f.detail !== 'string') return null;
+    if (f.file !== undefined && f.file !== null && typeof f.file !== 'string') return null;
+    findings.push({ severity: f.severity as ReviewFinding['severity'], title: f.title, detail: f.detail, ...(typeof f.file === 'string' && { file: f.file }) });
+  }
+  return { verdict: value.verdict, findings };
+}
+
+export function findingsText(findings: ReviewFinding[]): string {
+  if (findings.length === 0) return '(지적 목록 없음)';
+  return findings.map((f) => `- [${f.severity}] ${f.title}${f.file ? ` (${f.file})` : ''}: ${f.detail}`).join('\n');
+}
+
+const positionIn = (order: string[], a: ArtifactRecord) => (a.kind === 'prior' ? -1 : order.indexOf(a.nodeId));
+const labelOf = (a: ArtifactRecord) => (a.kind === 'prior' ? 'prior' : a.nodeId);
+
+export function activeBefore(run: FlowRun, nodeId: string): ArtifactRecord[] {
+  const order = mainPath(run.definition);
+  const at = order.indexOf(nodeId);
+  return run.artifacts
+    .filter((a) => a.active && (a.kind === 'prior' || (positionIn(order, a) >= 0 && positionIn(order, a) < at)))
+    .sort((a, b) => positionIn(order, a) - positionIn(order, b) || a.version - b.version);
+}
+
+export function latestActiveBefore(run: FlowRun, nodeId: string): ArtifactRecord | null {
+  return activeBefore(run, nodeId).at(-1) ?? null;
+}
+
+function reworkNotes(run: FlowRun, nodeId: string) {
+  return run.decisions.filter((d) => d.active && d.reworkTo === nodeId && typeof d.comment === 'string' && !isBlank(d.comment));
+}
+
+export function lastCheckpoint(run: FlowRun): string | undefined {
+  let best: { at: number; commit: string } | undefined;
+  for (const step of Object.values(run.steps)) {
+    for (const a of step.attempts) {
+      const commit = a.checkpoint.commits.at(-1);
+      if (commit && (!best || a.startedAt >= best.at)) best = { at: a.startedAt, commit };
+    }
+  }
+  return best?.commit;
+}
+
+function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean): string {
+  const parts = [`# 작업 지시\n${run.instruction}`];
+  if (ctx.node.instruction && !isBlank(ctx.node.instruction)) parts.push(`# 이 단계의 지시\n${ctx.node.instruction}`);
+  const earlier = activeBefore(run, ctx.node.id);
+  if (allBodies) {
+    for (const a of earlier) parts.push(`# 앞 단계 산출물: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
+  } else if (earlier.length > 0) {
+    const latest = earlier[earlier.length - 1];
+    parts.push(`# 직전 산출물: ${labelOf(latest)} v${latest.version}\n${ctx.readArtifact(latest)}`);
+  }
+  if (earlier.length > 0) parts.push(`# 앞선 산출물\n${earlier.map((a) => `- ${labelOf(a)} v${a.version}: ${a.file}`).join('\n')}`);
+  const notes = reworkNotes(run, ctx.node.id);
+  if (notes.length > 0) parts.push(`# 반려 의견\n${notes.map((d) => d.comment).join('\n\n')}`);
+  return parts.join('\n\n');
+}
+
+function transcript(messages: FlowRun['chat']): string {
+  return `# 지금까지의 대화\n${messages.map((m) => `## ${m.role === 'user' ? '사용자' : 'AI'}\n${m.text}`).join('\n\n')}`;
+}
+
+const taskSection = (task: PlanTask) => `# 작업 ${task.id}: ${task.title}\n${task.body}${task.done ? `\n완료 조건: ${task.done}` : ''}`;
+const sameThread = (step: StepState, node: StepNode) => (step.threadRef && step.threadRef.ai === node.ai ? step.threadRef : undefined);
+const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
+
+function notCompleted(c: CallResult): StepOutcome | null {
+  if (c.type === 'stale') return STALE;
+  if (c.type === 'limit') return { type: 'pause', pause: c.pause };
+  if (c.result.status === 'completed') return null;
+  const why = { failed: 'AI 호출 실패', interrupted: 'AI 호출이 중단됨', timedOut: 'AI 호출 시간 초과' }[c.result.status];
+  return fail(c.result.error ? `${why}: ${c.result.error}` : why);
+}
+
+function failAttempt(ctx: StepContext, attemptId: string, error: string): StepOutcome {
+  ctx.settle(attemptId, { outcome: 'failed', error });
+  return fail(error);
+}
+
+function save(ctx: StepContext, attemptId: string | null, artifact: Parameters<StepContext['writeArtifact']>[1]): StepOutcome | null {
+  let record: ArtifactRecord | null;
+  try {
+    record = ctx.writeArtifact(attemptId, artifact);
+  } catch (err) {
+    return attemptId ? failAttempt(ctx, attemptId, messageOf(err)) : fail(messageOf(err));
+  }
+  return record ? null : STALE;
+}
+
+function answerText(ctx: StepContext, c: Extract<CallResult, { type: 'ok' }>): string | StepOutcome {
+  const text = c.result.text;
+  return text && !isBlank(text) ? text : failAttempt(ctx, c.attemptId, 'AI 답이 비어 있음');
+}
+
+async function chatStep(ctx: StepContext): Promise<StepOutcome> {
+  if (ctx.fresh) return { type: 'pause', pause: { kind: 'chat' } };
+  const run = ctx.run();
+  const node = ctx.node;
+  const step = run.steps[node.id];
+  const mine = run.chat.filter((m) => m.nodeId === node.id);
+  const last = mine[mine.length - 1];
+  if (last?.role === 'user') {
+    const resume = sameThread(step, node);
+    const turnsThisPass = mine.filter((m) => m.role === 'user' && m.at >= (step.startedAt ?? 0)).length;
+    const withContext = !resume || turnsThisPass <= 1;
+    const brief = join([
+      withContext ? BRIEF_HEAD.chat : '',
+      withContext ? inputText(ctx, run, false) : '',
+      !resume && mine.length > 1 ? transcript(mine.slice(0, -1)) : '',
+      withContext ? `# 사용자 메시지\n${last.text}` : last.text,
+    ]);
+    const c = await ctx.callAgent({ ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'chat', brief, writes: false, threadRef: resume, keepThread: true });
+    const bad = notCompleted(c);
+    if (bad || c.type !== 'ok') return bad ?? STALE;
+    const text = answerText(ctx, c);
+    if (typeof text !== 'string') return text;
+    const recorded = ctx.progress((_s, r) => {
+      r.chat.push({ nodeId: node.id, role: 'ai', text, at: ctx.now(), attemptId: c.attemptId });
+    }, c.attemptId);
+    return recorded ? { type: 'pause', pause: { kind: 'chat' } } : STALE;
+  }
+  if (!run.decisions.some((d) => d.active && d.nodeId === node.id && d.action === 'confirm')) return { type: 'pause', pause: { kind: 'chat' } };
+
+  const resume = sameThread(step, node);
+  const brief = join([BRIEF_HEAD.summary, resume ? '' : inputText(ctx, run, false), !resume && mine.length > 0 ? transcript(mine) : '']);
+  const c = await ctx.callAgent({ ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'chat', brief, writes: false, threadRef: resume, keepThread: true });
+  const bad = notCompleted(c);
+  if (bad || c.type !== 'ok') return bad ?? STALE;
+  const text = answerText(ctx, c);
+  if (typeof text !== 'string') return text;
+  return save(ctx, c.attemptId, { kind: 'doc', text }) ?? DONE;
+}
+
+async function writeStep(ctx: StepContext): Promise<StepOutcome> {
+  const run = ctx.run();
+  const node = ctx.node;
+  const plan = node.write?.plan === true;
+  const brief = join([BRIEF_HEAD.write, inputText(ctx, run, false), plan ? `# 계획 형식\n${PLAN_TASK_FORMAT}` : '']);
+  const c = await ctx.callAgent({
+    ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'write', brief, writes: false,
+    threadRef: sameThread(run.steps[node.id], node), keepThread: true,
+  });
+  const bad = notCompleted(c);
+  if (bad || c.type !== 'ok') return bad ?? STALE;
+  const text = answerText(ctx, c);
+  if (typeof text !== 'string') return text;
+  let tasks: PlanTask[] | undefined;
+  if (plan) {
+    const parsed = parsePlanTasks(text);
+    if (!parsed.ok) return failAttempt(ctx, c.attemptId, `계획 형식 오류: ${parsed.errors.map((e) => `${e.line}행: ${e.message}`).join('; ')}`);
+    tasks = parsed.tasks;
+  }
+  return save(ctx, c.attemptId, { kind: plan ? 'plan' : 'doc', text, ...(tasks && { tasks }) }) ?? DONE;
+}
+
+async function approveStep(ctx: StepContext): Promise<StepOutcome> {
+  const artifact = latestActiveBefore(ctx.run(), ctx.node.id);
+  if (!artifact) return fail('승인할 산출물이 없음');
+  return {
+    type: 'pause',
+    pause: { kind: 'approve', artifactId: artifact.id, artifactVersion: artifact.version, ...(artifact.tasks && { tasks: artifact.tasks }) },
+  };
+}
+
+// The implementation attempt of this pass; a reworked step starts a new pass, so a task id reused by a new plan is not mistaken for done work.
+function implementationOf(step: StepState, taskId: string): Attempt | undefined {
+  return step.attempts.filter((a) => a.taskId === taskId && a.checkpoint.headBefore !== undefined && a.outcome === 'completed'
+    && a.startedAt >= (step.startedAt ?? 0)).at(-1);
+}
+
+async function commitAttempt(ctx: StepContext, attemptId: string, message: string): Promise<StepOutcome | null> {
+  let commit: string | null;
+  try {
+    commit = await ctx.wt.commitAll(ctx.worktree, message);
+  } catch (err) {
+    return failAttempt(ctx, attemptId, `커밋하지 못함: ${messageOf(err)}`);
+  }
+  return ctx.settle(attemptId, { outcome: 'completed', commits: commit ? [commit] : [] }) ? null : STALE;
+}
+
+async function fixCall(ctx: StepContext, brief: string, message: string, taskId?: string): Promise<StepOutcome | null> {
+  const node = ctx.node;
+  const c = await ctx.callAgent({
+    ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement', brief, writes: true,
+    ...(taskId && { taskId }), threadRef: sameThread(ctx.run().steps[node.id], node), keepThread: true, deferOutcome: true,
+  });
+  const bad = notCompleted(c);
+  if (bad || c.type !== 'ok') return bad ?? STALE;
+  return commitAttempt(ctx, c.attemptId, message);
+}
+
+function readVerdict(result: AgentResult) {
+  return parseReview(result.structured ?? (result.text ? jsonFromText(result.text) : null));
+}
+
+async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string): Promise<StepOutcome | null> {
+  const reviewEach = ctx.node.implement!.reviewEach!;
+  const max = reviewEach.maxRework ?? 2;
+  let pending = ctx.takeHint(task.id);
+  for (;;) {
+    if (pending) {
+      let round = 0;
+      const counted = ctx.progress((s) => {
+        const tr = (s.taskRework[task.id] ??= { count: 0, extra: 0 });
+        tr.count += 1;
+        round = tr.count;
+      });
+      if (!counted) return STALE;
+      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending)}`]), `fix: review round ${round}`, task.id);
+      if (fixed) return fixed;
+      pending = undefined;
+    }
+    let head: string;
+    let diff: string;
+    try {
+      head = await ctx.wt.headOf(ctx.worktree);
+      diff = await ctx.wt.diffRange(ctx.worktree, headBefore, head);
+    } catch (err) {
+      return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
+    }
+    const brief = join([
+      BRIEF_HEAD.review,
+      '# 작업별 리뷰\n이 작업 하나의 변경만 본다.',
+      taskSection(task),
+      `# 변경 (${short(headBefore)}..${short(head)})\n${diff || '(변경 없음)'}`,
+      REVIEW_FORMAT,
+    ]);
+    const c = await ctx.callAgent({
+      ai: reviewEach.ai, model: reviewEach.model!, effort: reviewEach.effort!, limitKind: 'review', brief, writes: false,
+      taskId: task.id, outputSchema: REVIEW_SCHEMA, keepThread: false,
+    });
+    const bad = notCompleted(c);
+    if (bad || c.type !== 'ok') return bad ?? STALE;
+    const verdict = readVerdict(c.result);
+    if (!verdict) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
+    if (verdict.verdict === 'pass') return null;
+    const tr = ctx.run().steps[ctx.node.id].taskRework[task.id] ?? { count: 0, extra: 0 };
+    if (tr.count >= max + tr.extra) {
+      return { type: 'pause', pause: { kind: 'review_exhausted', findings: verdict.findings, reworkCount: tr.count, maxRework: max + tr.extra, taskId: task.id } };
+    }
+    pending = verdict.findings;
+  }
+}
+
+async function runTask(ctx: StepContext, task: PlanTask, context: string, leftover: string): Promise<StepOutcome | null> {
+  const node = ctx.node;
+  const done = implementationOf(ctx.run().steps[node.id], task.id);
+  let headBefore = done?.checkpoint.headBefore;
+  if (headBefore === undefined) {
+    try {
+      headBefore = await ctx.wt.headOf(ctx.worktree);
+    } catch (err) {
+      return fail(`worktree HEAD를 읽지 못함: ${messageOf(err)}`);
+    }
+    const c = await ctx.callAgent({
+      ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement',
+      brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task)]), writes: true,
+      taskId: task.id, headBefore, keepThread: true, deferOutcome: true,
+    });
+    const bad = notCompleted(c);
+    if (bad || c.type !== 'ok') return bad ?? STALE;
+    const committed = await commitAttempt(ctx, c.attemptId, `flow: ${task.id} ${task.title}`);
+    if (committed) return committed;
+  }
+  if (node.implement?.reviewEach) {
+    const reviewed = await reviewTask(ctx, task, headBefore);
+    if (reviewed) return reviewed;
+  }
+  return ctx.progress((s) => {
+    if (!s.tasksDone.includes(task.id)) s.tasksDone.push(task.id);
+  }) ? null : STALE;
+}
+
+async function leftoverNote(ctx: StepContext, run: FlowRun): Promise<string> {
+  try {
+    const head = await ctx.wt.headOf(ctx.worktree);
+    const last = lastCheckpoint(run) ?? run.baseCommit;
+    const notes: string[] = [];
+    if (last && head !== last) notes.push(`HEAD(${short(head)})가 마지막 체크포인트(${short(last)})와 다르다.`);
+    if ((await ctx.wt.diffSince(ctx.worktree, head)).length > 0) notes.push('커밋되지 않은 변경이 남아 있다.');
+    return notes.length ? `# 이전 시도가 남긴 상태\n${notes.join('\n')}\n이 변경을 확인하고 이어서 작업한다.` : '';
+  } catch {
+    return '';
+  }
+}
+
+function fixMessage(run: FlowRun, nodeId: string, notes: ReturnType<typeof reworkNotes>): string {
+  const review = notes.find((d) => d.action === 'review_reject' || d.action === 'extra_rework');
+  if (review) return `fix: review round ${run.steps[review.nodeId]?.reworkCount ?? 1}`;
+  return `fix: rework round ${run.decisions.filter((d) => d.action === 'reject' && d.reworkTo === nodeId).length}`;
+}
+
+function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]): string {
+  const step = run.steps[node.id];
+  const lines = [`# 구현 결과: ${node.label}`, ''];
+  for (const task of tasks) {
+    const commits = step.attempts.filter((a) => a.taskId === task.id).flatMap((a) => a.checkpoint.commits);
+    const state = step.tasksDone.includes(task.id) ? '완료' : '미완료';
+    lines.push(`- ${task.id} ${task.title}: ${state}${commits.length ? `, 커밋 ${commits.map(short).join(', ')}` : ''}`);
+  }
+  const fixes = step.attempts.filter((a) => a.taskId === undefined).flatMap((a) => a.checkpoint.commits);
+  if (fixes.length) lines.push(`- 수정 커밋: ${fixes.map(short).join(', ')}`);
+  return lines.join('\n');
+}
+
+async function implementStep(ctx: StepContext): Promise<StepOutcome> {
+  const node = ctx.node;
+  let before: string;
+  try {
+    before = await ctx.wt.snapshotRepo(ctx.repoPath);
+  } catch (err) {
+    return fail(`원본 저장소 상태를 읽지 못함: ${messageOf(err)}`);
+  }
+  const run = ctx.run();
+  const earlier = activeBefore(run, node.id);
+  const plan = [...earlier].reverse().find((a) => a.kind === 'plan');
+  const latest = earlier[earlier.length - 1];
+  const tasks = plan?.tasks ?? wholeAsOneTask(latest ? ctx.readArtifact(latest) : run.instruction);
+  const context = inputText(ctx, run, true);
+  const leftover = ctx.fresh ? '' : await leftoverNote(ctx, run);
+  const notes = reworkNotes(run, node.id);
+
+  if (notes.length > 0 && tasks.every((t) => run.steps[node.id].tasksDone.includes(t.id))) {
+    // Everything was built already: a rejection comes back as one fix on top of the committed work, never a reset.
+    const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, context, leftover]), fixMessage(run, node.id, notes));
+    if (fixed) return fixed;
+  } else {
+    for (const task of tasks) {
+      if (ctx.run().steps[node.id].tasksDone.includes(task.id)) continue;
+      const out = await runTask(ctx, task, context, leftover);
+      if (out) return out;
+    }
+  }
+
+  const saved = save(ctx, null, { kind: 'doc', text: implementationSummary(ctx.run(), node, tasks) });
+  if (saved) return saved;
+  let after: string;
+  try {
+    after = await ctx.wt.snapshotRepo(ctx.repoPath);
+  } catch (err) {
+    return fail(`원본 저장소 상태를 읽지 못함: ${messageOf(err)}`);
+  }
+  return after === before ? DONE : { type: 'pause', pause: { kind: 'repo_changed', before, after } };
+}
+
+function reviewDoc(node: StepNode, verdict: { verdict: 'pass' | 'reject'; findings: ReviewFinding[] }): string {
+  return [`# 리뷰: ${node.label}`, '', `판정: ${verdict.verdict === 'pass' ? '통과' : '반려'}`, '', '## 지적', '', findingsText(verdict.findings)].join('\n');
+}
+
+async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
+  const node = ctx.node;
+  let diff: string;
+  let commits: Array<{ hash: string; subject: string }>;
+  try {
+    diff = await ctx.wt.diffSince(ctx.worktree, ctx.baseCommit);
+    commits = await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit);
+  } catch (err) {
+    return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);
+  }
+  const run = ctx.run();
+  const brief = join([
+    BRIEF_HEAD.review,
+    `# 최종 리뷰\n기준 커밋 ${short(ctx.baseCommit)}부터 이 실행의 전체 변경을 본다.`,
+    inputText(ctx, run, false),
+    `# 커밋\n${commits.map((c) => `- ${short(c.hash)} ${c.subject}`).join('\n') || '(없음)'}`,
+    `# 전체 변경\n${diff || '(변경 없음)'}`,
+    REVIEW_FORMAT,
+  ]);
+  const c = await ctx.callAgent({
+    ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'review', brief, writes: false,
+    outputSchema: REVIEW_SCHEMA, keepThread: false,
+  });
+  const bad = notCompleted(c);
+  if (bad || c.type !== 'ok') return bad ?? STALE;
+  const verdict = readVerdict(c.result);
+  if (!verdict) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
+  const saved = save(ctx, c.attemptId, { kind: 'doc', text: reviewDoc(node, verdict) });
+  if (saved) return saved;
+  if (verdict.verdict === 'pass') return DONE;
+  const step = ctx.run().steps[node.id];
+  const max = node.review?.maxRework ?? 2;
+  if (step.reworkCount >= max + step.reworkExtra) {
+    return { type: 'pause', pause: { kind: 'review_exhausted', findings: verdict.findings, reworkCount: step.reworkCount, maxRework: max + step.reworkExtra } };
+  }
+  return { type: 'rework', to: node.review!.reworkTo, findings: verdict.findings };
+}
+
+const cell = (value: unknown) => String(value ?? '-').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+
+function usage(snap: LimitSnapshot | undefined, window: 'fiveHour' | 'sevenDay'): string {
+  if (!snap) return '-';
+  const w = snap.limits?.[window];
+  return w ? `${Math.round(w.usedPercent)}%` : '확인 불가';
+}
+
+export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject: string }>, stat: string): string {
+  const order = mainPath(run.definition);
+  const nodes = new Map(run.definition.nodes.map((n) => [n.id, n]));
+  const out = [
+    `# 실행 보고: ${run.defName}`,
+    '',
+    `- 실행: ${run.id}`,
+    `- 저장소: ${run.repoId}`,
+    `- 브랜치: ${run.branch ?? '-'}`,
+    `- 기준 커밋: ${run.baseCommit ?? '-'}`,
+    '',
+    '## 작업 지시',
+    '',
+    run.instruction,
+    '',
+    '## 산출물',
+    '',
+  ];
+  if (run.artifacts.length === 0) out.push('(없음)');
+  else {
+    out.push('| 단계 | 버전 | 종류 | 상태 | 파일 |', '|---|---|---|---|---|');
+    for (const a of run.artifacts) out.push(`| ${cell(labelOf(a))} | v${a.version} | ${a.kind} | ${a.active ? '활성' : '이력'} | ${cell(a.file)} |`);
+  }
+  out.push('', '## 단계별 시도', '');
+  const limitRows: string[] = [];
+  for (const id of order) {
+    const step = run.steps[id];
+    const node = nodes.get(id);
+    if (!step || !node) continue;
+    out.push(`### ${node.label} (${id}): ${step.status}`, '');
+    if (step.attempts.length === 0) {
+      out.push('(AI 호출 없음)', '');
+      continue;
+    }
+    out.push('| 번호 | AI | 모델 | effort | 작업 | 결과 | 시간 | 거부된 도구 |', '|---|---|---|---|---|---|---|---|');
+    for (const a of step.attempts) {
+      const seconds = a.endedAt !== undefined ? `${((a.endedAt - a.startedAt) / 1000).toFixed(1)}초` : '-';
+      const denied = (a.denied ?? []).map((d) => `${d.tool ?? '?'} ${d.detail}`).join('; ') || '-';
+      out.push(`| ${a.no} | ${cell(a.ai)} | ${cell(a.model)} | ${cell(a.effort)} | ${cell(a.taskId)} | ${cell(a.outcome ?? a.termination)} | ${seconds} | ${cell(denied)} |`);
+      const ai = a.ai === 'gemini' ? 'gemini (그룹 한도)' : a.ai;
+      limitRows.push(`| ${cell(id)} | ${a.no} | ${cell(ai)} | ${cell(a.model)} | ${usage(a.limitBefore, 'fiveHour')} → ${usage(a.limitAfter, 'fiveHour')} | ${usage(a.limitBefore, 'sevenDay')} → ${usage(a.limitAfter, 'sevenDay')} |`);
+    }
+    out.push('');
+  }
+  out.push(
+    '## 한도 (계정 값)',
+    '',
+    '> 시도 직전과 직후에 읽은 계정 전체의 사용률이다. 이 실행이 쓴 양이 아니다(같은 계정의 다른 사용도 들어 있다). Gemini는 모델 그룹(Neon·Carbon·Hydrogen 등)이 함께 쓰는 그룹 한도다.',
+    '',
+  );
+  if (limitRows.length === 0) out.push('(기록 없음)');
+  else out.push('| 단계 | 시도 | AI | 모델 | 5시간 전 → 후 | 주간 전 → 후 |', '|---|---|---|---|---|---|', ...limitRows);
+  out.push('', `## 커밋 (${commits.length})`, '');
+  out.push(...(commits.length ? commits.map((c) => `- ${short(c.hash)} ${c.subject}`) : ['(없음)']));
+  out.push('', '## 변경 요약', '', '```', stat.trimEnd() || '(변경 없음)', '```', '');
+  return out.join('\n');
+}
+
+async function reportStep(ctx: StepContext): Promise<StepOutcome> {
+  let commits: Array<{ hash: string; subject: string }>;
+  let stat: string;
+  try {
+    commits = await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit);
+    stat = await ctx.wt.diffStatSince(ctx.worktree, ctx.baseCommit);
+  } catch (err) {
+    return fail(`커밋 목록을 읽지 못함: ${messageOf(err)}`);
+  }
+  return save(ctx, null, { kind: 'report', text: buildReport(ctx.run(), commits, stat) }) ?? DONE;
+}
+
+export const EXECUTORS: Record<StepKind, (ctx: StepContext) => Promise<StepOutcome>> = {
+  chat: chatStep,
+  write: writeStep,
+  implement: implementStep,
+  review: reviewStep,
+  approve: approveStep,
+  report: reportStep,
+};

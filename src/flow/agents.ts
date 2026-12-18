@@ -406,7 +406,7 @@ function beyondAllowed(init: any, tools: string[], withSchema: boolean): string[
 }
 
 // One forward pass over the fences; no regular expression that could backtrack on a long answer.
-function jsonFromText(text: string): unknown {
+export function jsonFromText(text: string): unknown {
   try {
     return JSON.parse(text);
   } catch {}
