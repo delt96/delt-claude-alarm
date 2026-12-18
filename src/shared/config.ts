@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CONFIG_DIR, CONFIG_FILE, DEFAULT_HUB_HOST, DEFAULT_HUB_PORT } from './constants.js';
-import type { AppConfig } from './types.js';
+import type { AppConfig, FlowConfigInput } from './types.js';
+import { isRecord } from './usage-limits.js';
 
 const DEFAULT_CONFIG: AppConfig = {
   hub: {
@@ -84,6 +85,20 @@ export function readSavedHub(): Partial<AppConfig['hub']> {
     };
   } catch {
     return {};
+  }
+}
+
+export function readSavedFlow(): { ok: true; flow: FlowConfigInput | undefined } | { ok: false; error: string } {
+  try {
+    const raw = fs.readFileSync(CONFIG_FILE, 'utf-8');
+    const config: unknown = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (!isRecord(config)) return { ok: false, error: 'config.json must contain an object' };
+    if (config.flow !== undefined && !isRecord(config.flow)) {
+      return { ok: false, error: 'flow must be an object' };
+    }
+    return { ok: true, flow: config.flow };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 

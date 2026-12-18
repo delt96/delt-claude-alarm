@@ -1,0 +1,319 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
+import { FlowCatalog } from '../flow/catalog.js';
+import { mainPath } from '../flow/definition.js';
+import { FlowEngine, type FlowEngineDeps } from '../flow/engine.js';
+import { FlowError } from '../flow/errors.js';
+import { writeContainedDoc } from '../flow/paths.js';
+import { FlowPolicy } from '../flow/policy.js';
+import { RunStore } from '../flow/run-store.js';
+import { isBlank } from '../flow/text.js';
+import type { FlowRun } from '../flow/types.js';
+import { readSavedFlow } from '../shared/config.js';
+import { CONFIG_FILE, FLOW_DIR } from '../shared/constants.js';
+import { isSafeId } from '../shared/control-protocol.js';
+import { logger } from '../shared/logger.js';
+import type { ChannelMessage, FlowConfigInput, FlowRunSummary } from '../shared/types.js';
+import { isRecord } from '../shared/usage-limits.js';
+
+type FlowUpdate = Extract<ChannelMessage, { type: 'flow_run' }>;
+type FlowRuns = Extract<ChannelMessage, { type: 'flow_runs' }>;
+type FlowDecisionResult = Extract<ChannelMessage, { type: 'flow_decision_result' }>;
+type Body = Record<string, unknown>;
+
+export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'termination'>> & {
+  dir?: string;
+};
+
+const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
+const START_KINDS = ['chat', 'write', 'implement'] as const;
+const DECISION_ACTIONS = ['approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release'] as const;
+const MAX_BODY_BYTES = 1024 * 1024;
+const RUN_EVENT_DELAY_MS = 100;
+
+const bad = (error: string) => new FlowError('bad_request', error);
+const notFound = () => new FlowError('not_found', 'Not found');
+const errorMessage = (err: unknown) => err instanceof Error ? err.message : String(err);
+
+function checkFields(body: Body, fields: readonly string[]): void {
+  for (const key of Object.keys(body)) {
+    if (!fields.includes(key)) throw bad(`알 수 없는 필드: ${key}`);
+  }
+}
+
+export async function readFlowBody(req: IncomingMessage, fields: readonly string[]): Promise<Body> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      req.resume();
+      throw bad('요청 본문이 너무 큼');
+    }
+    chunks.push(chunk);
+  }
+  if (size === 0) return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw bad('요청 본문의 JSON이 올바르지 않음');
+  }
+  if (!isRecord(value)) throw bad('요청 본문은 JSON 객체여야 함');
+  checkFields(value, fields);
+  return value;
+}
+
+function id(value: unknown, field: string): string {
+  if (!isSafeId(value)) throw bad(`${field} id가 올바르지 않음`);
+  return value;
+}
+
+function nonblank(value: unknown, field: string): string {
+  if (typeof value !== 'string' || isBlank(value)) throw bad(`${field} 값이 비어 있거나 문자열이 아님`);
+  return value;
+}
+
+function oneOf<T extends string>(value: unknown, choices: readonly T[], field: string): T {
+  const choice = choices.find((option) => option === value);
+  if (choice === undefined) throw bad(`${field} 값이 올바르지 않음`);
+  return choice;
+}
+
+function integer(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw bad(`${field} 값이 올바르지 않음`);
+  }
+  return value;
+}
+
+const FLOW_STATUS = { bad_request: 400, not_found: 404, conflict: 409, forbidden: 403 } as const;
+
+function publicError(err: unknown): { status: number; error: string } {
+  if (err instanceof FlowError && Object.hasOwn(FLOW_STATUS, err.code)) {
+    return { status: FLOW_STATUS[err.code], error: err.message };
+  }
+  logger.error('Flow request failed:', err);
+  return { status: 500, error: 'Internal server error' };
+}
+
+function json(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+export function sendFlowError(res: ServerResponse, err: unknown): void {
+  const { status, error } = publicError(err);
+  json(res, status, { error });
+}
+
+function summarize({ id, rev, defName, repoId, status, current, createdAt, updatedAt }: FlowRun): FlowRunSummary {
+  return { id, rev, defName, repoId, status, current, createdAt, updatedAt };
+}
+
+export class FlowManager {
+  private readonly store: RunStore;
+  private readonly catalog: FlowCatalog;
+  private readonly engine: FlowEngine;
+  private readonly pending = new Map<string, { run: FlowRun; timer: ReturnType<typeof setTimeout> }>();
+  private policy: FlowPolicy;
+  private policyMtime?: number;
+  private policyProblem?: string;
+  private recovering = true;
+  private stopping = false;
+
+  constructor(config: FlowConfigInput | undefined, options: FlowManagerOptions & { limits: FlowEngineDeps['limits'] },
+    private readonly broadcast: (msg: FlowUpdate) => void) {
+    const dir = options.dir ?? FLOW_DIR;
+    this.policy = new FlowPolicy(config);
+    this.store = new RunStore(path.join(dir, 'runs'));
+    const policy = () => this.readPolicy();
+    this.catalog = new FlowCatalog({ file: path.join(dir, 'definitions.json'), policy });
+    this.engine = new FlowEngine({
+      store: this.store, policy, catalog: this.catalog,
+      agent: options.agent ?? makeAgentRunner(),
+      caps: options.caps,
+      limits: options.limits,
+      termination: options.termination ?? { confirmEnded, endHandle },
+      docsWriter: writeContainedDoc,
+      now: Date.now,
+    });
+    this.engine.on('run', this.queueRun);
+  }
+
+  recover(): void {
+    void this.engine.recover().then(() => {
+      this.recovering = false;
+    }).catch((err) => logger.error('Flow recovery failed:', err));
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    await this.engine.stop();
+    this.engine.off('run', this.queueRun);
+    for (const { timer } of this.pending.values()) clearTimeout(timer);
+    this.pending.clear();
+  }
+
+  snapshot(): FlowRuns {
+    return { type: 'flow_runs', runs: this.store.list().map(summarize) };
+  }
+
+  async handleHttp(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+    try {
+      if (req.method === 'GET') {
+        this.handleRead(res, pathname);
+        return;
+      }
+      if (req.method !== 'POST') throw notFound();
+      this.requireWritable();
+      if (pathname === '/api/flows/runs') {
+        const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = await readFlowBody(req,
+          ['defId', 'instruction', 'repoId', 'docDirId', 'startKind', 'priorArtifact']);
+        this.requireWritable();
+        const run = await this.engine.start({
+          defId: id(defId, 'defId'), instruction: nonblank(instruction, 'instruction'),
+          repoId: id(repoId, 'repoId'), docDirId: id(docDirId, 'docDirId'),
+          startKind: startKind === undefined ? undefined : oneOf(startKind, START_KINDS, 'startKind'),
+          priorArtifact: priorArtifact === undefined ? undefined : nonblank(priorArtifact, 'priorArtifact'),
+        });
+        json(res, 201, { run });
+        return;
+      }
+      const match = /^\/api\/flows\/runs\/([^/]+)\/(chat\/confirm|chat|resolve|cancel|cleanup)$/.exec(pathname);
+      if (!match) throw notFound();
+      const runId = id(match[1], 'runId');
+      const action = match[2];
+      const fields = action === 'chat' ? ['nodeId', 'text']
+        : action === 'chat/confirm' ? ['nodeId'] : action === 'resolve' ? ['nodeId', 'action'] : [];
+      const body = await readFlowBody(req, fields);
+      this.requireWritable();
+      switch (action) {
+        case 'chat':
+          await this.engine.chatSend(runId, id(body.nodeId, 'nodeId'), nonblank(body.text, 'text'));
+          break;
+        case 'chat/confirm':
+          await this.engine.chatConfirm(runId, id(body.nodeId, 'nodeId'));
+          break;
+        case 'resolve':
+          await this.engine.resolve(runId, id(body.nodeId, 'nodeId'), oneOf(body.action, RESOLVE_ACTIONS, 'action'));
+          break;
+        case 'cancel':
+          await this.engine.cancel(runId);
+          break;
+        case 'cleanup':
+          await this.engine.cleanup(runId);
+          break;
+      }
+      json(res, action === 'chat' ? 202 : 200, { ok: true });
+    } catch (err) {
+      sendFlowError(res, err);
+    }
+  }
+
+  async decide(value: Body): Promise<FlowDecisionResult> {
+    const result = decisionResult(value);
+    try {
+      this.requireWritable();
+      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo']);
+      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo } = value;
+      if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
+      await this.engine.decide(id(runId, 'runId'), {
+        nodeId: id(nodeId, 'nodeId'), visit: integer(visit, 'visit'),
+        action: oneOf(action, DECISION_ACTIONS, 'action'),
+        artifactVersion: artifactVersion === undefined ? undefined : integer(artifactVersion, 'artifactVersion'),
+        comment,
+        reworkTo: reworkTo === undefined ? undefined : id(reworkTo, 'reworkTo'),
+      });
+      return { ...result, ok: true };
+    } catch (err) {
+      return { ...result, error: publicError(err).error };
+    }
+  }
+
+  private handleRead(res: ServerResponse, pathname: string): void {
+    if (pathname === '/api/flows/meta') {
+      const policy = this.readPolicy();
+      const empty = policy.isEmpty();
+      const flows = empty ? [] : this.catalog.list().map((entry) => ({
+        ...entry,
+        preflight: this.engine.preflight(entry.def, mainPath(entry.def)[0]),
+      }));
+      const problems = [...policy.problems(), ...this.catalog.problems()];
+      if (this.policyProblem) problems.push(this.policyProblem);
+      json(res, 200, {
+        flows, empty, problems,
+        combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
+        repos: policy.repoIds(), docDirs: policy.docDirIds(),
+      });
+      return;
+    }
+    if (pathname === '/api/flows/runs') {
+      json(res, 200, { runs: this.snapshot().runs });
+      return;
+    }
+    const runMatch = /^\/api\/flows\/runs\/([^/]+)$/.exec(pathname);
+    if (runMatch) {
+      const run = this.store.get(runMatch[1]);
+      if (!run) throw notFound();
+      json(res, 200, { run });
+      return;
+    }
+    const artifactMatch = /^\/api\/flows\/artifacts\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (!artifactMatch) throw notFound();
+    const text = this.engine.readArtifact(artifactMatch[1], artifactMatch[2]);
+    if (text === null) throw notFound();
+    res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+    res.end(text);
+  }
+
+  private requireWritable(): void {
+    if (this.recovering) throw new FlowError('conflict', '복구 중');
+    if (this.stopping) throw new FlowError('conflict', '흐름 엔진이 멈춰 있음');
+  }
+
+  private readPolicy(): FlowPolicy {
+    try {
+      const { mtimeMs } = fs.statSync(CONFIG_FILE);
+      if (mtimeMs === this.policyMtime) return this.policy;
+      this.policyMtime = mtimeMs;
+      const saved = readSavedFlow();
+      if (!saved.ok) {
+        this.policyProblem = `config.json을 읽지 못해 마지막 정책을 씀: ${saved.error}`;
+      } else {
+        this.policy = new FlowPolicy(saved.flow);
+        this.policyProblem = undefined;
+      }
+    } catch (err) {
+      this.policyMtime = undefined;
+      this.policyProblem = `config.json을 읽지 못해 마지막 정책을 씀: ${errorMessage(err)}`;
+    }
+    return this.policy;
+  }
+
+  private readonly queueRun = (run: FlowRun): void => {
+    const queued = this.pending.get(run.id);
+    if (queued) {
+      queued.run = run;
+      return;
+    }
+    const timer = setTimeout(() => {
+      const latest = this.pending.get(run.id)!;
+      this.pending.delete(run.id);
+      this.broadcast({ type: 'flow_run', run: latest.run });
+    }, RUN_EVENT_DELAY_MS);
+    this.pending.set(run.id, { run, timer });
+  };
+}
+
+export function decisionResult(value: Body, error?: string): FlowDecisionResult {
+  return {
+    type: 'flow_decision_result',
+    runId: typeof value.runId === 'string' ? value.runId : '',
+    nodeId: typeof value.nodeId === 'string' ? value.nodeId : '',
+    ok: false,
+    ...(error !== undefined && { error }),
+  };
+}

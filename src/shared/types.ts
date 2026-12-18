@@ -1,5 +1,9 @@
 import type { ControlKind } from './control-protocol.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
+import type { DecisionInput } from '../flow/engine.js';
+import type { FlowRun } from '../flow/types.js';
+
+export type FlowRunSummary = Pick<FlowRun, 'id' | 'rev' | 'defName' | 'repoId' | 'status' | 'current' | 'createdAt' | 'updatedAt'>;
 
 export const SESSION_STATUSES = ['idle', 'working', 'waiting_input'] as const;
 
@@ -86,6 +90,10 @@ export type QuestionState = 'answered' | 'closed' | 'expired';
 
 /** Messages sent between channel server and hub */
 export type ChannelMessage =
+  | { type: 'flow_runs'; runs: FlowRunSummary[] }
+  | { type: 'flow_run'; run: FlowRun }
+  | ({ type: 'flow_decision'; runId: string } & DecisionInput)
+  | { type: 'flow_decision_result'; runId: string; nodeId: string; ok: boolean; error?: string }
   | { type: 'register'; session: SessionInfo }
   | { type: 'hub_info'; features: string[] }
   | { type: 'status'; sessionId: string; status: SessionStatus }

@@ -1,9 +1,12 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken } from './shared/config.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub } from './shared/config.js';
+import type { AppConfig } from './shared/types.js';
 import { findCodex } from './codex/transport.js';
 import { runFromCli, type RunIo } from './codex/run.js';
 import { geminiRunFromCli } from './agy/run.js';
@@ -173,38 +176,119 @@ async function hubStart(daemon: boolean) {
     installCrashGuard('hub foreground');
     logStartup('Hub foreground');
     const { HubServer } = await import('./hub/server.js');
-    const hub = new HubServer(config);
+    const shutdown = async () => {
+      console.log('\nShutting down...');
+      await hub.stop();
+      removeHubPid(PID_FILE, process.pid);
+      process.exit(0);
+    };
+    const hub = new HubServer(config, { onShutdown: shutdown });
     await hub.start();
 
     // Write PID file even in foreground
     ensureConfigDir();
     fs.writeFileSync(PID_FILE, String(process.pid), 'utf-8');
 
-    const shutdown = async () => {
-      console.log('\nShutting down...');
-      await hub.stop();
-      if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE);
-      process.exit(0);
-    };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
   }
 }
 
-function hubStop() {
-  if (!fs.existsSync(PID_FILE)) {
-    console.log('Hub is not running (no PID file found)');
-    return;
+function readHubPid(file: string): number | undefined {
+  try {
+    const text = fs.readFileSync(file, 'utf-8').trim();
+    return /^\d+$/.test(text) ? Number(text) : NaN;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    return undefined;
+  }
+}
+
+function removeHubPid(file: string, pid: number): void {
+  try {
+    if (readHubPid(file) === pid) fs.unlinkSync(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
+async function listeningPid(port: number): Promise<number | undefined> {
+  if (process.platform !== 'win32') return undefined;
+  const { stdout } = await promisify(execFile)('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command',
+    `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess`,
+  ], { windowsHide: true, timeout: 5000, encoding: 'utf8' });
+  const owners = new Set(stdout.trim().split(/\s+/).map(Number));
+  const [owner] = owners;
+  return owners.size === 1 && Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
+}
+
+type HubStopDeps = {
+  pidFile?: string;
+  hub?: Partial<AppConfig['hub']>;
+  env?: NodeJS.ProcessEnv;
+  fetch?: typeof fetch;
+  ownerPid?: typeof listeningPid;
+  kill?: (pid: number) => void;
+  out?: (message: string) => void;
+  err?: (message: string) => void;
+};
+
+export async function hubStop({
+  pidFile = PID_FILE, hub, env, fetch: hubFetch = fetch, ownerPid = listeningPid,
+  kill = (pid) => process.kill(pid, 'SIGTERM'), out = console.log, err = console.error,
+}: HubStopDeps = {}): Promise<number> {
+  const pid = readHubPid(pidFile);
+  if (pid === undefined) {
+    out('Hub is not running (no PID file found)');
+    return 0;
+  }
+  const { baseUrl, token } = resolveWorkflowsHub(hub ?? readSavedHub(), env);
+  const port = Number(new URL(baseUrl).port || 80);
+  const refuse = () => {
+    err(`허브를 확인할 수 없어 끝내지 않았다: PID ${pid}, 포트 ${port}`);
+    return 1;
+  };
+  const stopped = () => {
+    removeHubPid(pidFile, pid);
+    out(`Hub stopped (PID: ${pid})`);
+    return 0;
+  };
+  if (!Number.isSafeInteger(pid) || pid <= 0) return refuse();
+
+  const headers = authHeaders(token);
+  let requested = false;
+  try {
+    const status = await hubFetch(`${baseUrl}/api/status`, { headers, redirect: 'manual', signal: AbortSignal.timeout(3000) });
+    if (!status.ok) return refuse();
+    const body = await status.json().catch(() => null) as { pid?: unknown } | null;
+    if (body?.pid !== pid) return refuse();
+    requested = true;
+    const shutdown = await hubFetch(`${baseUrl}/api/shutdown`, {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
+      redirect: 'manual', signal: AbortSignal.timeout(3000),
+    });
+    if (!shutdown.ok) return refuse();
+    await shutdown.arrayBuffer();
+  } catch (error) {
+    logger.debug('Hub shutdown request failed:', error);
+  }
+  if (requested) {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      if (!isProcessRunning(pid)) return stopped();
+      await delay(100);
+    }
   }
 
-  const pid = parseInt(fs.readFileSync(PID_FILE, 'utf-8').trim(), 10);
   try {
-    process.kill(pid, 'SIGTERM');
-    console.log(`Hub stopped (PID: ${pid})`);
-  } catch {
-    console.log('Hub process not found (may have already stopped)');
+    if (await ownerPid(port) !== pid) return refuse();
+    kill(pid);
+  } catch (error) {
+    logger.debug('Hub port owner could not be stopped:', error);
+    return refuse();
   }
-  fs.unlinkSync(PID_FILE);
+  return stopped();
 }
 
 async function hubStatus() {
@@ -580,7 +664,7 @@ async function main() {
       const daemon = args.includes('-d') || args.includes('--daemon');
       await hubStart(daemon);
     } else if (sub === 'stop') {
-      hubStop();
+      process.exitCode = await hubStop();
     } else if (sub === 'status') {
       await hubStatus();
     } else {
@@ -714,7 +798,9 @@ async function main() {
   process.exit(1);
 }
 
-main().catch((err) => {
-  logger.error('CLI error:', err);
-  process.exit(1);
-});
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    logger.error('CLI error:', err);
+    process.exit(1);
+  });
+}

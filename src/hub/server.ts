@@ -29,6 +29,7 @@ import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
 import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
 import { readAgyLimits } from '../agy/usage.js';
+import { decisionResult, FlowManager, readFlowBody, sendFlowError, type FlowManagerOptions } from './flows.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
 import { QuestionBook } from './questions.js';
@@ -74,7 +75,7 @@ const FLOW_ASSET_TYPES: Record<string, string> = {
 
 const isFlowRoute = (p: string) => p === '/flow' || p.startsWith('/flow/') || p === '/api/flows' || p.startsWith('/api/flows/');
 
-export type HubFlowOptions = {
+export type HubFlowOptions = FlowManagerOptions & {
   isLocalRequest?: (req: http.IncomingMessage) => boolean;
   assetDir?: string;
 };
@@ -124,6 +125,8 @@ export class HubServer {
   private codexEnabled: boolean;
   private flowEnabled: boolean;
   private flowOptions: HubFlowOptions;
+  private flowManager?: FlowManager;
+  private readonly onShutdown?: () => void | Promise<void>;
   private codexSupervisor?: CodexSupervisor;
   private stopping?: Promise<void>;
   private wssCodex: WebSocketServer;
@@ -151,6 +154,7 @@ export class HubServer {
       readGeminiLimits?: () => Promise<AgentLimits | null>;
       geminiIntervalMs?: number;
       flow?: HubFlowOptions;
+      onShutdown?: () => void | Promise<void>;
     } = {},
   ) {
     this.codexCallTimeoutMs = options.codexCallTimeoutMs ?? 60_000;
@@ -164,6 +168,27 @@ export class HubServer {
     this.codexEnabled = config?.codex?.enabled === true;
     this.flowEnabled = config?.flow?.enabled === true;
     this.flowOptions = options.flow ?? {};
+    this.onShutdown = options.onShutdown;
+    if (this.flowEnabled) {
+      this.flowManager = new FlowManager(config?.flow, {
+        ...this.flowOptions,
+        limits: this.flowOptions.limits ?? (async (ai, model) => {
+          const readAt = Date.now();
+          try {
+            const limits = ai === 'gemini' ? await this.readGeminiLimits() : this.readUsageLimits()[ai];
+            return { ai, model, readAt, limits };
+          } catch (err) {
+            return { ai, model, readAt, limits: null, error: err instanceof Error ? err.message : String(err) };
+          }
+        }),
+      }, (msg) => {
+        if (!this.token) return;
+        const data = JSON.stringify(msg);
+        for (const [ws, info] of this.dashboardSocketInfo) {
+          if (info.isLocal && ws.readyState === WebSocket.OPEN) ws.send(data);
+        }
+      });
+    }
 
     if (config?.notifications) {
       this.notifier.configure({
@@ -236,6 +261,7 @@ export class HubServer {
   }
 
   async start(): Promise<void> {
+    this.flowManager?.recover();
     this.cleanupUploads();
     this.startHeartbeat();
     this.startUsageLimits();
@@ -255,41 +281,41 @@ export class HubServer {
   }
 
   stop(): Promise<void> {
-    // The caller exits the process once stop settles, so a second signal must not settle before the first stop's adapter wait.
+    // Every caller waits for flow state and the adapter before it can exit the process.
     if (this.stopping) return this.stopping;
-    const adapterStopped = this.codexSupervisor?.stop();
-    this.codexSupervisor = undefined;
-    const serverStopped = new Promise<void>((resolve) => {
-      // Stop heartbeat
-      if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
-      if (this.usageLimitsTimer) clearInterval(this.usageLimitsTimer);
-      if (this.geminiTimer) clearInterval(this.geminiTimer);
+    this.stopping = (async () => {
+      await this.flowManager?.stop();
+      const adapterStopped = this.codexSupervisor?.stop();
+      this.codexSupervisor = undefined;
+      const serverStopped = new Promise<void>((resolve) => {
+        if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
+        if (this.usageLimitsTimer) clearInterval(this.usageLimitsTimer);
+        if (this.geminiTimer) clearInterval(this.geminiTimer);
+        this.telegramBot?.stopPolling();
 
-      // Stop telegram bot
-      if (this.telegramBot) this.telegramBot.stopPolling();
+        for (const ws of this.channelSockets.values()) ws.terminate();
+        for (const ws of this.dashboardSockets) ws.terminate();
+        for (const { ws } of this.codexAdapters.values()) ws.terminate();
+        this.channelSockets.clear();
+        this.dashboardSockets.clear();
 
-      // Force-close all WebSocket connections
-      for (const ws of this.channelSockets.values()) ws.terminate();
-      for (const ws of this.dashboardSockets) ws.terminate();
-      for (const { ws } of this.codexAdapters.values()) ws.terminate();
-      this.channelSockets.clear();
-      this.dashboardSockets.clear();
-
-      this.wssChannel.close();
-      this.wssDashboard.close();
-      this.wssCodex.close();
-      this.httpServer.close(() => {
-        logger.info('Hub server stopped');
-        resolve();
+        this.wssChannel.close();
+        this.wssDashboard.close();
+        this.wssCodex.close();
+        const deadline = setTimeout(() => {
+          logger.warn('Force shutting down');
+          this.httpServer.closeAllConnections?.();
+          resolve();
+        }, 3000);
+        this.httpServer.close(() => {
+          clearTimeout(deadline);
+          logger.info('Hub server stopped');
+          resolve();
+        });
+        this.httpServer.closeIdleConnections?.();
       });
-
-      // Force resolve after 3 seconds if server won't close
-      setTimeout(() => {
-        logger.warn('Force shutting down');
-        resolve();
-      }, 3000);
-    });
-    this.stopping = Promise.all([serverStopped, adapterStopped]).then(() => {});
+      await Promise.all([serverStopped, adapterStopped]);
+    })();
     return this.stopping;
   }
 
@@ -314,7 +340,9 @@ export class HubServer {
       this.handleLogin(req, res);
       return;
     }
-    if (!this.authorized(req, false)) {
+    const tokenRequired = url.pathname === '/api/shutdown' || url.pathname === '/api/flows'
+      || url.pathname.startsWith('/api/flows/');
+    if ((tokenRequired && !this.token) || !this.authorized(req, false)) {
       this.jsonResponse(res, 401, { error: 'Unauthorized' });
       return;
     }
@@ -326,6 +354,8 @@ export class HubServer {
     // Route
     if (url.pathname === '/api/sessions' && req.method === 'GET') {
       this.jsonResponse(res, 200, { sessions: this.sessions.getAll() });
+    } else if (url.pathname === '/api/shutdown' && req.method === 'POST' && this.isFlowLocal(req)) {
+      void this.handleShutdown(req, res);
     } else if (url.pathname === '/api/status' && req.method === 'GET') {
       this.jsonResponse(res, 200, {
         running: true,
@@ -417,12 +447,30 @@ export class HubServer {
   }
 
   private handleFlowHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL): void {
-    if (this.flowEnabled && this.isFlowLocal(req) && req.method === 'GET'
-      && (url.pathname === '/flow' || url.pathname.startsWith(FLOW_VENDOR_PREFIX))) {
-      this.serveFlowAsset(res, url);
-      return;
+    if (this.flowManager && this.isFlowLocal(req)) {
+      if (url.pathname.startsWith('/api/flows/')) {
+        void this.flowManager.handleHttp(req, res, url.pathname);
+        return;
+      }
+      if (req.method === 'GET' && (url.pathname === '/flow' || url.pathname.startsWith(FLOW_VENDOR_PREFIX))) {
+        this.serveFlowAsset(res, url);
+        return;
+      }
     }
     this.jsonResponse(res, 404, { error: 'Not found' });
+  }
+
+  private async handleShutdown(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    try {
+      await readFlowBody(req, []);
+      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify({ ok: true, pid: process.pid }), () => {
+        void Promise.resolve().then(() => this.onShutdown ? this.onShutdown() : this.stop())
+          .catch((err) => logger.error('Hub shutdown failed:', err));
+      });
+    } catch (err) {
+      sendFlowError(res, err);
+    }
   }
 
   private serveFlowAsset(res: http.ServerResponse, url: URL): void {
@@ -944,11 +992,25 @@ export class HubServer {
     ws.send(JSON.stringify({ type: 'workflows_list', workflows: this.workflows.all(Date.now()) } satisfies ChannelMessage));
     const features = [...HUB_FEATURES, ...(this.flowEnabled && isLocal ? [FLOW_FEATURE] : [])];
     ws.send(JSON.stringify({ type: 'hub_info', features } satisfies ChannelMessage));
+    if (isLocal && this.token && this.flowManager) ws.send(JSON.stringify(this.flowManager.snapshot()));
 
     ws.on('message', (data) => {
       try {
         const msg = JSON.parse(data.toString()) as ChannelMessage;
-        if (msg.type === 'message_to_session') {
+        if (msg.type === 'flow_decision') {
+          const send = (result: ReturnType<typeof decisionResult>) => {
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(result));
+          };
+          const info = this.dashboardSocketInfo.get(ws);
+          if (this.flowManager && info?.isLocal && info.cookieOnly) {
+            void this.flowManager.decide(msg).then(send).catch((err) => {
+              logger.error('Flow decision failed:', err);
+              send(decisionResult(msg, 'Internal server error'));
+            });
+          } else {
+            send(decisionResult(msg, 'Forbidden'));
+          }
+        } else if (msg.type === 'message_to_session') {
           const channelWs = this.channelSockets.get(msg.sessionId);
           const refusal = this.agyRefusal(msg.sessionId);
           if (refusal) {
@@ -1510,15 +1572,13 @@ if (isEntryScript(process.argv[1], ['/hub/server.js', '/hub/server.ts'])) {
   installCrashGuard('hub daemon');
   logStartup('Hub daemon');
   const config = loadConfig();
-  const hub = new HubServer(config);
+  const shutdown = (): Promise<void> => hub.stop().then(() => { process.exit(0); });
+  const hub = new HubServer(config, { onShutdown: shutdown });
   hub.start().catch((err) => {
     logger.error('Failed to start hub:', err);
     process.exit(1);
   });
 
-  const shutdown = () => {
-    hub.stop().then(() => process.exit(0));
-  };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }

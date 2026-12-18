@@ -1,0 +1,391 @@
+import './isolate-home.js';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import WebSocket from 'ws';
+import { dashboardCookieValue } from '../src/hub/auth.js';
+import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
+import { PRESETS } from '../src/flow/presets.js';
+import type { StartInput } from '../src/flow/engine.js';
+import type { FlowRun } from '../src/flow/types.js';
+import { CONFIG_FILE } from '../src/shared/constants.js';
+import type { FlowConfigInput } from '../src/shared/types.js';
+import { ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, seedRun } from './helpers/flow-engine-fixture.js';
+
+const PORT = 7980;
+// Existing hub tests use IPv4 on these ports.
+const BASE = `http://[::1]:${PORT}`;
+const TOKEN = 'isolated-hub-flow-token';
+const AUTH = { Authorization: `Bearer ${TOKEN}` };
+const COOKIE = { Cookie: `ca_session=${dashboardCookieValue(TOKEN)}` };
+const REMOTE = { ...COOKIE, 'X-Test-Remote': '1' };
+const RUNS = '/api/flows/runs';
+const META = '/api/flows/meta';
+const INPUT = { defId: 'sdd', instruction: '작업 지시', repoId: 'repo', docDirId: 'docs' };
+const TERMINATION = { confirmEnded: async () => 'ended' as const, endHandle: async () => {} };
+
+function fixture(t: TestContext, opts: { clone?: boolean } = {}) {
+  assert.equal(os.homedir(), process.env.HOME);
+  assert.equal(os.homedir(), process.env.USERPROFILE);
+  const dir = fs.mkdtempSync(path.join(os.homedir(), 'hub-flow-'));
+  const repo = path.join(dir, 'repo');
+  const docs = path.join(dir, 'docs');
+  fs.mkdirSync(docs);
+  if (opts.clone) {
+    execFileSync('git', ['clone', '--shared', '--no-checkout', '--quiet', '.', repo], { windowsHide: true });
+  }
+  fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+  const flow: FlowConfigInput = {
+    enabled: true,
+    combos: COMBOS.map((combo) => ({ ...combo })),
+    repos: [{ id: 'repo', path: repo }],
+    docDirs: [{ id: 'docs', path: docs }],
+  };
+  const hubConfig = { host: '::1', port: PORT, token: TOKEN };
+  const save = (next: FlowConfigInput) => {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ hub: hubConfig, flow: next }));
+  };
+  const agent = new FakeAgent();
+  return {
+    dir, docs, flow, save, agent,
+    async start(next = flow, options: HubFlowOptions = {}, onShutdown?: () => void) {
+      save(next);
+      const hub = new HubServer({ hub: hubConfig, flow: next, notifications: { desktop: false, sound: false } }, {
+        flow: {
+          dir, caps: ALL_CAPS, agent: agent.run, termination: TERMINATION,
+          limits: async (ai, model) => ({ ai, model, limits: null, readAt: Date.now() }),
+          isLocalRequest: (req) => req.headers['x-test-remote'] === undefined,
+          ...options,
+        },
+        readGeminiLimits: async () => null,
+        onShutdown,
+      });
+      t.after(async () => {
+        await hub.stop();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+      });
+      await hub.start();
+      return hub;
+    },
+  };
+}
+
+const get = (url: string, headers: Record<string, string> = AUTH) =>
+  fetch(BASE + url, { headers: { Connection: 'close', ...headers } });
+const postRaw = (url: string, body?: string, headers: Record<string, string> = AUTH) =>
+  fetch(BASE + url, { method: 'POST', headers: { ...headers, Connection: 'close', 'Content-Type': 'application/json' }, body });
+const post = (url: string, body: object = {}) => postRaw(url, JSON.stringify(body));
+
+async function startRun(input: StartInput = INPUT): Promise<FlowRun> {
+  const res = await post(RUNS, input);
+  assert.equal(res.status, 201, await res.clone().text());
+  return (await res.json()).run;
+}
+
+async function detail(id: string): Promise<FlowRun> {
+  const res = await get(`${RUNS}/${id}`);
+  assert.equal(res.status, 200);
+  return (await res.json()).run;
+}
+
+async function until<T>(read: () => T | Promise<T>, ready: (value: T) => unknown): Promise<T> {
+  const end = Date.now() + 4_000;
+  do {
+    const value = await read();
+    if (ready(value)) return value;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  } while (Date.now() < end);
+  assert.fail('timed out waiting for hub state');
+}
+
+async function socket(t: TestContext, headers: Record<string, string> = COOKIE, query = '') {
+  const ws = new WebSocket(`ws://[::1]:${PORT}/ws/dashboard${query}`, { headers });
+  t.after(() => ws.terminate());
+  const inbox: any[] = [];
+  ws.on('message', (data) => inbox.push(JSON.parse(data.toString())));
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+  await until(() => inbox, (messages) => messages.some((m) => m.type === 'hub_info'));
+  return { ws, inbox };
+}
+
+async function decide(sock: Awaited<ReturnType<typeof socket>>, decision: object) {
+  const offset = sock.inbox.length;
+  sock.ws.send(JSON.stringify({ type: 'flow_decision', ...decision }));
+  return until(() => sock.inbox.slice(offset).find((m) => m.type === 'flow_decision_result'), Boolean);
+}
+
+function seedInterrupted(dir: string) {
+  const definition = PRESETS[0];
+  const run: FlowRun = {
+    id: 'interrupted', rev: 4, definition, defId: definition.id, defName: definition.name,
+    instruction: 'interrupted', repoId: 'repo', repoKey: 'repo-key', docDirId: 'docs',
+    status: 'running', current: 'chat', artifacts: [], chat: [], decisions: [], pauseSeq: 0,
+    createdAt: 1, updatedAt: 1,
+    steps: { chat: emptyStep('chat', { status: 'running', currentAttemptId: 'attempt', attempts: [{
+      id: 'attempt', no: 1, startedAt: 1, termination: 'running',
+      handles: [{ kind: 'process', pid: 123, parentPid: 0, creationTime: null }],
+      checkpoint: { commits: [], artifactIds: [] },
+    }] }) },
+  };
+  seedRun(path.join(dir, 'runs'), run);
+  return run;
+}
+
+test('start, list and detail round-trip with increasing revisions and local-only flow events', async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start();
+  const local = await socket(t);
+  const remote = await socket(t, REMOTE);
+  const initial = await until(() => local.inbox.find((m) => m.type === 'flow_runs'), Boolean);
+  assert.deepEqual(initial.runs, []);
+  assert.equal(local.inbox.indexOf(initial), local.inbox.findIndex((m) => m.type === 'hub_info') + 1);
+
+  const started = await startRun();
+  const first = await until(() => local.inbox.find((m) => m.type === 'flow_run'), Boolean);
+  const paused = await until(() => detail(started.id), (r) => r.steps.chat.pause?.kind === 'chat');
+  const { id, rev, defName, repoId, status, current, createdAt, updatedAt } = paused;
+  assert.deepEqual((await (await get(RUNS)).json()).runs, [{ id, rev, defName, repoId, status, current, createdAt, updatedAt }]);
+  assert.equal(paused.instruction, INPUT.instruction);
+
+  const turn = deferred();
+  fx.agent.script = async () => { await turn.promise; return undefined; };
+  try {
+    assert.equal((await post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: '추가 입력' })).status, 202);
+    assert.equal((await post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: '중복' })).status, 409);
+    const newer = await until(() => local.inbox.find((m) => m.type === 'flow_run' && m.run.rev > first.run.rev), Boolean);
+    assert.equal(newer.run.id, id);
+    assert.ok(newer.run.chat.some((m: { text: string }) => m.text === '추가 입력'));
+    assert.equal(remote.inbox.some((m) => m.type === 'flow_runs' || m.type === 'flow_run'), false);
+    const reconnected = await socket(t);
+    const snapshot = await until(() => reconnected.inbox.find((m) => m.type === 'flow_runs'), Boolean);
+    assert.equal(snapshot.runs[0].id, id);
+    assert.ok(snapshot.runs[0].rev >= newer.run.rev);
+  } finally {
+    turn.resolve();
+  }
+});
+
+test('only a local cookie-only dashboard can approve, and each decision result is private', async (t) => {
+  const fx = fixture(t, { clone: true });
+  fx.agent.script = (req, role) => role === 'implement' ? FakeAgent.untilAborted(req) : undefined;
+  await fx.start();
+  const run = await startRun();
+  const url = `${RUNS}/${run.id}`;
+  await until(() => detail(run.id), (r) => r.steps.chat.pause?.kind === 'chat');
+  assert.equal((await post(`${url}/chat/confirm`, { nodeId: 'chat' })).status, 200);
+  const approval = await until(() => detail(run.id), (r) => r.steps.approve.pause?.kind === 'approve');
+  const pause = approval.steps.approve.pause!;
+  assert.equal(pause.kind, 'approve');
+  const decision = { runId: run.id, nodeId: 'approve', visit: pause.visit, action: 'approve', artifactVersion: pause.artifactVersion };
+  const observer = await socket(t);
+  const cookie = await socket(t);
+  const bearer = await socket(t, AUTH);
+  const query = await socket(t, COOKIE, `?token=${TOKEN}`);
+  const remote = await socket(t, REMOTE);
+  for (const denied of [bearer, query, remote]) {
+    assert.equal((await decide(denied, decision)).ok, false);
+    assert.equal((await detail(run.id)).rev, approval.rev);
+  }
+  assert.equal((await decide(cookie, { ...decision, visit: 'wrong' })).ok, false);
+  assert.equal((await decide(cookie, { ...decision, unknown: true })).ok, false);
+  assert.equal((await decide(cookie, decision)).ok, true);
+  await until(() => fx.agent.roles(), (roles) => roles.includes('implement'));
+  assert.equal((await detail(run.id)).current, 'implement');
+  const rejected = await decide(cookie, decision);
+  assert.deepEqual({ runId: rejected.runId, nodeId: rejected.nodeId, ok: rejected.ok }, { runId: run.id, nodeId: 'approve', ok: false });
+  assert.ok(rejected.error);
+  assert.equal(observer.inbox.some((m) => m.type === 'flow_decision_result'), false);
+});
+
+test('flow HTTP validates bodies, IDs, enumerations and run state', async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start();
+  for (const body of [
+    'null', '[]', '123', '{', JSON.stringify({ ...INPUT, repoId: 'missing' }),
+    JSON.stringify({ ...INPUT, repoPath: fx.dir }), JSON.stringify({ ...INPUT, repoId: '../repo' }),
+    JSON.stringify({ ...INPUT, instruction: 1 }), JSON.stringify({ ...INPUT, instruction: '\u00a0\u3000' }),
+    JSON.stringify({ ...INPUT, startKind: 'review' }), JSON.stringify({ ...INPUT, priorArtifact: null }),
+  ]) {
+    const res = await postRaw(RUNS, body);
+    assert.equal(res.status, 400, body);
+    assert.ok((await res.json()).error);
+  }
+  const { id } = await startRun();
+  assert.equal((await post(`${RUNS}/${id}/resolve`, { nodeId: 'chat', action: 'other' })).status, 400);
+  assert.equal((await post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: ' ' })).status, 400);
+  assert.equal((await post(`${RUNS}/${id}/cleanup`)).status, 409);
+  assert.equal((await postRaw(`${RUNS}/${id}/cancel`)).status, 200);
+  assert.equal((await detail(id)).status, 'cancelled');
+  assert.equal((await get(`${RUNS}/missing`)).status, 404);
+  assert.equal((await post(`${RUNS}/missing/cancel`)).status, 404);
+});
+
+test('artifact reads return registered Markdown and reject unregistered or unsafe IDs', async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start();
+  const text = '# 앞 산출물\n본문';
+  const run = await startRun({ ...INPUT, priorArtifact: text });
+  const artifact = run.artifacts[0];
+  const prefix = `/api/flows/artifacts/${run.id}`;
+  const res = await get(`${prefix}/${artifact.id}`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'text/markdown; charset=utf-8');
+  assert.equal(await res.text(), text);
+  fs.writeFileSync(path.join(fx.docs, 'other.md'), 'unregistered');
+  for (const url of [`${prefix}/other`, `${prefix}/bad%2fid`, `${prefix}/bad.id`, `/api/flows/artifacts/bad.id/${artifact.id}`]) {
+    assert.equal((await get(url)).status, 404, url);
+  }
+});
+
+test('startup marks running files aborted and sends recovered summaries', async (t) => {
+  const fx = fixture(t);
+  const seeded = seedInterrupted(fx.dir);
+  await fx.start();
+  const local = await socket(t);
+  const initial = await until(() => local.inbox.find((m) => m.type === 'flow_runs'), Boolean);
+  assert.equal(initial.runs[0].id, seeded.id);
+  assert.equal(initial.runs[0].status, 'aborted');
+  const recovered = JSON.parse(fs.readFileSync(path.join(fx.dir, 'runs', `${seeded.id}.json`), 'utf8'));
+  assert.equal(recovered.status, 'aborted');
+  assert.ok(recovered.rev > seeded.rev);
+});
+
+test('enabled alone yields empty metadata and rejects a start with a reason', async (t) => {
+  await fixture(t).start({ enabled: true });
+  const meta = await (await get(META)).json();
+  assert.equal(meta.empty, true);
+  for (const list of [meta.flows, meta.repos, meta.docDirs, ...Object.values(meta.combos)]) assert.deepEqual(list, []);
+  const res = await post(RUNS, INPUT);
+  assert.equal(res.status, 400);
+  assert.match((await res.json()).error, /허용 목록이 비어 있음/);
+});
+
+test('shutdown responds before it closes a disabled hub and is authenticated', async (t) => {
+  const fx = fixture(t);
+  let shutdown: Promise<void> | undefined;
+  const hub = await fx.start({ enabled: false }, {}, () => {
+    shutdown = hub.stop();
+  });
+  assert.equal((await postRaw('/api/shutdown', '{}', {})).status, 401);
+  assert.equal((await postRaw('/api/shutdown', '{}', REMOTE)).status, 404);
+  assert.equal((await post('/api/shutdown', { extra: true })).status, 400);
+  const res = await post('/api/shutdown');
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, pid: process.pid });
+  await until(() => Boolean(shutdown), Boolean);
+  await shutdown;
+  await assert.rejects(get('/api/status'));
+});
+
+test('stop aborts the active agent and persists its termination before closing', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const returning = deferred();
+  fx.agent.script = async (req) => {
+    req.onHandle?.({ kind: 'process', pid: 123, parentPid: 0, creationTime: null });
+    const result = await FakeAgent.untilAborted(req);
+    await returning.promise;
+    return result;
+  };
+  const hub = await fx.start();
+  const run = await startRun();
+  try {
+    await until(() => detail(run.id), (r) => r.steps.chat.pause?.kind === 'chat');
+    assert.equal((await post(`${RUNS}/${run.id}/chat`, { nodeId: 'chat', text: '진행 중에 종료' })).status, 202);
+    const active = await until(() => fx.agent.calls[0], Boolean);
+    const stopped = hub.stop();
+    await until(() => active.signal.aborted, Boolean);
+    assert.equal((await get('/api/status')).status, 200);
+    const file = path.join(fx.dir, 'runs', `${run.id}.json`);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).status, 'aborted');
+    returning.resolve();
+    await stopped;
+    const saved: FlowRun = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(saved.status, 'aborted');
+    assert.equal(saved.steps.chat.attempts[0].termination, 'confirmed');
+    await assert.rejects(get('/api/status'));
+  } finally {
+    returning.resolve();
+  }
+});
+
+test('metadata retains the last policy for broken config and reloads a repaired file without changing the gate', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+  assert.deepEqual((await (await get(META)).json()).repos, ['repo']);
+  const bytes = Buffer.from('{"hub": {"token": "unchanged"}, "flow":');
+  fs.writeFileSync(CONFIG_FILE, bytes);
+  fs.utimesSync(CONFIG_FILE, new Date(), new Date(Date.now() - 5000));
+  const broken = await (await get(META)).json();
+  assert.deepEqual(broken.repos, ['repo']);
+  assert.ok(broken.problems.some((p: string) => p.startsWith('config.json을 읽지 못해 마지막 정책을 씀: ')));
+  assert.deepEqual(fs.readFileSync(CONFIG_FILE), bytes);
+  fx.save({ ...fx.flow, enabled: false, repos: [{ id: 'new', path: fx.dir }] });
+  const repaired = await (await get(META)).json();
+  assert.deepEqual(repaired.repos, ['new']);
+  assert.deepEqual(repaired.problems, []);
+});
+
+test('recovery gates HTTP writes and socket decisions while reads remain available', async (t) => {
+  const fx = fixture(t);
+  const run = seedInterrupted(fx.dir);
+  let checking = false;
+  const recover = deferred<'ended'>();
+  try {
+    await fx.start(fx.flow, { termination: {
+      ...TERMINATION,
+      confirmEnded: async () => { checking = true; return recover.promise; },
+    } });
+    const blocked = await post(RUNS, INPUT);
+    assert.equal(blocked.status, 409);
+    assert.match((await blocked.json()).error, /복구 중/);
+    assert.equal(checking, true);
+    const client = await socket(t);
+    const result = await decide(client, { runId: run.id, nodeId: 'chat', visit: 1, action: 'release' });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /복구 중/);
+    assert.equal((await get(RUNS)).status, 200);
+    recover.resolve('ended');
+    await until(() => detail(run.id), (r) => r.steps.chat.attempts[0].termination === 'confirmed');
+    assert.equal((await post(RUNS, { ...INPUT, repoId: 'missing' })).status, 400);
+  } finally {
+    recover.resolve('ended');
+  }
+});
+
+test('meta resolves preset nodes, reports preflight and includes catalog problems', async (t) => {
+  const fx = fixture(t);
+  fs.writeFileSync(path.join(fx.dir, 'definitions.json'), '{');
+  await fx.start(fx.flow, { caps: { ...ALL_CAPS, claude: { ...ALL_CAPS.claude, readOnly: false } } });
+  const meta = await (await get(META)).json();
+  assert.ok(meta.problems.includes('Definitions file must contain a JSON array.'));
+  assert.deepEqual(meta.flows.map((f: { id: string }) => f.id), ['design-then-implement', 'sdd']);
+  for (const flow of meta.flows) {
+    assert.equal(flow.available, true);
+    assert.equal(flow.def.nodes[0].model, COMBOS[0].model);
+    assert.equal(flow.def.nodes[0].effort, COMBOS[0].effort);
+    assert.ok(flow.preflight.some((p: string) => /claude.*읽기 전용/.test(p)));
+  }
+});
+
+test('release only accepts a cookie-only decision and persists the abandoned attempt', async (t) => {
+  const fx = fixture(t);
+  const run = seedInterrupted(fx.dir);
+  await fx.start(fx.flow, { termination: { ...TERMINATION, confirmEnded: async () => 'unknown' } });
+  const awaiting = await until(() => detail(run.id), (r) => r.steps.chat.attempts[0].termination === 'unconfirmed');
+  const release = { runId: run.id, nodeId: 'chat', visit: awaiting.steps.chat.pause!.visit, action: 'release' };
+  const bearer = await socket(t, AUTH);
+  const query = await socket(t, {}, `?token=${TOKEN}`);
+  const cookie = await socket(t);
+  for (const client of [bearer, query]) assert.equal((await decide(client, release)).ok, false);
+  assert.equal((await detail(run.id)).rev, awaiting.rev);
+  assert.equal((await decide(cookie, release)).ok, true);
+  const closed = await detail(run.id);
+  assert.equal(closed.steps.chat.attempts[0].termination, 'abandoned');
+  assert.ok(closed.finishedAt);
+});
