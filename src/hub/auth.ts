@@ -45,6 +45,12 @@ export function isAuthorized(req: RequestLike, token: string, allowQueryToken: b
   return false;
 }
 
+export function isCookieOnlyAuth(req: RequestLike, token: string | undefined): boolean {
+  if (!token || req.headers.authorization !== undefined) return false;
+  if (new URL(req.url ?? '/', 'http://hub').searchParams.has('token')) return false;
+  return safeEqual(parseCookies(req.headers.cookie)[SESSION_COOKIE], dashboardCookieValue(token));
+}
+
 export function isCrossOrigin(req: RequestLike): boolean {
   const origin = req.headers.origin;
   if (!origin) return false;

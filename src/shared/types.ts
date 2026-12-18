@@ -196,6 +196,16 @@ export interface AppConfig {
   webhooks: WebhookConfig[];
   telegram?: TelegramConfig;
   codex?: CodexConfig;
+  flow?: FlowConfigInput;
+}
+
+/** The `flow` block exactly as written in config.json; FlowPolicy validates and normalizes it. */
+export interface FlowConfigInput {
+  enabled?: boolean;
+  combos?: unknown;
+  repos?: unknown;
+  docDirs?: unknown;
+  allowFullAccessImplement?: unknown;
 }
 
 /** Hub status response */

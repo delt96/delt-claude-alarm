@@ -26,7 +26,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsup && node -e \"const fs=require('fs');const p=require('path');fs.mkdirSync(p.join('dist','dashboard'),{recursive:true});fs.copyFileSync(p.join('src','dashboard','index.html'),p.join('dist','dashboard','index.html'));\"",
+    "build": "tsup && node -e \"const fs=require('fs');const p=require('path');fs.mkdirSync(p.join('dist','dashboard'),{recursive:true});fs.copyFileSync(p.join('src','dashboard','index.html'),p.join('dist','dashboard','index.html'));fs.copyFileSync(p.join('src','dashboard','flow.html'),p.join('dist','dashboard','flow.html'));fs.cpSync(p.join('src','dashboard','vendor'),p.join('dist','dashboard','vendor'),{recursive:true});\"",
     "dev": "tsup --watch",
     "start:hub": "node dist/cli.js hub start",
     "start:channel": "node dist/channel/server.js",

@@ -14,8 +14,10 @@ import {
   WS_PATH_CODEX,
   UPLOADS_DIR,
   HUB_FEATURES,
+  FLOW_FEATURE,
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
+import { containedRealPath, resolveVendorPath } from '../flow/paths.js';
 import { AgyConversations, agyHookEffect, readAgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
@@ -37,6 +39,7 @@ import { hubUrlHost } from '../shared/hub-url.js';
 import { isControlKind, isSafeId } from '../shared/control-protocol.js';
 import {
   isAuthorized,
+  isCookieOnlyAuth,
   isCrossOrigin,
   isJsonRequest,
   isSecureRequest,
@@ -59,6 +62,35 @@ type CodexCallOutcome = { status: number; body: unknown };
 
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
 
+const FLOW_VENDOR_PREFIX = '/flow/vendor/';
+const FLOW_ASSET_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+};
+
+const isFlowRoute = (p: string) => p === '/flow' || p.startsWith('/flow/') || p === '/api/flows' || p.startsWith('/api/flows/');
+
+export type HubFlowOptions = {
+  isLocalRequest?: (req: http.IncomingMessage) => boolean;
+  assetDir?: string;
+};
+
+// Dashboard files sit next to this module (dist) or in the source tree; the first existing one wins.
+function dashboardDirs(): string[] {
+  return [
+    path.join(__dirname, '..', 'dashboard'),             // from dist/hub/
+    path.join(__dirname, 'dashboard'),                   // from dist/ (bundled index.js)
+    path.join(__dirname, '..', '..', 'src', 'dashboard'), // from dist/hub/ -> src/
+    path.join(__dirname, '..', 'src', 'dashboard'),       // from dist/ -> src/
+    path.join(process.cwd(), 'dist', 'dashboard'),        // from cwd
+    path.join(process.cwd(), 'src', 'dashboard'),         // from cwd/src
+  ];
+}
+
 export class HubServer {
   private httpServer: http.Server;
   private wssChannel: WebSocketServer;
@@ -74,6 +106,7 @@ export class HubServer {
   private agyConversations = new AgyConversations();
   // All connected dashboard WebSockets
   private dashboardSockets = new Set<WebSocket>();
+  private dashboardSocketInfo = new Map<WebSocket, { isLocal: boolean; cookieOnly: boolean }>();
 
   private telegramBot?: TelegramBot;
   private heartbeatInterval?: ReturnType<typeof setInterval>;
@@ -89,6 +122,8 @@ export class HubServer {
   private port: number;
   private token?: string;
   private codexEnabled: boolean;
+  private flowEnabled: boolean;
+  private flowOptions: HubFlowOptions;
   private codexSupervisor?: CodexSupervisor;
   private stopping?: Promise<void>;
   private wssCodex: WebSocketServer;
@@ -115,6 +150,7 @@ export class HubServer {
       usageLimitsIntervalMs?: number;
       readGeminiLimits?: () => Promise<AgentLimits | null>;
       geminiIntervalMs?: number;
+      flow?: HubFlowOptions;
     } = {},
   ) {
     this.codexCallTimeoutMs = options.codexCallTimeoutMs ?? 60_000;
@@ -126,6 +162,8 @@ export class HubServer {
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
     this.codexEnabled = config?.codex?.enabled === true;
+    this.flowEnabled = config?.flow?.enabled === true;
+    this.flowOptions = options.flow ?? {};
 
     if (config?.notifications) {
       this.notifier.configure({
@@ -154,7 +192,7 @@ export class HubServer {
 
     // WebSocket for dashboard
     this.wssDashboard = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
-    this.wssDashboard.on('connection', (ws) => this.handleDashboardConnection(ws));
+    this.wssDashboard.on('connection', (ws: WebSocket, req: http.IncomingMessage) => this.handleDashboardConnection(ws, req));
     this.wssDashboard.on('error', (err) => logger.warn(`Dashboard WebSocket server error: ${err.message}`));
 
     this.wssCodex = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
@@ -280,6 +318,10 @@ export class HubServer {
       this.jsonResponse(res, 401, { error: 'Unauthorized' });
       return;
     }
+    if (isFlowRoute(url.pathname)) {
+      this.handleFlowHttp(req, res, url);
+      return;
+    }
 
     // Route
     if (url.pathname === '/api/sessions' && req.method === 'GET') {
@@ -354,15 +396,7 @@ export class HubServer {
       res.end();
       return;
     }
-    // Look for dashboard HTML relative to this file (dist) or source
-    const candidates = [
-      path.join(__dirname, '..', 'dashboard', 'index.html'),       // from dist/hub/
-      path.join(__dirname, 'dashboard', 'index.html'),             // from dist/ (bundled index.js)
-      path.join(__dirname, '..', '..', 'src', 'dashboard', 'index.html'), // from dist/hub/ -> src/
-      path.join(__dirname, '..', 'src', 'dashboard', 'index.html'),       // from dist/ -> src/
-      path.join(process.cwd(), 'dist', 'dashboard', 'index.html'),  // from cwd
-      path.join(process.cwd(), 'src', 'dashboard', 'index.html'),   // from cwd/src
-    ];
+    const candidates = dashboardDirs().map((dir) => path.join(dir, 'index.html'));
     logger.debug(`Dashboard candidates: ${JSON.stringify(candidates)}`);
 
     for (const candidate of candidates) {
@@ -376,6 +410,38 @@ export class HubServer {
 
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<html><body><h1>claude-alarm</h1><p>Dashboard HTML not found. Reinstall the package.</p></body></html>');
+  }
+
+  private isFlowLocal(req: http.IncomingMessage): boolean {
+    return this.flowOptions.isLocalRequest ? this.flowOptions.isLocalRequest(req) : this.isLocalRequest(req);
+  }
+
+  private handleFlowHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL): void {
+    if (this.flowEnabled && this.isFlowLocal(req) && req.method === 'GET'
+      && (url.pathname === '/flow' || url.pathname.startsWith(FLOW_VENDOR_PREFIX))) {
+      this.serveFlowAsset(res, url);
+      return;
+    }
+    this.jsonResponse(res, 404, { error: 'Not found' });
+  }
+
+  private serveFlowAsset(res: http.ServerResponse, url: URL): void {
+    const dir = this.flowOptions.assetDir
+      ?? dashboardDirs().find((d) => fs.existsSync(path.join(d, 'flow.html')));
+    const file = !dir ? null
+      : url.pathname === '/flow' ? containedRealPath(dir, 'flow.html', { mustExist: true })
+      : resolveVendorPath(path.join(dir, 'vendor'), url.pathname.slice(FLOW_VENDOR_PREFIX.length));
+    const type = file ? FLOW_ASSET_TYPES[path.extname(file).toLowerCase()] : undefined;
+    let body: Buffer | undefined;
+    if (file && type) {
+      try { body = fs.readFileSync(file); } catch { body = undefined; }
+    }
+    if (!body || !type) {
+      this.jsonResponse(res, 404, { error: 'Not found' });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff' });
+    res.end(body);
   }
 
   private async handleLogin(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -845,8 +911,10 @@ export class HubServer {
 
   // --- Dashboard WebSocket ---
 
-  private handleDashboardConnection(ws: WebSocket): void {
+  private handleDashboardConnection(ws: WebSocket, req: http.IncomingMessage): void {
+    const isLocal = this.isFlowLocal(req);
     this.dashboardSockets.add(ws);
+    this.dashboardSocketInfo.set(ws, { isLocal, cookieOnly: isCookieOnlyAuth(req, this.token) });
     logger.info(`Dashboard connected (total: ${this.dashboardSockets.size})`);
 
     ws.on('error', (err) => {
@@ -874,6 +942,8 @@ export class HubServer {
     if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     else ws.send(JSON.stringify({ type: 'usage_limits', limits: this.usageLimits } satisfies ChannelMessage));
     ws.send(JSON.stringify({ type: 'workflows_list', workflows: this.workflows.all(Date.now()) } satisfies ChannelMessage));
+    const features = [...HUB_FEATURES, ...(this.flowEnabled && isLocal ? [FLOW_FEATURE] : [])];
+    ws.send(JSON.stringify({ type: 'hub_info', features } satisfies ChannelMessage));
 
     ws.on('message', (data) => {
       try {
@@ -916,6 +986,7 @@ export class HubServer {
 
     ws.on('close', () => {
       this.dashboardSockets.delete(ws);
+      this.dashboardSocketInfo.delete(ws);
       logger.info(`Dashboard disconnected (total: ${this.dashboardSockets.size})`);
     });
   }

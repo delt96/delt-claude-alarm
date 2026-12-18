@@ -403,3 +403,8 @@
 - `--strict-mcp-config`로도 Claude의 플러그인 MCP 서버가 빠지지 않거나 `--tools`가 적용되지 않아 init 검사가 늘 실패하면: 두 프리셋의 대화 단계(Claude)를 쓸 수 없게 되므로 `--restricted` 사용 여부나 대안 — **사용자 확인 필요**
 - Codex 데몬이 떠 있지 않을 때를 `codex app-server daemon version`으로 판별할 수 있는지(못 하면 그 경우는 `unknown`이고 사람의 해제로 넘긴다)
 - 실제 호출 시험 결과와 사전 검사가 거부한 조합(Task 13 Step 3)
+
+구현하면서 정한 것:
+
+- **노드 에디터 라이브러리(Task 1 Step 1)** — Drawflow 0.0.60을 `src/dashboard/vendor/drawflow/`에 넣었다(MIT, LICENSE 같이 둠, 의존성 없음, `drawflow.min.js` 46KB + css 2KB, UMD라 `<script>` 하나로 전역 `Drawflow`, 파일 안에 외부 URL 없음). 읽기 전용은 `editor_mode = 'view'`, 노드 HTML은 `addNode(…, html)`이 innerHTML로 넣으므로 화면이 문자열을 이스케이프해야 한다(Task 12)
+- 연결선 라벨 기능은 없다. 선마다 `<svg class="connection node_out_node-<id> output_<n> …">` 안의 `path.main-path`라서 통과(`output_1`)·반려(`output_2`)는 클래스로 색을 나누고 라벨은 그 svg에 `<text>`를 `getPointAtLength`로 놓는다(Task 12). 다른 후보는 Rete(노드를 그리려면 React·Vue·Angular·Svelte·Lit 렌더러 플러그인 필요), LiteGraph(캔버스라 노드 HTML 불가), X6(라벨은 되지만 패키지 8.5MB)라 뺐다
