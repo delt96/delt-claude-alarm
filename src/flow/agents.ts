@@ -5,7 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { agyRunArgs, runGeminiTask } from '../agy/run.js';
 import { RpcClient } from '../codex/rpc.js';
-import { runCodexTask } from '../codex/run.js';
+import { runCodexTask, TurnStartUnconfirmed } from '../codex/run.js';
 import { closeWithinLimit } from '../codex/shutdown.js';
 import {
   connectProxy,
@@ -78,8 +78,8 @@ export interface AgentRunnerDeps {
 // Values come from the real calls of Task 8 Step 3; the plan's decision record says why each is what it is.
 export const AGENT_CAPS: Record<Ai, { readOnly: boolean; containedWrite: boolean }> = {
   claude: { readOnly: true, containedWrite: false },
-  codex: { readOnly: false, containedWrite: false },
-  gemini: { readOnly: false, containedWrite: false },
+  codex: { readOnly: true, containedWrite: false },
+  gemini: { readOnly: true, containedWrite: false },
 };
 
 const READ_TOOLS = ['Read', 'Grep', 'Glob'];
@@ -90,6 +90,9 @@ const TURN_LIST_LIMIT = 20;
 const DETAIL_MAX = 200;
 
 const NAMING = new FlowPolicy(undefined);
+// --mode plan alone let write_file through (measured 2026-12-18); these rules are what stop writes. read_file stays allowed:
+// a read agy would otherwise ask about is auto-denied headless, and that kind of denial ends its turn with an empty answer.
+const GEMINI_DENY_WRITES = JSON.stringify({ permissions: { deny: ['write_file(*)', 'edit_file(*)'], allow: ['read_file(*)'] } });
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const clip = (text: string) => (text.length > DETAIL_MAX ? `${text.slice(0, DETAIL_MAX)}…` : text);
 
@@ -177,8 +180,10 @@ export async function confirmEnded(h: AgentHandle, deps: TerminationDeps = {}): 
       })) as { data?: Array<{ id?: unknown; status?: unknown }> } | null;
       const turns = page?.data;
       if (!Array.isArray(turns) || turns.length === 0) return 'unknown';
-      // A thread runs one turn at a time and lists a running turn first, so newer turns without ours mean ours ended.
-      return turns.find((t) => t?.id === h.turnId)?.status === 'inProgress' ? 'running' : 'ended';
+      const own = turns.find((t) => t?.id === h.turnId);
+      if (own) return own.status === 'inProgress' ? 'running' : 'ended';
+      // Missing from a full page, newer turns pushed it out (a thread runs one turn at a time); missing from a short list proves nothing.
+      return turns.length >= TURN_LIST_LIMIT ? 'ended' : 'unknown';
     } catch (err) {
       logger.debug(`thread/turns/list ${h.threadId} failed: ${messageOf(err)}`);
       return 'unknown';
@@ -310,7 +315,8 @@ async function runCodexAgent(req: AgentRequest, d: Resolved): Promise<AgentResul
       denied: [],
     };
   } catch (err) {
-    // runCodexTask throws only before it learns a turn id, so no turn is known to wait for; a lost turn/start reply is the case it cannot see.
+    if (err instanceof TurnStartUnconfirmed) return { ...failed(err.message, started, false), threadRef: { ai: 'codex', id: err.threadId } };
+    // Any other throw comes before turn/start was sent or is the daemon refusing it, so no turn exists.
     return failed(messageOf(err), started);
   }
 }
@@ -337,7 +343,7 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
         mode: req.writes ? 'accept-edits' : 'plan',
       }),
       // In accept-edits an added directory is also writable, so read folders go only to calls that do not write.
-      ...(req.writes ? [] : req.readDirs.flatMap((dir) => ['--add-dir', dir])),
+      ...(req.writes ? [] : ['--settings', GEMINI_DENY_WRITES, ...req.readDirs.flatMap((dir) => ['--add-dir', dir])]),
     ];
     const r = await d.runGemini({
       brief: req.brief,

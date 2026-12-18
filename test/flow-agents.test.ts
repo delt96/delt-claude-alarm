@@ -8,11 +8,11 @@ import path from 'node:path';
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { agyRunArgs, type GeminiRunResult, type runGeminiTask } from '../src/agy/run.js';
-import type { CodexRunOptions, CodexRunResult, runCodexTask } from '../src/codex/run.js';
+import { runCodexTask, type CodexRunOptions, type CodexRunResult } from '../src/codex/run.js';
 import type { KillTreeFn, ProcessIdentity, ProcessSnapshot, treeKiller } from '../src/codex/transport.js';
 import { AGENT_CAPS, codexDaemonStateOf, confirmEnded, endHandle, makeAgentRunner, processTreeKiller, spawnClaudeProcess, type AgentRequest } from '../src/flow/agents.js';
 import type { AgentHandle } from '../src/flow/types.js';
-import { until } from './helpers/fake-codex-daemon.js';
+import { FakeDaemon, until } from './helpers/fake-codex-daemon.js';
 
 const FAKE_CLAUDE = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-agents-'));
@@ -21,6 +21,8 @@ const docs = path.join(tmp, 'docs');
 const docs2 = path.join(tmp, 'docs2');
 for (const dir of [worktree, docs, docs2]) fs.mkdirSync(dir);
 const CT = '2026-12-18T01:00:00.0000000Z';
+// Measured with agy on 2026-12-18 (plan decision record): --mode plan alone still lets write_file through.
+const GEMINI_DENY_WRITES = '{"permissions":{"deny":["write_file(*)","edit_file(*)"],"allow":["read_file(*)"]}}';
 
 type Probe = { handles: AgentHandle[]; progress: string[] };
 function request(over: Partial<AgentRequest> = {}): [AgentRequest, Probe] {
@@ -125,8 +127,8 @@ const flagValue = (args: string[], flag: string) => {
 test('the capability table holds what the real calls of 2026-12-18 showed (plan decision record)', () => {
   assert.deepEqual(AGENT_CAPS, {
     claude: { readOnly: true, containedWrite: false },
-    codex: { readOnly: false, containedWrite: false },
-    gemini: { readOnly: false, containedWrite: false },
+    codex: { readOnly: true, containedWrite: false },
+    gemini: { readOnly: true, containedWrite: false },
   });
 });
 
@@ -183,6 +185,43 @@ test('a Codex call that cannot start is failed with the reason instead of throwi
   assert.equal(r.status, 'failed');
   assert.match(r.error ?? '', /codex daemon did not answer/);
   assert.equal(r.threadRef, null);
+  assert.equal(r.terminationConfirmed, true);
+});
+
+async function withDaemon(setup: (d: FakeDaemon) => void, body: (d: FakeDaemon) => Promise<void>) {
+  const d = new FakeDaemon();
+  await d.start();
+  d.handle('thread/start', () => ({ thread: { id: 'th-lost' } }));
+  setup(d);
+  try {
+    await body(d);
+  } finally {
+    await d.stop();
+  }
+}
+
+test('a Codex turn/start left unanswered when the connection drops is failed and its end is not confirmed', async () => {
+  await withDaemon((d) => d.handle('turn/start', () => {
+    setTimeout(() => d.dropClient(), 10);
+    return new Promise(() => {});
+  }), async (d) => {
+    const run = makeAgentRunner({ runCodex: (o) => runCodexTask({ ...o, spawnFn: d.spawnFn }) });
+    const r = await run(request({ writes: true })[0]);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.terminationConfirmed, false);
+    assert.deepEqual(r.threadRef, { ai: 'codex', id: 'th-lost' });
+    assert.match(r.error ?? '', /turn\/start/);
+  });
+});
+
+test('a turn/start the daemon refuses is failed with the end confirmed, since no turn exists', async () => {
+  await withDaemon((d) => d.handle('turn/start', () => { throw new Error('thread is busy'); }), async (d) => {
+    const run = makeAgentRunner({ runCodex: (o) => runCodexTask({ ...o, spawnFn: d.spawnFn }) });
+    const r = await run(request({ writes: true })[0]);
+    assert.equal(r.status, 'failed');
+    assert.match(r.error ?? '', /thread is busy/);
+    assert.equal(r.terminationConfirmed, true);
+  });
 });
 
 test('the Codex turn becomes the handle and turnEnded decides whether the end is confirmed', async () => {
@@ -202,7 +241,7 @@ test('a Gemini plan call passes exactly the agyRunArgs array, leaving out an eff
   const [req] = request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high', readDirs: [] });
   const r = await run(req);
   const call = gemini.calls[0];
-  assert.deepEqual(call.args, agyRunArgs({ model: 'gemini-4-neon-high', mode: 'plan' }));
+  assert.deepEqual(call.args, [...agyRunArgs({ model: 'gemini-4-neon-high', mode: 'plan' }), '--settings', GEMINI_DENY_WRITES]);
   assert.ok(!call.args.includes('--effort'));
   assert.ok(!call.args.includes('--dangerously-skip-permissions'));
   assert.equal(call.cwd, worktree);
@@ -219,6 +258,7 @@ test('a Gemini effort missing from the model name goes as --effort, a resume as 
   await run(request({ ai: 'gemini', model: 'gemini-4-carbon', effort: 'low', readDirs: [docs, docs2], threadRef: { ai: 'gemini', id: 'conv-7' } })[0]);
   assert.deepEqual(gemini.calls[0].args, [
     ...agyRunArgs({ conversationId: 'conv-7', model: 'gemini-4-carbon', effort: 'low', mode: 'plan' }),
+    '--settings', GEMINI_DENY_WRITES,
     '--add-dir', docs, '--add-dir', docs2,
   ]);
 });
@@ -493,8 +533,10 @@ test('confirmEnded reads a Codex turn from the daemon', async () => {
   assert.equal((requests[0][1] as { threadId: string }).threadId, 'th-1');
   assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'up', codexRequest: listing('interrupted') }), 'ended');
   assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'up', codexRequest: async () => { throw new Error('thread not found'); } }), 'unknown');
-  const newerOnly = async () => ({ data: [{ id: 'turn-9', status: 'inProgress' }] });
-  assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'up', codexRequest: newerOnly }), 'ended');
+  const listOf = (count: number) => async () => ({ data: Array.from({ length: count }, (_, i) => ({ id: `turn-${100 + i}`, status: i === 0 ? 'inProgress' : 'completed' })) });
+  assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'up', codexRequest: listOf(1) }), 'unknown');
+  assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'up', codexRequest: listOf(19) }), 'unknown');
+  assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'up', codexRequest: listOf(20) }), 'ended');
   assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'up', codexRequest: async () => ({ data: [] }) }), 'unknown');
   assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'up', codexRequest: async () => ({}) }), 'unknown');
   assert.equal(await confirmEnded(turn, { codexDaemon: async () => 'unknown', codexRequest: listing('completed') }), 'unknown');

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { closeWithinLimit } from './shutdown.js';
 import { connectProxy, defaultSpawn, type SpawnFn } from './transport.js';
-import { RpcClient, type RpcId } from './rpc.js';
+import { RpcClient, RpcError, type RpcId } from './rpc.js';
 import { RUN_THREAD_SOURCE, finalAnswer, type AgentMessage } from './mapping.js';
 import { CHANNEL_SERVER_VERSION } from '../shared/constants.js';
 
@@ -47,6 +47,14 @@ export interface CodexRunResult {
   turnEnded: boolean;
 }
 
+// turn/start was sent but no reply came (lost connection, timeout): the daemon may have started the turn.
+export class TurnStartUnconfirmed extends Error {
+  constructor(readonly threadId: string, cause: Error) {
+    super(`turn/start got no answer (${cause.message}); the turn may still be running on thread ${threadId}`);
+    this.name = 'TurnStartUnconfirmed';
+  }
+}
+
 interface Turn {
   id: string;
   status: string;
@@ -58,6 +66,38 @@ const MINUTE = 60_000;
 const SUMMARY_MAX = 200;
 
 const clip = (text: string) => (text.length > SUMMARY_MAX ? `${text.slice(0, SUMMARY_MAX)}…` : text);
+
+const MCP_PAGE_LIMIT = 50;
+type McpServerRow = { name: string; pluginId?: string | null; runtimeStatus?: string | null };
+
+async function mcpServers(rpc: RpcClient, threadId?: string): Promise<McpServerRow[]> {
+  const rows: McpServerRow[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < MCP_PAGE_LIMIT; page++) {
+    const res: { data?: McpServerRow[]; nextCursor?: string | null } = await rpc.request('mcpServerStatus/list', {
+      ...(threadId ? { threadId } : {}),
+      ...(cursor ? { cursor } : {}),
+    });
+    rows.push(...(res?.data ?? []));
+    cursor = res?.nextCursor ?? null;
+    if (!cursor) return rows;
+  }
+  throw new Error('mcpServerStatus/list kept returning more pages');
+}
+
+// A read-only sandbox does not reach MCP servers, and approvalPolicy 'never' runs their tools without asking.
+// codex_apps (the ChatGPT apps connector) is not a config entry: naming it under mcp_servers fails thread/start
+// with "invalid transport", so features.apps turns it off; plugin servers are left to features.plugins.
+async function mcpOffConfig(rpc: RpcClient) {
+  const servers = (await mcpServers(rpc)).filter((s) => s.name !== 'codex_apps' && !s.pluginId);
+  return {
+    features: { apps: false, plugins: false },
+    mcp_servers: Object.fromEntries(servers.map((s) => [s.name, { enabled: false }])),
+  };
+}
+
+const mcpLeftOn = async (rpc: RpcClient, threadId: string) =>
+  (await mcpServers(rpc, threadId)).filter((s) => s.runtimeStatus !== 'disabled').map((s) => s.name);
 
 // Only these requests reach the dashboard through the adapter, so only these are worth waiting on.
 function relayed(method: string, params: any): { kind: string; summary: string; decline: unknown } | null {
@@ -111,16 +151,18 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       : opts.yolo
         ? { sandbox: 'danger-full-access', approvalPolicy: 'never' }
         : null;
+    const config = opts.readOnly ? { config: await mcpOffConfig(rpc) } : {};
     let threadId: string;
     if (opts.threadId) {
       // Without --yolo or readOnly the thread keeps its own settings: resume fields override them.
-      await rpc.request('thread/resume', access ? { threadId: opts.threadId, ...access } : { threadId: opts.threadId });
+      await rpc.request('thread/resume', access ? { threadId: opts.threadId, ...access, ...config } : { threadId: opts.threadId });
       threadId = opts.threadId;
     } else {
       const res = await rpc.request<{ thread: { id: string } }>('thread/start', {
         cwd: opts.cwd,
         threadSource: RUN_THREAD_SOURCE,
         ...(access ?? { sandbox: 'workspace-write', approvalPolicy: 'on-request' }),
+        ...config,
       });
       threadId = res.thread.id;
       if (opts.name) {
@@ -128,6 +170,11 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       }
     }
     progress(`thread ${threadId}`);
+    if (opts.readOnly) {
+      // A thread the daemon already holds keeps the config it was loaded with, so the thread itself is checked.
+      const on = await mcpLeftOn(rpc, threadId);
+      if (on.length) throw new Error(`MCP servers stay on for this read-only thread: ${on.join(', ')}`);
+    }
 
     const messages = new Map<string, AgentMessage[]>();
     // Only the turn/start reply names this turn, so completions seen before it are kept rather than dropped.
@@ -201,7 +248,14 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     // Codex validates the value against the efforts the model advertises, so it is not checked here.
     if (opts.effort !== undefined) turnStart.effort = opts.effort;
     if (opts.model !== undefined) turnStart.model = opts.model;
-    const { turn } = await rpc.request<{ turn: { id: string } }>('turn/start', turnStart);
+    let turn: { id: string };
+    try {
+      ({ turn } = await rpc.request<{ turn: { id: string } }>('turn/start', turnStart));
+    } catch (err) {
+      // An error reply is the daemon refusing the turn; anything else leaves it possibly started.
+      if (err instanceof RpcError) throw err;
+      throw new TurnStartUnconfirmed(threadId, err as Error);
+    }
     const turnId = turn.id;
     ownTurnId = turnId;
     const early = completions.get(turnId);
@@ -258,6 +312,18 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       error = ended?.error?.message ?? 'the turn failed';
     } else if (ended?.status === 'interrupted') status = 'interrupted';
     else status = 'completed';
+    if (opts.readOnly && status === 'completed') {
+      let on: string[];
+      try {
+        on = await mcpLeftOn(rpc, threadId);
+      } catch (err) {
+        on = [`(check failed: ${(err as Error).message})`];
+      }
+      if (on.length) {
+        status = 'failed';
+        error = `MCP servers were on for this read-only turn: ${on.join(', ')}`;
+      }
+    }
 
     // turn/completed may carry only a summary of the items, so prefer what was collected live.
     const collected = messages.get(turnId) ?? [];

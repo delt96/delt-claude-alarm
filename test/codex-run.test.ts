@@ -2,7 +2,7 @@
 import './isolate-home.js';
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { runCodexTask, parseRunArgs, runFromCli, type CodexRunOptions } from '../src/codex/run.js';
+import { runCodexTask, parseRunArgs, runFromCli, TurnStartUnconfirmed, type CodexRunOptions } from '../src/codex/run.js';
 import { FakeDaemon, until } from './helpers/fake-codex-daemon.js';
 
 let daemon: FakeDaemon | undefined;
@@ -287,7 +287,9 @@ test('a turn that cannot start is a start error and leaves nothing unhandled', a
   try {
     const d = await startDaemon();
     d.handle('turn/start', () => { throw new Error('thread is busy'); });
-    await assert.rejects(run(d), /thread is busy/);
+    const err = await run(d).then(() => null, (e: unknown) => e);
+    assert.match(String(err), /thread is busy/);
+    assert.equal(err instanceof TurnStartUnconfirmed, false);
     await new Promise((res) => setTimeout(res, 100));
     assert.deepEqual(unhandled, []);
   } finally {
@@ -295,17 +297,84 @@ test('a turn that cannot start is a start error and leaves nothing unhandled', a
   }
 });
 
-test('readOnly starts and resumes the thread read-only without approvals', async () => {
+test('a turn/start whose reply is lost with the connection is thrown as a turn that may still run', async () => {
+  const d = await startDaemon();
+  d.handle('turn/start', () => {
+    setTimeout(() => d.dropClient(), 10);
+    return new Promise(() => {});
+  });
+  const err = await run(d).then(() => null, (e: unknown) => e);
+  assert.ok(err instanceof TurnStartUnconfirmed);
+  assert.equal(err.threadId, THREAD);
+  assert.match(err.message, /may still be running/);
+});
+
+type McpRow = { name: string; pluginId?: string | null };
+const CONFIGURED: McpRow[] = [{ name: 'codex_apps', pluginId: null }, { name: 'obsidian', pluginId: null }, { name: 'docmcp', pluginId: null }, { name: 'from-plugin', pluginId: 'p@market' }];
+const MCP_OFF = { features: { apps: false, plugins: false }, mcp_servers: { obsidian: { enabled: false }, docmcp: { enabled: false } } };
+
+// The global list carries every configured server; a thread's list carries their state on that thread.
+function mcpStatus(d: FakeDaemon, threadState: (name: string, call: number) => string = () => 'disabled') {
+  let threadCalls = 0;
+  d.handle('mcpServerStatus/list', (p) => {
+    if (!p.threadId) return { data: CONFIGURED.map((s) => ({ ...s, runtimeStatus: null })), nextCursor: null };
+    threadCalls++;
+    return { data: CONFIGURED.filter((s) => s.name !== 'codex_apps').map((s) => ({ ...s, runtimeStatus: threadState(s.name, threadCalls) })), nextCursor: null };
+  });
+}
+
+test('readOnly starts and resumes the thread read-only without approvals and with MCP servers and apps off', async () => {
   const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
-  await run(d, { readOnly: true });
+  mcpStatus(d);
+  const r = await run(d, { readOnly: true });
   const start = d.calls('thread/start')[0].params;
   assert.equal(start.sandbox, 'read-only');
   assert.equal(start.approvalPolicy, 'never');
+  assert.deepEqual(start.config, MCP_OFF);
+  assert.equal(r.status, 'completed');
+  assert.deepEqual(d.calls('mcpServerStatus/list').map((c) => c.params.threadId ?? null), [null, THREAD, THREAD]);
   await d.stop();
 
   const d2 = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  mcpStatus(d2);
   await run(d2, { threadId: THREAD, readOnly: true });
-  assert.deepEqual(d2.calls('thread/resume')[0].params, { threadId: THREAD, sandbox: 'read-only', approvalPolicy: 'never' });
+  assert.deepEqual(d2.calls('thread/resume')[0].params, { threadId: THREAD, sandbox: 'read-only', approvalPolicy: 'never', config: MCP_OFF });
+});
+
+test('readOnly reads every page of the configured MCP servers', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  d.handle('mcpServerStatus/list', (p) => {
+    if (p.threadId) return { data: [], nextCursor: null };
+    return p.cursor === 'page-2'
+      ? { data: [{ name: 'docmcp', pluginId: null }], nextCursor: null }
+      : { data: [{ name: 'obsidian', pluginId: null }], nextCursor: 'page-2' };
+  });
+  await run(d, { readOnly: true });
+  assert.deepEqual(d.calls('thread/start')[0].params.config.mcp_servers, { obsidian: { enabled: false }, docmcp: { enabled: false } });
+});
+
+test('a read-only thread whose MCP servers stay on is refused before any turn starts', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  mcpStatus(d, (name) => (name === 'obsidian' ? 'connected' : 'disabled'));
+  await assert.rejects(run(d, { threadId: THREAD, readOnly: true }), /MCP.*obsidian/);
+  assert.equal(d.calls('turn/start').length, 0);
+});
+
+test('a read-only turn after which an MCP server is on is failed', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  mcpStatus(d, (name, call) => (call > 1 && name === 'docmcp' ? 'connected' : 'disabled'));
+  const r = await run(d, { readOnly: true });
+  assert.equal(r.status, 'failed');
+  assert.match(r.error ?? '', /MCP.*docmcp/);
+  assert.equal(r.turnEnded, true);
+});
+
+test('runs that are not read-only leave MCP settings alone', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  await run(d, { yolo: true });
+  await run(d);
+  assert.equal(d.calls('mcpServerStatus/list').length, 0);
+  for (const call of d.calls('thread/start')) assert.equal('config' in call.params, false);
 });
 
 test('onTurn is called with the thread and turn ids once the turn starts', async () => {
