@@ -214,7 +214,38 @@ for (const command of ['approve', 'reject']) {
   });
 }
 
-test('the main CLI dispatches flow start and reads task text from stdin', () => {
+function cliProcess(t: TestContext) {
+  const home = fs.mkdtempSync(path.join(os.homedir(), 'flow-cli-process-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const configDir = path.join(home, '.claude-alarm');
+  const configFile = path.join(configDir, 'config.json');
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home };
+  for (const key of Object.keys(env)) {
+    if (/^CLAUDE_ALARM_HUB_(HOST|PORT|TOKEN)$/i.test(key)) delete env[key];
+  }
+  return {
+    home, configDir, configFile,
+    saveConfig(text: string) {
+      const bytes = Buffer.from(text, 'utf8');
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.writeFileSync(configFile, bytes);
+      return bytes;
+    },
+    run(args: string[], stub: string, options: { input?: string; env?: NodeJS.ProcessEnv } = {}) {
+      const result = spawnSync(process.execPath, [
+        '--import', 'tsx', '--import', `data:text/javascript,${encodeURIComponent(stub)}`,
+        'src/cli.ts', 'flow', ...args,
+      ], {
+        env: { ...env, ...options.env }, input: options.input, encoding: 'utf8', timeout: 10_000, windowsHide: true,
+      });
+      assert.ifError(result.error);
+      return result;
+    },
+  };
+}
+
+test('the main CLI dispatches flow start and reads task text from stdin without creating a config directory', (t) => {
+  const cli = cliProcess(t);
   const input = '작업 지시\n계속\n';
   const stub = `globalThis.fetch = async (url, init) => {
     if (url !== ${JSON.stringify(RUNS_URL)} || init.method !== 'POST') throw new Error('Unexpected request');
@@ -222,18 +253,68 @@ test('the main CLI dispatches flow start and reads task text from stdin', () => 
       ? new Response('{"run":{"id":"run-from-cli"}}', { status: 201 })
       : new Response('{"error":"Unexpected instruction"}', { status: 400 });
   }`;
-  const result = spawnSync(process.execPath, [
-    '--import', 'tsx', '--import', `data:text/javascript,${encodeURIComponent(stub)}`,
-    'src/cli.ts', 'flow', 'start', '--flow', 'sdd', '--task', '-', '--repo', 'repo', '--docs', 'docs',
-  ], {
+  const result = cli.run(['start', '--flow', 'sdd', '--task', '-', '--repo', 'repo', '--docs', 'docs'], stub, {
     env: {
-      ...process.env, CLAUDE_ALARM_HUB_HOST: '127.0.0.1', CLAUDE_ALARM_HUB_PORT: '7987',
+      CLAUDE_ALARM_HUB_HOST: '127.0.0.1', CLAUDE_ALARM_HUB_PORT: '7987',
       CLAUDE_ALARM_HUB_TOKEN: 'fake-cli-token',
     },
-    input, encoding: 'utf8', timeout: 10_000, windowsHide: true,
+    input,
   });
-  assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'run-from-cli');
   assert.equal(result.stderr, '');
+  assert.equal(fs.existsSync(cli.configDir), false, 'flow start created a config directory');
+});
+
+test('flow list preserves the bytes of a truncated config and generates no token', (t) => {
+  const cli = cliProcess(t);
+  const bytes = cli.saveConfig('{"hub":{"port":7988,');
+  const stub = `globalThis.fetch = async (url, init) =>
+    url === ${JSON.stringify(RUNS_URL)} && !new Headers(init.headers).has('Authorization')
+      ? Response.json({ runs: [] })
+      : Response.json({ error: 'Unexpected hub address or generated token' }, { status: 400 });`;
+  const result = cli.run(['list'], stub, { env: { CLAUDE_ALARM_HUB_PORT: '7987' } });
+  assert.equal(fs.readFileSync(cli.configFile).equals(bytes), true, 'flow list rewrote the truncated config');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '실행 기록 없음');
+  assert.equal(result.stderr, '');
+});
+
+test('flow start reads the saved hub port, token, and docs policy from a BOM-prefixed config', (t) => {
+  const cli = cliProcess(t);
+  const docs = path.join(cli.home, 'docs');
+  const prior = '# 앞 산출물\n본문\n';
+  fs.mkdirSync(docs);
+  fs.writeFileSync(path.join(docs, 'prior.md'), prior);
+  const bytes = cli.saveConfig(`\uFEFF${JSON.stringify({
+    hub: { host: '127.0.0.1', port: 7988, token: 'saved-cli-token' },
+    flow: { docDirs: [{ id: 'docs', path: docs }] },
+  })}`);
+  const stub = `globalThis.fetch = async (url, init) =>
+    url === 'http://127.0.0.1:7988/api/flows/runs' && init.method === 'POST'
+      && new Headers(init.headers).get('Authorization') === 'Bearer saved-cli-token'
+      && JSON.parse(init.body).priorArtifact === ${JSON.stringify(prior)}
+      ? Response.json({ run: { id: 'run-from-bom' } }, { status: 201 })
+      : Response.json({ error: 'Unexpected saved hub or prior artifact' }, { status: 400 });`;
+  const result = cli.run([...START, '--prior', 'prior.md'], stub);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'run-from-bom');
+  assert.equal(result.stderr, '');
+  assert.deepEqual(fs.readFileSync(cli.configFile), bytes);
+});
+
+test('flow start reports an unreadable policy for a prior file and permits start without one', (t) => {
+  const cli = cliProcess(t);
+  const bytes = cli.saveConfig(JSON.stringify({ hub: { port: 7987, token: 'saved-cli-token' }, flow: [] }));
+  const stub = `globalThis.fetch = async () => Response.json({ run: { id: 'run-without-prior' } }, { status: 201 });`;
+  const withFile = cli.run([...START, '--prior', 'prior.md'], stub);
+  assert.equal(withFile.status, 1, withFile.stderr);
+  assert.match(withFile.stderr, /flow must be an object/);
+  assert.equal(withFile.stdout, '');
+
+  const withoutFile = cli.run(START, stub);
+  assert.equal(withoutFile.status, 0, withoutFile.stderr);
+  assert.equal(withoutFile.stdout.trim(), 'run-without-prior');
+  assert.equal(withoutFile.stderr, '');
+  assert.deepEqual(fs.readFileSync(cli.configFile), bytes);
 });

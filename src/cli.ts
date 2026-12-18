@@ -6,7 +6,7 @@ import { text as readStreamText } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub } from './shared/config.js';
+import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub, readSavedFlow } from './shared/config.js';
 import type { AppConfig } from './shared/types.js';
 import { findCodex } from './codex/transport.js';
 import { runFromCli, type RunIo } from './codex/run.js';
@@ -788,13 +788,21 @@ async function main() {
   }
 
   if (cmd === 'flow') {
-    const config = loadConfig();
+    const config: AppConfig = {
+      hub: { host: DEFAULT_HUB_HOST, port: DEFAULT_HUB_PORT, ...readSavedHub() },
+      notifications: { desktop: false, sound: false },
+      webhooks: [],
+    };
     process.exitCode = await runFlowCli(args.slice(1), {
       config,
       env: process.env,
       hubFetch: fetch,
       get store() { return new RunStore(path.join(FLOW_DIR, 'runs')); },
-      policy: new FlowPolicy(config.flow),
+      get policy() {
+        const saved = readSavedFlow();
+        if (!saved.ok) throw new Error(`config.json의 흐름 정책을 읽지 못함 (${saved.error})`);
+        return new FlowPolicy(saved.flow);
+      },
       readFile: (file) => fs.readFileSync(file, 'utf8'),
       readStdin: () => readStreamText(process.stdin),
       out: console.log,

@@ -76,7 +76,8 @@ export function readSavedToken(): string | undefined {
 
 export function readSavedHub(): Partial<AppConfig['hub']> {
   try {
-    const hub = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'))?.hub;
+    const raw = fs.readFileSync(CONFIG_FILE, 'utf-8');
+    const hub = JSON.parse(raw.replace(/^\uFEFF/, ''))?.hub;
     if (!hub || typeof hub !== 'object') return {};
     return {
       ...(typeof hub.host === 'string' && hub.host !== '' ? { host: hub.host } : {}),
