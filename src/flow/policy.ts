@@ -31,7 +31,11 @@ export class FlowPolicy {
     }
     this.repos = this.readPaths('repos', cfg?.repos);
     this.docDirs = this.readPaths('docDirs', cfg?.docDirs);
-    this.fullAccess = cfg?.allowFullAccessImplement !== false;
+    const fullAccess = cfg?.allowFullAccessImplement;
+    this.fullAccess = fullAccess === undefined || fullAccess === true;
+    if (fullAccess !== undefined && typeof fullAccess !== 'boolean') {
+      this.configProblems.push('allowFullAccessImplement must be a boolean.');
+    }
   }
 
   private readList(field: string, value: unknown): unknown[] {
@@ -47,6 +51,8 @@ export class FlowPolicy {
         this.configProblems.push(`${field}[${index}] must have a safe id.`);
       } else if (typeof raw.path !== 'string' || isBlank(raw.path)) {
         this.configProblems.push(`${field}[${index}] must have a nonblank path string.`);
+      } else if (!path.isAbsolute(raw.path)) {
+        this.configProblems.push(`${field}[${index}] must have an absolute path.`);
       } else if (paths.has(raw.id)) {
         this.configProblems.push(`${field}[${index}] has duplicate id "${raw.id}".`);
       } else {

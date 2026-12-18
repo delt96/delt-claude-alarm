@@ -53,6 +53,10 @@ export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors:
   for (const [index, entry] of entries.entries()) {
     const id = isRecord(entry) && isSafeId(entry.id) ? entry.id : undefined;
     const label = id === undefined ? `Definition at index ${index}` : `Definition "${id}"`;
+    if (PRESETS.some((preset) => preset.id === id)) {
+      errors.push(`${label} uses a preset id.`);
+      continue;
+    }
     if (!isRecord(entry) || id === undefined || typeof entry.name !== 'string' || isBlank(entry.name)
       || !Array.isArray(entry.nodes) || !entry.nodes.every(isStoredNode)
       || !Array.isArray(entry.edges) || !entry.edges.every(isStoredEdge)) {
@@ -76,11 +80,19 @@ export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors:
 }
 
 function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy: FlowPolicy): void {
-  if (target.ai === undefined) return;
-  const defaults = policy.defaultsFor(target.ai);
+  const { ai, model, effort } = target;
+  if (ai === undefined) return;
+  const missingModel = model === undefined || isBlank(model);
+  const missingEffort = effort === undefined || isBlank(effort);
+  if (!missingModel && !missingEffort) return;
+
+  const matching = missingModel && missingEffort ? undefined : policy.combosFor(ai).find((combo) => (
+    missingModel ? combo.effort === effort : combo.model === model
+  ));
+  const defaults = matching ?? policy.defaultsFor(ai);
   if (!defaults) return;
-  if (target.model === undefined || isBlank(target.model)) target.model = defaults.model;
-  if (target.effort === undefined || isBlank(target.effort)) target.effort = defaults.effort;
+  if (missingModel) target.model = defaults.model;
+  if (missingEffort) target.effort = defaults.effort;
 }
 
 export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
@@ -119,8 +131,7 @@ export class FlowCatalog {
   list(): CatalogEntry[] {
     const policy = this.deps.policy();
     const { defs } = loadDefinitions(this.deps.file);
-    const saved = defs.filter(({ id }) => !PRESETS.some((preset) => preset.id === id));
-    return [...PRESETS, ...saved].map((def) => {
+    return [...PRESETS, ...defs].map((def) => {
       const result = resolveDefinition(def, policy);
       return {
         id: def.id, name: def.name, preset: def.preset,
@@ -134,5 +145,9 @@ export class FlowCatalog {
   resolve(id: string): ReturnType<typeof resolveDefinition> {
     const def = PRESETS.find((preset) => preset.id === id) ?? loadDefinitions(this.deps.file).defs.find((saved) => saved.id === id);
     return def ? resolveDefinition(def, this.deps.policy()) : { ok: false, reasons: [`Unknown flow "${id}".`] };
+  }
+
+  problems(): string[] {
+    return loadDefinitions(this.deps.file).errors;
   }
 }

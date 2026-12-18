@@ -63,22 +63,46 @@ test('reports missing Codex combinations and resolves against the current policy
   assert.ok(catalog.list().every(({ available }) => available));
 });
 
-test('fills individual blank fields while preserving and validating explicit values', () => {
-  const def = savedDefinition();
-  const secondModel = 'claude-sonnet-4-6';
-  const allowed = new FlowPolicy({ combos: [claude, { ...claude, model: secondModel }] });
-  def.nodes[0].model = secondModel;
-  def.nodes[0].effort = ' \u200B';
-  const result = resolveDefinition(def, allowed);
-  assert.equal(result.ok, true);
-  assert.equal(result.def.nodes[0].model, secondModel);
-  assert.equal(result.def.nodes[0].effort, claude.effort);
-  assert.equal(def.nodes[0].effort, ' \u200B');
+const sonnet = { ...claude, model: 'claude-sonnet-4-6', effort: 'low' };
+const claudeModels = new FlowPolicy({ combos: [claude, sonnet, { ...sonnet, effort: 'medium' }] });
 
+test('fills a blank effort from the first allowed combination matching the model', () => {
+  const def = savedDefinition();
+  def.nodes[0].model = sonnet.model;
+  def.nodes[0].effort = ' \u200B';
+  const result = resolveDefinition(def, claudeModels);
+  assert.equal(result.ok, true);
+  assert.equal(result.def.nodes[0].model, sonnet.model);
+  assert.equal(result.def.nodes[0].effort, sonnet.effort);
+  assert.equal(def.nodes[0].effort, ' \u200B');
+});
+
+test('fills a blank model from the first allowed combination matching the effort', () => {
+  const def = savedDefinition();
+  def.nodes[0].effort = sonnet.effort;
+  const result = resolveDefinition(def, claudeModels);
+  assert.equal(result.ok, true);
+  assert.equal(result.def.nodes[0].model, sonnet.model);
+  assert.equal(result.def.nodes[0].effort, sonnet.effort);
+});
+
+test('fills reviewEach defaults from the combination matching the reviewer model', () => {
+  const def = savedDefinition();
+  def.nodes[0] = {
+    ...def.nodes[0], kind: 'implement',
+    implement: { mode: 'sequential', reviewEach: { ai: 'claude', model: sonnet.model } },
+  };
+  const result = resolveDefinition(def, claudeModels);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.def.nodes[0].implement?.reviewEach, { ...sonnet, maxRework: 2 });
+});
+
+test('preserves an explicit unlisted model and rejects its combination', () => {
+  const def = savedDefinition();
   def.nodes[0].model = 'unlisted-model';
-  const rejected = resolveDefinition(def, allowed);
+  const rejected = resolveDefinition(def, claudeModels);
   assert.equal(rejected.ok, false);
-  assert.ok(rejected.reasons.some((reason) => reason.includes('unlisted-model')));
+  assert.ok(rejected.reasons.some((reason) => reason.includes('unlisted-model') && reason.includes(claude.effort)));
 });
 
 test('loads and resolves saved definitions while skipping malformed entries without writing the file', (t) => {
@@ -105,11 +129,30 @@ test('loads and resolves saved definitions while skipping malformed entries with
   assert.equal(fs.readFileSync(file, 'utf8'), input);
 });
 
+test('reports both a broken saved flow and a preset ID collision', (t) => {
+  const file = definitionsFile(t);
+  const saved = savedDefinition();
+  const collision = { ...saved, id: 'sdd' };
+  const broken = { ...saved, id: 'broken-flow', edges: null };
+  fs.writeFileSync(file, JSON.stringify([saved, broken, collision]));
+
+  const { defs, errors } = loadDefinitions(file);
+  assert.deepEqual(defs, [saved]);
+  assert.equal(errors.length, 2);
+  assert.ok(errors.some((error) => error.includes('broken-flow')));
+  assert.ok(errors.some((error) => error.includes('sdd') && error.includes('preset id')));
+
+  const catalog = new FlowCatalog({ policy: () => policy, file });
+  assert.deepEqual(catalog.list().map(({ id }) => id), [...presetIds, saved.id]);
+  assert.deepEqual(catalog.problems(), errors);
+});
+
 test('uses only presets when the saved file is missing, malformed or not an array', (t) => {
   const file = definitionsFile(t);
   const catalog = new FlowCatalog({ policy: () => policy, file });
   assert.deepEqual(loadDefinitions(file), { defs: [], errors: [] });
   assert.deepEqual(catalog.list().map(({ id }) => id), presetIds);
+  assert.deepEqual(catalog.problems(), []);
 
   for (const input of ['{broken', '{}']) {
     fs.writeFileSync(file, input);
@@ -117,6 +160,7 @@ test('uses only presets when the saved file is missing, malformed or not an arra
     assert.deepEqual(defs, []);
     assert.equal(errors.length, 1);
     assert.deepEqual(catalog.list().map(({ id }) => id), presetIds);
+    assert.deepEqual(catalog.problems(), errors);
     assert.equal(fs.readFileSync(file, 'utf8'), input);
   }
 });

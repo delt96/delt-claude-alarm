@@ -25,9 +25,9 @@ test('allows exact combinations and uses the first valid combination for each AI
   assert.equal(policy.effortInModelName('codex', 'model-high', 'high'), true);
 });
 
-test('normalizes listed paths and returns null for unknown IDs', () => {
-  const repo = 'projects/../alarm';
-  const docs = './docs/alarm';
+test('normalizes listed absolute paths and returns null for unknown IDs', () => {
+  const repo = `${path.resolve('projects')}/../alarm`;
+  const docs = `${path.resolve('docs')}/./alarm`;
   const policy = new FlowPolicy({
     repos: [{ id: 'alarm', path: repo }],
     docDirs: [{ id: 'vault-alarm', path: docs }],
@@ -40,6 +40,23 @@ test('normalizes listed paths and returns null for unknown IDs', () => {
   assert.equal(policy.repoPath('vault-alarm'), null);
   assert.equal(policy.docDirPath('alarm'), null);
   assert.equal(policy.isEmpty(), false);
+});
+
+test('drops relative paths and paths with leading spaces from both allow-lists', () => {
+  const entries = [
+    { id: 'relative', path: 'relative/dir' },
+    { id: 'leading-space', path: ' C:/workspace/x' },
+  ];
+  const policy = new FlowPolicy({ repos: entries, docDirs: entries });
+
+  assert.deepEqual(policy.repoIds(), []);
+  assert.deepEqual(policy.docDirIds(), []);
+  assert.deepEqual(policy.problems(), [
+    'repos[0] must have an absolute path.',
+    'repos[1] must have an absolute path.',
+    'docDirs[0] must have an absolute path.',
+    'docDirs[1] must have an absolute path.',
+  ]);
 });
 
 test('omitted policy lists are empty and implementation full access can be disabled', () => {
@@ -55,7 +72,16 @@ test('omitted policy lists are empty and implementation full access can be disab
     assert.equal(policy.allowFullAccess(), true);
     assert.deepEqual(policy.problems(), []);
   }
+  assert.equal(new FlowPolicy({ allowFullAccessImplement: true }).allowFullAccess(), true);
   assert.equal(new FlowPolicy({ allowFullAccessImplement: false }).allowFullAccess(), false);
+});
+
+test('disables implementation full access and reports any non-boolean setting', () => {
+  for (const value of ['false', 0, 'no', null]) {
+    const policy = new FlowPolicy({ allowFullAccessImplement: value });
+    assert.equal(policy.allowFullAccess(), false, JSON.stringify(value));
+    assert.deepEqual(policy.problems(), ['allowFullAccessImplement must be a boolean.']);
+  }
 });
 
 test('reports non-array lists and treats them as empty', () => {
@@ -73,8 +99,10 @@ test('skips malformed entries and keeps the first valid entry for a duplicate ID
       { ai: 'other', model: 'unknown-ai', effort: 'high' },
       { ai: 'codex', model: 'gpt-5.4', effort: 'high' },
     ],
-    repos: [{ id: '../repo', path: 'bad' }, { id: 'no-path' }, { id: 'alarm', path: 'first' }, { id: 'alarm', path: 'second' }],
-    docDirs: [{ id: 'bad doc', path: 'bad' }, { id: 'vault', path: 'vault' }, { id: 'vault', path: 'other-vault' }],
+    repos: [{ id: '../repo', path: path.resolve('bad') }, { id: 'no-path' },
+      { id: 'alarm', path: path.resolve('first') }, { id: 'alarm', path: path.resolve('second') }],
+    docDirs: [{ id: 'bad doc', path: path.resolve('bad') }, { id: 'vault', path: path.resolve('vault') },
+      { id: 'vault', path: path.resolve('other-vault') }],
   });
 
   assert.deepEqual(policy.combosFor('codex'), [{ model: 'gpt-5.4', effort: 'high' }]);
