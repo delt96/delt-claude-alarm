@@ -1,0 +1,197 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import './isolate-home.js';
+import { FLOW_DIR } from '../src/shared/constants.js';
+import {
+  commitAll, commitsSince, createRunWorktree, diffRange, diffSince, diffStatSince,
+  headOf, removeRunWorktree, snapshotRepo,
+} from '../src/flow/worktree.js';
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: 'pipe' });
+}
+
+function fixture(t: TestContext): { repo: string; runId: string; worktree: string; branch: string; base: string } {
+  const repo = fs.mkdtempSync(path.join(os.homedir(), 'repo-'));
+  const runId = path.basename(repo);
+  const worktree = path.join(FLOW_DIR, 'worktrees', runId);
+  const branch = `flow/${runId}`;
+  t.after(() => {
+    // Both roots belong to this fixture. Node's recursive removal unlinks links.
+    fs.rmSync(worktree, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+  git(repo, 'init', '-q');
+  git(repo, 'config', 'user.name', 'Flow test');
+  git(repo, 'config', 'user.email', 'flow-test@example.invalid');
+  git(repo, 'config', 'commit.gpgsign', 'false');
+  git(repo, 'config', 'core.autocrlf', 'false');
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'base text\n');
+  fs.writeFileSync(path.join(repo, 'data.bin'), Buffer.from([0, 1, 2, 3]));
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-qm', 'base');
+  return { repo, runId, worktree, branch, base: git(repo, 'rev-parse', 'HEAD').trim() };
+}
+
+test('creates the run branch and worktree at the original HEAD even when the original is dirty', async (t) => {
+  const { repo, runId, worktree, branch, base } = fixture(t);
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'local change\n');
+  fs.writeFileSync(path.join(repo, 'local.txt'), 'local file\n');
+  const original = await snapshotRepo(repo);
+
+  assert.deepEqual(await createRunWorktree(repo, runId), { worktree, branch, baseCommit: base });
+  assert.equal(await headOf(worktree), base);
+  assert.equal(git(worktree, 'branch', '--show-current').trim(), branch);
+  assert.equal(fs.readFileSync(path.join(worktree, 'tracked.txt'), 'utf8'), 'base text\n');
+  assert.equal(fs.existsSync(path.join(worktree, 'local.txt')), false);
+  assert.equal(await snapshotRepo(repo), original);
+});
+
+test('commits all changes without signing and returns null when the worktree is clean', async (t) => {
+  const { repo, runId, worktree, base } = fixture(t);
+  git(repo, 'worktree', 'add', '-qb', `flow/${runId}`, worktree, base);
+  git(repo, 'config', 'commit.gpgsign', 'true');
+  git(repo, 'config', 'gpg.program', path.join(repo, 'missing-gpg'));
+  assert.equal(await commitAll(worktree, 'clean'), null);
+
+  fs.writeFileSync(path.join(worktree, 'tracked.txt'), 'changed text\n');
+  fs.writeFileSync(path.join(worktree, 'new.txt'), 'new text\n');
+  const commit = await commitAll(worktree, 'flow update');
+  assert.ok(commit);
+  assert.notEqual(commit, base);
+  assert.equal(commit, git(worktree, 'rev-parse', 'HEAD').trim());
+  assert.equal(git(worktree, 'status', '--porcelain'), '');
+  const diff = await diffSince(worktree, base);
+  assert.match(diff, /^\+changed text$/m);
+  assert.match(diff, /^\+new text$/m);
+  assert.equal(await commitAll(worktree, 'still clean'), null);
+});
+
+test('limits a range to the requested commits and lists commits after the base', async (t) => {
+  const { repo, base } = fixture(t);
+  fs.writeFileSync(path.join(repo, 'first.txt'), 'first change\n');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-qm', 'first change');
+  const first = git(repo, 'rev-parse', 'HEAD').trim();
+  fs.writeFileSync(path.join(repo, 'second.txt'), 'second change\n');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-qm', 'second change');
+  const second = git(repo, 'rev-parse', 'HEAD').trim();
+
+  const diff = await diffRange(repo, base, first);
+  assert.match(diff, /^\+first change$/m);
+  assert.doesNotMatch(diff, /second/);
+  assert.deepEqual(await commitsSince(repo, base), [
+    { hash: first, subject: 'first change' },
+    { hash: second, subject: 'second change' },
+  ]);
+  assert.deepEqual(await commitsSince(repo, second), []);
+  const stat = await diffStatSince(repo, base);
+  assert.match(stat, /first\.txt/);
+  assert.match(stat, /second\.txt/);
+  assert.match(stat, /2 files changed/);
+});
+
+test('includes staged, unstaged, and untracked changes in a worktree diff', async (t) => {
+  const { repo, base } = fixture(t);
+  fs.writeFileSync(path.join(repo, 'index.txt'), 'in the index\n');
+  git(repo, 'add', 'index.txt');
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'in the worktree\n');
+  fs.writeFileSync(path.join(repo, 'untracked.txt'), 'outside the index\n');
+
+  const diff = await diffSince(repo, base);
+  assert.match(diff, /^\+in the index$/m);
+  assert.match(diff, /^\+in the worktree$/m);
+  assert.match(diff, /^\+outside the index$/m);
+  assert.match(git(repo, 'status', '--porcelain'), /^\?\? untracked\.txt$/m);
+});
+
+test('returns a stable SHA-256 snapshot for a repository without intervening changes', async (t) => {
+  const { repo } = fixture(t);
+  const snapshot = await snapshotRepo(repo);
+  assert.match(snapshot, /^[a-f0-9]{64}$/);
+  assert.equal(await snapshotRepo(repo), snapshot);
+});
+
+for (const { label, file, first, second, stage } of [
+  { label: 'unstaged text', file: 'tracked.txt', first: 'first\n', second: 'other\n' },
+  { label: 'staged text', file: 'tracked.txt', first: 'first\n', second: 'other\n', stage: true },
+  { label: 'untracked text', file: 'untracked.txt', first: 'first\n', second: 'other\n' },
+  { label: 'tracked binary', file: 'data.bin', first: Buffer.from([0, 4, 5]), second: Buffer.from([0, 7, 8]) },
+  { label: 'untracked Korean path', file: '한글 폴더/한글 파일.txt', first: 'first\n', second: 'other\n' },
+]) {
+  test(`detects changes to ${label} with identical porcelain status`, async (t) => {
+    const { repo } = fixture(t);
+    const target = path.join(repo, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, first);
+    if (stage) git(repo, 'add', '--', file);
+    const porcelain = git(repo, 'status', '--porcelain');
+    const snapshot = await snapshotRepo(repo);
+    assert.equal(await snapshotRepo(repo), snapshot);
+
+    fs.writeFileSync(target, second);
+    if (stage) git(repo, 'add', '--', file);
+    assert.equal(git(repo, 'status', '--porcelain'), porcelain);
+    assert.notEqual(await snapshotRepo(repo), snapshot);
+  });
+}
+
+test('removes a dirty worktree and its unmerged branch while preserving the target of an ignored link', async (t) => {
+  const { repo, runId, worktree, branch, base } = fixture(t);
+  const outside = fs.mkdtempSync(path.join(os.homedir(), 'outside-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const sentinel = path.join(outside, 'keep.txt');
+  fs.writeFileSync(sentinel, 'outside the worktree\n');
+  git(repo, 'worktree', 'add', '-qb', branch, worktree, base);
+  fs.writeFileSync(path.join(worktree, 'tracked.txt'), 'unmerged commit\n');
+  git(worktree, 'commit', '-qam', 'unmerged change');
+  fs.writeFileSync(path.join(worktree, 'tracked.txt'), 'uncommitted change\n');
+  fs.writeFileSync(path.join(worktree, '.gitignore'), '/build/\n');
+  fs.mkdirSync(path.join(worktree, 'build'));
+  const link = path.join(worktree, 'build', 'deps');
+  fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+  assert.equal(git(worktree, 'check-ignore', 'build/deps').trim(), 'build/deps');
+
+  await removeRunWorktree(repo, runId);
+  assert.equal(fs.existsSync(worktree), false);
+  assert.equal(git(repo, 'branch', '--list', branch), '');
+  assert.doesNotMatch(git(repo, 'worktree', 'list', '--porcelain'), /branch refs\/heads\/flow\//);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'outside the worktree\n');
+});
+
+test('rejects cleanup before touching links if the run path is the main worktree', async (t) => {
+  const { runId, worktree, repo } = fixture(t);
+  fs.mkdirSync(path.dirname(worktree), { recursive: true });
+  fs.renameSync(repo, worktree);
+  const link = path.join(worktree, 'deps');
+  fs.symlinkSync(os.homedir(), link, process.platform === 'win32' ? 'junction' : 'dir');
+
+  await assert.rejects(removeRunWorktree(worktree, runId));
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+});
+
+for (const partial of ['folder only', 'branch only', 'neither', 'registration without a folder']) {
+  test(`cleans up a partial run with ${partial}`, async (t) => {
+    const { repo, runId, worktree, branch, base } = fixture(t);
+    if (partial === 'folder only') {
+      fs.mkdirSync(worktree, { recursive: true });
+      fs.writeFileSync(path.join(worktree, 'leftover.txt'), 'partial checkout\n');
+    }
+    if (partial === 'branch only') git(repo, 'branch', branch, base);
+    if (partial === 'registration without a folder') {
+      git(repo, 'worktree', 'add', '-qb', branch, worktree, base);
+      fs.rmSync(worktree, { recursive: true });
+    }
+
+    await removeRunWorktree(repo, runId);
+    assert.equal(fs.existsSync(worktree), false);
+    assert.equal(git(repo, 'branch', '--list', branch), '');
+    assert.doesNotMatch(git(repo, 'worktree', 'list', '--porcelain'), /branch refs\/heads\/flow\//);
+  });
+}
