@@ -107,8 +107,12 @@ function abortRun(run: FlowRun): void {
     for (const step of running) pauseForRecovery(run, step, REASON_RESTART);
     return;
   }
-  const nodeId = run.current ?? mainPath(run.definition)[0] ?? run.definition.nodes[0]?.id;
+  const path = mainPath(run.definition);
+  let nodeId = run.current ?? path[0] ?? run.definition.nodes[0]?.id;
   if (nodeId === undefined) return;
+  const status = run.steps[nodeId]?.status;
+  // A finished current step means the loop died before advancing; aborting it would rerun completed work.
+  if ((status === 'done' || status === 'skipped') && path.includes(nodeId)) nodeId = path[path.indexOf(nodeId) + 1] ?? nodeId;
   const step = run.steps[nodeId] ?? (run.steps[nodeId] = emptyStep(nodeId));
   if (step.status === 'awaiting' || step.status === 'limit_wait') return;
   pauseForRecovery(run, step, run.worktree ? REASON_BETWEEN : REASON_WORKTREE);

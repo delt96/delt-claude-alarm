@@ -222,3 +222,32 @@ test('a busy key left in a run file is dropped', (t) => {
   store.markInterrupted();
   assert.equal('busy' in readFile(dir, 'done-run'), false);
 });
+
+for (const finished of ['done', 'skipped'] as const) {
+  test(`markInterrupted pauses the next main-path step when the current step is ${finished}`, (t) => {
+    const dir = runsDir(t);
+    const store = new RunStore(dir);
+    const doneAttempt = { no: 1, id: 'a1', startedAt: 1, endedAt: 2, outcome: 'completed' as const, handles: [], termination: 'confirmed' as const, checkpoint: { commits: [] as string[], artifactIds: [] as string[] } };
+    store.create(makeRun('next', {
+      current: 'design',
+      pauseSeq: 3,
+      steps: { design: step('design', finished, { attempts: [doneAttempt], endedAt: 2 }) },
+    }));
+    store.markInterrupted();
+    const run = store.get('next')!;
+    assert.equal(run.status, 'aborted');
+    assert.deepEqual(run.steps.design, step('design', finished, { attempts: [doneAttempt], endedAt: 2 }));
+    assert.deepEqual(run.steps.build, step('build', 'aborted', { pause: { visit: 4, kind: 'recovery', reason: '단계 사이에서 중단' } }));
+    assert.equal(run.pauseSeq, 4);
+    assert.deepEqual(readFile(dir, 'next'), run);
+  });
+}
+
+test('markInterrupted pauses a done current step when no main-path node follows it', (t) => {
+  const store = new RunStore(runsDir(t));
+  store.create(makeRun('last', { current: 'build', steps: { design: step('design', 'done'), build: step('build', 'done') } }));
+  store.markInterrupted();
+  const run = store.get('last')!;
+  assert.equal(run.status, 'aborted');
+  assert.equal(run.steps.build.pause?.kind, 'recovery');
+});
