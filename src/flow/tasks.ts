@@ -32,15 +32,19 @@ function closesFence(opener: Fence, fence: Fence): boolean {
 export function parsePlanTasks(markdown: string):
   { ok: true; tasks: PlanTask[] } | { ok: false; errors: Array<{ line: number; message: string }> } {
   const lines = markdown.split(/\r?\n/);
-  const first = lines.findIndex(line => !isBlank(line));
+  let first = lines.findIndex(line => !isBlank(line));
   if (first === -1) return { ok: false, errors: [{ line: 1, message: '계획에 작업이 없습니다.' }] };
   let last = lines.length - 1;
   while (last > first && isBlank(lines[last])) last--;
 
   const opening = readFence(lines[first].trim());
   const closing = readFence(lines[last].trim());
-  let wrapper = first < last && opening?.marker.startsWith('`') && closing
-    && ['', 'markdown', 'md'].includes(opening.info) && closesFence(opening, closing) ? opening : undefined;
+  if (first < last && opening?.marker.startsWith('`') && closing
+    && ['', 'markdown', 'md'].includes(opening.info.toLowerCase()) && closesFence(opening, closing)) {
+    // Wrapped responses can contain code blocks with fences of the same length.
+    first++;
+    last--;
+  }
 
   const tasks: PlanTask[] = [];
   const errors: Array<{ line: number; message: string }> = [];
@@ -58,23 +62,11 @@ export function parsePlanTasks(markdown: string):
     }
   }
 
-  for (let index = wrapper ? first + 1 : first; index <= last; index++) {
+  for (let index = first; index <= last; index++) {
     const raw = lines[index];
     const line = index + 1;
     const content = raw.trim();
     const fence = readFence(content);
-
-    if (wrapper && fence && closesFence(wrapper, fence)) {
-      if (index === last) break;
-      // An earlier close makes everything read so far part of an ordinary code block.
-      wrapper = undefined;
-      codeFence = undefined;
-      current = undefined;
-      tasks.length = 0;
-      errors.length = 0;
-      ids.clear();
-      continue;
-    }
 
     if (codeFence) {
       if (fence && closesFence(codeFence, fence)) codeFence = undefined;

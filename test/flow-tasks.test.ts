@@ -104,7 +104,7 @@ test('unwraps a single response fence and preserves original line numbers', () =
     ok: true,
     tasks: [{ id: 'T1', title: '준비', body: '설정 파일을 작성한다.', done: '설정을 읽을 수 있다.' }],
   };
-  for (const language of ['markdown', 'md', '']) {
+  for (const language of ['markdown', 'md', '', 'Markdown', 'MD']) {
     assert.deepEqual(parsePlanTasks(`\n\u3000\n\`\`\`${language}\n${simplePlan}\n\`\`\`\n`), expected);
   }
   const errors = parseErrors(`\n\`\`\`markdown\n${simplePlan}\n### T2 제목\n\`\`\`\n`);
@@ -119,12 +119,39 @@ test('unwraps only the outer fence, keeping nested examples literal', () => {
   });
 });
 
-test('keeps separate fences literal even when they surround the document', () => {
-  const markdown = `\`\`\`md\n${simplePlan}\n\`\`\`\n### T2: 실제 작업\n완료 조건: 확인\n\`\`\`\n${simplePlan}\n\`\`\``;
+test('keeps both tasks when the first task contains a code block inside the response fence', () => {
+  const sample = '```bash\nnpm test\n```';
+  const markdown = ['```markdown', '### T1: a', sample, '완료 조건: x', '### T2: b', '완료 조건: y', '```'].join('\n');
   assert.deepEqual(parsePlanTasks(markdown), {
     ok: true,
-    tasks: [{ id: 'T2', title: '실제 작업', body: `\`\`\`\n${simplePlan}\n\`\`\``, done: '확인' }],
+    tasks: [
+      { id: 'T1', title: 'a', body: sample, done: 'x' },
+      { id: 'T2', title: 'b', body: '', done: 'y' },
+    ],
   });
+});
+
+test('keeps all three tasks when the middle task contains a code block inside the response fence', () => {
+  const sample = '```bash\nnpm test\n```';
+  const markdown = [
+    '```markdown', '### T1: a', '완료 조건: x', '### T2: b', sample, '완료 조건: y',
+    '### T3: c', '완료 조건: z', '```',
+  ].join('\n');
+  assert.deepEqual(parsePlanTasks(markdown), {
+    ok: true,
+    tasks: [
+      { id: 'T1', title: 'a', body: '', done: 'x' },
+      { id: 'T2', title: 'b', body: sample, done: 'y' },
+      { id: 'T3', title: 'c', body: '', done: 'z' },
+    ],
+  });
+});
+
+test('reports the original line of a duplicate ID after stripping the response fence', () => {
+  const markdown = `\`\`\`md\n${simplePlan}\n\`\`\`\n### T2: 실제 작업\n완료 조건: 확인\n\`\`\`\n${simplePlan}\n\`\`\``;
+  const errors = parseErrors(markdown);
+  assert.deepEqual(errors.map(({ line }) => line), [9]);
+  assert.match(errors[0].message, /T1/);
 });
 
 test('describes the task heading and completion condition in the writing instruction', () => {
