@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { waitForHub } from '../src/hub/readiness.js';
 
 const PORT = 7987;
@@ -193,4 +194,80 @@ test('a PID that has no process is removed without contacting the hub', async (t
   assert.deepEqual(messages, ['Hub process not found']);
   assert.deepEqual(killed, []);
   assert.equal(fs.existsSync(deps.pidFile), false);
+});
+
+// The preload makes signal 0 on this PID fail with EPERM, as Windows does for a
+// process of another user or SYSTEM.
+const EPERM_PID = 4_194_300;
+
+function epermPreload(dir: string): string {
+  const file = path.join(dir, 'eperm-kill.mjs');
+  fs.writeFileSync(file, `const kill = process.kill.bind(process);
+process.kill = (pid, signal) => {
+  if (pid === ${EPERM_PID}) throw Object.assign(new Error('kill EPERM'), { code: 'EPERM', errno: -4048, syscall: 'kill' });
+  return kill(pid, signal);
+};
+`);
+  return pathToFileURL(file).href;
+}
+
+async function runCli(env: NodeJS.ProcessEnv, preload: string, args: string[]) {
+  const cli = spawn(process.execPath, ['--import', 'tsx', '--import', preload, 'src/cli.ts', ...args], {
+    env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  let out = '';
+  cli.stdout.setEncoding('utf8').on('data', (data) => { out += data; });
+  cli.stderr.setEncoding('utf8').on('data', (data) => { out += data; });
+  const [code] = await once(cli, 'close');
+  return { code, out };
+}
+
+test('hub status and start treat a stale PID that reports EPERM as not running', { timeout: 40_000 }, async (t) => {
+  const { env, pidFile } = sandbox(t);
+  const preload = epermPreload(path.dirname(pidFile));
+  await assert.rejects(fetch(`${BASE}/api/status`), 'the isolated port must be free before starting');
+  fs.writeFileSync(pidFile, String(EPERM_PID));
+
+  const status = await runCli(env, preload, ['hub', 'status']);
+  assert.equal(status.code, 0, status.out);
+  assert.match(status.out, /Hub: not running \(stale PID file\)/);
+
+  const hub = spawn(process.execPath, ['--import', 'tsx', '--import', preload, 'src/cli.ts', 'hub', 'start'], {
+    env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  assert.ok(hub.pid);
+  const pid = hub.pid;
+  let hubOut = '';
+  hub.stdout.setEncoding('utf8').on('data', (data) => { hubOut += data; });
+  hub.stderr.setEncoding('utf8').on('data', (data) => { hubOut += data; });
+  const exited = once(hub, 'exit');
+  t.after(async () => {
+    if (hub.exitCode === null && hub.signalCode === null) hub.kill();
+    await exited;
+  });
+  assert.equal(await waitForHub({
+    url: `${BASE}/api/status`, token: TOKEN, pid, isAlive: () => hub.exitCode === null && hub.signalCode === null,
+  }), 'ready', hubOut);
+  assert.doesNotMatch(hubOut, /already running/);
+  const deadline = Date.now() + 5_000;
+  const pidText = () => { try { return fs.readFileSync(pidFile, 'utf8'); } catch { return undefined; } };
+  while (pidText() !== String(pid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fs.readFileSync(pidFile, 'utf8'), String(pid));
+
+  const stop = await runCli(env, preload, ['hub', 'stop']);
+  assert.equal(stop.code, 0, stop.out);
+  await exited;
+  assert.equal(fs.existsSync(pidFile), false);
+});
+
+test('the real CLI hub stop keeps the PID file of a process that reports EPERM', { timeout: 40_000 }, async (t) => {
+  const { env, pidFile } = sandbox(t);
+  const preload = epermPreload(path.dirname(pidFile));
+  await assert.rejects(fetch(`${BASE}/api/status`), 'the isolated port must be free');
+  fs.writeFileSync(pidFile, String(EPERM_PID));
+
+  const stop = await runCli(env, preload, ['hub', 'stop']);
+  assert.equal(stop.code, 1, stop.out);
+  assert.match(stop.out, new RegExp(`No process was stopped \\(PID: ${EPERM_PID}, port: ${PORT}\\)`));
+  assert.equal(fs.readFileSync(pidFile, 'utf8'), String(EPERM_PID));
 });

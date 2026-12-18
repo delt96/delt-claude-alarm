@@ -234,14 +234,14 @@ type HubStopDeps = {
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
   ownerPid?: typeof listeningPid;
-  isAlive?: typeof isProcessRunning;
+  isAlive?: (pid: number) => boolean;
   kill?: (pid: number) => void;
   out?: (message: string) => void;
   err?: (message: string) => void;
 };
 
 export async function hubStop({
-  pidFile = PID_FILE, hub, env, fetch: hubFetch = fetch, ownerPid = listeningPid, isAlive = isProcessRunning,
+  pidFile = PID_FILE, hub, env, fetch: hubFetch = fetch, ownerPid = listeningPid, isAlive = hubProcessExists,
   kill = (pid) => process.kill(pid, 'SIGTERM'), out = console.log, err = console.error,
 }: HubStopDeps = {}): Promise<number> {
   const pid = readHubPid(pidFile);
@@ -552,6 +552,18 @@ function changeToken(value?: string) {
 }
 
 function isProcessRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Only for hub stop. EPERM (a process of another user or SYSTEM) counts as alive so
+// stop keeps the PID file of a hub it cannot signal. hub start/status must keep
+// isProcessRunning: Windows reuses PIDs, and a stale file would block every start.
+function hubProcessExists(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
