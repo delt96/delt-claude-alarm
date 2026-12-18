@@ -1,6 +1,7 @@
 import './isolate-home.js';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,7 @@ import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { PRESETS } from '../src/flow/presets.js';
 import type { StartInput } from '../src/flow/engine.js';
 import type { FlowRun } from '../src/flow/types.js';
+import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
 import type { FlowConfigInput } from '../src/shared/types.js';
 import { ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, seedRun } from './helpers/flow-engine-fixture.js';
@@ -73,6 +75,8 @@ function fixture(t: TestContext, opts: { clone?: boolean } = {}) {
   };
 }
 
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: 'pipe' });
 const get = (url: string, headers: Record<string, string> = AUTH) =>
   fetch(BASE + url, { headers: { Connection: 'close', ...headers } });
 const postRaw = (url: string, body?: string, headers: Record<string, string> = AUTH) =>
@@ -424,4 +428,56 @@ test('release accepts visit zero for a run cancelled during its first attempt', 
   assert.equal((await detail(run.id)).steps.implement.attempts[0].termination, 'abandoned');
   const next = await startRun();
   assert.equal(next.repoId, run.repoId);
+});
+
+test('cleanup answers 409 while the worktree folder is in use and finishes on a later cleanup; other failures stay 500', {
+  skip: process.platform !== 'win32' && 'only Windows refuses to delete a process working directory',
+}, async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start();
+  const run = await startRun();
+  await until(() => detail(run.id), (r) => r.steps.chat.pause?.kind === 'chat');
+  assert.equal((await post(`${RUNS}/${run.id}/cancel`)).status, 200);
+  const cancelled = await until(() => detail(run.id), (r) => r.status === 'cancelled');
+  const { worktree, branch } = cancelled;
+  assert.ok(worktree && branch);
+  const repo = path.join(fx.dir, 'repo');
+  const hasBranch = () => git(repo, 'branch', '--list', branch).trim() === branch;
+  const url = `${RUNS}/${run.id}/cleanup`;
+  let mtime = Date.now();
+  const saveNewer = (flow: FlowConfigInput) => {
+    fx.save(flow);
+    mtime += 5000;
+    fs.utimesSync(CONFIG_FILE, new Date(mtime), new Date(mtime));
+  };
+
+  saveNewer({ ...fx.flow, repos: [{ id: 'repo', path: path.join(fx.dir, 'moved-away') }] });
+  const unrelated = await post(url);
+  assert.equal(unrelated.status, 500);
+  assert.deepEqual(await unrelated.json(), { error: 'Internal server error' });
+  saveNewer(fx.flow);
+
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: worktree, stdio: 'ignore', windowsHide: true });
+  try {
+    await once(holder, 'spawn');
+    for (const attempt of ['registered worktree', 'folder left after git dropped the registration']) {
+      const busy = await post(url);
+      assert.equal(busy.status, 409, attempt);
+      assert.deepEqual(await busy.json(), { error: WORKTREE_IN_USE }, attempt);
+      const kept = await detail(run.id);
+      assert.deepEqual([kept.worktree, kept.branch], [worktree, branch], attempt);
+      assert.equal(hasBranch(), true, attempt);
+    }
+  } finally {
+    if (holder.exitCode === null && holder.signalCode === null) {
+      holder.kill();
+      await once(holder, 'exit');
+    }
+  }
+
+  assert.equal((await post(url)).status, 200);
+  const cleaned = await detail(run.id);
+  assert.deepEqual([cleaned.worktree, cleaned.branch], [undefined, undefined]);
+  assert.equal(fs.existsSync(worktree), false);
+  assert.equal(hasBranch(), false);
 });

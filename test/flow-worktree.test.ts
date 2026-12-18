@@ -1,13 +1,15 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import './isolate-home.js';
+import { FlowError } from '../src/flow/errors.js';
 import { FLOW_DIR } from '../src/shared/constants.js';
 import {
-  commitAll, commitsSince, createRunWorktree, diffRange, diffSince, diffStatSince,
+  WORKTREE_IN_USE, commitAll, commitsSince, createRunWorktree, diffRange, diffSince, diffStatSince,
   headOf, removeRunWorktree, snapshotRepo,
 } from '../src/flow/worktree.js';
 
@@ -193,6 +195,40 @@ test('rejects cleanup before touching links if the run path is the main worktree
 
   await assert.rejects(removeRunWorktree(worktree, runId));
   assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+});
+
+test('a worktree folder held by another process is a conflict that keeps the branch until a later cleanup', {
+  skip: process.platform !== 'win32' && 'only Windows refuses to delete a process working directory',
+}, async (t) => {
+  const { repo, runId, worktree, branch } = fixture(t);
+  await createRunWorktree(repo, runId);
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: worktree, stdio: 'ignore', windowsHide: true });
+  try {
+    await once(holder, 'spawn');
+    const inUse = (err: unknown) => err instanceof FlowError && err.code === 'conflict' && err.message === WORKTREE_IN_USE;
+    await assert.rejects(removeRunWorktree(repo, runId), inUse);
+    assert.equal(git(repo, 'branch', '--list', branch).trim(), branch);
+    // Git already dropped the registration, so the next attempt takes the plain folder removal.
+    assert.doesNotMatch(git(repo, 'worktree', 'list', '--porcelain'), /branch refs\/heads\/flow\//);
+    assert.equal(fs.existsSync(worktree), true);
+    await assert.rejects(removeRunWorktree(repo, runId), inUse);
+    assert.equal(git(repo, 'branch', '--list', branch).trim(), branch);
+  } finally {
+    if (holder.exitCode === null && holder.signalCode === null) {
+      holder.kill();
+      await once(holder, 'exit');
+    }
+  }
+
+  await removeRunWorktree(repo, runId);
+  assert.equal(fs.existsSync(worktree), false);
+  assert.equal(git(repo, 'branch', '--list', branch), '');
+});
+
+test('a removal failure other than a folder in use is not reported as a conflict', async (t) => {
+  const { repo, runId } = fixture(t);
+  await createRunWorktree(repo, runId);
+  await assert.rejects(removeRunWorktree(path.join(repo, 'moved-away'), runId), (err) => !(err instanceof FlowError));
 });
 
 test('cleans up a partial run with a worktree locked during initialization', async (t) => {

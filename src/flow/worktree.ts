@@ -9,6 +9,7 @@ import { FlowError } from './errors.js';
 
 const execFileAsync = promisify(execFile);
 const diffOptions = ['--binary', '--no-ext-diff', '--no-textconv'];
+export const WORKTREE_IN_USE = 'worktree 폴더를 다른 프로세스가 쓰고 있어 지우지 못함 — 잠시 뒤 다시 정리';
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
@@ -115,6 +116,12 @@ function unlinkWorktreeLinks(target: string): void {
   }
 }
 
+function folderInUse(error: unknown): boolean {
+  const { code, stderr } = error as { code?: unknown; stderr?: unknown };
+  if (code === 'EBUSY' || code === 'EPERM') return true;
+  return typeof stderr === 'string' && /failed to delete|Permission denied/.test(stderr);
+}
+
 export async function removeRunWorktree(repoPath: string, runId: string): Promise<void> {
   const { worktree, branch } = runLocation(runId);
   const list = await git(repoPath, 'worktree', 'list', '--porcelain', '-z');
@@ -130,13 +137,20 @@ export async function removeRunWorktree(repoPath: string, runId: string): Promis
   const registered = linked.find(matches);
 
   unlinkWorktreeLinks(worktree);
-  if (registered) {
-    // An interrupted worktree add can leave the registration locked during initialization.
-    await git(repoPath, 'worktree', 'remove', '--force', '--force', '--', registered);
-    await git(repoPath, 'worktree', 'prune');
-  } else {
-    fs.rmSync(worktree, { recursive: true, force: true });
+  try {
+    if (registered) {
+      // An interrupted worktree add can leave the registration locked during initialization.
+      await git(repoPath, 'worktree', 'remove', '--force', '--force', '--', registered);
+    } else {
+      fs.rmSync(worktree, { recursive: true, force: true });
+    }
+  } catch (error) {
+    // Git drops the registration before it fails on a folder in use (a process's cwd on Windows), so the
+    // branch stays and a later cleanup reaches the folder through rmSync above.
+    if (folderInUse(error)) throw new FlowError('conflict', WORKTREE_IN_USE);
+    throw error;
   }
+  if (registered) await git(repoPath, 'worktree', 'prune');
 
   const ref = `refs/heads/${branch}`;
   const refs = await git(repoPath, 'for-each-ref', '--format=%(refname)', ref);
