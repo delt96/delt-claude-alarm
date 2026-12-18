@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { text as readStreamText } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -11,7 +12,7 @@ import { findCodex } from './codex/transport.js';
 import { runFromCli, type RunIo } from './codex/run.js';
 import { geminiRunFromCli } from './agy/run.js';
 import { exitAfterFlush } from './codex/shutdown.js';
-import { PID_FILE, LOG_FILE, DEFAULT_HUB_HOST, DEFAULT_HUB_PORT, CODEX_PID_FILE, CODEX_LOG_FILE, CONFIG_DIR, CONFIG_FILE, STATUSLINE_ORIGINAL_FILE, CONTROL_DIR, MOD_SETTINGS_BACKUP_FILE } from './shared/constants.js';
+import { PID_FILE, LOG_FILE, DEFAULT_HUB_HOST, DEFAULT_HUB_PORT, CODEX_PID_FILE, CODEX_LOG_FILE, CONFIG_DIR, CONFIG_FILE, STATUSLINE_ORIGINAL_FILE, CONTROL_DIR, MOD_SETTINGS_BACKUP_FILE, FLOW_DIR } from './shared/constants.js';
 import { logger } from './shared/logger.js';
 import { installCrashGuard, logStartup } from './shared/crash-guard.js';
 import { waitForHub, HUB_START_TIMEOUT_MS } from './hub/readiness.js';
@@ -25,6 +26,9 @@ import { installMod, isNpxPath, uninstallMod } from './mod/install.js';
 import { agyFiles, installAgy, uninstallAgy } from './agy/install.js';
 import { claudeConfigDir } from './channel/peer-name.js';
 import { resolveWorkflowsHub, workflowsCommand } from './workflows-cli.js';
+import { FLOW_USAGE, runFlowCli } from './flow-cli.js';
+import { FlowPolicy } from './flow/policy.js';
+import { RunStore } from './flow/run-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -78,6 +82,7 @@ Usage:
   claude-alarm agy install      Show agy (Antigravity CLI) windows on the dashboard: adds claude-alarm to agy's MCP servers, hooks and permissions
   claude-alarm agy uninstall    Remove claude-alarm from agy's settings
   claude-alarm workflows [--json]   List running and recently finished Claude Code workflows of connected sessions
+${FLOW_USAGE}
   claude-alarm help             Show this help
 
 Quick start:
@@ -776,6 +781,22 @@ async function main() {
     process.exitCode = await workflowsCommand(args.slice(1), {
       fetch,
       ...resolveWorkflowsHub(config.hub),
+      out: console.log,
+      err: console.error,
+    });
+    return;
+  }
+
+  if (cmd === 'flow') {
+    const config = loadConfig();
+    process.exitCode = await runFlowCli(args.slice(1), {
+      config,
+      env: process.env,
+      hubFetch: fetch,
+      get store() { return new RunStore(path.join(FLOW_DIR, 'runs')); },
+      policy: new FlowPolicy(config.flow),
+      readFile: (file) => fs.readFileSync(file, 'utf8'),
+      readStdin: () => readStreamText(process.stdin),
       out: console.log,
       err: console.error,
     });
