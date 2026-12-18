@@ -80,7 +80,7 @@ function validateCombo(
   const hasEffort = typeof effort === 'string' && !isBlank(effort);
   if (!hasModel) addError('missing_field', `${prefix}model is required.`, nodeId);
   if (!hasEffort) addError('missing_field', `${prefix}effort is required.`, nodeId);
-  if (validAi && hasModel && hasEffort && opts.comboAllowed?.(ai, model, effort) === false) {
+  if (validAi && hasModel && hasEffort && opts.comboAllowed?.(ai, model, effort) !== true) {
     addError('combo_not_allowed', `${prefix}combination is not allowed (${ai}, ${model}, ${effort}).`, nodeId);
   }
 }

@@ -177,6 +177,18 @@ for (const missing of ['model', 'effort'] as const) {
   });
 }
 
+test('runnable mode rejects both complete combinations without an allow list', () => {
+  const implement: StepNode = {
+    ...step('implement', 'implement'), model: 'step-model', effort: 'high',
+    implement: { mode: 'sequential', reviewEach: { ai: 'codex', model: 'review-model', effort: 'high' } },
+  };
+  const result = validateDefinition(definition([implement]), runnable);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.errors.map(({ code }) => code), ['combo_not_allowed', 'combo_not_allowed']);
+  assert.ok(result.errors.some(({ message }) => message.includes('step-model')));
+  assert.ok(result.errors.some(({ message }) => message.includes('review-model')));
+});
+
 test('runnable mode checks step and reviewEach combinations against the policy', () => {
   const comboAllowed = (ai: string, model: string, effort: string) => ai === 'codex' && model === 'allowed' && effort === 'high';
   const opts = { ...runnable, comboAllowed };
