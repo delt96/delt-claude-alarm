@@ -1,0 +1,224 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { RunStore } from '../src/flow/run-store.js';
+import type { FlowRun, StepState } from '../src/flow/types.js';
+
+function runsDir(t: TestContext): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-runs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function step(nodeId: string, status: StepState['status'], extra: Partial<StepState> = {}): StepState {
+  return { nodeId, status, attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [], ...extra };
+}
+
+function makeRun(id: string, extra: Partial<FlowRun> = {}): FlowRun {
+  return {
+    id, rev: 0, defId: 'design-then-implement', defName: 'Design then implement',
+    definition: {
+      id: 'design-then-implement', name: 'Design then implement', preset: true,
+      nodes: [
+        { id: 'design', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },
+        { id: 'build', kind: 'implement', label: 'Build', x: 1, y: 0, ai: 'codex' },
+      ],
+      edges: [{ from: 'design', to: 'build', kind: 'next' }],
+    },
+    instruction: 'do it', repoId: 'repo', repoKey: 'c:/repo', docDirId: 'docs',
+    worktree: 'c:/wt/run', branch: 'flow/' + id,
+    status: 'running', current: 'design',
+    steps: { design: step('design', 'pending') },
+    artifacts: [], chat: [], decisions: [], pauseSeq: 0, createdAt: 0, updatedAt: 0,
+    ...extra,
+  };
+}
+
+const readFile = (dir: string, id: string) => JSON.parse(fs.readFileSync(path.join(dir, id + '.json'), 'utf8'));
+
+test('create then get round-trips through the file and a new store', (t) => {
+  const dir = runsDir(t);
+  const store = new RunStore(dir);
+  const run = makeRun('run-1');
+  assert.deepEqual(store.create(run), run);
+  assert.deepEqual(store.get('run-1'), run);
+  assert.deepEqual(readFile(dir, 'run-1'), run);
+  assert.deepEqual(new RunStore(dir).get('run-1'), run);
+  assert.equal(store.get('missing'), null);
+});
+
+test('get, list, create and update return copies', (t) => {
+  const store = new RunStore(runsDir(t));
+  const input = makeRun('run-1');
+  const created = store.create(input);
+  input.instruction = 'changed input';
+  created.instruction = 'changed created';
+  store.get('run-1')!.instruction = 'changed get';
+  store.list()[0].steps.design.status = 'done';
+  const updated = store.update('run-1', () => {});
+  updated.status = 'failed';
+  const run = store.get('run-1')!;
+  assert.equal(run.instruction, 'do it');
+  assert.equal(run.steps.design.status, 'pending');
+  assert.equal(run.status, 'running');
+});
+
+test('update bumps rev by one and refreshes updatedAt each time', (t) => {
+  const dir = runsDir(t);
+  const store = new RunStore(dir);
+  store.create(makeRun('run-1'));
+  const before = Date.now();
+  const first = store.update('run-1', (r) => { r.current = 'build'; });
+  assert.equal(first.rev, 1);
+  assert.equal(first.current, 'build');
+  assert.ok(first.updatedAt >= before);
+  const second = store.update('run-1', (r) => { r.rev = 99; });
+  assert.equal(second.rev, 2);
+  assert.deepEqual(readFile(dir, 'run-1'), second);
+});
+
+test('a throwing mutate leaves cache and file unchanged', (t) => {
+  const dir = runsDir(t);
+  const store = new RunStore(dir);
+  const run = store.create(makeRun('run-1'));
+  assert.throws(() => store.update('run-1', (r) => { r.status = 'failed'; throw new Error('boom'); }), /boom/);
+  assert.deepEqual(store.get('run-1'), run);
+  assert.deepEqual(readFile(dir, 'run-1'), run);
+});
+
+test('a failing write leaves cache and file unchanged', (t) => {
+  const dir = runsDir(t);
+  let fail = false;
+  const store = new RunStore(dir, {
+    write: (file, value, space) => {
+      if (fail) throw new Error('disk full');
+      fs.writeFileSync(file, JSON.stringify(value, null, space));
+    },
+  });
+  const run = store.create(makeRun('run-1'));
+  fail = true;
+  assert.throws(() => store.update('run-1', (r) => { r.status = 'failed'; }), /disk full/);
+  assert.throws(() => store.create(makeRun('run-2')), /disk full/);
+  assert.deepEqual(store.get('run-1'), run);
+  assert.deepEqual(readFile(dir, 'run-1'), run);
+  assert.equal(store.get('run-2'), null);
+  assert.equal(fs.existsSync(path.join(dir, 'run-2.json')), false);
+});
+
+test('unsafe ids: get returns null and create throws', (t) => {
+  const dir = runsDir(t);
+  fs.writeFileSync(path.join(path.dirname(dir), 'x.json'), JSON.stringify(makeRun('x')));
+  t.after(() => fs.rmSync(path.join(path.dirname(dir), 'x.json'), { force: true }));
+  const store = new RunStore(dir);
+  assert.equal(store.get('../x'), null);
+  assert.equal(store.get(''), null);
+  assert.throws(() => store.create(makeRun('../x')));
+  assert.throws(() => store.create(makeRun('')));
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('create rejects an id that already exists', (t) => {
+  const store = new RunStore(runsDir(t));
+  store.create(makeRun('run-1'));
+  assert.throws(() => store.create(makeRun('run-1', { instruction: 'other' })));
+  assert.equal(store.get('run-1')!.instruction, 'do it');
+});
+
+test('update of an unknown run throws', (t) => {
+  const store = new RunStore(runsDir(t));
+  assert.throws(() => store.update('nope', () => {}));
+});
+
+test('list skips broken and mismatched files and returns the rest', (t) => {
+  const dir = runsDir(t);
+  fs.writeFileSync(path.join(dir, 'good.json'), JSON.stringify(makeRun('good')));
+  fs.writeFileSync(path.join(dir, 'broken.json'), '{ not json');
+  fs.writeFileSync(path.join(dir, 'array.json'), '[]');
+  fs.writeFileSync(path.join(dir, 'other.json'), JSON.stringify(makeRun('mismatch')));
+  const store = new RunStore(dir);
+  assert.deepEqual(store.list().map((r) => r.id), ['good']);
+  assert.equal(store.get('broken'), null);
+});
+
+test('list works when the folder does not exist yet', (t) => {
+  const store = new RunStore(path.join(runsDir(t), 'missing', 'runs'));
+  assert.deepEqual(store.list(), []);
+});
+
+test('markInterrupted aborts running steps with a recovery pause and keeps waiting steps', (t) => {
+  const dir = runsDir(t);
+  const store = new RunStore(dir);
+  const runningAttempt = {
+    no: 1, id: 'a1', startedAt: 1, handles: [{ kind: 'process' as const, pid: 10, parentPid: 0, creationTime: null }],
+    termination: 'running' as const, checkpoint: { commits: [] as string[], artifactIds: [] as string[] },
+  };
+  store.create(makeRun('mixed', {
+    current: 'design',
+    steps: {
+      design: step('design', 'running', { attempts: [runningAttempt], currentAttemptId: 'a1' }),
+      build: step('build', 'awaiting', { pause: { visit: 1, kind: 'chat' } }),
+    },
+    pauseSeq: 1,
+  }));
+  store.create(makeRun('limited', {
+    status: 'awaiting',
+    steps: { design: step('design', 'limit_wait', { pause: { visit: 1, kind: 'limit_wait', ai: 'claude', reason: 'r', threshold: '80%', resetsAt: null } }) },
+  }));
+  store.create(makeRun('finished', { status: 'done', finishedAt: 5, steps: { design: step('design', 'done') } }));
+
+  const changed = store.markInterrupted();
+  assert.deepEqual(changed.map((r) => r.id), ['mixed']);
+
+  const mixed = store.get('mixed')!;
+  assert.equal(mixed.status, 'aborted');
+  assert.equal(mixed.finishedAt, undefined);
+  assert.equal(mixed.steps.design.status, 'aborted');
+  assert.equal(mixed.steps.design.pause?.kind, 'recovery');
+  assert.deepEqual(mixed.steps.design.attempts, [runningAttempt]);
+  assert.deepEqual(mixed.steps.build, step('build', 'awaiting', { pause: { visit: 1, kind: 'chat' } }));
+  assert.deepEqual(readFile(dir, 'mixed'), mixed);
+
+  assert.equal(store.get('limited')!.status, 'awaiting');
+  assert.equal(store.get('limited')!.steps.design.status, 'limit_wait');
+  assert.equal(store.get('limited')!.rev, 0);
+  assert.equal(store.get('finished')!.status, 'done');
+  assert.equal(store.get('finished')!.rev, 0);
+});
+
+test('markInterrupted aborts a running run that was creating its worktree', (t) => {
+  const store = new RunStore(runsDir(t));
+  store.create(makeRun('creating', { worktree: undefined, branch: undefined, current: null, steps: {} }));
+  store.markInterrupted();
+  const run = store.get('creating')!;
+  assert.equal(run.status, 'aborted');
+  const design = run.steps.design;
+  assert.equal(design.nodeId, 'design');
+  assert.equal(design.pause?.kind, 'recovery');
+  assert.equal(design.pause?.kind === 'recovery' && design.pause.reason, 'worktree 생성 중 중단');
+});
+
+test('markInterrupted aborts a running run between steps and pauses its current step', (t) => {
+  const store = new RunStore(runsDir(t));
+  store.create(makeRun('between', {
+    current: 'build',
+    steps: { design: step('design', 'done'), build: step('build', 'pending') },
+  }));
+  store.markInterrupted();
+  const run = store.get('between')!;
+  assert.equal(run.status, 'aborted');
+  assert.equal(run.steps.design.status, 'done');
+  assert.equal(run.steps.design.pause, undefined);
+  assert.equal(run.steps.build.pause?.kind, 'recovery');
+  assert.notEqual(run.steps.build.pause?.kind === 'recovery' && run.steps.build.pause.reason, 'worktree 생성 중 중단');
+});
+
+test('a busy key left in a run file is dropped', (t) => {
+  const dir = runsDir(t);
+  fs.writeFileSync(path.join(dir, 'done-run.json'), JSON.stringify({ ...makeRun('done-run', { status: 'done', finishedAt: 5 }), busy: true }));
+  const store = new RunStore(dir);
+  assert.equal('busy' in store.get('done-run')!, false);
+  store.markInterrupted();
+  assert.equal('busy' in readFile(dir, 'done-run'), false);
+});
