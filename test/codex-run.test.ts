@@ -295,6 +295,87 @@ test('a turn that cannot start is a start error and leaves nothing unhandled', a
   }
 });
 
+test('readOnly starts and resumes the thread read-only without approvals', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  await run(d, { readOnly: true });
+  const start = d.calls('thread/start')[0].params;
+  assert.equal(start.sandbox, 'read-only');
+  assert.equal(start.approvalPolicy, 'never');
+  await d.stop();
+
+  const d2 = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  await run(d2, { threadId: THREAD, readOnly: true });
+  assert.deepEqual(d2.calls('thread/resume')[0].params, { threadId: THREAD, sandbox: 'read-only', approvalPolicy: 'never' });
+});
+
+test('onTurn is called with the thread and turn ids once the turn starts', async () => {
+  const seen: Array<{ threadId: string; turnId: string }> = [];
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  await run(d, { onTurn: (ids) => seen.push(ids) });
+  assert.deepEqual(seen, [{ threadId: THREAD, turnId: 'turn-1' }]);
+});
+
+test('a turn that completes normally reports turnEnded', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  const r = await run(d);
+  assert.equal(r.status, 'completed');
+  assert.equal(r.turnEnded, true);
+});
+
+test('a turn/completed sent before the turn/start reply still ends the run', async () => {
+  const d = await startDaemon((dd) => {
+    dd.notify('item/completed', message('turn-1', 'quick'));
+    dd.notify('turn/completed', { threadId: THREAD, turn: { id: 'turn-1', status: 'completed', error: null, items: [] } });
+  });
+  const r = await run(d, { timeoutMs: 2000 });
+  assert.equal(r.status, 'completed');
+  assert.equal(r.finalText, 'quick');
+  assert.equal(r.turnEnded, true);
+});
+
+test('another turn completing on the thread does not end this one', async () => {
+  const d = await startDaemon((dd) => {
+    setTimeout(() => dd.notify('turn/completed', { threadId: THREAD, turn: { id: 'turn-0', status: 'completed', error: null, items: [] } }), 10);
+    finishTurn(dd, 'turn-1', 'mine', 'completed', null, 80);
+  });
+  const r = await run(d);
+  assert.equal(r.finalText, 'mine');
+  assert.equal(r.turnEnded, true);
+});
+
+test('an interrupt the daemon never confirms within the grace is interrupted with turnEnded false', async () => {
+  const d = await startDaemon();
+  const ac = new AbortController();
+  const running = run(d, { signal: ac.signal, interruptGraceMs: 100 });
+  await until(() => d.calls('turn/start').length > 0);
+  ac.abort();
+  const r = await running;
+  assert.equal(r.status, 'interrupted');
+  assert.equal(r.turnEnded, false);
+});
+
+test('an interrupt confirmed by turn/completed reports turnEnded', async () => {
+  const d = await startDaemon();
+  d.handle('turn/interrupt', (p) => {
+    finishTurn(d, p.turnId, null, 'interrupted');
+    return {};
+  });
+  const ac = new AbortController();
+  const running = run(d, { signal: ac.signal });
+  await until(() => d.calls('turn/start').length > 0);
+  ac.abort();
+  const r = await running;
+  assert.equal(r.status, 'interrupted');
+  assert.equal(r.turnEnded, true);
+});
+
+test('losing the daemon after turn/start is failed with turnEnded false', async () => {
+  const d = await startDaemon((dd) => setTimeout(() => dd.dropClient(), 20));
+  const r = await run(d);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.turnEnded, false);
+});
+
 test('run arguments are parsed with minutes turned into milliseconds', () => {
   assert.deepEqual(parseRunArgs(['--brief', 'b.md', '--cwd', 'C:\\w', '--thread', 'th', '--name', 'N', '--output-schema', 's.json', '--approval-timeout', '2', '--timeout', '1.5']), {
     brief: 'b.md', cwd: 'C:\\w', threadId: 'th', name: 'N', outputSchema: 's.json', approvalTimeoutMs: 120_000, timeoutMs: 90_000,

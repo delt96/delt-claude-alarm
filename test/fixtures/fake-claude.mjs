@@ -1,0 +1,60 @@
+// Plays `claude -p --output-format stream-json --verbose`: reads the prompt from stdin and prints one JSON event per line.
+const scenario = process.argv[2];
+const args = process.argv.slice(3);
+const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const flag = (name) => {
+  const at = args.indexOf(name);
+  return at >= 0 ? args[at + 1] : undefined;
+};
+const hang = () => setInterval(() => {}, 1000);
+
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => (input += d));
+process.stdin.on('end', () => {
+  const tools = (flag('--tools') ?? '').split(',').filter(Boolean);
+  // Measured on 2.1.352: --json-schema adds this tool to the init list.
+  if (flag('--json-schema') !== undefined) tools.push('StructuredOutput');
+  let mcpServers = [];
+  if (scenario === 'extra-tools') tools.push('PowerShell', 'mcp__obsidian__edit-note');
+  if (scenario === 'structured-tool') tools.push('StructuredOutput');
+  if (scenario === 'extra-tools' || scenario === 'mcp-server') mcpServers = [{ name: 'plugin:alarm:claude-alarm', status: 'connected' }];
+  const init = { type: 'system', subtype: 'init', session_id: 'sess-1', cwd: process.cwd(), tools, mcp_servers: mcpServers, model: flag('--model') };
+  const result = (extra) => emit({ type: 'result', subtype: 'success', is_error: false, result: `echo:${input}`, session_id: 'sess-1', ...extra });
+
+  if (scenario !== 'no-init') emit(init);
+  switch (scenario) {
+    case 'ok':
+      emit({ type: 'assistant', session_id: 'sess-1', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.txt' } }] } });
+      result({ permission_denials: [{ tool_name: 'Write', tool_use_id: 'tu-1', tool_input: { file_path: 'x.txt' } }] });
+      break;
+    case 'schema':
+      result({ structured_output: { verdict: 'pass', findings: [] } });
+      break;
+    case 'block':
+      result({ result: 'Review below.\n\n```json\n{"verdict":"reject","findings":[]}\n```\n' });
+      break;
+    case 'is-error':
+      emit({ type: 'result', subtype: 'success', is_error: true, result: 'API Error: overloaded', session_id: 'sess-1' });
+      break;
+    case 'exit-1':
+      result({});
+      process.exitCode = 1;
+      break;
+    case 'bad-json':
+      process.stdout.write('this is not json\n');
+      result({});
+      break;
+    case 'no-init':
+      result({});
+      break;
+    case 'no-result':
+      break;
+    case 'extra-tools':
+    case 'mcp-server':
+    case 'structured-tool':
+    case 'hang':
+      hang();
+      break;
+  }
+});

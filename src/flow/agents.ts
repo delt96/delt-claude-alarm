@@ -1,0 +1,561 @@
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { agyRunArgs, runGeminiTask } from '../agy/run.js';
+import { RpcClient } from '../codex/rpc.js';
+import { runCodexTask } from '../codex/run.js';
+import { closeWithinLimit } from '../codex/shutdown.js';
+import {
+  connectProxy,
+  descendantsOf,
+  endProcesses as defaultEndProcesses,
+  queryProcesses as defaultQueryProcesses,
+  resolveCommand,
+  treeKiller,
+  type KillTreeFn,
+  type ProcessEndFn,
+  type ProcessIdentity,
+  type ProcessQueryFn,
+} from '../codex/transport.js';
+import { CHANNEL_SERVER_VERSION } from '../shared/constants.js';
+import { logger } from '../shared/logger.js';
+import { FlowPolicy } from './policy.js';
+import type { AgentHandle, Ai } from './types.js';
+
+export interface AgentRequest {
+  ai: Ai;
+  model: string;
+  effort: string;
+  brief: string;
+  cwd: string;
+  readDirs: string[];
+  writes: boolean;
+  fullAccess: boolean;
+  threadRef?: { ai: Ai; id: string };
+  outputSchema?: object;
+  timeoutMs: number;
+  signal: AbortSignal;
+  onProgress: (line: string) => void;
+  onHandle: (h: AgentHandle) => void;
+}
+
+export interface AgentResult {
+  status: 'completed' | 'failed' | 'interrupted' | 'timedOut';
+  text: string | null;
+  structured: unknown;
+  error: string | null;
+  threadRef: { ai: Ai; id: string } | null;
+  durationMs: number;
+  terminationConfirmed: boolean;
+  denied: Array<{ tool: string | null; detail: string }>;
+}
+
+export type AgentRunner = (req: AgentRequest) => Promise<AgentResult>;
+export type ClaudeSpawnFn = (cmd: string, args: string[], opts: SpawnOptions) => ChildProcess;
+export type Termination = 'ended' | 'running' | 'unknown';
+export type DaemonState = 'up' | 'down' | 'unknown';
+
+export interface TerminationDeps {
+  queryProcesses?: ProcessQueryFn;
+  endProcesses?: ProcessEndFn;
+  codexDaemon?: () => Promise<DaemonState>;
+  codexRequest?: (method: string, params: object) => Promise<unknown>;
+}
+
+export interface AgentRunnerDeps {
+  runCodex?: typeof runCodexTask;
+  runGemini?: typeof runGeminiTask;
+  spawnClaude?: ClaudeSpawnFn;
+  queryProcesses?: ProcessQueryFn;
+  killTree?: KillTreeFn;
+  confirm?: typeof confirmEnded;
+  tmpDir?: string;
+}
+
+// readOnly: a non-writing call cannot write, new or resumed. containedWrite: an implementation writes only inside the worktree.
+// Values come from the real calls of Task 8 Step 3; the plan's decision record says why each is what it is.
+export const AGENT_CAPS: Record<Ai, { readOnly: boolean; containedWrite: boolean }> = {
+  claude: { readOnly: true, containedWrite: false },
+  codex: { readOnly: false, containedWrite: false },
+  gemini: { readOnly: false, containedWrite: false },
+};
+
+const READ_TOOLS = ['Read', 'Grep', 'Glob'];
+const WRITE_TOOLS = [...READ_TOOLS, 'Edit', 'Write', 'Bash'];
+const DAEMON_CHECK_TIMEOUT_MS = 10_000;
+const CODEX_REQUEST_TIMEOUT_MS = 10_000;
+const TURN_LIST_LIMIT = 20;
+const DETAIL_MAX = 200;
+
+const NAMING = new FlowPolicy(undefined);
+const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+const clip = (text: string) => (text.length > DETAIL_MAX ? `${text.slice(0, DETAIL_MAX)}…` : text);
+
+type ProcessHandle = Extract<AgentHandle, { kind: 'process' }>;
+
+async function snapshotOf(query: ProcessQueryFn): Promise<ProcessIdentity[] | null> {
+  try {
+    return await query();
+  } catch (err) {
+    logger.debug(`flow process query failed: ${messageOf(err)}`);
+    return null;
+  }
+}
+
+// The recorded identity finds descendants even after the root died. A pid held by another process now must not lend us its later children.
+function recordedTree(h: ProcessHandle & { creationTime: string }, rows: ProcessIdentity[]) {
+  const root: ProcessIdentity = { pid: h.pid, parentPid: h.parentPid, creationTime: h.creationTime };
+  const holder = rows.find((row) => row.pid === h.pid);
+  const rootAlive = holder?.creationTime === h.creationTime;
+  const bornBefore = holder && !rootAlive ? holder.creationTime : undefined;
+  return { root, rootAlive, descendants: descendantsOf(root, rows, bornBefore) };
+}
+
+const hasCreationTime = (h: ProcessHandle): h is ProcessHandle & { creationTime: string } => h.creationTime !== null;
+
+// codex-cli 0.178: `version` prints {"status":"running",...} while the daemon runs; without one it exits 1 with
+// "Error: failed to connect to <control socket>" on stderr. Anything else is not read as either.
+export function codexDaemonStateOf(code: number | null, output: string): DaemonState {
+  for (const line of output.split(/\r?\n/)) {
+    if (!line.startsWith('{')) continue;
+    try {
+      if ((JSON.parse(line) as { status?: unknown } | null)?.status === 'running') return 'up';
+    } catch {}
+  }
+  if (code !== 0 && /^Error: failed to connect to /m.test(output)) return 'down';
+  return 'unknown';
+}
+
+export function codexDaemonState(command = 'codex'): Promise<DaemonState> {
+  const { file, shell } = resolveCommand(command);
+  return new Promise((resolve) => {
+    try {
+      const done = (err: Error | null, stdout: string, stderr: string) => {
+        const exitCode = (err as { code?: unknown } | null)?.code;
+        const code = err ? (typeof exitCode === 'number' ? exitCode : null) : 0;
+        resolve(codexDaemonStateOf(code, `${stdout}\n${stderr}`));
+      };
+      const options = { timeout: DAEMON_CHECK_TIMEOUT_MS, windowsHide: true };
+      if (shell) execFile(`"${file}" app-server daemon version`, { ...options, shell: true }, done);
+      else execFile(file, ['app-server', 'daemon', 'version'], options, done);
+    } catch (err) {
+      logger.debug(`codex daemon check failed: ${messageOf(err)}`);
+      resolve('unknown');
+    }
+  });
+}
+
+export async function codexRequest(method: string, params: object): Promise<unknown> {
+  const conn = await connectProxy('codex');
+  try {
+    const rpc = new RpcClient(conn.ws, CODEX_REQUEST_TIMEOUT_MS);
+    await rpc.request('initialize', { clientInfo: { name: 'claude-alarm-flow', version: CHANNEL_SERVER_VERSION } });
+    rpc.notify('initialized');
+    return await rpc.request(method, params);
+  } finally {
+    try {
+      await closeWithinLimit(() => conn.close());
+    } catch (err) {
+      logger.debug(`codex proxy cleanup failed: ${messageOf(err)}`);
+    }
+  }
+}
+
+export async function confirmEnded(h: AgentHandle, deps: TerminationDeps = {}): Promise<Termination> {
+  if (h.kind === 'codex-turn') {
+    // The turn runs only inside the daemon, so no daemon means no turn.
+    const daemon = await (deps.codexDaemon ?? codexDaemonState)();
+    if (daemon !== 'up') return daemon === 'down' ? 'ended' : 'unknown';
+    try {
+      const page = (await (deps.codexRequest ?? codexRequest)('thread/turns/list', {
+        threadId: h.threadId,
+        limit: TURN_LIST_LIMIT,
+        sortDirection: 'desc',
+        itemsView: 'notLoaded',
+      })) as { data?: Array<{ id?: unknown; status?: unknown }> } | null;
+      const turns = page?.data;
+      if (!Array.isArray(turns) || turns.length === 0) return 'unknown';
+      // A thread runs one turn at a time and lists a running turn first, so newer turns without ours mean ours ended.
+      return turns.find((t) => t?.id === h.turnId)?.status === 'inProgress' ? 'running' : 'ended';
+    } catch (err) {
+      logger.debug(`thread/turns/list ${h.threadId} failed: ${messageOf(err)}`);
+      return 'unknown';
+    }
+  }
+  const rows = await snapshotOf(deps.queryProcesses ?? defaultQueryProcesses);
+  if (!rows) return 'unknown';
+  // Without a creation time a live pid cannot be told from a reused one, and descendants cannot be found safely.
+  if (!hasCreationTime(h)) return rows.some((row) => row.pid === h.pid) ? 'unknown' : 'ended';
+  const { rootAlive, descendants } = recordedTree(h, rows);
+  return rootAlive || descendants.length ? 'running' : 'ended';
+}
+
+// Whether this worked is decided only by a later confirmEnded: endProcesses logs its failures and may return before a process exits.
+export async function endHandle(h: AgentHandle, deps: TerminationDeps = {}): Promise<void> {
+  if (h.kind === 'codex-turn') {
+    try {
+      await (deps.codexRequest ?? codexRequest)('turn/interrupt', { threadId: h.threadId, turnId: h.turnId });
+    } catch (err) {
+      logger.debug(`turn/interrupt ${h.turnId} failed: ${messageOf(err)}`);
+    }
+    return;
+  }
+  if (!hasCreationTime(h)) return;
+  const rows = await snapshotOf(deps.queryProcesses ?? defaultQueryProcesses);
+  if (!rows) return;
+  const { root, rootAlive, descendants } = recordedTree(h, rows);
+  const targets: ProcessIdentity[] = [...descendants].sort((a, b) => b.depth - a.depth).map(({ depth, ...identity }) => identity);
+  if (rootAlive) targets.push(root);
+  if (!targets.length) return;
+  try {
+    await (deps.endProcesses ?? defaultEndProcesses)(targets);
+  } catch (err) {
+    logger.debug(`ending flow processes failed: ${messageOf(err)}`);
+  }
+}
+
+// The default shell test ends only the direct child of a spawn it did not make, which would leave what claude.exe started (Bash, builds, tests).
+export const processTreeKiller = (query: ProcessQueryFn = defaultQueryProcesses, make: typeof treeKiller = treeKiller): KillTreeFn =>
+  make(process.platform, defaultEndProcesses, query, () => true);
+
+const CMD_META = /[()\][%!^"`<>&|;, *?]/g;
+
+// Quoting as the program behind an npm .cmd shim parses it, then carets for cmd.exe twice: the shim's batch file reads %* once more.
+function quoteForShim(arg: string): string {
+  let quoted = '"';
+  let slashes = 0;
+  for (const ch of arg) {
+    if (ch === '\\') {
+      slashes++;
+      continue;
+    }
+    quoted += '\\'.repeat(ch === '"' ? slashes * 2 + 1 : slashes) + ch;
+    slashes = 0;
+  }
+  quoted += `${'\\'.repeat(slashes * 2)}"`;
+  return quoted.replace(CMD_META, '^$&').replace(CMD_META, '^$&');
+}
+
+export const spawnClaudeProcess: ClaudeSpawnFn = (cmd, args, opts) =>
+  opts.shell ? spawn([`"${cmd}"`, ...args.map(quoteForShim)].join(' '), [], opts) : spawn(cmd, args, opts);
+
+interface Resolved {
+  runCodex: typeof runCodexTask;
+  runGemini: typeof runGeminiTask;
+  spawnClaude: ClaudeSpawnFn;
+  query: ProcessQueryFn;
+  killTree: KillTreeFn;
+  confirm: typeof confirmEnded;
+  tmpDir: string;
+}
+
+function failed(error: string, started: number, terminationConfirmed = true): AgentResult {
+  return { status: 'failed', text: null, structured: null, error, threadRef: null, durationMs: Date.now() - started, terminationConfirmed, denied: [] };
+}
+
+const resumeId = (req: AgentRequest) => (req.threadRef?.ai === req.ai ? req.threadRef.id : undefined);
+
+function emitter(req: AgentRequest, handles: AgentHandle[]) {
+  return (h: AgentHandle) => {
+    handles.push(h);
+    try {
+      req.onHandle(h);
+    } catch (err) {
+      logger.warn(`flow onHandle failed: ${messageOf(err)}`);
+    }
+  };
+}
+
+async function reportProcess(child: ChildProcess, query: ProcessQueryFn, emit: (h: AgentHandle) => void): Promise<void> {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  const rows = await snapshotOf(query);
+  const creationTime = rows?.find((row) => row.pid === pid && row.parentPid === process.pid)?.creationTime ?? null;
+  emit({ kind: 'process', pid, parentPid: process.pid, creationTime });
+}
+
+async function allEnded(handles: AgentHandle[], d: Resolved): Promise<boolean> {
+  const states = await Promise.all(handles.map((h) => d.confirm(h, { queryProcesses: d.query }).catch(() => 'unknown' as const)));
+  return states.every((state) => state === 'ended');
+}
+
+async function runCodexAgent(req: AgentRequest, d: Resolved): Promise<AgentResult> {
+  const started = Date.now();
+  const emit = emitter(req, []);
+  if (req.writes && !req.fullAccess) return failed('구현 단계 전체 권한이 꺼져 있음', started);
+  try {
+    const r = await d.runCodex({
+      brief: req.brief,
+      cwd: req.cwd,
+      threadId: resumeId(req),
+      model: req.model,
+      effort: req.effort,
+      outputSchema: req.outputSchema,
+      ...(req.writes ? { yolo: true } : { readOnly: true }),
+      signal: req.signal,
+      progress: req.onProgress,
+      timeoutMs: req.timeoutMs,
+      onTurn: (ids) => emit({ kind: 'codex-turn', ...ids }),
+    });
+    return {
+      status: r.status,
+      text: r.finalText,
+      structured: r.result,
+      error: r.error,
+      threadRef: { ai: 'codex', id: r.threadId },
+      durationMs: Date.now() - started,
+      terminationConfirmed: r.turnEnded,
+      denied: [],
+    };
+  } catch (err) {
+    // runCodexTask throws only before it learns a turn id, so no turn is known to wait for; a lost turn/start reply is the case it cannot see.
+    return failed(messageOf(err), started);
+  }
+}
+
+async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResult> {
+  const started = Date.now();
+  const handles: AgentHandle[] = [];
+  const reports: Promise<void>[] = [];
+  const emit = emitter(req, handles);
+  let schemaDir: string | undefined;
+  try {
+    let schemaFile: string | undefined;
+    if (req.outputSchema !== undefined) {
+      schemaDir = fs.mkdtempSync(path.join(d.tmpDir, 'flow-schema-'));
+      schemaFile = path.join(schemaDir, 'schema.json');
+      fs.writeFileSync(schemaFile, JSON.stringify(req.outputSchema));
+    }
+    const args = [
+      ...agyRunArgs({
+        conversationId: resumeId(req),
+        schemaFile,
+        model: req.model,
+        effort: NAMING.effortInModelName('gemini', req.model, req.effort) ? undefined : req.effort,
+        mode: req.writes ? 'accept-edits' : 'plan',
+      }),
+      // In accept-edits an added directory is also writable, so read folders go only to calls that do not write.
+      ...(req.writes ? [] : req.readDirs.flatMap((dir) => ['--add-dir', dir])),
+    ];
+    const r = await d.runGemini({
+      brief: req.brief,
+      cwd: req.cwd,
+      args,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      progress: req.onProgress,
+      spawnFn: (cmd, spawnArgs, opts) => {
+        const child = spawn(cmd, spawnArgs, opts);
+        reports.push(reportProcess(child, d.query, emit));
+        return child;
+      },
+    });
+    await Promise.all(reports);
+    return {
+      status: r.status,
+      text: r.finalText,
+      structured: r.result,
+      error: r.error,
+      threadRef: r.conversationId ? { ai: 'gemini', id: r.conversationId } : null,
+      durationMs: Date.now() - started,
+      terminationConfirmed: await allEnded(handles, d),
+      denied: r.deniedTools,
+    };
+  } catch (err) {
+    await Promise.all(reports);
+    return failed(messageOf(err), started, await allEnded(handles, d));
+  } finally {
+    if (schemaDir) fs.rmSync(schemaDir, { recursive: true, force: true });
+  }
+}
+
+function claudeArgs(req: AgentRequest, tools: string[]): string[] {
+  const resume = resumeId(req);
+  return [
+    '-p',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--model', req.model,
+    '--effort', req.effort,
+    ...(resume ? ['--resume', resume] : []),
+    '--strict-mcp-config',
+    '--tools', tools.join(','),
+    // Always explicit: left out, the user's defaultMode (auto on this PC) would approve tool calls by classifier.
+    ...(req.writes
+      ? ['--permission-mode', 'acceptEdits', '--permission-prompts', 'none']
+      : ['--permission-mode', 'dontAsk', ...req.readDirs.flatMap((dir) => ['--add-dir', dir])]),
+    ...(req.outputSchema !== undefined ? ['--json-schema', JSON.stringify(req.outputSchema)] : []),
+  ];
+}
+
+function beyondAllowed(init: any, tools: string[], withSchema: boolean): string[] {
+  if (!Array.isArray(init.tools) || !Array.isArray(init.mcp_servers)) return ['(init 이벤트에 도구·MCP 서버 목록 없음)'];
+  // Claude Code 2.1.352 adds StructuredOutput to the tools whenever --json-schema is given.
+  const allowed = new Set(withSchema ? [...tools, 'StructuredOutput'] : tools);
+  const extraTools = init.tools.filter((name: unknown) => typeof name !== 'string' || !allowed.has(name)).map(String);
+  const servers = init.mcp_servers.map((s: any) => `MCP 서버 ${typeof s?.name === 'string' ? s.name : JSON.stringify(s)}`);
+  return [...extraTools, ...servers];
+}
+
+// One forward pass over the fences; no regular expression that could backtrack on a long answer.
+function jsonFromText(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {}
+  let at = 0;
+  for (;;) {
+    const open = text.indexOf('```', at);
+    if (open < 0) return null;
+    const lineEnd = text.indexOf('\n', open);
+    if (lineEnd < 0) return null;
+    const close = text.indexOf('```', lineEnd + 1);
+    if (close < 0) return null;
+    const lang = text.slice(open + 3, lineEnd).trim().toLowerCase();
+    if (lang === '' || lang === 'json') {
+      try {
+        return JSON.parse(text.slice(lineEnd + 1, close));
+      } catch {}
+    }
+    at = close + 3;
+  }
+}
+
+function deniedOf(result: any): AgentResult['denied'] {
+  if (!Array.isArray(result?.permission_denials)) return [];
+  return result.permission_denials.map((d: any) => ({
+    tool: typeof d?.tool_name === 'string' ? d.tool_name : null,
+    detail: clip(JSON.stringify(d?.tool_input ?? {})),
+  }));
+}
+
+async function runClaudeAgent(req: AgentRequest, d: Resolved): Promise<AgentResult> {
+  const started = Date.now();
+  const tools = req.writes ? WRITE_TOOLS : READ_TOOLS;
+  const { file, shell } = resolveCommand('claude');
+  const handles: AgentHandle[] = [];
+  const emit = emitter(req, handles);
+  let child: ChildProcess;
+  try {
+    child = d.spawnClaude(file, claudeArgs(req, tools), { cwd: req.cwd, windowsHide: true, stdio: 'pipe', shell });
+  } catch (err) {
+    return failed(`Claude를 시작하지 못함: ${messageOf(err)}`, started);
+  }
+  const report = reportProcess(child, d.query, emit);
+  void d.killTree.track?.(child)?.catch(() => {});
+
+  let init: any = null;
+  let result: any = null;
+  let notJson: string | null = null;
+  let violation: string | null = null;
+  let lastStderr: string | null = null;
+  let stopReason: 'timedOut' | 'interrupted' | 'violation' | null = null;
+  let stop!: (reason: 'timedOut' | 'interrupted' | 'violation') => void;
+  const ended = new Promise<{ code: number | null; failure?: Error }>((resolve) => {
+    child.once('error', (failure) => resolve({ code: null, failure }));
+    child.once('close', (code) => resolve({ code }));
+    stop = (reason) => {
+      if (stopReason) return;
+      stopReason = reason;
+      req.onProgress(reason === 'timedOut' ? 'timeout reached, stopping claude' : 'stopping claude');
+      d.killTree(child).catch(() => {}).then(() => resolve({ code: null }));
+    };
+  });
+
+  readline.createInterface({ input: child.stdout! }).on('line', (line) => {
+    if (!line.trim()) return;
+    let event: any;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      notJson ??= clip(line);
+      return;
+    }
+    if (event?.type === 'system' && event.subtype === 'init' && !init) {
+      init = event;
+      const beyond = beyondAllowed(event, tools, req.outputSchema !== undefined);
+      if (beyond.length) {
+        violation = `Claude 도구 제한이 적용되지 않음: ${beyond.join(', ')}`;
+        stop('violation');
+      } else if (typeof event.session_id === 'string') {
+        req.onProgress(`session ${event.session_id}`);
+      }
+    } else if (event?.type === 'assistant') {
+      for (const block of event.message?.content ?? []) if (block?.type === 'tool_use') req.onProgress(`tool ${block.name}`);
+    } else if (event?.type === 'result') {
+      result = event;
+    }
+  });
+  readline.createInterface({ input: child.stderr! }).on('line', (line) => {
+    if (!line.trim()) return;
+    lastStderr = line;
+    req.onProgress(`claude: ${line}`);
+  });
+  child.stdin?.on('error', () => {});
+  child.stdin?.end(req.brief);
+
+  const deadline = setTimeout(() => stop('timedOut'), req.timeoutMs);
+  const onAbort = () => stop('interrupted');
+  if (req.signal.aborted) onAbort();
+  else req.signal.addEventListener('abort', onAbort, { once: true });
+  let outcome;
+  try {
+    outcome = await ended;
+  } finally {
+    clearTimeout(deadline);
+    req.signal.removeEventListener('abort', onAbort);
+  }
+  await report;
+
+  const text = typeof result?.result === 'string' ? result.result : null;
+  const sessionId = result?.session_id ?? init?.session_id;
+  const stderrNote = lastStderr ? `: ${lastStderr}` : '';
+  let status: AgentResult['status'] = 'failed';
+  let error: string | null = null;
+  if (stopReason === 'timedOut' || stopReason === 'interrupted') status = stopReason;
+  else if (violation) error = violation;
+  else if (outcome.failure) error = `Claude를 시작하지 못함: ${outcome.failure.message}`;
+  else if (notJson !== null) error = `Claude 출력에 JSON이 아닌 줄이 있음: ${notJson}`;
+  else if (!init) error = 'Claude init 이벤트가 없어 도구 제한을 확인하지 못함';
+  else if (!result) error = `claude가 결과 없이 끝남(종료 코드 ${outcome.code})${stderrNote}`;
+  else if (outcome.code !== 0) error = `claude 종료 코드 ${outcome.code}${result.is_error && text ? `: ${text}` : stderrNote}`;
+  else if (result.is_error) error = text || `claude 결과 오류(${result.subtype})`;
+  else status = 'completed';
+
+  let structured: unknown = null;
+  if (req.outputSchema !== undefined && result) structured = result.structured_output ?? (text ? jsonFromText(text) : null);
+  return {
+    status,
+    text,
+    structured,
+    error,
+    threadRef: typeof sessionId === 'string' ? { ai: 'claude', id: sessionId } : null,
+    durationMs: Date.now() - started,
+    terminationConfirmed: await allEnded(handles, d),
+    denied: deniedOf(result),
+  };
+}
+
+export function makeAgentRunner(deps: AgentRunnerDeps = {}): AgentRunner {
+  const query = deps.queryProcesses ?? defaultQueryProcesses;
+  const d: Resolved = {
+    runCodex: deps.runCodex ?? runCodexTask,
+    runGemini: deps.runGemini ?? runGeminiTask,
+    spawnClaude: deps.spawnClaude ?? spawnClaudeProcess,
+    query,
+    killTree: deps.killTree ?? processTreeKiller(query),
+    confirm: deps.confirm ?? confirmEnded,
+    tmpDir: deps.tmpDir ?? os.tmpdir(),
+  };
+  return async (req) => {
+    const started = Date.now();
+    try {
+      if (req.ai === 'codex') return await runCodexAgent(req, d);
+      if (req.ai === 'gemini') return await runGeminiAgent(req, d);
+      return await runClaudeAgent(req, d);
+    } catch (err) {
+      return failed(messageOf(err), started, false);
+    }
+  };
+}

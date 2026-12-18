@@ -134,7 +134,7 @@ export const processEnder = (prelude = ''): ProcessEndFn => async (targets) => {
 
 export const endProcesses: ProcessEndFn = processEnder();
 
-function descendantsOf(root: ProcessIdentity, rows: ProcessIdentity[], childrenBornBefore?: string): Descendant[] {
+export function descendantsOf(root: ProcessIdentity, rows: ProcessIdentity[], childrenBornBefore?: string): Descendant[] {
   const found: Descendant[] = [];
   const seen = new Set([root.pid]);
   let level: ProcessIdentity[] = [root];

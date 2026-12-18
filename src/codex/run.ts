@@ -12,6 +12,7 @@ export interface CodexRunOptions {
   name?: string;
   outputSchema?: unknown;
   yolo?: boolean;
+  readOnly?: boolean;
   effort?: string;
   model?: string;
   approvalTimeoutMs?: number;
@@ -21,6 +22,7 @@ export interface CodexRunOptions {
   command?: string;
   spawnFn?: SpawnFn;
   progress?: (line: string) => void;
+  onTurn?: (ids: { threadId: string; turnId: string }) => void;
 }
 
 export type CodexRunStatus = 'completed' | 'failed' | 'interrupted' | 'timedOut';
@@ -41,6 +43,8 @@ export interface CodexRunResult {
   approvals: ApprovalRecord[];
   durationMs: number;
   codex: { userAgent: string | null };
+  // True only once this turn's turn/completed arrived; otherwise the turn may still run inside the daemon.
+  turnEnded: boolean;
 }
 
 interface Turn {
@@ -102,17 +106,21 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     });
     rpc.notify('initialized');
 
-    const yolo = { sandbox: 'danger-full-access', approvalPolicy: 'never' };
+    const access = opts.readOnly
+      ? { sandbox: 'read-only', approvalPolicy: 'never' }
+      : opts.yolo
+        ? { sandbox: 'danger-full-access', approvalPolicy: 'never' }
+        : null;
     let threadId: string;
     if (opts.threadId) {
-      // Without --yolo the thread keeps its own settings: resume fields override them.
-      await rpc.request('thread/resume', opts.yolo ? { threadId: opts.threadId, ...yolo } : { threadId: opts.threadId });
+      // Without --yolo or readOnly the thread keeps its own settings: resume fields override them.
+      await rpc.request('thread/resume', access ? { threadId: opts.threadId, ...access } : { threadId: opts.threadId });
       threadId = opts.threadId;
     } else {
       const res = await rpc.request<{ thread: { id: string } }>('thread/start', {
         cwd: opts.cwd,
         threadSource: RUN_THREAD_SOURCE,
-        ...(opts.yolo ? yolo : { sandbox: 'workspace-write', approvalPolicy: 'on-request' }),
+        ...(access ?? { sandbox: 'workspace-write', approvalPolicy: 'on-request' }),
       });
       threadId = res.thread.id;
       if (opts.name) {
@@ -122,6 +130,9 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     progress(`thread ${threadId}`);
 
     const messages = new Map<string, AgentMessage[]>();
+    // Only the turn/start reply names this turn, so completions seen before it are kept rather than dropped.
+    const completions = new Map<string, Turn>();
+    let ownTurnId: string | undefined;
     const approvals: ApprovalRecord[] = [];
     const waiting = new Map<RpcId, ApprovalRecord>();
     let finish!: (turn: Turn) => void;
@@ -153,7 +164,10 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
           progress(`approval answered elsewhere: ${record.kind}`);
         }
       } else if (method === 'turn/completed') {
-        finish(params.turn);
+        const done = params.turn as Turn | undefined;
+        if (!done) return;
+        if (ownTurnId === undefined) completions.set(done.id, done);
+        else if (done.id === ownTurnId) finish(done);
       }
     });
     rpc.on('request', (id: RpcId, method: string, params: any) => {
@@ -189,6 +203,14 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     if (opts.model !== undefined) turnStart.model = opts.model;
     const { turn } = await rpc.request<{ turn: { id: string } }>('turn/start', turnStart);
     const turnId = turn.id;
+    ownTurnId = turnId;
+    const early = completions.get(turnId);
+    if (early) finish(early);
+    try {
+      opts.onTurn?.({ threadId, turnId });
+    } catch (err) {
+      progress(`warning: onTurn failed: ${(err as Error).message}`);
+    }
     progress(`turn ${turnId} started`);
 
     let stopReason: 'timedOut' | 'interrupted' | null = null;
@@ -259,6 +281,7 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       approvals,
       durationMs: Date.now() - started,
       codex: { userAgent: init.userAgent ?? null },
+      turnEnded: ended !== null,
     };
   } finally {
     for (const t of timers) clearTimeout(t);
@@ -372,6 +395,8 @@ Result (stdout):
     "approvals":  approval requests during the turn and what happened to each
     "durationMs": run time
     "codex":      { "userAgent": the Codex build }
+    "turnEnded":  true once Codex confirmed the turn ended; false means it may
+                  still be running in the daemon (e.g. an unconfirmed interrupt)
   }
 
 Exit codes:
