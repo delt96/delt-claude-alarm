@@ -1,0 +1,924 @@
+// Must stay the first import: it redirects the home directory before any src module reads it.
+import './isolate-home.js';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { confirmEnded, endHandle, type AgentResult } from '../src/flow/agents.js';
+import { resolveDefinition } from '../src/flow/catalog.js';
+import { FlowPolicy } from '../src/flow/policy.js';
+import { PRESETS } from '../src/flow/presets.js';
+import { RunStore } from '../src/flow/run-store.js';
+import type { FlowRun } from '../src/flow/types.js';
+import type { ProcessIdentity } from '../src/codex/transport.js';
+import {
+  ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup,
+} from './helpers/flow-engine-fixture.js';
+
+const FAIL = (error: string, over: Partial<AgentResult> = {}): Partial<AgentResult> => ({ status: 'failed', text: null, error, ...over });
+const REJECT = { structured: { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '이 부분을 고쳐라', file: null }] } };
+const BUSY_CODEX = { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 };
+
+function resolvedDef(defId: string) {
+  const result = resolveDefinition(PRESETS.find((p) => p.id === defId)!, new FlowPolicy({ combos: COMBOS.map((c) => ({ ...c })) }));
+  if (!result.ok) throw new Error(result.reasons.join(' '));
+  return result.def;
+}
+
+async function seededRun(id: string, defId: string, over: Partial<FlowRun>): Promise<FlowRun> {
+  const definition = resolvedDef(defId);
+  return {
+    id, rev: 0, defId, defName: definition.name, definition, instruction: '할 일', repoId: 'repo', repoKey: 'unused',
+    docDirId: 'docs', status: 'running', current: definition.nodes[0].id,
+    steps: Object.fromEntries(definition.nodes.map((n) => [n.id, emptyStep(n.id)])),
+    artifacts: [], chat: [], decisions: [], pauseSeq: 0, createdAt: 1, updatedAt: 1,
+    ...over,
+  };
+}
+
+function seededRoot(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-engine-seed-'));
+  fs.mkdirSync(path.join(root, 'repo'));
+  fs.mkdirSync(path.join(root, 'docs'));
+  return root;
+}
+
+function repoKeyOf(dir: string): string {
+  const real = fs.realpathSync.native(dir);
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+test('(a) design-then-implement runs chat, implement, review and report with the settings the catalog resolved', async (t) => {
+  const fx = setup(t);
+  let worktreeAtFirstCall: boolean | undefined;
+  fx.agent.script = (req) => {
+    worktreeAtFirstCall ??= fs.existsSync(req.cwd);
+    return undefined;
+  };
+  const started = await fx.start();
+  assert.equal(started.status, 'running');
+  assert.ok(started.worktree);
+  await fx.confirmChat(started.id);
+  const run = await fx.until(started.id, (r) => r.status === 'done');
+
+  const resolved = fx.catalog.resolve('design-then-implement');
+  assert.ok(resolved.ok);
+  assert.deepEqual(run.definition, resolved.def);
+  const node = (id: string) => resolved.def.nodes.find((n) => n.id === id)!;
+  assert.deepEqual(fx.agent.calls.map((c) => [roleOf(c), c.ai, c.model, c.effort, c.writes]), [
+    ['summary', 'claude', node('chat').model, node('chat').effort, false],
+    ['implement', 'codex', node('implement').model, node('implement').effort, true],
+    ['review', 'codex', node('review').model, node('review').effort, false],
+  ]);
+  assert.equal(node('chat').model, 'claude-m');
+  assert.equal(worktreeAtFirstCall, true);
+  for (const call of fx.agent.calls) assert.equal(call.cwd, run.worktree);
+  assert.deepEqual(Object.values(run.steps).map((s) => [s.nodeId, s.status]), [
+    ['chat', 'done'], ['implement', 'done'], ['review', 'done'], ['report', 'done'],
+  ]);
+  assert.ok(run.finishedAt);
+  assert.equal(run.current, null);
+  assert.deepEqual(run.artifacts.map((a) => [a.nodeId, a.kind, a.version, a.active]), [
+    ['chat', 'doc', 1, true], ['implement', 'doc', 1, true], ['review', 'doc', 1, true], ['report', 'report', 1, true],
+  ]);
+});
+
+test('(b) a failure with onFail ask stops at a failure pause', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (_req, role) => (role === 'implement' ? FAIL('boom') : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  const run = await fx.pauseOf(id, 'failure');
+  assert.equal(run.status, 'failed');
+  assert.equal(run.steps.implement.status, 'failed');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && /boom/.test(pause.error) && !pause.permission);
+  assert.equal(run.steps.implement.attempts.at(-1)!.outcome, 'failed');
+  // Skipping the only implementation would leave the review with nothing done before it.
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /구현/);
+});
+
+test('(b) onFail skip hands the skipped step input to the next step', async (t) => {
+  const def = linearDef('skip-draft', [
+    { id: 'chat', kind: 'chat', ai: 'claude' },
+    { id: 'draft', kind: 'write', ai: 'claude', onFail: { mode: 'skip' } },
+    { id: 'final', kind: 'write', ai: 'claude' },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  const briefs: string[] = [];
+  fx.agent.script = (req, role) => {
+    if (role !== 'write') return undefined;
+    briefs.push(req.brief);
+    return briefs.length === 1 ? FAIL('draft broke') : undefined;
+  };
+  const { id } = await fx.start({ defId: 'skip-draft' });
+  await fx.confirmChat(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(run.steps.draft.status, 'skipped');
+  assert.equal(briefs.length, 2);
+  for (const brief of briefs) {
+    assert.match(brief, /# 직전 산출물: chat v1/);
+    assert.match(brief, /대화 요약/);
+  }
+});
+
+test('(b) a manual skip goes on with the skipped step input when the next step still has what it needs', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (_req, role) => (role === 'plan' ? FAIL('plan broke') : undefined);
+  const { id } = await fx.start({ defId: 'sdd', startKind: 'write', priorArtifact: '세션에서 끝낸 설계' });
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.resolve(id, 'plan', 'skip');
+  const run = await fx.pauseOf(id, 'approve');
+  assert.equal(run.steps.plan.status, 'skipped');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'approve');
+  assert.equal(run.artifacts.find((a) => a.id === pause.artifactId)!.kind, 'prior');
+});
+
+test('(b) skip is refused for an approval and when the next approval would have nothing to show', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (_req, role) => (role === 'plan' ? FAIL('plan broke') : undefined);
+  // From the plan step without a prior artifact the approval could only show the plan.
+  const { id } = await fx.start({ defId: 'sdd', startKind: 'write' });
+  await fx.pauseOf(id, 'failure');
+  await rejectsWith(fx.engine.resolve(id, 'plan', 'skip'), 'bad_request', /사람 확인.*산출물/);
+
+  // An approval that is waiting after a restart (between steps) cannot be skipped either.
+  fx.agent.script = () => undefined;
+  await fx.engine.resolve(id, 'plan', 'retry');
+  await fx.pauseOf(id, 'approve');
+  fx.store.update(id, (r) => {
+    r.status = 'running';
+    r.steps.approve.status = 'pending';
+    delete r.steps.approve.pause;
+  });
+  await fx.engine.stop();
+  const fx2 = fx.restart();
+  await fx2.engine.recover();
+  const run = fx2.get(id);
+  assert.equal(run.steps.approve.pause?.kind, 'recovery');
+  await rejectsWith(fx2.engine.resolve(id, 'approve', 'skip'), 'bad_request', /사람 확인 단계/);
+});
+
+test('(c) onFail retry 2 tries three times and then stops at a failure', async (t) => {
+  const def = linearDef('retry-write', [
+    { id: 'draft', kind: 'write', ai: 'claude', onFail: { mode: 'retry', times: 2 } },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = () => FAIL('nope');
+  const { id } = await fx.start({ defId: 'retry-write' });
+  const run = await fx.pauseOf(id, 'failure');
+  assert.equal(fx.agent.calls.length, 3);
+  assert.deepEqual(run.steps.draft.attempts.map((a) => a.outcome), ['failed', 'failed', 'failed']);
+  assert.equal(run.status, 'failed');
+});
+
+test('(d) a blocked limit waits without calling the agent and recheck goes on once the window allows it', async (t) => {
+  const fx = setup(t);
+  fx.limitValues.codex = BUSY_CODEX;
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  let run = await fx.pauseOf(id, 'limit_wait');
+  assert.equal(run.status, 'awaiting');
+  assert.equal(run.steps.implement.status, 'limit_wait');
+  const first = fx.pause(id);
+  assert.ok(first.kind === 'limit_wait' && first.ai === 'codex' && /Codex/.test(first.reason));
+  assert.deepEqual(fx.agent.roles(), ['summary']);
+
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  run = await fx.until(id, (r) => r.steps.implement.pause?.kind === 'limit_wait' && r.steps.implement.pause.visit > first.visit);
+  assert.deepEqual(fx.agent.roles(), ['summary']);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /한도/);
+
+  fx.limitValues.codex = { fiveHour: { usedPercent: 10, resetsAt: null }, updatedAt: 0 };
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['summary', 'implement', 'review']);
+  const implement = run.steps.implement.attempts[0];
+  assert.equal(implement.limitBefore?.limits?.fiveHour?.usedPercent, 10);
+  assert.equal(implement.limitAfter?.ai, 'codex');
+});
+
+test('(d) limits are read for each attempt, retry and per-task review with that call (ai, model)', async (t) => {
+  const fx = setup(t);
+  let failedOnce = false;
+  fx.agent.script = (_req, role) => {
+    if (role === 'implement' && !failedOnce) {
+      failedOnce = true;
+      return FAIL('first try');
+    }
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const attempts = Object.values(run.steps).flatMap((s) => s.attempts).sort((a, b) => a.startedAt - b.startedAt);
+  assert.deepEqual(attempts.map((a) => roleOfAttempt(run, a.id)), ['summary', 'plan', 'implement', 'implement', 'review', 'implement', 'review', 'review']);
+  assert.deepEqual(fx.limitCalls, attempts.flatMap((a) => [[a.ai, a.model], [a.ai, a.model]]));
+  const reviewEach = run.definition.nodes.find((n) => n.id === 'implement')!.implement!.reviewEach!;
+  const taskReview = run.steps.implement.attempts.find((a) => a.ai === reviewEach.ai && a.taskId === 'T1' && !a.checkpoint.headBefore)!;
+  assert.equal(taskReview.limitBefore?.model, reviewEach.model);
+  for (const a of attempts) {
+    assert.deepEqual([a.limitBefore?.ai, a.limitBefore?.model], [a.ai, a.model]);
+    assert.deepEqual([a.limitAfter?.ai, a.limitAfter?.model], [a.ai, a.model]);
+  }
+});
+
+function roleOfAttempt(run: FlowRun, attemptId: string): string {
+  for (const step of Object.values(run.steps)) {
+    const a = step.attempts.find((x) => x.id === attemptId);
+    if (!a) continue;
+    const kind = run.definition.nodes.find((n) => n.id === step.nodeId)!.kind;
+    if (kind === 'chat') return 'summary';
+    if (kind === 'write') return 'plan';
+    if (kind === 'implement') return a.checkpoint.headBefore ? 'implement' : 'review';
+    return kind;
+  }
+  return 'missing';
+}
+
+test('(e) a second start on the same repository, also through a junction, is a conflict while the first creates its worktree', async (t) => {
+  const root = seededRoot();
+  const alias = path.join(root, 'alias');
+  fs.symlinkSync(path.join(root, 'repo'), alias, 'junction');
+  const fx = setup(t, { root, extraRepos: [{ id: 'alias', path: alias }] });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const gate = deferred();
+  fx.wt.createGate = gate.promise;
+  const first = fx.start();
+  await rejectsWith(fx.start(), 'conflict');
+  await rejectsWith(fx.start({ repoId: 'alias' }), 'conflict');
+  gate.resolve();
+  const run = await first;
+  assert.equal(run.repoKey, repoKeyOf(path.join(root, 'repo')));
+});
+
+test('(e) a failed worktree creation closes the run and frees the repository', async (t) => {
+  const fx = setup(t);
+  fx.wt.createError = new Error('disk full');
+  await assert.rejects(fx.start(), /disk full/);
+  const [closed] = fx.store.list();
+  assert.equal(closed.status, 'aborted');
+  assert.ok(closed.finishedAt);
+  fx.wt.createError = null;
+  const run = await fx.start();
+  assert.equal(run.status, 'running');
+});
+
+test('(f) cancel aborts the running call and a late success leaves no artifact, chat reply or progress', async (t) => {
+  const fx = setup(t);
+  const late = deferred<Partial<AgentResult>>();
+  let signal: AbortSignal | undefined;
+  fx.agent.script = (req, role) => {
+    if (role !== 'chat') return undefined;
+    signal = req.signal;
+    return late.promise;
+  };
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'chat', '안녕');
+  await fx.waitFor(() => signal !== undefined);
+  await fx.engine.cancel(id);
+  assert.equal(signal!.aborted, true);
+  let run = fx.get(id);
+  assert.equal(run.status, 'cancelled');
+  assert.ok(run.finishedAt);
+  late.resolve({ status: 'completed', text: '늦은 답' });
+  run = await fx.until(id, (r) => r.steps.chat.attempts[0]?.outcome === 'stale');
+  assert.deepEqual(run.chat.map((m) => m.role), ['user']);
+  assert.equal(run.artifacts.length, 0);
+  assert.equal(run.steps.chat.status, 'cancelled');
+  assert.equal(run.status, 'cancelled');
+  assert.equal(run.current, 'chat');
+});
+
+test('(g) start is refused with the reason when the allow-list is empty or the preset cannot be resolved', async (t) => {
+  const fx = setup(t);
+  fx.policyBox.current = new FlowPolicy(undefined);
+  await rejectsWith(fx.start(), 'bad_request', /허용 목록이 비어 있음/);
+  fx.setPolicy({ combos: [{ ...COMBOS[0] }] });
+  const err = await rejectsWith(fx.start(), 'bad_request');
+  const resolved = fx.catalog.resolve('design-then-implement');
+  assert.ok(!resolved.ok);
+  for (const reason of resolved.reasons) assert.ok(err.message.includes(reason), reason);
+  assert.equal(fx.store.list().length, 0);
+});
+
+test('(h) startKind: implement after an approval is refused, write skips the chat and feeds it the prior artifact, a missing kind is refused', async (t) => {
+  const fx = setup(t);
+  await rejectsWith(fx.start({ defId: 'sdd', startKind: 'implement' }), 'bad_request', /사람 확인/);
+  await rejectsWith(fx.start({ defId: 'design-then-implement', startKind: 'write' }), 'bad_request', /write/);
+  const { id } = await fx.start({ defId: 'sdd', startKind: 'write', priorArtifact: '# 앞 설계\n세션에서 끝낸 설계' });
+  const run = await fx.pauseOf(id, 'approve');
+  assert.equal(run.steps.chat.status, 'skipped');
+  const prior = run.artifacts.find((a) => a.kind === 'prior')!;
+  assert.equal(path.basename(prior.file), `${id}-prior-v1.md`);
+  assert.equal(fx.readDoc(prior.file), '# 앞 설계\n세션에서 끝낸 설계');
+  assert.deepEqual(fx.agent.roles(), ['plan']);
+  assert.match(fx.agent.calls[0].brief, /세션에서 끝낸 설계/);
+});
+
+test('(i) removing a combination during a pause turns the resume into a permission failure that cannot be skipped', async (t) => {
+  const fx = setup(t);
+  fx.limitValues.codex = BUSY_CODEX;
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'limit_wait');
+  fx.setPolicy({ combos: [{ ...COMBOS[0] }, { ...COMBOS[2] }] });
+  fx.limitValues.codex = null;
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  const run = await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.permission === true);
+  assert.match(pause.error, /codex/);
+  assert.equal(run.steps.implement.status, 'failed');
+  assert.deepEqual(fx.agent.roles(), ['summary']);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /권한/);
+});
+
+test('(i) a step start rechecks the policy, and preflight reports combinations and capabilities', async (t) => {
+  const fx = setup(t, { caps: { ...ALL_CAPS, claude: { readOnly: false, containedWrite: false } } });
+  const resolved = fx.catalog.resolve('sdd');
+  assert.ok(resolved.ok);
+  const reasons = fx.engine.preflight(resolved.def, 'chat');
+  assert.ok(reasons.some((r) => r.includes('"chat"') && r.includes('claude')), reasons.join('\n'));
+  assert.ok(reasons.some((r) => r.includes('"plan"')), reasons.join('\n'));
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'implement'), []);
+  await rejectsWith(fx.start({ defId: 'sdd' }), 'bad_request', /chat/);
+
+  const fx2 = setup(t);
+  const hold = deferred<Partial<AgentResult>>();
+  fx2.agent.script = (_req, role) => (role === 'summary' ? hold.promise : undefined);
+  const { id } = await fx2.start();
+  await fx2.confirmChat(id);
+  await fx2.waitFor(() => fx2.agent.calls.length === 1);
+  fx2.setPolicy({ allowFullAccessImplement: false });
+  hold.resolve({});
+  await fx2.pauseOf(id, 'failure');
+  const pause = fx2.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.permission === true && /전체 권한/.test(pause.error), JSON.stringify(pause));
+  const run = fx2.get(id);
+  assert.equal(run.current, 'implement');
+  assert.equal(run.steps.chat.status, 'done');
+  assert.deepEqual(fx2.agent.roles(), ['summary']);
+});
+
+test('(j) an unconfirmed end blocks retry until recheck confirms it', async (t) => {
+  let state: 'ended' | 'running' | 'unknown' = 'unknown';
+  const fx = setup(t, { confirmEnded: async () => state });
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    if (state === 'ended') return undefined;
+    req.onHandle({ kind: 'process', pid: 4242, parentPid: 1, creationTime: 'ct' });
+    return FAIL('lost', { terminationConfirmed: false });
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  let run = await fx.pauseOf(id, 'failure');
+  assert.equal(run.steps.implement.attempts[0].termination, 'unconfirmed');
+  assert.deepEqual(run.steps.implement.attempts[0].handles, [{ kind: 'process', pid: 4242, parentPid: 1, creationTime: 'ct' }]);
+  assert.ok(run.steps.implement.retryBlockedReason);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict', /종료/);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'conflict', /종료/);
+
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'unconfirmed');
+  state = 'ended';
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  run = fx.get(id);
+  assert.equal(run.steps.implement.attempts[0].termination, 'confirmed');
+  assert.equal(run.steps.implement.retryBlockedReason, undefined);
+  await fx.engine.resolve(id, 'implement', 'retry');
+  await fx.until(id, (r) => r.status === 'done');
+});
+
+test('(j) abort keeps the reservation while the end is unconfirmed and a recheck on the closed run frees it', async (t) => {
+  let state: 'ended' | 'unknown' = 'unknown';
+  const fx = setup(t, { confirmEnded: async () => state });
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    req.onHandle({ kind: 'process', pid: 4242, parentPid: 1, creationTime: 'ct' });
+    return FAIL('lost', { terminationConfirmed: false });
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.resolve(id, 'implement', 'abort');
+  const closed = fx.get(id);
+  assert.equal(closed.status, 'aborted');
+  assert.ok(closed.finishedAt);
+  await rejectsWith(fx.start(), 'conflict');
+  await rejectsWith(fx.engine.cleanup(id), 'conflict');
+  state = 'ended';
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'confirmed');
+  const next = await fx.start();
+  assert.equal(next.status, 'running');
+});
+
+test('(j) recover() ends a live process by its recorded identity, takes a reused pid as ended and leaves an unreadable Codex turn unconfirmed', async (t) => {
+  const root = seededRoot();
+  let rows: ProcessIdentity[] = [
+    { pid: 100, parentPid: 1, creationTime: 'A' },
+    { pid: 101, parentPid: 100, creationTime: 'B' },
+    { pid: 200, parentPid: 1, creationTime: 'NEW' },
+  ];
+  const ended: ProcessIdentity[][] = [];
+  const deps = {
+    queryProcesses: async () => rows,
+    endProcesses: async (targets: ProcessIdentity[]) => {
+      ended.push(targets);
+      rows = rows.filter((r) => !targets.some((x) => x.pid === r.pid));
+    },
+    codexDaemon: async () => 'up' as const,
+    codexRequest: async () => { throw new Error('turn list failed'); },
+  };
+  const attempt = (no: number, handles: FlowRun['steps'][string]['attempts'][number]['handles']) => ({
+    no, id: `a${no}`, ai: 'codex' as const, model: 'codex-m', effort: 'high', startedAt: no, handles,
+    termination: 'running' as const, checkpoint: { commits: [], artifactIds: [] },
+  });
+  seedRun(path.join(root, 'runs'), await seededRun('r1', 'design-then-implement', {
+    worktree: path.join(root, 'wt'), baseCommit: 'base0', current: 'implement',
+    steps: {
+      chat: emptyStep('chat', { status: 'done' }),
+      implement: emptyStep('implement', {
+        status: 'running',
+        currentAttemptId: 'a3',
+        attempts: [
+          attempt(1, [{ kind: 'process', pid: 100, parentPid: 1, creationTime: 'A' }]),
+          attempt(2, [{ kind: 'process', pid: 200, parentPid: 1, creationTime: 'OLD' }]),
+          attempt(3, [{ kind: 'codex-turn', threadId: 'th', turnId: 'tu' }]),
+        ],
+      }),
+      review: emptyStep('review'),
+      report: emptyStep('report'),
+    },
+  }));
+  fs.mkdirSync(path.join(root, 'wt'));
+  const fx = setup(t, { root, confirmEnded: (h) => confirmEnded(h, deps), endHandle: (h) => endHandle(h, deps) });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  await fx.engine.recover();
+  const run = fx.get('r1');
+  assert.equal(run.status, 'aborted');
+  assert.equal(run.steps.implement.pause?.kind, 'recovery');
+  assert.deepEqual(run.steps.implement.attempts.map((a) => a.termination), ['confirmed', 'confirmed', 'unconfirmed']);
+  assert.deepEqual(ended, [[{ pid: 101, parentPid: 100, creationTime: 'B' }, { pid: 100, parentPid: 1, creationTime: 'A' }]]);
+  assert.match(run.steps.implement.retryBlockedReason ?? '', /Codex/);
+  await rejectsWith(fx.engine.resolve('r1', 'implement', 'retry'), 'conflict', /종료/);
+});
+
+test('(j) an unconfirmed attempt without any handle stays unconfirmed on recheck and only release lets it go', async (t) => {
+  const fx = setup(t, { confirmEnded: async () => 'ended' });
+  fx.agent.script = (_req, role) => (role === 'implement' ? FAIL('turn/start was not answered', { terminationConfirmed: false }) : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  const run = fx.get(id);
+  assert.equal(run.steps.implement.attempts[0].termination, 'unconfirmed');
+  assert.match(run.steps.implement.retryBlockedReason ?? '', /핸들/);
+  assert.equal(fx.confirmCalls.length, 0);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict', /종료/);
+  await rejectsWith(fx.start(), 'conflict');
+  const pause = fx.pause(id);
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'release' });
+  assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'abandoned');
+  assert.equal((await fx.start()).status, 'running');
+});
+
+test('(n) recover() blocks retry while index.lock remains and notes a moved HEAD and uncommitted changes, which the retried brief mentions', async (t) => {
+  const root = seededRoot();
+  const wt = path.join(root, 'wt');
+  const gitDir = path.join(root, 'gitdir');
+  fs.mkdirSync(wt);
+  fs.mkdirSync(gitDir);
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${gitDir}\n`);
+  fs.writeFileSync(path.join(gitDir, 'index.lock'), '');
+  seedRun(path.join(root, 'runs'), await seededRun('r1', 'design-then-implement', {
+    worktree: wt, baseCommit: 'base0', current: 'implement',
+    steps: {
+      chat: emptyStep('chat', { status: 'done' }),
+      implement: emptyStep('implement', {
+        status: 'running',
+        attempts: [{
+          no: 1, id: 'a1', ai: 'codex', model: 'codex-m', effort: 'high', taskId: 'T1', startedAt: 1,
+          handles: [{ kind: 'process', pid: 5, parentPid: 1, creationTime: 'c' }], termination: 'running',
+          checkpoint: { headBefore: 'base0', commits: [], artifactIds: [] },
+        }],
+      }),
+      review: emptyStep('review'), report: emptyStep('report'),
+    },
+  }));
+  const fx = setup(t, { root });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fx.wt.head = 'c9';
+  fx.wt.dirty = true;
+  await fx.engine.recover();
+  let run = fx.get('r1');
+  const pause = run.steps.implement.pause;
+  assert.ok(pause?.kind === 'recovery');
+  assert.match(pause.reason, /허브 재시작으로 중단/);
+  assert.match(pause.reason, /HEAD\(c9\).*base0/);
+  assert.match(pause.reason, /커밋되지 않은 변경/);
+  assert.equal(run.steps.implement.attempts[0].termination, 'confirmed');
+  assert.match(run.steps.implement.retryBlockedReason ?? '', /index\.lock/);
+  await rejectsWith(fx.engine.resolve('r1', 'implement', 'retry'), 'conflict', /index\.lock/);
+
+  fs.rmSync(path.join(gitDir, 'index.lock'));
+  await fx.engine.resolve('r1', 'implement', 'recheck');
+  run = fx.get('r1');
+  assert.equal(run.steps.implement.retryBlockedReason, undefined);
+  assert.equal(run.steps.implement.pause?.visit, pause.visit);
+  await fx.engine.resolve('r1', 'implement', 'retry');
+  await fx.until('r1', (r) => r.status === 'done');
+  const brief = fx.agent.calls.find((c) => roleOf(c) === 'implement')!.brief;
+  assert.match(brief, /이전 시도가 남긴 상태/);
+  assert.match(brief, /HEAD\(c9\)/);
+  assert.match(brief, /커밋되지 않은 변경/);
+});
+
+test('(k) chatSend and chatConfirm at once: one of them is a conflict', async (t) => {
+  const fx = setup(t);
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'chat' ? hold.promise : undefined);
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  const results = await Promise.allSettled([fx.engine.chatSend(id, 'chat', '안녕'), fx.engine.chatConfirm(id, 'chat')]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  const rejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+  assert.equal(rejected.reason.code, 'conflict');
+  hold.resolve({});
+});
+
+test('(k) the same decision sent twice at once succeeds only once', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'approve');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'approve');
+  const d = { nodeId: 'approve', visit: pause.visit, action: 'approve' as const, artifactVersion: pause.artifactVersion };
+  const results = await Promise.allSettled([fx.engine.decide(id, d), fx.engine.decide(id, d)]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal(fx.get(id).decisions.filter((x) => x.action === 'approve').length, 1);
+});
+
+test('(k) retry while a recheck holds the run is a conflict', async (t) => {
+  const gate = deferred<'ended'>();
+  let checks = 0;
+  const fx = setup(t, { confirmEnded: async () => (++checks === 1 ? gate.promise : 'ended') });
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    req.onHandle({ kind: 'process', pid: 7, parentPid: 1, creationTime: 'ct' });
+    return FAIL('lost', { terminationConfirmed: false });
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'failure');
+  const recheck = fx.engine.resolve(id, 'implement', 'recheck');
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict', /처리하는 중/);
+  gate.resolve('ended');
+  await recheck;
+  assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'confirmed');
+});
+
+test('(l) cleanup is refused for an unfinished run and removes the worktree once it ended', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  await rejectsWith(fx.engine.cleanup(id), 'conflict');
+  await fx.engine.cancel(id);
+  await fx.engine.cleanup(id);
+  assert.deepEqual(fx.wt.removed, [id]);
+});
+
+test('(m) changes made while an agent call is pending survive the call ending', async (t) => {
+  const fx = setup(t);
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'summary' ? hold.promise : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.waitFor(() => fx.agent.calls.length === 1);
+  fx.store.update(id, (r) => { r.chat.push({ nodeId: 'chat', role: 'user', text: '끼어든 기록', at: 1, attemptId: '' }); });
+  hold.resolve({});
+  const run = await fx.until(id, (r) => r.steps.chat.status === 'done');
+  assert.ok(run.chat.some((m) => m.text === '끼어든 기록'));
+  assert.equal(run.artifacts.filter((a) => a.nodeId === 'chat').length, 1);
+});
+
+test('(m) a cancel during an agent call is not undone when the call ends', async (t) => {
+  const fx = setup(t);
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'implement' ? hold.promise : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.waitFor(() => fx.agent.roles().includes('implement'));
+  await fx.engine.cancel(id);
+  hold.resolve({});
+  const run = await fx.until(id, (r) => r.steps.implement.attempts[0]?.outcome === 'stale');
+  await settle();
+  const after = fx.get(id);
+  assert.equal(after.status, 'cancelled');
+  assert.equal(after.steps.implement.status, 'cancelled');
+  assert.equal(after.steps.review.status, 'pending');
+  assert.deepEqual(fx.wt.commits, []);
+  assert.equal(run.artifacts.filter((a) => a.nodeId === 'implement').length, 0);
+});
+
+test('(n) recover() marks a run that was creating its worktree and a run between steps; the first can only be aborted and cleaned', async (t) => {
+  const root = seededRoot();
+  const runs = path.join(root, 'runs');
+  seedRun(runs, await seededRun('creating', 'design-then-implement', {}));
+  seedRun(runs, await seededRun('between', 'design-then-implement', {
+    worktree: path.join(root, 'wt'), baseCommit: 'base0', current: 'implement',
+    steps: { chat: emptyStep('chat', { status: 'done' }), implement: emptyStep('implement'), review: emptyStep('review'), report: emptyStep('report') },
+  }));
+  fs.mkdirSync(path.join(root, 'wt'));
+  const fx = setup(t, { root });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  await fx.engine.recover();
+
+  const creating = fx.get('creating');
+  assert.equal(creating.status, 'aborted');
+  assert.ok(creating.steps.chat.pause?.kind === 'recovery' && /worktree 생성 중/.test(creating.steps.chat.pause.reason));
+  const between = fx.get('between');
+  assert.equal(between.status, 'aborted');
+  assert.ok(between.steps.implement.pause?.kind === 'recovery' && /단계 사이/.test(between.steps.implement.pause.reason));
+
+  await rejectsWith(fx.engine.resolve('creating', 'chat', 'retry'), 'bad_request', /worktree/);
+  await rejectsWith(fx.engine.resolve('creating', 'chat', 'skip'), 'bad_request', /worktree/);
+  await rejectsWith(fx.engine.cleanup('creating'), 'conflict');
+  await fx.engine.resolve('creating', 'chat', 'abort');
+  assert.ok(fx.get('creating').finishedAt);
+  await fx.engine.cleanup('creating');
+  assert.deepEqual(fx.wt.removed, ['creating']);
+});
+
+test('(n) a run waiting in chat when the hub died accepts chatSend after a restart', async (t) => {
+  const root = seededRoot();
+  seedRun(path.join(root, 'runs'), {
+    ...(await seededRun('waiting', 'design-then-implement', {
+      worktree: path.join(root, 'wt'), baseCommit: 'base0', status: 'awaiting', pauseSeq: 1,
+      steps: {
+        chat: emptyStep('chat', { status: 'awaiting', pause: { visit: 1, kind: 'chat' }, startedAt: 1 }),
+        implement: emptyStep('implement'), review: emptyStep('review'), report: emptyStep('report'),
+      },
+    })),
+    busy: true,
+  });
+  fs.mkdirSync(path.join(root, 'wt'));
+  const fx = setup(t, { root });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  await fx.engine.recover();
+  assert.equal(fx.get('waiting').status, 'awaiting');
+  await fx.engine.chatSend('waiting', 'chat', '다시 왔다');
+  await fx.until('waiting', (r) => r.chat.some((m) => m.role === 'ai'));
+});
+
+test('(n) stop() first saves what markInterrupted() would, then records the runner result', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (req, role) => (role === 'chat' ? FakeAgent.untilAborted(req, { terminationConfirmed: true }) : undefined);
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'chat', '안녕');
+  await fx.until(id, (r) => r.steps.chat.attempts.length === 1);
+
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-mark-'));
+  t.after(() => fs.rmSync(copy, { recursive: true, force: true }));
+  const before = fx.get(id);
+  delete before.steps.chat.currentAttemptId;
+  seedRun(copy, before);
+  const [expected] = new RunStore(copy).markInterrupted();
+
+  const events: FlowRun[] = [];
+  fx.engine.on('run', (r: FlowRun) => events.push(r));
+  await fx.engine.stop();
+  const saved = events.find((r) => r.status === 'aborted');
+  assert.ok(saved);
+  const shape = (r: FlowRun) => ({ status: r.status, current: r.current, pauseSeq: r.pauseSeq, steps: r.steps, finishedAt: r.finishedAt });
+  assert.deepEqual(shape(saved), shape(expected));
+  assert.equal(saved.steps.chat.attempts[0].termination, 'running');
+  const final = fx.get(id);
+  assert.equal(final.steps.chat.attempts[0].termination, 'confirmed');
+  assert.equal(final.steps.chat.attempts[0].outcome, 'stale');
+  assert.equal(final.status, 'aborted');
+});
+
+test('(o) decide() returns before the next step runs and that step failing stays a failure pause', async (t) => {
+  const fx = setup(t);
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'implement' ? hold.promise : undefined);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  assert.notEqual(fx.get(id).steps.implement.status, 'failed');
+  hold.resolve(FAIL('after approval'));
+  await fx.pauseOf(id, 'failure');
+  assert.equal(fx.get(id).steps.approve.status, 'done');
+});
+
+test('(o) proceed on a review_exhausted raised in the middle of implementation succeeds and goes to the next task', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (req, role) => (role === 'review' && req.brief.includes('# 작업 T1:') ? REJECT : undefined);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted' && pause.taskId === 'T1');
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'proceed' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.implement.tasksDone, ['T1', 'T2']);
+});
+
+test('(o) chatSend returns before the AI turn, a second send during the turn is a conflict and the late answer is kept', async (t) => {
+  const fx = setup(t);
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'chat' ? hold.promise : undefined);
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'chat', '첫 메시지');
+  assert.equal(fx.get(id).steps.chat.status, 'running');
+  await rejectsWith(fx.engine.chatSend(id, 'chat', '둘째'), 'conflict');
+  await settle();
+  hold.resolve({ text: '늦은 답' });
+  const run = await fx.pauseOf(id, 'chat');
+  assert.deepEqual(run.chat.map((m) => [m.role, m.text]), [['user', '첫 메시지'], ['ai', '늦은 답']]);
+});
+
+test('(p) a final review that always rejects stops after two fixes and one more allows exactly one more fix', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'review_exhausted');
+  let pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted' && pause.reworkCount === 2 && pause.maxRework === 2 && pause.taskId === undefined);
+  assert.equal(fx.agent.roles().filter((r) => r === 'fix').length, 2);
+  assert.equal(fx.get(id).steps.review.reworkCount, 2);
+
+  await fx.engine.decide(id, { nodeId: 'review', visit: pause.visit, action: 'extra_rework' });
+  await fx.until(id, (r) => r.steps.review.pause?.kind === 'review_exhausted' && r.steps.review.pause.visit > pause.visit);
+  pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted' && pause.reworkCount === 3 && pause.maxRework === 3);
+  assert.equal(fx.agent.roles().filter((r) => r === 'fix').length, 3);
+  const run = fx.get(id);
+  assert.equal(run.steps.review.reworkExtra, 1);
+  assert.deepEqual(fx.wt.commits.map((c) => c.subject), ['flow: T1 전체 작업', 'fix: review round 1', 'fix: review round 2', 'fix: review round 3']);
+});
+
+test('(p) per-task review counts are per task: task 2 still has two reworks after task 1 used two', async (t) => {
+  const fx = setup(t);
+  const rejects: Record<string, number> = { T1: 2, T2: 2 };
+  fx.agent.script = (req, role) => {
+    if (role !== 'review' || req.brief.includes('최종 리뷰')) return undefined;
+    const task = req.brief.includes('# 작업 T1:') ? 'T1' : 'T2';
+    if (rejects[task] > 0) {
+      rejects[task] -= 1;
+      return REJECT;
+    }
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.implement.taskRework, { T1: { count: 2, extra: 0 }, T2: { count: 2, extra: 0 } });
+  assert.equal(fx.agent.roles().filter((r) => r === 'fix').length, 4);
+});
+
+test('(p) a retry after task 2 failed sends only task 2 and keeps the task 1 commit', async (t) => {
+  const fx = setup(t);
+  let failed = false;
+  fx.agent.script = (req, role) => {
+    if (role === 'implement' && req.brief.includes('# 작업 T2:') && !failed) {
+      failed = true;
+      return FAIL('task 2 broke');
+    }
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  await fx.pauseOf(id, 'failure');
+  const before = fx.agent.calls.length;
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const implementCalls = fx.agent.calls.slice(before).filter((c) => roleOf(c) === 'implement');
+  assert.equal(implementCalls.length, 1);
+  assert.match(implementCalls[0].brief, /# 작업 T2: 둘째 작업/);
+  assert.doesNotMatch(implementCalls[0].brief, /# 작업 T1:/);
+  assert.deepEqual(fx.wt.commits.map((c) => c.subject), ['flow: T1 첫 작업', 'flow: T2 둘째 작업']);
+  assert.deepEqual(run.steps.implement.tasksDone, ['T1', 'T2']);
+});
+
+test('(q) a handle without a creation time whose pid is gone counts as ended', async (t) => {
+  const fx = setup(t, { confirmEnded: (h) => confirmEnded(h, { queryProcesses: async () => [{ pid: 1, parentPid: 0, creationTime: 'x' }] }) });
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    req.onHandle({ kind: 'process', pid: 555, parentPid: 1, creationTime: null });
+    return FAIL('lost', { terminationConfirmed: false });
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'confirmed');
+});
+
+test('(q) release abandons an attempt that stays unknown; the repository is free, retry stays refused and cleanup works', async (t) => {
+  const fx = setup(t, { confirmEnded: async () => 'unknown' });
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    req.onHandle({ kind: 'codex-turn', threadId: 'th', turnId: 'tu' });
+    return FAIL('lost', { terminationConfirmed: false });
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'unconfirmed');
+  const pause = fx.pause(id);
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'release' });
+  const run = fx.get(id);
+  assert.equal(run.steps.implement.attempts[0].termination, 'abandoned');
+  assert.equal(run.status, 'aborted');
+  assert.ok(run.finishedAt);
+  const next = await fx.start();
+  assert.equal(next.status, 'running');
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict');
+  await fx.engine.cleanup(id);
+  assert.deepEqual(fx.wt.removed, [id]);
+});
+
+test('(q) release is refused for a pause without an unconfirmed attempt', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (_req, role) => (role === 'implement' ? FAIL('plain failure') : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'release' }), 'bad_request', /종료 미확인/);
+  assert.equal(fx.get(id).status, 'failed');
+});
+
+test('(r) start is a conflict while recover() waits on its first termination check', async (t) => {
+  const root = seededRoot();
+  seedRun(path.join(root, 'runs'), await seededRun('old', 'design-then-implement', {
+    worktree: path.join(root, 'wt'), baseCommit: 'base0', current: 'chat', repoKey: repoKeyOf(path.join(root, 'repo')),
+    steps: {
+      chat: emptyStep('chat', {
+        status: 'running',
+        attempts: [{ no: 1, id: 'a1', ai: 'claude', startedAt: 1, handles: [{ kind: 'process', pid: 9, parentPid: 1, creationTime: 'c' }], termination: 'running', checkpoint: { commits: [], artifactIds: [] } }],
+      }),
+      implement: emptyStep('implement'), review: emptyStep('review'), report: emptyStep('report'),
+    },
+  }));
+  fs.mkdirSync(path.join(root, 'wt'));
+  const gate = deferred<'ended'>();
+  const fx = setup(t, { root, confirmEnded: () => gate.promise });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const recovering = fx.engine.recover();
+  await rejectsWith(fx.start(), 'conflict');
+  // Before the check finishes the old attempt is still 'running', so retrying could start a second writer.
+  await rejectsWith(fx.engine.resolve('old', 'chat', 'retry'), 'conflict', /종료/);
+  gate.resolve('ended');
+  await recovering;
+  // The old run is aborted but not finished, so it still holds the repository.
+  await rejectsWith(fx.start(), 'conflict');
+  await fx.engine.resolve('old', 'chat', 'abort');
+  assert.equal((await fx.start()).status, 'running');
+});
+
+test('(s) a missing repository path or a folder that is not a git repository is a bad_request with the reason', async (t) => {
+  const missing = setup(t, { repoPath: path.join(os.tmpdir(), 'flow-no-such-repo-xyz') });
+  await rejectsWith(missing.start(), 'bad_request', /저장소 경로 없음: repo/);
+
+  const fx = setup(t, { realCreate: true });
+  try {
+    execFileSync('git', ['rev-parse', '--git-dir'], { cwd: fx.repo, stdio: 'pipe' });
+    t.skip('the temp folder is inside a git repository');
+    return;
+  } catch {}
+  await rejectsWith(fx.start(), 'bad_request', /git 저장소가 아님: repo/);
+  const [closed] = fx.store.list();
+  assert.equal(closed.status, 'aborted');
+  assert.ok(closed.finishedAt);
+});
+
+test('(s) a documents folder that does not exist fails the step with the folder id', async (t) => {
+  const fx = setup(t, { docDirPath: path.join(os.tmpdir(), 'flow-no-such-docs-xyz') });
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && /문서 폴더 docs/.test(pause.error), JSON.stringify(pause));
+  assert.equal(fs.existsSync(path.join(os.tmpdir(), 'flow-no-such-docs-xyz')), false);
+});

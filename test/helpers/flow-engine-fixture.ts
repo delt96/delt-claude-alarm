@@ -1,0 +1,332 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { TestContext } from 'node:test';
+import type { AgentRequest, AgentResult, AgentRunner, confirmEnded, endHandle } from '../../src/flow/agents.js';
+import { FlowCatalog } from '../../src/flow/catalog.js';
+import { FlowEngine, type DocsWriter } from '../../src/flow/engine.js';
+import { writeContainedDoc } from '../../src/flow/paths.js';
+import { FlowPolicy } from '../../src/flow/policy.js';
+import { RunStore } from '../../src/flow/run-store.js';
+import { BRIEF_HEAD } from '../../src/flow/steps.js';
+import { PLAN_TASK_FORMAT } from '../../src/flow/tasks.js';
+import type { Ai, FlowDefinition, FlowRun, LimitSnapshot, Pause } from '../../src/flow/types.js';
+import type { WorktreeOps } from '../../src/flow/worktree.js';
+import type { AgentLimits } from '../../src/shared/types.js';
+
+export const COMBOS = [
+  { ai: 'claude', model: 'claude-m', effort: 'low' },
+  { ai: 'codex', model: 'codex-m', effort: 'high' },
+  { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' },
+] as const;
+export const ALL_CAPS = {
+  claude: { readOnly: true, containedWrite: true },
+  codex: { readOnly: true, containedWrite: true },
+  gemini: { readOnly: true, containedWrite: true },
+};
+
+export const PLAN_TEXT = [
+  '# 계획',
+  '### T1: 첫 작업',
+  '첫 작업 본문',
+  '완료 조건: 첫 작업이 끝남',
+  '### T2: 둘째 작업',
+  '둘째 작업 본문',
+  '완료 조건: 둘째 작업이 끝남',
+].join('\n');
+
+export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review';
+
+export function roleOf(req: AgentRequest): Role {
+  if (req.outputSchema !== undefined) return 'review';
+  if (req.brief.startsWith(BRIEF_HEAD.fix)) return 'fix';
+  if (req.writes) return 'implement';
+  if (req.brief.startsWith(BRIEF_HEAD.summary)) return 'summary';
+  if (req.brief.startsWith(BRIEF_HEAD.write)) return req.brief.trimEnd().endsWith(PLAN_TASK_FORMAT) ? 'plan' : 'write';
+  return 'chat';
+}
+
+export function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+type Reply = Partial<AgentResult> | undefined;
+export type Script = (req: AgentRequest, role: Role, index: number) => Reply | Promise<Reply>;
+
+export class FakeAgent {
+  calls: AgentRequest[] = [];
+  script: Script = () => undefined;
+
+  readonly run: AgentRunner = async (req) => {
+    const index = this.calls.length;
+    this.calls.push(req);
+    const role = roleOf(req);
+    const reply = await this.script(req, role, index);
+    return { ...defaultResult(req, role, index), ...reply };
+  };
+
+  roles(): Role[] {
+    return this.calls.map(roleOf);
+  }
+
+  static untilAborted(req: AgentRequest, over: Partial<AgentResult> = {}): Promise<Partial<AgentResult>> {
+    return new Promise((resolve) => {
+      const done = () => resolve({ status: 'interrupted', text: null, error: 'interrupted', ...over });
+      if (req.signal.aborted) done();
+      else req.signal.addEventListener('abort', done, { once: true });
+    });
+  }
+}
+
+function defaultResult(req: AgentRequest, role: Role, index: number): AgentResult {
+  const text = role === 'plan' ? PLAN_TEXT : role === 'summary' ? '# 설계\n대화 요약' : `${role} answer ${index}`;
+  return {
+    status: 'completed',
+    text: role === 'review' ? '{"verdict":"pass","findings":[]}' : text,
+    structured: role === 'review' ? { verdict: 'pass', findings: [] } : null,
+    error: null,
+    threadRef: { ai: req.ai, id: `thread-${index}` },
+    durationMs: 1,
+    terminationConfirmed: true,
+    denied: [],
+  };
+}
+
+export class FakeWorktree {
+  head = 'base0';
+  commits: Array<{ hash: string; subject: string }> = [];
+  dirty = false;
+  snapshot: () => string = () => 'snap';
+  createGate: Promise<void> | null = null;
+  createError: Error | null = null;
+  nothingToCommit = false;
+  removed: string[] = [];
+  created: string[] = [];
+  private n = 0;
+
+  constructor(private readonly root: string) {}
+
+  ops(): Partial<WorktreeOps> {
+    return {
+      createRunWorktree: async (_repo, runId) => {
+        if (this.createGate) await this.createGate;
+        if (this.createError) throw this.createError;
+        const worktree = path.join(this.root, `wt-${runId}`);
+        fs.mkdirSync(worktree, { recursive: true });
+        this.created.push(runId);
+        return { worktree, branch: `flow/${runId}`, baseCommit: 'base0' };
+      },
+      snapshotRepo: async () => this.snapshot(),
+      headOf: async () => this.head,
+      commitAll: async (_wt, message) => {
+        if (this.nothingToCommit) return null;
+        this.n += 1;
+        this.head = `c${this.n}`;
+        this.commits.push({ hash: this.head, subject: message });
+        this.dirty = false;
+        return this.head;
+      },
+      diffRange: async (_wt, from, to) => `DIFF ${from}..${to}`,
+      diffSince: async (_wt, base) => `${base === this.head ? '' : `DIFF ${base}..${this.head}`}${this.dirty ? '\nUNCOMMITTED' : ''}`,
+      commitsSince: async () => this.commits.map((c) => ({ ...c })),
+      diffStatSince: async () => ` ${this.commits.length} files changed`,
+      removeRunWorktree: async (_repo, runId) => { this.removed.push(runId); },
+    };
+  }
+}
+
+export type Fixture = ReturnType<typeof setup>;
+
+export type SetupOptions = {
+  combos?: Array<{ ai: string; model: string; effort: string }>;
+  caps?: typeof ALL_CAPS;
+  defs?: FlowDefinition[];
+  docsWriter?: DocsWriter;
+  confirmEnded?: typeof confirmEnded;
+  endHandle?: typeof endHandle;
+  extraRepos?: Array<{ id: string; path: string }>;
+  repoPath?: string;
+  docDirPath?: string;
+  runsDir?: string;
+  root?: string;
+  realCreate?: boolean;
+  clock?: { value: number };
+};
+
+// Engines that share a root (a restarted hub) are stopped before the owner removes the folder.
+const enginesByRoot = new Map<string, FlowEngine[]>();
+
+export function setup(t: TestContext, opts: SetupOptions = {}) {
+  const root = opts.root ?? fs.mkdtempSync(path.join(os.tmpdir(), 'flow-engine-'));
+  const repo = opts.repoPath ?? path.join(root, 'repo');
+  const docs = opts.docDirPath ?? path.join(root, 'docs');
+  if (!opts.repoPath) fs.mkdirSync(repo, { recursive: true });
+  if (!opts.docDirPath) fs.mkdirSync(docs, { recursive: true });
+  const defsFile = path.join(root, 'definitions.json');
+  if (opts.defs) fs.writeFileSync(defsFile, JSON.stringify(opts.defs));
+  const config = {
+    combos: (opts.combos ?? COMBOS).map((c) => ({ ...c })),
+    repos: [{ id: 'repo', path: repo }, ...(opts.extraRepos ?? [])],
+    docDirs: [{ id: 'docs', path: docs }],
+  };
+  const policyBox = { current: new FlowPolicy(config) };
+  const runsDir = opts.runsDir ?? path.join(root, 'runs');
+  const store = new RunStore(runsDir);
+  const catalog = new FlowCatalog({ policy: () => policyBox.current, file: defsFile });
+  const agent = new FakeAgent();
+  const wt = new FakeWorktree(root);
+  const ops = wt.ops();
+  if (opts.realCreate) delete ops.createRunWorktree;
+  const limitCalls: Array<[Ai, string]> = [];
+  const limitValues: Partial<Record<Ai, AgentLimits | null>> = {};
+  // Shared by a restarted engine so times keep increasing across the restart, as Date.now() does.
+  const clock = opts.clock ?? { value: 1_000 };
+  const now = () => ++clock.value;
+  let ids = 0;
+  const newId = () => `id${++ids}`;
+  const confirmCalls: unknown[] = [];
+  const endCalls: unknown[] = [];
+  const termination = {
+    confirmEnded: (opts.confirmEnded ?? (async () => 'ended' as const)) as typeof confirmEnded,
+    endHandle: (opts.endHandle ?? (async () => {})) as typeof endHandle,
+  };
+  const engine = new FlowEngine({
+    store,
+    policy: () => policyBox.current,
+    catalog,
+    agent: agent.run,
+    limits: async (ai, model): Promise<LimitSnapshot> => {
+      limitCalls.push([ai, model]);
+      return { ai, model, readAt: now(), limits: limitValues[ai] ?? null };
+    },
+    termination: {
+      confirmEnded: async (h, d) => { confirmCalls.push(h); return termination.confirmEnded(h, d); },
+      endHandle: async (h, d) => { endCalls.push(h); return termination.endHandle(h, d); },
+    },
+    caps: opts.caps ?? ALL_CAPS,
+    worktree: ops,
+    docsWriter: opts.docsWriter ?? writeContainedDoc,
+    now,
+    newId,
+  });
+  const owner = !enginesByRoot.has(root);
+  if (owner) enginesByRoot.set(root, []);
+  enginesByRoot.get(root)!.push(engine);
+  if (owner) {
+    t.after(async () => {
+      for (const e of enginesByRoot.get(root) ?? []) await e.stop();
+      enginesByRoot.delete(root);
+      if (!opts.root) fs.rmSync(root, { recursive: true, force: true });
+    });
+  }
+
+  const fx = {
+    root, repo, docs, defsFile, runsDir, store, catalog, agent, wt, engine, limitCalls, limitValues, termination,
+    confirmCalls, endCalls, policyBox, config,
+    setPolicy(next: Record<string, unknown>) {
+      policyBox.current = new FlowPolicy({ ...config, ...next } as ConstructorParameters<typeof FlowPolicy>[0]);
+    },
+    start(over: Partial<Parameters<FlowEngine['start']>[0]> = {}) {
+      return engine.start({ defId: 'design-then-implement', instruction: '할 일', repoId: 'repo', docDirId: 'docs', ...over });
+    },
+    get(runId: string): FlowRun {
+      const run = store.get(runId);
+      if (!run) throw new Error(`run ${runId} missing`);
+      return run;
+    },
+    until(runId: string, pred: (run: FlowRun) => boolean, ms = 5_000): Promise<FlowRun> {
+      return until(store, runId, pred, ms);
+    },
+    pauseOf(runId: string, kind?: Pause['kind']): Promise<FlowRun> {
+      return until(store, runId, (r) => {
+        const step = r.current ? r.steps[r.current] : undefined;
+        return !!step?.pause && (kind === undefined || step.pause.kind === kind);
+      });
+    },
+    pause(runId: string): Pause {
+      const run = fx.get(runId);
+      const pause = run.current ? run.steps[run.current].pause : undefined;
+      if (!pause) throw new Error(`run ${runId} has no pause at ${run.current}`);
+      return pause;
+    },
+    async waitFor(pred: () => boolean, ms = 5_000): Promise<void> {
+      const started = Date.now();
+      while (!pred()) {
+        if (Date.now() - started > ms) throw new Error('timed out waiting');
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    },
+    async approve(runId: string, nodeId = 'approve'): Promise<void> {
+      await fx.pauseOf(runId, 'approve');
+      const pause = fx.pause(runId);
+      if (pause.kind !== 'approve') throw new Error('not an approval');
+      await engine.decide(runId, { nodeId, visit: pause.visit, action: 'approve', artifactVersion: pause.artifactVersion });
+    },
+    // A second engine on the same files, as after a hub restart. The first engine must be stopped already.
+    restart(over: SetupOptions = {}) {
+      return setup(t, { root, repoPath: repo, docDirPath: docs, runsDir, defs: opts.defs, caps: opts.caps, clock, ...over });
+    },
+    async confirmChat(runId: string): Promise<void> {
+      await fx.pauseOf(runId, 'chat');
+      await engine.chatConfirm(runId, 'chat');
+    },
+    readDoc(file: string): string {
+      return fs.readFileSync(file, 'utf8');
+    },
+  };
+  return fx;
+}
+
+export async function until(store: RunStore, runId: string, pred: (run: FlowRun) => boolean, ms = 5_000): Promise<FlowRun> {
+  const started = Date.now();
+  for (;;) {
+    const run = store.get(runId);
+    if (run && pred(run)) return run;
+    if (Date.now() - started > ms) {
+      const summary = run && { status: run.status, current: run.current, steps: Object.values(run.steps).map((s) => [s.nodeId, s.status, s.pause]) };
+      throw new Error(`timed out waiting on run ${runId}: ${JSON.stringify(summary)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+export async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+export async function rejectsWith(promise: Promise<unknown>, code: string, pattern?: RegExp): Promise<Error> {
+  try {
+    await promise;
+  } catch (err) {
+    const e = err as Error & { code?: string };
+    if (e.code !== code) throw new Error(`expected ${code}, got ${e.code}: ${e.message}`);
+    if (pattern && !pattern.test(e.message)) throw new Error(`message ${JSON.stringify(e.message)} does not match ${pattern}`);
+    return e;
+  }
+  throw new Error(`expected rejection with ${code}`);
+}
+
+// Template definitions for the catalog file; model and effort come from the policy defaults.
+export function linearDef(id: string, nodes: Array<Partial<FlowDefinition['nodes'][number]> & { id: string; kind: FlowDefinition['nodes'][number]['kind'] }>, rejects: Array<[string, string]> = []): FlowDefinition {
+  const full = nodes.map((n, i) => ({ label: n.id, x: i * 100, y: 0, ...n }));
+  return {
+    id, name: id, preset: false,
+    nodes: full,
+    edges: [
+      ...full.slice(1).map((n, i) => ({ from: full[i].id, to: n.id, kind: 'next' as const })),
+      ...rejects.map(([from, to]) => ({ from, to, kind: 'reject' as const })),
+    ],
+  };
+}
+
+export function seedRun(runsDir: string, run: FlowRun & { busy?: unknown }): void {
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.writeFileSync(path.join(runsDir, `${run.id}.json`), JSON.stringify(run, null, 2));
+}
+
+export function emptyStep(nodeId: string, over: Partial<FlowRun['steps'][string]> = {}): FlowRun['steps'][string] {
+  return { nodeId, status: 'pending', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [], ...over };
+}

@@ -1,0 +1,1189 @@
+import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { isSafeId } from '../shared/control-protocol.js';
+import { logger } from '../shared/logger.js';
+import { isRecord } from '../shared/usage-limits.js';
+import { AGENT_CAPS, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
+import type { FlowCatalog } from './catalog.js';
+import { mainPath } from './definition.js';
+import { FlowError } from './errors.js';
+import { checkLimit, type LimitReader } from './limits.js';
+import { containedRealPath } from './paths.js';
+import type { FlowPolicy } from './policy.js';
+import type { RunStore } from './run-store.js';
+import {
+  EXECUTORS, activeBefore, findingsText, lastCheckpoint,
+  type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
+} from './steps.js';
+import { isBlank } from './text.js';
+import type {
+  AgentHandle, Ai, ArtifactRecord, Attempt, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, StepKind, StepNode, StepState,
+} from './types.js';
+import * as worktreeOps from './worktree.js';
+import type { WorktreeOps } from './worktree.js';
+
+export type DocsWriter = (docDirPath: string, fileName: string, text: string) => string;
+
+export interface FlowEngineDeps {
+  store: RunStore;
+  policy: () => FlowPolicy;
+  catalog: FlowCatalog;
+  agent: AgentRunner;
+  limits: LimitReader;
+  termination: { confirmEnded: typeof confirmEnded; endHandle: typeof endHandle };
+  caps?: typeof AGENT_CAPS;
+  worktree?: Partial<WorktreeOps>;
+  docsWriter: DocsWriter;
+  now: () => number;
+  newId?: () => string;
+}
+
+export type StartInput = {
+  defId: string;
+  instruction: string;
+  repoId: string;
+  docDirId: string;
+  startKind?: 'chat' | 'write' | 'implement';
+  priorArtifact?: string;
+};
+
+export type DecisionInput = {
+  nodeId: string;
+  visit: number;
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release';
+  artifactVersion?: number;
+  comment?: string;
+  reworkTo?: string;
+};
+
+export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
+
+type LiveContext = StepContext & {
+  dead: boolean;
+  docDir: string;
+  controller?: AbortController;
+  inflight?: Promise<unknown>;
+};
+
+const STOP_WAIT_MS = 8_000;
+const TIMEOUT_MS: Record<StepKind, number> = {
+  chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
+};
+const STALE: CallResult = { type: 'stale' };
+
+const DEFAULT_WORKTREE: WorktreeOps = {
+  createRunWorktree: worktreeOps.createRunWorktree,
+  snapshotRepo: worktreeOps.snapshotRepo,
+  headOf: worktreeOps.headOf,
+  commitAll: worktreeOps.commitAll,
+  diffRange: worktreeOps.diffRange,
+  diffSince: worktreeOps.diffSince,
+  commitsSince: worktreeOps.commitsSince,
+  diffStatSince: worktreeOps.diffStatSince,
+  removeRunWorktree: worktreeOps.removeRunWorktree,
+};
+
+const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+const bad = (message: string) => new FlowError('bad_request', message);
+const conflict = (message: string) => new FlowError('conflict', message);
+const nodeOf = (def: FlowDefinition, id: string) => def.nodes.find((n) => n.id === id);
+const attemptsOf = (run: FlowRun) => Object.values(run.steps).flatMap((s) => s.attempts);
+const isOpen = (a: Attempt) => a.termination === 'running' || a.termination === 'unconfirmed';
+const keyOf = (real: string) => (process.platform === 'win32' ? real.toLowerCase() : real);
+const stemOf = (kind: ArtifactRecord['kind'], nodeId: string) => (kind === 'report' ? 'report' : kind === 'prior' ? 'prior' : nodeId);
+const describeHandle = (h: AgentHandle) => (h.kind === 'process' ? `프로세스 ${h.pid}` : `Codex 턴 ${h.turnId}`);
+const firstLine = (text: string) => text.split('\n')[0];
+
+// Held until the run is finished and no call it made may still be running (abandoned counts as let go).
+export function holdsRepo(run: FlowRun): boolean {
+  return run.finishedAt === undefined || attemptsOf(run).some(isOpen);
+}
+
+function emptyStep(nodeId: string): StepState {
+  return { nodeId, status: 'pending', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
+}
+
+function defaultId(): string {
+  return `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+}
+
+function indexLockOf(worktree: string): string | null {
+  const dotGit = path.join(worktree, '.git');
+  let gitDir: string;
+  try {
+    if (fs.statSync(dotGit).isDirectory()) {
+      gitDir = dotGit;
+    } else {
+      // A linked worktree has a .git file pointing at its private folder under the main repository's .git/worktrees.
+      const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+      if (!match) return null;
+      gitDir = path.resolve(worktree, match[1].trim());
+    }
+  } catch {
+    return null;
+  }
+  const lock = path.join(gitDir, 'index.lock');
+  return fs.existsSync(lock) ? lock : null;
+}
+
+function withoutUndefined<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;
+}
+
+export class FlowEngine extends EventEmitter {
+  private readonly caps: typeof AGENT_CAPS;
+  private readonly wt: WorktreeOps;
+  private readonly newId: () => string;
+  private readonly reservations = new Map<string, Set<string>>();
+  private readonly busy = new Set<string>();
+  private readonly active = new Map<string, LiveContext>();
+  private readonly loops = new Map<string, Promise<void>>();
+  private readonly again = new Set<string>();
+  private readonly hints = new Map<string, { nodeId: string; taskId: string; findings: ReviewFinding[] }>();
+  private stopped = false;
+  private stopping: Promise<void> | null = null;
+
+  constructor(private readonly deps: FlowEngineDeps) {
+    super();
+    this.caps = deps.caps ?? AGENT_CAPS;
+    this.wt = { ...DEFAULT_WORKTREE, ...deps.worktree };
+    this.newId = deps.newId ?? defaultId;
+  }
+
+  async start(input: StartInput): Promise<FlowRun> {
+    if (this.stopped) throw conflict('흐름 엔진이 멈춰 있음');
+    const policy = this.deps.policy();
+    const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = isRecord(input) ? input : ({} as Partial<StartInput>);
+    if (!isSafeId(defId)) throw bad('흐름 id가 올바르지 않음');
+    if (!isSafeId(repoId) || !isSafeId(docDirId)) throw bad('저장소·문서 폴더 id가 올바르지 않음');
+    if (typeof instruction !== 'string' || isBlank(instruction)) throw bad('작업 지시가 비어 있음');
+    if (startKind !== undefined && startKind !== 'chat' && startKind !== 'write' && startKind !== 'implement') throw bad('시작 단계 종류가 올바르지 않음');
+    if (priorArtifact !== undefined && (typeof priorArtifact !== 'string' || isBlank(priorArtifact))) throw bad('앞 산출물이 비어 있음');
+    if (policy.isEmpty()) throw bad('허용 목록이 비어 있음: config.json의 flow에 조합·저장소·문서 폴더를 넣어야 함');
+
+    const resolved = this.deps.catalog.resolve(defId);
+    if (!resolved.ok) throw bad(`흐름을 쓸 수 없음: ${resolved.reasons.join(' ')}`);
+    const def = structuredClone(resolved.def);
+    const order = mainPath(def);
+    let startId = order[0];
+    if (startKind !== undefined) {
+      const matches = order.filter((id) => nodeOf(def, id)?.kind === startKind);
+      if (matches.length !== 1) throw bad(`시작 단계로 쓸 ${startKind} 노드가 경로에 하나여야 함(${matches.length}개)`);
+      startId = matches[0];
+      if (order.slice(0, order.indexOf(startId)).some((id) => nodeOf(def, id)?.kind === 'approve')) {
+        throw bad('시작 단계 앞에 사람 확인이 있어 그 단계부터 시작할 수 없음');
+      }
+    }
+    const problems = [...this.idProblems(policy, repoId, docDirId), ...this.checkFrom(def, startId, policy)];
+    if (problems.length > 0) throw bad(problems.join('\n'));
+
+    const repoPath = policy.repoPath(repoId)!;
+    let repoKey: string;
+    try {
+      repoKey = keyOf(fs.realpathSync.native(repoPath));
+    } catch {
+      throw bad(`저장소 경로 없음: ${repoId}`);
+    }
+    const holders = this.reservations.get(repoKey);
+    if (holders?.size) throw conflict(`같은 저장소에서 끝나지 않은 실행이 있음: ${[...holders].join(', ')}`);
+    const runId = this.newId();
+    this.reserve(repoKey, runId);
+    const now = this.deps.now();
+    const run: FlowRun = {
+      id: runId, rev: 0, defId, defName: def.name, definition: def, instruction, repoId, repoKey, docDirId,
+      status: 'running', current: startId, steps: Object.fromEntries(def.nodes.map((n) => [n.id, emptyStep(n.id)])),
+      artifacts: [], chat: [], decisions: [], pauseSeq: 0, createdAt: now, updatedAt: now,
+    };
+    try {
+      this.afterWrite(this.deps.store.create(run));
+    } catch (err) {
+      this.unreserve(repoKey, runId);
+      throw err;
+    }
+
+    let made: Awaited<ReturnType<WorktreeOps['createRunWorktree']>>;
+    try {
+      made = await this.wt.createRunWorktree(repoPath, runId);
+    } catch (err) {
+      this.closeStart(runId);
+      if (/not a git repository/i.test(messageOf(err))) throw bad(`git 저장소가 아님: ${repoId}`);
+      throw err;
+    }
+    let prior: ArtifactRecord | undefined;
+    if (priorArtifact !== undefined) {
+      try {
+        prior = this.artifactRecord(this.mustGet(runId), startId, policy.docDirPath(docDirId)!, 'prior', priorArtifact);
+      } catch (err) {
+        this.closeStart(runId, made);
+        throw bad(messageOf(err));
+      }
+    }
+    const started = this.write(runId, (r) => {
+      r.worktree = made.worktree;
+      r.branch = made.branch;
+      r.baseCommit = made.baseCommit;
+      for (const id of order.slice(0, order.indexOf(startId))) r.steps[id].status = 'skipped';
+      if (prior) r.artifacts.push(prior);
+    });
+    this.wake(runId);
+    return started;
+  }
+
+  async chatSend(runId: string, nodeId: string, text: string): Promise<void> {
+    const release = this.acquire(runId);
+    try {
+      const run = this.openRun(runId);
+      const step = this.chatStepOf(run, nodeId);
+      if (typeof text !== 'string' || isBlank(text)) throw bad('메시지가 비어 있음');
+      if (step.status === 'running') throw conflict('AI 답을 기다리는 중');
+      if (run.current !== nodeId || step.pause?.kind !== 'chat') throw conflict('대화를 기다리는 중이 아님');
+      const problems = this.nodeProblems(run, nodeId);
+      this.write(runId, (r) => {
+        const s = r.steps[nodeId];
+        r.chat.push({ nodeId, role: 'user', text, at: this.deps.now(), attemptId: '' });
+        delete s.pause;
+        s.status = 'running';
+        r.status = 'running';
+      });
+      if (problems.length > 0) this.pauseStep(runId, nodeId, { kind: 'failure', error: problems.join('\n'), permission: true });
+      else this.wake(runId);
+    } finally {
+      release();
+    }
+  }
+
+  async chatConfirm(runId: string, nodeId: string): Promise<void> {
+    const release = this.acquire(runId);
+    try {
+      const run = this.openRun(runId);
+      const step = this.chatStepOf(run, nodeId);
+      const pause = step.pause;
+      if (step.status === 'running') throw conflict('AI 답을 기다리는 중');
+      if (run.current !== nodeId || pause?.kind !== 'chat') throw conflict('대화를 기다리는 중이 아님');
+      const problems = this.nodeProblems(run, nodeId);
+      this.write(runId, (r) => {
+        const s = r.steps[nodeId];
+        delete s.pause;
+        s.status = 'running';
+        r.status = 'running';
+        r.decisions.push({ nodeId, visit: pause.visit, action: 'confirm', active: true, at: this.deps.now() });
+      });
+      if (problems.length > 0) this.pauseStep(runId, nodeId, { kind: 'failure', error: problems.join('\n'), permission: true });
+      else this.wake(runId);
+    } finally {
+      release();
+    }
+  }
+
+  async decide(runId: string, d: DecisionInput): Promise<void> {
+    const release = this.acquire(runId);
+    try {
+      this.decideNow(runId, d);
+    } finally {
+      release();
+    }
+  }
+
+  async resolve(runId: string, nodeId: string, action: ResolveAction): Promise<void> {
+    const release = this.acquire(runId);
+    try {
+      await this.resolveNow(runId, nodeId, action);
+    } finally {
+      release();
+    }
+  }
+
+  async cancel(runId: string): Promise<void> {
+    this.openRun(runId);
+    const ctx = this.active.get(runId);
+    if (ctx) {
+      ctx.dead = true;
+      ctx.controller?.abort();
+      this.active.delete(runId);
+    }
+    this.hints.delete(runId);
+    this.write(runId, (r) => {
+      const now = this.deps.now();
+      r.status = 'cancelled';
+      r.finishedAt = now;
+      for (const s of Object.values(r.steps)) {
+        delete s.currentAttemptId;
+        delete s.pause;
+        if (s.status === 'running' || s.status === 'awaiting' || s.status === 'limit_wait' || s.status === 'aborted') {
+          s.status = 'cancelled';
+          s.endedAt ??= now;
+        }
+      }
+    });
+  }
+
+  async cleanup(runId: string): Promise<void> {
+    const release = this.acquire(runId);
+    try {
+      const run = this.getRun(runId);
+      if (holdsRepo(run)) {
+        throw conflict(run.finishedAt === undefined ? '끝나지 않은 실행은 정리할 수 없음' : '종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음');
+      }
+      const repoPath = this.deps.policy().repoPath(run.repoId);
+      if (!repoPath) throw bad(`저장소가 허용 목록에 없음: ${run.repoId}`);
+      await this.wt.removeRunWorktree(repoPath, runId);
+      this.write(runId, (r) => {
+        delete r.worktree;
+        delete r.branch;
+      });
+    } finally {
+      release();
+    }
+  }
+
+  preflight(def: FlowDefinition, fromNodeId: string): string[] {
+    return this.checkFrom(def, fromNodeId, this.deps.policy());
+  }
+
+  async recover(): Promise<void> {
+    // Synchronous up to here: a start that arrives while the checks below await must already see every reservation.
+    const changed = this.deps.store.markInterrupted();
+    const runs = this.deps.store.list();
+    for (const run of runs) if (holdsRepo(run)) this.reserve(run.repoKey, run.id);
+    for (const run of changed) this.emitRun(run);
+    for (const run of runs) {
+      const recovering = run.finishedAt === undefined && Object.values(run.steps).some((s) => s.pause?.kind === 'recovery');
+      if (!recovering && !attemptsOf(run).some(isOpen)) continue;
+      try {
+        await this.inspect(run.id);
+      } catch (err) {
+        logger.warn(`flow recovery check of ${run.id} failed: ${messageOf(err)}`);
+      }
+    }
+  }
+
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
+    this.stopped = true;
+    const waits: Promise<unknown>[] = [];
+    for (const [runId, ctx] of [...this.active]) {
+      ctx.dead = true;
+      ctx.controller?.abort();
+      if (ctx.inflight) waits.push(ctx.inflight.catch(() => {}));
+      try {
+        this.write(runId, (r) => {
+          for (const s of Object.values(r.steps)) delete s.currentAttemptId;
+        });
+      } catch (err) {
+        logger.warn(`flow stop could not clear the attempt of ${runId}: ${messageOf(err)}`);
+      }
+    }
+    this.active.clear();
+    // Saved before waiting: if the hub dies during the wait, the files already read as a restart would mark them.
+    try {
+      for (const run of this.deps.store.markInterrupted()) this.afterWrite(run);
+    } catch (err) {
+      logger.warn(`flow stop could not save the interrupted runs: ${messageOf(err)}`);
+    }
+    this.stopping = (async () => {
+      if (waits.length === 0) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all(waits), new Promise<void>((resolve) => { timer = setTimeout(resolve, STOP_WAIT_MS); })]);
+      clearTimeout(timer);
+    })();
+    return this.stopping;
+  }
+
+  readArtifact(runId: string, artifactId: string): string | null {
+    if (!isSafeId(runId) || !isSafeId(artifactId)) return null;
+    const run = this.deps.store.get(runId);
+    const record = run?.artifacts.find((a) => a.id === artifactId);
+    const docDir = run ? this.deps.policy().docDirPath(run.docDirId) : null;
+    if (!record || !docDir) return null;
+    const real = containedRealPath(docDir, record.file, { mustExist: true });
+    if (!real) return null;
+    try {
+      return fs.readFileSync(real, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  private decideNow(runId: string, d: DecisionInput): void {
+    const run = this.openRun(runId);
+    if (!isRecord(d) || !isSafeId(d.nodeId) || !Number.isInteger(d.visit)) throw bad('결정 형식이 올바르지 않음');
+    const step = run.steps[d.nodeId];
+    const node = nodeOf(run.definition, d.nodeId);
+    const pause = step?.pause;
+    if (!step || !node || !pause) throw conflict('이 단계에는 기다리는 결정이 없음');
+    if (pause.visit !== d.visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
+    const record = withoutUndefined({
+      nodeId: d.nodeId, visit: d.visit, action: d.action, artifactVersion: d.artifactVersion, comment: d.comment, reworkTo: d.reworkTo,
+    });
+    const consume = (r: FlowRun, extra: Partial<FlowRun['decisions'][number]> = {}) => {
+      delete r.steps[d.nodeId].pause;
+      r.decisions.push({ ...record, ...extra, active: true, at: this.deps.now() });
+    };
+    const resumeBlocked = () => {
+      const problems = this.problemsFrom(run, d.nodeId);
+      if (problems.length === 0) return false;
+      this.pauseStep(runId, d.nodeId, { kind: 'failure', error: problems.join('\n'), permission: true });
+      return true;
+    };
+
+    switch (d.action) {
+      case 'approve': {
+        if (pause.kind !== 'approve') throw bad('승인을 기다리는 단계가 아님');
+        const artifact = run.artifacts.find((a) => a.id === pause.artifactId);
+        if (d.artifactVersion !== pause.artifactVersion || !artifact?.active || artifact.version !== d.artifactVersion) {
+          throw conflict('승인하려는 산출물 버전이 지금 보여 주는 것과 다름');
+        }
+        this.write(runId, (r) => {
+          consume(r);
+          const s = r.steps[d.nodeId];
+          s.status = 'done';
+          s.endedAt = this.deps.now();
+          r.status = 'running';
+        });
+        break;
+      }
+      case 'reject': {
+        if (pause.kind !== 'approve') throw bad('승인을 기다리는 단계가 아님');
+        if (d.artifactVersion !== undefined && d.artifactVersion !== pause.artifactVersion) throw conflict('반려하려는 산출물 버전이 다름');
+        if (typeof d.comment !== 'string' || isBlank(d.comment)) throw bad('반려 사유가 비어 있음');
+        const target = d.reworkTo ?? node.approve?.reworkTo;
+        const problem = this.reworkTargetProblem(run, d.nodeId, target, ['chat', 'write', 'implement']);
+        if (problem) throw bad(problem);
+        this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target!, { ...record, reworkTo: target }));
+        break;
+      }
+      case 'proceed': {
+        if (pause.kind !== 'review_exhausted') throw bad('리뷰 재작업 소진 정지가 아님');
+        if (resumeBlocked()) return;
+        this.write(runId, (r) => {
+          consume(r);
+          const s = r.steps[d.nodeId];
+          if (pause.taskId !== undefined) {
+            if (!s.tasksDone.includes(pause.taskId)) s.tasksDone.push(pause.taskId);
+            s.status = 'running';
+          } else {
+            s.status = 'done';
+            s.endedAt = this.deps.now();
+          }
+          r.status = 'running';
+        });
+        break;
+      }
+      case 'extra_rework': {
+        if (pause.kind !== 'review_exhausted') throw bad('리뷰 재작업 소진 정지가 아님');
+        const comment = findingsText(pause.findings);
+        if (pause.taskId !== undefined) {
+          if (d.reworkTo !== undefined && d.reworkTo !== d.nodeId) throw bad('작업별 리뷰의 한 번 더는 이 구현 단계에서만 함');
+          if (resumeBlocked()) return;
+          const taskId = pause.taskId;
+          this.write(runId, (r) => {
+            consume(r, { comment });
+            const s = r.steps[d.nodeId];
+            (s.taskRework[taskId] ??= { count: 0, extra: 0 }).extra += 1;
+            s.status = 'running';
+            r.status = 'running';
+          });
+          this.hints.set(runId, { nodeId: d.nodeId, taskId, findings: pause.findings });
+        } else {
+          const target = d.reworkTo ?? node.review?.reworkTo;
+          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['implement']);
+          if (problem) throw bad(problem);
+          if (resumeBlocked()) return;
+          this.write(runId, (r) => {
+            this.reworkInPlace(r, d.nodeId, target!, { ...record, comment, reworkTo: target });
+            const s = r.steps[d.nodeId];
+            s.reworkExtra += 1;
+            s.reworkCount += 1;
+          });
+        }
+        break;
+      }
+      case 'continue': {
+        if (pause.kind !== 'repo_changed') throw bad('원본 변경 정지가 아님');
+        if (resumeBlocked()) return;
+        this.write(runId, (r) => {
+          consume(r);
+          const s = r.steps[d.nodeId];
+          s.status = 'done';
+          s.endedAt = this.deps.now();
+          r.status = 'running';
+        });
+        break;
+      }
+      case 'release': {
+        if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
+        if (!attemptsOf(run).some(isOpen)) throw bad('종료 미확인 시도가 없어 해제할 것이 없음');
+        this.write(runId, (r) => {
+          consume(r);
+          for (const a of attemptsOf(r)) if (isOpen(a)) a.termination = 'abandoned';
+          for (const s of Object.values(r.steps)) delete s.currentAttemptId;
+          r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
+          r.status = 'aborted';
+          r.finishedAt = this.deps.now();
+        });
+        return;
+      }
+      default:
+        throw bad('알 수 없는 결정');
+    }
+    this.wake(runId);
+  }
+
+  private async resolveNow(runId: string, nodeId: string, action: ResolveAction): Promise<void> {
+    if (action !== 'retry' && action !== 'skip' && action !== 'abort' && action !== 'recheck') throw bad('알 수 없는 동작');
+    const run = this.getRun(runId);
+    const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
+    if (!step) throw bad(`단계가 없음: ${nodeId}`);
+    const pause = step.pause;
+
+    if (action === 'recheck' && pause?.kind !== 'limit_wait') {
+      if (run.finishedAt === undefined && !pause) throw conflict('기다리는 정지가 없음');
+      if (pause?.kind !== 'recovery' && !attemptsOf(run).some(isOpen)) throw bad('다시 확인할 것이 없음');
+      await this.inspect(runId);
+      return;
+    }
+    if (run.finishedAt !== undefined) throw conflict('이미 끝난 실행');
+    if (!pause) throw conflict('기다리는 정지가 없음');
+
+    if (action === 'abort') {
+      if (pause.kind === 'chat' || pause.kind === 'approve') throw bad('대화·승인 대기는 취소로 끝냄');
+      this.write(runId, (r) => {
+        const s = r.steps[nodeId];
+        const now = this.deps.now();
+        delete s.pause;
+        delete s.currentAttemptId;
+        if (s.status !== 'failed') s.status = 'aborted';
+        s.endedAt ??= now;
+        r.status = 'aborted';
+        r.finishedAt = now;
+        r.decisions.push({ nodeId, visit: pause.visit, action: 'abort', active: true, at: now });
+      });
+      this.hints.delete(runId);
+      return;
+    }
+    if (action === 'recheck') {
+      if (this.blockResume(runId, run, nodeId)) return;
+      this.write(runId, (r) => {
+        delete r.steps[nodeId].pause;
+        r.steps[nodeId].status = 'running';
+        r.status = 'running';
+      });
+      this.wake(runId);
+      return;
+    }
+    if (pause.kind === 'limit_wait' && action === 'skip') throw bad('한도 대기는 건너뛸 수 없음');
+    if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('실패·복구 정지에서만 할 수 있음');
+    if (action === 'retry' && pause.kind === 'recovery' && !run.worktree) throw bad('worktree가 없어 다시 시도할 수 없음(중단·정리만 가능)');
+    const blocked = this.retryBlock(run, nodeId);
+    if (blocked) throw conflict(blocked);
+
+    if (action === 'retry') {
+      if (this.blockResume(runId, run, nodeId)) return;
+      this.write(runId, (r) => {
+        const s = r.steps[nodeId];
+        delete s.pause;
+        delete s.endedAt;
+        s.status = 'running';
+        s.startedAt ??= this.deps.now();
+        r.status = 'running';
+        r.current = nodeId;
+      });
+    } else {
+      const refusal = this.skipRefusal(run, nodeId, pause);
+      if (refusal) throw bad(refusal);
+      this.write(runId, (r) => {
+        const s = r.steps[nodeId];
+        delete s.pause;
+        s.status = 'skipped';
+        s.endedAt = this.deps.now();
+        r.status = 'running';
+      });
+    }
+    this.wake(runId);
+  }
+
+  private blockResume(runId: string, run: FlowRun, nodeId: string): boolean {
+    const problems = this.problemsFrom(run, nodeId);
+    if (problems.length === 0) return false;
+    this.pauseStep(runId, nodeId, { kind: 'failure', error: problems.join('\n'), permission: true });
+    return true;
+  }
+
+  private retryBlock(run: FlowRun, nodeId: string): string | null {
+    const open = Object.values(run.steps).flatMap((s) => s.attempts.filter((a) => isOpen(a) || a.termination === 'abandoned').map((a) => `${s.nodeId} 시도 ${a.no}`));
+    const reason = run.steps[nodeId]?.retryBlockedReason;
+    if (open.length > 0) return `이전 AI 호출의 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
+    return reason ?? null;
+  }
+
+  private skipRefusal(run: FlowRun, nodeId: string, pause: Pause | undefined): string | null {
+    const def = run.definition;
+    if (nodeOf(def, nodeId)?.kind === 'approve') return '사람 확인 단계는 건너뛸 수 없음';
+    if (pause?.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
+    if (pause?.kind === 'limit_wait') return '한도 대기는 건너뛸 수 없음';
+    if (pause?.kind === 'recovery' && !run.worktree) return 'worktree가 없어 건너뛸 수 없음(중단·정리만 가능)';
+    const order = mainPath(def);
+    const at = order.indexOf(nodeId);
+    const next = order[at + 1] === undefined ? undefined : nodeOf(def, order[at + 1]);
+    if (next?.kind === 'approve' && !activeBefore(run, next.id).some((a) => a.kind === 'prior' || a.nodeId !== nodeId)) {
+      return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
+    }
+    if (next?.kind === 'review' && !order.slice(0, at).some((id) => nodeOf(def, id)?.kind === 'implement' && run.steps[id]?.status === 'done')) {
+      return '건너뛰면 다음 리뷰 단계 앞에 완료된 구현이 없어짐';
+    }
+    return null;
+  }
+
+  private reworkTargetProblem(run: FlowRun, decisionNode: string, target: string | undefined, kinds: StepKind[]): string | null {
+    if (typeof target !== 'string' || !isSafeId(target)) return '되돌릴 단계가 올바르지 않음';
+    const order = mainPath(run.definition);
+    const at = order.indexOf(target);
+    if (at < 0 || at >= order.indexOf(decisionNode)) return `되돌릴 단계는 ${decisionNode}보다 앞이어야 함: ${target}`;
+    const kind = nodeOf(run.definition, target)!.kind;
+    return kinds.includes(kind) ? null : `${kind} 단계로는 되돌릴 수 없음: ${target}`;
+  }
+
+  // Steps in the range keep their attempts and rework counters: a fresh StepState would reset the count and never reach maxRework.
+  private reworkInPlace(r: FlowRun, decisionNode: string, target: string, decision: Omit<FlowRun['decisions'][number], 'active' | 'at'>): void {
+    const order = mainPath(r.definition);
+    const range = new Set(order.slice(order.indexOf(target), order.indexOf(decisionNode) + 1));
+    for (const id of range) {
+      const s = r.steps[id];
+      s.status = 'pending';
+      delete s.pause;
+      delete s.currentAttemptId;
+      delete s.startedAt;
+      delete s.endedAt;
+      // Redoing an earlier step changes what this implementation was built from, so it starts over.
+      if (id !== target && nodeOf(r.definition, id)?.kind === 'implement') s.tasksDone = [];
+    }
+    for (const a of r.artifacts) if (a.kind !== 'prior' && range.has(a.nodeId)) a.active = false;
+    for (const d of r.decisions) if (range.has(d.nodeId)) d.active = false;
+    r.decisions.push({ ...withoutUndefined(decision), active: true, at: this.deps.now() });
+    r.current = target;
+    r.status = 'running';
+  }
+
+  private wake(runId: string): void {
+    if (this.stopped) return;
+    if (this.loops.has(runId)) {
+      this.again.add(runId);
+      return;
+    }
+    const loop = (async () => {
+      await null;
+      await this.loop(runId);
+    })()
+      .catch((err) => this.loopCrashed(runId, err))
+      .finally(() => {
+        this.loops.delete(runId);
+        if (this.again.delete(runId)) this.wake(runId);
+      });
+    this.loops.set(runId, loop);
+  }
+
+  private async loop(runId: string): Promise<void> {
+    const retries = new Map<string, number>();
+    for (;;) {
+      if (this.stopped) return;
+      const run = this.deps.store.get(runId);
+      if (!run || run.finishedAt !== undefined || run.status !== 'running') return;
+      const nodeId = run.current;
+      if (nodeId === null) {
+        this.write(runId, (r) => {
+          r.status = 'done';
+          r.finishedAt = this.deps.now();
+        });
+        return;
+      }
+      const step = run.steps[nodeId];
+      if (step.status === 'done' || step.status === 'skipped') {
+        const order = mainPath(run.definition);
+        this.write(runId, (r) => { r.current = order[order.indexOf(nodeId) + 1] ?? null; });
+        continue;
+      }
+      if (step.status !== 'pending' && step.status !== 'running') return;
+      const fresh = step.status === 'pending';
+      if (fresh) {
+        const problems = this.problemsFrom(run, nodeId);
+        if (problems.length > 0) {
+          this.pauseStep(runId, nodeId, { kind: 'failure', error: problems.join('\n'), permission: true });
+          return;
+        }
+        this.write(runId, (r) => {
+          const s = r.steps[nodeId];
+          s.status = 'running';
+          s.startedAt = this.deps.now();
+          delete s.endedAt;
+        });
+      }
+      const { outcome, ctx } = await this.execute(runId, nodeId, fresh);
+      if (ctx?.dead || !this.applyOutcome(runId, nodeId, outcome, retries)) return;
+    }
+  }
+
+  private async execute(runId: string, nodeId: string, fresh: boolean): Promise<{ outcome: StepOutcome; ctx?: LiveContext }> {
+    const run = this.mustGet(runId);
+    const node = nodeOf(run.definition, nodeId)!;
+    const policy = this.deps.policy();
+    const repoPath = policy.repoPath(run.repoId);
+    const docDir = policy.docDirPath(run.docDirId);
+    if (!repoPath || !docDir || !run.worktree || !run.baseCommit) {
+      return { outcome: { type: 'fail', error: '저장소·문서 폴더·worktree 정보가 없어 단계를 시작할 수 없음' } };
+    }
+    const ctx = this.makeContext(run, node, fresh, repoPath, docDir);
+    this.active.set(runId, ctx);
+    try {
+      return { outcome: await EXECUTORS[node.kind](ctx), ctx };
+    } catch (err) {
+      return { outcome: { type: 'fail', error: messageOf(err) }, ctx };
+    } finally {
+      if (this.active.get(runId) === ctx) this.active.delete(runId);
+    }
+  }
+
+  private applyOutcome(runId: string, nodeId: string, outcome: StepOutcome, retries: Map<string, number>): boolean {
+    if (outcome.type === 'stale' || this.stopped) return false;
+    const live = (r: FlowRun) => r.finishedAt === undefined && r.status === 'running' && r.current === nodeId && r.steps[nodeId]?.status === 'running';
+    switch (outcome.type) {
+      case 'done':
+        return !!this.tryWrite(runId, live, (r) => {
+          const s = r.steps[nodeId];
+          s.status = 'done';
+          s.endedAt = this.deps.now();
+          delete s.currentAttemptId;
+          delete s.pause;
+        });
+      case 'pause':
+        this.pauseStep(runId, nodeId, outcome.pause, live);
+        return false;
+      case 'rework':
+        return !!this.tryWrite(runId, live, (r) => {
+          this.reworkInPlace(r, nodeId, outcome.to, {
+            nodeId, visit: 0, action: 'review_reject', comment: findingsText(outcome.findings), reworkTo: outcome.to,
+          });
+          r.steps[nodeId].reworkCount += 1;
+        });
+      case 'fail': {
+        const run = this.deps.store.get(runId);
+        if (!run || !live(run)) return false;
+        const onFail = nodeOf(run.definition, nodeId)?.onFail ?? { mode: 'ask' };
+        const blocked = this.retryBlock(run, nodeId);
+        if (onFail.mode === 'retry' && !blocked && (retries.get(nodeId) ?? 0) < onFail.times) {
+          retries.set(nodeId, (retries.get(nodeId) ?? 0) + 1);
+          return true;
+        }
+        if (onFail.mode === 'skip' && !blocked && !this.skipRefusal(run, nodeId, undefined)) {
+          this.write(runId, (r) => {
+            const s = r.steps[nodeId];
+            s.status = 'skipped';
+            s.endedAt = this.deps.now();
+            delete s.currentAttemptId;
+          });
+          return true;
+        }
+        this.pauseStep(runId, nodeId, { kind: 'failure', error: outcome.error });
+        return false;
+      }
+    }
+  }
+
+  private pauseStep(runId: string, nodeId: string, body: PauseBody, guard?: (r: FlowRun) => boolean): void {
+    const mutate = (r: FlowRun) => {
+      const s = r.steps[nodeId];
+      r.pauseSeq += 1;
+      s.pause = { ...body, visit: r.pauseSeq } as Pause;
+      s.status = body.kind === 'failure' ? 'failed' : body.kind === 'limit_wait' ? 'limit_wait' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
+      r.status = body.kind === 'failure' ? 'failed' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
+      delete s.currentAttemptId;
+      if (body.kind === 'failure') s.endedAt = this.deps.now();
+    };
+    if (guard) this.tryWrite(runId, guard, mutate);
+    else this.write(runId, mutate);
+  }
+
+  private loopCrashed(runId: string, err: unknown): void {
+    logger.warn(`flow loop of ${runId} failed: ${messageOf(err)}`);
+    try {
+      const run = this.deps.store.get(runId);
+      if (run?.current && run.finishedAt === undefined && run.status === 'running') {
+        this.pauseStep(runId, run.current, { kind: 'failure', error: `엔진 오류: ${messageOf(err)}` });
+      }
+    } catch (again) {
+      logger.warn(`flow loop of ${runId} could not record its failure: ${messageOf(again)}`);
+    }
+  }
+
+  private makeContext(run: FlowRun, node: StepNode, fresh: boolean, repoPath: string, docDir: string): LiveContext {
+    const runId = run.id;
+    const nodeId = node.id;
+    const liveStep = (r: FlowRun) => !this.stopped && !ctx.dead && r.finishedAt === undefined && r.status === 'running'
+      && r.current === nodeId && r.steps[nodeId]?.status === 'running';
+    const liveAttempt = (r: FlowRun, attemptId: string) => liveStep(r) && r.steps[nodeId].currentAttemptId === attemptId;
+    const ctx: LiveContext = {
+      runId, node, fresh, repoPath, docDir, dead: false,
+      worktree: run.worktree!,
+      baseCommit: run.baseCommit!,
+      wt: this.wt,
+      now: () => this.deps.now(),
+      run: () => this.mustGet(runId),
+      callAgent: (call) => this.callAgent(ctx, call, liveStep, liveAttempt),
+      settle: (attemptId, patch) => !!this.tryWrite(runId, (r) => liveAttempt(r, attemptId), (r) => {
+        const a = r.steps[nodeId].attempts.find((x) => x.id === attemptId);
+        if (!a) return;
+        a.outcome = patch.outcome;
+        if (patch.error !== undefined) a.error = patch.error;
+        if (patch.commits) a.checkpoint.commits.push(...patch.commits);
+      }),
+      progress: (mutate, attemptId) => !!this.tryWrite(
+        runId,
+        (r) => (attemptId ? liveAttempt(r, attemptId) : liveStep(r)),
+        (r) => mutate(r.steps[nodeId], r),
+      ),
+      writeArtifact: (attemptId, artifact) => {
+        const current = this.deps.store.get(runId);
+        if (!current || !(attemptId ? liveAttempt(current, attemptId) : liveStep(current))) return null;
+        // The file is written and registered in one synchronous stretch, so nothing can end the attempt in between.
+        const record = this.artifactRecord(current, nodeId, docDir, artifact.kind, artifact.text, artifact.tasks);
+        this.write(runId, (r) => {
+          r.artifacts.push(record);
+          if (attemptId) r.steps[nodeId].attempts.find((a) => a.id === attemptId)?.checkpoint.artifactIds.push(record.id);
+        });
+        return record;
+      },
+      readArtifact: (record) => {
+        const real = containedRealPath(docDir, record.file, { mustExist: true });
+        if (!real) throw new Error(`산출물을 문서 폴더 안에서 찾을 수 없음: ${record.id}`);
+        return fs.readFileSync(real, 'utf8');
+      },
+      takeHint: (taskId) => {
+        const hint = this.hints.get(runId);
+        if (!hint || hint.nodeId !== nodeId || hint.taskId !== taskId) return undefined;
+        this.hints.delete(runId);
+        return hint.findings;
+      },
+    };
+    return ctx;
+  }
+
+  private async callAgent(
+    ctx: LiveContext,
+    call: AgentCall,
+    liveStep: (r: FlowRun) => boolean,
+    liveAttempt: (r: FlowRun, attemptId: string) => boolean,
+  ): Promise<CallResult> {
+    if (ctx.dead || this.stopped) return STALE;
+    const before = await this.readLimit(call.ai, call.model);
+    const check = checkLimit(before, call.limitKind, this.deps.now());
+    if (!check.ok) return { type: 'limit', pause: { kind: 'limit_wait', ai: call.ai, reason: check.reason, threshold: check.threshold, resetsAt: check.resetsAt } };
+    const attemptId = this.newId();
+    const nodeId = ctx.node.id;
+    const created = this.tryWrite(ctx.runId, liveStep, (r) => {
+      const s = r.steps[nodeId];
+      const attempt: Attempt = {
+        no: s.attempts.length + 1, id: attemptId, ai: call.ai, model: call.model, effort: call.effort,
+        startedAt: this.deps.now(), handles: [], termination: 'running', checkpoint: { commits: [], artifactIds: [] }, limitBefore: before,
+      };
+      if (call.taskId !== undefined) attempt.taskId = call.taskId;
+      if (call.headBefore !== undefined) attempt.checkpoint.headBefore = call.headBefore;
+      s.attempts.push(attempt);
+      s.currentAttemptId = attemptId;
+    });
+    if (!created) return STALE;
+    const controller = new AbortController();
+    const work = this.runAttempt(ctx, call, attemptId, controller.signal, liveAttempt);
+    ctx.controller = controller;
+    ctx.inflight = work;
+    try {
+      return await work;
+    } finally {
+      if (ctx.inflight === work) {
+        ctx.inflight = undefined;
+        ctx.controller = undefined;
+      }
+    }
+  }
+
+  private async runAttempt(
+    ctx: LiveContext,
+    call: AgentCall,
+    attemptId: string,
+    signal: AbortSignal,
+    liveAttempt: (r: FlowRun, attemptId: string) => boolean,
+  ): Promise<CallResult> {
+    const { runId } = ctx;
+    const nodeId = ctx.node.id;
+    let result: AgentResult;
+    try {
+      result = await this.deps.agent({
+        ai: call.ai, model: call.model, effort: call.effort, brief: call.brief, cwd: ctx.worktree, readDirs: [ctx.docDir],
+        writes: call.writes, fullAccess: call.writes && this.deps.policy().allowFullAccess(), threadRef: call.threadRef,
+        outputSchema: call.outputSchema, timeoutMs: TIMEOUT_MS[call.limitKind], signal,
+        onProgress: () => {},
+        onHandle: (h) => this.recordHandle(runId, nodeId, attemptId, h),
+      });
+    } catch (err) {
+      result = { status: 'failed', text: null, structured: null, error: messageOf(err), threadRef: null, durationMs: 0, terminationConfirmed: false, denied: [] };
+    }
+    const stillLive = () => {
+      const r = this.deps.store.get(runId);
+      return !!r && liveAttempt(r, attemptId);
+    };
+    const after = stillLive() ? await this.readLimit(call.ai, call.model) : undefined;
+    let current = false;
+    // Always written, even for a cancelled or stopped attempt: whether the call ended decides the reservation.
+    this.write(runId, (r) => {
+      const s = r.steps[nodeId];
+      const a = s?.attempts.find((x) => x.id === attemptId);
+      if (!a) return;
+      a.endedAt = this.deps.now();
+      if (a.termination === 'running') a.termination = result.terminationConfirmed ? 'confirmed' : 'unconfirmed';
+      if (result.denied.length > 0) a.denied = result.denied;
+      if (after) a.limitAfter = after;
+      if (!result.terminationConfirmed) s.retryBlockedReason = `시도 ${a.no}의 AI 호출 종료를 확인하지 못함`;
+      current = liveAttempt(r, attemptId);
+      if (!current) {
+        a.outcome = 'stale';
+        return;
+      }
+      if (!call.deferOutcome || result.status !== 'completed') {
+        a.outcome = result.status;
+        if (result.error) a.error = result.error;
+      }
+      if (call.keepThread && result.threadRef) s.threadRef = result.threadRef;
+    });
+    return current ? { type: 'ok', attemptId, result } : STALE;
+  }
+
+  private recordHandle(runId: string, nodeId: string, attemptId: string, h: AgentHandle): void {
+    this.write(runId, (r) => {
+      r.steps[nodeId]?.attempts.find((a) => a.id === attemptId)?.handles.push(h);
+    });
+  }
+
+  private async readLimit(ai: Ai, model: string): Promise<LimitSnapshot> {
+    try {
+      return await this.deps.limits(ai, model);
+    } catch (err) {
+      return { ai, model, readAt: this.deps.now(), limits: null, error: messageOf(err) };
+    }
+  }
+
+  private async inspect(runId: string): Promise<void> {
+    const run = this.mustGet(runId);
+    const inflight = this.active.get(runId);
+    const verdicts = new Map<string, { termination: 'confirmed' | 'unconfirmed'; reason?: string }>();
+    for (const s of Object.values(run.steps)) {
+      for (const a of s.attempts) {
+        if (!isOpen(a) || (inflight && s.currentAttemptId === a.id)) continue;
+        verdicts.set(a.id, await this.confirmAttempt(a));
+      }
+    }
+    const recoveryStep = run.finishedAt === undefined ? Object.values(run.steps).find((s) => s.pause?.kind === 'recovery') : undefined;
+    let lock: string | null = null;
+    let notes: string[] = [];
+    if (recoveryStep && run.worktree) {
+      lock = indexLockOf(run.worktree);
+      notes = await this.worktreeNotes(run);
+    }
+    this.write(runId, (r) => {
+      for (const s of Object.values(r.steps)) {
+        const reasons: string[] = [];
+        let checked = false;
+        for (const a of s.attempts) {
+          const v = verdicts.get(a.id);
+          if (!v) continue;
+          checked = true;
+          if (isOpen(a)) a.termination = v.termination;
+          if (v.reason) reasons.push(`시도 ${a.no}: ${v.reason}`);
+        }
+        const recovering = s.nodeId === recoveryStep?.nodeId && s.pause?.kind === 'recovery';
+        if (recovering && lock) reasons.push(`worktree에 index.lock이 남아 있음: ${lock}`);
+        if (recovering && s.pause?.kind === 'recovery') s.pause.reason = [firstLine(s.pause.reason), ...notes].join('\n');
+        if (reasons.length > 0) s.retryBlockedReason = reasons.join('\n');
+        else if (checked || recovering) delete s.retryBlockedReason;
+      }
+    });
+  }
+
+  private async confirmAttempt(a: Attempt): Promise<{ termination: 'confirmed' | 'unconfirmed'; reason?: string }> {
+    // A Codex turn whose start was never acknowledged has no handle: nothing proves it ended.
+    if (a.handles.length === 0) return { termination: 'unconfirmed', reason: 'AI 호출 핸들이 기록되지 않아 종료를 확인할 수 없음' };
+    const unsure: string[] = [];
+    for (const h of a.handles) {
+      let state = await this.confirmOne(h);
+      if (state === 'running') {
+        try {
+          await this.deps.termination.endHandle(h);
+        } catch (err) {
+          logger.debug(`flow endHandle failed: ${messageOf(err)}`);
+        }
+        state = await this.confirmOne(h);
+      }
+      if (state !== 'ended') unsure.push(`${describeHandle(h)} ${state === 'running' ? '아직 실행 중' : '확인할 수 없음'}`);
+    }
+    return unsure.length > 0 ? { termination: 'unconfirmed', reason: unsure.join(', ') } : { termination: 'confirmed' };
+  }
+
+  private async confirmOne(h: AgentHandle): Promise<'ended' | 'running' | 'unknown'> {
+    try {
+      return await this.deps.termination.confirmEnded(h);
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  private async worktreeNotes(run: FlowRun): Promise<string[]> {
+    try {
+      const head = await this.wt.headOf(run.worktree!);
+      const last = lastCheckpoint(run) ?? run.baseCommit;
+      const notes: string[] = [];
+      if (last && head !== last) notes.push(`HEAD(${head.slice(0, 12)})가 마지막 체크포인트(${last.slice(0, 12)})와 다름`);
+      if ((await this.wt.diffSince(run.worktree!, head)).length > 0) notes.push('worktree에 커밋되지 않은 변경이 있음');
+      return notes;
+    } catch (err) {
+      return [`worktree 상태를 읽지 못함: ${messageOf(err)}`];
+    }
+  }
+
+  private artifactRecord(run: FlowRun, nodeId: string, docDir: string, kind: ArtifactRecord['kind'], text: string, tasks?: PlanTask[]): ArtifactRecord {
+    const stem = stemOf(kind, nodeId);
+    // Versions count per file stem, so a node named "report" or "prior" never writes over the run's report or prior file.
+    const version = 1 + Math.max(0, ...run.artifacts.filter((a) => stemOf(a.kind, a.nodeId) === stem).map((a) => a.version));
+    let file: string;
+    try {
+      file = this.deps.docsWriter(docDir, `${run.id}-${stem}-v${version}.md`, text);
+    } catch (err) {
+      throw new Error(`문서를 쓰지 못함(문서 폴더 ${run.docDirId}): ${messageOf(err)}`);
+    }
+    return { id: `${stem}-v${version}`, nodeId, version, file, kind, active: true, ...(tasks && { tasks }), createdAt: this.deps.now() };
+  }
+
+  private closeStart(runId: string, made?: { worktree: string; branch: string; baseCommit: string }): void {
+    this.write(runId, (r) => {
+      if (made) {
+        r.worktree = made.worktree;
+        r.branch = made.branch;
+        r.baseCommit = made.baseCommit;
+      }
+      if (r.finishedAt !== undefined) return;
+      r.status = 'aborted';
+      r.finishedAt = this.deps.now();
+    });
+  }
+
+  private checkFrom(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy): string[] {
+    const order = mainPath(def);
+    const at = order.indexOf(fromNodeId);
+    if (at < 0) return [`시작 노드가 경로에 없음: ${fromNodeId}`];
+    const problems: string[] = [];
+    for (const id of order.slice(at)) {
+      const node = nodeOf(def, id)!;
+      problems.push(...this.nodeCallProblems(node, policy));
+    }
+    return problems;
+  }
+
+  private nodeCallProblems(node: StepNode, policy: FlowPolicy): string[] {
+    if (node.kind === 'approve' || node.kind === 'report') return [];
+    const problems = this.callProblems(`노드 "${node.id}"`, node, node.kind === 'implement', policy);
+    const each = node.kind === 'implement' ? node.implement?.reviewEach : undefined;
+    if (each) problems.push(...this.callProblems(`노드 "${node.id}" 작업별 리뷰`, each, false, policy));
+    return problems;
+  }
+
+  private callProblems(label: string, c: { ai?: Ai; model?: string; effort?: string }, writes: boolean, policy: FlowPolicy): string[] {
+    if (!c.ai || !c.model || !c.effort) return [`${label}: 담당 AI·모델·effort가 없음`];
+    const where = `${label}(${c.ai})`;
+    if (!policy.comboAllowed(c.ai, c.model, c.effort)) return [`${where}: 허용 목록에 없는 조합 (${c.ai}, ${c.model}, ${c.effort})`];
+    if (!writes) return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
+    if (c.ai === 'codex') return policy.allowFullAccess() ? [] : [`${where}: 구현 단계 전체 권한이 꺼져 있음`];
+    return this.caps[c.ai].containedWrite ? [] : [`${where}: ${c.ai} 구현의 쓰기를 worktree 안으로 막을 수 없음`];
+  }
+
+  private idProblems(policy: FlowPolicy, repoId: string, docDirId: string): string[] {
+    const problems: string[] = [];
+    if (!policy.repoPath(repoId)) problems.push(`저장소가 허용 목록에 없음: ${repoId}`);
+    if (!policy.docDirPath(docDirId)) problems.push(`문서 폴더가 허용 목록에 없음: ${docDirId}`);
+    return problems;
+  }
+
+  private problemsFrom(run: FlowRun, nodeId: string): string[] {
+    const policy = this.deps.policy();
+    return [...this.idProblems(policy, run.repoId, run.docDirId), ...this.checkFrom(run.definition, nodeId, policy)];
+  }
+
+  private nodeProblems(run: FlowRun, nodeId: string): string[] {
+    const policy = this.deps.policy();
+    return [...this.idProblems(policy, run.repoId, run.docDirId), ...this.nodeCallProblems(nodeOf(run.definition, nodeId)!, policy)];
+  }
+
+  private chatStepOf(run: FlowRun, nodeId: string): StepState {
+    const node = isSafeId(nodeId) ? nodeOf(run.definition, nodeId) : undefined;
+    if (!node || node.kind !== 'chat') throw bad(`대화 단계가 아님: ${nodeId}`);
+    return run.steps[nodeId];
+  }
+
+  private acquire(runId: string): () => void {
+    if (this.stopped) throw conflict('흐름 엔진이 멈춰 있음');
+    if (this.busy.has(runId)) throw conflict('같은 실행의 다른 요청을 처리하는 중');
+    this.busy.add(runId);
+    return () => this.busy.delete(runId);
+  }
+
+  private getRun(runId: string): FlowRun {
+    const run = isSafeId(runId) ? this.deps.store.get(runId) : null;
+    if (!run) throw new FlowError('not_found', `실행이 없음: ${runId}`);
+    return run;
+  }
+
+  private openRun(runId: string): FlowRun {
+    const run = this.getRun(runId);
+    if (run.finishedAt !== undefined) throw conflict('이미 끝난 실행');
+    return run;
+  }
+
+  private mustGet(runId: string): FlowRun {
+    return this.getRun(runId);
+  }
+
+  private tryWrite(runId: string, guard: (r: FlowRun) => boolean, mutate: (r: FlowRun) => void): FlowRun | null {
+    const current = this.deps.store.get(runId);
+    if (!current || !guard(current)) return null;
+    return this.write(runId, mutate);
+  }
+
+  private write(runId: string, mutate: (r: FlowRun) => void): FlowRun {
+    const run = this.deps.store.update(runId, mutate);
+    this.afterWrite(run);
+    return run;
+  }
+
+  private afterWrite(run: FlowRun): void {
+    if (!holdsRepo(run)) this.unreserve(run.repoKey, run.id);
+    this.emitRun(run);
+  }
+
+  private emitRun(run: FlowRun): void {
+    try {
+      this.emit('run', run);
+    } catch (err) {
+      logger.warn(`flow run listener failed: ${messageOf(err)}`);
+    }
+  }
+
+  private reserve(key: string, runId: string): void {
+    let holders = this.reservations.get(key);
+    if (!holders) this.reservations.set(key, (holders = new Set()));
+    holders.add(runId);
+  }
+
+  private unreserve(key: string, runId: string): void {
+    const holders = this.reservations.get(key);
+    if (!holders) return;
+    holders.delete(runId);
+    if (holders.size === 0) this.reservations.delete(key);
+  }
+}
