@@ -1,0 +1,365 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { PRESETS } from '../src/flow/presets.js';
+import type { FlowRun, StepState } from '../src/flow/types.js';
+
+const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
+const INDEX_HTML = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+
+// The screens are inline-script HTML files; evaluate the marked helper block in a sandbox.
+function loadHelpers(html: string) {
+  const start = html.indexOf('// --- flow helpers ---');
+  const end = html.indexOf('// --- end flow helpers ---');
+  assert.ok(start > 0 && end > start, 'flow helper anchors not found');
+  const ctx: Record<string, unknown> = {};
+  vm.createContext(ctx);
+  vm.runInContext(html.slice(start, end), ctx);
+  return ctx as any;
+}
+
+// Values made in the sandbox have the sandbox's prototypes; compare them as plain data.
+const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+const ids = (actions: any[]) => plain(actions).map((a: any) => a.id);
+const find = (actions: any[], id: string) => plain(actions).find((a: any) => a.id === id);
+
+const NOW = Date.UTC(2026, 11, 18, 3, 0, 0);
+const MIN = 60_000;
+
+function sddRun(over: Partial<FlowRun> = {}): FlowRun {
+  const definition = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  const steps: Record<string, StepState> = {};
+  for (const n of definition.nodes) {
+    steps[n.id] = { nodeId: n.id, status: 'pending', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
+  }
+  return {
+    id: 'run1', rev: 1, defId: 'sdd', defName: 'SDD', definition, instruction: 'fix it', repoId: 'alarm', repoKey: 'k',
+    docDirId: 'docs', worktree: 'C:/wt/run1', branch: 'flow/run1', status: 'awaiting', current: 'chat', steps,
+    artifacts: [], chat: [], decisions: [], pauseSeq: 1, createdAt: NOW, updatedAt: NOW, ...over,
+  };
+}
+
+function paused(run: FlowRun, nodeId: string, pause: any, extra: Partial<StepState> = {}): StepState {
+  const step = { ...run.steps[nodeId], status: 'awaiting' as const, pause: { visit: run.pauseSeq, ...pause }, ...extra };
+  run.steps[nodeId] = step;
+  run.current = nodeId;
+  return step;
+}
+
+function attempt(termination: string, handles: unknown[] = []) {
+  return { no: 1, id: 'a1', ai: 'codex', startedAt: NOW - MIN, handles, termination, checkpoint: { commits: [], artifactIds: [] } } as any;
+}
+
+test('the Flow tab shows only when the hub lists the flow feature', () => {
+  const { flowTabVisible } = loadHelpers(INDEX_HTML);
+  assert.equal(flowTabVisible(['flow']), true);
+  assert.equal(flowTabVisible(['codex', 'flow']), true);
+  assert.equal(flowTabVisible([]), false);
+  assert.equal(flowTabVisible(['codex', 'agy']), false);
+  assert.equal(flowTabVisible(undefined), false);
+  assert.equal(flowTabVisible('flow'), false);
+});
+
+test('artifact links accept only safe ids and always point at the flow artifact API', () => {
+  const { artifactUrl } = loadHelpers(FLOW_HTML);
+  assert.equal(artifactUrl('run-1', 'plan_v2'), '/api/flows/artifacts/run-1/plan_v2');
+  for (const bad of ['..', '../x', 'a/b', 'a\\b', 'file:x', 'file:///c:/x', '', 'a b', 'a?b']) {
+    assert.equal(artifactUrl('run-1', bad), null, bad);
+    assert.equal(artifactUrl(bad, 'plan'), null, bad);
+  }
+  assert.equal(artifactUrl('run-1', 'x'.repeat(129)), null);
+  assert.equal(artifactUrl(undefined, 'plan'), null);
+});
+
+test('the main path follows next edges and a rework range runs from the target to the deciding node', () => {
+  const { mainPathOf, reworkRange } = loadHelpers(FLOW_HTML);
+  const def = PRESETS.find((p) => p.id === 'sdd')!;
+  const path = plain(mainPathOf(def));
+  assert.deepEqual(path, ['chat', 'plan', 'approve', 'implement', 'final-review', 'report']);
+  assert.deepEqual(plain(reworkRange(path, 'approve', 'plan')), ['plan', 'approve']);
+  assert.deepEqual(plain(reworkRange(path, 'approve', 'chat')), ['chat', 'plan', 'approve']);
+  assert.deepEqual(plain(reworkRange(path, 'final-review', 'implement')), ['implement', 'final-review']);
+  assert.deepEqual(plain(reworkRange(path, 'plan', 'approve')), []);
+  assert.deepEqual(plain(reworkRange(path, 'approve', 'approve')), []);
+  assert.deepEqual(plain(reworkRange(path, 'approve', 'nope')), []);
+});
+
+test('limit view: Gemini blocks under 15% left with its reset time and says it is a group limit', () => {
+  const { limitView } = loadHelpers(FLOW_HTML);
+  const resetsAt = NOW + 90 * MIN;
+  const v = plain(limitView('gemini', { fiveHour: { usedPercent: 86, resetsAt }, sevenDay: { usedPercent: 10, resetsAt: NOW + 3 * 86_400_000 }, updatedAt: NOW - MIN }, 'write', NOW));
+  assert.equal(v.blocked, true);
+  assert.equal(v.resetsAt, resetsAt);
+  assert.match(v.reason, /5시간 잔여 14%/);
+  assert.match(v.reason, /그룹 한도/);
+  assert.match(v.threshold, /5시간 잔여 15% 미만/);
+  const five = v.windows.find((w: any) => w.key === 'fiveHour');
+  assert.equal(five.used, 86);
+  assert.equal(five.left, 14);
+  assert.equal(v.unknown, false);
+
+  const chat = plain(limitView('gemini', { fiveHour: { usedPercent: 10, resetsAt }, sevenDay: { usedPercent: 80, resetsAt: null }, updatedAt: NOW }, 'chat', NOW));
+  assert.equal(chat.blocked, true);
+  assert.match(chat.reason, /주간 잔여 20%/);
+  assert.equal(chat.resetsAt, null);
+  const notChat = plain(limitView('gemini', { fiveHour: { usedPercent: 10, resetsAt }, sevenDay: { usedPercent: 80, resetsAt: null }, updatedAt: NOW }, 'write', NOW));
+  assert.equal(notChat.blocked, false);
+});
+
+test('limit view: an expired window reads 0%, a missing reading is unknown and never blocks', () => {
+  const { limitView } = loadHelpers(FLOW_HTML);
+  const expired = plain(limitView('codex', { fiveHour: { usedPercent: 95, resetsAt: NOW - 1 }, updatedAt: NOW - MIN }, 'implement', NOW));
+  const five = expired.windows.find((w: any) => w.key === 'fiveHour');
+  assert.equal(five.used, 0);
+  assert.equal(five.left, 100);
+  assert.equal(five.expired, true);
+  assert.equal(expired.blocked, false);
+
+  const atLimit = plain(limitView('codex', { fiveHour: { usedPercent: 80, resetsAt: NOW + MIN }, updatedAt: NOW }, 'implement', NOW));
+  assert.equal(atLimit.blocked, true);
+  assert.match(atLimit.threshold, /5시간 사용 80% 이상/);
+
+  const none = plain(limitView('claude', null, 'chat', NOW));
+  assert.equal(none.unknown, true);
+  assert.equal(none.blocked, false);
+  assert.match(none.text, /확인 불가/);
+
+  const noWindow = plain(limitView('codex', { updatedAt: NOW }, 'implement', NOW));
+  assert.equal(noWindow.blocked, false);
+  assert.equal(noWindow.windows.find((w: any) => w.key === 'fiveHour').missing, true);
+  assert.match(noWindow.text, /확인 불가/);
+});
+
+test('limit view: a Claude reading older than ten minutes is marked stale with its update time', () => {
+  const { limitView } = loadHelpers(FLOW_HTML);
+  const updatedAt = NOW - 11 * MIN;
+  const stale = plain(limitView('claude', { fiveHour: { usedPercent: 31, resetsAt: NOW + MIN }, updatedAt }, 'chat', NOW));
+  assert.equal(stale.stale, true);
+  assert.equal(stale.updatedAt, updatedAt);
+  assert.match(stale.text, /갱신 11분 전/);
+  const fresh = plain(limitView('claude', { fiveHour: { usedPercent: 31, resetsAt: NOW + MIN }, updatedAt: NOW - 2 * MIN }, 'chat', NOW));
+  assert.equal(fresh.stale, false);
+  assert.doesNotMatch(fresh.text, /갱신/);
+});
+
+test('a late snapshot from a reconnect does not overwrite a newer run', () => {
+  const { mergeRun } = loadHelpers(FLOW_HTML);
+  const state = { runs: {} as Record<string, any> };
+  const run = sddRun({ rev: 5, status: 'awaiting' });
+  assert.equal(mergeRun(state, run), true);
+  const summary = (rev: number, status: string) => ({ id: 'run1', rev, defName: 'SDD', repoId: 'alarm', status, current: 'plan', createdAt: NOW, updatedAt: NOW });
+  assert.equal(mergeRun(state, summary(4, 'running')), false);
+  assert.equal(state.runs.run1.rev, 5);
+  assert.equal(state.runs.run1.status, 'awaiting');
+  assert.ok(state.runs.run1.steps, 'details kept');
+  assert.equal(mergeRun(state, summary(5, 'awaiting')), true);
+  assert.ok(state.runs.run1.steps, 'a summary of the same revision keeps the details');
+  assert.equal(mergeRun(state, summary(6, 'done')), true);
+  assert.equal(state.runs.run1.rev, 6);
+  assert.equal(state.runs.run1.status, 'done');
+  assert.equal(mergeRun(state, sddRun({ rev: 3 })), false);
+  assert.equal(state.runs.run1.rev, 6);
+});
+
+test('a detail or artifact answer for a run that is no longer selected is dropped', () => {
+  const { beginSelection, isCurrentSelection } = loadHelpers(FLOW_HTML);
+  const first = beginSelection('run-a');
+  assert.equal(isCurrentSelection(first), true);
+  const second = beginSelection('run-b');
+  assert.equal(isCurrentSelection(first), false);
+  assert.equal(isCurrentSelection(second), true);
+  const again = beginSelection('run-b');
+  assert.equal(isCurrentSelection(second), false);
+  assert.equal(isCurrentSelection(again), true);
+  assert.equal(isCurrentSelection(null), false);
+});
+
+test('pause actions: limit wait, repository change and exhausted review', () => {
+  const { pauseActions } = loadHelpers(FLOW_HTML);
+  let run = sddRun();
+  let step = paused(run, 'implement', { kind: 'limit_wait', ai: 'codex', reason: 'Codex 5시간 82% 사용', threshold: '5시간 사용 80% 이상이면 차단', resetsAt: NOW + MIN });
+  let actions = pauseActions(step, run);
+  assert.deepEqual(ids(actions), ['recheck', 'abort']);
+  assert.equal(find(actions, 'recheck').label, '다시 확인');
+  assert.equal(find(actions, 'abort').label, '중단');
+
+  run = sddRun();
+  step = paused(run, 'implement', { kind: 'repo_changed', before: 'a', after: 'b' });
+  actions = pauseActions(step, run);
+  assert.deepEqual(ids(actions), ['continue', 'abort']);
+  assert.equal(find(actions, 'continue').label, '계속');
+  assert.equal(find(actions, 'continue').via, 'decision');
+
+  run = sddRun();
+  step = paused(run, 'final-review', { kind: 'review_exhausted', findings: [], reworkCount: 2, maxRework: 2 });
+  actions = pauseActions(step, run);
+  assert.deepEqual(ids(actions), ['proceed', 'extra_rework', 'abort']);
+  assert.deepEqual(plain(actions).map((a: any) => a.label), ['진행', '한 번 더', '중단']);
+
+  run = sddRun();
+  step = paused(run, 'chat', { kind: 'chat' });
+  assert.deepEqual(ids(pauseActions(step, run)), []);
+});
+
+test('pause actions: a failure offers retry, skip and abort, and says why skip is off', () => {
+  const { pauseActions } = loadHelpers(FLOW_HTML);
+  let run = sddRun();
+  let step = paused(run, 'chat', { kind: 'failure', error: 'boom' });
+  let actions = pauseActions(step, run);
+  assert.deepEqual(ids(actions), ['retry', 'skip', 'abort']);
+  assert.deepEqual(plain(actions).map((a: any) => a.label), ['다시 시도', '건너뛰기', '중단']);
+  assert.equal(find(actions, 'skip').blocked, null);
+  assert.equal(find(actions, 'retry').blocked, null);
+
+  run = sddRun();
+  step = paused(run, 'chat', { kind: 'failure', error: 'no tool', permission: true });
+  assert.match(find(pauseActions(step, run), 'skip').blocked, /권한 검사 실패/);
+
+  run = sddRun();
+  step = paused(run, 'approve', { kind: 'failure', error: 'x' });
+  assert.match(find(pauseActions(step, run), 'skip').blocked, /사람 확인/);
+
+  run = sddRun();
+  step = paused(run, 'plan', { kind: 'failure', error: 'x' });
+  assert.match(find(pauseActions(step, run), 'skip').blocked, /산출물/);
+  run.artifacts.push({ id: 'p1', nodeId: 'prior', version: 1, file: 'p.md', kind: 'prior', active: true, createdAt: NOW });
+  assert.equal(find(pauseActions(step, run), 'skip').blocked, null);
+
+  run = sddRun();
+  step = paused(run, 'implement', { kind: 'failure', error: 'x' });
+  assert.match(find(pauseActions(step, run), 'skip').blocked, /구현/);
+});
+
+test('pause actions: recovery with a blocked retry, release for unconfirmed calls, worktree-less recovery', () => {
+  const { pauseActions } = loadHelpers(FLOW_HTML);
+  let run = sddRun();
+  let step = paused(run, 'implement', { kind: 'recovery', reason: '허브가 재시작됨' }, { retryBlockedReason: '이전 시도의 커밋을 확인하지 못함' });
+  let actions = pauseActions(step, run);
+  assert.ok(ids(actions).includes('retry') && ids(actions).includes('skip') && ids(actions).includes('abort'));
+  assert.match(find(actions, 'retry').blocked, /이전 시도의 커밋을 확인하지 못함/);
+  assert.equal(find(actions, 'release'), undefined);
+
+  run = sddRun();
+  step = paused(run, 'implement', { kind: 'failure', error: 'x' }, { attempts: [attempt('unconfirmed', [{ kind: 'process', pid: 123, parentPid: 1, creationTime: null }])] });
+  actions = pauseActions(step, run);
+  const release = find(actions, 'release');
+  assert.ok(release, 'release offered');
+  assert.equal(release.via, 'decision');
+  assert.ok(release.confirm.length > 0);
+  assert.deepEqual(release.handles, ['프로세스 123']);
+  assert.match(find(actions, 'retry').blocked, /종료를 확인하지 못함/);
+
+  run = sddRun();
+  step = paused(run, 'implement', { kind: 'recovery', reason: 'x' }, { attempts: [attempt('unconfirmed')] });
+  const noHandle = find(pauseActions(step, run), 'release');
+  assert.ok(noHandle);
+  assert.equal(noHandle.handles.length, 0);
+  assert.match(noHandle.confirm, /핸들/);
+
+  run = sddRun();
+  step = paused(run, 'implement', { kind: 'failure', error: 'x' }, { attempts: [attempt('confirmed')] });
+  assert.equal(find(pauseActions(step, run), 'release'), undefined);
+
+  run = sddRun({ worktree: undefined });
+  step = paused(run, 'implement', { kind: 'recovery', reason: 'worktree 없음' });
+  assert.deepEqual(ids(pauseActions(step, run)), ['abort', 'cleanup']);
+});
+
+test('a flow that preflight refuses blocks the run button even when it is available', () => {
+  const { runBlockedReasons } = loadHelpers(FLOW_HTML);
+  assert.deepEqual(plain(runBlockedReasons({ id: 'sdd', available: true, reasons: [], preflight: ['Claude 구현은 쓸 수 없음'] })), ['Claude 구현은 쓸 수 없음']);
+  assert.deepEqual(plain(runBlockedReasons({ id: 'sdd', available: false, reasons: ['허용 조합 없음'], preflight: [] })), ['허용 조합 없음']);
+  assert.deepEqual(plain(runBlockedReasons({ id: 'sdd', available: true, reasons: [], preflight: [] })), []);
+  assert.ok(runBlockedReasons(undefined).length > 0);
+});
+
+test('the chat box locks after sending until the AI answer comes back', () => {
+  const { chatComposer } = loadHelpers(FLOW_HTML);
+  const run = sddRun({ rev: 3 });
+  paused(run, 'chat', { kind: 'chat' });
+  assert.equal(chatComposer(run, null).canSend, true);
+  const pending = { runId: 'run1', rev: 3 };
+  assert.equal(chatComposer(run, pending).canSend, false);
+  const answering = sddRun({ rev: 4 });
+  answering.steps.chat.status = 'running';
+  const busy = plain(chatComposer(answering, pending));
+  assert.equal(busy.canSend, false);
+  assert.equal(busy.canConfirm, false);
+  assert.match(busy.note, /답하는 중/);
+  const answered = sddRun({ rev: 5 });
+  paused(answered, 'chat', { kind: 'chat' });
+  assert.equal(chatComposer(answered, pending).canSend, true);
+  const elsewhere = sddRun();
+  paused(elsewhere, 'approve', { kind: 'approve', artifactId: 'a', artifactVersion: 1 });
+  assert.equal(chatComposer(elsewhere, null).nodeId, null);
+});
+
+test('only one function sends flow_decision and the flow socket carries no token', () => {
+  assert.equal((FLOW_HTML.match(/'flow_decision'/g) ?? []).length, 1);
+  const sockets = [...FLOW_HTML.matchAll(/new WebSocket\(([^)]*)\)/g)];
+  assert.equal(sockets.length, 1);
+  assert.doesNotMatch(sockets[0][1], /token/);
+  assert.match(sockets[0][1], /\/ws\/dashboard/);
+});
+
+test('the diagram marks passed next edges and the last rework edge', () => {
+  const { edgeStates } = loadHelpers(FLOW_HTML);
+  const run = sddRun();
+  run.steps.chat.status = 'done';
+  run.steps.plan.status = 'done';
+  run.steps.approve.status = 'awaiting';
+  run.decisions.push({ nodeId: 'approve', visit: 1, action: 'reject', comment: 'x', reworkTo: 'plan', active: false, at: NOW });
+  run.decisions.push({ nodeId: 'final-review', visit: 0, action: 'review_reject', reworkTo: 'implement', active: true, at: NOW + 1 });
+  const edges = plain(edgeStates(run.definition, run));
+  const state = (from: string, to: string, kind: string) => edges.find((e: any) => e.from === from && e.to === to && e.kind === kind).state;
+  assert.equal(state('chat', 'plan', 'next'), 'passed');
+  assert.equal(state('plan', 'approve', 'next'), 'passed');
+  assert.equal(state('approve', 'implement', 'next'), 'idle');
+  assert.equal(state('final-review', 'implement', 'reject'), 'last');
+  assert.equal(state('approve', 'plan', 'reject'), 'idle');
+  assert.ok(plain(edgeStates(run.definition, null)).every((e: any) => e.state === 'idle'));
+});
+
+test('node boxes escape the step text the diagram library puts in as HTML', () => {
+  const { nodeHtml } = loadHelpers(FLOW_HTML);
+  const html = nodeHtml({ id: 'x', kind: 'chat', label: '<img src=x onerror=alert(1)>', ai: 'claude', model: '"m"', effort: 'high' }, 0, null);
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, /&lt;img/);
+  assert.match(html, /대화/);
+});
+
+test('the run history keeps inactive artifacts and decisions, marked as such', () => {
+  const { runHistory } = loadHelpers(FLOW_HTML);
+  const run = sddRun();
+  run.steps.plan.attempts.push({ ...attempt('confirmed'), ai: 'claude', model: 'opus', effort: 'high', outcome: 'completed', endedAt: NOW });
+  run.artifacts.push({ id: 'plan-v1', nodeId: 'plan', version: 1, file: 'a.md', kind: 'plan', active: false, createdAt: NOW + 1 });
+  run.artifacts.push({ id: 'plan-v2', nodeId: 'plan', version: 2, file: 'b.md', kind: 'plan', active: true, createdAt: NOW + 3 });
+  run.decisions.push({ nodeId: 'approve', visit: 1, action: 'reject', comment: '작업 3이 빠졌음', reworkTo: 'plan', active: false, at: NOW + 2 });
+  const rows = plain(runHistory(run));
+  assert.deepEqual(rows.map((r: any) => r.kind), ['attempt', 'artifact', 'decision', 'artifact']);
+  assert.equal(rows[1].active, false);
+  assert.match(rows[1].text, /비활성/);
+  assert.equal(rows[1].artifactId, 'plan-v1');
+  assert.match(rows[2].text, /반려/);
+  assert.match(rows[2].text, /작업 3이 빠졌음/);
+  assert.match(rows[2].text, /비활성/);
+  assert.doesNotMatch(rows[3].text, /비활성/);
+});
+
+test('run actions: cancel while running, cleanup and release once finished', () => {
+  const { runActions } = loadHelpers(FLOW_HTML);
+  assert.deepEqual(ids(runActions(sddRun({ status: 'running' }))), ['cancel']);
+  const done = sddRun({ status: 'done', finishedAt: NOW });
+  assert.deepEqual(ids(runActions(done)), ['cleanup']);
+  assert.equal(find(runActions(done), 'cleanup').blocked, null);
+  assert.deepEqual(ids(runActions(sddRun({ status: 'done', finishedAt: NOW, worktree: undefined, branch: undefined }))), []);
+  const held = sddRun({ status: 'cancelled', finishedAt: NOW, pauseSeq: 4 });
+  held.steps.implement.attempts.push(attempt('unconfirmed', [{ kind: 'codex-turn', threadId: 't', turnId: 'u1' }]));
+  const actions = runActions(held);
+  assert.deepEqual(ids(actions), ['release', 'cleanup']);
+  assert.equal(find(actions, 'release').nodeId, 'implement');
+  assert.equal(find(actions, 'release').visit, 4);
+  assert.deepEqual(find(actions, 'release').handles, ['Codex 턴 u1']);
+  assert.match(find(actions, 'cleanup').blocked, /종료를 확인하지 못한/);
+});
