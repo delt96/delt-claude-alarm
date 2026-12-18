@@ -248,6 +248,72 @@ test('implement: a changed original repository pauses with repo_changed; continu
   await fx.until(id, (r) => r.status === 'done');
 });
 
+test('implement: a source change made while the step waits on a limit is found when the step finishes', async (t) => {
+  for (const changed of [true, false]) {
+    const fx = setup(t);
+    fx.wt.snapshot = () => 'snap-start';
+    let blocked = false;
+    fx.agent.script = (req, role) => {
+      if (role === 'review' && req.brief.includes('# 작업 T1:') && !blocked) {
+        blocked = true;
+        fx.limitValues.codex = { fiveHour: { usedPercent: 95, resetsAt: null }, updatedAt: 0 };
+      }
+      return undefined;
+    };
+    const { id } = await fx.start({ defId: 'sdd' });
+    await fx.confirmChat(id);
+    await fx.approve(id);
+    await fx.pauseOf(id, 'limit_wait');
+    assert.deepEqual(fx.get(id).steps.implement.tasksDone, ['T1']);
+    if (changed) fx.wt.snapshot = () => 'snap-user-edit';
+    fx.limitValues.codex = null;
+    await fx.engine.resolve(id, 'implement', 'recheck');
+    if (changed) {
+      await fx.pauseOf(id, 'repo_changed');
+      const pause = fx.pause(id);
+      assert.ok(pause.kind === 'repo_changed' && pause.before === 'snap-start' && pause.after === 'snap-user-edit', JSON.stringify(pause));
+      assert.deepEqual(fx.get(id).steps.implement.tasksDone, ['T1', 'T2']);
+    } else {
+      const run = await fx.until(id, (r) => r.status === 'done');
+      assert.equal(run.decisions.some((d) => d.action === 'continue'), false);
+    }
+  }
+});
+
+test('implement: the start fingerprint is kept in the run file, so a change made before a retry after restart is found', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (req, role) => (role === 'implement' && req.brief.includes('# 작업 T2:') ? FAIL('task 2 broke') : undefined);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.stop();
+  const fx2 = fx.restart();
+  await fx2.engine.recover();
+  fx2.wt.snapshot = () => 'snap-after-restart';
+  await fx2.engine.resolve(id, 'implement', 'retry');
+  await fx2.pauseOf(id, 'repo_changed');
+  const pause = fx2.pause(id);
+  assert.ok(pause.kind === 'repo_changed' && pause.before === 'snap' && pause.after === 'snap-after-restart', JSON.stringify(pause));
+});
+
+test('implement: a rework back to implement takes a new start fingerprint', async (t) => {
+  const fx = setup(t);
+  fx.wt.snapshot = () => 'snap-a';
+  let reviews = 0;
+  fx.agent.script = (_req, role) => {
+    if (role !== 'review' || ++reviews > 1) return undefined;
+    // The user edits the source while the first review runs; the reworked implement step starts after that edit.
+    fx.wt.snapshot = () => 'snap-b';
+    return REJECT();
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles().filter((r) => r === 'fix').length, 1);
+  assert.equal(run.decisions.some((d) => d.action === 'continue'), false);
+});
+
 test('implement: abort on repo_changed closes the run', async (t) => {
   const fx = setup(t);
   let n = 0;

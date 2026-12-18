@@ -90,6 +90,9 @@ export type StepState = {
   threadRef?: { ai: Ai; id: string };
   pause?: Pause;
   retryBlockedReason?: string;
+  // Implement only: the source repository fingerprint from when the step last started fresh. Kept in the file because
+  // the step is re-entered after pauses (limit wait, failure, restart) and must compare against its start, not the re-entry.
+  repoSnapshot?: string;
   startedAt?: number;
   endedAt?: number;
 };

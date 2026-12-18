@@ -407,8 +407,12 @@ export class FlowEngine extends EventEmitter {
   }
 
   private decideNow(runId: string, d: DecisionInput): void {
-    const run = this.openRun(runId);
+    const run = this.getRun(runId);
     if (!isRecord(d) || !isSafeId(d.nodeId) || !Number.isInteger(d.visit)) throw bad('결정 형식이 올바르지 않음');
+    if (run.finishedAt !== undefined) {
+      this.releaseFinished(runId, run, d);
+      return;
+    }
     const step = run.steps[d.nodeId];
     const node = nodeOf(run.definition, d.nodeId);
     const pause = step?.pause;
@@ -529,6 +533,21 @@ export class FlowEngine extends EventEmitter {
         throw bad('알 수 없는 결정');
     }
     this.wake(runId);
+  }
+
+  // Cancel and abort finish a run even while a call's end is unconfirmed; without this a call that stays unknown
+  // (or never got a handle) would hold the repository for good. A finished run has no pause, so the client sends
+  // the run's pauseSeq as the visit to keep an old screen from releasing.
+  private releaseFinished(runId: string, run: FlowRun, d: DecisionInput): void {
+    if (d.action !== 'release') throw conflict('이미 끝난 실행');
+    if (!run.steps[d.nodeId]) throw bad(`단계가 없음: ${d.nodeId}`);
+    if (d.visit !== run.pauseSeq) throw conflict('실행이 바뀌었음(오래된 화면)');
+    if (!attemptsOf(run).some(isOpen)) throw bad('종료 미확인 시도가 없어 해제할 것이 없음');
+    this.write(runId, (r) => {
+      for (const a of attemptsOf(r)) if (isOpen(a)) a.termination = 'abandoned';
+      r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
+      r.decisions.push({ nodeId: d.nodeId, visit: d.visit, action: 'release', active: true, at: this.deps.now() });
+    });
   }
 
   private async resolveNow(runId: string, nodeId: string, action: ResolveAction): Promise<void> {

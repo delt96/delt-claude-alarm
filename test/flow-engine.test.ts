@@ -858,6 +858,48 @@ test('(q) release abandons an attempt that stays unknown; the repository is free
   assert.deepEqual(fx.wt.removed, [id]);
 });
 
+test('(q) release frees a finished run whose attempt has no handle, after abort and after cancel; the repository starts again and cleanup works', async (t) => {
+  for (const close of ['abort', 'cancel'] as const) {
+    const fx = setup(t, { confirmEnded: async () => 'ended' });
+    fx.agent.script = (_req, role) => (role === 'implement' ? FAIL('turn/start was not answered', { terminationConfirmed: false }) : undefined);
+    const { id } = await fx.start();
+    await fx.confirmChat(id);
+    await fx.pauseOf(id, 'failure');
+    if (close === 'abort') await fx.engine.resolve(id, 'implement', 'abort');
+    else await fx.engine.cancel(id);
+    const closed = fx.get(id);
+    assert.ok(closed.finishedAt);
+    await fx.engine.resolve(id, 'implement', 'recheck');
+    assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'unconfirmed');
+    await rejectsWith(fx.start(), 'conflict');
+    await rejectsWith(fx.engine.cleanup(id), 'conflict');
+
+    await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: closed.pauseSeq - 1, action: 'release' }), 'conflict', /오래된/);
+    await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: closed.pauseSeq, action: 'proceed' }), 'conflict', /끝난/);
+    await fx.engine.decide(id, { nodeId: 'implement', visit: closed.pauseSeq, action: 'release' });
+    const released = fx.get(id);
+    assert.equal(released.steps.implement.attempts[0].termination, 'abandoned');
+    assert.equal(released.status, close === 'abort' ? 'aborted' : 'cancelled');
+    assert.equal(released.finishedAt, closed.finishedAt);
+    assert.deepEqual(released.decisions.at(-1) && { action: released.decisions.at(-1)!.action, visit: released.decisions.at(-1)!.visit }, { action: 'release', visit: closed.pauseSeq });
+    await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: closed.pauseSeq, action: 'release' }), 'bad_request', /종료 미확인/);
+    await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict');
+    assert.equal((await fx.start()).status, 'running');
+    await fx.engine.cleanup(id);
+    assert.deepEqual(fx.wt.removed, [id]);
+  }
+});
+
+test('(q) release on a finished run without an unconfirmed attempt is refused', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.cancel(id);
+  const run = fx.get(id);
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'chat', visit: run.pauseSeq, action: 'release' }), 'bad_request', /종료 미확인/);
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'nope', visit: run.pauseSeq, action: 'release' }), 'bad_request');
+});
+
 test('(q) release is refused for a pause without an unconfirmed attempt', async (t) => {
   const fx = setup(t);
   fx.agent.script = (_req, role) => (role === 'implement' ? FAIL('plain failure') : undefined);

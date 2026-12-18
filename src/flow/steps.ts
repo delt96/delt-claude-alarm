@@ -414,11 +414,16 @@ function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]):
 
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
-  let before: string;
-  try {
-    before = await ctx.wt.snapshotRepo(ctx.repoPath);
-  } catch (err) {
-    return fail(`원본 저장소 상태를 읽지 못함: ${messageOf(err)}`);
+  let before = ctx.fresh ? undefined : ctx.run().steps[node.id].repoSnapshot;
+  if (before === undefined) {
+    let taken: string;
+    try {
+      taken = await ctx.wt.snapshotRepo(ctx.repoPath);
+    } catch (err) {
+      return fail(`원본 저장소 상태를 읽지 못함: ${messageOf(err)}`);
+    }
+    if (!ctx.progress((s) => { s.repoSnapshot = taken; })) return STALE;
+    before = taken;
   }
   const run = ctx.run();
   const earlier = activeBefore(run, node.id);
