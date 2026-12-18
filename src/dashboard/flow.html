@@ -33,13 +33,19 @@
   .warn { color: var(--yellow-text); }
   pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 
-  .app { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) 30vh; height: 100vh; }
+  /* Explicit rows: a hidden notice or run bar must not shift main and footer into other rows. */
+  .app { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) 30vh; grid-template-areas: "top" "notice" "runbar" "main" "bottom"; height: 100vh; }
+  .topbar { grid-area: top; }
+  #notice { grid-area: notice; }
+  #runBar { grid-area: runbar; }
+  main { grid-area: main; }
+  footer { grid-area: bottom; }
   .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
-  .start { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 640px; min-width: 0; }
+  .start { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 100%; min-width: 0; }
   .start label { display: flex; align-items: center; gap: 6px; color: var(--text-dim); }
   .start select { max-width: 220px; color: var(--text); }
   #instruction { flex: 1 1 200px; min-width: 160px; height: 30px; }
-  .limits { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+  .limits { display: flex; flex-wrap: wrap; gap: 6px; flex: 1 1 auto; }
   .limit { padding: 3px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .limit b { font-weight: 600; }
   .limit.blocked { border-color: var(--red); color: var(--red-text); }
@@ -92,9 +98,9 @@
   .drawflow .drawflow-node .input { left: -16px; }
   .drawflow .drawflow-node .output { right: -16px; }
   .drawflow .drawflow-node .output_2 { border-color: var(--red-text); }
-  .node-title { font-weight: 600; }
-  .node-line { margin-top: 2px; font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .node-status { margin-top: 4px; font-size: 11px; font-weight: 600; }
+  .node-title { font-size: 14px; font-weight: 600; }
+  .node-line { margin-top: 2px; font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .node-status { margin-top: 4px; font-size: 12px; font-weight: 600; }
   .st-pending { border-left-color: var(--border); }
   .st-running { border-left-color: var(--blue); }
   .st-running .node-status { color: var(--blue); }
@@ -110,7 +116,7 @@
   .drawflow .connection.edge-reject .main-path { stroke: var(--red-text); stroke-dasharray: 6 4; opacity: 0.55; }
   .drawflow .connection.edge-passed .main-path { stroke-width: 3.5px; opacity: 1; }
   .drawflow .connection.edge-last .main-path { stroke-width: 3px; opacity: 1; }
-  .edge-label { font-size: 11px; fill: var(--text-dim); }
+  .edge-label { font-size: 12px; fill: var(--text-dim); text-anchor: middle; }
   .edge-reject .edge-label { fill: var(--red-text); }
   .edge-pass .edge-label { fill: var(--green-text); }
 
@@ -185,7 +191,7 @@
     <section class="graph" aria-label="흐름 도식">
       <div id="drawflow"></div>
       <div class="graph-empty" id="graphEmpty">흐름을 고르면 도식이 보입니다</div>
-      <div class="legend"><span><i></i>다음</span><span><i class="pass"></i>통과</span><span><i class="reject"></i>반려(되돌림)</span></div>
+      <div class="legend"><span><i></i>다음</span><span><i class="pass"></i>통과</span><span><i class="reject"></i>반려(되돌림)</span><span>끌어서 이동 · Ctrl+휠 확대</span></div>
     </section>
     <aside class="panel side" id="side" aria-label="선택한 단계"></aside>
   </main>
@@ -291,9 +297,10 @@
     const name = AI_NAMES[ai] || ai;
     const group = ai === 'gemini' ? ' (그룹 한도)' : '';
     const rules = limitRules(ai, kind);
-    const allThresholds = rules.map((r) => r.threshold).join(', ') + '이면 차단';
+    const basis = rules.map((r) => r.threshold).join(', ');
+    const allThresholds = basis + '이면 차단';
     if (!snapshot || typeof snapshot !== 'object') {
-      return { ai, name, unknown: true, windows: [], blocked: false, reason: '', threshold: allThresholds, resetsAt: null, stale: false, updatedAt: null, text: name + ' 확인 불가' };
+      return { ai, name, unknown: true, windows: [], blocked: false, reason: '', threshold: allThresholds, basis, resetsAt: null, stale: false, updatedAt: null, text: name + ' 확인 불가' };
     }
     const windows = LIMIT_WINDOWS.map(([key, label]) => {
       const w = snapshot[key];
@@ -318,9 +325,15 @@
       blocked,
       reason: blocked ? name + ' ' + hits.map(({ rule, w }) => rule.describe(w)).join(', ') + group : '',
       threshold: blocked ? hits.map(({ rule }) => rule.threshold).join(', ') + '이면 차단' : allThresholds,
+      basis,
       resetsAt: blocked ? (hits.some(({ w }) => w.resetsAt === null) ? null : Math.max(...hits.map(({ w }) => w.resetsAt))) : null,
       stale, updatedAt, text,
     };
+  }
+
+  function limitCellText(v) {
+    const tail = v.blocked ? ' · 차단' + (v.resetsAt ? ', 리셋 ' + clock(v.resetsAt) : '') : '';
+    return v.text + tail + ' · 기준 ' + v.basis;
   }
 
   function mergeRun(state, run) {
@@ -430,6 +443,18 @@
       actions.push({ id: 'cleanup', label: '정리', via: 'cleanup', blocked: open.length > 0 ? '종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음' : null });
     }
     return actions;
+  }
+
+  // The engine creates every attempt as 'running'; only a running attempt that is no longer the step's current one
+  // (left over from a hub restart) is a call whose end nobody is watching.
+  function openAttempts(step) {
+    return ((step && step.attempts) || []).flatMap((a) => {
+      const base = { no: a.no, handles: (a.handles || []).map(describeHandle), error: a.error || '' };
+      if (a.termination === 'unconfirmed') return [{ ...base, kind: 'unconfirmed', warn: true }];
+      if (a.termination === 'running' && a.id !== step.currentAttemptId) return [{ ...base, kind: 'leftover', warn: true }];
+      if (a.termination === 'abandoned') return [{ ...base, kind: 'abandoned', warn: false }];
+      return [];
+    });
   }
 
   function runBlockedReasons(metaFlow) {
@@ -853,8 +878,7 @@
       const v = limitView(ai, limits[ai] || null, node && node.ai === ai ? node.kind : undefined, now);
       const cls = v.unknown ? ' unknown' : v.blocked ? ' blocked' : v.stale ? ' stale' : '';
       const tip = [v.blocked ? '차단: ' + v.reason : '', '기준: ' + v.threshold, v.resetsAt ? '리셋 ' + new Date(v.resetsAt).toLocaleString() : '', v.updatedAt ? '읽은 시각 ' + new Date(v.updatedAt).toLocaleString() : ''].filter(Boolean).join('\n');
-      const tail = v.blocked ? ' · 차단' + (v.resetsAt ? ', 리셋 ' + clock(v.resetsAt) : '') : '';
-      return '<span class="limit' + cls + '" title="' + esc(tip) + '">' + esc(v.text + tail) + '</span>';
+      return '<span class="limit' + cls + '" title="' + esc(tip) + '">' + esc(limitCellText(v)) + '</span>';
     }).join('');
   }
 
@@ -938,6 +962,18 @@
     });
     let timer;
     window.addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(fitGraph, 150); });
+    // Drawflow computes edge paths from the canvas size, which is 0 while the dashboard hides this iframe; the
+    // iframe keeps its size so no resize fires on reopen. Redraw whenever the canvas gets a size again.
+    let shown = $('#drawflow').clientWidth > 0;
+    new ResizeObserver(() => {
+      const visible = $('#drawflow').clientWidth > 0;
+      if (visible && !shown) {
+        state.graphKey = '';
+        state.graphFocus = '';
+        renderGraph();
+      }
+      shown = visible;
+    }).observe($('#drawflow'));
     return editor;
   }
 
@@ -956,7 +992,10 @@
     if (!ed) return;
     if (!src) { ed.clear(); state.graphKey = ''; return; }
     if (src.key === state.graphKey) { markSelected(); return; }
-    const refit = state.graphKey.split(':').slice(0, 2).join(':') !== src.key.split(':').slice(0, 2).join(':');
+    if ($('#drawflow').clientWidth === 0) return;
+    const focus = src.key.split(':').slice(0, 2).join(':') + ':' + (src.run ? src.run.current : '');
+    const refit = focus !== state.graphFocus;
+    state.graphFocus = focus;
     state.graphKey = src.key;
     ed.clear();
     drawIds = new Map();
@@ -996,8 +1035,8 @@
     const p = path.getPointAtLength(len / 2);
     const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
     t.setAttribute('class', 'edge-label');
-    t.setAttribute('x', String(p.x + 4));
-    t.setAttribute('y', String(p.y - 4));
+    t.setAttribute('x', String(p.x));
+    t.setAttribute('y', String(p.y - 8));
     t.textContent = text;
     svg.appendChild(t);
   }
@@ -1014,13 +1053,21 @@
     if (!nodes.length || !box.clientWidth) return;
     const right = Math.max(...nodes.map((n) => n.offsetLeft + n.offsetWidth)) + 60;
     const bottom = Math.max(...nodes.map((n) => n.offsetTop + n.offsetHeight)) + 170;
-    const scale = Math.max(0.4, Math.min(1, box.clientWidth / right, box.clientHeight / bottom));
+    // Below this the step text is unreadable; a wider flow is shown at this size, panned to the focused step.
+    const MIN_SCALE = 0.8;
+    const scale = Math.max(MIN_SCALE, Math.min(1, box.clientWidth / right, box.clientHeight / bottom));
+    let x = 0;
+    if (right * scale > box.clientWidth) {
+      const focus = nodes.find((n) => drawIds.get(n.id) === (state.selectedNode || defaultNode())) || nodes[0];
+      const center = (focus.offsetLeft + focus.offsetWidth / 2) * scale;
+      x = Math.round(Math.min(0, Math.max(box.clientWidth - right * scale, box.clientWidth / 2 - center)));
+    }
     editor.zoom = scale;
     editor.zoom_last_value = scale;
-    editor.canvas_x = 0;
+    editor.canvas_x = x;
     editor.canvas_y = 0;
     editor.precanvas.style.transformOrigin = '0 0';
-    editor.precanvas.style.transform = 'translate(0px, 0px) scale(' + scale + ')';
+    editor.precanvas.style.transform = 'translate(' + x + 'px, 0px) scale(' + scale + ')';
   }
 
   function defaultNode() {
@@ -1055,13 +1102,18 @@
   }
 
   function attemptsHtml(step) {
-    const open = (step.attempts || []).filter((a) => a.termination !== 'n/a' && a.termination !== 'confirmed');
+    const notes = openAttempts(step);
+    const item = (a, what) => '<li>시도 ' + a.no + ' · ' + esc(what) + (a.handles.length ? ' · ' + esc(a.handles.join(', ')) : ' · 핸들 없음')
+      + (a.error ? '<br><span class="dim">' + esc(a.error) + '</span>' : '') + '</li>';
+    const warn = notes.filter((a) => a.warn);
+    const released = notes.filter((a) => a.kind === 'abandoned');
     const parts = [];
     if (step.retryBlockedReason) parts.push('<div class="box bad"><h3>다시 시도 막힘</h3><pre>' + esc(step.retryBlockedReason) + '</pre></div>');
-    if (open.length) {
-      parts.push('<div class="box bad"><h3>종료를 확인하지 못한 호출</h3><ul class="tasks">' + open.map((a) => '<li>시도 ' + a.no + ' · ' + esc(a.termination)
-        + (a.handles && a.handles.length ? ' · ' + esc(a.handles.map(describeHandle).join(', ')) : ' · 핸들 없음') + (a.error ? '<br><span class="dim">' + esc(a.error) + '</span>' : '') + '</li>').join('') + '</ul></div>');
+    if (warn.length) {
+      parts.push('<div class="box bad"><h3>종료를 확인하지 못한 호출</h3><ul class="tasks">'
+        + warn.map((a) => item(a, a.kind === 'leftover' ? '이전 실행에서 남음' : '종료 미확인')).join('') + '</ul></div>');
     }
+    if (released.length) parts.push('<div class="box"><ul class="tasks">' + released.map((a) => item(a, '사람이 해제함')).join('') + '</ul></div>');
     return parts.join('');
   }
 

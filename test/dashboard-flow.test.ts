@@ -363,3 +363,34 @@ test('run actions: cancel while running, cleanup and release once finished', () 
   assert.deepEqual(find(actions, 'release').handles, ['Codex 턴 u1']);
   assert.match(find(actions, 'cleanup').blocked, /종료를 확인하지 못한/);
 });
+
+test('limit cells show the blocking threshold, not only in the tooltip', () => {
+  const { limitView, limitCellText } = loadHelpers(FLOW_HTML);
+  const codex = limitCellText(limitView('codex', { fiveHour: { usedPercent: 12, resetsAt: NOW + MIN }, updatedAt: NOW }, 'implement', NOW));
+  assert.match(codex, /Codex 5시간 12%\/88%/);
+  assert.match(codex, /기준 5시간 사용 80% 이상/);
+  const gemini = limitCellText(limitView('gemini', { fiveHour: { usedPercent: 90, resetsAt: NOW + MIN }, sevenDay: { usedPercent: 10, resetsAt: null }, updatedAt: NOW }, 'chat', NOW));
+  assert.match(gemini, /차단/);
+  assert.match(gemini, /기준 5시간 잔여 15% 미만, 대화 단계는 주간 잔여 30% 미만/);
+  const unknown = limitCellText(limitView('claude', null, undefined, NOW));
+  assert.match(unknown, /확인 불가/);
+  assert.match(unknown, /기준 5시간 사용 80% 이상/);
+});
+
+test('only calls nobody is watching are warned about; the current call and released ones are not', () => {
+  const { openAttempts } = loadHelpers(FLOW_HTML);
+  const at = (id: string, termination: string) => ({ ...attempt(termination, [{ kind: 'process', pid: 7, parentPid: 1, creationTime: null }]), id });
+  const notes = (attempts: any[], currentAttemptId?: string) =>
+    plain(openAttempts({ nodeId: 'chat', status: 'running', attempts, currentAttemptId, reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] }));
+  assert.deepEqual(notes([at('a1', 'running')], 'a1'), []);
+  const leftover = notes([at('a1', 'running')]);
+  assert.equal(leftover.length, 1);
+  assert.equal(leftover[0].warn, true);
+  assert.deepEqual(leftover[0].handles, ['프로세스 7']);
+  assert.equal(notes([at('a1', 'unconfirmed')], 'a2')[0].warn, true);
+  const released = notes([at('a1', 'abandoned')]);
+  assert.equal(released.length, 1);
+  assert.equal(released[0].kind, 'abandoned');
+  assert.equal(released[0].warn, false);
+  assert.deepEqual(notes([at('a1', 'confirmed'), at('a2', 'n/a')]), []);
+});
