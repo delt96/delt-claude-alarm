@@ -484,6 +484,7 @@ test('the CLI reads the brief and schema files, prints the result as JSON and ex
   assert.equal(d.calls('turn/start')[0].params.model, 'gpt-6.2-astra');
   assert.equal(d.calls('thread/start')[0].params.cwd, 'C:\\w\\proj\\sub');
   assert.equal(d.calls('thread/start')[0].params.sandbox, 'danger-full-access');
+  assert.equal('config' in d.calls('thread/start')[0].params, false);
   assert.equal(d.calls('turn/start')[0].params.input[0].text, 'Implement it');
   assert.deepEqual(JSON.parse(c.out.join('')).result, { status: 'DONE' });
   assert.ok(c.err.some((l) => l.startsWith('[codex run] turn turn-1 started')));
@@ -552,4 +553,29 @@ test('cleanup failure preserves the original turn-start error', async () => {
   } finally {
     kill?.();
   }
+});
+
+test('a flow write thread disables MCP and apps on start and resume and refuses an enabled server', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  mcpStatus(d, (name, call) => (call > 2 && name === 'obsidian' ? 'connected' : 'disabled'));
+  assert.equal((await run(d, { yolo: true, mcpOff: true })).status, 'completed');
+  assert.deepEqual(d.calls('thread/start')[0].params.config, MCP_OFF);
+  await assert.rejects(run(d, { threadId: THREAD, yolo: true, mcpOff: true }), /MCP.*obsidian/);
+  assert.deepEqual(d.calls('thread/resume')[0].params, {
+    threadId: THREAD, sandbox: 'danger-full-access', approvalPolicy: 'never', config: MCP_OFF,
+  });
+  assert.equal(d.calls('turn/start').length, 1);
+});
+
+test('abort during a pending thread start ends setup without sending turn/start', async () => {
+  const d = await startDaemon();
+  d.handle('thread/start', () => new Promise(() => {}));
+  const ac = new AbortController();
+  const running = run(d, { yolo: true, signal: ac.signal });
+  await until(() => d.calls('thread/start').length > 0);
+  ac.abort();
+  const result = await running;
+  assert.equal(result.status, 'interrupted');
+  assert.equal(result.turnEnded, true);
+  assert.equal(d.calls('turn/start').length, 0);
 });

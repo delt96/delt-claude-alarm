@@ -261,10 +261,6 @@ export class HubServer {
   }
 
   async start(): Promise<void> {
-    this.flowManager?.recover();
-    this.cleanupUploads();
-    this.startHeartbeat();
-    this.startUsageLimits();
     return new Promise((resolve, reject) => {
       const onStartupError = (err: Error) => reject(err);
       this.httpServer.once('error', onStartupError);
@@ -274,6 +270,10 @@ export class HubServer {
         this.httpServer.on('error', (err) => logger.error(`HTTP server error: ${err.message}`));
         const displayHost = hubUrlHost(this.host);
         logger.info(`Hub server listening on http://${displayHost}:${this.port}`);
+        this.flowManager?.recover();
+        this.cleanupUploads();
+        this.startHeartbeat();
+        this.startUsageLimits();
         this.startCodexAdapter();
         resolve();
       });
@@ -340,8 +340,7 @@ export class HubServer {
       this.handleLogin(req, res);
       return;
     }
-    const tokenRequired = url.pathname === '/api/shutdown' || url.pathname === '/api/flows'
-      || url.pathname.startsWith('/api/flows/');
+    const tokenRequired = url.pathname === '/api/shutdown' || isFlowRoute(url.pathname);
     if ((tokenRequired && !this.token) || !this.authorized(req, false)) {
       this.jsonResponse(res, 401, { error: 'Unauthorized' });
       return;
@@ -354,7 +353,7 @@ export class HubServer {
     // Route
     if (url.pathname === '/api/sessions' && req.method === 'GET') {
       this.jsonResponse(res, 200, { sessions: this.sessions.getAll() });
-    } else if (url.pathname === '/api/shutdown' && req.method === 'POST' && this.isFlowLocal(req)) {
+    } else if (url.pathname === '/api/shutdown' && req.method === 'POST' && this.isShutdownLocal(req)) {
       void this.handleShutdown(req, res);
     } else if (url.pathname === '/api/status' && req.method === 'GET') {
       this.jsonResponse(res, 200, {
@@ -440,6 +439,13 @@ export class HubServer {
 
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<html><body><h1>claude-alarm</h1><p>Dashboard HTML not found. Reinstall the package.</p></body></html>');
+  }
+
+  private isShutdownLocal(req: http.IncomingMessage): boolean {
+    const { localAddress, remoteAddress } = req.socket;
+    const bound = this.httpServer.address();
+    return this.isFlowLocal(req) || (!this.isLocalRequest(req) && !!bound && typeof bound !== 'string'
+      && bound.address === localAddress && localAddress === remoteAddress);
   }
 
   private isFlowLocal(req: http.IncomingMessage): boolean {
@@ -990,7 +996,7 @@ export class HubServer {
     if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     else ws.send(JSON.stringify({ type: 'usage_limits', limits: this.usageLimits } satisfies ChannelMessage));
     ws.send(JSON.stringify({ type: 'workflows_list', workflows: this.workflows.all(Date.now()) } satisfies ChannelMessage));
-    const features = [...HUB_FEATURES, ...(this.flowEnabled && isLocal ? [FLOW_FEATURE] : [])];
+    const features = [...HUB_FEATURES, ...(this.flowEnabled && isLocal && this.token ? [FLOW_FEATURE] : [])];
     ws.send(JSON.stringify({ type: 'hub_info', features } satisfies ChannelMessage));
     if (isLocal && this.token && this.flowManager) ws.send(JSON.stringify(this.flowManager.snapshot()));
 

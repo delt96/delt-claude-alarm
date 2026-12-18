@@ -10,7 +10,6 @@ import type { WorktreeOps } from './worktree.js';
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 export type PauseBody = DistributiveOmit<Pause, 'visit'>;
-export type LimitPause = Extract<PauseBody, { kind: 'limit_wait' }>;
 
 export type StepOutcome =
   | { type: 'done' }
@@ -31,11 +30,11 @@ export type AgentCall = {
   threadRef?: { ai: Ai; id: string };
   outputSchema?: object;
   keepThread: boolean;
-  // The caller settles a completed attempt itself (after its commit), so a crash before that leaves it unfinished.
-  deferOutcome?: boolean;
+  commitMessage?: string;
+  taskFix?: boolean;
 };
 
-export type CallResult = { type: 'ok'; attemptId: string; result: AgentResult } | { type: 'limit'; pause: LimitPause } | { type: 'stale' };
+export type CallResult = { type: 'ok'; attemptId: string; result: AgentResult } | { type: 'pause'; pause: PauseBody } | { type: 'stale' };
 
 export interface StepContext {
   readonly runId: string;
@@ -52,7 +51,6 @@ export interface StepContext {
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
   writeArtifact(attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[] }): ArtifactRecord | null;
   readArtifact(record: ArtifactRecord): string;
-  takeHint(taskId: string): ReviewFinding[] | undefined;
 }
 
 export const BRIEF_HEAD = {
@@ -95,6 +93,21 @@ const REVIEW_FORMAT = [
   'JSON 객체 하나로만 답한다: {"verdict":"pass"|"reject","findings":[{"severity":"critical"|"important"|"minor","title":"...","detail":"...","file":"경로 또는 null"}]}',
   '고쳐야 할 것이 있으면 verdict를 reject로 하고 findings에 적는다.',
 ].join('\n');
+const REVIEW_DIFF_LIMIT = 32_768;
+
+async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: string): Promise<string> {
+  if (diff.length <= REVIEW_DIFF_LIMIT) return diff;
+  const { stat, files } = await ctx.wt.diffSummary(ctx.worktree, from, to);
+  const range = to ? `${from} ${to}` : from;
+  return join([
+    '## 변경 통계', stat, '## 변경 파일', files,
+    '아래는 diff의 앞부분이다. worktree에서 다음 명령으로 전체 변경을 읽는다.',
+    `git diff --binary --no-ext-diff --no-textconv ${range} --`,
+    to ? '' : '추적되지 않은 파일은 git ls-files --others --exclude-standard로 확인하고, 각 파일의 전체 내용을 읽는다.',
+    `## diff 앞부분\n${diff.slice(0, REVIEW_DIFF_LIMIT)}\n… (나머지는 위 명령으로 확인)`,
+  ]);
+}
+
 const REVIEW_SHAPE_ERROR = '리뷰 응답이 {verdict, findings} 형식이 아님';
 
 const DONE: StepOutcome = { type: 'done' };
@@ -175,7 +188,7 @@ const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
 
 function notCompleted(c: CallResult): StepOutcome | null {
   if (c.type === 'stale') return STALE;
-  if (c.type === 'limit') return { type: 'pause', pause: c.pause };
+  if (c.type === 'pause') return { type: 'pause', pause: c.pause };
   if (c.result.status === 'completed') return null;
   const why = { failed: 'AI 호출 실패', interrupted: 'AI 호출이 중단됨', timedOut: 'AI 호출 시간 초과' }[c.result.status];
   return fail(c.result.error ? `${why}: ${c.result.error}` : why);
@@ -272,26 +285,39 @@ async function approveStep(ctx: StepContext): Promise<StepOutcome> {
 }
 
 // The implementation attempt of this pass; a reworked step starts a new pass, so a task id reused by a new plan is not mistaken for done work.
-function implementationOf(step: StepState, taskId: string): Attempt | undefined {
-  return step.attempts.filter((a) => a.taskId === taskId && a.checkpoint.headBefore !== undefined && a.outcome === 'completed'
-    && a.startedAt >= (step.startedAt ?? 0)).at(-1);
+function implementationAttempts(step: StepState, taskId: string): Attempt[] {
+  return step.attempts.filter((a) => a.taskId === taskId && a.checkpoint.headBefore !== undefined
+    && a.startedAt >= (step.startedAt ?? 0));
 }
 
 async function commitAttempt(ctx: StepContext, attemptId: string, message: string): Promise<StepOutcome | null> {
-  let commit: string | null;
+  const run = ctx.run();
+  const attempt = run.steps[ctx.node.id].attempts.find((a) => a.id === attemptId);
+  const base = lastCheckpoint(run) ?? run.baseCommit;
+  let commits: string[];
   try {
-    commit = await ctx.wt.commitAll(ctx.worktree, message);
+    const head = attempt?.checkpoint.headBefore && base ? await ctx.wt.headOf(ctx.worktree) : base;
+    const commit = await ctx.wt.commitAll(ctx.worktree, message);
+    // A retry can find commits created before the previous process persisted its checkpoint.
+    if (base && head !== base) {
+      commits = (await ctx.wt.commitsSince(ctx.worktree, base)).map((c) => c.hash);
+      const recorded = new Set(Object.values(run.steps).flatMap((s) => s.attempts.flatMap((a) => a.checkpoint.commits)));
+      commits = commits.filter((hash) => !recorded.has(hash));
+      if (commit && !commits.includes(commit)) commits.push(commit);
+    } else {
+      commits = commit ? [commit] : [];
+    }
   } catch (err) {
     return failAttempt(ctx, attemptId, `커밋하지 못함: ${messageOf(err)}`);
   }
-  return ctx.settle(attemptId, { outcome: 'completed', commits: commit ? [commit] : [] }) ? null : STALE;
+  return ctx.settle(attemptId, { outcome: 'completed', commits }) ? null : STALE;
 }
 
 async function fixCall(ctx: StepContext, brief: string, message: string, taskId?: string): Promise<StepOutcome | null> {
   const node = ctx.node;
   const c = await ctx.callAgent({
     ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement', brief, writes: true,
-    ...(taskId && { taskId }), threadRef: sameThread(ctx.run().steps[node.id], node), keepThread: true, deferOutcome: true,
+    ...(taskId && { taskId, taskFix: true }), threadRef: sameThread(ctx.run().steps[node.id], node), keepThread: true, commitMessage: message,
   });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -305,25 +331,19 @@ function readVerdict(result: AgentResult) {
 async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string): Promise<StepOutcome | null> {
   const reviewEach = ctx.node.implement!.reviewEach!;
   const max = reviewEach.maxRework ?? 2;
-  let pending = ctx.takeHint(task.id);
   for (;;) {
+    const rework = ctx.run().steps[ctx.node.id].taskRework[task.id];
+    const pending = rework?.pendingFix;
     if (pending) {
-      let round = 0;
-      const counted = ctx.progress((s) => {
-        const tr = (s.taskRework[task.id] ??= { count: 0, extra: 0 });
-        tr.count += 1;
-        round = tr.count;
-      });
-      if (!counted) return STALE;
-      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending)}`]), `fix: review round ${round}`, task.id);
+      const round = rework.count + (pending.charged ? 0 : 1);
+      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending.findings)}`]), `fix: review round ${round}`, task.id);
       if (fixed) return fixed;
-      pending = undefined;
     }
     let head: string;
     let diff: string;
     try {
       head = await ctx.wt.headOf(ctx.worktree);
-      diff = await ctx.wt.diffRange(ctx.worktree, headBefore, head);
+      diff = await reviewDiff(ctx, await ctx.wt.diffRange(ctx.worktree, headBefore, head, REVIEW_DIFF_LIMIT + 1), headBefore, head);
     } catch (err) {
       return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
     }
@@ -347,28 +367,33 @@ async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string):
     if (tr.count >= max + tr.extra) {
       return { type: 'pause', pause: { kind: 'review_exhausted', findings: verdict.findings, reworkCount: tr.count, maxRework: max + tr.extra, taskId: task.id } };
     }
-    pending = verdict.findings;
+    if (!ctx.progress((s) => {
+      (s.taskRework[task.id] ??= { count: 0, extra: 0 }).pendingFix = { findings: verdict.findings };
+    }, c.attemptId)) return STALE;
   }
 }
 
 async function runTask(ctx: StepContext, task: PlanTask, context: string, leftover: string): Promise<StepOutcome | null> {
   const node = ctx.node;
-  const done = implementationOf(ctx.run().steps[node.id], task.id);
-  let headBefore = done?.checkpoint.headBefore;
+  const attempts = implementationAttempts(ctx.run().steps[node.id], task.id);
+  let headBefore = attempts[0]?.checkpoint.headBefore;
   if (headBefore === undefined) {
     try {
       headBefore = await ctx.wt.headOf(ctx.worktree);
     } catch (err) {
       return fail(`worktree HEAD를 읽지 못함: ${messageOf(err)}`);
     }
+  }
+  if (!attempts.some((a) => a.outcome === 'completed')) {
+    const message = `flow: ${task.id} ${task.title}`;
     const c = await ctx.callAgent({
       ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement',
       brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task)]), writes: true,
-      taskId: task.id, headBefore, keepThread: true, deferOutcome: true,
+      taskId: task.id, headBefore, keepThread: true, commitMessage: message,
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
-    const committed = await commitAttempt(ctx, c.attemptId, `flow: ${task.id} ${task.title}`);
+    const committed = await commitAttempt(ctx, c.attemptId, message);
     if (committed) return committed;
   }
   if (node.implement?.reviewEach) {
@@ -414,6 +439,14 @@ function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]):
 
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
+  const initial = ctx.run().steps[node.id];
+  const pending = initial.attempts.find((a) => a.pendingCommit);
+  if (pending) {
+    if (pending.termination !== 'confirmed') return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
+    if (!ctx.progress((s) => { s.currentAttemptId = pending.id; })) return STALE;
+    const committed = await commitAttempt(ctx, pending.id, pending.pendingCommit!);
+    if (committed) return committed;
+  }
   let before = ctx.fresh ? undefined : ctx.run().steps[node.id].repoSnapshot;
   if (before === undefined) {
     let taken: string;
@@ -436,8 +469,12 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
 
   if (notes.length > 0 && tasks.every((t) => run.steps[node.id].tasksDone.includes(t.id))) {
     // Everything was built already: a rejection comes back as one fix on top of the committed work, never a reset.
-    const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, context, leftover]), fixMessage(run, node.id, notes));
-    if (fixed) return fixed;
+    const fixedThisPass = run.steps[node.id].attempts.some((a) => a.taskId === undefined
+      && a.outcome === 'completed' && a.startedAt >= (run.steps[node.id].startedAt ?? 0));
+    if (!fixedThisPass) {
+      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, context, leftover]), fixMessage(run, node.id, notes));
+      if (fixed) return fixed;
+    }
   } else {
     for (const task of tasks) {
       if (ctx.run().steps[node.id].tasksDone.includes(task.id)) continue;
@@ -466,7 +503,7 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   let diff: string;
   let commits: Array<{ hash: string; subject: string }>;
   try {
-    diff = await ctx.wt.diffSince(ctx.worktree, ctx.baseCommit);
+    diff = await reviewDiff(ctx, await ctx.wt.diffSince(ctx.worktree, ctx.baseCommit, REVIEW_DIFF_LIMIT + 1), ctx.baseCommit);
     commits = await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit);
   } catch (err) {
     return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);

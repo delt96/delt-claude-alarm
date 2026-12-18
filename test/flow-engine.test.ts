@@ -502,7 +502,7 @@ test('(n) recover() blocks retry while index.lock remains and notes a moved HEAD
   fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${gitDir}\n`);
   fs.writeFileSync(path.join(gitDir, 'index.lock'), '');
   seedRun(path.join(root, 'runs'), await seededRun('r1', 'design-then-implement', {
-    worktree: wt, baseCommit: 'base0', current: 'implement',
+    worktree: wt, baseCommit: 'base0', current: 'implement', repoKey: repoKeyOf(path.join(root, 'repo')),
     steps: {
       chat: emptyStep('chat', { status: 'done' }),
       implement: emptyStep('implement', {
@@ -635,7 +635,7 @@ test('(m) a cancel during an agent call is not undone when the call ends', async
 test('(n) recover() marks a run that was creating its worktree and a run between steps; the first can only be aborted and cleaned', async (t) => {
   const root = seededRoot();
   const runs = path.join(root, 'runs');
-  seedRun(runs, await seededRun('creating', 'design-then-implement', {}));
+  seedRun(runs, await seededRun('creating', 'design-then-implement', { repoKey: repoKeyOf(path.join(root, 'repo')) }));
   seedRun(runs, await seededRun('between', 'design-then-implement', {
     worktree: path.join(root, 'wt'), baseCommit: 'base0', current: 'implement',
     steps: { chat: emptyStep('chat', { status: 'done' }), implement: emptyStep('implement'), review: emptyStep('review'), report: emptyStep('report') },
@@ -665,7 +665,7 @@ test('(n) a run waiting in chat when the hub died accepts chatSend after a resta
   const root = seededRoot();
   seedRun(path.join(root, 'runs'), {
     ...(await seededRun('waiting', 'design-then-implement', {
-      worktree: path.join(root, 'wt'), baseCommit: 'base0', status: 'awaiting', pauseSeq: 1,
+      worktree: path.join(root, 'wt'), baseCommit: 'base0', status: 'awaiting', pauseSeq: 1, repoKey: repoKeyOf(path.join(root, 'repo')),
       steps: {
         chat: emptyStep('chat', { status: 'awaiting', pause: { visit: 1, kind: 'chat' }, startedAt: 1 }),
         implement: emptyStep('implement'), review: emptyStep('review'), report: emptyStep('report'),
@@ -943,24 +943,126 @@ test('(s) a missing repository path or a folder that is not a git repository is 
   const missing = setup(t, { repoPath: path.join(os.tmpdir(), 'flow-no-such-repo-xyz') });
   await rejectsWith(missing.start(), 'bad_request', /저장소 경로 없음: repo/);
 
-  const fx = setup(t, { realCreate: true });
+  const fx = setup(t, { realRepositoryKey: true });
   try {
     execFileSync('git', ['rev-parse', '--git-dir'], { cwd: fx.repo, stdio: 'pipe' });
     t.skip('the temp folder is inside a git repository');
     return;
   } catch {}
   await rejectsWith(fx.start(), 'bad_request', /git 저장소가 아님: repo/);
-  const [closed] = fx.store.list();
-  assert.equal(closed.status, 'aborted');
-  assert.ok(closed.finishedAt);
+  assert.deepEqual(fx.store.list(), []);
 });
 
-test('(s) a documents folder that does not exist fails the step with the folder id', async (t) => {
-  const fx = setup(t, { docDirPath: path.join(os.tmpdir(), 'flow-no-such-docs-xyz') });
+test('(s) a missing documents folder prevents start with the folder id in the reason', async (t) => {
+  const docs = path.join(os.tmpdir(), 'flow-no-such-docs-xyz');
+  const fx = setup(t, { docDirPath: docs });
+  await rejectsWith(fx.start(), 'bad_request', /문서 폴더 경로 없음: docs/);
+  assert.equal(fs.existsSync(docs), false);
+});
+
+test('cancel during worktree creation holds the repository and cleanup until creation settles', async (t) => {
+  const fx = setup(t);
+  const gate = deferred<void>();
+  fx.wt.createGate = gate.promise;
+  const starting = fx.start({ priorArtifact: 'must never be written' });
+  try {
+    const [run] = fx.store.list();
+    await fx.engine.cancel(run.id);
+    await rejectsWith(fx.start(), 'conflict', /같은 저장소/);
+    await rejectsWith(fx.engine.cleanup(run.id), 'conflict', /worktree 생성 중/);
+    gate.resolve();
+    const cancelled = await starting;
+    assert.equal(cancelled.status, 'cancelled');
+    assert.ok(cancelled.worktree && cancelled.branch);
+    assert.deepEqual(fs.readdirSync(fx.docs), []);
+    await fx.engine.cleanup(run.id);
+    assert.deepEqual(fx.wt.removed, [run.id]);
+    assert.ok(await fx.start());
+  } finally {
+    gate.resolve();
+  }
+});
+
+test('an unconfirmed completed implementation waits to commit and resumes without a duplicate call', async (t) => {
+  const fx = setup(t);
+  let implementations = 0;
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement' || implementations++ !== 0) return undefined;
+    req.onHandle({ kind: 'process', pid: 123, parentPid: 0, creationTime: null });
+    return { terminationConfirmed: false };
+  };
+  const { id } = await fx.start({ defId: 'sdd', startKind: 'write' });
+  await fx.approve(id);
+  const paused = await fx.pauseOf(id, 'failure');
+  assert.match(fx.pause(id).kind === 'failure' ? JSON.stringify(fx.pause(id)) : '', /종료를 확인하지 못함/);
+  assert.deepEqual(fx.wt.commits, []);
+  assert.deepEqual(fx.agent.roles(), ['plan', 'implement']);
+  await fx.engine.resolve(id, paused.current!, 'recheck');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.equal(fx.agent.roles().filter((r) => r === 'implement').length, 2);
+  assert.deepEqual(fx.wt.commits.map((c) => c.subject.match(/T\d/)?.[0]), ['T1', 'T2']);
+});
+
+test('a withdrawn reviewer or retry combination is checked immediately before dispatch', async (t) => {
+  for (const retry of [false, true]) {
+    const def = linearDef('policy-change', [
+      { id: 'implement', kind: 'implement', ai: 'codex', onFail: { mode: 'retry', times: 2 },
+        implement: { mode: 'sequential', ...(retry ? {} : { reviewEach: { ai: 'claude' } }) } },
+      { id: 'report', kind: 'report' },
+    ]);
+    const fx = setup(t, { defs: [def] });
+    const held = deferred<Partial<AgentResult>>();
+    fx.agent.script = () => held.promise;
+    const { id } = await fx.start({ defId: def.id });
+    await fx.waitFor(() => fx.agent.calls.length === 1);
+    fx.policyBox.current = new FlowPolicy({
+      combos: COMBOS.filter((c) => c.ai !== (retry ? 'codex' : 'claude')).map((c) => ({ ...c })),
+      repos: [{ id: 'repo', path: fx.repo }], docDirs: [{ id: 'docs', path: fx.docs }],
+    });
+    held.resolve(retry ? FAIL('retry me') : {});
+    await fx.pauseOf(id, 'failure');
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'failure' && pause.permission && /허용 목록에 없는 조합/.test(pause.error));
+    assert.deepEqual(fx.agent.roles(), ['implement']);
+    await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /권한/);
+  }
+});
+
+test('reassigned repo and docs ids refuse resume and cleanup uses the recorded repository', async (t) => {
+  const fx = setup(t);
   const { id } = await fx.start();
-  await fx.confirmChat(id);
-  await fx.pauseOf(id, 'failure');
+  await fx.pauseOf(id, 'chat');
+  const other = fs.mkdtempSync(path.join(path.dirname(fx.repo), 'other-'));
+  fx.policyBox.current = new FlowPolicy({
+    combos: COMBOS.map((c) => ({ ...c })),
+    repos: [{ id: 'repo', path: other }], docDirs: [{ id: 'docs', path: other }],
+  });
+  await fx.engine.chatSend(id, 'chat', 'should never be sent');
   const pause = fx.pause(id);
-  assert.ok(pause.kind === 'failure' && /문서 폴더 docs/.test(pause.error), JSON.stringify(pause));
-  assert.equal(fs.existsSync(path.join(os.tmpdir(), 'flow-no-such-docs-xyz')), false);
+  assert.ok(pause.kind === 'failure' && pause.permission);
+  assert.match(pause.error, /저장소 경로가 바뀌었거나 없음/);
+  assert.match(pause.error, /문서 폴더 경로가 바뀌었거나 없음/);
+  assert.deepEqual(fx.agent.calls, []);
+  await fx.engine.cancel(id);
+  await fx.engine.cleanup(id);
+  assert.deepEqual(fx.wt.removedFrom, [fs.realpathSync.native(fx.repo)]);
+});
+
+test('the git common directory reserves a checkout, its subfolder and its linked worktree together', async (t) => {
+  const root = seededRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  const sub = path.join(repo, 'sub');
+  const linked = path.join(root, 'linked');
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+  git('init', '-q');
+  git('-c', 'user.name=Flow Test', '-c', 'user.email=flow@example.invalid', 'commit', '--allow-empty', '-qm', 'initial');
+  fs.mkdirSync(sub);
+  git('worktree', 'add', '--detach', linked);
+  const fx = setup(t, { root, realRepositoryKey: true, extraRepos: [{ id: 'sub', path: sub }, { id: 'linked', path: linked }] });
+  const { id } = await fx.start();
+  await rejectsWith(fx.start({ repoId: 'sub' }), 'conflict');
+  await rejectsWith(fx.start({ repoId: 'linked' }), 'conflict');
+  await fx.engine.cancel(id);
+  assert.ok(await fx.start({ repoId: 'linked' }));
 });

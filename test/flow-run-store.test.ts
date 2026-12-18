@@ -237,17 +237,21 @@ for (const finished of ['done', 'skipped'] as const) {
     const run = store.get('next')!;
     assert.equal(run.status, 'aborted');
     assert.deepEqual(run.steps.design, step('design', finished, { attempts: [doneAttempt], endedAt: 2 }));
+    assert.equal(run.current, 'build');
     assert.deepEqual(run.steps.build, step('build', 'aborted', { pause: { visit: 4, kind: 'recovery', reason: '단계 사이에서 중단' } }));
     assert.equal(run.pauseSeq, 4);
     assert.deepEqual(readFile(dir, 'next'), run);
   });
 }
 
-test('markInterrupted pauses a done current step when no main-path node follows it', (t) => {
+test('markInterrupted closes the run after the last main-path step finished', (t) => {
   const store = new RunStore(runsDir(t));
   store.create(makeRun('last', { current: 'build', steps: { design: step('design', 'done'), build: step('build', 'done') } }));
   store.markInterrupted();
   const run = store.get('last')!;
-  assert.equal(run.status, 'aborted');
-  assert.equal(run.steps.build.pause?.kind, 'recovery');
+  assert.equal(run.status, 'done');
+  assert.equal(run.current, null);
+  assert.equal(run.steps.build.status, 'done');
+  assert.equal(run.steps.build.pause, undefined);
+  assert.ok(run.finishedAt);
 });

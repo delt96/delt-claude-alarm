@@ -86,7 +86,7 @@ async function cliStop(t: TestContext) {
   const killed: number[] = [];
   const messages: string[] = [];
   const deps = {
-    pidFile, hub: HUB, env: {},
+    pidFile, hub: HUB, env: {}, isAlive: () => true,
     kill: (pid: number) => { killed.push(pid); },
     out: (message: string) => { messages.push(message); },
     err: (message: string) => { messages.push(message); },
@@ -144,7 +144,7 @@ for (const denial of [
         assert.equal(code, 1);
         assert.deepEqual(killed, []);
         assert.equal(fs.readFileSync(deps.pidFile, 'utf8'), '42');
-        assert.equal(messages.at(-1), `허브를 확인할 수 없어 끝내지 않았다: PID 42, 포트 ${PORT}`);
+        assert.equal(messages.at(-1), `Unable to verify the hub. No process was stopped (PID: 42, port: ${PORT}).`);
       }
     }
   });
@@ -161,7 +161,7 @@ test('fallback refuses a missing or different port owner and leaves the PID file
     assert.equal(code, 1);
     assert.deepEqual(killed, []);
     assert.equal(fs.readFileSync(deps.pidFile, 'utf8'), '42');
-    assert.equal(messages.at(-1), `허브를 확인할 수 없어 끝내지 않았다: PID 42, 포트 ${PORT}`);
+    assert.equal(messages.at(-1), `Unable to verify the hub. No process was stopped (PID: 42, port: ${PORT}).`);
   }
 });
 
@@ -179,4 +179,18 @@ test('fallback signals only the PID that owns the port and preserves a replaceme
   assert.equal(code, 0);
   assert.deepEqual(killed, [42]);
   assert.equal(fs.readFileSync(deps.pidFile, 'utf8'), '43');
+});
+
+test('a PID that has no process is removed without contacting the hub', async (t) => {
+  const { hubStop, deps, killed, messages } = await cliStop(t);
+  const code = await hubStop({
+    ...deps,
+    isAlive: () => false,
+    fetch: async () => { assert.fail('unexpected hub request'); },
+    ownerPid: async () => { assert.fail('unexpected owner lookup'); },
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(messages, ['Hub process not found']);
+  assert.deepEqual(killed, []);
+  assert.equal(fs.existsSync(deps.pidFile), false);
 });

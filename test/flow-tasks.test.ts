@@ -167,3 +167,10 @@ test('uses the entire input as a single fallback task', () => {
   assert.equal(tasks[0].body, text);
   assert.equal(tasks[0].done, '');
 });
+
+test('an unclosed fence reports its opening line before it can hide later tasks', () => {
+  const plan = ['### T1: First', '완료 조건: done', '~~~ts', '### T2: Second', '완료 조건: done'].join('\n');
+  const parsed = parsePlanTasks(plan);
+  assert.equal(parsed.ok, false);
+  if (!parsed.ok) assert.deepEqual(parsed.errors.map((e) => e.line), [3]);
+});

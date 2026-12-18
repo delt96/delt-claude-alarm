@@ -287,3 +287,7 @@ test('FlowError carries a code and message as an Error', () => {
   assert.equal(error.code, 'conflict');
   assert.equal(error.message, 'The flow is already running.');
 });
+
+test('definition rejects node ids that differ only in case', () => {
+  expectError(definition([step('Design', 'chat'), step('design', 'report')]), 'duplicate_id');
+});

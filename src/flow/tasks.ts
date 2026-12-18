@@ -50,7 +50,7 @@ export function parsePlanTasks(markdown: string):
   const errors: Array<{ line: number; message: string }> = [];
   const ids = new Set<string>();
   let current: PendingTask | undefined;
-  let codeFence: Fence | undefined;
+  let codeFence: (Fence & { line: number }) | undefined;
 
   function finishTask(task: PendingTask): void {
     if (!task.completion) {
@@ -71,7 +71,7 @@ export function parsePlanTasks(markdown: string):
     if (codeFence) {
       if (fence && closesFence(codeFence, fence)) codeFence = undefined;
     } else if (fence) {
-      codeFence = fence;
+      codeFence = { ...fence, line };
     } else {
       const heading = /^###\s+/.exec(content);
       const headingText = heading ? content.slice(heading[0].length) : '';
@@ -111,6 +111,7 @@ export function parsePlanTasks(markdown: string):
     }
   }
 
+  if (codeFence) errors.push({ line: codeFence.line, message: '코드 블록이 닫히지 않았습니다.' });
   if (current) finishTask(current);
   if (errors.length > 0) return { ok: false, errors };
   if (tasks.length === 0) return { ok: false, errors: [{ line: 1, message: '계획에 작업이 없습니다.' }] };

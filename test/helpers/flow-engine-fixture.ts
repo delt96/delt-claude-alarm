@@ -104,6 +104,8 @@ export class FakeWorktree {
   createError: Error | null = null;
   nothingToCommit = false;
   removed: string[] = [];
+  removedFrom: string[] = [];
+  diffRange = async (_wt: string, from: string, to: string) => `DIFF ${from}..${to}`;
   created: string[] = [];
   private n = 0;
 
@@ -111,6 +113,10 @@ export class FakeWorktree {
 
   ops(): Partial<WorktreeOps> {
     return {
+      repositoryKey: (repo) => {
+        const real = fs.realpathSync.native(repo);
+        return process.platform === 'win32' ? real.toLowerCase() : real;
+      },
       createRunWorktree: async (_repo, runId) => {
         if (this.createGate) await this.createGate;
         if (this.createError) throw this.createError;
@@ -129,11 +135,12 @@ export class FakeWorktree {
         this.dirty = false;
         return this.head;
       },
-      diffRange: async (_wt, from, to) => `DIFF ${from}..${to}`,
+      diffRange: (...args) => this.diffRange(...args),
+      diffSummary: async () => ({ stat: "git stat", files: "file-one.txt\nfile-two.txt" }),
       diffSince: async (_wt, base) => `${base === this.head ? '' : `DIFF ${base}..${this.head}`}${this.dirty ? '\nUNCOMMITTED' : ''}`,
       commitsSince: async () => this.commits.map((c) => ({ ...c })),
       diffStatSince: async () => ` ${this.commits.length} files changed`,
-      removeRunWorktree: async (_repo, runId) => { this.removed.push(runId); },
+      removeRunWorktree: async (repo, runId) => { this.removedFrom.push(repo); this.removed.push(runId); },
     };
   }
 }
@@ -153,6 +160,7 @@ export type SetupOptions = {
   runsDir?: string;
   root?: string;
   realCreate?: boolean;
+  realRepositoryKey?: boolean;
   clock?: { value: number };
 };
 
@@ -180,6 +188,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   const wt = new FakeWorktree(root);
   const ops = wt.ops();
   if (opts.realCreate) delete ops.createRunWorktree;
+  if (opts.realRepositoryKey) delete ops.repositoryKey;
   const limitCalls: Array<[Ai, string]> = [];
   const limitValues: Partial<Record<Ai, AgentLimits | null>> = {};
   // Shared by a restarted engine so times keep increasing across the restart, as Date.now() does.

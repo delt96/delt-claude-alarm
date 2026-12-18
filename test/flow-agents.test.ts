@@ -192,6 +192,7 @@ async function withDaemon(setup: (d: FakeDaemon) => void, body: (d: FakeDaemon) 
   const d = new FakeDaemon();
   await d.start();
   d.handle('thread/start', () => ({ thread: { id: 'th-lost' } }));
+  d.handle('mcpServerStatus/list', () => ({ data: [], nextCursor: null }));
   setup(d);
   try {
     await body(d);

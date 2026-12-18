@@ -50,6 +50,7 @@ export type Attempt = {
   handles: AgentHandle[];
   // abandoned: a person released the reservation without the end being confirmed.
   termination: 'n/a' | 'running' | 'confirmed' | 'unconfirmed' | 'abandoned';
+  pendingCommit?: string;
   checkpoint: { headBefore?: string; commits: string[]; artifactIds: string[] };
   limitBefore?: LimitSnapshot;
   limitAfter?: LimitSnapshot;
@@ -85,7 +86,7 @@ export type StepState = {
   currentAttemptId?: string;
   reworkCount: number;
   reworkExtra: number;
-  taskRework: Record<string, { count: number; extra: number }>;
+  taskRework: Record<string, { count: number; extra: number; pendingFix?: { findings: ReviewFinding[]; charged?: boolean } }>;
   tasksDone: string[];
   threadRef?: { ai: Ai; id: string };
   pause?: Pause;
@@ -109,7 +110,9 @@ export type FlowRun = {
   instruction: string;
   repoId: string;
   repoKey: string;
+  repoPath?: string;
   docDirId: string;
+  docDirPath?: string;
   baseCommit?: string;
   worktree?: string;
   branch?: string;

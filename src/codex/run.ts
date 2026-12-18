@@ -13,6 +13,7 @@ export interface CodexRunOptions {
   outputSchema?: unknown;
   yolo?: boolean;
   readOnly?: boolean;
+  mcpOff?: boolean;
   effort?: string;
   model?: string;
   approvalTimeoutMs?: number;
@@ -43,7 +44,7 @@ export interface CodexRunResult {
   approvals: ApprovalRecord[];
   durationMs: number;
   codex: { userAgent: string | null };
-  // True only once this turn's turn/completed arrived; otherwise the turn may still run inside the daemon.
+  // True when no turn started or turn/completed arrived.
   turnEnded: boolean;
 }
 
@@ -137,10 +138,25 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
   const progress = opts.progress ?? (() => {});
   const approvalTimeoutMs = opts.approvalTimeoutMs ?? 10 * MINUTE;
   const started = Date.now();
-  const conn = await connectProxy(opts.command ?? 'codex', opts.spawnFn ?? defaultSpawn);
+  const interrupted = (): CodexRunResult => ({
+    threadId: opts.threadId ?? '', turnId: '', status: 'interrupted', error: null, result: null,
+    finalText: null, approvals: [], durationMs: Date.now() - started, codex: { userAgent: null }, turnEnded: true,
+  });
+  if (opts.signal?.aborted) return interrupted();
+  const conn = await connectProxy(opts.command ?? 'codex', opts.spawnFn ?? defaultSpawn, undefined, undefined, opts.signal)
+    .catch((err) => {
+      if (!opts.signal?.aborted) throw err;
+      return null;
+    });
+  if (!conn) return interrupted();
   const rpc = new RpcClient(conn.ws);
   const timers = new Set<ReturnType<typeof setTimeout>>();
+  const mcpOff = opts.readOnly || opts.mcpOff;
+  const abortSetup = () => conn.ws.terminate();
+  let turnSent = false;
+  opts.signal?.addEventListener('abort', abortSetup, { once: true });
   try {
+    if (opts.signal?.aborted) return interrupted();
     const init = await rpc.request<{ userAgent?: string }>('initialize', {
       clientInfo: { name: 'claude-alarm-run', version: CHANNEL_SERVER_VERSION },
     });
@@ -151,11 +167,11 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       : opts.yolo
         ? { sandbox: 'danger-full-access', approvalPolicy: 'never' }
         : null;
-    const config = opts.readOnly ? { config: await mcpOffConfig(rpc) } : {};
+    const config = mcpOff ? { config: await mcpOffConfig(rpc) } : {};
     let threadId: string;
     if (opts.threadId) {
       // Without --yolo or readOnly the thread keeps its own settings: resume fields override them.
-      await rpc.request('thread/resume', access ? { threadId: opts.threadId, ...access, ...config } : { threadId: opts.threadId });
+      await rpc.request('thread/resume', { threadId: opts.threadId, ...access, ...config });
       threadId = opts.threadId;
     } else {
       const res = await rpc.request<{ thread: { id: string } }>('thread/start', {
@@ -170,10 +186,10 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       }
     }
     progress(`thread ${threadId}`);
-    if (opts.readOnly) {
+    if (mcpOff) {
       // A thread the daemon already holds keeps the config it was loaded with, so the thread itself is checked.
       const on = await mcpLeftOn(rpc, threadId);
-      if (on.length) throw new Error(`MCP servers stay on for this read-only thread: ${on.join(', ')}`);
+      if (on.length) throw new Error(`MCP servers stay on for this thread: ${on.join(', ')}`);
     }
 
     const messages = new Map<string, AgentMessage[]>();
@@ -248,6 +264,9 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     // Codex validates the value against the efforts the model advertises, so it is not checked here.
     if (opts.effort !== undefined) turnStart.effort = opts.effort;
     if (opts.model !== undefined) turnStart.model = opts.model;
+    if (opts.signal?.aborted) return interrupted();
+    opts.signal?.removeEventListener('abort', abortSetup);
+    turnSent = true;
     let turn: { id: string };
     try {
       ({ turn } = await rpc.request<{ turn: { id: string } }>('turn/start', turnStart));
@@ -312,7 +331,7 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       error = ended?.error?.message ?? 'the turn failed';
     } else if (ended?.status === 'interrupted') status = 'interrupted';
     else status = 'completed';
-    if (opts.readOnly && status === 'completed') {
+    if (mcpOff && status === 'completed') {
       let on: string[];
       try {
         on = await mcpLeftOn(rpc, threadId);
@@ -321,7 +340,7 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       }
       if (on.length) {
         status = 'failed';
-        error = `MCP servers were on for this read-only turn: ${on.join(', ')}`;
+        error = `MCP servers were on for this turn: ${on.join(', ')}`;
       }
     }
 
@@ -349,7 +368,11 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       codex: { userAgent: init.userAgent ?? null },
       turnEnded: ended !== null,
     };
+  } catch (err) {
+    if (!turnSent && opts.signal?.aborted) return interrupted();
+    throw err;
   } finally {
+    opts.signal?.removeEventListener('abort', abortSetup);
     for (const t of timers) clearTimeout(t);
     try {
       await closeWithinLimit(() => conn.close());

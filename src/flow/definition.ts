@@ -143,9 +143,11 @@ export function validateDefinition(
   };
 
   const ids = new Set<string>();
+  const fileIds = new Set<string>();
   for (const { id } of def.nodes) {
     if (!isSafeId(id)) addError('bad_value', 'Invalid node id.', id);
-    if (ids.has(id)) addError('duplicate_id', `Duplicate node id ${id}.`, id);
+    else if (fileIds.has(id.toLowerCase())) addError('duplicate_id', `Duplicate node id (ignoring case): ${id}.`, id);
+    else fileIds.add(id.toLowerCase());
     ids.add(id);
   }
   for (const { from, to } of def.edges) {

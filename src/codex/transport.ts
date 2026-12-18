@@ -272,7 +272,9 @@ export function connectProxy(
   spawnFn: SpawnFn = defaultSpawn,
   timeoutMs = HANDSHAKE_TIMEOUT_MS,
   killTreeFn: KillTreeFn = killTree,
+  signal?: AbortSignal,
 ): Promise<ProxyConnection> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
   const child = spawnFn(command, ['app-server', 'proxy']);
   void killTreeFn.track?.(child);
   child.stdin?.on('error', () => {});
@@ -310,8 +312,12 @@ export function connectProxy(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       void close().then(() => reject(err), () => reject(err));
     };
+    const abort = () => fail(signal!.reason);
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
     child.on('error', fail);
     child.once('exit', (code) => fail(new Error(`codex proxy exited (code ${code})`)));
     ws.on('error', fail);
@@ -319,6 +325,7 @@ export function connectProxy(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       child.on('error', (err) => logger.warn(`codex proxy error: ${err.message}`));
       ws.on('error', (err) => logger.warn(`codex daemon socket error: ${err.message}`));
       // The snapshot taken at spawn can predate the proxy that codex.cmd starts, so record the tree again now that it answers.

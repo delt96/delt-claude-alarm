@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
+import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import WebSocket from 'ws';
 import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
+import { RunStore } from '../src/flow/run-store.js';
 import { PRESETS } from '../src/flow/presets.js';
 import type { StartInput } from '../src/flow/engine.js';
 import type { FlowRun } from '../src/flow/types.js';
@@ -430,7 +433,7 @@ test('release accepts visit zero for a run cancelled during its first attempt', 
   assert.equal(next.repoId, run.repoId);
 });
 
-test('cleanup answers 409 while the worktree folder is in use and finishes on a later cleanup; other failures stay 500', {
+test('cleanup answers 409 while the worktree folder is in use and finishes on a later cleanup', {
   skip: process.platform !== 'win32' && 'only Windows refuses to delete a process working directory',
 }, async (t) => {
   const fx = fixture(t, { clone: true });
@@ -444,18 +447,6 @@ test('cleanup answers 409 while the worktree folder is in use and finishes on a 
   const repo = path.join(fx.dir, 'repo');
   const hasBranch = () => git(repo, 'branch', '--list', branch).trim() === branch;
   const url = `${RUNS}/${run.id}/cleanup`;
-  let mtime = Date.now();
-  const saveNewer = (flow: FlowConfigInput) => {
-    fx.save(flow);
-    mtime += 5000;
-    fs.utimesSync(CONFIG_FILE, new Date(mtime), new Date(mtime));
-  };
-
-  saveNewer({ ...fx.flow, repos: [{ id: 'repo', path: path.join(fx.dir, 'moved-away') }] });
-  const unrelated = await post(url);
-  assert.equal(unrelated.status, 500);
-  assert.deepEqual(await unrelated.json(), { error: 'Internal server error' });
-  saveNewer(fx.flow);
 
   const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: worktree, stdio: 'ignore', windowsHide: true });
   try {
@@ -480,4 +471,89 @@ test('cleanup answers 409 while the worktree folder is in use and finishes on a 
   assert.deepEqual([cleaned.worktree, cleaned.branch], [undefined, undefined]);
   assert.equal(fs.existsSync(worktree), false);
   assert.equal(hasBranch(), false);
+});
+
+test('a hub that cannot bind leaves a live run file and its handles alone, including when stopped', async (t) => {
+  const fx = fixture(t);
+  const run = seedInterrupted(fx.dir);
+  const file = path.join(fx.dir, 'runs', `${run.id}.json`);
+  const bytes = fs.readFileSync(file);
+  const listener = http.createServer();
+  await new Promise<void>((resolve, reject) => listener.once('error', reject).listen(PORT, '::1', resolve));
+  t.after(() => new Promise<void>((resolve) => listener.close(() => resolve())));
+  let ends = 0;
+  const hub = new HubServer({
+    hub: { host: '::1', port: PORT, token: TOKEN }, flow: fx.flow, notifications: { desktop: false, sound: false },
+  }, { flow: { dir: fx.dir, termination: {
+    confirmEnded: async () => 'running',
+    endHandle: async () => { ends++; },
+  } }, readGeminiLimits: async () => null });
+  t.after(() => fs.rmSync(fx.dir, { recursive: true, force: true }));
+  await assert.rejects(hub.start(), { code: 'EADDRINUSE' });
+  await hub.stop();
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.equal(ends, 0);
+});
+
+test('a malformed run is reported and does not block recovery or later writes', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const run = seedInterrupted(fx.dir);
+  fs.writeFileSync(path.join(fx.dir, 'runs', 'broken.json'), JSON.stringify({ ...run, id: 'broken', steps: undefined }));
+  await fx.start();
+  assert.equal((await detail(run.id)).status, 'aborted');
+  assert.ok((await (await get(META)).json()).problems.some((p: string) => p.includes('broken.json')));
+  assert.ok((await startRun()).id);
+});
+
+test('a failed recovery reports the error and exits the temporary write gate', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const run = seedInterrupted(fx.dir);
+  const repo = fx.flow.repos![0].path;
+  const repoKey = git(repo, 'rev-parse', '--absolute-git-dir').trim();
+  seedRun(path.join(fx.dir, 'runs'), { ...run, repoPath: repo, repoKey: process.platform === 'win32' ? repoKey.toLowerCase().replaceAll('/', path.sep) : repoKey });
+  const recovery = t.mock.method(RunStore.prototype, 'markInterrupted', () => { throw new Error('test recovery failure'); });
+  try {
+    await fx.start();
+    assert.ok((await (await get(META)).json()).problems.some((p: string) => p.includes('test recovery failure')));
+    const denied = await post(RUNS, INPUT);
+    assert.equal(denied.status, 409);
+    assert.match((await denied.json()).error, /같은 저장소/);
+    assert.equal((await post(RUNS, { ...INPUT, repoId: 'missing' })).status, 400);
+  } finally {
+    recovery.mock.restore();
+  }
+});
+
+test('flow assets and feature advertising require a hub token', async (t) => {
+  const fx = fixture(t);
+  const hub = new HubServer({ hub: { host: '::1', port: PORT }, flow: fx.flow, notifications: { desktop: false, sound: false } },
+    { flow: { dir: fx.dir }, readGeminiLimits: async () => null });
+  t.after(async () => {
+    await hub.stop();
+    fs.rmSync(fx.dir, { recursive: true, force: true });
+  });
+  await hub.start();
+  assert.equal((await get('/flow', {})).status, 401);
+  assert.equal((await get('/flow/vendor/drawflow/drawflow.min.js', {})).status, 401);
+  const dash = await socket(t, {});
+  const info = await until(() => dash.inbox.find((m) => m.type === 'hub_info'), Boolean);
+  assert.equal(info.features.includes('flow'), false);
+});
+
+test('an authenticated request to the same machine on its bound interface can shut down gracefully', async (t) => {
+  const host = Object.values(os.networkInterfaces()).flat().find((entry) =>
+    entry && !entry.internal && isIP(entry.address) === 4)?.address;
+  if (!host) return t.skip('no non-loopback IPv4 interface');
+  let shutdown = false;
+  const hub = new HubServer({ hub: { host, port: PORT, token: TOKEN }, notifications: { desktop: false, sound: false } },
+    { onShutdown: () => { shutdown = true; }, readGeminiLimits: async () => null });
+  t.after(() => hub.stop());
+  await hub.start();
+  const url = `http://${host}:${PORT}/api/shutdown`;
+  const request = (headers: Record<string, string>) => fetch(url, {
+    method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json', ...headers },
+  });
+  assert.equal((await request({})).status, 401);
+  assert.equal((await request(AUTH)).status, 200);
+  await until(() => shutdown, Boolean);
 });

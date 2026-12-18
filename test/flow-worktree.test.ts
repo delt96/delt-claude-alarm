@@ -263,3 +263,39 @@ for (const partial of ['folder only', 'branch only', 'neither', 'registration wi
     assert.doesNotMatch(git(repo, 'worktree', 'list', '--porcelain'), /branch refs\/heads\/flow\//);
   });
 }
+
+test('cleanup yields to a timer while walking worktree files', async (t) => {
+  const { repo, runId, worktree } = fixture(t);
+  await createRunWorktree(repo, runId);
+  const folder = path.join(worktree, 'many-files');
+  fs.mkdirSync(folder);
+  for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(folder, String(i)), '');
+  const lstat = fs.promises.lstat.bind(fs.promises);
+  let timerStarted = false;
+  let timerFiredDuringWalk = false;
+  t.mock.method(fs.promises, 'lstat', (target: string) => {
+    if (!timerStarted && target.startsWith(folder + path.sep)) {
+      timerStarted = true;
+      setTimeout(() => { timerFiredDuringWalk = fs.existsSync(folder); }, 1);
+    }
+    return lstat(target);
+  });
+  await removeRunWorktree(repo, runId);
+  assert.equal(timerStarted, true);
+  assert.equal(timerFiredDuringWalk, true);
+  assert.equal(fs.existsSync(worktree), false);
+});
+
+test('review diff reads can cap a large tracked or untracked patch while retaining a prefix', async (t) => {
+  const { repo, runId, base } = fixture(t);
+  const { worktree } = await createRunWorktree(repo, runId);
+  const large = 'large review change\n'.repeat(20_000);
+  fs.writeFileSync(path.join(worktree, 'untracked.txt'), large);
+  const cap = 2049;
+  const workingPatch = await diffSince(worktree, base, cap);
+  assert.equal(workingPatch.length, cap);
+  assert.match(workingPatch, /untracked\.txt/);
+  const head = await commitAll(worktree, 'large change');
+  assert.ok(head);
+  assert.equal(await diffRange(worktree, base, head, cap), workingPatch);
+});

@@ -529,3 +529,77 @@ test('docs: two runs that share the docs folder write separate files', async (t)
   assert.equal(path.dirname(ra.artifacts[0].file), path.dirname(rb.artifacts[0].file));
   assert.ok(fs.existsSync(ra.artifacts[0].file) && fs.existsSync(rb.artifacts[0].file));
 });
+
+test('an artifact write fails if the name already exists', (t) => {
+  const fx = setup(t);
+  const file = writeContainedDoc(fx.docs, 'run-design-v1.md', 'original');
+  assert.throws(() => writeContainedDoc(fx.docs, 'run-design-v1.md', 'replacement'), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+});
+
+test('a blocked per-task fix persists findings across a restart and charges one dispatched round', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (_req, role) => {
+    if (role !== 'review') return undefined;
+    fx.limitValues.codex = { fiveHour: { usedPercent: 95, resetsAt: null }, updatedAt: 0 };
+    return REJECT('Retain this finding', 'The fix needs this exact detail');
+  };
+  const { id } = await fx.start({ defId: 'sdd', startKind: 'write' });
+  await fx.approve(id);
+  const waiting = await fx.pauseOf(id, 'limit_wait');
+  assert.equal(waiting.steps.implement.taskRework.T1.count, 0);
+  assert.equal(waiting.steps.implement.taskRework.T1.pendingFix?.findings[0].title, 'Retain this finding');
+  await fx.engine.stop();
+  const resumed = fx.restart();
+  resumed.wt.head = fx.wt.head;
+  await resumed.engine.recover();
+  await resumed.engine.resolve(id, 'implement', 'recheck');
+  const finished = await resumed.until(id, (r) => r.status === 'done');
+  assert.equal(roleOf(resumed.agent.calls[0]), 'fix');
+  assert.match(resumed.agent.calls[0].brief, /The fix needs this exact detail/);
+  assert.equal(finished.steps.implement.taskRework.T1.count, 1);
+  assert.equal(finished.steps.implement.taskRework.T1.pendingFix, undefined);
+});
+
+test('per-task review retains its original base after a commit made before checkpoint persistence', async (t) => {
+  const fx = setup(t);
+  const held = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => role === 'implement' ? held.promise : undefined;
+  const { id } = await fx.start({ defId: 'sdd', startKind: 'write' });
+  await fx.approve(id);
+  await fx.waitFor(() => fx.agent.roles().includes('implement'));
+  const run = fx.get(id);
+  const crashed = { ...run, steps: structuredClone(run.steps) };
+  crashed.steps.implement.attempts[0].termination = 'confirmed';
+  held.resolve({ status: 'interrupted' });
+  await fx.engine.stop();
+  fs.writeFileSync(path.join(fx.runsDir, id + '.json'), JSON.stringify(crashed));
+  const resumed = fx.restart();
+  resumed.wt.head = 'commit-from-before-restart';
+  resumed.wt.nothingToCommit = true;
+  resumed.wt.commits.push({ hash: resumed.wt.head, subject: 'earlier task change' });
+  await resumed.engine.recover();
+  await resumed.engine.resolve(id, 'implement', 'retry');
+  await resumed.waitFor(() => resumed.agent.roles().includes('review'));
+  const review = resumed.agent.calls.find((req) => roleOf(req) === 'review')!;
+  assert.match(review.brief, /DIFF base0\.\.commit-from-before-restart/);
+  await resumed.until(id, (r) => r.status === 'done');
+});
+
+test('review briefs keep short diffs and provide the complete range and metadata for oversized diffs', async (t) => {
+  const fx = setup(t);
+  const huge = 'large-change\n'.repeat(4_000) + 'end-of-diff';
+  let calls = 0;
+  fx.wt.diffRange = async () => calls++ === 0 ? huge : 'short-diff';
+  const { id } = await fx.start({ defId: 'sdd', startKind: 'write' });
+  await fx.approve(id);
+  await fx.until(id, (r) => r.status === 'done');
+  const reviews = fx.agent.calls.filter((req) => roleOf(req) === 'review').map((req) => req.brief);
+  assert.match(reviews[0], /git stat/);
+  assert.match(reviews[0], /file-one\.txt\nfile-two\.txt/);
+  assert.match(reviews[0], /git diff --binary --no-ext-diff --no-textconv base0 c1 --/);
+  assert.match(reviews[0], /large-change/);
+  assert.doesNotMatch(reviews[0], /end-of-diff/);
+  assert.match(reviews[1], /\nshort-diff\n/);
+  assert.doesNotMatch(reviews[1], /git diff/);
+});

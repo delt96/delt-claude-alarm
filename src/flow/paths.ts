@@ -36,7 +36,7 @@ export function writeContainedDoc(docDirPath: string, fileName: string, text: st
   if (!fs.statSync(docDirPath, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`문서 폴더가 없음: ${docDirPath}`);
   const target = containedRealPath(docDirPath, fileName, { mustExist: false });
   if (!target) throw new Error(`문서 폴더 밖을 가리키는 경로: ${fileName}`);
-  fs.writeFileSync(target, text);
+  fs.writeFileSync(target, text, { flag: 'wx' });
   return target;
 }
 

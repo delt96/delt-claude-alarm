@@ -298,7 +298,7 @@ async function runCodexAgent(req: AgentRequest, d: Resolved): Promise<AgentResul
       model: req.model,
       effort: req.effort,
       outputSchema: req.outputSchema,
-      ...(req.writes ? { yolo: true } : { readOnly: true }),
+      ...(req.writes ? { yolo: true, mcpOff: true } : { readOnly: true }),
       signal: req.signal,
       progress: req.onProgress,
       timeoutMs: req.timeoutMs,

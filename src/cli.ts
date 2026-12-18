@@ -218,11 +218,11 @@ function removeHubPid(file: string, pid: number): void {
 }
 
 async function listeningPid(port: number): Promise<number | undefined> {
-  if (process.platform !== 'win32') return undefined;
-  const { stdout } = await promisify(execFile)('powershell.exe', [
-    '-NoProfile', '-NonInteractive', '-Command',
-    `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess`,
-  ], { windowsHide: true, timeout: 5000, encoding: 'utf8' });
+  const [command, args] = process.platform === 'win32'
+    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess`]]
+    : ['lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t']];
+  const { stdout } = await promisify(execFile)(command, args, { windowsHide: true, timeout: 5000, encoding: 'utf8' });
   const owners = new Set(stdout.trim().split(/\s+/).map(Number));
   const [owner] = owners;
   return owners.size === 1 && Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
@@ -234,13 +234,14 @@ type HubStopDeps = {
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
   ownerPid?: typeof listeningPid;
+  isAlive?: typeof isProcessRunning;
   kill?: (pid: number) => void;
   out?: (message: string) => void;
   err?: (message: string) => void;
 };
 
 export async function hubStop({
-  pidFile = PID_FILE, hub, env, fetch: hubFetch = fetch, ownerPid = listeningPid,
+  pidFile = PID_FILE, hub, env, fetch: hubFetch = fetch, ownerPid = listeningPid, isAlive = isProcessRunning,
   kill = (pid) => process.kill(pid, 'SIGTERM'), out = console.log, err = console.error,
 }: HubStopDeps = {}): Promise<number> {
   const pid = readHubPid(pidFile);
@@ -251,7 +252,7 @@ export async function hubStop({
   const { baseUrl, token } = resolveWorkflowsHub(hub ?? readSavedHub(), env);
   const port = Number(new URL(baseUrl).port || 80);
   const refuse = () => {
-    err(`허브를 확인할 수 없어 끝내지 않았다: PID ${pid}, 포트 ${port}`);
+    err(`Unable to verify the hub. No process was stopped (PID: ${pid}, port: ${port}).`);
     return 1;
   };
   const stopped = () => {
@@ -260,6 +261,13 @@ export async function hubStop({
     return 0;
   };
   if (!Number.isSafeInteger(pid) || pid <= 0) return refuse();
+
+  const notFound = () => {
+    removeHubPid(pidFile, pid);
+    out('Hub process not found');
+    return 0;
+  };
+  if (!isAlive(pid)) return notFound();
 
   const headers = authHeaders(token);
   let shutdownAccepted = false;
@@ -281,15 +289,18 @@ export async function hubStop({
   if (shutdownAccepted) {
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
-      if (!isProcessRunning(pid)) return stopped();
+      if (!isAlive(pid)) return stopped();
       await delay(100);
     }
   }
 
   try {
-    if (await ownerPid(port) !== pid) return refuse();
+    const owner = await ownerPid(port);
+    if (!isAlive(pid)) return notFound();
+    if (owner !== pid) return refuse();
     kill(pid);
   } catch (error) {
+    if (!isAlive(pid)) return notFound();
     logger.debug('Hub port owner could not be stopped:', error);
     return refuse();
   }
@@ -544,8 +555,8 @@ function isProcessRunning(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 

@@ -2,9 +2,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isSafeId } from '../shared/control-protocol.js';
 import { readJsonObject, writeJsonAtomic } from '../shared/json-file.js';
+import { isRecord } from '../shared/usage-limits.js';
 import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
 import type { FlowRun, StepState } from './types.js';
+
+const RUN_STATUSES = new Set(['running', 'awaiting', 'done', 'failed', 'cancelled', 'aborted']);
+
+function hasRunShape(run: Record<string, unknown>): boolean {
+  return typeof run.repoKey === 'string' && typeof run.status === 'string' && RUN_STATUSES.has(run.status)
+    && Number.isSafeInteger(run.pauseSeq) && typeof run.rev === 'number'
+    && (run.current === null || isSafeId(run.current))
+    && Array.isArray(run.artifacts) && Array.isArray(run.chat) && Array.isArray(run.decisions)
+    && isRecord(run.definition)
+    && Array.isArray(run.definition.nodes) && run.definition.nodes.every((n) => isRecord(n) && isSafeId(n.id))
+    && Array.isArray(run.definition.edges) && run.definition.edges.every((e) => isRecord(e) && isSafeId(e.from) && isSafeId(e.to))
+    && isRecord(run.steps) && Object.values(run.steps).every((s) => isRecord(s)
+      && isSafeId(s.nodeId) && Array.isArray(s.tasksDone) && isRecord(s.taskRework)
+      && (s.pause === undefined || (isRecord(s.pause) && (s.pause.kind !== 'recovery' || typeof s.pause.reason === 'string')))
+      && Array.isArray(s.attempts) && s.attempts.every((a) => isRecord(a) && Array.isArray(a.handles)
+        && isRecord(a.checkpoint) && Array.isArray(a.checkpoint.commits) && Array.isArray(a.checkpoint.artifactIds)));
+}
 
 const REASON_RESTART = '허브 재시작으로 중단';
 const REASON_WORKTREE = 'worktree 생성 중 중단';
@@ -14,6 +32,7 @@ const REASON_BETWEEN = '단계 사이에서 중단';
 // and write it back later, or the later write drops whatever happened in between.
 export class RunStore {
   private readonly runs = new Map<string, FlowRun>();
+  private readonly loadProblems: string[] = [];
   private readonly hadBusy = new Set<string>();
   private readonly write: typeof writeJsonAtomic;
 
@@ -55,6 +74,10 @@ export class RunStore {
     return structuredClone(next);
   }
 
+  problems(): string[] {
+    return [...this.loadProblems];
+  }
+
   markInterrupted(): FlowRun[] {
     const changed: FlowRun[] = [];
     for (const run of [...this.runs.values()]) {
@@ -84,7 +107,10 @@ export class RunStore {
       const id = name.slice(0, -'.json'.length);
       if (!isSafeId(id)) continue;
       const read = readJsonObject(this.file(id));
-      if (!read.ok || !read.value || read.value.id !== id) continue;
+      if (!read.ok || !read.value || read.value.id !== id || !hasRunShape(read.value)) {
+        this.loadProblems.push(`실행 파일을 읽지 못함: ${name}`);
+        continue;
+      }
       const run = read.value as FlowRun & { busy?: unknown };
       if ('busy' in run) {
         delete run.busy;
@@ -108,11 +134,17 @@ function abortRun(run: FlowRun): void {
     return;
   }
   const path = mainPath(run.definition);
-  let nodeId = run.current ?? path[0] ?? run.definition.nodes[0]?.id;
-  if (nodeId === undefined) return;
-  const status = run.steps[nodeId]?.status;
-  // A finished current step means the loop died before advancing; aborting it would rerun completed work.
-  if ((status === 'done' || status === 'skipped') && path.includes(nodeId)) nodeId = path[path.indexOf(nodeId) + 1] ?? nodeId;
+  const remaining = path.filter((id) => run.steps[id]?.status !== 'done' && run.steps[id]?.status !== 'skipped');
+  if (path.length > 0 && remaining.length === 0) {
+    run.status = 'done';
+    run.current = null;
+    run.finishedAt = Date.now();
+    return;
+  }
+  const cursor = run.current === null ? -1 : path.indexOf(run.current);
+  const nodeId = remaining.find((id) => path.indexOf(id) >= cursor) ?? remaining[0] ?? run.current;
+  if (nodeId === null) return;
+  run.current = nodeId;
   const step = run.steps[nodeId] ?? (run.steps[nodeId] = emptyStep(nodeId));
   if (step.status === 'awaiting' || step.status === 'limit_wait') return;
   pauseForRecovery(run, step, run.worktree ? REASON_BETWEEN : REASON_WORKTREE);

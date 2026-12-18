@@ -122,6 +122,8 @@ export class FlowManager {
   private policyMtime?: number;
   private policyProblem?: string;
   private recovering = true;
+  private recoveryStarted = false;
+  private recoveryProblem?: string;
   private stopping = false;
 
   constructor(config: FlowConfigInput | undefined, options: FlowManagerOptions & { limits: FlowEngineDeps['limits'] },
@@ -144,14 +146,18 @@ export class FlowManager {
   }
 
   recover(): void {
-    void this.engine.recover().then(() => {
+    this.recoveryStarted = true;
+    void this.engine.recover().catch((err) => {
+      this.recoveryProblem = `흐름 복구 실패: ${err instanceof Error ? err.message : String(err)}`;
+      logger.error('Flow recovery failed:', err);
+    }).finally(() => {
       this.recovering = false;
-    }).catch((err) => logger.error('Flow recovery failed:', err));
+    });
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
-    await this.engine.stop();
+    if (this.recoveryStarted) await this.engine.stop();
     this.engine.off('run', this.queueRun);
     for (const { timer } of this.pending.values()) clearTimeout(timer);
     this.pending.clear();
@@ -241,7 +247,8 @@ export class FlowManager {
         ...entry,
         preflight: this.engine.preflight(entry.def, mainPath(entry.def)[0]),
       }));
-      const problems = [...policy.problems(), ...this.catalog.problems()];
+      const problems = [...policy.problems(), ...this.catalog.problems(), ...this.store.problems()];
+      if (this.recoveryProblem) problems.push(this.recoveryProblem);
       if (this.policyProblem) problems.push(this.policyProblem);
       json(res, 200, {
         flows, empty, problems,
