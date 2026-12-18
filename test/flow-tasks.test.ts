@@ -1,0 +1,142 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parsePlanTasks, PLAN_TASK_FORMAT, wholeAsOneTask } from '../src/flow/tasks.js';
+
+const simplePlan = '### T1: 준비\n설정 파일을 작성한다.\n완료 조건: 설정을 읽을 수 있다.';
+
+function parseErrors(markdown: string) {
+  const result = parsePlanTasks(markdown);
+  if (result.ok) assert.fail('Expected the plan to be rejected');
+  return result.errors;
+}
+
+test('parses three tasks in document order, with the same result for CRLF', () => {
+  const markdown = [
+    '계획 소개',
+    '### T3: 준비',
+    '',
+    '- 설정을 작성한다.',
+    '- 설정을 읽는다.',
+    '완료 조건: 설정을 읽을 수 있다.',
+    '',
+    '### T1: 구현',
+    '완료 조건: 기능이 동작한다.',
+    '### T12: 검증',
+    '  첫 줄의 들여쓰기를 유지한다.',
+    '완료 조건: 테스트가 통과한다.',
+  ].join('\n');
+  const expected = {
+    ok: true,
+    tasks: [
+      { id: 'T3', title: '준비', body: '- 설정을 작성한다.\n- 설정을 읽는다.', done: '설정을 읽을 수 있다.' },
+      { id: 'T1', title: '구현', body: '', done: '기능이 동작한다.' },
+      { id: 'T12', title: '검증', body: '  첫 줄의 들여쓰기를 유지한다.', done: '테스트가 통과한다.' },
+    ],
+  };
+  assert.deepEqual(parsePlanTasks(markdown), expected);
+  assert.deepEqual(parsePlanTasks(markdown.replaceAll('\n', '\r\n')), expected);
+});
+
+test('recognizes nonbreaking and ideographic spaces and fullwidth delimiters', () => {
+  const markdown = '\u3000###\u00A0T1\u3000：\u00A0제목：세부\u3000\n'
+    + '본문\u00A0내용\n\u00A0완료\u3000조건\u00A0：\u3000값：세부\u00A0';
+  assert.deepEqual(parsePlanTasks(markdown), {
+    ok: true,
+    tasks: [{ id: 'T1', title: '제목：세부', body: '본문\u00A0내용', done: '값：세부' }],
+  });
+});
+
+test('keeps non-task headings in the current body and ignores preamble headings', () => {
+  const body = '## T1: 본문\n#### T2: 본문\n### 참고';
+  assert.deepEqual(parsePlanTasks(`### 소개\n## T8: 소개\n### T1: 제목\n${body}\n완료 조건: 확인`), {
+    ok: true,
+    tasks: [{ id: 'T1', title: '제목', body, done: '확인' }],
+  });
+});
+
+test('keeps fenced samples in the body and ignores their headings and completion conditions', () => {
+  const samples = [
+    '```md', '### T9: 예제', '완료 조건: 예제', '~~~', '```',
+    '~~~md', '### t9: 예제', '완료 조건: 예제', '```', '~~~',
+  ].join('\n');
+  assert.deepEqual(parsePlanTasks(`### T1: 제목\n${samples}\n완료 조건: 실제 조건`), {
+    ok: true,
+    tasks: [{ id: 'T1', title: '제목', body: samples, done: '실제 조건' }],
+  });
+  assert.deepEqual(parseErrors(`### T1: 제목\n${samples}`).map(({ line }) => line), [1]);
+});
+
+test('rejects an empty task list', () => {
+  for (const markdown of ['', ' \u200B\n', '# 계획\n### 개요\n소개']) {
+    assert.ok(parseErrors(markdown).length > 0);
+  }
+});
+
+test('rejects a duplicate ID and identifies its second heading', () => {
+  const errors = parseErrors(`${simplePlan}\n### T1: 다시 구현\n완료 조건: 구현 완료`);
+  assert.deepEqual(errors.map(({ line }) => line), [4]);
+  assert.match(errors[0].message, /T1/);
+});
+
+test('rejects a task without a completion condition and locates its heading', () => {
+  assert.deepEqual(parseErrors('소개\n### T1: 제목\n본문').map(({ line }) => line), [2]);
+});
+
+test('rejects empty, whitespace-only and zero-width completion conditions', () => {
+  for (const value of ['', ' \t\u00A0\u3000', '\u200B']) {
+    const errors = parseErrors(`### T1: 제목\n본문\n완료 조건:${value}`);
+    assert.deepEqual(errors.map(({ line }) => line), [3]);
+  }
+});
+
+test('rejects a mixed plan and reports each malformed task heading', () => {
+  const errors = parseErrors(`${simplePlan}\n### T2 제목\n완료 조건: 확인\n### t1: x\n완료 조건: 확인`);
+  assert.deepEqual(errors.map(({ line }) => line), [4, 6]);
+  assert.ok(errors.every(({ message }) => message.length > 0));
+});
+
+test('rejects a task heading without a title', () => {
+  assert.deepEqual(parseErrors('### T1: \u200B\n완료 조건: 확인').map(({ line }) => line), [1]);
+});
+
+test('unwraps a single response fence and preserves original line numbers', () => {
+  const expected = {
+    ok: true,
+    tasks: [{ id: 'T1', title: '준비', body: '설정 파일을 작성한다.', done: '설정을 읽을 수 있다.' }],
+  };
+  for (const language of ['markdown', 'md', '']) {
+    assert.deepEqual(parsePlanTasks(`\n\u3000\n\`\`\`${language}\n${simplePlan}\n\`\`\`\n`), expected);
+  }
+  const errors = parseErrors(`\n\`\`\`markdown\n${simplePlan}\n### T2 제목\n\`\`\`\n`);
+  assert.deepEqual(errors.map(({ line }) => line), [6]);
+});
+
+test('unwraps only the outer fence, keeping nested examples literal', () => {
+  const sample = '```md\n### T9: 예제\n완료 조건: 예제\n```';
+  assert.deepEqual(parsePlanTasks(`\`\`\`\`markdown\n${simplePlan}\n${sample}\n\`\`\`\``), {
+    ok: true,
+    tasks: [{ id: 'T1', title: '준비', body: `설정 파일을 작성한다.\n${sample}`, done: '설정을 읽을 수 있다.' }],
+  });
+});
+
+test('keeps separate fences literal even when they surround the document', () => {
+  const markdown = `\`\`\`md\n${simplePlan}\n\`\`\`\n### T2: 실제 작업\n완료 조건: 확인\n\`\`\`\n${simplePlan}\n\`\`\``;
+  assert.deepEqual(parsePlanTasks(markdown), {
+    ok: true,
+    tasks: [{ id: 'T2', title: '실제 작업', body: `\`\`\`\n${simplePlan}\n\`\`\``, done: '확인' }],
+  });
+});
+
+test('describes the task heading and completion condition in the writing instruction', () => {
+  assert.match(PLAN_TASK_FORMAT, /### T<번호>: 제목/);
+  assert.match(PLAN_TASK_FORMAT, /완료 조건:/);
+});
+
+test('uses the entire input as a single fallback task', () => {
+  const text = `\n${simplePlan.replaceAll('\n', '\r\n')}\n  `;
+  const tasks = wholeAsOneTask(text);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].id, 'T1');
+  assert.equal(tasks[0].body, text);
+  assert.equal(tasks[0].done, '');
+});
