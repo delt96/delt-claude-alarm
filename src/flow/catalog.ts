@@ -1,0 +1,138 @@
+import fs from 'node:fs';
+import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
+import { isRecord } from '../shared/usage-limits.js';
+import { validateDefinition } from './definition.js';
+import type { FlowPolicy } from './policy.js';
+import { PRESETS } from './presets.js';
+import { isBlank } from './text.js';
+import type { Edge, FlowDefinition, StepKind, StepNode } from './types.js';
+
+const stepKinds: ReadonlySet<string> = new Set<StepKind>(['chat', 'write', 'implement', 'review', 'approve', 'report']);
+const optionalString = (value: unknown): boolean => value === undefined || typeof value === 'string';
+const optionalNumber = (value: unknown): boolean => value === undefined || typeof value === 'number';
+
+// Check the JSON shape before passing it to the graph validator, which expects typed nodes and edges.
+function isStoredNode(value: unknown): value is StepNode {
+  if (!isRecord(value)) return false;
+  const { id, kind, label, x, y, ai, model, effort, instruction, onFail, write, implement, review, approve } = value;
+  if (!isSafeId(id) || typeof kind !== 'string' || !stepKinds.has(kind) || typeof label !== 'string'
+    || !Number.isFinite(x) || !Number.isFinite(y)) return false;
+  if (!optionalString(ai) || !optionalString(model) || !optionalString(effort) || !optionalString(instruction)) return false;
+  if (onFail !== undefined) {
+    if (!isRecord(onFail)) return false;
+    if (onFail.mode !== 'ask' && onFail.mode !== 'skip' && (onFail.mode !== 'retry' || typeof onFail.times !== 'number')) return false;
+  }
+  if (write !== undefined && (!isRecord(write) || typeof write.plan !== 'boolean')) return false;
+  if (review !== undefined && (!isRecord(review) || typeof review.reworkTo !== 'string' || !optionalNumber(review.maxRework))) return false;
+  if (approve !== undefined && (!isRecord(approve) || !optionalString(approve.reworkTo))) return false;
+  if (implement === undefined) return true;
+  if (!isRecord(implement) || implement.mode !== 'sequential') return false;
+  const { reviewEach } = implement;
+  return reviewEach === undefined || (isRecord(reviewEach) && typeof reviewEach.ai === 'string'
+    && optionalString(reviewEach.model) && optionalString(reviewEach.effort) && optionalNumber(reviewEach.maxRework));
+}
+
+function isStoredEdge(value: unknown): value is Edge {
+  return isRecord(value) && isSafeId(value.from) && isSafeId(value.to) && (value.kind === 'next' || value.kind === 'reject');
+}
+
+export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors: string[] } {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { defs: [], errors: code === 'ENOENT' ? [] : [`Could not read definitions file (${code ?? 'unknown error'}).`] };
+  }
+  const entries = parseJsonText(text);
+  if (!Array.isArray(entries)) return { defs: [], errors: ['Definitions file must contain a JSON array.'] };
+
+  const defs: FlowDefinition[] = [];
+  const errors: string[] = [];
+  const ids = new Set<string>();
+  for (const [index, entry] of entries.entries()) {
+    const id = isRecord(entry) && isSafeId(entry.id) ? entry.id : undefined;
+    const label = id === undefined ? `Definition at index ${index}` : `Definition "${id}"`;
+    if (!isRecord(entry) || id === undefined || typeof entry.name !== 'string' || isBlank(entry.name)
+      || !Array.isArray(entry.nodes) || !entry.nodes.every(isStoredNode)
+      || !Array.isArray(entry.edges) || !entry.edges.every(isStoredEdge)) {
+      errors.push(`${label} has invalid fields.`);
+      continue;
+    }
+    if (ids.has(id)) {
+      errors.push(`${label} has a duplicate id.`);
+      continue;
+    }
+    const def: FlowDefinition = { ...entry, id, name: entry.name, nodes: entry.nodes, edges: entry.edges, preset: false };
+    const result = validateDefinition(def, { mode: 'template' });
+    if (!result.ok) {
+      errors.push(`${label} is invalid. ${result.errors.map(({ message }) => message).join(' ')}`);
+      continue;
+    }
+    ids.add(id);
+    defs.push(result.def);
+  }
+  return { defs, errors };
+}
+
+function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy: FlowPolicy): void {
+  if (target.ai === undefined) return;
+  const defaults = policy.defaultsFor(target.ai);
+  if (!defaults) return;
+  if (target.model === undefined || isBlank(target.model)) target.model = defaults.model;
+  if (target.effort === undefined || isBlank(target.effort)) target.effort = defaults.effort;
+}
+
+export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
+  { ok: true; def: FlowDefinition } | { ok: false; reasons: string[] } {
+  const candidate = structuredClone(def);
+  for (const node of candidate.nodes) {
+    if (node.kind !== 'approve' && node.kind !== 'report') fillDefaults(node, policy);
+    if (node.kind === 'implement' && node.implement?.reviewEach) fillDefaults(node.implement.reviewEach, policy);
+  }
+  const result = validateDefinition(candidate, {
+    mode: 'runnable', comboAllowed: (ai, model, effort) => policy.comboAllowed(ai, model, effort),
+  });
+  if (result.ok) return result;
+
+  const reasons = result.errors.map(({ nodeId, message }) => {
+    if (nodeId === undefined) return message;
+    const node = candidate.nodes.find(({ id }) => id === nodeId);
+    const ai = message.startsWith('reviewEach.') ? node?.implement?.reviewEach?.ai : node?.ai;
+    return `Node "${nodeId}"${ai ? ` (${ai})` : ''}. ${message}`;
+  });
+  return { ok: false, reasons };
+}
+
+type CatalogEntry = {
+  id: string;
+  name: string;
+  preset: boolean;
+  available: boolean;
+  reasons: string[];
+  def: FlowDefinition;
+};
+
+export class FlowCatalog {
+  constructor(private readonly deps: { policy: () => FlowPolicy; file: string }) {}
+
+  list(): CatalogEntry[] {
+    const policy = this.deps.policy();
+    const { defs } = loadDefinitions(this.deps.file);
+    const saved = defs.filter(({ id }) => !PRESETS.some((preset) => preset.id === id));
+    return [...PRESETS, ...saved].map((def) => {
+      const result = resolveDefinition(def, policy);
+      return {
+        id: def.id, name: def.name, preset: def.preset,
+        available: result.ok,
+        reasons: result.ok ? [] : result.reasons,
+        def: result.ok ? result.def : structuredClone(def),
+      };
+    });
+  }
+
+  resolve(id: string): ReturnType<typeof resolveDefinition> {
+    const def = PRESETS.find((preset) => preset.id === id) ?? loadDefinitions(this.deps.file).defs.find((saved) => saved.id === id);
+    return def ? resolveDefinition(def, this.deps.policy()) : { ok: false, reasons: [`Unknown flow "${id}".`] };
+  }
+}
