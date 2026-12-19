@@ -1,0 +1,224 @@
+---
+title: 흐름 탭 흐름 편집기 — T10 빌드와 격리 허브 API 확인 보고
+project: claude-alarm
+type: task
+priority: medium
+status: in-progress
+startDate: 2026-12-19
+progress: 90%
+---
+
+# T10 빌드와 격리 허브 API 확인 보고
+
+- 대상: 흐름 편집기 T1~T9 구현(브랜치 `flow/mxtzk4yv-951fabe2`, 기준 커밋 `c88be3a`)
+- 확인 날짜: 2026-12-19
+- 이 확인을 하면서 바꾼 코드는 없다. 이 문서만 더했다
+
+## 요약
+
+| 항목 | 결과 |
+|---|---|
+| `tsc --noEmit` | 통과 (exit 0) |
+| `npm run build` | 통과 (exit 0) |
+| `npm test` | **exit 1** — 1526개 중 통과 1510, 실패 14, 건너뜀 2. 실패 14개는 모두 포트 충돌(아래 설명) |
+| 격리 허브 API 항목 1~7 | 모두 기대한 대로 |
+| 허브 정리 | 띄운 PID 4996 종료 확인, 포트 7986 빔 |
+
+## (a) 빌드와 테스트
+
+```
+npx tsc --noEmit      → exit 0
+npm run build         → exit 0 (dist/dashboard/flow.html, vendor 복사됨)
+npm test              → exit 1
+  # tests 1526
+  # pass 1510
+  # fail 14
+  # skipped 2
+```
+
+### `npm test` 실패 14개
+- 14개 모두 `test/codex-questions.test.ts`에서 났다. 오류는 모두 `listen EADDRINUSE: address already in use 127.0.0.1:7985`이다.
+- 이 테스트는 포트를 `const PORT = 7985`(`test/codex-questions.test.ts:12`)로 고정해 쓴다. 그런데 확인하는 동안 이 흐름 실행을 돌리던 시험 허브가 7985를 쓰고 있었다. 그 허브의 PID는 34332, 명령줄은 `node …/scratchpad/hub-build/dist/cli.js hub start`이다. 이 작업에서 띄운 프로세스가 아니라서 건드리지 않았다.
+- 코드 문제인지 가리려고 포트만 바꾼 임시 사본으로 같은 테스트를 돌렸다. 사본은 돌린 뒤 바로 지웠다.
+  ```
+  sed 's/^const PORT = 7985;/const PORT = 7988;/' test/codex-questions.test.ts > test/zz-t10-port.test.ts
+  node --import tsx --import ./test/isolate-home.ts --test --test-timeout=60000 test/zz-t10-port.test.ts
+    # tests 14
+    # pass 14
+    # fail 0
+  rm test/zz-t10-port.test.ts
+  ```
+- 따라서 실패는 흐름 편집기 변경과 상관없는 환경 문제로 본다. 7985가 비어 있는 환경에서 `npm test` 전체를 다시 돌린 결과는 아직 없다. 실행 허브가 내려간 뒤 한 번 더 돌려야 한다.
+
+## (b) 격리 허브 API 확인
+
+### 준비
+- 격리 HOME: `%TEMP%/claude/s/463220734259/scratchpad/t10-home`. 허브 프로세스에만 `HOME`·`USERPROFILE`로 주었다.
+- 포트: 7986. 시작할 때 7986~7988이 모두 비어 있었다. 포트는 `claude-alarm hub start`에 옵션이 없어서 config의 `hub.port`로 정했다(`src/shared/config.ts`).
+- `.claude-alarm/config.json`. 텔레그램은 넣지 않았고, 데스크톱 알림과 소리는 껐다.
+  ```json
+  {
+    "hub": { "host": "127.0.0.1", "port": 7986, "token": "t10-…(임시)" },
+    "notifications": { "desktop": false, "sound": false },
+    "webhooks": [],
+    "flow": {
+      "enabled": true,
+      "combos": [ { "ai": "claude", "model": "claude-opus-5-5", "effort": "high" } ],
+      "repos": [ { "id": "repo", "path": "<t10-home>/repo" } ],
+      "docDirs": [ { "id": "docs", "path": "<t10-home>/docs" } ]
+    }
+  }
+  ```
+- 허브 실행: `HOME=<t10-home> USERPROFILE=<t10-home> node dist/cli.js hub start`
+  - 7986에서 듣는 PID는 `netstat -ano`로 4996임을 확인했다. 명령줄은 `node.exe dist/cli.js hub start`였다.
+- 요청 형식. 본문 파일은 GET으로 받은 프리셋을 node로 고쳐 만들었다.
+  ```
+  curl -s -w "status %{http_code}" -H "Authorization: Bearer <임시 토큰>" \
+       -H "Content-Type: application/json" --data-binary @<본문.json> http://127.0.0.1:7986<경로>
+  ```
+- 실제 7900 허브, 실제 `~/.claude-alarm`, 텔레그램은 쓰지 않았다.
+
+### 0. 첫 GET (파일 없음)
+`GET /api/flows/definitions` → **200**
+```json
+{"hash":"none","presets":["design-then-implement","sdd"],"defs":[],"problems":[],"allowFullAccess":true}
+```
+
+### 1. 프리셋 복제 저장 → 201, 정책 기본값 없음 ✅
+- 요청: `POST /api/flows/definitions`, 본문은 `{ name:"내 SDD", nodes/edges: sdd 프리셋 그대로, baseHash:"none" }`
+  - 보낸 노드에 model·effort는 없다. `[["chat","claude"],["plan","claude"],["approve"],["implement","codex"],["final-review","codex"],["report"]]`
+- 응답: **201** `{"id":"flow-azlwwzkj","hash":"cfb6860d…","warnings":{…}}`
+  - warnings에는 codex 노드의 `missing_field`(model/effort)가 나왔다. 시험 config에 codex 조합이 없어서이고, 저장은 됐다.
+- 응답 해시와 파일 sha256이 같았다. 둘 다 `cfb6860dcc9642b2…`
+- 파일 안에서 `claude-opus-5-5`·`"high"`·`"model"`·`"effort"`·`"preset"`이 나오는 줄 수는 **0**이다. 정책이 claude 노드에 채워 넣는 `claude-opus-5-5/high`가 저장되지 않았다.
+- 파일 발췌
+  ```json
+  [
+    {
+      "id": "flow-azlwwzkj",
+      "name": "내 SDD",
+      "nodes": [
+        { "id": "chat", "kind": "chat", "label": "Design", "x": 0, "y": 0, "ai": "claude" },
+        { "id": "plan", "kind": "write", "label": "Write plan", "x": 240, "y": 0, "ai": "claude", "write": { "plan": true } },
+        { "id": "approve", "kind": "approve", "label": "Approve plan", "x": 480, "y": 0, "approve": { "reworkTo": "plan" } },
+        …
+  ```
+  실제 파일은 한 줄에 키 하나씩 2칸 들여쓰기로 저장되어 있다. 위 발췌는 줄을 줄여 옮긴 것이다.
+
+### 2. 사용자 흐름 덮어쓰기 → 200, 파일 반영 ✅
+- 요청: `POST /api/flows/definitions/flow-azlwwzkj`. 1의 본문에서 name을 "내 SDD 고침", chat의 label을 "설계 대화", instruction을 "짧게 묻기", x를 33으로 바꾸고, baseHash는 1의 응답 해시로 보냈다.
+- 응답: **200** `{"id":"flow-azlwwzkj","hash":"8cd8bb10…"}`
+- 파일 발췌: 항목 수 1, `flow-azlwwzkj 내 SDD 고침`
+  ```json
+  {"id":"chat","kind":"chat","label":"설계 대화","x":33,"y":0,"ai":"claude","instruction":"짧게 묻기"}
+  ```
+
+### 3. 사용자 흐름 삭제 → 200, 파일에서 빠짐 ✅
+- 요청: `POST /api/flows/definitions/flow-azlwwzkj/delete`, 본문 `{"baseHash":"<현재 sha256>"}`
+- 응답: **200** `{"hash":"7580ad91…"}`. 이 값은 파일 sha256과 같다.
+- 파일에 `flow-azlwwzkj`가 없다(`includes` → false). GET의 `defs`와 `GET /api/flows/meta`의 `flows`에서도 빠졌다.
+- 같은 요청을 옛 해시로 다시 보내면 **409**, 새 해시로 다시 지우려 하면 **404** `{"error":"흐름이 없음: flow-azlwwzkj"}`
+
+### 4. 프리셋 id로 덮어쓰기·삭제 → 403 ✅
+| 요청 | 상태 | 응답 |
+|---|---|---|
+| `POST /api/flows/definitions/sdd` | **403** | `{"error":"프리셋은 고치거나 지울 수 없음"}` |
+| `POST /api/flows/definitions/SDD` (대소문자 다름) | **403** | 같음 |
+| `POST /api/flows/definitions/design-then-implement/delete` | **403** | 같음 |
+| 참고: `POST /api/flows/definitions/flow-nothere` | 404 | `{"error":"흐름이 없음: flow-nothere"}` |
+
+세 요청 뒤에도 파일 sha256은 그대로였다.
+
+### 5. 옛 해시로 저장 → 409 ✅
+| 요청 | 상태 | 응답 |
+|---|---|---|
+| 2를 저장한 뒤 1의 해시로 `POST /api/flows/definitions/flow-azlwwzkj` | **409** | `{"error":"다른 곳에서 정의 파일이 바뀜 — 다시 불러온 뒤 시도"}` |
+| 같은 옛 해시로 `POST /api/flows/definitions`(새로 만들기) | **409** | 같음 |
+
+두 요청 뒤에도 파일 항목 수는 1, 이름은 "내 SDD 고침"으로 그대로였다.
+
+### 6. 손으로 넣은 깨진 항목 보존 ✅
+- 파일을 손으로 고쳐 깨진 항목 세 개를 넣었다. 하나는 정상 항목 앞, 둘은 뒤에 두었고, 서식도 일부러 제각각으로 썼다.
+  ```
+  [
+    { "id" : "BROKEN head",   "nodes": "not-a-list" , "memo":"손으로 넣음" },
+    { "id": "flow-azlwwzkj", … },
+    { "id": "flow-4401ktyr", … },
+    42   ,
+    {"id":"flow-4401ktyr","name":"중복 id 항목","nodes":[],"edges":[]}
+  ]
+  ```
+- 이 상태에서 GET을 보냈다. 깨진 항목은 `problems`로만 나왔다.
+  - `defs: ['flow-azlwwzkj','flow-4401ktyr']`
+  - `problems: ["Definition at index 0 has invalid fields.","Definition at index 3 has invalid fields.","Definition \"flow-4401ktyr\" is invalid. …"]`
+  - GET의 hash와 파일 sha256이 같았다.
+- `flow-azlwwzkj` 덮어쓰기 → **200**. 이어서 `flow-4401ktyr` 덮어쓰기 → **200**, 그다음 `flow-azlwwzkj` 삭제 → **200**
+- 요청을 하나 보낼 때마다, 처음 넣은 문자열 세 개가 파일에 그대로 들어 있는지 확인했다. 세 번 모두 결과는 `보존`이었다.
+  ```
+  보존 "{ \"id\" : \"BROKEN head\",   \"nodes\": \"not-a-list\" , \"memo\":\"손으로 넣음\" }"
+  보존 "  42"
+  보존 "{\"id\":\"flow-4401ktyr\",\"name\":\"중복 id 항목\",\"nodes\":[],\"edges\":[]}"
+  ```
+- 같은 id의 깨진 사본이 있을 때 덮어쓰면, 받아들여진 첫 항목만 바뀌었다. 덮어쓴 뒤 파일 순서는 이렇다.
+  `BROKEN head / flow-azlwwzkj / flow-4401ktyr(허용 안 된 조합 고침) / 42 / flow-4401ktyr(중복 id 항목)`
+
+### 7. 400 구조화 오류와 조합 경고 ✅
+design-then-implement 프리셋을 바탕으로 본문을 만들었다.
+
+**7a. 반려 선이 없는 리뷰.** reject 선을 뺐다. → **400**
+```json
+{"error":"정의가 올바르지 않음","errors":[
+  {"code":"missing_field","message":"review.reworkTo is required.","nodeId":"review"},
+  {"code":"reject_mismatch","message":"reworkTo must match the reject edge.","nodeId":"review"}]}
+```
+
+**7b. 고리.** `implement→chat` next 선을 더했다. → **400**
+```json
+{"error":"정의가 올바르지 않음","errors":[
+  {"code":"no_start","message":"Flow has no start node."},
+  {"code":"branch","message":"A node cannot have multiple outgoing next edges.","nodeId":"implement"},
+  {"code":"cycle","message":"Next edges form a cycle."}]}
+```
+7a·7b를 보낸 뒤에도 파일 sha256은 그대로였다.
+
+**7c. 허용되지 않은 조합.** chat 노드를 `claude-bogus/high`로 바꿨다.
+- 새로 만들기 → **201** `flow-4401ktyr`
+- 같은 내용으로 덮어쓰기 → **200**
+- 두 경우 모두 `warnings.chat`이 아래와 같았다.
+```json
+[{"code":"combo_not_allowed","message":"Node \"chat\" (claude). combination is not allowed (claude, claude-bogus, high).","nodeId":"chat"}]
+```
+
+### 덧붙여 확인한 것
+- 파일이 JSON 배열이 아니면(`{"not":"an array"}`) 저장은 **409** `{"error":"정의 파일이 올바른 JSON 배열이 아님 — 손으로 고친 뒤 다시 시도"}`이고, 파일은 그대로다.
+- 토큰 없이 보낸 GET과 POST는 둘 다 **401**이다.
+- 모든 확인이 끝난 뒤 flows 폴더에는 `definitions.json`만 남았다. `.tmp`나 잠금 파일은 없었다.
+
+## (c) 정리
+```
+Get-CimInstance Win32_Process -Filter 'ParentProcessId=4996'   → 자식 프로세스 없음
+taskkill /PID 4996 /F                                           → 성공
+Get-Process -Id 4996                                            → 없음 ("PID 4996 gone")
+netstat -ano | grep LISTENING | grep ":7986 "                   → 없음 ("7986 free")
+```
+- 프로세스는 이미지 이름으로 일괄 종료하지 않았다.
+- 7900(실제 허브)과 7985(실행 허브, PID 34332)는 건드리지 않았다.
+
+## 화면 확인 목록 (사람이 나중에 확인)
+1. 보기 모드에서 ①편집·②복제·③삭제가 흐름 종류(프리셋/사용자)와 실행 선택에 따라 보이고 숨는지
+2. 복제한 뒤 이름 입력 창("<원래 이름> 복사본")이 뜨고 편집 모드로 들어가는지
+3. 노드 추가·삭제, 선 연결·해제, 드래그한 위치가 저장되는지
+4. reject 선을 다시 그으면 같은 노드의 기존 reject 선이 바뀌는지
+5. Delete 키가 폼 입력란의 글자 지우기를 가로채지 않는지
+6. 폼 필드가 종류별로 보이고 숨는지(approve·report의 AI 칸, approve의 skip), 숫자 범위(retry 1~5, 되돌림 0~5)가 막히는지
+7. 오류(빨강)·경고(노랑)로 노드가 강조되는지, 목록 항목을 누르면 그 노드가 선택되고 폼이 열리는지
+8. 409 안내("다른 곳에서 파일이 바뀌었습니다 — 다시 불러오기")가 뜨는지
+9. 저장하지 않은 내용이 있을 때 취소·흐름 변경·실행 선택·탭 이동에서 확인 창이 뜨는지
+10. 실행 하나가 도는 중에 다른 흐름을 편집해도 캔버스가 덮이지 않는지
+11. 탭을 숨겼다 다시 열어도 편집 내용으로 다시 그려지는지
+12. 원격 주소로 접속하면 새 API가 막히는지. 격리 허브가 127.0.0.1에만 열려 있어 curl로는 확인하지 못했고, 지금은 `test/hub-flow-gate.test.ts`로만 확인된 상태다
+
+## 확인 못 한 것
+- 7985가 빈 환경에서 `npm test` 전체 실행
+- 복구 중에도 저장되는지는 격리 허브로 재현하지 않았다. T4 단위 테스트(`test/hub-flow.test.ts`)로만 확인했다
+- 위 화면 확인 목록 전부
