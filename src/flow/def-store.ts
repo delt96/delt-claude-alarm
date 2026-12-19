@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { checkRunnable, isStoredEdge, isStoredNode } from './catalog.js';
+import { checkRunnable, checkStoredEntry, isStoredEdge, isStoredNode } from './catalog.js';
 import { validateDefinition, type DefinitionError } from './definition.js';
 import { FlowError } from './errors.js';
 import type { FlowPolicy } from './policy.js';
@@ -223,7 +223,7 @@ export class InvalidDefinitionError extends Error {
 export type SaveInput = { id?: string; name: unknown; nodes: unknown; edges: unknown; baseHash: string };
 export type SaveResult = { id: string; hash: string; warnings: FlowWarnings };
 // Without a policy there is nothing to check combos against, so warnings come back empty; the hub passes its policy.
-export type StoreDeps = { rename?: (from: string, to: string) => void; policy?: FlowPolicy };
+export type StoreDeps = { rename?: (from: string, to: string) => void; policy?: FlowPolicy; lockWaitMs?: number };
 
 export const NOT_ARRAY_MESSAGE = '정의 파일이 올바른 JSON 배열이 아님 — 손으로 고친 뒤 다시 시도';
 export const FILE_BUSY_MESSAGE = '파일이 사용 중 — 잠시 뒤 다시 시도';
@@ -306,8 +306,10 @@ function entryId(entry: unknown): string | undefined {
   return isRecord(entry) && typeof entry.id === 'string' ? entry.id : undefined;
 }
 
+// Only the entry loadDefinitions shows (the first valid one with this id) is a target; a broken entry
+// with the same id earlier in the file must stay untouched.
 function targetIndex(entries: unknown[], id: string): number {
-  const index = isSafeId(id) ? entries.findIndex((entry) => entryId(entry) === id) : -1;
+  const index = isSafeId(id) ? entries.findIndex((entry, at) => entryId(entry) === id && checkStoredEntry(entry, at).ok) : -1;
   if (index < 0) throw new FlowError('not_found', `흐름이 없음: ${id}`);
   return index;
 }
@@ -340,8 +342,68 @@ function writeAtomic(file: string, text: string, deps: StoreDeps): string {
   return hashBytes(bytes);
 }
 
+const LOCK_RETRY_MS = 25;
+const DEFAULT_LOCK_WAIT_MS = 1000;
+const STALE_LOCK_MS = 30_000;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function lockIsStale(lock: string): boolean {
+  try {
+    const pid = Number(fs.readFileSync(lock, 'utf8'));
+    if (Number.isInteger(pid) && pid > 0 && !processAlive(pid)) return true;
+    return Date.now() - fs.statSync(lock).mtimeMs > STALE_LOCK_MS;
+  } catch {
+    // The holder released it between our create attempt and this read; the next attempt will tell.
+    return false;
+  }
+}
+
+// The hash check and the rename must not interleave with another hub or CLI process writing the same file,
+// or two saves on the same base hash would both succeed and the later rename would drop the earlier change.
+function withFileLock<T>(file: string, waitMs: number, work: () => T): T {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      // Two processes can both see a crashed holder's lock as stale; the loser then just retries until the deadline.
+      if (lockIsStale(lock)) {
+        fs.rmSync(lock, { force: true });
+        continue;
+      }
+      if (Date.now() >= deadline) throw new FlowError('conflict', FILE_BUSY_MESSAGE);
+      sleepSync(LOCK_RETRY_MS);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+
 export function saveDefinition(file: string, input: SaveInput, deps: StoreDeps = {}): SaveResult {
   if (input.id !== undefined) refusePreset(input.id);
+  return withFileLock(file, deps.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, () => saveLocked(file, input, deps));
+}
+
+function saveLocked(file: string, input: SaveInput, deps: StoreDeps): SaveResult {
   const loaded = loadForWrite(file, input.baseHash);
   const index = input.id === undefined ? -1 : targetIndex(loaded.entries, input.id);
   const id = input.id ?? newFlowId(loaded.entries.flatMap((entry) => entryId(entry) ?? []));
@@ -360,6 +422,10 @@ export function saveDefinition(file: string, input: SaveInput, deps: StoreDeps =
 
 export function deleteDefinition(file: string, id: string, baseHash: string, deps: StoreDeps = {}): SaveResult {
   refusePreset(id);
+  return withFileLock(file, deps.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, () => deleteLocked(file, id, baseHash, deps));
+}
+
+function deleteLocked(file: string, id: string, baseHash: string, deps: StoreDeps): SaveResult {
   const loaded = loadForWrite(file, baseHash);
   const index = targetIndex(loaded.entries, id);
   const layout = scanArray(loaded.text);

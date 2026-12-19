@@ -31,7 +31,7 @@ function writeFile(file: string, text: string): string {
 }
 
 function leftovers(file: string): string[] {
-  return fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp'));
+  return fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp') || name.endsWith('.lock'));
 }
 
 function flow(name = 'Mine'): Omit<SaveInput, 'baseHash'> {
@@ -287,4 +287,86 @@ test('save and delete work with only the file and input, and without a policy wa
   const deleted = deleteDefinition(file, saved.id, saved.hash);
   assert.deepEqual(Object.keys(deleted).sort(), ['hash', 'id', 'warnings']);
   assert.deepEqual(loadDefinitions(file).defs, []);
+});
+
+test('a broken entry with the same id earlier in the file is left alone; only the loaded entry is saved or deleted', (t) => {
+  const file = tempFile(t);
+  const broken = '{"id":"mine","name":5,"nodes":[],"edges":[]}';
+  const valid = JSON.stringify(userEntry('mine', 'Valid'));
+  const hash = writeFile(file, `[\n  ${broken},\n  ${valid}\n]\n`);
+  assert.deepEqual(loadDefinitions(file).defs.map(({ name }) => name), ['Valid']);
+
+  const saved = saveDefinition(file, { ...flow('Edited'), id: 'mine', baseHash: hash }, { policy });
+  let text = fs.readFileSync(file, 'utf8');
+  assert.ok(text.startsWith(`[\n  ${broken},\n  {`), text);
+  assert.deepEqual(loadDefinitions(file).defs.map(({ name }) => name), ['Edited']);
+
+  deleteDefinition(file, 'mine', saved.hash);
+  text = fs.readFileSync(file, 'utf8');
+  assert.equal(text, `[\n  ${broken}\n]\n`);
+  assert.deepEqual(loadDefinitions(file).defs, []);
+});
+
+test('an id held only by broken entries is not found and the file stays unchanged', (t) => {
+  const file = tempFile(t);
+  const text = '[{"id":"mine","name":5,"nodes":[],"edges":[]}]';
+  const hash = writeFile(file, text);
+  assert.throws(() => saveDefinition(file, { ...flow(), id: 'mine', baseHash: hash }, { policy }), assertFlowError('not_found'));
+  assert.throws(() => deleteDefinition(file, 'mine', hash), assertFlowError('not_found'));
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+test('the hash check and the rename run under a lock file that is removed afterwards', (t) => {
+  const file = tempFile(t);
+  const lock = `${file}.lock`;
+  const seen: boolean[] = [];
+  const rename = (from: string, to: string) => {
+    seen.push(fs.existsSync(lock) && fs.readFileSync(lock, 'utf8') === String(process.pid));
+    fs.renameSync(from, to);
+  };
+  const saved = saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, { rename });
+  deleteDefinition(file, saved.id, saved.hash, { rename });
+  assert.deepEqual(seen, [true, true]);
+  assert.deepEqual(leftovers(file), []);
+});
+
+test('a lock held by a live process makes save and delete a busy conflict without touching the file', (t) => {
+  const file = tempFile(t);
+  const text = JSON.stringify([userEntry('mine')]);
+  const hash = writeFile(file, text);
+  fs.writeFileSync(`${file}.lock`, String(process.pid));
+  assert.throws(() => saveDefinition(file, { ...flow(), id: 'mine', baseHash: hash }, { lockWaitMs: 50 }),
+    assertFlowError('conflict', FILE_BUSY_MESSAGE));
+  assert.throws(() => deleteDefinition(file, 'mine', hash, { lockWaitMs: 50 }), assertFlowError('conflict', FILE_BUSY_MESSAGE));
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  assert.equal(fs.readFileSync(`${file}.lock`, 'utf8'), String(process.pid));
+});
+
+test('a second save on the same base hash after the first one is a conflict, so the first change is kept', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([userEntry('mine')]));
+  saveDefinition(file, { ...flow('First'), id: 'mine', baseHash: hash });
+  assert.throws(() => saveDefinition(file, { ...flow('Second'), id: 'mine', baseHash: hash }), assertFlowError('conflict'));
+  assert.deepEqual(loadDefinitions(file).defs.map(({ name }) => name), ['First']);
+});
+
+test('a lock left by a process that no longer exists is cleared and the save goes through', (t) => {
+  const file = tempFile(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // A pid far above any real one on Windows and Linux, so process.kill(pid, 0) reports it gone.
+  fs.writeFileSync(`${file}.lock`, '2147483646');
+  const saved = saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, { lockWaitMs: 0 });
+  assert.deepEqual(loadDefinitions(file).defs.map(({ id }) => id), [saved.id]);
+  assert.deepEqual(leftovers(file), []);
+});
+
+test('an old lock is treated as stale even when its pid looks alive', (t) => {
+  const file = tempFile(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, String(process.pid));
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, old, old);
+  saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, { lockWaitMs: 0 });
+  assert.deepEqual(leftovers(file), []);
 });

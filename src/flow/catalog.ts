@@ -36,6 +36,24 @@ export function isStoredEdge(value: unknown): value is Edge {
   return isRecord(value) && isSafeId(value.from) && isSafeId(value.to) && (value.kind === 'next' || value.kind === 'reject');
 }
 
+export type StoredEntryCheck = { ok: true; def: FlowDefinition } | { ok: false; error: string };
+
+// The one acceptance rule for a file entry; def-store picks its edit target with it, so both must stay in step.
+export function checkStoredEntry(entry: unknown, index: number): StoredEntryCheck {
+  const id = isRecord(entry) && isSafeId(entry.id) ? entry.id : undefined;
+  const label = id === undefined ? `Definition at index ${index}` : `Definition "${id}"`;
+  if (PRESETS.some((preset) => preset.id === id)) return { ok: false, error: `${label} uses a preset id.` };
+  if (!isRecord(entry) || id === undefined || typeof entry.name !== 'string' || isBlank(entry.name)
+    || !Array.isArray(entry.nodes) || !entry.nodes.every(isStoredNode)
+    || !Array.isArray(entry.edges) || !entry.edges.every(isStoredEdge)) {
+    return { ok: false, error: `${label} has invalid fields.` };
+  }
+  const def: FlowDefinition = { ...entry, id, name: entry.name, nodes: entry.nodes, edges: entry.edges, preset: false };
+  const result = validateDefinition(def, { mode: 'template' });
+  if (!result.ok) return { ok: false, error: `${label} is invalid. ${result.errors.map(({ message }) => message).join(' ')}` };
+  return { ok: true, def: result.def };
+}
+
 export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors: string[] } {
   let text: string;
   try {
@@ -51,30 +69,17 @@ export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors:
   const errors: string[] = [];
   const ids = new Set<string>();
   for (const [index, entry] of entries.entries()) {
-    const id = isRecord(entry) && isSafeId(entry.id) ? entry.id : undefined;
-    const label = id === undefined ? `Definition at index ${index}` : `Definition "${id}"`;
-    if (PRESETS.some((preset) => preset.id === id)) {
-      errors.push(`${label} uses a preset id.`);
+    const checked = checkStoredEntry(entry, index);
+    if (!checked.ok) {
+      errors.push(checked.error);
       continue;
     }
-    if (!isRecord(entry) || id === undefined || typeof entry.name !== 'string' || isBlank(entry.name)
-      || !Array.isArray(entry.nodes) || !entry.nodes.every(isStoredNode)
-      || !Array.isArray(entry.edges) || !entry.edges.every(isStoredEdge)) {
-      errors.push(`${label} has invalid fields.`);
+    if (ids.has(checked.def.id)) {
+      errors.push(`Definition "${checked.def.id}" has a duplicate id.`);
       continue;
     }
-    if (ids.has(id)) {
-      errors.push(`${label} has a duplicate id.`);
-      continue;
-    }
-    const def: FlowDefinition = { ...entry, id, name: entry.name, nodes: entry.nodes, edges: entry.edges, preset: false };
-    const result = validateDefinition(def, { mode: 'template' });
-    if (!result.ok) {
-      errors.push(`${label} is invalid. ${result.errors.map(({ message }) => message).join(' ')}`);
-      continue;
-    }
-    ids.add(id);
-    defs.push(result.def);
+    ids.add(checked.def.id);
+    defs.push(checked.def);
   }
   return { defs, errors };
 }
