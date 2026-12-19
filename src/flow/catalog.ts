@@ -12,7 +12,7 @@ const optionalString = (value: unknown): boolean => value === undefined || typeo
 const optionalNumber = (value: unknown): boolean => value === undefined || typeof value === 'number';
 
 // Check the JSON shape before passing it to the graph validator, which expects typed nodes and edges.
-function isStoredNode(value: unknown): value is StepNode {
+export function isStoredNode(value: unknown): value is StepNode {
   if (!isRecord(value)) return false;
   const { id, kind, label, x, y, ai, model, effort, instruction, onFail, write, implement, review, approve } = value;
   if (!isSafeId(id) || typeof kind !== 'string' || !stepKinds.has(kind) || typeof label !== 'string'
@@ -32,7 +32,7 @@ function isStoredNode(value: unknown): value is StepNode {
     && optionalString(reviewEach.model) && optionalString(reviewEach.effort) && optionalNumber(reviewEach.maxRework));
 }
 
-function isStoredEdge(value: unknown): value is Edge {
+export function isStoredEdge(value: unknown): value is Edge {
   return isRecord(value) && isSafeId(value.from) && isSafeId(value.to) && (value.kind === 'next' || value.kind === 'reject');
 }
 
