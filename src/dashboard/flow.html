@@ -751,8 +751,19 @@
     return JSON.stringify(value);
   }
 
+  // `implement: { mode: 'sequential' }` says nothing the kind does not, so it compares like no key: a node that had
+  // it and one whose per-task review was turned on and off again are the same edit.
+  function snapshotNode(node) {
+    if (!node || typeof node !== 'object' || !node.implement || typeof node.implement !== 'object') return node;
+    const keys = Object.keys(node.implement).filter((k) => node.implement[k] !== undefined);
+    if (keys.length !== 1 || node.implement.mode !== 'sequential') return node;
+    const copy = { ...node };
+    delete copy.implement;
+    return copy;
+  }
+
   function editSnapshot(edit) {
-    return stableJson({ name: edit.name, nodes: edit.nodes, edges: edit.edges });
+    return stableJson({ name: edit.name, nodes: (edit.nodes || []).map(snapshotNode), edges: edit.edges });
   }
 
   function isDirty(edit) {
@@ -936,7 +947,10 @@
         if (n.kind !== 'implement' || typeof value !== 'boolean') return node;
         if (value) {
           if (!each) n.implement = { ...(n.implement || {}), mode: 'sequential', reviewEach: { ai: isAiName(n.ai) ? n.ai : 'claude' } };
-        } else if (n.implement) delete n.implement.reviewEach;
+        } else if (n.implement) {
+          delete n.implement.reviewEach;
+          if (Object.keys(n.implement).every((k) => k === 'mode')) delete n.implement;
+        }
         return n;
       case 'reviewEach.ai':
         if (!each || !isAiName(value)) return node;
@@ -968,11 +982,31 @@
         }
         if (count === undefined) delete target.maxRework;
         else target.maxRework = count;
+        // An empty target is only the placeholder added above; the hub fills it from the reject line either way.
+        if (n.review && Object.keys(n.review).every((k) => k === 'reworkTo') && n.review.reworkTo === '') delete n.review;
         return n;
       }
       default:
         return node;
     }
+  }
+
+  // The retry count box shows only with retry chosen, so a digit typed there means retry even after the box was
+  // emptied a moment ago (which turned retry off, the way an emptied count does).
+  function applyRetryCount(node, value) {
+    if (formNumber(value, 'onFail.times') === undefined) return applyFormValue(node, 'onFail.times', value);
+    const retry = node && node.onFail && node.onFail.mode === 'retry' ? node : applyFormValue(node, 'onFail.mode', 'retry');
+    return applyFormValue(retry, 'onFail.times', value);
+  }
+
+  // What a number box shows for the node: '' when the key is not there.
+  function formNumberValue(node, field) {
+    if (!node) return '';
+    let value;
+    if (field === 'onFail.times') value = node.onFail && node.onFail.mode === 'retry' ? node.onFail.times : undefined;
+    else if (field === 'review.maxRework') value = node.review && node.review.maxRework;
+    else if (field === 'reviewEach.maxRework') value = node.implement && node.implement.reviewEach && node.implement.reviewEach.maxRework;
+    return value === undefined || value === null ? '' : String(value);
   }
   // --- end flow helpers ---
 
@@ -2177,31 +2211,45 @@
       const field = el.dataset.field;
       const read = () => (el.type === 'checkbox' ? el.checked : el.value);
       // Text and numbers are applied as typed without redrawing the form, which would take the caret away; a save
-      // answered meanwhile must see the change. Numbers redraw once typing ends, to show the value they were fitted to.
-      if ('live' in el.dataset || el.type === 'number') {
-        el.oninput = () => {
-          // An emptied retry count turns retry off; while typing, empty is only the step before the next digit.
-          if (field === 'onFail.times' && el.value.trim() === '') return;
-          updateEditNode(raw.id, field, read(), false);
+      // answered meanwhile must see every change, an emptied box included.
+      if ('live' in el.dataset) el.oninput = () => updateEditNode(raw.id, (n) => applyFormValue(n, field, read()));
+      else if (el.type === 'number') {
+        const apply = field === 'onFail.times' ? (n) => applyRetryCount(n, read()) : (n) => applyFormValue(n, field, read());
+        el.oninput = () => updateEditNode(raw.id, apply);
+        // Ends with the box losing focus, often to a click on another control in this panel; rebuilding the panel
+        // now would swap that control out from under the click, so only this box is brought in line.
+        el.onchange = () => fitNumberBox(el, raw.id, field);
+      } else {
+        el.onchange = () => {
+          updateEditNode(raw.id, (n) => applyFormValue(n, field, read(), state.meta && state.meta.combos));
+          // Other rows depend on these (effort list, retry count, per-task review); the click that changed it is over.
+          renderSide(true);
         };
       }
-      if (!('live' in el.dataset)) el.onchange = () => updateEditNode(raw.id, field, read(), true);
     });
   }
 
-  function updateEditNode(nodeId, field, value, redraw) {
+  function updateEditNode(nodeId, change) {
     const edit = state.edit;
     const index = edit ? edit.nodes.findIndex((n) => n.id === nodeId) : -1;
     if (index < 0) return;
-    const next = applyFormValue(edit.nodes[index], field, value, state.meta && state.meta.combos);
-    if (stableJson(next) !== stableJson(edit.nodes[index])) {
-      edit.nodes = edit.nodes.map((n, i) => (i === index ? next : n));
-      refreshCanvasNode(nodeId);
-      renderEditBar();
-      renderGraphTools();
-    }
-    // Also after an ignored or clamped value, so the input shows what the node holds.
-    if (redraw) renderSide(true);
+    const next = change(edit.nodes[index]);
+    if (stableJson(next) === stableJson(edit.nodes[index])) return;
+    edit.nodes = edit.nodes.map((n, i) => (i === index ? next : n));
+    refreshCanvasNode(nodeId);
+    renderEditBar();
+    renderGraphTools();
+  }
+
+  function fitNumberBox(el, nodeId, field) {
+    const node = state.edit && state.edit.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    el.value = formNumberValue(node, field);
+    if (field !== 'onFail.times' || (node.onFail && node.onFail.mode === 'retry')) return;
+    const mode = $('#side').querySelector('[data-field="onFail.mode"]');
+    if (mode) mode.value = node.onFail ? node.onFail.mode : 'ask';
+    const box = el.closest('label');
+    if (box) box.remove();
   }
 
   function refreshCanvasNode(nodeId) {
