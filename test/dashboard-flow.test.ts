@@ -690,7 +690,7 @@ test('a review with no reject line is a blocking error on that node, in Korean',
   assert.ok(rows.every((r: any) => r.level === 'error'));
 });
 
-test('a cycle is a blocking error for the whole flow and marks no node', () => {
+test('a cycle is a blocking error for the whole flow, while the nodes it breaks are marked red', () => {
   const { nodeErrorMap, issueRows } = loadHelpers(FLOW_HTML);
   const input: EntryInput = {
     id: 'flow-loop0001', name: 'loop',
@@ -711,8 +711,8 @@ test('a cycle is a blocking error for the whole flow and marks no node', () => {
   assert.deepEqual(rows.find((r: any) => r.code === 'cycle'), {
     level: 'error', code: 'cycle', nodeId: null, where: '흐름 전체', text: '다음 선이 고리를 만듭니다',
   });
-  const marked = plain(nodeErrorMap(errors, {}));
-  assert.deepEqual(Object.keys(marked).sort(), [...new Set(errors.filter((e: any) => typeof e.nodeId === 'string').map((e: any) => e.nodeId))].sort());
+  // implement gets a merge error and report an orphan error; the cycle itself has no node.
+  assert.deepEqual(plain(nodeErrorMap(errors, {})), { implement: 'error', report: 'error' });
 });
 
 test('a combination outside the policy saves and comes back as a yellow warning on that node', () => {
@@ -766,6 +766,8 @@ test('a node added after removing a marked node does not take its id or its mark
   assert.equal(newNode('chat', reservedNodes(edit), {}, 0).id, 'chat');
   assert.equal(nodeErrorMap(edit.errors, edit.warnings)[added.id], undefined);
   assert.deepEqual(plain(reservedNodes(null)), []);
+  const waiting = { nodes: [{ id: 'implement' }], edges: [], errors: [], warnings: {}, pendingIds: ['implement', 'review'] };
+  assert.equal(newNode('review', reservedNodes(waiting), {}, 0).id, 'review-2', 'a node removed while its save is out keeps its id taken');
   assert.deepEqual(plain(reservedNodes({ nodes: [{ id: 'a' }] })), [{ id: 'a' }]);
 });
 

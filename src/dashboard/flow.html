@@ -827,9 +827,10 @@
   }
 
   // Ids the last save answer points at stay taken: a node added under a removed node's id would inherit its marks.
+  // So do the ids of a save still waiting for its answer, which will point at the nodes as they were sent.
   function reservedNodes(edit) {
     if (!edit) return [];
-    const ids = new Set();
+    const ids = new Set(Array.isArray(edit.pendingIds) ? edit.pendingIds : []);
     for (const e of edit.errors || []) if (e && typeof e.nodeId === 'string') ids.add(e.nodeId);
     for (const [key, list] of Object.entries(edit.warnings || {})) {
       for (const w of Array.isArray(list) ? list : []) {
@@ -1465,6 +1466,7 @@
     // Send a copy: canvas edits made while the request is out must not change what the hub is told was saved.
     const sent = editSnapshot(edit);
     const body = JSON.parse(JSON.stringify({ name: edit.name, nodes: edit.nodes, edges: edit.edges, baseHash: edit.hash }));
+    edit.pendingIds = body.nodes.map((n) => n.id);
     try {
       const saved = await api('POST', '/api/flows/definitions' + (edit.id ? '/' + encodeURIComponent(edit.id) : ''), body);
       if (state.edit !== edit) return;
@@ -1497,6 +1499,9 @@
       else if (err.status === 400 && edit.errors.length) state.editMsg = { text: '저장하지 못함: ' + err.message + ' (' + edit.errors.length + '건)', ok: false };
       else state.editMsg = { text: '저장하지 못함: ' + err.message, ok: false };
       renderEditBar();
+    } finally {
+      // The answer's own ids are reserved from here on through its errors and warnings.
+      edit.pendingIds = [];
     }
   }
 
@@ -1672,6 +1677,7 @@
   function selectIssueNode(nodeId) {
     if (!state.edit) { editFlow(nodeId); return; }
     if (!state.edit.nodes.some((n) => n.id === nodeId)) return;
+    clearLineSelection();
     state.selectedNode = nodeId;
     state.preview = null;
     markSelected();
@@ -2061,16 +2067,19 @@
     node.y = spot.y;
     edit.nodes = [...edit.nodes, node];
     state.selectedNode = node.id;
-    // The Delete key prefers a selected line; one picked before this add must not be what the key removes.
-    if (editor && editor.connection_selected) {
-      editor.connection_selected.classList.remove('selected');
-      editor.connection_selected = null;
-    }
+    clearLineSelection();
     if (editCanvasLive()) drawNode(editor, node, edit.nodes.length - 1, null, 'pending', drawOutputs(node, edit.edges));
     else renderGraph();
     editChanged(true);
     // The Delete key is heard on the canvas; focus stays on the palette button otherwise.
     $('#drawflow').focus({ preventScroll: true });
+  }
+
+  // The Delete key prefers a selected line; one picked before a node is chosen elsewhere must not be what it removes.
+  function clearLineSelection() {
+    if (!editor || !editor.connection_selected) return;
+    editor.connection_selected.classList.remove('selected');
+    editor.connection_selected = null;
   }
 
   function removeEditNode(nodeId) {
