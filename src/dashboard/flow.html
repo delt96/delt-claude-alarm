@@ -538,6 +538,18 @@
     return [AI_NAMES[n.ai] || n.ai, n.model, n.effort].filter(Boolean).join(' · ');
   }
 
+  // Main-path steps first, then the rest in list order, so every node gets its own number even mid-edit.
+  function nodeNumbers(def) {
+    const nums = Object.create(null);
+    const order = mainPathOf(def);
+    order.forEach((id, i) => { nums[id] = i + 1; });
+    let n = order.length;
+    for (const node of (def && def.nodes) || []) {
+      if (!(node.id in nums)) nums[node.id] = ++n;
+    }
+    return nums;
+  }
+
   function nodeHtml(node, index, step) {
     const extra = node.kind === 'implement' && node.implement && node.implement.reviewEach ? '순서대로 · 작업마다 리뷰'
       : node.kind === 'write' && node.write && node.write.plan ? '구현계획' : '';
@@ -1528,9 +1540,9 @@
     try {
       ed.clear();
       drawIds = new Map();
-      const order = mainPathOf(src.def);
+      const nums = nodeNumbers(src.def);
       const byStep = new Map();
-      const index = (id) => (order.includes(id) ? order.indexOf(id) : src.def.nodes.findIndex((n) => n.id === id));
+      const index = (id) => nums[id] - 1;
       for (const n of src.def.nodes) {
         const outs = src.def.edges.filter((e) => e.from === n.id);
         const ports = src.edit ? drawOutputs(n, src.def.edges) : { count: outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0 };
@@ -1638,7 +1650,18 @@
     return a.from === b.from && a.to === b.to && a.kind === b.kind;
   }
 
+  function renumberNodes() {
+    const nums = nodeNumbers(state.edit);
+    $('#drawflow').querySelectorAll('.drawflow-node').forEach((el) => {
+      const id = drawIds.get(el.id);
+      const node = id !== undefined && state.edit.nodes.find((n) => n.id === id);
+      const title = node && el.querySelector('.node-title');
+      if (title) title.textContent = nums[id] + ' ' + node.label;
+    });
+  }
+
   function editChanged(side) {
+    if (editCanvasLive()) renumberNodes();
     renderEditBar();
     markSelected();
     if (side) renderSide(true);
@@ -1707,6 +1730,11 @@
     node.y = spot.y;
     edit.nodes = [...edit.nodes, node];
     state.selectedNode = node.id;
+    // The Delete key prefers a selected line; one picked before this add must not be what the key removes.
+    if (editor && editor.connection_selected) {
+      editor.connection_selected.classList.remove('selected');
+      editor.connection_selected = null;
+    }
     if (editCanvasLive()) drawNode(editor, node, edit.nodes.length - 1, null, 'pending', drawOutputs(node, edit.edges));
     else renderGraph();
     editChanged(true);

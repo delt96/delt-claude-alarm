@@ -592,6 +592,26 @@ test('one Delete press removes one thing: the selected line first, else the node
   assert.equal(deleteKeyAction({ key: 'Delete' }, false, false), 'drawflow', 'view mode keeps Drawflow as is');
 });
 
+test('step numbers follow the main path, then the rest in list order, and never repeat mid-edit', () => {
+  const { nodeNumbers } = loadHelpers(FLOW_HTML);
+  const sdd = PRESETS.find((p) => p.id === 'sdd')!;
+  const nums = plain(nodeNumbers(sdd));
+  assert.deepEqual(sdd.nodes.map((n) => nums[n.id]), sdd.nodes.map((_, i) => i + 1));
+
+  const node = (id: string) => ({ id, kind: 'implement', label: id, x: 0, y: 0 });
+  // 1-2-3 with 2 removed and a new node added and linked: the old 3 becomes 2, the new one 3.
+  const relinked = { nodes: [node('new'), node('a'), node('c')], edges: [{ from: 'a', to: 'c', kind: 'next' }, { from: 'c', to: 'new', kind: 'next' }] };
+  assert.deepEqual(plain(nodeNumbers(relinked)), { a: 1, c: 2, new: 3 });
+  // Not yet relinked there are two starts and no main path; list order still gives distinct numbers.
+  const unlinked = { nodes: [node('a'), node('c'), node('new')], edges: [{ from: 'a', to: 'c', kind: 'next' }] };
+  assert.deepEqual(plain(nodeNumbers(unlinked)), { a: 1, c: 2, new: 3 });
+  // A path that does not start at the first listed node: off-path nodes come after it.
+  const later = { nodes: [node('x'), node('b'), node('c')], edges: [{ from: 'b', to: 'c', kind: 'next' }, { from: 'x', to: 'x', kind: 'reject' }] };
+  const n = plain(nodeNumbers(later));
+  assert.equal(new Set(Object.values(n)).size, 3);
+  assert.deepEqual(plain(nodeNumbers(undefined)), {});
+});
+
 test('an edit is dirty only when name, nodes or edges differ from the loaded copy', () => {
   const { isDirty, editSnapshot } = loadHelpers(FLOW_HTML);
   const def = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
