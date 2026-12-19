@@ -263,11 +263,13 @@ test('startup marks running files aborted and sends recovered summaries', async 
   assert.ok(recovered.rev > seeded.rev);
 });
 
-test('enabled alone yields empty metadata and rejects a start with a reason', async (t) => {
+test('enabled alone lists flows as unusable, keeps the rest empty and rejects a start with a reason', async (t) => {
   await fixture(t).start({ enabled: true });
   const meta = await (await get(META)).json();
   assert.equal(meta.empty, true);
-  for (const list of [meta.flows, meta.repos, meta.docDirs, ...Object.values(meta.combos)]) assert.deepEqual(list, []);
+  assert.ok(meta.flows.length > 0, 'definitions stay listed so they can still be edited');
+  assert.ok(meta.flows.every((f: { available: boolean }) => f.available === false));
+  for (const list of [meta.repos, meta.docDirs, ...Object.values(meta.combos)]) assert.deepEqual(list, []);
   const res = await post(RUNS, INPUT);
   assert.equal(res.status, 400);
   assert.match((await res.json()).error, /허용 목록이 비어 있음/);
@@ -655,9 +657,9 @@ test('definition routes reject bad ids and bodies with plain 400s and invalid gr
   const looped = await saveDef(DEFS, { ...body, ...cycle }, 400);
   assert.ok(looped.errors.some((e: { code: string }) => e.code === 'cycle'), JSON.stringify(looped.errors));
 
-  const unknownKey = editable();
-  Object.assign(unknownKey.nodes[0], { extra: true });
-  const shape = await saveDef(DEFS, { ...body, ...unknownKey }, 400);
+  const badField = editable();
+  Object.assign(badField.nodes[0], { label: 5 });
+  const shape = await saveDef(DEFS, { ...body, ...badField }, 400);
   assert.deepEqual(shape.errors.map((e: { code: string; nodeId?: string }) => [e.code, e.nodeId]), [['bad_value', 'chat']]);
 
   assert.equal(fs.existsSync(file), false, 'nothing is written for a rejected save');

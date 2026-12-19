@@ -872,6 +872,14 @@
   }
 
   // Both sides are meta entries built by the hub the same way, so any change to the stored flow shows up here.
+  // The shown flow is built from the normalised definition, so two different stored files can look equal there
+  // (a model written out as the policy default, say); the stored entry the screen loaded must still be the one on disk.
+  function sameStoredDef(shownDefs, freshDefs, id) {
+    const shown = rawDefOf(shownDefs, id);
+    const fresh = rawDefOf(freshDefs, id);
+    return !!shown && !!fresh && JSON.stringify(shown) === JSON.stringify(fresh);
+  }
+
   function sameShownFlow(shown, fresh) {
     if (!shown || !fresh) return false;
     return JSON.stringify({ name: shown.name, def: shown.def }) === JSON.stringify({ name: fresh.name, def: fresh.def });
@@ -1466,10 +1474,12 @@
     const flow = metaFlow();
     if (!flow || flow.preset || !state.defs) return;
     let pair;
+    let after;
     try {
       const before = await api('GET', '/api/flows/definitions');
       const meta = await api('GET', '/api/flows/meta');
-      pair = pairMetaWithHash(before, meta, await api('GET', '/api/flows/definitions'));
+      after = await api('GET', '/api/flows/definitions');
+      pair = pairMetaWithHash(before, meta, after);
     } catch (err) {
       state.defNotice = { text: '지우지 못함: 정의를 다시 읽지 못했습니다(' + err.message + ')', ok: false };
       renderStart();
@@ -1481,7 +1491,7 @@
       return;
     }
     const fresh = pair.meta.flows.find((f) => f.id === flow.id);
-    if (!sameShownFlow(flow, fresh)) {
+    if (!sameShownFlow(flow, fresh) || !sameStoredDef(state.defs, after, flow.id)) {
       state.defNotice = { text: '지우지 않음: 흐름 "' + flow.name + '"이 다른 곳에서 바뀌었거나 사라졌습니다 — 화면을 새로 읽었습니다. 확인 뒤 다시 지우세요', ok: false };
       await loadMeta();
       return;
@@ -2384,7 +2394,7 @@
     if (has('review.maxRework')) parts.push(numberHtml('review.maxRework', node.review && node.review.maxRework, '되돌림 횟수(0~5)', '기본 2'));
     if (has('reworkTo')) {
       const target = node.kind === 'review' ? node.review && node.review.reworkTo : node.approve && node.approve.reworkTo;
-      const none = node.kind === 'review' ? '없음 — 반려 선을 그으세요' : '없음 — 승인 화면에서 고릅니다';
+      const none = node.kind === 'review' ? '없음 — 반려 선을 그으세요' : '없음 — 실행할 때는 바로 앞 작성·구현 단계가 기본 반려 대상이 되고, 보기 화면에 그 선이 나옵니다';
       parts.push('<div class="ro"><span>반려 대상</span><span>' + esc(target ? labelOf(target) : none) + '</span><span class="why">도식의 반려 선으로 정합니다.</span></div>');
     }
     if (has('fullAccess')) {

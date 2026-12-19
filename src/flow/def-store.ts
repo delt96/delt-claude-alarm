@@ -79,34 +79,6 @@ export function readEditable(file: string): EditableDefinitions {
 const lossyProblem = (id: string) =>
   `Definition "${id}" has a number JSON cannot hold (such as 1e400); it cannot be edited here until the file is fixed by hand.`;
 
-type KeyTree = { readonly [key: string]: KeyTree | null };
-
-const nodeKeys: KeyTree = {
-  id: null, kind: null, label: null, x: null, y: null, ai: null, model: null, effort: null, instruction: null,
-  onFail: { mode: null, times: null },
-  write: { plan: null },
-  implement: { mode: null, reviewEach: { ai: null, model: null, effort: null, maxRework: null } },
-  review: { reworkTo: null, maxRework: null },
-  approve: { reworkTo: null },
-};
-
-function collectUnknown(value: Record<string, unknown>, allowed: KeyTree, prefix: string, out: string[]): void {
-  for (const [key, child] of Object.entries(value)) {
-    if (!Object.hasOwn(allowed, key)) {
-      out.push(`${prefix}${key}`);
-      continue;
-    }
-    const nested = allowed[key];
-    if (nested && isRecord(child)) collectUnknown(child, nested, `${prefix}${key}.`, out);
-  }
-}
-
-export function unknownKeys(node: unknown): string[] {
-  const out: string[] = [];
-  if (isRecord(node)) collectUnknown(node, nodeKeys, '', out);
-  return out;
-}
-
 export type StoredEntry = { id: string; name: string; nodes: StepNode[]; edges: Edge[] };
 export type EntryInput = { id: string; name: unknown; nodes: unknown; edges: unknown };
 export type FlowWarnings = Record<string, DefinitionError[]>;
@@ -148,13 +120,8 @@ function shapeErrors({ id, name, nodes, edges }: EntryInput): DefinitionError[] 
     for (const [index, node] of nodes.entries()) {
       const nodeId = isRecord(node) && typeof node.id === 'string' ? node.id : undefined;
       const label = nodeId === undefined ? `Node at index ${index}` : `Node "${nodeId}"`;
-      const unknown = unknownKeys(node);
-      let message: string | undefined;
-      if (unknown.length) message = `${label} has unknown keys: ${unknown.join(', ')}.`;
-      else {
-        const checked = withoutSentTargets(node);
-        if (!isStoredNode(checked) || hasNonFiniteNumber(checked)) message = `${label} has invalid fields.`;
-      }
+      const checked = withoutSentTargets(node);
+      const message = !isStoredNode(checked) || hasNonFiniteNumber(checked) ? `${label} has invalid fields.` : undefined;
       if (message !== undefined) errors.push(nodeId === undefined ? { code: 'bad_value', message } : { code: 'bad_value', message, nodeId });
     }
   }
@@ -252,7 +219,6 @@ export type SaveResult = { id: string; hash: string; warnings: FlowWarnings };
 export type StoreDeps = {
   rename?: (from: string, to: string) => void;
   policy?: FlowPolicy;
-  lockWaitMs?: number;
   afterTempWrite?: () => void;
 };
 
@@ -262,14 +228,6 @@ const STALE_MESSAGE = '다른 곳에서 정의 파일이 바뀜 — 다시 불�
 const LOSSY_MESSAGE = '정의에 JSON으로 다시 쓸 수 없는 숫자(1e400 등)가 있음 — 파일을 손으로 고친 뒤 다시 시도';
 const PRESET_MESSAGE = '프리셋은 고치거나 지울 수 없음';
 export const DUPLICATE_ID_MESSAGE = '같은 id의 정의가 파일에 여러 개 있음 — 지우면 다른 정의가 그 id로 나타나므로 파일을 손으로 고친 뒤 다시 시도';
-
-function stuckLockMessage(lock: string, pid: number): string {
-  return `정의 파일 잠금이 오래 풀리지 않음(${lock}, PID ${pid}) — 그 프로세스가 허브가 아니면 잠금 파일을 지운 뒤 다시 시도`;
-}
-
-function stuckGuardMessage(guard: string): string {
-  return `정의 파일 잠금 정리 중 끝난 프로세스의 파일이 남음(${guard}) — 저장 중인 허브가 없으면 이 파일을 지운 뒤 다시 시도`;
-}
 
 type Span = { start: number; end: number };
 type ArrayLayout = { open: number; close: number; items: Span[] };
@@ -390,99 +348,9 @@ function writeAtomic(file: string, text: string, baseHash: string, deps: StoreDe
   return hashBytes(bytes);
 }
 
-const LOCK_RETRY_MS = 25;
-const DEFAULT_LOCK_WAIT_MS = 1000;
-const STALE_LOCK_MS = 30_000;
-
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-type LockState = { stale: true } | { stale: false; stuckPid?: number };
-
-// A live holder is never taken over, however old its lock: a hub paused mid-save (debugger, sleep) would
-// otherwise finish its rename after ours on the same base hash. Age only clears a lock without a readable pid,
-// left by a crash between creating the file and writing the pid into it.
-function lockState(lock: string): LockState {
-  try {
-    const pid = Number(fs.readFileSync(lock, 'utf8'));
-    const old = Date.now() - fs.statSync(lock).mtimeMs > STALE_LOCK_MS;
-    if (!Number.isInteger(pid) || pid <= 0) return old ? { stale: true } : { stale: false };
-    if (!processAlive(pid)) return { stale: true };
-    return old ? { stale: false, stuckPid: pid } : { stale: false };
-  } catch {
-    // The holder released it between our create attempt and this read; the next attempt will tell.
-    return { stale: false };
-  }
-}
-
-function tryCreateLock(lock: string): boolean {
-  try {
-    fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    return false;
-  }
-}
-
-type Reclaim = { acquired: true } | { acquired: false; stuck?: string };
-
-// Judging the lock stale, deleting it and creating ours happen under a second lock. Without it two hubs that both
-// saw the same dead holder could each delete the lock the other had just made, and both would go on to write.
-// A plain acquire stays a single atomic create (wx), so it can only win while the lock file is absent.
-function reclaimStaleLock(lock: string, guard: string): Reclaim {
-  if (!tryCreateLock(guard)) {
-    const held = lockState(guard);
-    // Never cleared automatically: a second reclaimer deleting it would reopen the race it closes.
-    return held.stale ? { acquired: false, stuck: stuckGuardMessage(guard) } : { acquired: false };
-  }
-  try {
-    const held = lockState(lock);
-    if (!held.stale) {
-      // A reused pid keeps a dead hub's lock looking alive; only a person can tell, so name the file to remove.
-      return held.stuckPid === undefined ? { acquired: false } : { acquired: false, stuck: stuckLockMessage(lock, held.stuckPid) };
-    }
-    fs.rmSync(lock, { force: true });
-    return { acquired: tryCreateLock(lock) };
-  } finally {
-    fs.rmSync(guard, { force: true });
-  }
-}
-
-// The hash check and the rename must not interleave with another hub or CLI process writing the same file,
-// or two saves on the same base hash would both succeed and the later rename would drop the earlier change.
-function withFileLock<T>(file: string, waitMs: number, work: () => T): T {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const lock = `${file}.lock`;
-  const guard = `${file}.reclaim.lock`;
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    if (tryCreateLock(lock)) break;
-    const reclaim = reclaimStaleLock(lock, guard);
-    if (reclaim.acquired) break;
-    if (Date.now() >= deadline) throw new FlowError('conflict', reclaim.stuck ?? FILE_BUSY_MESSAGE);
-    sleepSync(LOCK_RETRY_MS);
-  }
-  try {
-    return work();
-  } finally {
-    fs.rmSync(lock, { force: true });
-  }
-}
-
 export function saveDefinition(file: string, input: SaveInput, deps: StoreDeps = {}): SaveResult {
   if (input.id !== undefined) refusePreset(input.id);
-  return withFileLock(file, deps.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, () => saveLocked(file, input, deps));
+  return saveLocked(file, input, deps);
 }
 
 function saveLocked(file: string, input: SaveInput, deps: StoreDeps): SaveResult {
@@ -506,7 +374,7 @@ function saveLocked(file: string, input: SaveInput, deps: StoreDeps): SaveResult
 
 export function deleteDefinition(file: string, id: string, baseHash: string, deps: StoreDeps = {}): SaveResult {
   refusePreset(id);
-  return withFileLock(file, deps.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, () => deleteLocked(file, id, baseHash, deps));
+  return deleteLocked(file, id, baseHash, deps);
 }
 
 function deleteLocked(file: string, id: string, baseHash: string, deps: StoreDeps): SaveResult {

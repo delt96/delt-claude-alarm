@@ -1041,7 +1041,6 @@ test('form values go into the node; an emptied field loses its key', () => {
 test('a node edited through the form still passes the hub shape check', async () => {
   const { applyFormValue, newNode } = loadHelpers(FLOW_HTML);
   const { isStoredNode } = await import('../src/flow/catalog.js');
-  const { unknownKeys } = await import('../src/flow/def-store.js');
   for (const kind of ['chat', 'write', 'implement', 'review', 'approve', 'report']) {
     let n = newNode(kind, [], { codex: [{ model: 'gpt-5', effort: 'high' }] }, 0);
     for (const [field, value] of [
@@ -1050,7 +1049,6 @@ test('a node edited through the form still passes the hub shape check', async ()
     ] as const) n = applyFormValue(n, field, value);
     const node = plain(n);
     assert.equal(isStoredNode(node), true, `${kind}: ${JSON.stringify(node)}`);
-    assert.deepEqual(unknownKeys(node), [], kind);
   }
 });
 
@@ -1108,3 +1106,15 @@ test('an implement block holding only its mode does not count as a change', () =
   bare.nodes[0].implement = { mode: 'parallel' };
   assert.equal(isDirty(bare), true, 'only the one mode there is compares as nothing');
 });
+test('sameStoredDef tells a stored entry that changed even when the shown flow looks the same', () => {
+  const { sameStoredDef } = loadHelpers(FLOW_HTML);
+  const shown = { defs: [{ id: 'mine', name: 'Mine', nodes: [{ id: 'chat', kind: 'chat' }], edges: [] }] };
+  const same = JSON.parse(JSON.stringify(shown));
+  const modelWritten = JSON.parse(JSON.stringify(shown));
+  Object.assign(modelWritten.defs[0].nodes[0], { model: 'opus', effort: 'high' });
+  assert.equal(sameStoredDef(shown, same, 'mine'), true);
+  assert.equal(sameStoredDef(shown, modelWritten, 'mine'), false, 'a default written out explicitly is still a change on disk');
+  assert.equal(sameStoredDef(shown, { defs: [] }, 'mine'), false);
+  assert.equal(sameStoredDef(null, same, 'mine'), false);
+});
+

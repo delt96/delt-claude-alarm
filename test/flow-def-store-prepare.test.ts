@@ -183,17 +183,15 @@ test('prepareEntry does not change its input', () => {
   assert.deepEqual(input, before);
 });
 
-test('unknown node keys at any level are rejected as bad_value with the node id', () => {
-  const top = implementReview();
-  nodeOf(top, 'implement').preset = true;
-  assert.deepEqual(errorsOf(top), [{ code: 'bad_value', nodeId: 'implement' }]);
-
-  const nested = implementReview();
-  nodeOf(nested, 'implement').implement = { mode: 'sequential', reviewEach: { ai: 'codex', times: 1 } };
-  const result = prepareEntry(nested);
-  assert.equal(result.ok, false);
-  assert.match(result.ok ? '' : result.errors[0].message, /implement\.reviewEach\.times/);
-  assert.deepEqual(errorsOf(nested), [{ code: 'bad_value', nodeId: 'implement' }]);
+test('keys the editor does not know are kept as they are, so an older hand-written node can still be saved', () => {
+  const input = implementReview();
+  Object.assign(nodeOf(input, 'implement'), { note: 'kept' });
+  nodeOf(input, 'implement').implement = { mode: 'sequential', reviewEach: { ai: 'codex', times: 1 } } as never;
+  const result = prepareEntry(input);
+  assert.equal(result.ok, true);
+  const node = result.ok ? nodeOf(result.entry, 'implement') as unknown as Record<string, unknown> : {};
+  assert.equal(node.note, 'kept');
+  assert.deepEqual((node.implement as { reviewEach: unknown }).reviewEach, { ai: 'codex', times: 1 });
 });
 
 test('malformed nodes, edges, lists and names are rejected before graph checks', () => {

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isStoredEdge, isStoredNode, loadDefinitions } from '../src/flow/catalog.js';
-import { deleteDefinition, NO_FILE_HASH, readEditable, readRaw, saveDefinition, unknownKeys } from '../src/flow/def-store.js';
+import { deleteDefinition, NO_FILE_HASH, readEditable, readRaw, saveDefinition } from '../src/flow/def-store.js';
 
 function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-def-store-'));
@@ -91,39 +91,6 @@ test('the same bytes give the same hash and different bytes a different one', (t
   assert.match(readRaw(a).hash, /^[0-9a-f]{64}$/);
   fs.writeFileSync(b, `${text}\n`);
   assert.notEqual(readRaw(a).hash, readRaw(b).hash);
-});
-
-test('unknownKeys accepts every allowed key', () => {
-  const node = {
-    id: 'impl', kind: 'implement', label: 'Impl', x: 1, y: 2, ai: 'claude', model: 'm', effort: 'e', instruction: 'go',
-    onFail: { mode: 'retry', times: 2 },
-    write: { plan: true },
-    implement: { mode: 'sequential', reviewEach: { ai: 'codex', model: 'm', effort: 'e', maxRework: 1 } },
-    review: { reworkTo: 'impl', maxRework: 1 },
-    approve: { reworkTo: 'impl' },
-  };
-  assert.deepEqual(unknownKeys(node), []);
-});
-
-test('unknownKeys finds unknown keys at the top level and at every nested level', () => {
-  const node = {
-    id: 'impl', kind: 'implement', label: 'Impl', x: 0, y: 0, preset: true, reworkTo: 'x',
-    onFail: { mode: 'ask', extra: 1 },
-    write: { plan: false, draft: true },
-    implement: { mode: 'sequential', parallel: true, reviewEach: { ai: 'codex', times: 3 } },
-    review: { reworkTo: 'impl', note: '' },
-    approve: { reworkTo: 'impl', ai: 'claude' },
-  };
-  assert.deepEqual(unknownKeys(node).sort(), [
-    'approve.ai', 'implement.parallel', 'implement.reviewEach.times', 'onFail.extra',
-    'preset', 'review.note', 'reworkTo', 'write.draft',
-  ]);
-});
-
-test('unknownKeys ignores non-object values and does not descend into leaf keys', () => {
-  assert.deepEqual(unknownKeys(null), []);
-  assert.deepEqual(unknownKeys('node'), []);
-  assert.deepEqual(unknownKeys({ label: { nested: 1 }, onFail: 'ask' }), []);
 });
 
 test('isStoredNode and isStoredEdge are exported with their existing shape checks', () => {

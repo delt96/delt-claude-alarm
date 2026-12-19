@@ -287,7 +287,7 @@ export class FlowManager {
     if (pathname === '/api/flows/meta') {
       const policy = this.readPolicy();
       const empty = policy.isEmpty();
-      const flows = empty ? [] : this.catalog.list().map((entry) => ({
+      const flows = this.catalog.list().map((entry) => ({
         ...entry,
         preflight: this.engine.preflight(entry.def, mainPath(entry.def)[0]),
       }));
