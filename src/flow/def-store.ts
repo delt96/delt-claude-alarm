@@ -20,19 +20,25 @@ export function hashBytes(bytes: Buffer | string): string {
 }
 
 type RawText = RawDefinitions & { text?: string };
+type FileBytes = { hash: string; bytes: Buffer } | { hash: string; bytes?: undefined; problem?: string };
 
-function readRawText(file: string): RawText {
-  let bytes: Buffer;
+function readFileBytes(file: string): FileBytes {
   try {
-    bytes = fs.readFileSync(file);
+    const bytes = fs.readFileSync(file);
+    return { hash: hashBytes(bytes), bytes };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     // No problem here: callers tell a missing file (first save may create it) from a broken one by this.
-    if (code === 'ENOENT') return { hash: NO_FILE_HASH, entries: null };
+    if (code === 'ENOENT') return { hash: NO_FILE_HASH };
     // The hash here is only a marker and repeats for the same error; callers must refuse on `problem` before comparing hashes.
-    return { hash: `${UNREADABLE_PREFIX}${code ?? 'unknown'}`, entries: null, problem: `Could not read definitions file (${code ?? 'unknown error'}).` };
+    return { hash: `${UNREADABLE_PREFIX}${code ?? 'unknown'}`, problem: `Could not read definitions file (${code ?? 'unknown error'}).` };
   }
-  const hash = hashBytes(bytes);
+}
+
+function readRawText(file: string): RawText {
+  const read = readFileBytes(file);
+  if (read.bytes === undefined) return { hash: read.hash, entries: null, ...(read.problem !== undefined && { problem: read.problem }) };
+  const { hash, bytes } = read;
   let text: string;
   try {
     // Buffer.toString would turn invalid bytes into U+FFFD and a later save would write them back changed.
@@ -57,11 +63,15 @@ export type EditableDefinitions = { hash: string; defs: unknown[]; problems: str
 
 // `defs` are the untouched file entries (no policy defaults filled in) for the ids loadDefinitions accepts,
 // so the editor saves back only what the user wrote.
+// Decoded leniently like loadDefinitions (invalid bytes become U+FFFD) so the list matches the flows the hub runs;
+// saving still decodes strictly and refuses such a file, so these replaced characters are never written back.
 export function readEditable(file: string): EditableDefinitions {
-  const { hash, entries, problem } = readRaw(file);
-  if (entries === null) return { hash, defs: [], problems: problem === undefined ? [] : [problem] };
+  const read = readFileBytes(file);
+  if (read.bytes === undefined) return { hash: read.hash, defs: [], problems: read.problem === undefined ? [] : [read.problem] };
+  const entries = parseJsonText(read.bytes.toString('utf8'));
+  if (!Array.isArray(entries)) return { hash: read.hash, defs: [], problems: ['Definitions file must contain a JSON array.'] };
   const { indexes, errors } = acceptEntries(entries);
-  return { hash, defs: indexes.map((index) => entries[index]), problems: errors };
+  return { hash: read.hash, defs: indexes.map((index) => entries[index]), problems: errors };
 }
 
 type KeyTree = { readonly [key: string]: KeyTree | null };

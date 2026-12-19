@@ -709,3 +709,44 @@ test('definition writes stay open while recovery gates run writes', async (t) =>
     recover.resolve('ended');
   }
 });
+
+test('an overwrite with an invalid graph gets the structured 400 and leaves the file alone', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+  const file = path.join(fx.dir, 'definitions.json');
+  const created = await saveDef(DEFS, { name: '내 흐름', ...editable(), baseHash: (await readDefs()).hash }, 201);
+  const bytes = fs.readFileSync(file);
+  const url = `${DEFS}/${created.id}`;
+
+  const noReject = editable();
+  noReject.edges = noReject.edges.filter((edge) => !(edge.from === 'final-review' && edge.kind === 'reject'));
+  const missing = await saveDef(url, { name: '고침', ...noReject, baseHash: created.hash }, 400);
+  assert.equal(missing.error, '정의가 올바르지 않음');
+  assert.ok(missing.errors.some((e: { code: string; nodeId?: string }) => e.code === 'missing_field' && e.nodeId === 'final-review'),
+    JSON.stringify(missing.errors));
+
+  const cycle = editable();
+  cycle.edges.push({ from: 'report', to: 'chat', kind: 'next' });
+  const looped = await saveDef(url, { name: '고침', ...cycle, baseHash: created.hash }, 400);
+  assert.equal(looped.error, '정의가 올바르지 않음');
+  assert.ok(looped.errors.some((e: { code: string }) => e.code === 'cycle'), JSON.stringify(looped.errors));
+
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.equal((await readDefs()).hash, created.hash);
+});
+
+test('the definition list shows a flow the hub runs even with invalid UTF-8 bytes, and a save refuses that file', async (t) => {
+  const fx = fixture(t);
+  const file = path.join(fx.dir, 'definitions.json');
+  const [before, after] = JSON.stringify({ id: 'mine', name: 'Mine', ...editable() }).split('"Mine"');
+  const bytes = Buffer.concat([Buffer.from(`[${before}"Mi`), Buffer.from([0xff]), Buffer.from(`ne"${after}]`)]);
+  fs.writeFileSync(file, bytes);
+  await fx.start();
+  assert.ok((await (await get(META)).json()).flows.some((f: { id: string }) => f.id === 'mine'));
+  const listed = await readDefs();
+  assert.deepEqual(listed.defs.map((d: { id: string; name: string }) => [d.id, d.name]), [['mine', 'Mi\ufffdne']]);
+  assert.deepEqual(listed.problems, []);
+  await saveDef(`${DEFS}/mine`, { name: 'x', ...editable(), baseHash: listed.hash }, 409);
+  await saveDef(`${DEFS}/mine/delete`, { baseHash: listed.hash }, 409);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});

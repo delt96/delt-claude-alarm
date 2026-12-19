@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isStoredEdge, isStoredNode, loadDefinitions } from '../src/flow/catalog.js';
-import { NO_FILE_HASH, readRaw, unknownKeys } from '../src/flow/def-store.js';
+import { NO_FILE_HASH, readEditable, readRaw, saveDefinition, unknownKeys } from '../src/flow/def-store.js';
 
 function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-def-store-'));
@@ -132,4 +132,37 @@ test('isStoredNode and isStoredEdge are exported with their existing shape check
   assert.equal(isStoredNode({ ...goodEntry.nodes[0], x: Number.NaN }), false);
   assert.equal(isStoredEdge({ from: 'a', to: 'b', kind: 'next' }), true);
   assert.equal(isStoredEdge({ from: 'a', to: 'b', kind: 'loop' }), false);
+});
+
+test('readEditable lists what loadDefinitions accepts, invalid UTF-8 bytes included, while a save still refuses that file', (t) => {
+  const file = path.join(tempDir(t), 'definitions.json');
+  const entry = JSON.stringify(goodEntry);
+  const [before, after] = entry.split('Mine');
+  const bytes = Buffer.concat([Buffer.from(`[${before}Mi`), Buffer.from([0xff]), Buffer.from(`ne${after}]`)]);
+  fs.writeFileSync(file, bytes);
+  const loaded = loadDefinitions(file);
+  assert.deepEqual(loaded.defs.map(({ id }) => id), ['mine']);
+  const editable = readEditable(file);
+  assert.equal(editable.hash, createHash('sha256').update(bytes).digest('hex'));
+  assert.deepEqual(editable.defs.map((def) => (def as { id: string }).id), ['mine']);
+  assert.equal((editable.defs[0] as { name: string }).name, 'Mi\ufffdne');
+  assert.deepEqual(editable.problems, loaded.errors);
+  assert.throws(() => saveDefinition(file, { id: 'mine', name: 'x', nodes: goodEntry.nodes, edges: [], baseHash: editable.hash }),
+    { code: 'conflict' });
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
+test('readEditable matches loadDefinitions for missing, non-array, unreadable and mixed files', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'definitions.json');
+  assert.deepEqual(readEditable(file), { hash: NO_FILE_HASH, defs: [], problems: [] });
+  fs.writeFileSync(file, '{"id":"mine"}');
+  assert.deepEqual(readEditable(file).problems, loadDefinitions(file).errors);
+  assert.deepEqual(readEditable(dir).problems, loadDefinitions(dir).errors);
+  assert.match(readEditable(dir).hash, /^unreadable:/);
+  const entries = ['just a string', goodEntry, { ...goodEntry, name: 'Duplicate' }];
+  fs.writeFileSync(file, JSON.stringify(entries));
+  const editable = readEditable(file);
+  assert.deepEqual(editable.defs, [goodEntry]);
+  assert.deepEqual(editable.problems, loadDefinitions(file).errors);
 });
