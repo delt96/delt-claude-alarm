@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { validateDefinition } from './definition.js';
+import { validateDefinition, type DefinitionError } from './definition.js';
 import type { FlowPolicy } from './policy.js';
 import { PRESETS } from './presets.js';
 import { isBlank } from './text.js';
@@ -95,8 +95,10 @@ function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy:
   if (missingEffort) target.effort = defaults.effort;
 }
 
-export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
-  { ok: true; def: FlowDefinition } | { ok: false; reasons: string[]; def?: FlowDefinition } {
+export type RunnableIssue = DefinitionError;
+
+export function checkRunnable(def: FlowDefinition, policy: FlowPolicy):
+  { ok: true; def: FlowDefinition } | { ok: false; issues: RunnableIssue[]; def: FlowDefinition } {
   const candidate = structuredClone(def);
   for (const node of candidate.nodes) {
     if (node.kind !== 'approve' && node.kind !== 'report') fillDefaults(node, policy);
@@ -107,13 +109,21 @@ export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
   });
   if (result.ok) return result;
 
-  const reasons = result.errors.map(({ nodeId, message }) => {
-    if (nodeId === undefined) return message;
+  const issues = result.errors.map((error) => {
+    const { nodeId, message } = error;
+    if (nodeId === undefined) return error;
     const node = candidate.nodes.find(({ id }) => id === nodeId);
     const ai = message.startsWith('reviewEach.') ? node?.implement?.reviewEach?.ai : node?.ai;
-    return `Node "${nodeId}"${ai ? ` (${ai})` : ''}. ${message}`;
+    return { ...error, message: `Node "${nodeId}"${ai ? ` (${ai})` : ''}. ${message}` };
   });
-  return { ok: false, reasons, def: candidate };
+  return { ok: false, issues, def: candidate };
+}
+
+export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
+  { ok: true; def: FlowDefinition } | { ok: false; reasons: string[]; def?: FlowDefinition } {
+  const result = checkRunnable(def, policy);
+  if (result.ok) return result;
+  return { ok: false, reasons: result.issues.map(({ message }) => message), def: result.def };
 }
 
 type CatalogEntry = {

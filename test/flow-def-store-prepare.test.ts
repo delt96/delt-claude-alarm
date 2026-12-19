@@ -1,0 +1,230 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { loadDefinitions, resolveDefinition } from '../src/flow/catalog.js';
+import { FLOW_WARNING_KEY, newFlowId, prepareEntry, warningsFor, type EntryInput, type StoredEntry } from '../src/flow/def-store.js';
+import { validateDefinition } from '../src/flow/definition.js';
+import { FlowPolicy } from '../src/flow/policy.js';
+import { PRESETS } from '../src/flow/presets.js';
+import { isSafeId } from '../src/shared/control-protocol.js';
+
+const policy = new FlowPolicy({
+  combos: [
+    { ai: 'claude', model: 'claude-opus-4-6', effort: 'high' },
+    { ai: 'codex', model: 'gpt-5.4', effort: 'medium' },
+  ],
+});
+
+function presetInput(id: string): EntryInput {
+  const { preset: _preset, ...rest } = structuredClone(PRESETS.find((def) => def.id === id)!);
+  return { ...rest, id: 'flow-copy0001', name: `${rest.name} copy` };
+}
+
+function implementReview(): EntryInput {
+  return {
+    id: 'flow-ir000001', name: 'Implement and review',
+    nodes: [
+      { id: 'implement', kind: 'implement', label: 'Implement', x: 0, y: 0, ai: 'codex' },
+      { id: 'review', kind: 'review', label: 'Review', x: 240, y: 0, ai: 'codex', review: { reworkTo: 'implement' } },
+      { id: 'approve', kind: 'approve', label: 'Approve', x: 480, y: 0 },
+      { id: 'report', kind: 'report', label: 'Report', x: 720, y: 0 },
+    ],
+    edges: [
+      { from: 'implement', to: 'review', kind: 'next' },
+      { from: 'review', to: 'approve', kind: 'next' },
+      { from: 'approve', to: 'report', kind: 'next' },
+      { from: 'review', to: 'implement', kind: 'reject' },
+    ],
+  };
+}
+
+function prepared(input: EntryInput): StoredEntry {
+  const result = prepareEntry(input);
+  assert.ok(result.ok, JSON.stringify(!result.ok && result.errors));
+  return result.entry;
+}
+
+function errorsOf(input: EntryInput): Array<{ code: string; nodeId?: string }> {
+  const result = prepareEntry(input);
+  assert.equal(result.ok, false);
+  return result.ok ? [] : result.errors.map(({ code, nodeId }) => (nodeId === undefined ? { code } : { code, nodeId }));
+}
+
+function nodeOf(entry: StoredEntry | EntryInput, id: string): Record<string, unknown> {
+  return (entry.nodes as Array<Record<string, unknown>>).find((node) => node.id === id)!;
+}
+
+function roundTrip(t: TestContext, entry: StoredEntry): ReturnType<typeof loadDefinitions> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-def-prepare-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'definitions.json');
+  fs.writeFileSync(file, JSON.stringify([entry], null, 2));
+  return loadDefinitions(file);
+}
+
+test('a cloned preset keeps only the entered fields and no policy default model or effort', (t) => {
+  for (const presetId of ['design-then-implement', 'sdd']) {
+    const input = presetInput(presetId);
+    const entry = prepared(input);
+    assert.deepEqual(Object.keys(entry), ['id', 'name', 'nodes', 'edges']);
+    assert.equal('preset' in entry, false);
+    for (const node of entry.nodes) {
+      assert.equal(node.model, undefined);
+      assert.equal(node.effort, undefined);
+      assert.equal(node.implement?.reviewEach?.model, undefined);
+      assert.equal(node.implement?.reviewEach?.effort, undefined);
+    }
+    assert.deepEqual(entry.nodes, input.nodes);
+    assert.deepEqual(entry.edges, input.edges);
+    assert.deepEqual(warningsFor(entry, policy), {});
+
+    const loaded = roundTrip(t, entry);
+    assert.deepEqual(loaded.errors, []);
+    const expected = validateDefinition({ ...entry, preset: false }, { mode: 'template' });
+    assert.ok(expected.ok);
+    assert.deepEqual(loaded.defs, [expected.def]);
+  }
+});
+
+test('the entered maxRework is stored, not the normalized default', (t) => {
+  const input = presetInput('sdd');
+  const entry = prepared(input);
+  assert.equal(entry.nodes.find(({ id }) => id === 'final-review')!.review!.maxRework, undefined);
+  assert.equal(entry.nodes.find(({ id }) => id === 'implement')!.implement!.reviewEach!.maxRework, undefined);
+
+  const loaded = roundTrip(t, entry);
+  assert.equal(loaded.defs[0].nodes.find(({ id }) => id === 'final-review')!.review!.maxRework, 2);
+
+  (nodeOf(input, 'final-review').review as Record<string, unknown>).maxRework = 0;
+  assert.equal(prepared(input).nodes.find(({ id }) => id === 'final-review')!.review!.maxRework, 0);
+});
+
+test('blank model, effort and instruction keys are removed, including on reviewEach', () => {
+  const input = presetInput('sdd');
+  Object.assign(nodeOf(input, 'chat'), { model: '', effort: ' ', instruction: '' });
+  Object.assign(nodeOf(input, 'plan'), { model: 'claude-opus-4-6', instruction: 'Write it down.' });
+  (nodeOf(input, 'implement').implement as { reviewEach: Record<string, unknown> }).reviewEach = { ai: 'codex', model: '', effort: '' };
+  const entry = prepared(input);
+  const chat = entry.nodes.find(({ id }) => id === 'chat')!;
+  assert.equal('model' in chat || 'effort' in chat || 'instruction' in chat, false);
+  const plan = entry.nodes.find(({ id }) => id === 'plan')!;
+  assert.equal(plan.model, 'claude-opus-4-6');
+  assert.equal(plan.instruction, 'Write it down.');
+  assert.deepEqual(entry.nodes.find(({ id }) => id === 'implement')!.implement!.reviewEach, { ai: 'codex' });
+});
+
+test('the review rework target comes from the reject edge, not from the sent reworkTo', () => {
+  const input = implementReview();
+  nodeOf(input, 'review').review = { reworkTo: 'report', maxRework: 3 };
+  const entry = prepared(input);
+  assert.deepEqual(entry.nodes.find(({ id }) => id === 'review')!.review, { reworkTo: 'implement', maxRework: 3 });
+
+  delete nodeOf(input, 'review').review;
+  assert.deepEqual(prepared(input).nodes.find(({ id }) => id === 'review')!.review, { reworkTo: 'implement' });
+});
+
+test('a review without a reject edge fails with missing_field on that node', () => {
+  const input = implementReview();
+  input.edges = (input.edges as Array<{ kind: string }>).filter(({ kind }) => kind !== 'reject');
+  assert.deepEqual(errorsOf(input), [{ code: 'missing_field', nodeId: 'review' }]);
+});
+
+test('the approval rework target follows the reject edge and is removed when there is none', (t) => {
+  const input = implementReview();
+  nodeOf(input, 'approve').approve = { reworkTo: 'review' };
+  const withoutEdge = prepared(input);
+  assert.equal('approve' in withoutEdge.nodes.find(({ id }) => id === 'approve')!, false);
+  assert.deepEqual(roundTrip(t, withoutEdge).errors, []);
+
+  (input.edges as unknown[]).push({ from: 'approve', to: 'implement', kind: 'reject' });
+  const withEdge = prepared(input);
+  assert.deepEqual(withEdge.nodes.find(({ id }) => id === 'approve')!.approve, { reworkTo: 'implement' });
+  assert.deepEqual(roundTrip(t, withEdge).errors, []);
+});
+
+test('prepareEntry does not change its input', () => {
+  const input = implementReview();
+  nodeOf(input, 'review').review = { reworkTo: 'report' };
+  Object.assign(nodeOf(input, 'implement'), { model: '' });
+  const before = structuredClone(input);
+  prepared(input);
+  assert.deepEqual(input, before);
+});
+
+test('unknown node keys at any level are rejected as bad_value with the node id', () => {
+  const top = implementReview();
+  nodeOf(top, 'implement').preset = true;
+  assert.deepEqual(errorsOf(top), [{ code: 'bad_value', nodeId: 'implement' }]);
+
+  const nested = implementReview();
+  nodeOf(nested, 'implement').implement = { mode: 'sequential', reviewEach: { ai: 'codex', times: 1 } };
+  const result = prepareEntry(nested);
+  assert.equal(result.ok, false);
+  assert.match(result.ok ? '' : result.errors[0].message, /implement\.reviewEach\.times/);
+  assert.deepEqual(errorsOf(nested), [{ code: 'bad_value', nodeId: 'implement' }]);
+});
+
+test('malformed nodes, edges, lists and names are rejected before graph checks', () => {
+  const badNode = implementReview();
+  nodeOf(badNode, 'review').kind = 'deploy';
+  assert.deepEqual(errorsOf(badNode), [{ code: 'bad_value', nodeId: 'review' }]);
+
+  const badEdge = implementReview();
+  (badEdge.edges as unknown[]).push({ from: 'review', to: 'report', kind: 'loop' });
+  assert.deepEqual(errorsOf(badEdge), [{ code: 'bad_value' }]);
+
+  assert.deepEqual(errorsOf({ id: 'flow-x', name: ' ', nodes: 'x', edges: null }), [
+    { code: 'missing_field' }, { code: 'bad_value' }, { code: 'bad_value' },
+  ]);
+  assert.deepEqual(errorsOf({ ...implementReview(), nodes: [42] }), [{ code: 'bad_value' }]);
+});
+
+test('graph errors from the template validator are returned as they are', () => {
+  const input = implementReview();
+  (input.edges as unknown[]).push({ from: 'report', to: 'implement', kind: 'next' });
+  assert.ok(errorsOf(input).some(({ code }) => code === 'cycle'));
+});
+
+test('a combination outside the policy is only a warning and the entry is still prepared', (t) => {
+  const input = implementReview();
+  Object.assign(nodeOf(input, 'implement'), { model: 'gpt-unknown', effort: 'low' });
+  const entry = prepared(input);
+  assert.equal(entry.nodes.find(({ id }) => id === 'implement')!.model, 'gpt-unknown');
+  assert.deepEqual(roundTrip(t, entry).errors, []);
+
+  const warnings = warningsFor(entry, policy);
+  assert.deepEqual(Object.keys(warnings), ['implement']);
+  assert.deepEqual(warnings.implement.map(({ code }) => code), ['combo_not_allowed']);
+
+  const resolved = resolveDefinition({ ...entry, preset: false }, policy);
+  assert.equal(resolved.ok, false);
+  assert.deepEqual(warnings.implement.map(({ message }) => message), resolved.ok ? [] : resolved.reasons);
+});
+
+test('warnings group by node id and keep issues without a node under the flow key', () => {
+  const entry = prepared(implementReview());
+  const noCombos = new FlowPolicy({});
+  const warnings = warningsFor(entry, noCombos);
+  assert.deepEqual(Object.keys(warnings).sort(), ['implement', 'review']);
+  assert.ok(warnings.implement.every(({ code, nodeId }) => code === 'missing_field' && nodeId === 'implement'));
+  assert.equal(FLOW_WARNING_KEY, '_flow');
+});
+
+test('newFlowId makes a safe flow- id that avoids taken ids ignoring case', () => {
+  const id = newFlowId([]);
+  assert.match(id, /^flow-[a-z0-9]{8}$/);
+  assert.ok(isSafeId(id));
+
+  const sequences = [new Uint8Array(8).fill(0), new Uint8Array(8).fill(1)];
+  let call = 0;
+  const random = (size: number): Uint8Array => {
+    assert.equal(size, 8);
+    return sequences[Math.min(call++, sequences.length - 1)];
+  };
+  assert.equal(newFlowId(['FLOW-AAAAAAAA'], random), 'flow-bbbbbbbb');
+  assert.equal(call, 2);
+
+  assert.throws(() => newFlowId(['flow-aaaaaaaa'], () => new Uint8Array(8)), /unique flow id/);
+});

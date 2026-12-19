@@ -1,7 +1,13 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
+import { checkRunnable, isStoredEdge, isStoredNode } from './catalog.js';
+import { validateDefinition, type DefinitionError } from './definition.js';
+import type { FlowPolicy } from './policy.js';
+import { PRESETS } from './presets.js';
+import { isBlank } from './text.js';
+import type { Edge, StepNode } from './types.js';
 
 export const NO_FILE_HASH = 'none';
 
@@ -62,4 +68,104 @@ export function unknownKeys(node: unknown): string[] {
   const out: string[] = [];
   if (isRecord(node)) collectUnknown(node, nodeKeys, '', out);
   return out;
+}
+
+export type StoredEntry = { id: string; name: string; nodes: StepNode[]; edges: Edge[] };
+export type EntryInput = { id: string; name: unknown; nodes: unknown; edges: unknown };
+export type FlowWarnings = Record<string, DefinitionError[]>;
+export const FLOW_WARNING_KEY = '_flow';
+
+function shapeErrors({ name, nodes, edges }: EntryInput): DefinitionError[] {
+  const errors: DefinitionError[] = [];
+  if (typeof name !== 'string' || isBlank(name)) errors.push({ code: 'missing_field', message: 'name is required.' });
+  if (!Array.isArray(nodes)) errors.push({ code: 'bad_value', message: 'nodes must be an array.' });
+  else {
+    for (const [index, node] of nodes.entries()) {
+      const nodeId = isRecord(node) && typeof node.id === 'string' ? node.id : undefined;
+      const label = nodeId === undefined ? `Node at index ${index}` : `Node "${nodeId}"`;
+      const unknown = unknownKeys(node);
+      let message: string | undefined;
+      if (unknown.length) message = `${label} has unknown keys: ${unknown.join(', ')}.`;
+      else if (!isStoredNode(node)) message = `${label} has invalid fields.`;
+      if (message !== undefined) errors.push(nodeId === undefined ? { code: 'bad_value', message } : { code: 'bad_value', message, nodeId });
+    }
+  }
+  if (!Array.isArray(edges)) errors.push({ code: 'bad_value', message: 'edges must be an array.' });
+  else {
+    for (const [index, edge] of edges.entries()) {
+      if (!isStoredEdge(edge)) errors.push({ code: 'bad_value', message: `Edge at index ${index} is invalid.` });
+    }
+  }
+  return errors;
+}
+
+function dropBlank<T extends object>(target: T, keys: Array<keyof T>): void {
+  for (const key of keys) {
+    const value = target[key];
+    if (typeof value === 'string' && isBlank(value)) delete target[key];
+  }
+}
+
+// The reject edge is the only source of a rework target; whatever reworkTo the client sent is overwritten.
+function applyRejectTargets(nodes: StepNode[], edges: Edge[]): void {
+  const targets = new Map<string, string>();
+  for (const { from, to, kind } of edges) {
+    if (kind === 'reject' && !targets.has(from)) targets.set(from, to);
+  }
+  for (const node of nodes) {
+    const target = targets.get(node.id);
+    if (node.kind === 'review') {
+      // An empty target makes validateDefinition report missing_field on this node.
+      node.review = { ...node.review, reworkTo: target ?? '' };
+    } else if (node.kind === 'approve') {
+      if (target !== undefined) node.approve = { ...node.approve, reworkTo: target };
+      else if (node.approve) {
+        delete node.approve.reworkTo;
+        if (Object.keys(node.approve).length === 0) delete node.approve;
+      }
+    }
+  }
+}
+
+export function prepareEntry(input: EntryInput):
+  { ok: true; entry: StoredEntry } | { ok: false; errors: DefinitionError[] } {
+  const errors = shapeErrors(input);
+  if (errors.length) return { ok: false, errors };
+
+  const nodes = structuredClone(input.nodes as StepNode[]);
+  const edges = structuredClone(input.edges as Edge[]);
+  for (const node of nodes) {
+    dropBlank(node, ['model', 'effort', 'instruction']);
+    if (node.implement?.reviewEach) dropBlank(node.implement.reviewEach, ['model', 'effort']);
+  }
+  applyRejectTargets(nodes, edges);
+
+  const entry: StoredEntry = { id: input.id, name: input.name as string, nodes, edges };
+  // validateDefinition fills defaults (maxRework, approve targets) into its result; only the input is stored.
+  const result = validateDefinition({ ...structuredClone(entry), preset: false }, { mode: 'template' });
+  if (result.ok) return { ok: true, entry };
+  // reworkTo is derived from the reject edge, so a mismatch only echoes the missing_field of a review with no edge.
+  return { ok: false, errors: result.errors.filter(({ code }) => code !== 'reject_mismatch') };
+}
+
+const ID_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const ID_ATTEMPTS = 100;
+
+export function newFlowId(existing: Iterable<string>, random: (size: number) => Uint8Array = randomBytes): string {
+  const taken = new Set([...existing, ...PRESETS.map(({ id }) => id)].map((id) => id.toLowerCase()));
+  for (let attempt = 0; attempt < ID_ATTEMPTS; attempt++) {
+    const id = `flow-${Array.from(random(8), (byte) => ID_CHARS[byte % ID_CHARS.length]).join('')}`;
+    if (!taken.has(id)) return id;
+  }
+  throw new Error('Could not generate a unique flow id.');
+}
+
+export function warningsFor(entry: StoredEntry, policy: FlowPolicy): FlowWarnings {
+  const result = checkRunnable({ ...entry, preset: false }, policy);
+  const warnings: FlowWarnings = {};
+  if (result.ok) return warnings;
+  for (const issue of result.issues) {
+    (warnings[issue.nodeId ?? FLOW_WARNING_KEY] ??= []).push(issue);
+  }
+  return warnings;
 }
