@@ -267,6 +267,10 @@ function stuckLockMessage(lock: string, pid: number): string {
   return `정의 파일 잠금이 오래 풀리지 않음(${lock}, PID ${pid}) — 그 프로세스가 허브가 아니면 잠금 파일을 지운 뒤 다시 시도`;
 }
 
+function stuckGuardMessage(guard: string): string {
+  return `정의 파일 잠금 정리 중 끝난 프로세스의 파일이 남음(${guard}) — 저장 중인 허브가 없으면 이 파일을 지운 뒤 다시 시도`;
+}
+
 type Span = { start: number; end: number };
 type ArrayLayout = { open: number; close: number; items: Span[] };
 
@@ -421,30 +425,53 @@ function lockState(lock: string): LockState {
   }
 }
 
+function tryCreateLock(lock: string): boolean {
+  try {
+    fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    return false;
+  }
+}
+
+type Reclaim = { acquired: true } | { acquired: false; stuck?: string };
+
+// Judging the lock stale, deleting it and creating ours happen under a second lock. Without it two hubs that both
+// saw the same dead holder could each delete the lock the other had just made, and both would go on to write.
+// A plain acquire stays a single atomic create (wx), so it can only win while the lock file is absent.
+function reclaimStaleLock(lock: string, guard: string): Reclaim {
+  if (!tryCreateLock(guard)) {
+    const held = lockState(guard);
+    // Never cleared automatically: a second reclaimer deleting it would reopen the race it closes.
+    return held.stale ? { acquired: false, stuck: stuckGuardMessage(guard) } : { acquired: false };
+  }
+  try {
+    const held = lockState(lock);
+    if (!held.stale) {
+      // A reused pid keeps a dead hub's lock looking alive; only a person can tell, so name the file to remove.
+      return held.stuckPid === undefined ? { acquired: false } : { acquired: false, stuck: stuckLockMessage(lock, held.stuckPid) };
+    }
+    fs.rmSync(lock, { force: true });
+    return { acquired: tryCreateLock(lock) };
+  } finally {
+    fs.rmSync(guard, { force: true });
+  }
+}
+
 // The hash check and the rename must not interleave with another hub or CLI process writing the same file,
 // or two saves on the same base hash would both succeed and the later rename would drop the earlier change.
 function withFileLock<T>(file: string, waitMs: number, work: () => T): T {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lock = `${file}.lock`;
+  const guard = `${file}.reclaim.lock`;
   const deadline = Date.now() + waitMs;
   for (;;) {
-    try {
-      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      // Two processes can both see a crashed holder's lock as stale; the loser then just retries until the deadline.
-      const held = lockState(lock);
-      if (held.stale) {
-        fs.rmSync(lock, { force: true });
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        // A reused pid keeps a dead hub's lock looking alive; only a person can tell, so name the file to remove.
-        throw new FlowError('conflict', held.stuckPid === undefined ? FILE_BUSY_MESSAGE : stuckLockMessage(lock, held.stuckPid));
-      }
-      sleepSync(LOCK_RETRY_MS);
-    }
+    if (tryCreateLock(lock)) break;
+    const reclaim = reclaimStaleLock(lock, guard);
+    if (reclaim.acquired) break;
+    if (Date.now() >= deadline) throw new FlowError('conflict', reclaim.stuck ?? FILE_BUSY_MESSAGE);
+    sleepSync(LOCK_RETRY_MS);
   }
   try {
     return work();

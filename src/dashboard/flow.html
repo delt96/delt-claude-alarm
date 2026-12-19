@@ -871,6 +871,19 @@
     return ((defs && defs.defs) || []).find((d) => d && d.id === id) || null;
   }
 
+  // Both sides are meta entries built by the hub the same way, so any change to the stored flow shows up here.
+  function sameShownFlow(shown, fresh) {
+    if (!shown || !fresh) return false;
+    return JSON.stringify({ name: shown.name, def: shown.def }) === JSON.stringify({ name: fresh.name, def: fresh.def });
+  }
+
+  // A delete must send the hash of the file the shown meta was built from. Meta carries no hash, so it is read
+  // between two definition reads; equal hashes mean the file did not change in between and the pair belongs together.
+  function pairMetaWithHash(before, meta, after) {
+    if (!before || !meta || !after || before.hash !== after.hash) return null;
+    return { meta, hash: after.hash };
+  }
+
   function editSourceOf(defs, flow) {
     if (!flow) return null;
     if (flow.preset) return ((defs && defs.presets) || []).find((p) => p.id === flow.id) || null;
@@ -1452,9 +1465,30 @@
   async function deleteFlow() {
     const flow = metaFlow();
     if (!flow || flow.preset || !state.defs) return;
-    if (!confirm('흐름 "' + flow.name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.')) return;
+    let pair;
     try {
-      await api('POST', '/api/flows/definitions/' + encodeURIComponent(flow.id) + '/delete', { baseHash: state.defs.hash });
+      const before = await api('GET', '/api/flows/definitions');
+      const meta = await api('GET', '/api/flows/meta');
+      pair = pairMetaWithHash(before, meta, await api('GET', '/api/flows/definitions'));
+    } catch (err) {
+      state.defNotice = { text: '지우지 못함: 정의를 다시 읽지 못했습니다(' + err.message + ')', ok: false };
+      renderStart();
+      return;
+    }
+    if (!pair) {
+      state.defNotice = { text: '지우지 못함: 정의를 읽는 사이 파일이 바뀌었습니다 — 화면을 새로 읽었습니다. 확인 뒤 다시 지우세요', ok: false };
+      await loadMeta();
+      return;
+    }
+    const fresh = pair.meta.flows.find((f) => f.id === flow.id);
+    if (!sameShownFlow(flow, fresh)) {
+      state.defNotice = { text: '지우지 않음: 흐름 "' + flow.name + '"이 다른 곳에서 바뀌었거나 사라졌습니다 — 화면을 새로 읽었습니다. 확인 뒤 다시 지우세요', ok: false };
+      await loadMeta();
+      return;
+    }
+    if (!confirm('흐름 "' + fresh.name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.')) return;
+    try {
+      await api('POST', '/api/flows/definitions/' + encodeURIComponent(flow.id) + '/delete', { baseHash: pair.hash });
       state.defNotice = { text: '흐름 "' + flow.name + '"을 지웠습니다', ok: true };
       if (state.savedIssues && state.savedIssues.flowId === flow.id) state.savedIssues = null;
       state.selectedNode = null;
@@ -1827,6 +1861,7 @@
     editor.on('connectionRemoved', onConnectionRemoved);
     editor.on('nodeRemoved', onNodeRemoved);
     editor.on('nodeMoved', onNodeMoved);
+    editor.on('connectionSelected', focusCanvasForKeys);
     $('#drawflow').addEventListener('click', (e) => {
       const el = e.target.closest('.drawflow-node');
       if (!el || !drawIds.has(el.id)) return;
@@ -1834,6 +1869,7 @@
       state.preview = null;
       markSelected();
       renderSide(true);
+      focusCanvasForKeys();
     });
     let timer;
     window.addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(fitGraph, 150); });
@@ -2078,8 +2114,13 @@
     if (editCanvasLive()) drawNode(editor, node, edit.nodes.length - 1, null, 'pending', drawOutputs(node, edit.edges));
     else renderGraph();
     editChanged(true);
-    // The Delete key is heard on the canvas; focus stays on the palette button otherwise.
-    $('#drawflow').focus({ preventScroll: true });
+    focusCanvasForKeys();
+  }
+
+  // The Delete key is heard on the canvas. Drawflow cancels the mousedown that selects a line, so the browser never
+  // moves focus there itself; a click from the name box or the node form would leave Delete typing in that box.
+  function focusCanvasForKeys() {
+    if (state.edit) $('#drawflow').focus({ preventScroll: true });
   }
 
   // The Delete key prefers a selected line; one picked before a node is chosen elsewhere must not be what it removes.

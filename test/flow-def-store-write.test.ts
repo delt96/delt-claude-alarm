@@ -380,6 +380,44 @@ test('an old lock whose pid is alive is not taken over; the refusal names the lo
   assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
 });
 
+test('a dead holder\'s lock is reclaimed only by the process holding the reclaim lock', (t) => {
+  const file = tempFile(t);
+  const text = JSON.stringify([userEntry('mine')]);
+  const hash = writeFile(file, text);
+  const lock = `${file}.lock`;
+  const guard = `${file}.reclaim.lock`;
+  // A pid far above any real one on Windows and Linux, so process.kill(pid, 0) reports it gone.
+  fs.writeFileSync(lock, '2147483646');
+  fs.writeFileSync(guard, String(process.pid));
+  assert.throws(() => saveDefinition(file, { ...flow(), id: 'mine', baseHash: hash }, { lockWaitMs: 0 }),
+    assertFlowError('conflict', FILE_BUSY_MESSAGE));
+  assert.equal(fs.readFileSync(lock, 'utf8'), '2147483646', 'another reclaimer is at work, so the stale lock is left to it');
+  assert.equal(fs.readFileSync(guard, 'utf8'), String(process.pid));
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+
+  fs.rmSync(guard);
+  saveDefinition(file, { ...flow('Mine'), id: 'mine', baseHash: hash }, { lockWaitMs: 0 });
+  assert.deepEqual(leftovers(file), [], 'the reclaim lock and the lock are both gone after the save');
+});
+
+test('a reclaim lock left by a dead process is never cleared automatically; the refusal names it', (t) => {
+  const file = tempFile(t);
+  const text = JSON.stringify([userEntry('mine')]);
+  const hash = writeFile(file, text);
+  const lock = `${file}.lock`;
+  const guard = `${file}.reclaim.lock`;
+  fs.writeFileSync(lock, '2147483646');
+  fs.writeFileSync(guard, '2147483645');
+  assert.throws(() => deleteDefinition(file, 'mine', hash, { lockWaitMs: 0 }), (error: unknown) => {
+    assert.ok(error instanceof FlowError && error.code === 'conflict', String(error));
+    assert.ok(error.message.includes(guard), error.message);
+    return true;
+  });
+  assert.equal(fs.readFileSync(lock, 'utf8'), '2147483646');
+  assert.equal(fs.readFileSync(guard, 'utf8'), '2147483645');
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
 test('an old lock without a readable pid is cleared, a fresh one is still waited on', (t) => {
   const file = tempFile(t);
   fs.mkdirSync(path.dirname(file), { recursive: true });

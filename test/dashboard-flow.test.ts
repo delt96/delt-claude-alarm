@@ -490,6 +490,30 @@ test('review and approve have next and reject outputs, every other kind includin
   assert.equal(prepareEntry(def as EntryInput).ok, true, 'the line drawn from a report is one the hub saves');
 });
 
+test('a delete pairs the shown meta with a hash only when the file did not change between the two reads', () => {
+  const { pairMetaWithHash } = loadHelpers(FLOW_HTML);
+  const meta = { flows: [] };
+  assert.deepEqual(plain(pairMetaWithHash({ hash: 'h1' }, meta, { hash: 'h1' })), { meta, hash: 'h1' });
+  assert.equal(pairMetaWithHash({ hash: 'h1' }, meta, { hash: 'h2' }), null, 'changed in between: the meta may be either version');
+  assert.equal(pairMetaWithHash(null, meta, { hash: 'h1' }), null);
+  assert.equal(pairMetaWithHash({ hash: 'h1' }, null, { hash: 'h1' }), null);
+});
+
+test('a delete goes ahead only when the flow on screen is the one just read back', () => {
+  const { sameShownFlow } = loadHelpers(FLOW_HTML);
+  const def = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  const shown = { id: 'flow-a', name: 'Mine', def, available: true };
+  assert.equal(sameShownFlow(shown, structuredClone({ ...shown, available: false })), true, 'only name and definition count');
+  assert.equal(sameShownFlow(shown, { ...shown, name: 'Renamed elsewhere' }), false);
+  const relabelled = structuredClone(def);
+  relabelled.nodes[0].label = 'Changed elsewhere';
+  assert.equal(sameShownFlow(shown, { ...shown, def: relabelled }), false);
+  const remodelled = structuredClone(def);
+  (remodelled.nodes[0] as any).model = 'other-model';
+  assert.equal(sameShownFlow(shown, { ...shown, def: remodelled }), false, 'a setting changed elsewhere counts too');
+  assert.equal(sameShownFlow(shown, undefined), false, 'deleted elsewhere');
+});
+
 test('a meta reload redraws the side panel only when it shows a flow, not a run or an open edit', () => {
   const { sideFollowsMeta } = loadHelpers(FLOW_HTML);
   assert.equal(sideFollowsMeta(false, false), true, 'after a save or delete the panel follows the newly selected flow');
