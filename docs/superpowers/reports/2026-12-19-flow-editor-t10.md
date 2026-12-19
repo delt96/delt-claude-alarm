@@ -20,9 +20,9 @@ progress: 90%
 |---|---|
 | `tsc --noEmit` | 통과 (exit 0) |
 | `npm run build` | 통과 (exit 0) |
-| `npm test` | **exit 1** — 1526개 중 통과 1510, 실패 14, 건너뜀 2. 실패 14개는 모두 포트 충돌(아래 설명) |
-| 격리 허브 API 항목 1~7 | 모두 기대한 대로 |
-| 허브 정리 | 띄운 PID 4996 종료 확인, 포트 7986 빔 |
+| `npm test` | **미충족: exit 1**. 1526개 중 통과 1510, 실패 14, 건너뜀 2. 세 번 돌려 모두 같았다. 실패 14개는 모두 포트 7985 충돌이다(아래 설명). 7985가 빈 환경에서 다시 돌려야 한다 |
+| 격리 허브 API 항목 1~7 | 모두 기대한 대로. 6은 2차 확인에서 배열 항목 전체 원문을 비교했다 |
+| 허브 정리 | 띄운 허브 두 개(1차 PID 4996, 2차 PID 30784)를 종료했고, 포트 7986이 빈 것을 확인했다 |
 
 ## (a) 빌드와 테스트
 
@@ -48,13 +48,42 @@ npm test              → exit 1
     # fail 0
   rm test/zz-t10-port.test.ts
   ```
-- 따라서 실패는 흐름 편집기 변경과 상관없는 환경 문제로 본다. 7985가 비어 있는 환경에서 `npm test` 전체를 다시 돌린 결과는 아직 없다. 실행 허브가 내려간 뒤 한 번 더 돌려야 한다.
+- 따라서 실패는 흐름 편집기 변경과 상관없는 환경 문제로 본다.
+
+### 7985가 빈 환경에서 다시 돌리기: 아직 못 함
+리뷰 2차에서 7985가 빈 환경에서 원본 `npm test`를 다시 돌리라는 지적을 받았다. 그 전에 포트 상태부터 다시 확인했다.
+```
+netstat -ano | grep LISTENING | grep ":7985 "
+  TCP    127.0.0.1:7985   0.0.0.0:0   LISTENING   34332
+Get-CimInstance Win32_Process -Filter 'ProcessId=34332'
+  CommandLine: node.exe …/scratchpad/hub-build/dist/cli.js hub start
+```
+- PID 34332는 이 흐름 실행 자체를 돌리는 허브다. 이 허브를 내리면 지금 실행이 멈춘다. 그리고 이 작업에서 띄운 프로세스가 아니므로 종료하지 않았다.
+- 그 상태에서 원본 `npm test`를 세 번째로 돌린 결과도 앞의 두 번과 같았다.
+  - exit 1, tests 1526 / pass 1510 / fail 14 / cancelled 0 / skipped 2
+  - 실패 14개는 모두 `codex-questions.test.ts`였고, 오류도 모두 `EADDRINUSE 127.0.0.1:7985`였다.
+- 7985를 쓰는 다른 테스트 파일은 없다. 이 저장소의 허브 테스트는 79xx 포트를 하나씩 고정해 쓴다(7965, 7976~7999, 그중 7980·7981·7982·7983·7984·7985·7987·7989 등).
+- 이번 작업에서 테스트 코드는 고치지 않았다.
+- **남은 일**: 이 실행이 끝나 7985가 비면 worktree나 main에서 `npm test`를 한 번 돌리고, exit 0인지 확인한다. 이 실행 허브의 포트를 테스트가 쓰지 않는 번호로 옮기면 같은 충돌이 다시 나지 않는다.
 
 ## (b) 격리 허브 API 확인
 
 ### 준비
 - 격리 HOME: `%TEMP%/claude/s/463220734259/scratchpad/t10-home`. 허브 프로세스에만 `HOME`·`USERPROFILE`로 주었다.
-- 포트: 7986. 시작할 때 7986~7988이 모두 비어 있었다. 포트는 `claude-alarm hub start`에 옵션이 없어서 config의 `hub.port`로 정했다(`src/shared/config.ts`).
+- 포트를 정하는 방법은 먼저 도움말로 확인했다. 확인한 CLI는 worktree 빌드다(`node dist/cli.js` = `claude-alarm`).
+  ```
+  $ HOME=<t10-home> USERPROFILE=<t10-home> node dist/cli.js hub --help
+  Unknown hub command: --help            ← exit 1, 아래 전체 사용법이 나옴
+  …
+    claude-alarm hub start [-d]   Start the hub server (-d for daemon)
+    claude-alarm hub stop         Stop the hub daemon
+    claude-alarm hub status       Show hub status
+  …
+  ```
+  - 사용법 어디에도 포트 옵션이 없다.
+  - 코드에서도 `hubStart`는 `const port = config.hub.port ?? DEFAULT_HUB_PORT`(`src/cli.ts:118`)로 포트를 읽는다. config 형식은 `hub: { host, port, token? }`이다(`src/shared/types.ts` `AppConfig`, 기본값 7900은 `src/shared/constants.ts`).
+  - 그래서 포트는 격리 config의 `hub.port`로 정했다.
+- 포트: 7986. 띄울 때마다(1차·2차) `netstat -ano`로 7986~7988이 모두 비어 있음을 확인했다.
 - `.claude-alarm/config.json`. 텔레그램은 넣지 않았고, 데스크톱 알림과 소리는 껐다.
   ```json
   {
@@ -70,7 +99,8 @@ npm test              → exit 1
   }
   ```
 - 허브 실행: `HOME=<t10-home> USERPROFILE=<t10-home> node dist/cli.js hub start`
-  - 7986에서 듣는 PID는 `netstat -ano`로 4996임을 확인했다. 명령줄은 `node.exe dist/cli.js hub start`였다.
+  - 7986에서 듣는 PID는 `netstat -ano`로 확인했다. 1차(항목 0~7)는 4996, 2차(항목 6 다시 확인)는 30784이고, 명령줄은 둘 다 `node.exe dist/cli.js hub start`였다.
+  - 2차 전에 1차 정의 파일을 `w/definitions-round1.json`으로 옮겨, 파일이 없는 상태(`hash:"none"`)에서 다시 시작했다.
 - 요청 형식. 본문 파일은 GET으로 받은 프리셋을 node로 고쳐 만들었다.
   ```
   curl -s -w "status %{http_code}" -H "Authorization: Bearer <임시 토큰>" \
@@ -138,6 +168,54 @@ npm test              → exit 1
 두 요청 뒤에도 파일 항목 수는 1, 이름은 "내 SDD 고침"으로 그대로였다.
 
 ### 6. 손으로 넣은 깨진 항목 보존 ✅
+
+#### 6-2차: 배열 항목 전체 원문 비교 (리뷰 2차 지적 반영)
+1차는 부분 문자열로만 찾았다. 그래서 `42`가 `420`으로 바뀌어도 `  42`가 들어 있으면 통과할 수 있었다. 2차에서는 배열의 최상위 항목을 하나씩 잘라 내고, 그 원문이 저장 전과 **통째로 같은지**(`===`) 비교했다.
+
+**도구 (저장소 밖 `t10-home/w`)**
+- `elements.mjs <file>`: 최상위 배열 항목마다, 첫 글자부터 끝 글자까지의 원문을 잘라 낸다. 앞뒤 공백과 쉼표는 뺀다. 문자열 안의 `,`·`]`는 구분자로 보지 않는다.
+  - 자체 시험: `[{"a":[1,"x,]"]} , 42 , "s"]`를 넣으면 `["{\"a\":[1,\"x,]\"]}","42","\"s\""]`가 나온다.
+- `compare.mjs <저장 전 깨진 항목 목록> <저장 뒤 파일>`: 깨진 항목마다, 저장 뒤 배열에 원문이 완전히 같은 항목이 있는지 찾는다. 앞 항목을 찾은 자리 뒤에서만 찾으므로 순서도 확인된다. 각 항목의 바이트 수와 sha256 앞 16자도 찍는다.
+
+**대조 시험**
+- 저장 전 파일끼리 비교하면 `RESULT: … 그대로`가 나온다.
+- `42`를 `420`으로 바꾼 파일과 비교하면 `다름 … "42"`, `RESULT: 불일치`가 나온다. 1차의 부분 문자열 검사가 놓치던 경우를 이제 잡는다.
+
+**절차**
+1. sdd를 복제해 정상 항목 `flow-pq7ie3df`를 만들었다(201).
+2. 파일을 손으로 고쳤다. 앞에 깨진 항목 1개, 뒤에 2개를 넣었다. 마지막 항목은 정상 항목과 id가 같은 깨진 사본이다.
+   ```
+   [
+     { "id" : "BROKEN head",   "nodes": "not-a-list" , "memo":"손으로 넣음, ]" },
+     { "id": "flow-pq7ie3df", … 정상 항목 … },
+     42   ,
+     {"id":"flow-pq7ie3df","name":"중복 id 항목","nodes":[],"edges":[]}
+   ]
+   ```
+3. GET을 보냈다.
+   - `defs: ['flow-pq7ie3df']`
+   - `problems: ["Definition at index 0 has invalid fields.","Definition at index 2 has invalid fields.","Definition \"flow-pq7ie3df\" is invalid. …"]`
+   - GET의 hash와 파일 sha256이 같았다.
+4. 아래 세 요청을 차례로 보내고, 매번 저장된 파일을 `compare.mjs`로 비교했다.
+
+| 요청 | 상태 | 비교 결과 |
+|---|---|---|
+| 6a `POST /api/flows/definitions/flow-pq7ie3df` (이름 "보존 시험 고침") | **200** | 3개 모두 `같음` (after[0], after[2], after[3]) |
+| 6b `POST /api/flows/definitions` (새 항목 `flow-x044fmrm`, 배열 끝에 붙음) | **201** | 3개 모두 `같음` (after[0], after[2], after[3]) |
+| 6c `POST /api/flows/definitions/flow-pq7ie3df/delete` | **200** | 3개 모두 `같음` (after[0], after[1], after[2]) |
+
+세 번 모두 같은 줄이 나왔다.
+```
+같음  bytes=80 sha256=28f9d8c3d2a59bb9  "{ \"id\" : \"BROKEN head\",   \"nodes\": \"not-a-list\" , \"memo\":\"손으로 넣음, ]\" }"
+같음  bytes=2  sha256=73475cb40a568e8d  "42"
+같음  bytes=70 sha256=e2edf641195610dc  "{\"id\":\"flow-pq7ie3df\",\"name\":\"중복 id 항목\",\"nodes\":[],\"edges\":[]}"
+RESULT: 깨진 항목 3개가 저장 뒤에도 배열 항목 전체 원문 그대로, 순서도 그대로
+```
+- 6a 뒤 파일에서 `"보존 시험 고침"`은 1번 나온다. 덮어쓰기가 반영됐다.
+- 6c 뒤 배열 항목은 `[BROKEN head, 42, 중복 id 깨진 사본, flow-x044fmrm]`이다. 정상 `flow-pq7ie3df`만 빠지고, 같은 id의 깨진 사본은 남았다. 이 사본은 처음부터 받아들여진 적이 없는 항목이다.
+- 끝난 뒤 flows 폴더에는 `definitions.json`만 남았다.
+
+#### 6-1차 (부분 문자열 확인, 참고로 남김)
 - 파일을 손으로 고쳐 깨진 항목 세 개를 넣었다. 하나는 정상 항목 앞, 둘은 뒤에 두었고, 서식도 일부러 제각각으로 썼다.
   ```
   [
@@ -195,11 +273,17 @@ design-then-implement 프리셋을 바탕으로 본문을 만들었다.
 - 모든 확인이 끝난 뒤 flows 폴더에는 `definitions.json`만 남았다. `.tmp`나 잠금 파일은 없었다.
 
 ## (c) 정리
+1차 허브와 2차 허브에 같은 순서로 했다.
 ```
-Get-CimInstance Win32_Process -Filter 'ParentProcessId=4996'   → 자식 프로세스 없음
-taskkill /PID 4996 /F                                           → 성공
-Get-Process -Id 4996                                            → 없음 ("PID 4996 gone")
-netstat -ano | grep LISTENING | grep ":7986 "                   → 없음 ("7986 free")
+Get-CimInstance Win32_Process -Filter 'ParentProcessId=4996'    → 자식 프로세스 없음
+taskkill /PID 4996 /F                                            → 성공
+Get-Process -Id 4996                                             → 없음 ("PID 4996 gone")
+netstat -ano | grep LISTENING | grep ":7986 "                    → 없음 ("7986 free")
+
+Get-CimInstance Win32_Process -Filter 'ParentProcessId=30784'   → 자식 프로세스 없음
+taskkill /PID 30784 /F                                           → 성공
+Get-Process -Id 30784                                            → 없음 ("PID 30784 gone")
+netstat -ano | grep LISTENING | grep ":7986 "                    → 없음 ("7986 free")
 ```
 - 프로세스는 이미지 이름으로 일괄 종료하지 않았다.
 - 7900(실제 허브)과 7985(실행 허브, PID 34332)는 건드리지 않았다.
@@ -219,6 +303,6 @@ netstat -ano | grep LISTENING | grep ":7986 "                   → 없음 ("798
 12. 원격 주소로 접속하면 새 API가 막히는지. 격리 허브가 127.0.0.1에만 열려 있어 curl로는 확인하지 못했고, 지금은 `test/hub-flow-gate.test.ts`로만 확인된 상태다
 
 ## 확인 못 한 것
-- 7985가 빈 환경에서 `npm test` 전체 실행
+- 7985가 빈 환경에서 `npm test` 전체 실행. 이 항목 때문에 완료 조건 (a)는 아직 채우지 못했다. 이 흐름 실행의 허브(PID 34332)가 7985를 쓰는 동안은 이 worktree에서 확인할 수 없다
 - 복구 중에도 저장되는지는 격리 허브로 재현하지 않았다. T4 단위 테스트(`test/hub-flow.test.ts`)로만 확인했다
 - 위 화면 확인 목록 전부
