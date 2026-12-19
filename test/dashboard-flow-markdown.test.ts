@@ -156,6 +156,7 @@ test('block: nested bullet list three levels deep', () => {
 test('block: numbered list without a start attribute', () => {
   assert.equal(md('1. a\n2. b\n3) c'), '<ol><li>a</li><li>b</li><li>c</li></ol>');
   assert.equal(md('3. a\n4. b'), '<ol><li>a</li><li>b</li></ol>');
+  assert.equal(md('1234567890. 항목'), '<ol><li>항목</li></ol>');
 });
 
 test('block: switching between ul and ol opens a new list', () => {
@@ -166,6 +167,8 @@ test('block: switching between ul and ol opens a new list', () => {
 test('block: nesting compares with the previous item, not the first one', () => {
   assert.equal(md('- a\n - b\n  - c'), '<ul><li>a</li><li>b</li><li>c</li></ul>');
   assert.equal(md('- a\n - b\n   - c'), '<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>');
+  assert.equal(md('- a\n  - b\n   - c\n  - d'), '<ul><li>a<ul><li>b</li><li>c</li><li>d</li></ul></li></ul>');
+  assert.equal(md('- a\n    - b\n  - c\n- d'), '<ul><li>a<ul><li>b</li></ul><ul><li>c</li></ul></li><li>d</li></ul>');
 });
 
 test('block: list continuation lines and blank lines', () => {
@@ -187,7 +190,11 @@ test('block: tables with empty cells, escaped pipes and a following paragraph', 
     '<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody>'
     + '<tr><td>1</td><td></td></tr><tr><td></td><td>x | y</td></tr></tbody></table><p>뒤 문단</p>');
   assert.equal(md('a | b\n--- | ---\n| 1 | 2 | 3 |'),
-    '<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>');
+    '<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td><td>3</td></tr></tbody></table>');
+  assert.equal(md('제목\n|---|\n| 값 |'),
+    '<table><thead><tr><th>제목</th></tr></thead><tbody><tr><td>값</td></tr></tbody></table>');
+  assert.equal(md('| a |\n|---|\n| 1 ||'),
+    '<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td><td></td></tr></tbody></table>');
   assert.equal(md('| 제목 |\n:---:\n| 값 |'),
     '<table><thead><tr><th>제목</th></tr></thead><tbody><tr><td>값</td></tr></tbody></table>');
   assert.equal(md('| a |\n|---|\n| 1 |\n\n| 2 |'),
@@ -204,6 +211,7 @@ test('block: paragraph text followed by --- is not a table or rule', () => {
 test('block: paragraphs split on blank lines and keep line breaks', () => {
   assert.equal(md('a\nb **c**\n\nd'), '<p>a<br>b <strong>c</strong></p><p>d</p>');
   assert.equal(md('a\r\nb'), '<p>a<br>b</p>');
+  assert.equal(md('~~~\r\na\rb\r\n~~~'), '<pre><code>a\rb</code></pre>');
 });
 
 test('block: frontmatter is shown as raw code', () => {

@@ -622,7 +622,7 @@
   }
 
   function renderMarkdown(text) {
-    const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+    const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
     const out = [];
     let para = [];
     const lists = [];
@@ -687,7 +687,8 @@
       }
 
       const next = lines[i + 1];
-      if (MD_PIPE.test(content) && next !== undefined && MD_TABLE_SEP.test(next.trim())) {
+      // A pipe on either the header or the separator is required, otherwise "text\n---" would become a table.
+      if (next !== undefined && MD_TABLE_SEP.test(next.trim()) && (MD_PIPE.test(content) || next.includes('|'))) {
         flush();
         const head = mdCells(content);
         const rows = [];
@@ -695,37 +696,36 @@
         for (; j < lines.length && lines[j].trim().startsWith('|'); j++) rows.push(mdCells(lines[j]));
         const cell = (tag, c) => '<' + tag + '>' + inlineMarkdown(c) + '</' + tag + '>';
         out.push('<table><thead><tr>' + head.map((c) => cell('th', c)).join('') + '</tr></thead>'
-          + (rows.length ? '<tbody>' + rows.map((r) => '<tr>' + head.map((_, k) => cell('td', r[k] ?? '')).join('') + '</tr>').join('') + '</tbody>' : '')
+          + (rows.length ? '<tbody>' + rows.map((r) => '<tr>' + Array.from({ length: Math.max(head.length, r.length) }, (_, k) => cell('td', r[k] ?? '')).join('') + '</tr>').join('') + '</tbody>' : '')
           + '</table>');
         i = j - 1;
         continue;
       }
 
-      const item = /^([ \t]*)([-*+]|(\d{1,9})[.)])(?:[ \t]+(.*))?$/.exec(line);
+      const item = /^([ \t]*)([-*+]|(\d+)[.)])(?:[ \t]+(.*))?$/.exec(line);
       if (item && (!para.length || item[4])) {
         flushPara();
         const indent = mdIndent(item[1]);
         const type = item[3] === undefined ? 'ul' : 'ol';
-        if (!lists.length) {
-          out.push('<' + type + '><li>');
-          lists.push({ type, indent });
-        } else {
-          let top = lists[lists.length - 1];
-          while (lists.length > 1 && indent < top.indent) {
+        // base: first item's indent, closes the level when a later item is shallower; last: previous item's indent, decides nesting.
+        let top = lists[lists.length - 1];
+        if (top && indent < top.last + 2) {
+          while (lists.length > 1 && indent < top.base) {
             out.push('</li></' + lists.pop().type + '>');
             top = lists[lists.length - 1];
           }
-          if (indent >= top.indent + 2) {
-            out.push('<' + type + '><li>');
-            lists.push({ type, indent });
-          } else if (top.type !== type) {
-            out.push('</li></' + top.type + '><' + type + '><li>');
-            top.type = type;
-            top.indent = indent;
-          } else {
-            out.push('</li><li>');
-            top.indent = indent;
-          }
+        }
+        if (!top || indent >= top.last + 2) {
+          out.push('<' + type + '><li>');
+          lists.push({ type, base: indent, last: indent });
+        } else if (top.type !== type) {
+          out.push('</li></' + top.type + '><' + type + '><li>');
+          top.type = type;
+          top.base = indent;
+          top.last = indent;
+        } else {
+          out.push('</li><li>');
+          top.last = indent;
         }
         out.push(inlineMarkdown((item[4] ?? '').trim()));
         listGap = false;
