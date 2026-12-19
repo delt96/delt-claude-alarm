@@ -580,6 +580,18 @@ test('a new node goes right of the rightmost node, and moves read the element po
   assert.equal(nodePosition(undefined, undefined), null);
 });
 
+test('one Delete press removes one thing: the selected line first, else the node; held repeats do nothing', () => {
+  const { deleteKeyAction } = loadHelpers(FLOW_HTML);
+  assert.equal(deleteKeyAction({ key: 'Delete' }, true, false), 'node');
+  assert.equal(deleteKeyAction({ key: 'Delete' }, true, true), 'line');
+  assert.equal(deleteKeyAction({ key: 'Delete', repeat: true }, true, false), 'ignore');
+  assert.equal(deleteKeyAction({ key: 'Delete', repeat: true }, true, true), 'ignore');
+  assert.equal(deleteKeyAction({ key: 'Backspace', metaKey: true }, true, false), 'node');
+  assert.equal(deleteKeyAction({ key: 'Backspace' }, true, false), 'drawflow');
+  assert.equal(deleteKeyAction({ key: 'a' }, true, false), 'drawflow');
+  assert.equal(deleteKeyAction({ key: 'Delete' }, false, false), 'drawflow', 'view mode keeps Drawflow as is');
+});
+
 test('an edit is dirty only when name, nodes or edges differ from the loaded copy', () => {
   const { isDirty, editSnapshot } = loadHelpers(FLOW_HTML);
   const def = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);

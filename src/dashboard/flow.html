@@ -116,7 +116,8 @@
   .drawflow .drawflow-node .output_2 { border-color: var(--red-text); }
   #drawflow.editing .drawflow-node .input, #drawflow.editing .drawflow-node .output { pointer-events: auto; cursor: crosshair; }
   #drawflow.editing .drawflow-node .output:hover, #drawflow.editing .drawflow-node .input:hover { background: var(--accent); }
-  #drawflow.editing .drawflow-node .output.locked { pointer-events: none; opacity: 0.4; }
+  /* Kept in the layout so the line from it is still placed; invisible elements take no clicks. */
+  .drawflow .drawflow-node .output.extra-port { visibility: hidden; }
   #drawflow.editing .connection .main-path.selected { stroke: var(--accent); opacity: 1; }
   .node-title { font-size: 14px; font-weight: 600; }
   .node-line { margin-top: 2px; font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -697,6 +698,15 @@
     if (!list.length) return { x: 0, y: 0 };
     const right = list.reduce((a, b) => (b.x > a.x ? b : a));
     return { x: right.x + NODE_GAP_X, y: right.y };
+  }
+
+  // What the Delete key does on the edit canvas. A held key repeats, and after the first delete the selection falls
+  // to the next node, so repeats do nothing; one press removes one thing.
+  function deleteKeyAction(e, editing, lineSelected) {
+    const isDelete = !!e && (e.key === 'Delete' || (e.key === 'Backspace' && e.metaKey));
+    if (!editing || !isDelete) return 'drawflow';
+    if (e.repeat) return 'ignore';
+    return lineSelected ? 'line' : 'node';
   }
 
   // Read from the node element's style: Drawflow's own pos_x/pos_y apply each drag step twice.
@@ -1446,14 +1456,17 @@
     // the node the page shows as selected. Assigned before start(), which binds this.key.
     const drawflowKey = editor.key.bind(editor);
     editor.key = (e) => {
-      if (!state.edit || !(e.key === 'Delete' || (e.key === 'Backspace' && e.metaKey))) return drawflowKey(e);
+      const action = deleteKeyAction(e, !!state.edit, !!editor.connection_selected);
+      if (action === 'drawflow') return drawflowKey(e);
+      if (action === 'ignore') return false;
       editor.node_selected = null;
-      if (editor.connection_selected) return drawflowKey(e);
+      if (action === 'line') return drawflowKey(e);
       const nodeId = selectedEditNode();
       if (nodeId) removeEditNode(nodeId);
       return false;
     };
     editor.start();
+    watchDragEnd();
     editor.on('connectionCreated', onConnectionCreated);
     editor.on('connectionRemoved', onConnectionRemoved);
     editor.on('nodeRemoved', onNodeRemoved);
@@ -1546,10 +1559,7 @@
     if (ports.usable !== undefined) {
       for (let i = ports.usable + 1; i <= ports.count; i++) {
         const port = $('#drawflow').querySelector('#node-' + id + ' .outputs .output_' + i);
-        if (port) {
-          port.classList.add('locked');
-          port.title = KIND_NAMES[n.kind] + '에서는 이 선을 지울 수만 있습니다';
-        }
+        if (port) port.classList.add('extra-port');
       }
     }
     return id;
@@ -1581,6 +1591,28 @@
   }
 
   // --- canvas editing ---
+  // Drawflow ends a node drag, a line draw or a pan only on a mouseup inside the canvas. Released over another panel
+  // or outside the frame, the drag would stay on and the node would follow the pointer once it came back. Drawflow
+  // records the pointer only for touch, so the last canvas position is kept here and handed to its dragEnd.
+  function watchDragEnd() {
+    const box = $('#drawflow');
+    let last = { x: 0, y: 0 };
+    const keep = (e) => { last = { x: e.clientX, y: e.clientY }; };
+    const dragging = () => editor.drag || editor.connection || editor.editor_selected || editor.drag_point;
+    const finish = () => {
+      if (!dragging()) return;
+      editor.dragEnd({ type: 'mouseup', clientX: last.x, clientY: last.y, target: document.body });
+    };
+    box.addEventListener('mousedown', keep, true);
+    // Capture runs before Drawflow's own move handler, so a pointer that comes back with no button held moves nothing.
+    box.addEventListener('mousemove', (e) => {
+      if (e.buttons === 0) finish();
+      else keep(e);
+    }, true);
+    window.addEventListener('mouseup', (e) => { if (!box.contains(e.target)) finish(); });
+    window.addEventListener('blur', finish);
+  }
+
   function editCanvasLive() {
     return !!state.edit && !canvasQuiet && state.graphKey === 'edit:' + state.editSeq;
   }
@@ -1678,6 +1710,8 @@
     if (editCanvasLive()) drawNode(editor, node, edit.nodes.length - 1, null, 'pending', drawOutputs(node, edit.edges));
     else renderGraph();
     editChanged(true);
+    // The Delete key is heard on the canvas; focus stays on the palette button otherwise.
+    $('#drawflow').focus({ preventScroll: true });
   }
 
   function removeEditNode(nodeId) {
