@@ -566,11 +566,12 @@
   }
 
   // Copy of src/shared/links.ts (also copied in index.html); test/dashboard-links.test.ts runs every copy on one case list.
+  // Unlike the other copies, keep gets a third argument (true for a bare URL) so inlineMarkdown can tell label sources apart.
   function linkify(text, keep) {
     return text.replace(/\[([^\]\n]{1,300})\]\(([^\s()\u0000\uE000\uE001]*(?:\([^\s()\u0000\uE000\uE001]*\)[^\s()\u0000\uE000\uE001]*)*)\)|(https?:\/\/[^\s<>"'`\u0000\uE000\uE001]+)/gi, (match, title, href, bare) => {
-      if (bare === undefined) return /^https?:\/\//i.test(href) ? keep(href, title) : match;
+      if (bare === undefined) return /^https?:\/\//i.test(href) ? keep(href, title, false) : match;
       const [url, tail] = splitTrailing(bare);
-      return /^https?:\/\/./i.test(url) ? keep(url, readableUrl(url)) + tail : match;
+      return /^https?:\/\/./i.test(url) ? keep(url, readableUrl(url), true) + tail : match;
     });
   }
 
@@ -581,9 +582,9 @@
     const restore = (html) => html.replace(/\uE000(\d+)\uE001/g, (m, n) => kept[Number(n)] ?? m);
     let src = String(text ?? '').replace(/[\uE000\uE001]/g, '\uFFFD');
     src = src.replace(/`([^`]+)`/g, (_m, body) => keep(`<code>${esc(body)}</code>`));
-    src = linkify(src, (href, label) => {
+    src = linkify(src, (href, label, bare) => {
       // Bare-URL labels come from readableUrl, which can percent-decode markers; only explicit [label](url) text holds real placeholders.
-      const text = label === readableUrl(href) ? esc(label.replace(/[\uE000\uE001]/g, '\uFFFD')) : restore(esc(label));
+      const text = bare ? esc(label.replace(/[\uE000\uE001]/g, '\uFFFD')) : restore(esc(label));
       return keep(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`);
     });
     let html = esc(src);

@@ -99,6 +99,13 @@ test('inline: percent-encoded markers in a bare URL do not restore kept parts in
   assert.doesNotMatch(explicit, /<a [^>]*>[^<]*<code>/);
 });
 
+test('inline: code in an explicit label is restored even when the label equals the decoded URL', () => {
+  assert.equal(
+    inline('[https://h/`x`](https://h/%EE%80%800%EE%80%81)'),
+    '<a href="https://h/%EE%80%800%EE%80%81" target="_blank" rel="noopener noreferrer">https://h/<code>x</code></a>',
+  );
+});
+
 test('inline: bold wraps a link', () => {
   assert.equal(
     inline('**http://h/x**'),
