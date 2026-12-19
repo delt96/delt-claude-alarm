@@ -699,9 +699,18 @@
     return isDirty(edit);
   }
 
+  // While a save or reload is out, leaving is refused: the hub may still apply the save, and its answer must land.
+  function leaveCheck(edit, busy) {
+    if (!edit) return 'free';
+    if (busy) return 'busy';
+    return needsLeaveConfirm(edit) ? 'confirm' : 'free';
+  }
+
   // Edit/copy read the definitions first; by the time the answer arrives the user may have moved on.
-  function canOpenEdit(requestedFlowId, now) {
-    return !!now && !now.editing && !now.runSelected && typeof requestedFlowId === 'string' && now.flowId === requestedFlowId;
+  // `seq` changes when the Flow tab is closed, so a read started before that never opens an edit in the hidden tab.
+  function canOpenEdit(request, now) {
+    return !!request && !!now && !now.editing && !now.runSelected && typeof request.flowId === 'string'
+      && now.flowId === request.flowId && now.seq === request.seq;
   }
   // --- end flow helpers ---
 
@@ -1000,9 +1009,13 @@
 
   // --- definition editing ---
   function leaveEdit() {
-    if (!state.edit) return true;
-    if (needsLeaveConfirm(state.edit) && !confirm('저장하지 않은 흐름 편집이 있습니다. 버리고 나갈까요?')) return false;
-    closeEdit();
+    const check = leaveCheck(state.edit, state.editBusy);
+    if (check === 'busy') {
+      alert('흐름 정의를 저장하거나 다시 읽는 중입니다. 끝난 뒤 다시 시도하세요.');
+      return false;
+    }
+    if (check === 'confirm' && !confirm('저장하지 않은 흐름 편집이 있습니다. 버리고 나갈까요?')) return false;
+    if (state.edit) closeEdit();
     return true;
   }
 
@@ -1027,15 +1040,17 @@
     state.graphFocus = '';
   }
 
+  let editRequestSeq = 0;
   function editNow() {
-    return { flowId: $('#flowSelect').value, editing: !!state.edit, runSelected: !!selectedRunId() };
+    return { flowId: $('#flowSelect').value, seq: editRequestSeq, editing: !!state.edit, runSelected: !!selectedRunId() };
   }
 
   async function editFlow() {
     const flow = metaFlow();
     if (!flow || flow.preset) return;
+    const request = { flowId: flow.id, seq: editRequestSeq };
     const defs = await loadDefs();
-    if (!canOpenEdit(flow.id, editNow())) return;
+    if (!canOpenEdit(request, editNow())) return;
     if (!defs) return;
     const raw = rawDefOf(defs, flow.id);
     if (!raw) { state.defNotice = { text: '이 흐름의 정의를 파일에서 찾지 못함 — 다시 읽어 보세요', ok: false }; renderStart(); return; }
@@ -1045,13 +1060,14 @@
   async function copyFlow() {
     const flow = metaFlow();
     if (!flow) return;
+    const request = { flowId: flow.id, seq: editRequestSeq };
     const defs = await loadDefs();
-    if (!canOpenEdit(flow.id, editNow())) return;
+    if (!canOpenEdit(request, editNow())) return;
     if (!defs) return;
     const source = editSourceOf(defs, flow);
     if (!source) { state.defNotice = { text: '복제할 정의를 찾지 못함 — 다시 읽어 보세요', ok: false }; renderStart(); return; }
     const name = prompt('새 흐름 이름', source.name + ' 복사본');
-    if (name === null || !canOpenEdit(flow.id, editNow())) return;
+    if (name === null || !canOpenEdit(request, editNow())) return;
     openEdit(startEdit(source, { id: null, name, hash: defs.hash }));
   }
 
@@ -1114,10 +1130,20 @@
   // so it reopens from the file after the user agrees to drop their edits.
   async function reloadEdit() {
     const edit = state.edit;
-    if (!edit) return;
+    if (!edit || state.editBusy) return;
     if (edit.id && isDirty(edit) && !confirm('고친 내용을 버리고 파일에서 다시 불러올까요?')) return;
+    const agreed = editSnapshot(edit);
+    state.editBusy = true;
+    state.editMsg = { text: '정의를 다시 읽는 중…', ok: true };
+    renderEditBar();
     const defs = await loadDefs();
     if (state.edit !== edit) return;
+    state.editBusy = false;
+    if (edit.id && editSnapshot(edit) !== agreed) {
+      state.editMsg = { text: '다시 읽는 동안 고친 내용이 있어 바꾸지 않았습니다 — 다시 불러오기', ok: false, reload: true };
+      renderEditBar();
+      return;
+    }
     if (!defs) {
       state.editMsg = { text: '정의를 다시 읽지 못함(' + (state.defsError || '알 수 없는 오류') + ') — 편집 내용은 그대로입니다', ok: false, reload: true };
       renderEditBar();
@@ -1227,6 +1253,7 @@
     if (name.value !== edit.name) name.value = edit.name;
     name.disabled = state.editBusy;
     $('#editSave').disabled = state.editBusy || !edit.name.trim();
+    $('#editCancel').disabled = state.editBusy;
     $('#editSave').title = edit.name.trim() ? '' : '이름을 적으세요';
     $('#editDirty').hidden = !isDirty(edit);
     const msg = state.editMsg;
@@ -1662,6 +1689,7 @@
   // The dashboard asks this before it hides the Flow tab; hiding fires no beforeunload.
   window.flowCanLeave = () => {
     if (!leaveEdit()) return false;
+    editRequestSeq++;
     renderAll();
     return true;
   };

@@ -602,13 +602,16 @@ test('leaving an edit asks only when it has changes', () => {
 
 test('an edit or copy opens only if the same flow is still chosen and nothing else took over meanwhile', () => {
   const { canOpenEdit } = loadHelpers(FLOW_HTML);
-  const now = (over: object = {}) => ({ flowId: 'flow-a', editing: false, runSelected: false, ...over });
-  assert.equal(canOpenEdit('flow-a', now()), true);
-  assert.equal(canOpenEdit('flow-a', now({ flowId: 'flow-b' })), false, 'the user picked another flow while the read was out');
-  assert.equal(canOpenEdit('flow-a', now({ editing: true })), false, 'a second click already opened an edit');
-  assert.equal(canOpenEdit('flow-a', now({ runSelected: true })), false, 'a run was chosen meanwhile');
-  assert.equal(canOpenEdit(undefined, now({ flowId: undefined })), false);
-  assert.equal(canOpenEdit('flow-a', null), false);
+  const now = (over: object = {}) => ({ flowId: 'flow-a', seq: 3, editing: false, runSelected: false, ...over });
+  const req = { flowId: 'flow-a', seq: 3 };
+  assert.equal(canOpenEdit(req, now()), true);
+  assert.equal(canOpenEdit(req, now({ flowId: 'flow-b' })), false, 'the user picked another flow while the read was out');
+  assert.equal(canOpenEdit(req, now({ editing: true })), false, 'a second click already opened an edit');
+  assert.equal(canOpenEdit(req, now({ runSelected: true })), false, 'a run was chosen meanwhile');
+  assert.equal(canOpenEdit(req, now({ seq: 4 })), false, 'the Flow tab was closed while the read was out');
+  assert.equal(canOpenEdit({ flowId: undefined, seq: 3 }, now({ flowId: undefined })), false);
+  assert.equal(canOpenEdit(undefined, now()), false);
+  assert.equal(canOpenEdit(req, null), false);
 });
 
 test('the dashboard keeps the Flow tab open when the flow page refuses to drop an edit', () => {
@@ -621,4 +624,16 @@ test('the dashboard keeps the Flow tab open when the flow page refuses to drop a
   assert.equal(flowCanClose({}), true, 'the flow page has not loaded its script yet');
   const blocked = { get flowCanLeave() { throw new Error('cross-origin'); } };
   assert.equal(flowCanClose(blocked), true);
+});
+
+test('leaving is refused while a save or reload is out, asks with changes, and is free otherwise', () => {
+  const { startEdit, leaveCheck } = loadHelpers(FLOW_HTML);
+  assert.equal(leaveCheck(null, false), 'free');
+  assert.equal(leaveCheck(null, true), 'free', 'no edit, nothing to wait for');
+  const edit = startEdit({ id: 'flow-a', name: 'A', nodes: [], edges: [] }, { id: 'flow-a', name: 'A', hash: 'h' });
+  assert.equal(leaveCheck(edit, false), 'free');
+  assert.equal(leaveCheck(edit, true), 'busy', 'an unchanged edit still waits for its save');
+  edit.name = 'B';
+  assert.equal(leaveCheck(edit, false), 'confirm');
+  assert.equal(leaveCheck(edit, true), 'busy');
 });
