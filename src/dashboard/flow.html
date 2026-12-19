@@ -567,7 +567,6 @@
     bad_value: '값이 허용 범위를 벗어났습니다',
     skip_not_allowed: '사람 확인은 실패 시 건너뛸 수 없습니다',
   };
-  const AI_ORDER = ['claude', 'codex', 'gemini'];
   const NO_AI_KINDS = ['approve', 'report'];
 
   function nextNodeId(kind, nodes) {
@@ -582,7 +581,7 @@
   function newNode(kind, nodes, combos, x) {
     const node = { id: nextNodeId(kind, nodes), kind, label: KIND_NAMES[kind] || kind, x: Number.isFinite(x) ? x : 0, y: 0 };
     if (!NO_AI_KINDS.includes(kind)) {
-      node.ai = AI_ORDER.find((ai) => combos && Array.isArray(combos[ai]) && combos[ai].length > 0) || 'claude';
+      node.ai = Object.keys(combos || {}).find((ai) => Object.prototype.hasOwnProperty.call(AI_NAMES, ai) && Array.isArray(combos[ai]) && combos[ai].length > 0) || 'claude';
     }
     return node;
   }

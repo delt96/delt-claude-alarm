@@ -421,6 +421,9 @@ test('a new node takes the first AI that has a combo, falls back to claude, and 
   const combos = { claude: [], codex: [{ model: 'gpt', effort: 'high' }], gemini: [{ model: 'g', effort: 'low' }] };
   const node = plain(newNode('implement', [{ id: 'implement' }], combos, 960));
   assert.deepEqual(node, { id: 'implement-2', kind: 'implement', label: '구현', x: 960, y: 0, ai: 'codex' });
+  const geminiFirst = { gemini: [{ model: 'g', effort: 'low' }], codex: [{ model: 'gpt', effort: 'high' }], claude: [] };
+  assert.equal(newNode('review', [], geminiFirst, 0).ai, 'gemini', 'follows the order the combos come in');
+  assert.equal(newNode('chat', [], { other: [{ model: 'x', effort: 'y' }], constructor: [{ model: 'x', effort: 'y' }], codex: [{ model: 'gpt', effort: 'high' }] }, 0).ai, 'codex', 'unknown AI names are skipped');
   assert.equal(newNode('chat', [], { claude: [], codex: [], gemini: [] }, 0).ai, 'claude');
   assert.equal(newNode('write', [], undefined, 0).ai, 'claude');
   for (const kind of ['approve', 'report']) {
