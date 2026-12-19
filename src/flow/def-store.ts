@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
-import { parseJsonText } from '../shared/control-protocol.js';
+import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { checkRunnable, isStoredEdge, isStoredNode } from './catalog.js';
 import { validateDefinition, type DefinitionError } from './definition.js';
@@ -75,8 +75,20 @@ export type EntryInput = { id: string; name: unknown; nodes: unknown; edges: unk
 export type FlowWarnings = Record<string, DefinitionError[]>;
 export const FLOW_WARNING_KEY = '_flow';
 
-function shapeErrors({ name, nodes, edges }: EntryInput): DefinitionError[] {
+// isStoredNode only checks typeof number, but JSON writes Infinity and NaN as null and the loader then rejects the entry.
+function hasNonFiniteNumber(value: unknown): boolean {
+  if (typeof value === 'number') return !Number.isFinite(value);
+  return isRecord(value) && Object.values(value).some(hasNonFiniteNumber);
+}
+
+function isPresetId(id: string): boolean {
+  return PRESETS.some((preset) => preset.id.toLowerCase() === id.toLowerCase());
+}
+
+function shapeErrors({ id, name, nodes, edges }: EntryInput): DefinitionError[] {
   const errors: DefinitionError[] = [];
+  if (!isSafeId(id)) errors.push({ code: 'bad_value', message: 'Flow id is invalid.' });
+  else if (isPresetId(id)) errors.push({ code: 'bad_value', message: 'Flow id is a preset id.' });
   if (typeof name !== 'string' || isBlank(name)) errors.push({ code: 'missing_field', message: 'name is required.' });
   if (!Array.isArray(nodes)) errors.push({ code: 'bad_value', message: 'nodes must be an array.' });
   else {
@@ -86,7 +98,7 @@ function shapeErrors({ name, nodes, edges }: EntryInput): DefinitionError[] {
       const unknown = unknownKeys(node);
       let message: string | undefined;
       if (unknown.length) message = `${label} has unknown keys: ${unknown.join(', ')}.`;
-      else if (!isStoredNode(node)) message = `${label} has invalid fields.`;
+      else if (!isStoredNode(node) || hasNonFiniteNumber(node)) message = `${label} has invalid fields.`;
       if (message !== undefined) errors.push(nodeId === undefined ? { code: 'bad_value', message } : { code: 'bad_value', message, nodeId });
     }
   }
@@ -162,10 +174,14 @@ export function newFlowId(existing: Iterable<string>, random: (size: number) => 
 
 export function warningsFor(entry: StoredEntry, policy: FlowPolicy): FlowWarnings {
   const result = checkRunnable({ ...entry, preset: false }, policy);
-  const warnings: FlowWarnings = {};
-  if (result.ok) return warnings;
+  if (result.ok) return {};
+  // Node ids like "constructor" or "__proto__" are safe ids; a plain object lookup would hit the prototype.
+  const grouped = new Map<string, DefinitionError[]>();
   for (const issue of result.issues) {
-    (warnings[issue.nodeId ?? FLOW_WARNING_KEY] ??= []).push(issue);
+    const key = issue.nodeId ?? FLOW_WARNING_KEY;
+    const list = grouped.get(key);
+    if (list) list.push(issue);
+    else grouped.set(key, [issue]);
   }
-  return warnings;
+  return Object.fromEntries(grouped);
 }

@@ -228,3 +228,42 @@ test('newFlowId makes a safe flow- id that avoids taken ids ignoring case', () =
 
   assert.throws(() => newFlowId(['flow-aaaaaaaa'], () => new Uint8Array(8)), /unique flow id/);
 });
+
+test('warnings keep node ids that are Object.prototype names as their own keys', () => {
+  for (const nodeId of ['constructor', '__proto__', 'toString']) {
+    const entry = prepared({
+      id: 'flow-proto001', name: 'Proto',
+      nodes: [{ id: nodeId, kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'claude', model: 'unlisted', effort: 'high' }],
+      edges: [],
+    });
+    const warnings = warningsFor(entry, policy);
+    assert.deepEqual(Object.keys(warnings), [nodeId]);
+    assert.ok(Object.hasOwn(warnings, nodeId));
+    assert.deepEqual(warnings[nodeId].map(({ code }) => code), ['combo_not_allowed']);
+    assert.deepEqual(Object.keys(JSON.parse(JSON.stringify(warnings))), [nodeId]);
+  }
+});
+
+test('a flow id the loader would reject fails as bad_value without a node id', () => {
+  for (const id of ['bad/id', '', 'sdd', 'SDD', 'Design-Then-Implement']) {
+    assert.deepEqual(errorsOf({ ...implementReview(), id }), [{ code: 'bad_value' }], id);
+  }
+});
+
+test('non-finite numbers that JSON would turn into null are rejected on the node', (t) => {
+  const reviewOnChat = implementReview();
+  nodeOf(reviewOnChat, 'implement').review = { reworkTo: 'x', maxRework: Infinity };
+  assert.deepEqual(errorsOf(reviewOnChat), [{ code: 'bad_value', nodeId: 'implement' }]);
+
+  const retry = implementReview();
+  nodeOf(retry, 'review').onFail = { mode: 'retry', times: Number.NaN };
+  assert.deepEqual(errorsOf(retry), [{ code: 'bad_value', nodeId: 'review' }]);
+
+  const reviewEach = implementReview();
+  nodeOf(reviewEach, 'implement').implement = { mode: 'sequential', reviewEach: { ai: 'codex', maxRework: -Infinity } };
+  assert.deepEqual(errorsOf(reviewEach), [{ code: 'bad_value', nodeId: 'implement' }]);
+
+  const finite = implementReview();
+  nodeOf(finite, 'implement').review = { reworkTo: 'x', maxRework: 1 };
+  assert.deepEqual(roundTrip(t, prepared(finite)).errors, []);
+});
