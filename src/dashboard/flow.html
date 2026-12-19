@@ -545,6 +545,97 @@
     }
     return rows.sort((x, y) => x.at - y.at);
   }
+
+  const DEF_ERROR_TEXT = {
+    duplicate_id: '노드 id가 겹칩니다',
+    unknown_endpoint: '없는 노드에 연결된 선이 있습니다',
+    no_start: '시작 노드가 없습니다',
+    multiple_start: '시작 노드가 여러 개입니다',
+    no_end: '끝 노드가 없습니다',
+    multiple_end: '끝 노드가 여러 개입니다',
+    orphan: '흐름에 연결되지 않은 노드입니다',
+    cycle: '다음 선이 고리를 만듭니다',
+    branch: '다음 선은 하나만 나가야 합니다',
+    merge: '다음 선은 하나만 들어와야 합니다',
+    reject_not_allowed: '반려 선은 리뷰와 사람 확인에만 둘 수 있습니다',
+    bad_reject: '반려 대상이 올바르지 않습니다(앞 단계의 구현, 사람 확인은 대화·문서 작성도 가능)',
+    reject_mismatch: '반려 선과 반려 대상이 맞지 않습니다',
+    review_without_implement: '리뷰 앞에 구현 단계가 있어야 합니다',
+    plan_without_implement: '계획 뒤에 구현 단계가 있어야 합니다',
+    combo_not_allowed: '허용된 모델·effort 조합이 아닙니다(경고)',
+    missing_field: '필수 값이 비었습니다(예: 리뷰의 반려 선)',
+    bad_value: '값이 허용 범위를 벗어났습니다',
+    skip_not_allowed: '사람 확인은 실패 시 건너뛸 수 없습니다',
+  };
+  const AI_ORDER = ['claude', 'codex', 'gemini'];
+  const NO_AI_KINDS = ['approve', 'report'];
+
+  function nextNodeId(kind, nodes) {
+    const taken = new Set((nodes || []).map((n) => String(n.id).toLowerCase()));
+    const base = String(kind).toLowerCase();
+    if (!taken.has(base)) return base;
+    let n = 2;
+    while (taken.has(base + '-' + n)) n++;
+    return base + '-' + n;
+  }
+
+  function newNode(kind, nodes, combos, x) {
+    const node = { id: nextNodeId(kind, nodes), kind, label: KIND_NAMES[kind] || kind, x: Number.isFinite(x) ? x : 0, y: 0 };
+    if (!NO_AI_KINDS.includes(kind)) {
+      node.ai = AI_ORDER.find((ai) => combos && Array.isArray(combos[ai]) && combos[ai].length > 0) || 'claude';
+    }
+    return node;
+  }
+
+  // Returns the new edge list and the edges it dropped, so the canvas can remove a replaced reject line.
+  function connectEdge(edges, from, to, kind) {
+    const list = edges || [];
+    if (from === to || (kind !== 'next' && kind !== 'reject')) return { edges: list, added: false, removed: [] };
+    if (list.some((e) => e.from === from && e.to === to && e.kind === kind)) return { edges: list, added: false, removed: [] };
+    const removed = kind === 'reject' ? list.filter((e) => e.from === from && e.kind === 'reject') : [];
+    const kept = list.filter((e) => !removed.includes(e));
+    return { edges: [...kept, { from, to, kind }], added: true, removed };
+  }
+
+  function removeNodeEdges(edges, id) {
+    return (edges || []).filter((e) => e.from !== id && e.to !== id);
+  }
+
+  function outputsFor(kind) {
+    if (kind === 'review' || kind === 'approve') return 2;
+    if (kind === 'report') return 0;
+    return 1;
+  }
+
+  // Key order is not stable after form edits, so compare with sorted keys.
+  function stableJson(value) {
+    if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+    if (value && typeof value === 'object') {
+      return '{' + Object.keys(value).filter((k) => value[k] !== undefined).sort()
+        .map((k) => JSON.stringify(k) + ':' + stableJson(value[k])).join(',') + '}';
+    }
+    return JSON.stringify(value);
+  }
+
+  function editSnapshot(edit) {
+    return stableJson({ name: edit.name, nodes: edit.nodes, edges: edit.edges });
+  }
+
+  function isDirty(edit) {
+    return !!edit && editSnapshot(edit) !== edit.base;
+  }
+
+  // Node ids such as "__proto__" are valid, so the map has no prototype.
+  function nodeErrorMap(errors, warnings) {
+    const map = Object.create(null);
+    for (const [nodeId, list] of Object.entries(warnings || {})) {
+      if (nodeId !== '_flow' && Array.isArray(list) && list.length > 0) map[nodeId] = 'warning';
+    }
+    for (const e of errors || []) {
+      if (e && typeof e.nodeId === 'string') map[e.nodeId] = 'error';
+    }
+    return map;
+  }
   // --- end flow helpers ---
 
   const $ = (sel) => document.querySelector(sel);
