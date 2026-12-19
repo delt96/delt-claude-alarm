@@ -530,24 +530,54 @@ test('drawing a line from a port and then removing a node keeps the lines in ste
   assert.deepEqual(plain(edges), []);
 });
 
-test('edit canvas ports follow the node kind, and lines already drawn keep theirs', () => {
-  const { drawOutputs } = loadHelpers(FLOW_HTML);
-  assert.equal(drawOutputs({ id: 'r', kind: 'review' }, []), 2, 'review has a reject port before any line');
-  assert.equal(drawOutputs({ id: 'a', kind: 'approve' }, []), 2);
-  assert.equal(drawOutputs({ id: 'i', kind: 'implement' }, []), 1);
-  assert.equal(drawOutputs({ id: 'p', kind: 'report' }, []), 0);
-  assert.equal(drawOutputs({ id: 'p', kind: 'report' }, [{ from: 'p', to: 'x', kind: 'next' }]), 1);
-  assert.equal(drawOutputs({ id: 'i', kind: 'implement' }, [{ from: 'i', to: 'x', kind: 'reject' }]), 2);
-  assert.equal(drawOutputs({ id: 'i', kind: 'implement' }, undefined), 1);
+test('edit canvas ports follow the node kind; ports kept only for lines already drawn take no new line', () => {
+  const { drawOutputs, portAllowed } = loadHelpers(FLOW_HTML);
+  assert.deepEqual(plain(drawOutputs({ id: 'r', kind: 'review' }, [])), { count: 2, usable: 2 }, 'review has a reject port before any line');
+  assert.deepEqual(plain(drawOutputs({ id: 'a', kind: 'approve' }, [])), { count: 2, usable: 2 });
+  assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, [])), { count: 1, usable: 1 });
+  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [])), { count: 0, usable: 0 });
+  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [{ from: 'p', to: 'x', kind: 'next' }])), { count: 1, usable: 0 });
+  assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, [{ from: 'i', to: 'x', kind: 'reject' }])), { count: 2, usable: 1 });
+  assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, undefined)), { count: 1, usable: 1 });
+
+  assert.equal(portAllowed('report', 'next'), false);
+  assert.equal(portAllowed('implement', 'next'), true);
+  assert.equal(portAllowed('implement', 'reject'), false);
+  assert.equal(portAllowed('review', 'reject'), true);
+  assert.equal(portAllowed('approve', 'reject'), true);
 });
 
-test('a new node goes right of the rightmost node, and moves read back through the draw offset', () => {
+test('while editing, the panel reads the rework target from the reject line, not the stored field', () => {
+  const { withLineRework } = loadHelpers(FLOW_HTML);
+  const approve = { id: 'approve', kind: 'approve', label: 'Approve plan', x: 0, y: 0, approve: { reworkTo: 'plan' } };
+  const toChat = [{ from: 'approve', to: 'chat', kind: 'reject' }, { from: 'approve', to: 'implement', kind: 'next' }];
+  assert.equal(withLineRework(approve, toChat).approve.reworkTo, 'chat');
+  assert.equal('reworkTo' in withLineRework(approve, []).approve, false);
+  assert.equal(approve.approve.reworkTo, 'plan', 'input not mutated');
+  assert.equal(withLineRework({ id: 'a', kind: 'approve', label: 'A', x: 0, y: 0 }, []).approve, undefined);
+
+  const review = { id: 'review', kind: 'review', label: 'Review', x: 0, y: 0, review: { reworkTo: 'implement', maxRework: 3 } };
+  assert.deepEqual(plain(withLineRework(review, [{ from: 'review', to: 'implement-2', kind: 'reject' }]).review), { reworkTo: 'implement-2', maxRework: 3 });
+  assert.equal(withLineRework(review, []).review.reworkTo, '');
+  assert.equal(review.review.reworkTo, 'implement', 'input not mutated');
+  assert.equal(withLineRework({ id: 'r', kind: 'review', label: 'R', x: 0, y: 0 }, [{ from: 'r', to: 'i', kind: 'reject' }]).review.reworkTo, 'i');
+
+  const implement = { id: 'implement', kind: 'implement', label: 'I', x: 0, y: 0 };
+  assert.equal(withLineRework(implement, [{ from: 'implement', to: 'x', kind: 'reject' }]), implement);
+  assert.equal(withLineRework(undefined, []), undefined);
+});
+
+test('a new node goes right of the rightmost node, and moves read the element position back through the draw offset', () => {
   const { canvasSpot, nodePosition, DRAW_OFFSET } = loadHelpers(FLOW_HTML, ['DRAW_OFFSET']);
   assert.deepEqual(plain(canvasSpot([])), { x: 0, y: 0 });
   assert.deepEqual(plain(canvasSpot(undefined)), { x: 0, y: 0 });
   assert.deepEqual(plain(canvasSpot([{ x: 0, y: 0 }, { x: 480, y: 60 }, { x: 240, y: 200 }])), { x: 720, y: 60 });
   assert.deepEqual(plain(canvasSpot([{ x: Number.NaN, y: 0 }, { x: -100, y: 5 }])), { x: 140, y: 5 });
-  assert.deepEqual(plain(nodePosition(100 + DRAW_OFFSET.x, 50.6 + DRAW_OFFSET.y)), { x: 100, y: 51 });
+  // A node at model (0, 0) dropped 100 right and 60 down sits at style left/top = offset + (100, 60).
+  assert.deepEqual(plain(nodePosition((100 + DRAW_OFFSET.x) + 'px', (60 + DRAW_OFFSET.y) + 'px')), { x: 100, y: 60 });
+  assert.deepEqual(plain(nodePosition((100 + DRAW_OFFSET.x) + 'px', (50.6 + DRAW_OFFSET.y) + 'px')), { x: 100, y: 51 });
+  assert.equal(nodePosition('', '10px'), null);
+  assert.equal(nodePosition(undefined, undefined), null);
 });
 
 test('an edit is dirty only when name, nodes or edges differ from the loaded copy', () => {

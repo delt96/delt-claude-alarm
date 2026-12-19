@@ -116,6 +116,7 @@
   .drawflow .drawflow-node .output_2 { border-color: var(--red-text); }
   #drawflow.editing .drawflow-node .input, #drawflow.editing .drawflow-node .output { pointer-events: auto; cursor: crosshair; }
   #drawflow.editing .drawflow-node .output:hover, #drawflow.editing .drawflow-node .input:hover { background: var(--accent); }
+  #drawflow.editing .drawflow-node .output.locked { pointer-events: none; opacity: 0.4; }
   #drawflow.editing .connection .main-path.selected { stroke: var(--accent); opacity: 1; }
   .node-title { font-size: 14px; font-weight: 600; }
   .node-line { margin-top: 2px; font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -664,11 +665,31 @@
     return { output_id: out, input_id: inp, output_class: edge.kind === 'reject' ? 'output_2' : 'output_1', input_class: 'input_1' };
   }
 
-  // A line the definition already has keeps its port even on a kind that should not have one, so it stays removable.
+  // A line the definition already has keeps its port even on a kind that should not have one, so the line stays
+  // visible and removable; ports past `usable` are only for such lines and take no new connection.
   function drawOutputs(node, edges) {
     const outs = (edges || []).filter((e) => e.from === node.id);
     const needed = outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0;
-    return Math.max(outputsFor(node.kind), needed);
+    const usable = outputsFor(node.kind);
+    return { count: Math.max(usable, needed), usable };
+  }
+
+  function portAllowed(kind, edgeKind) {
+    return (edgeKind === 'reject' ? 2 : 1) <= outputsFor(kind);
+  }
+
+  // The hub fills reworkTo from the reject line on save, so while editing the line is what the panel must show.
+  function withLineRework(node, edges) {
+    if (!node || (node.kind !== 'review' && node.kind !== 'approve')) return node;
+    const line = (edges || []).find((e) => e.from === node.id && e.kind === 'reject');
+    const copy = { ...node };
+    if (node.kind === 'review') copy.review = { ...(node.review || {}), reworkTo: line ? line.to : '' };
+    else if (line) copy.approve = { ...(node.approve || {}), reworkTo: line.to };
+    else if (node.approve) {
+      copy.approve = { ...node.approve };
+      delete copy.approve.reworkTo;
+    }
+    return copy;
   }
 
   function canvasSpot(nodes) {
@@ -678,8 +699,12 @@
     return { x: right.x + NODE_GAP_X, y: right.y };
   }
 
-  function nodePosition(posX, posY) {
-    return { x: Math.round(posX - DRAW_OFFSET.x), y: Math.round(posY - DRAW_OFFSET.y) };
+  // Read from the node element's style: Drawflow's own pos_x/pos_y apply each drag step twice.
+  function nodePosition(left, top) {
+    const x = Number.parseFloat(left);
+    const y = Number.parseFloat(top);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    return { x: Math.round(x - DRAW_OFFSET.x), y: Math.round(y - DRAW_OFFSET.y) };
   }
 
   // Key order is not stable after form edits, so compare with sorted keys.
@@ -1417,6 +1442,17 @@
       const drop = 90 + Math.min(120, (sx - ex) / 6);
       return ' M ' + sx + ' ' + sy + ' C ' + (sx + 60) + ' ' + (sy + drop) + ' ' + (ex - 60) + ' ' + (ey + drop) + ' ' + ex + ' ' + ey;
     };
+    // Drawflow deletes its own keyboard selection, which a click on a port leaves behind; the Delete key must remove
+    // the node the page shows as selected. Assigned before start(), which binds this.key.
+    const drawflowKey = editor.key.bind(editor);
+    editor.key = (e) => {
+      if (!state.edit || !(e.key === 'Delete' || (e.key === 'Backspace' && e.metaKey))) return drawflowKey(e);
+      editor.node_selected = null;
+      if (editor.connection_selected) return drawflowKey(e);
+      const nodeId = selectedEditNode();
+      if (nodeId) removeEditNode(nodeId);
+      return false;
+    };
     editor.start();
     editor.on('connectionCreated', onConnectionCreated);
     editor.on('connectionRemoved', onConnectionRemoved);
@@ -1484,10 +1520,10 @@
       const index = (id) => (order.includes(id) ? order.indexOf(id) : src.def.nodes.findIndex((n) => n.id === id));
       for (const n of src.def.nodes) {
         const outs = src.def.edges.filter((e) => e.from === n.id);
-        const outputs = src.edit ? drawOutputs(n, src.def.edges) : outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0;
+        const ports = src.edit ? drawOutputs(n, src.def.edges) : { count: outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0 };
         const step = src.run ? src.run.steps[n.id] : null;
         const status = step ? (step.pause ? (step.pause.kind === 'limit_wait' ? 'limit_wait' : step.pause.kind === 'failure' ? 'failed' : step.pause.kind === 'recovery' ? 'aborted' : 'awaiting') : step.status) : 'pending';
-        byStep.set(n.id, drawNode(ed, n, index(n.id), step, status, outputs));
+        byStep.set(n.id, drawNode(ed, n, index(n.id), step, status, ports));
       }
       for (const e of edgeStates(src.def, src.run)) {
         const from = byStep.get(e.from);
@@ -1504,9 +1540,18 @@
     if (refit) fitGraph();
   }
 
-  function drawNode(ed, n, index, step, status, outputs) {
-    const id = ed.addNode(n.id, 1, outputs, n.x + DRAW_OFFSET.x, n.y + DRAW_OFFSET.y, 'st-' + status, {}, nodeHtml(n, index, step));
+  function drawNode(ed, n, index, step, status, ports) {
+    const id = ed.addNode(n.id, 1, ports.count, n.x + DRAW_OFFSET.x, n.y + DRAW_OFFSET.y, 'st-' + status, {}, nodeHtml(n, index, step));
     drawIds.set('node-' + id, n.id);
+    if (ports.usable !== undefined) {
+      for (let i = ports.usable + 1; i <= ports.count; i++) {
+        const port = $('#drawflow').querySelector('#node-' + id + ' .outputs .output_' + i);
+        if (port) {
+          port.classList.add('locked');
+          port.title = KIND_NAMES[n.kind] + '에서는 이 선을 지울 수만 있습니다';
+        }
+      }
+    }
     return id;
   }
 
@@ -1571,7 +1616,8 @@
     if (!editCanvasLive()) return;
     const edit = state.edit;
     const edge = edgeFromConnection(drawIds, conn);
-    if (!edge) { removeCanvasConnection(conn); return; }
+    const fromNode = edge && edit.nodes.find((n) => n.id === edge.from);
+    if (!edge || !fromNode || !portAllowed(fromNode.kind, edge.kind)) { removeCanvasConnection(conn); return; }
     const result = connectEdge(edit.edges, edge.from, edge.to, edge.kind);
     edit.edges = result.edges;
     for (const old of result.removed) {
@@ -1613,9 +1659,10 @@
     if (!editCanvasLive()) return;
     const nodeId = drawIds.get('node-' + drawId);
     const node = state.edit.nodes.find((n) => n.id === nodeId);
-    const data = editor.getNodeFromId(drawId);
-    if (!node || !data) return;
-    Object.assign(node, nodePosition(data.pos_x, data.pos_y));
+    const el = $('#drawflow').querySelector('#node-' + drawId);
+    const pos = el && nodePosition(el.style.left, el.style.top);
+    if (!node || !pos) return;
+    Object.assign(node, pos);
     $('#drawflow').querySelectorAll('.edge-label').forEach(placeLabel);
     editChanged(false);
   }
@@ -1649,11 +1696,17 @@
     editChanged(true);
   }
 
-  function renderGraphTools() {
-    const tools = $('#graphTools');
+  // The delete button and the Delete key both act on this node.
+  function selectedEditNode() {
     const edit = state.edit;
     const id = edit ? state.selectedNode || defaultNode() : null;
-    const node = id ? edit.nodes.find((n) => n.id === id) : null;
+    return id && edit.nodes.some((n) => n.id === id) ? id : null;
+  }
+
+  function renderGraphTools() {
+    const tools = $('#graphTools');
+    const id = selectedEditNode();
+    const node = id ? state.edit.nodes.find((n) => n.id === id) : null;
     tools.hidden = !node;
     if (!node) { tools.innerHTML = ''; return; }
     tools.innerHTML = '<span>선택: <b>' + esc(node.label) + '</b> <span class="dim">' + esc(node.id) + '</span></span><button type="button" class="danger" id="nodeDelete">노드 삭제</button>';
@@ -1714,7 +1767,7 @@
       const r = n.implement.reviewEach;
       if (r) rows.push(['작업마다 리뷰', [AI_NAMES[r.ai] || r.ai, r.model, r.effort].filter(Boolean).join(' · ') + ', 되돌림 ' + (r.maxRework ?? 2) + '회']);
     }
-    if (n.review) rows.push(['반려 시 되돌림', label(n.review.reworkTo)], ['최대 되돌림', (n.review.maxRework ?? 2) + '회']);
+    if (n.review) rows.push(['반려 시 되돌림', n.review.reworkTo ? label(n.review.reworkTo) : '없음 — 반려 선을 그으세요'], ['최대 되돌림', (n.review.maxRework ?? 2) + '회']);
     if (n.approve && n.approve.reworkTo) rows.push(['반려 시 기본 되돌림', label(n.approve.reworkTo)]);
     if (n.kind !== 'approve' && n.kind !== 'report') rows.push(['실패 시', onFailText(n.onFail)]);
     rows.push(['지시문', n.instruction || '기본 지시문']);
@@ -1829,7 +1882,7 @@
   function renderEditSide() {
     const side = $('#side');
     const src = graphSource();
-    const node = nodeOf(src.def, state.selectedNode || defaultNode());
+    const node = withLineRework(nodeOf(src.def, state.selectedNode || defaultNode()), src.def.edges);
     side.innerHTML = '<h2>선택한 단계</h2>' + (node ? '<div><b>' + esc(node.label) + '</b> <span class="dim">' + esc(node.id) + '</span></div>' + settingsHtml(src.def, node) : '<div class="dim">노드를 고르세요.</div>');
   }
 
