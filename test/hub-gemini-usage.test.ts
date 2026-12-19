@@ -54,6 +54,27 @@ test('gemini limits reach dashboards and change only when the reader\'s answer c
   }
 });
 
+test('the timer asks for a poll and a later null keeps the last gemini value', async () => {
+  const modes: unknown[] = [];
+  let answer: AgentLimits | null = A;
+  const hub = newHub(async (mode?: unknown) => { modes.push(mode); return answer; });
+  await hub.start();
+  try {
+    await settle(20);
+    answer = null;
+    await settle(200);
+    const inbox: any[] = [];
+    const d = await connect(inbox);
+    await settle();
+    assert.deepEqual(limitsMsgs(inbox).at(-1).limits.gemini, A);
+    assert.ok(modes.length >= 2);
+    assert.ok(modes.every((m) => m === 'poll'));
+    d.close();
+  } finally {
+    await hub.stop();
+  }
+});
+
 test('a slow reader is not started twice', async () => {
   let running = 0;
   let max = 0;

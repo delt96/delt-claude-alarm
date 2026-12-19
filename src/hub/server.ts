@@ -26,7 +26,7 @@ import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
 import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
-import { readAgyLimits } from '../agy/usage.js';
+import { readGeminiLimitsNow, readOpenAgyLimits } from '../agy/usage.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
 import { QuestionBook } from './questions.js';
@@ -56,6 +56,9 @@ function validChoices(choices: unknown): PermissionChoice[] | undefined {
 }
 
 type CodexCallOutcome = { status: number; body: unknown };
+// 'poll' must never start agy: each `agy usage` run flashes a console window and leaves a log file behind.
+// 'now' (on-demand reads such as workflow limit checks) may fall back to it, since agy is started right after anyway.
+type GeminiRead = 'poll' | 'now';
 
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
 
@@ -97,7 +100,7 @@ export class HubServer {
   private codexCallTimeoutMs: number;
   private codexCalls = new Map<string, { adapterId: string; settle: (outcome: CodexCallOutcome) => void }>();
   private readUsageLimits: () => Omit<UsageLimits, 'gemini'>;
-  private readGeminiLimits: () => Promise<AgentLimits | null>;
+  private readGeminiLimits: (mode: GeminiRead) => Promise<AgentLimits | null>;
   private geminiIntervalMs: number;
   private geminiTimer?: ReturnType<typeof setInterval>;
   private geminiLimits: AgentLimits | null = null;
@@ -113,14 +116,14 @@ export class HubServer {
       codexCallTimeoutMs?: number;
       readUsageLimits?: () => Omit<UsageLimits, 'gemini'>;
       usageLimitsIntervalMs?: number;
-      readGeminiLimits?: () => Promise<AgentLimits | null>;
+      readGeminiLimits?: (mode: GeminiRead) => Promise<AgentLimits | null>;
       geminiIntervalMs?: number;
     } = {},
   ) {
     this.codexCallTimeoutMs = options.codexCallTimeoutMs ?? 60_000;
     this.readUsageLimits = options.readUsageLimits ?? readUsageLimits;
     this.usageLimitsIntervalMs = options.usageLimitsIntervalMs ?? 30_000;
-    this.readGeminiLimits = options.readGeminiLimits ?? (() => readAgyLimits());
+    this.readGeminiLimits = options.readGeminiLimits ?? ((mode) => (mode === 'poll' ? readOpenAgyLimits() : readGeminiLimitsNow()));
     this.geminiIntervalMs = options.geminiIntervalMs ?? 5 * 60_000;
     this.host = config?.hub?.host ?? DEFAULT_HUB_HOST;
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
@@ -1340,9 +1343,9 @@ export class HubServer {
     if (this.geminiReading) return;
     this.geminiReading = true;
     try {
-      const limits = await this.readGeminiLimits();
+      const limits = await this.readGeminiLimits('poll');
       if (this.stopping) return;
-      this.geminiLimits = limits;
+      if (limits) this.geminiLimits = limits;
       if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     } catch (err) {
       logger.debug(`Gemini limits read failed: ${(err as Error).message}`);
