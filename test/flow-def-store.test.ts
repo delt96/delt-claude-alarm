@@ -19,9 +19,9 @@ const goodEntry = {
   edges: [],
 };
 
-test('a missing file reads as an empty list with the fixed "none" hash', (t) => {
+test('a missing file reads as null entries with the fixed "none" hash and no problem', (t) => {
   const file = path.join(tempDir(t), 'definitions.json');
-  assert.deepEqual(readRaw(file), { hash: NO_FILE_HASH, entries: [] });
+  assert.deepEqual(readRaw(file), { hash: NO_FILE_HASH, entries: null });
   assert.equal(NO_FILE_HASH, 'none');
 });
 
@@ -35,6 +35,16 @@ test('broken JSON or a non-array reads as null entries with a problem and the by
     assert.equal(typeof raw.problem, 'string');
     assert.equal(raw.hash, createHash('sha256').update(text).digest('hex'));
   }
+});
+
+test('invalid UTF-8 bytes read as null entries with the hash of the raw bytes', (t) => {
+  const file = path.join(tempDir(t), 'definitions.json');
+  const bytes = Buffer.from([0x5b, 0x22, 0xff, 0x22, 0x5d]);
+  fs.writeFileSync(file, bytes);
+  const raw = readRaw(file);
+  assert.equal(raw.entries, null);
+  assert.equal(typeof raw.problem, 'string');
+  assert.equal(raw.hash, createHash('sha256').update(bytes).digest('hex'));
 });
 
 test('an unreadable path never yields a hash a client could send back', (t) => {

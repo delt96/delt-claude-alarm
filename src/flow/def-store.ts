@@ -17,12 +17,20 @@ export function readRaw(file: string): RawDefinitions {
     bytes = fs.readFileSync(file);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return { hash: NO_FILE_HASH, entries: [] };
+    // No problem here: callers tell a missing file (first save may create it) from a broken one by this.
+    if (code === 'ENOENT') return { hash: NO_FILE_HASH, entries: null };
     // An unreadable file must never match a client's hash, or a save could overwrite it.
     return { hash: `unreadable:${code ?? 'unknown'}`, entries: null, problem: `Could not read definitions file (${code ?? 'unknown error'}).` };
   }
   const hash = hashBytes(bytes);
-  const entries = parseJsonText(bytes.toString('utf8'));
+  let text: string;
+  try {
+    // Buffer.toString would turn invalid bytes into U+FFFD and a later save would write them back changed.
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { hash, entries: null, problem: 'Definitions file is not valid UTF-8.' };
+  }
+  const entries = parseJsonText(text);
   if (!Array.isArray(entries)) return { hash, entries: null, problem: 'Definitions file must contain a JSON array.' };
   return { hash, entries };
 }
