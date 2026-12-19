@@ -131,10 +131,35 @@
   .box .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .box .why { margin-top: 4px; font-size: 12px; color: var(--text-dim); }
   .box textarea, .box select { width: 100%; margin-top: 4px; }
-  .preview { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+  .preview { max-height: 400px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+  .preview.md { white-space: normal; }
+  .md { line-height: 1.5; overflow-wrap: anywhere; }
+  .md > * + * { margin-top: 6px; }
+  .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin-top: 12px; font-weight: 600; line-height: 1.3; }
+  .md > :first-child { margin-top: 0; }
+  .md h1 { font-size: 17px; }
+  .md h2 { font-size: 15px; }
+  .md h3 { font-size: 14px; }
+  .md h4, .md h5, .md h6 { font-size: 13px; }
+  .md h6 { color: var(--text-dim); }
+  .md ul, .md ol { padding-left: 20px; }
+  .md li > ul, .md li > ol { margin-top: 2px; }
+  .md pre { overflow-x: auto; white-space: pre; word-break: normal; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
+  .md code { padding: 0 3px; border-radius: 4px; background: var(--surface-2); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .md pre code { padding: 0; background: none; }
+  .md a { color: var(--blue); }
+  .md hr { border: 0; border-top: 1px solid var(--border); }
+  .md table { width: auto; max-width: 100%; display: block; overflow-x: auto; border-collapse: collapse; }
+  .md th, .md td { padding: 4px 8px; border: 1px solid var(--border); white-space: normal; vertical-align: top; }
+  .md th { background: var(--surface-2); color: var(--text); font-weight: 600; }
+  .md tbody tr { cursor: auto; }
+  .md tbody tr:hover { background: none; }
   .flash { margin-bottom: 8px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--red); color: var(--red-text); }
   .flash.ok { border-color: var(--green); color: var(--green-text); }
   .tasks { margin: 4px 0 0 18px; }
+  .tasks summary { cursor: pointer; }
+  .tasks details > .md { margin: 4px 0 6px; padding: 6px 8px; border-left: 2px solid var(--border); }
+  .tasks details > .why { margin-bottom: 6px; }
 
   footer { display: grid; grid-template-columns: 40% 60%; min-height: 0; border-top: 1px solid var(--border); }
   footer .panel + .panel { border-left: 1px solid var(--border); }
@@ -769,7 +794,7 @@
   const CONFIG_EXAMPLE = '"flow": { "enabled": true, "combos": [{ "ai": "codex", "model": "…", "effort": "high" }], "repos": [{ "id": "alarm", "path": "C:/workspace/claude-alarm" }], "docDirs": [{ "id": "vault-alarm", "path": "…" }], "allowFullAccessImplement": true }';
   const state = {
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
-    flash: null, decisionBusy: null, confirmRelease: null, preview: null, graphKey: '', connected: false,
+    flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), graphKey: '', connected: false,
   };
   let socket = null;
   let editor = null;
@@ -857,6 +882,8 @@
     beginSelection(runId);
     state.selectedNode = null;
     state.preview = null;
+    state.previewRaw = false;
+    state.openTasks.clear();
     state.flash = null;
     state.confirmRelease = null;
     state.chatPending = null;
@@ -870,16 +897,17 @@
     const url = artifactUrl(runId, artifactId);
     if (!url) return;
     const token = { runId, seq: selection.seq };
-    state.preview = { artifactId, text: '불러오는 중…' };
+    state.preview = { artifactId, ok: false, text: '불러오는 중…' };
+    state.previewRaw = false;
     renderSide();
     try {
       const res = await fetch(url, { credentials: 'same-origin' });
       const text = res.ok ? await res.text() : '산출물을 읽지 못함(HTTP ' + res.status + ')';
       if (!isCurrentSelection(token)) return;
-      state.preview = { artifactId, text };
+      state.preview = { artifactId, ok: res.ok, text };
     } catch (err) {
       if (!isCurrentSelection(token)) return;
-      state.preview = { artifactId, text: '산출물을 읽지 못함: ' + err.message };
+      state.preview = { artifactId, ok: false, text: '산출물을 읽지 못함: ' + err.message };
     }
     renderSide();
   }
@@ -1352,9 +1380,9 @@
         const artifact = (run.artifacts || []).find((a) => a.id === p.artifactId);
         body = '<h3>사람 확인 — 산출물 v' + esc(p.artifactVersion) + '</h3>'
           + (artifact ? '<div class="dim">' + esc(artifact.file) + '</div>' : '')
-          + (p.tasks && p.tasks.length ? '<div>작업 목록</div><ol class="tasks">' + p.tasks.map((t) => '<li>' + esc(t.id + ' ' + t.title) + '</li>').join('') + '</ol>' : '')
+          + (p.tasks && p.tasks.length ? '<div>작업 목록</div>' + tasksHtml(p.artifactId, p.tasks, state.openTasks) : '')
           + '<div class="actions"><button type="button" id="showArtifact">산출물 보기</button></div>'
-          + (state.preview && state.preview.artifactId === p.artifactId ? '<pre class="preview">' + esc(state.preview.text) + '</pre>' : '')
+          + (state.preview && state.preview.artifactId === p.artifactId ? previewHtml(state.preview, state.previewRaw) : '')
           + '<div class="actions"><button type="button" class="ok" id="approveBtn"' + (busy ? ' disabled' : '') + '>승인</button></div>'
           + '<label>반려 의견(필수)<textarea id="rejectComment" rows="3">' + esc(state.rejectComment || '') + '</textarea></label>'
           + '<label>되돌릴 단계<select id="rejectTo">' + targets.map((t) => '<option value="' + esc(t.id) + '"' + (t.id === chosen ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('') + '</select></label>'
@@ -1417,9 +1445,11 @@
       html += attemptsHtml(step);
     }
     if (state.preview && !(step && step.pause && step.pause.kind === 'approve' && step.pause.artifactId === state.preview.artifactId)) {
-      html += '<div class="box"><h3>산출물 ' + esc(state.preview.artifactId) + '</h3><pre class="preview">' + esc(state.preview.text) + '</pre></div>';
+      html += '<div class="box"><h3>산출물 ' + esc(state.preview.artifactId) + '</h3>' + previewHtml(state.preview, state.previewRaw) + '</div>';
     }
+    const scrolls = [...side.querySelectorAll('.preview')].map((el) => el.scrollTop);
     side.innerHTML = html;
+    side.querySelectorAll('.preview').forEach((el, i) => { if (scrolls[i]) el.scrollTop = scrolls[i]; });
     wireSide(run, step);
   }
 
@@ -1429,6 +1459,14 @@
     on('#releaseYes', () => {
       const { action } = state.confirmRelease;
       sendDecision(run.id, action.nodeId, action.visit, 'release');
+    });
+    on('[data-preview-raw]', () => { state.previewRaw = !state.previewRaw; renderSide(); });
+    // 'toggle' does not bubble, so each <details> needs its own listener.
+    $('#side').querySelectorAll('details[data-task-key]').forEach((d) => {
+      d.addEventListener('toggle', () => {
+        if (d.open) state.openTasks.add(d.dataset.taskKey);
+        else state.openTasks.delete(d.dataset.taskKey);
+      });
     });
     if (!step || !step.pause) return;
     const p = step.pause;
