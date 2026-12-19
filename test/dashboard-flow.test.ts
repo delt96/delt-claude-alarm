@@ -599,3 +599,26 @@ test('leaving an edit asks only when it has changes', () => {
   edit.nodes[0].x = 40;
   assert.equal(needsLeaveConfirm(edit), true);
 });
+
+test('an edit or copy opens only if the same flow is still chosen and nothing else took over meanwhile', () => {
+  const { canOpenEdit } = loadHelpers(FLOW_HTML);
+  const now = (over: object = {}) => ({ flowId: 'flow-a', editing: false, runSelected: false, ...over });
+  assert.equal(canOpenEdit('flow-a', now()), true);
+  assert.equal(canOpenEdit('flow-a', now({ flowId: 'flow-b' })), false, 'the user picked another flow while the read was out');
+  assert.equal(canOpenEdit('flow-a', now({ editing: true })), false, 'a second click already opened an edit');
+  assert.equal(canOpenEdit('flow-a', now({ runSelected: true })), false, 'a run was chosen meanwhile');
+  assert.equal(canOpenEdit(undefined, now({ flowId: undefined })), false);
+  assert.equal(canOpenEdit('flow-a', null), false);
+});
+
+test('the dashboard keeps the Flow tab open when the flow page refuses to drop an edit', () => {
+  const { flowCanClose } = loadHelpers(INDEX_HTML);
+  let asked = 0;
+  assert.equal(flowCanClose({ flowCanLeave: () => { asked++; return false; } }), false);
+  assert.equal(flowCanClose({ flowCanLeave: () => { asked++; return true; } }), true);
+  assert.equal(asked, 2);
+  assert.equal(flowCanClose(undefined), true, 'no iframe yet');
+  assert.equal(flowCanClose({}), true, 'the flow page has not loaded its script yet');
+  const blocked = { get flowCanLeave() { throw new Error('cross-origin'); } };
+  assert.equal(flowCanClose(blocked), true);
+});

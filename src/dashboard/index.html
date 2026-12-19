@@ -1728,6 +1728,16 @@
   function flowTabVisible(features) {
     return Array.isArray(features) && features.includes('flow');
   }
+
+  // The flow page answers whether an unsaved edit may be dropped; a page that has not loaded yet has none.
+  function flowCanClose(frameWindow) {
+    try {
+      const ask = frameWindow && frameWindow.flowCanLeave;
+      return typeof ask === 'function' ? ask() !== false : true;
+    } catch {
+      return true;
+    }
+  }
   // --- end flow helpers ---
 
   function applyFlowFeature(features) {
@@ -1749,7 +1759,11 @@
     document.body.classList.toggle('flow-open', open);
     $('#flowTab').classList.toggle('active', open);
   }
-  $('#flowTab').addEventListener('click', () => setFlowOpen(!document.body.classList.contains('flow-open')));
+  $('#flowTab').addEventListener('click', () => {
+    const open = document.body.classList.contains('flow-open');
+    if (open && !flowCanClose($('#flowView iframe')?.contentWindow)) return;
+    setFlowOpen(!open);
+  });
 
   // --- Render ---
   function formatAge(ms) {
