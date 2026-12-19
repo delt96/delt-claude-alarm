@@ -82,6 +82,23 @@ test('inline: placeholder markers in the input cannot pull in kept parts', () =>
   assert.doesNotMatch(tricky, /[\uE000\uE001]/);
 });
 
+test('inline: percent-encoded markers in a bare URL do not restore kept parts into its label', () => {
+  const afterCode = inline('`<b>` https://h/%EE%80%800%EE%80%81');
+  assert.equal(
+    afterCode,
+    '<code>&lt;b&gt;</code> <a href="https://h/%EE%80%800%EE%80%81" target="_blank" rel="noopener noreferrer">https://h/\uFFFD0\uFFFD</a>',
+  );
+  const afterLink = inline('[a](http://x/) https://h/%EE%80%800%EE%80%81');
+  assert.equal(
+    afterLink,
+    '<a href="http://x/" target="_blank" rel="noopener noreferrer">a</a> <a href="https://h/%EE%80%800%EE%80%81" target="_blank" rel="noopener noreferrer">https://h/\uFFFD0\uFFFD</a>',
+  );
+  assert.equal(afterLink.match(/<a /g)!.length, 2);
+  assert.doesNotMatch(afterLink, /<a [^>]*>[^<]*<a /);
+  const explicit = inline('`x` [https://h/%EE%80%800%EE%80%81](https://h/%EE%80%800%EE%80%81)');
+  assert.doesNotMatch(explicit, /<a [^>]*>[^<]*<code>/);
+});
+
 test('inline: bold wraps a link', () => {
   assert.equal(
     inline('**http://h/x**'),
