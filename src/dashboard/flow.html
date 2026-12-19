@@ -897,16 +897,19 @@
     const url = artifactUrl(runId, artifactId);
     if (!url) return;
     const token = { runId, seq: selection.seq };
-    state.preview = { artifactId, ok: false, text: '불러오는 중…' };
+    const loading = { artifactId, ok: false, text: '불러오는 중…' };
+    state.preview = loading;
     state.previewRaw = false;
     renderSide();
+    // A later open (or closing the preview) replaces state.preview, so a slower earlier response must not land on it.
+    const stillMine = () => isCurrentSelection(token) && state.preview === loading;
     try {
       const res = await fetch(url, { credentials: 'same-origin' });
       const text = res.ok ? await res.text() : '산출물을 읽지 못함(HTTP ' + res.status + ')';
-      if (!isCurrentSelection(token)) return;
+      if (!stillMine()) return;
       state.preview = { artifactId, ok: res.ok, text };
     } catch (err) {
-      if (!isCurrentSelection(token)) return;
+      if (!stillMine()) return;
       state.preview = { artifactId, ok: false, text: '산출물을 읽지 못함: ' + err.message };
     }
     renderSide();
@@ -1430,8 +1433,8 @@
 
   function savePanelState(side) {
     // 'toggle' arrives asynchronously, so a redraw can come before it; read the open state from the DOM first.
-    // Skip a panel drawn for another run, or selectRun's clear of openTasks would be undone.
-    if (side.dataset.runId === (selectedRunId() || '')) {
+    // Skip a panel drawn for an earlier selection (even of the same run), or selectRun's clear of openTasks would be undone.
+    if (side.dataset.selectionSeq === String(selection.seq)) {
       side.querySelectorAll('details[data-task-key]').forEach((d) => {
         if (d.open) state.openTasks.add(d.dataset.taskKey);
         else state.openTasks.delete(d.dataset.taskKey);
@@ -1451,7 +1454,7 @@
   function renderSide() {
     const side = $('#side');
     const saved = savePanelState(side);
-    side.dataset.runId = selectedRunId() || '';
+    side.dataset.selectionSeq = String(selection.seq);
     const src = graphSource();
     const run = currentRun();
     if (!src) { side.innerHTML = '<div class="dim">흐름을 고르거나 실행을 고르세요.</div>'; return; }
