@@ -10,19 +10,45 @@ progress: 90%
 
 # T10 빌드와 격리 허브 API 확인 보고
 
-- 대상: 흐름 편집기 T1~T9 구현(브랜치 `flow/mxtzk4yv-951fabe2`, 기준 커밋 `c88be3a`)
+> **T10 상태: 미완료.** 완료 조건 (a)의 `npm test` 전체 통과를 아직 확인하지 못했다. 원본 `npm test`는 포트 7985 충돌로 14건이 실패한다. 7985가 빈 환경에서 exit 0이 나와야 T10을 완료로 본다. 나머지 조건 (a)의 `tsc --noEmit`·빌드, (b)의 7개 항목, (c)의 PID 정리는 채웠다.
+
+- 대상: 흐름 편집기 T1~T9 구현(브랜치 `flow/mxtzk4yv-951fabe2`). 1·2차 확인의 기준 커밋은 `c88be3a`이고, 3차 확인은 `b809252` 위에 리뷰 3차 수정을 올린 상태로 했다
 - 확인 날짜: 2026-12-19
-- 이 확인을 하면서 바꾼 코드는 없다. 이 문서만 더했다
+- 1·2차 확인 때는 코드를 바꾸지 않았다. 리뷰 3차(반려)에서 받은 지적은 고쳤다(아래 「리뷰 3차 수정」 절)
 
 ## 요약
 
 | 항목 | 결과 |
 |---|---|
-| `tsc --noEmit` | 통과 (exit 0) |
-| `npm run build` | 통과 (exit 0) |
-| `npm test` | **미충족: exit 1**. 1526개 중 통과 1510, 실패 14, 건너뜀 2. 세 번 돌려 모두 같았다. 실패 14개는 모두 포트 7985 충돌이다(아래 설명). 7985가 빈 환경에서 다시 돌려야 한다 |
-| 격리 허브 API 항목 1~7 | 모두 기대한 대로. 6은 2차 확인에서 배열 항목 전체 원문을 비교했다 |
-| 허브 정리 | 띄운 허브 두 개(1차 PID 4996, 2차 PID 30784)를 종료했고, 포트 7986이 빈 것을 확인했다 |
+| `tsc --noEmit` | 통과 (exit 0, 리뷰 3차 수정 뒤 다시 확인) |
+| `npm run build` | 통과 (exit 0, 리뷰 3차 수정 뒤 다시 확인) |
+| `npm test` | **미충족: exit 1.** 리뷰 3차 수정 뒤에는 1530개 중 통과 1514, 실패 14, 건너뜀 2였다. 네 번 돌렸고, 실패 14개는 매번 포트 7985 충돌이었다(아래 설명). 7985가 빈 환경에서 다시 돌려야 한다 |
+| 격리 허브 API 항목 1~7 | 모두 기대한 대로. 6은 2차 확인부터 배열 항목 전체 원문을 비교했다. 리뷰 3차 수정 뒤 새 빌드로 다시 확인했다(3차) |
+| 허브 정리 | 띄운 허브 세 개(1차 PID 4996, 2차 PID 30784, 3차 PID 20584)를 종료했고, 포트 7986이 빈 것을 확인했다 |
+
+## 리뷰 3차 수정 (반려 의견 반영)
+
+| 지적 | 고친 내용 | 확인한 테스트 |
+|---|---|---|
+| 동시 저장이 다른 변경을 덮어씀 | `writeAtomic`이 임시 파일을 쓴 뒤 rename 직전에 원본 해시를 다시 읽는다. 기준 해시와 다르면 임시 파일을 지우고 409를 낸다(`src/flow/def-store.ts`) | `a change written to the file while the temp file is written is kept and the save or delete is a conflict`: 저장, 삭제, 파일이 없던 첫 저장 세 경우 |
+| 30초 넘은 잠금을 주인이 살아 있어도 회수함 | 주인 PID가 살아 있으면 잠금을 회수하지 않는다. 기다릴 시간이 지나면 잠금 파일 경로와 PID를 적은 409로 거부한다. 나이로 회수하는 건 PID가 적혀 있지 않은 잠금뿐이다 | 기존 `an old lock is treated as stale even when its pid looks alive`를 `an old lock whose pid is alive is not taken over…`로 뒤집었다. `an old lock without a readable pid is cleared…`를 더했다 |
+| 삭제한 흐름이 같은 id의 다른 정의로 다시 나타남 | 지우려는 항목 뒤에 같은 id의 유효한 정의가 있으면 삭제를 409(`DUPLICATE_ID_MESSAGE`)로 거부한다. 파일은 그대로 둔다 | `deleting an id that a later valid entry also uses is a conflict…` |
+| 저장·삭제 뒤 오른쪽 패널에 이전 설정이 남음 | `loadMeta()`가 캔버스를 다시 그린 뒤 오른쪽 패널도 다시 그린다. 단 실행이나 편집이 아니라 흐름을 보여 줄 때만이다(`sideFollowsMeta`). 실행 패널에서 쓰던 답이 지워지지 않게 하려는 것이다. 선택해 둔 노드가 새 흐름에 없으면 기본 노드를 보인다(`src/dashboard/flow.html`) | `a meta reload redraws the side panel only when it shows a flow…` |
+| 보고 노드에서 next 선을 그을 수 없음 | `outputsFor('report')`를 0에서 1로 바꿨다. `보고 → 대화` next 선을 그릴 수 있고, 허브도 이 선을 받아들인다(`prepareEntry` ok) | 단자 테스트 두 개의 기대값을 새 동작으로 고쳤고, 보고에서 그은 선이 `prepareEntry`를 통과하는지도 본다 |
+| T10을 완료로 표시함 | 이 문서 맨 위에 "T10 상태: 미완료"를 적었다 | – |
+
+- 남는 틈: rename 직전에 다시 확인해도, 확인한 뒤 rename까지의 아주 짧은 사이에 외부 편집기가 저장하면 그 변경은 여전히 덮일 수 있다. 외부 편집기는 잠금을 지키지 않으므로 이 틈을 완전히 없앨 수는 없다.
+- 남는 틈: PID가 재사용되면, 죽은 허브의 잠금이 살아 있는 것처럼 보일 수 있다. 이때는 자동으로 풀지 않고, 잠금 파일 경로와 PID를 메시지로 알려 사람이 지우게 했다.
+- 리뷰 3차 수정 뒤 실행한 명령과 결과
+  ```
+  node --import tsx --import ./test/isolate-home.ts --test test/flow-def-store-write.test.ts test/flow-def-store.test.ts \
+       test/flow-def-store-prepare.test.ts test/hub-flow.test.ts       → tests 90 / pass 89 / fail 0 (건너뜀 1은 원래 있던 것)
+  node --import tsx --import ./test/isolate-home.ts --test test/dashboard-flow.test.ts   → tests 58 / pass 58 / fail 0
+  npx tsc --noEmit → exit 0
+  npm run build    → exit 0
+  npm test         → exit 1, tests 1530 / pass 1514 / fail 14 / cancelled 0 / skipped 2
+                     실패 14개 모두 codex-questions.test.ts, 오류 14개 모두 EADDRINUSE 127.0.0.1:7985 (PID 34332가 계속 사용 중)
+  ```
 
 ## (a) 빌드와 테스트
 
@@ -272,8 +298,35 @@ design-then-implement 프리셋을 바탕으로 본문을 만들었다.
 - 토큰 없이 보낸 GET과 POST는 둘 다 **401**이다.
 - 모든 확인이 끝난 뒤 flows 폴더에는 `definitions.json`만 남았다. `.tmp`나 잠금 파일은 없었다.
 
+### 3차: 리뷰 3차 수정 뒤 새 빌드로 다시 확인
+- 준비
+  - `npm run build`로 새로 빌드했다.
+  - 2차 정의 파일은 `w/definitions-round2.json`으로 옮겼다. 그래서 파일이 없는 상태(`hash:"none"`)에서 시작했다.
+  - 같은 격리 HOME과 config를 썼고, 포트는 7986이다. 7986~7988이 비어 있음을 확인했다.
+  - 허브는 PID 20584였다.
+- 실행: `bash w/round3.sh <t10-home>`. 이 스크립트는 저장소 밖에 있고, 위 1~7을 같은 curl 형식으로 차례로 보낸다. 6은 2차와 같은 `elements.mjs`·`compare.mjs`로 비교한다.
+- 출력은 아래와 같다(긴 줄은 줄였다).
+```
+0 GET 200   hash none presets design-then-implement,sdd defs 0 allowFullAccess true
+1 복제 저장 201   id=flow-oz0217i5  정책 기본값 줄 수: 0
+2 덮어쓰기 200   파일: 내 SDD 고침 {"id":"chat","kind":"chat","label":"설계 대화","x":33,"y":0,"ai":"claude","instruction":"짧게 묻기"}
+5 옛 해시 덮어쓰기 409 {"error":"다른 곳에서 정의 파일이 바뀜 — 다시 불러온 뒤 시도"}
+4 sdd 덮어쓰기 403 / SDD 403 / dti 삭제 403
+7a 400 {"errors":[{"code":"missing_field",…,"nodeId":"review"},{"code":"reject_mismatch",…,"nodeId":"review"}]}
+7b 400 {"errors":[{"code":"no_start"…},{"code":"branch",…,"nodeId":"implement"},{"code":"cycle","message":"Next edges form a cycle."}]}
+7c 새로 만들기 201 warnings.chat=[{"code":"combo_not_allowed",…,"nodeId":"chat"}]
+7c 덮어쓰기 200 warnings.chat=[{"code":"combo_not_allowed",…,"nodeId":"chat"}]
+3 삭제 flow-ml27qofv 200; 파일에 남음? 0
+6a 덮어쓰기 200      RESULT: 깨진 항목 3개가 저장 뒤에도 배열 항목 전체 원문 그대로, 순서도 그대로
+6b 새로 만들기 201   RESULT: 같음
+6c 삭제 200          RESULT: 같음
+D 유효한 같은 id(flow-817do74u) 두 개일 때 삭제 409 {"error":"같은 id의 정의가 파일에 여러 개 있음 — …"}; 파일 그대로? yes
+```
+- D는 리뷰 3차 지적을 확인한 것이다. 같은 id의 유효한 정의를 파일 끝에 하나 더 넣은 뒤 그 id를 지우려 하면 409가 나고, 파일 sha256은 바뀌지 않았다.
+- 끝난 뒤 flows 폴더에는 `definitions.json`만 남았다.
+
 ## (c) 정리
-1차 허브와 2차 허브에 같은 순서로 했다.
+1차·2차·3차 허브에 같은 순서로 했다.
 ```
 Get-CimInstance Win32_Process -Filter 'ParentProcessId=4996'    → 자식 프로세스 없음
 taskkill /PID 4996 /F                                            → 성공
@@ -283,6 +336,11 @@ netstat -ano | grep LISTENING | grep ":7986 "                    → 없음 ("79
 Get-CimInstance Win32_Process -Filter 'ParentProcessId=30784'   → 자식 프로세스 없음
 taskkill /PID 30784 /F                                           → 성공
 Get-Process -Id 30784                                            → 없음 ("PID 30784 gone")
+netstat -ano | grep LISTENING | grep ":7986 "                    → 없음 ("7986 free")
+
+Get-CimInstance Win32_Process -Filter 'ParentProcessId=20584'   → 자식 프로세스 없음
+taskkill /PID 20584 /F                                           → 성공
+Get-Process -Id 20584                                            → 없음 ("PID 20584 gone")
 netstat -ano | grep LISTENING | grep ":7986 "                    → 없음 ("7986 free")
 ```
 - 프로세스는 이미지 이름으로 일괄 종료하지 않았다.
@@ -301,8 +359,12 @@ netstat -ano | grep LISTENING | grep ":7986 "                    → 없음 ("79
 10. 실행 하나가 도는 중에 다른 흐름을 편집해도 캔버스가 덮이지 않는지
 11. 탭을 숨겼다 다시 열어도 편집 내용으로 다시 그려지는지
 12. 원격 주소로 접속하면 새 API가 막히는지. 격리 허브가 127.0.0.1에만 열려 있어 curl로는 확인하지 못했고, 지금은 `test/hub-flow-gate.test.ts`로만 확인된 상태다
+13. (리뷰 3차) 보고 노드에 출력 단자가 하나 보이고, `보고 → 대화` next 선을 그어 저장할 수 있는지. 보기 모드에서 보고 노드에 빈 단자가 하나 더 보이는 것이 어색하지 않은지
+14. (리뷰 3차) 복제본에서 첫 노드의 모델을 바꿔 저장했을 때 오른쪽 패널이 새 모델을 보이는지. 고른 흐름을 지운 직후 오른쪽 패널이 새로 고른 흐름의 설정을 보이는지
+15. (리뷰 3차) 실행 패널에서 답을 쓰는 중에 재연결이나 "다시 읽기"가 일어나도 쓰던 글이 지워지지 않는지
 
 ## 확인 못 한 것
 - 7985가 빈 환경에서 `npm test` 전체 실행. 이 항목 때문에 완료 조건 (a)는 아직 채우지 못했다. 이 흐름 실행의 허브(PID 34332)가 7985를 쓰는 동안은 이 worktree에서 확인할 수 없다
 - 복구 중에도 저장되는지는 격리 허브로 재현하지 않았다. T4 단위 테스트(`test/hub-flow.test.ts`)로만 확인했다
 - 위 화면 확인 목록 전부
+- 리뷰 3차의 "두 허브가 같은 기준 해시로 쓰기를 마치는" 경우는 프로세스 두 개를 실제로 멈췄다 재개하는 방식으로 재현하지 않았다. 살아 있는 PID의 잠금을 회수하지 않는다는 단위 테스트와, rename 직전에 다시 확인한다는 단위 테스트로만 확인했다

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { loadDefinitions } from '../src/flow/catalog.js';
 import {
-  deleteDefinition, FILE_BUSY_MESSAGE, hashBytes, InvalidDefinitionError, NO_FILE_HASH, NOT_ARRAY_MESSAGE, readRaw,
+  deleteDefinition, DUPLICATE_ID_MESSAGE, FILE_BUSY_MESSAGE, hashBytes, InvalidDefinitionError, NO_FILE_HASH, NOT_ARRAY_MESSAGE, readRaw,
   saveDefinition, type SaveInput,
 } from '../src/flow/def-store.js';
 import { FlowError } from '../src/flow/errors.js';
@@ -360,13 +360,72 @@ test('a lock left by a process that no longer exists is cleared and the save goe
   assert.deepEqual(leftovers(file), []);
 });
 
-test('an old lock is treated as stale even when its pid looks alive', (t) => {
+test('an old lock whose pid is alive is not taken over; the refusal names the lock file and pid', (t) => {
   const file = tempFile(t);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const text = JSON.stringify([userEntry('mine')]);
+  const hash = writeFile(file, text);
   const lock = `${file}.lock`;
   fs.writeFileSync(lock, String(process.pid));
   const old = new Date(Date.now() - 60_000);
   fs.utimesSync(lock, old, old);
+  const stuck = (error: unknown) => {
+    assert.ok(error instanceof FlowError, String(error));
+    assert.equal(error.code, 'conflict');
+    assert.ok(error.message.includes(lock) && error.message.includes(`PID ${process.pid}`), error.message);
+    return true;
+  };
+  assert.throws(() => saveDefinition(file, { ...flow(), id: 'mine', baseHash: hash }, { lockWaitMs: 0 }), stuck);
+  assert.throws(() => deleteDefinition(file, 'mine', hash, { lockWaitMs: 0 }), stuck);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
+});
+
+test('an old lock without a readable pid is cleared, a fresh one is still waited on', (t) => {
+  const file = tempFile(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, '');
+  assert.throws(() => saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, { lockWaitMs: 0 }),
+    assertFlowError('conflict', FILE_BUSY_MESSAGE));
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, old, old);
   saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, { lockWaitMs: 0 });
+  assert.deepEqual(leftovers(file), []);
+});
+
+test('a change written to the file while the temp file is written is kept and the save or delete is a conflict', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([userEntry('mine')]));
+  const outside = JSON.stringify([userEntry('mine'), userEntry('added-by-editor', 'Editor')]);
+  const editorSaves = () => fs.writeFileSync(file, outside);
+  assert.throws(() => saveDefinition(file, { ...flow('Hub'), id: 'mine', baseHash: hash }, { afterTempWrite: editorSaves }),
+    assertFlowError('conflict'));
+  assert.equal(fs.readFileSync(file, 'utf8'), outside);
+  assert.deepEqual(leftovers(file), []);
+
+  const outsideHash = hashBytes(Buffer.from(outside, 'utf8'));
+  const again = JSON.stringify([userEntry('mine', 'Again')]);
+  assert.throws(() => deleteDefinition(file, 'mine', outsideHash, { afterTempWrite: () => fs.writeFileSync(file, again) }),
+    assertFlowError('conflict'));
+  assert.equal(fs.readFileSync(file, 'utf8'), again);
+  assert.deepEqual(leftovers(file), []);
+
+  const fresh = tempFile(t);
+  const created = saveDefinition(fresh, { ...flow('New'), baseHash: NO_FILE_HASH }, { afterTempWrite: () => {} });
+  assert.deepEqual(loadDefinitions(fresh).defs.map(({ id }) => id), [created.id]);
+  const late = tempFile(t);
+  const lateText = JSON.stringify([userEntry('made-by-editor')]);
+  assert.throws(() => saveDefinition(late, { ...flow('New'), baseHash: NO_FILE_HASH }, { afterTempWrite: () => writeFile(late, lateText) }),
+    assertFlowError('conflict'));
+  assert.equal(fs.readFileSync(late, 'utf8'), lateText);
+});
+
+test('deleting an id that a later valid entry also uses is a conflict and leaves the file unchanged', (t) => {
+  const file = tempFile(t);
+  const text = `[\n  ${JSON.stringify(userEntry('mine', 'First'))},\n  ${JSON.stringify(userEntry('mine', 'Second'))}\n]\n`;
+  const hash = writeFile(file, text);
+  assert.deepEqual(loadDefinitions(file).defs.map(({ name }) => name), ['First']);
+  assert.throws(() => deleteDefinition(file, 'mine', hash), assertFlowError('conflict', DUPLICATE_ID_MESSAGE));
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
   assert.deepEqual(leftovers(file), []);
 });

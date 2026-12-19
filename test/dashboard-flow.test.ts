@@ -475,12 +475,26 @@ test('removing a node drops every line into or out of it', () => {
   assert.deepEqual(plain(removeNodeEdges(undefined, 'x')), []);
 });
 
-test('review and approve have next and reject outputs, report none, the rest one', () => {
-  const { outputsFor } = loadHelpers(FLOW_HTML);
+test('review and approve have next and reject outputs, every other kind including report one next output', () => {
+  const { outputsFor, edgeFromConnection } = loadHelpers(FLOW_HTML);
   assert.equal(outputsFor('review'), 2);
   assert.equal(outputsFor('approve'), 2);
-  assert.equal(outputsFor('report'), 0);
-  for (const kind of ['chat', 'write', 'implement']) assert.equal(outputsFor(kind), 1, kind);
+  for (const kind of ['chat', 'write', 'implement', 'report']) assert.equal(outputsFor(kind), 1, kind);
+  const drawIds = new Map([['node-1', 'report'], ['node-2', 'chat']]);
+  const edge = plain(edgeFromConnection(drawIds, { output_id: '1', input_id: '2', output_class: 'output_1', input_class: 'input_1' }));
+  assert.deepEqual(edge, { from: 'report', to: 'chat', kind: 'next' });
+  const def = { id: 'f', name: 'f', preset: false, edges: [edge], nodes: [
+    { id: 'report', kind: 'report', label: 'R', x: 0, y: 0 },
+    { id: 'chat', kind: 'chat', label: 'C', x: 240, y: 0, ai: 'claude' },
+  ] };
+  assert.equal(prepareEntry(def as EntryInput).ok, true, 'the line drawn from a report is one the hub saves');
+});
+
+test('a meta reload redraws the side panel only when it shows a flow, not a run or an open edit', () => {
+  const { sideFollowsMeta } = loadHelpers(FLOW_HTML);
+  assert.equal(sideFollowsMeta(false, false), true, 'after a save or delete the panel follows the newly selected flow');
+  assert.equal(sideFollowsMeta(false, true), false, 'a run panel keeps a half-typed answer');
+  assert.equal(sideFollowsMeta(true, false), false, 'an open edit keeps its form');
 });
 
 test('canvas ports map to lines: output 1 is next, output 2 is reject, unknown nodes or ports give nothing', () => {
@@ -537,12 +551,14 @@ test('edit canvas ports follow the node kind; ports kept only for lines already 
   assert.deepEqual(plain(drawOutputs({ id: 'r', kind: 'review' }, [])), { count: 2, usable: 2 }, 'review has a reject port before any line');
   assert.deepEqual(plain(drawOutputs({ id: 'a', kind: 'approve' }, [])), { count: 2, usable: 2 });
   assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, [])), { count: 1, usable: 1 });
-  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [])), { count: 0, usable: 0 });
-  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [{ from: 'p', to: 'x', kind: 'next' }])), { count: 1, usable: 0 });
+  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [])), { count: 1, usable: 1 }, 'a report can take a next line again');
+  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [{ from: 'p', to: 'x', kind: 'next' }])), { count: 1, usable: 1 });
+  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [{ from: 'p', to: 'x', kind: 'reject' }])), { count: 2, usable: 1 });
   assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, [{ from: 'i', to: 'x', kind: 'reject' }])), { count: 2, usable: 1 });
   assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, undefined)), { count: 1, usable: 1 });
 
-  assert.equal(portAllowed('report', 'next'), false);
+  assert.equal(portAllowed('report', 'next'), true);
+  assert.equal(portAllowed('report', 'reject'), false);
   assert.equal(portAllowed('implement', 'next'), true);
   assert.equal(portAllowed('implement', 'reject'), false);
   assert.equal(portAllowed('review', 'reject'), true);

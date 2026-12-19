@@ -678,9 +678,9 @@
     return (edges || []).filter((e) => e.from !== id && e.to !== id);
   }
 
+  // Report keeps its next output: the validator accepts a report that is not last (report -> chat), so the editor must too.
   function outputsFor(kind) {
     if (kind === 'review' || kind === 'approve') return 2;
-    if (kind === 'report') return 0;
     return 1;
   }
 
@@ -893,6 +893,12 @@
 
   function needsLeaveConfirm(edit) {
     return isDirty(edit);
+  }
+
+  // A reloaded meta changes the flow the side panel describes only when it shows a flow, not a run; a run's panel
+  // keeps its own definition and may hold a half-typed answer that a redraw would wipe.
+  function sideFollowsMeta(editActive, runShown) {
+    return !editActive && !runShown;
   }
 
   // While a save or reload is out, leaving is refused: the hub may still apply the save, and its answer must land.
@@ -1141,6 +1147,7 @@
     }
     renderStart();
     renderGraph();
+    if (sideFollowsMeta(!!state.edit, !!currentRun())) renderSide();
     loadDefs();
   }
 
@@ -2260,8 +2267,8 @@
     const src = graphSource();
     const run = currentRun();
     if (!src) { side.innerHTML = '<div class="dim">흐름을 고르거나 실행을 고르세요.</div>'; return; }
-    const nodeId = state.selectedNode || defaultNode();
-    const node = nodeOf(src.def, nodeId);
+    // After a save or delete the selection may name a node of the flow that was shown before.
+    const node = nodeOf(src.def, state.selectedNode) || nodeOf(src.def, defaultNode());
     if (!node) { side.innerHTML = ''; return; }
     const order = mainPathOf(src.def);
     const step = src.run ? src.run.steps[node.id] : null;

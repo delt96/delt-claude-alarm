@@ -249,13 +249,23 @@ export class InvalidDefinitionError extends Error {
 export type SaveInput = { id?: string; name: unknown; nodes: unknown; edges: unknown; baseHash: string };
 export type SaveResult = { id: string; hash: string; warnings: FlowWarnings };
 // Without a policy there is nothing to check combos against, so warnings come back empty; the hub passes its policy.
-export type StoreDeps = { rename?: (from: string, to: string) => void; policy?: FlowPolicy; lockWaitMs?: number };
+export type StoreDeps = {
+  rename?: (from: string, to: string) => void;
+  policy?: FlowPolicy;
+  lockWaitMs?: number;
+  afterTempWrite?: () => void;
+};
 
 export const NOT_ARRAY_MESSAGE = '정의 파일이 올바른 JSON 배열이 아님 — 손으로 고친 뒤 다시 시도';
 export const FILE_BUSY_MESSAGE = '파일이 사용 중 — 잠시 뒤 다시 시도';
 const STALE_MESSAGE = '다른 곳에서 정의 파일이 바뀜 — 다시 불러온 뒤 시도';
 const LOSSY_MESSAGE = '정의에 JSON으로 다시 쓸 수 없는 숫자(1e400 등)가 있음 — 파일을 손으로 고친 뒤 다시 시도';
 const PRESET_MESSAGE = '프리셋은 고치거나 지울 수 없음';
+export const DUPLICATE_ID_MESSAGE = '같은 id의 정의가 파일에 여러 개 있음 — 지우면 다른 정의가 그 id로 나타나므로 파일을 손으로 고친 뒤 다시 시도';
+
+function stuckLockMessage(lock: string, pid: number): string {
+  return `정의 파일 잠금이 오래 풀리지 않음(${lock}, PID ${pid}) — 그 프로세스가 허브가 아니면 잠금 파일을 지운 뒤 다시 시도`;
+}
 
 type Span = { start: number; end: number };
 type ArrayLayout = { open: number; close: number; items: Span[] };
@@ -347,7 +357,7 @@ function refusePreset(id: string): void {
   if (PRESETS.some((preset) => preset.id.toLowerCase() === lower)) throw new FlowError('forbidden', PRESET_MESSAGE);
 }
 
-function writeAtomic(file: string, text: string, deps: StoreDeps): string {
+function writeAtomic(file: string, text: string, baseHash: string, deps: StoreDeps): string {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const bytes = Buffer.from(text, 'utf8');
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
@@ -356,6 +366,13 @@ function writeAtomic(file: string, text: string, deps: StoreDeps): string {
   } catch (error) {
     fs.rmSync(tmp, { force: true });
     throw error;
+  }
+  deps.afterTempWrite?.();
+  // An editor does not take our lock, so check again right before the rename: a change saved while the temp file
+  // was written would otherwise be replaced and the save reported as done. Only the gap up to the rename remains.
+  if (readFileBytes(file).hash !== baseHash) {
+    fs.rmSync(tmp, { force: true });
+    throw new FlowError('conflict', STALE_MESSAGE);
   }
   try {
     (deps.rename ?? fs.renameSync)(tmp, file);
@@ -386,14 +403,21 @@ function processAlive(pid: number): boolean {
   }
 }
 
-function lockIsStale(lock: string): boolean {
+type LockState = { stale: true } | { stale: false; stuckPid?: number };
+
+// A live holder is never taken over, however old its lock: a hub paused mid-save (debugger, sleep) would
+// otherwise finish its rename after ours on the same base hash. Age only clears a lock without a readable pid,
+// left by a crash between creating the file and writing the pid into it.
+function lockState(lock: string): LockState {
   try {
     const pid = Number(fs.readFileSync(lock, 'utf8'));
-    if (Number.isInteger(pid) && pid > 0 && !processAlive(pid)) return true;
-    return Date.now() - fs.statSync(lock).mtimeMs > STALE_LOCK_MS;
+    const old = Date.now() - fs.statSync(lock).mtimeMs > STALE_LOCK_MS;
+    if (!Number.isInteger(pid) || pid <= 0) return old ? { stale: true } : { stale: false };
+    if (!processAlive(pid)) return { stale: true };
+    return old ? { stale: false, stuckPid: pid } : { stale: false };
   } catch {
     // The holder released it between our create attempt and this read; the next attempt will tell.
-    return false;
+    return { stale: false };
   }
 }
 
@@ -410,11 +434,15 @@ function withFileLock<T>(file: string, waitMs: number, work: () => T): T {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       // Two processes can both see a crashed holder's lock as stale; the loser then just retries until the deadline.
-      if (lockIsStale(lock)) {
+      const held = lockState(lock);
+      if (held.stale) {
         fs.rmSync(lock, { force: true });
         continue;
       }
-      if (Date.now() >= deadline) throw new FlowError('conflict', FILE_BUSY_MESSAGE);
+      if (Date.now() >= deadline) {
+        // A reused pid keeps a dead hub's lock looking alive; only a person can tell, so name the file to remove.
+        throw new FlowError('conflict', held.stuckPid === undefined ? FILE_BUSY_MESSAGE : stuckLockMessage(lock, held.stuckPid));
+      }
       sleepSync(LOCK_RETRY_MS);
     }
   }
@@ -445,7 +473,7 @@ function saveLocked(file: string, input: SaveInput, deps: StoreDeps): SaveResult
   const text = index < 0
     ? appendItem(loaded.text, layout, prepared.entry)
     : replaceItem(loaded.text, layout, index, prepared.entry);
-  const hash = writeAtomic(file, text, deps);
+  const hash = writeAtomic(file, text, input.baseHash, deps);
   return { id, hash, warnings: deps.policy ? warningsFor(prepared.entry, deps.policy) : {} };
 }
 
@@ -457,7 +485,10 @@ export function deleteDefinition(file: string, id: string, baseHash: string, dep
 function deleteLocked(file: string, id: string, baseHash: string, deps: StoreDeps): SaveResult {
   const loaded = loadForWrite(file, baseHash);
   const index = targetIndex(loaded.entries, id);
+  // loadDefinitions skips a later valid entry with the same id; removing the first would bring that one up under the deleted id.
+  const shadowed = loaded.entries.some((entry, at) => at > index && entryId(entry) === id && checkStoredEntry(entry, at).ok);
+  if (shadowed) throw new FlowError('conflict', DUPLICATE_ID_MESSAGE);
   const layout = scanArray(loaded.text);
   if (layout.items.length !== loaded.entries.length) throw new Error('Definitions file layout does not match its entries.');
-  return { id, hash: writeAtomic(file, removeItem(loaded.text, layout, index), deps), warnings: {} };
+  return { id, hash: writeAtomic(file, removeItem(loaded.text, layout, index), baseHash, deps), warnings: {} };
 }
