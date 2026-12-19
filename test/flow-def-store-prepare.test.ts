@@ -101,9 +101,9 @@ test('the entered maxRework is stored, not the normalized default', (t) => {
   assert.equal(prepared(input).nodes.find(({ id }) => id === 'final-review')!.review!.maxRework, 0);
 });
 
-test('blank model, effort and instruction keys are removed, including on reviewEach', () => {
+test('empty model, effort and instruction keys are removed, including on reviewEach', () => {
   const input = presetInput('sdd');
-  Object.assign(nodeOf(input, 'chat'), { model: '', effort: ' ', instruction: '' });
+  Object.assign(nodeOf(input, 'chat'), { model: '', effort: '', instruction: '' });
   Object.assign(nodeOf(input, 'plan'), { model: 'claude-opus-4-6', instruction: 'Write it down.' });
   (nodeOf(input, 'implement').implement as { reviewEach: Record<string, unknown> }).reviewEach = { ai: 'codex', model: '', effort: '' };
   const entry = prepared(input);
@@ -274,10 +274,36 @@ test('warnings keep node ids that are Object.prototype names as their own keys',
   }
 });
 
+test('whitespace-only model, effort and instruction are kept as entered', () => {
+  const input = implementReview();
+  Object.assign(nodeOf(input, 'implement'), { model: ' ', effort: ' ', instruction: '  ' });
+  const implement = prepared(input).nodes.find(({ id }) => id === 'implement')!;
+  assert.deepEqual([implement.model, implement.effort, implement.instruction], [' ', ' ', '  ']);
+});
+
 test('a flow id the loader would reject fails as bad_value without a node id', () => {
-  for (const id of ['bad/id', '', 'sdd', 'SDD', 'Design-Then-Implement']) {
+  for (const id of ['bad/id', '', 'sdd', 'design-then-implement']) {
     assert.deepEqual(errorsOf({ ...implementReview(), id }), [{ code: 'bad_value' }], id);
   }
+});
+
+test('a preset id in other case is accepted like the loader accepts it', (t) => {
+  for (const id of ['SDD', 'Design-Then-Implement']) {
+    const entry = prepared({ ...implementReview(), id });
+    const loaded = roundTrip(t, entry);
+    assert.deepEqual(loaded.errors, []);
+    assert.deepEqual(loaded.defs.map((def) => def.id), [id]);
+  }
+});
+
+test('non-finite numbers inside arrays in unchecked fields are rejected on the node', (t) => {
+  const input = implementReview();
+  nodeOf(input, 'review').onFail = JSON.parse('{"mode":"ask","times":[1e400]}');
+  assert.deepEqual(errorsOf(input), [{ code: 'bad_value', nodeId: 'review' }]);
+
+  nodeOf(input, 'review').onFail = { mode: 'ask', times: [1] };
+  const entry = prepared(input);
+  assert.deepEqual(roundTrip(t, entry).defs[0].nodes.find(({ id }) => id === 'review')!.onFail, { mode: 'ask', times: [1] });
 });
 
 test('non-finite numbers that JSON would turn into null are rejected on the node', (t) => {

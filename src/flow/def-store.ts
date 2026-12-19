@@ -75,9 +75,11 @@ export type EntryInput = { id: string; name: unknown; nodes: unknown; edges: unk
 export type FlowWarnings = Record<string, DefinitionError[]>;
 export const FLOW_WARNING_KEY = '_flow';
 
-// isStoredNode only checks typeof number, but JSON writes Infinity and NaN as null and the loader then rejects the entry.
+// JSON writes Infinity and NaN as null, so a saved node would read back changed or be rejected by the loader.
+// Unchecked fields (onFail.times outside retry, for one) can hold arrays, so those are walked too.
 function hasNonFiniteNumber(value: unknown): boolean {
   if (typeof value === 'number') return !Number.isFinite(value);
+  if (Array.isArray(value)) return value.some(hasNonFiniteNumber);
   return isRecord(value) && Object.values(value).some(hasNonFiniteNumber);
 }
 
@@ -94,8 +96,9 @@ function withoutSentTargets(node: unknown): unknown {
   return node;
 }
 
+// Case-sensitive like loadDefinitions, so an existing user flow such as "SDD" can still be saved again.
 function isPresetId(id: string): boolean {
-  return PRESETS.some((preset) => preset.id.toLowerCase() === id.toLowerCase());
+  return PRESETS.some((preset) => preset.id === id);
 }
 
 function shapeErrors({ id, name, nodes, edges }: EntryInput): DefinitionError[] {
@@ -127,10 +130,9 @@ function shapeErrors({ id, name, nodes, edges }: EntryInput): DefinitionError[] 
   return errors;
 }
 
-function dropBlank<T extends object>(target: T, keys: Array<keyof T>): void {
+function dropEmpty<T extends object>(target: T, keys: Array<keyof T>): void {
   for (const key of keys) {
-    const value = target[key];
-    if (typeof value === 'string' && isBlank(value)) delete target[key];
+    if (target[key] === '') delete target[key];
   }
 }
 
@@ -163,8 +165,8 @@ export function prepareEntry(input: EntryInput):
   const nodes = structuredClone(input.nodes as StepNode[]);
   const edges = structuredClone(input.edges as Edge[]);
   for (const node of nodes) {
-    dropBlank(node, ['model', 'effort', 'instruction']);
-    if (node.implement?.reviewEach) dropBlank(node.implement.reviewEach, ['model', 'effort']);
+    dropEmpty(node, ['model', 'effort', 'instruction']);
+    if (node.implement?.reviewEach) dropEmpty(node.implement.reviewEach, ['model', 'effort']);
   }
   applyRejectTargets(nodes, edges);
 
