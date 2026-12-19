@@ -600,13 +600,36 @@
     });
   }
 
+  // A code span closes only on a backtick run of the same length; precomputing the next run of each length keeps this linear.
+  function keepCodeSpans(src, keep) {
+    const runs = [...src.matchAll(/`+/g)];
+    const nextSame = [];
+    const seen = new Map();
+    for (let k = runs.length - 1; k >= 0; k--) {
+      nextSame[k] = seen.get(runs[k][0].length);
+      seen.set(runs[k][0].length, k);
+    }
+    let out = '';
+    let pos = 0;
+    for (let k = 0; k < runs.length; k++) {
+      const open = runs[k];
+      const m = nextSame[k];
+      if (open.index < pos || m === undefined) continue;
+      let body = src.slice(open.index + open[0].length, runs[m].index);
+      if (body.length >= 2 && body[0] === ' ' && body.at(-1) === ' ' && body.trim()) body = body.slice(1, -1);
+      out += src.slice(pos, open.index) + keep(`<code>${esc(body)}</code>`);
+      pos = runs[m].index + runs[m][0].length;
+    }
+    return out + src.slice(pos);
+  }
+
   function inlineMarkdown(text) {
     const kept = [];
     const keep = (part) => `\uE000${kept.push(part) - 1}\uE001`;
     // Single restore pass on purpose: a recursive restore would expand code into href attributes.
     const restore = (html) => html.replace(/\uE000(\d+)\uE001/g, (m, n) => kept[Number(n)] ?? m);
     let src = String(text ?? '').replace(/[\uE000\uE001]/g, '\uFFFD');
-    src = src.replace(/`([^`]+)`/g, (_m, body) => keep(`<code>${esc(body)}</code>`));
+    src = keepCodeSpans(src, keep);
     src = linkify(src, (href, label, bare) => {
       // Bare-URL labels come from readableUrl, which can percent-decode markers; only explicit [label](url) text holds real placeholders.
       const text = bare ? esc(label.replace(/[\uE000\uE001]/g, '\uFFFD')) : restore(esc(label));
@@ -634,6 +657,33 @@
       else break;
     }
     return width;
+  }
+
+  // Same wrapper rule as parsePlanTasks in src/flow/tasks.ts: the engine parses a plan without its outer fence but stores the text as is.
+  function unwrapPlanFence(text) {
+    const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+    const blank = (l) => !/[^\s\u200B\u2060]/u.test(l);
+    const first = lines.findIndex((l) => !blank(l));
+    if (first === -1) return String(text ?? '');
+    let last = lines.length - 1;
+    while (last > first && blank(lines[last])) last--;
+    const opening = mdFence(lines[first].trim());
+    const closing = mdFence(lines[last].trim());
+    if (first < last && opening && opening.marker[0] === '`' && closing && ['', 'markdown', 'md'].includes(opening.info.toLowerCase())
+      && closing.marker.startsWith(opening.marker) && blank(closing.info)) {
+      return lines.slice(first + 1, last).join('\n');
+    }
+    return String(text ?? '');
+  }
+
+  function mdDedent(line, width) {
+    let col = 0;
+    let k = 0;
+    while (k < line.length && col < width && (line[k] === ' ' || line[k] === '\t')) {
+      col += line[k] === '\t' ? 4 - (col % 4) : 1;
+      k++;
+    }
+    return line.slice(k);
   }
 
   const MD_TABLE_SEP = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
@@ -678,15 +728,20 @@
 
       const fence = mdFence(content);
       if (fence) {
-        flush();
+        const fenceIndent = mdIndent(line);
+        // A fence indented past the current item's marker belongs to that item, so the list (and its numbering) goes on after it.
+        const inItem = lists.length > 0 && fenceIndent > lists[lists.length - 1].last;
+        if (inItem) flushPara();
+        else flush();
         const body = [];
         let j = i + 1;
         for (; j < lines.length; j++) {
           const close = mdFence(lines[j].trim());
           if (close && close.marker.startsWith(fence.marker) && !close.info) break;
-          body.push(lines[j]);
+          body.push(inItem ? mdDedent(lines[j], fenceIndent) : lines[j]);
         }
         out.push(code(body.join('\n')));
+        if (inItem) listGap = false;
         i = j;
         continue;
       }
@@ -718,7 +773,11 @@
         const head = mdCells(content);
         const rows = [];
         let j = i + 2;
-        for (; j < lines.length && lines[j].trim().startsWith('|'); j++) rows.push(mdCells(lines[j]));
+        for (; j < lines.length; j++) {
+          const row = lines[j].trim();
+          if (!row || !MD_PIPE.test(row) || mdFence(row) || /^#{1,6}[ \t]/.test(row)) break;
+          rows.push(mdCells(lines[j]));
+        }
         const cell = (tag, c) => '<' + tag + '>' + inlineMarkdown(c) + '</' + tag + '>';
         out.push('<table><thead><tr>' + head.map((c) => cell('th', c)).join('') + '</tr></thead>'
           + (rows.length ? '<tbody>' + rows.map((r) => '<tr>' + Array.from({ length: Math.max(head.length, r.length) }, (_, k) => cell('td', r[k] ?? '')).join('') + '</tr>').join('') + '</tbody>' : '')
@@ -768,12 +827,12 @@
     return out.join('');
   }
 
-  function previewHtml(preview, raw) {
+  function previewHtml(preview, raw, plan) {
     if (!preview) return '';
     const text = preview.text ?? '';
     if (!preview.ok) return '<div class="dim">' + esc(text) + '</div>';
     return '<div class="actions"><button type="button" data-preview-raw>' + (raw ? '렌더링 보기' : '원문 보기') + '</button></div>'
-      + (raw ? '<pre class="preview">' + esc(text) + '</pre>' : '<div class="preview md">' + renderMarkdown(text) + '</div>');
+      + (raw ? '<pre class="preview">' + esc(text) + '</pre>' : '<div class="preview md">' + renderMarkdown(plan ? unwrapPlanFence(text) : text) + '</div>');
   }
 
   function tasksHtml(artifactId, tasks, openSet) {
@@ -1428,7 +1487,10 @@
   }
 
   function artifactPreviewHtml(run) {
-    return '<div data-preview-for="' + esc((run ? run.id : '') + ':' + state.preview.artifactId) + '">' + previewHtml(state.preview, state.previewRaw) + '</div>';
+    // kind 'plan' is stored only after parsePlanTasks succeeded, so its outer fence is the one the engine stripped.
+    const artifact = ((run && run.artifacts) || []).find((a) => a.id === state.preview.artifactId);
+    return '<div data-preview-for="' + esc((run ? run.id : '') + ':' + state.preview.artifactId) + '">'
+      + previewHtml(state.preview, state.previewRaw, !!artifact && artifact.kind === 'plan') + '</div>';
   }
 
   function savePanelState(side) {

@@ -43,6 +43,23 @@ test('inline: code spans are escaped and keep ** literally', () => {
   assert.equal(inline('**`a**b`**'), '<strong><code>a**b</code></strong>');
 });
 
+test('inline: code spans pair backtick runs of the same length', () => {
+  assert.equal(inline('``a`b``'), '<code>a`b</code>');
+  assert.equal(inline('`` `<b>` ``'), '<code>`&lt;b&gt;`</code>');
+  assert.equal(inline('`a`` b`'), '<code>a`` b</code>');
+  assert.equal(inline('``a` b'), '``a` b');
+  assert.equal(inline('`  `'), '<code>  </code>');
+  assert.equal(inline('x ``**y**`` `z`'), 'x <code>**y**</code> <code>z</code>');
+});
+
+test('inline: unmatched backtick runs stay fast', () => {
+  const line = Array.from({ length: 4000 }, (_, n) => '`'.repeat((n % 60) + 1) + 'a').join('');
+  const started = Date.now();
+  inlineMarkdown(line);
+  inlineMarkdown('`'.repeat(50000));
+  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started}ms`);
+});
+
 test('inline: only http(s) links become anchors', () => {
   const js = inline('[x](javascript:alert(1))');
   assert.doesNotMatch(js, /<a /);
@@ -232,7 +249,31 @@ test('block: fences keep their contents raw', () => {
 
 test('block: indented fences are code too', () => {
   assert.equal(md('- item\n  ```\n  # not heading\n    deeper\n  ```\n- next'),
-    '<ul><li>item</li></ul><pre><code>  # not heading\n    deeper</code></pre><ul><li>next</li></ul>');
+    '<ul><li>item<pre><code># not heading\n  deeper</code></pre></li><li>next</li></ul>');
+  assert.equal(md('본문\n  ```\n  # x\n  ```'), '<p>본문</p><pre><code>  # x</code></pre>');
+});
+
+test('block: a fence indented under a list item stays in that item and the numbering goes on', () => {
+  assert.equal(md('1. 설정\n   ```bash\n   npm i <b>\n   ```\n2. 검증'),
+    '<ol><li>설정<pre><code>npm i &lt;b&gt;</code></pre></li><li>검증</li></ol>');
+  assert.equal(md('1. 설정\n\n   ```\n   x\n     y\n   ```\n\n2. 검증'),
+    '<ol><li>설정<pre><code>x\n  y</code></pre></li><li>검증</li></ol>');
+  assert.equal(md('- a\n  - b\n    ~~~\n    c\n    ~~~\n  - d'),
+    '<ul><li>a<ul><li>b<pre><code>c</code></pre></li><li>d</li></ul></li></ul>');
+  assert.equal(md('1. a\n```\nx\n```\n2. b'), '<ol><li>a</li></ol><pre><code>x</code></pre><ol><li>b</li></ol>');
+  assert.equal(md('1. a\n   ```\n   <script>x</script>'), '<ol><li>a<pre><code>&lt;script&gt;x&lt;/script&gt;</code></pre></li></ol>');
+});
+
+test('block: table rows without a leading pipe stay in the table', () => {
+  assert.equal(md('A | B\n--- | ---\nfoo | bar\nbaz | <b>q</b>\n\n뒤'),
+    '<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>'
+    + '<tr><td>foo</td><td>bar</td></tr><tr><td>baz</td><td>&lt;b&gt;q&lt;/b&gt;</td></tr></tbody></table><p>뒤</p>');
+  assert.equal(md('A | B\n---|---\nfoo | bar\n문단'),
+    '<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>foo</td><td>bar</td></tr></tbody></table><p>문단</p>');
+  assert.equal(md('| A |\n|---|\n| 1 |\n## 제목 | x'),
+    '<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table><h2>제목 | x</h2>');
+  assert.equal(md('| A |\n|---|\n```\n| 1 |\n```'),
+    '<table><thead><tr><th>A</th></tr></thead></table><pre><code>| 1 |</code></pre>');
 });
 
 test('block: an unclosed fence runs to the end as escaped code', () => {
@@ -382,6 +423,41 @@ test('previewHtml: rendered view uses renderMarkdown', () => {
   assert.ok(html.includes('<div class="preview md">' + renderMarkdown(text) + '</div>'), html);
   assert.match(html, /<h1>제목<\/h1>/);
   assertNoActiveHtml(html);
+});
+
+test('previewHtml: a plan wrapped in one fence renders without the wrapper, like the engine parses it', () => {
+  const text = [
+    '```markdown',
+    '# 계획',
+    '',
+    '```bash',
+    'npm test <b>',
+    '```',
+    '',
+    '### T1: 작업',
+    '본문 ' + SCRIPT,
+    '완료 조건: 끝',
+    '```',
+    '',
+  ].join('\n');
+  const parsed = parsePlanTasks(text);
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const html = previewHtml({ artifactId: 'a', text, ok: true }, false, true);
+  assert.match(html, /<h1>계획<\/h1>/);
+  assert.match(html, /<pre><code>npm test &lt;b&gt;<\/code><\/pre>/);
+  assert.match(html, /<h3>T1: 작업<\/h3>/);
+  assert.doesNotMatch(html, /```/);
+  assertNoActiveHtml(html);
+  assertOnlyAllowedMarkup(html.slice(html.indexOf('<div class="preview md">') + 24, -6), text);
+
+  const raw = previewHtml({ artifactId: 'a', text, ok: true }, true, true).match(/<pre class="preview">([\s\S]*)<\/pre>$/);
+  assert.equal(unescapeHtml(raw![1]), text);
+
+  assert.doesNotMatch(previewHtml({ artifactId: 'a', text, ok: true }, false), /<h1>/);
+  for (const notWrapper of ['```js\n# a\n```', '~~~\n# a\n~~~', '```\n# a\n``` x', '# a\n```\nb\n```']) {
+    assert.equal(previewHtml({ artifactId: 'a', text: notWrapper, ok: true }, false, true),
+      previewHtml({ artifactId: 'a', text: notWrapper, ok: true }, false), notWrapper);
+  }
 });
 
 test('previewHtml: loading or failure text is not rendered as markdown', () => {
