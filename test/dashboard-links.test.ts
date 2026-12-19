@@ -100,3 +100,31 @@ test('a table keeps empty cells so columns stay aligned', () => {
       + '<tbody><tr><td>상원</td><td>113</td><td></td></tr></tbody></table>',
   );
 });
+
+const flowHtml = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
+
+function loadFlow() {
+  const start = flowHtml.indexOf('// --- flow helpers ---');
+  const end = flowHtml.indexOf('// --- end flow helpers ---');
+  assert.ok(start > 0 && end > start, 'flow helper anchors not found');
+  const flowCtx: Record<string, any> = {};
+  vm.createContext(flowCtx);
+  vm.runInContext(flowHtml.slice(start, end), flowCtx);
+  return flowCtx;
+}
+
+const flowCtx = loadFlow();
+
+for (const c of LINK_CASES) {
+  test(`flow linkify matches the shared rules: ${c.name}`, () => {
+    assert.equal(flowCtx.linkify(c.input, LINK_CASE_KEEP), c.output);
+  });
+}
+
+for (const s of SLOW_INPUTS) {
+  test(`flow linkify stays fast: ${s.name}`, () => {
+    const started = performance.now();
+    flowCtx.linkify(s.input, LINK_CASE_KEEP);
+    assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`);
+  });
+}

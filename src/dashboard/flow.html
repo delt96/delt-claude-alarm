@@ -545,6 +545,34 @@
     }
     return rows.sort((x, y) => x.at - y.at);
   }
+
+  function readableUrl(url) {
+    try { return decodeURI(url); } catch { return url; }
+  }
+
+  function splitTrailing(url) {
+    const count = (s, ch) => s.split(ch).length - 1;
+    let opens = count(url, '('), closes = count(url, ')');
+    let openBrackets = count(url, '['), closeBrackets = count(url, ']');
+    let end = url.length;
+    while (end > 0) {
+      const c = url[end - 1];
+      if (`.,;:!?'"*_~`.includes(c)) end--;
+      else if (c === ')' && closes > opens) { closes--; end--; }
+      else if (c === ']' && closeBrackets > openBrackets) { closeBrackets--; end--; }
+      else break;
+    }
+    return [url.slice(0, end), url.slice(end)];
+  }
+
+  // Copy of src/shared/links.ts (also copied in index.html); test/dashboard-links.test.ts runs every copy on one case list.
+  function linkify(text, keep) {
+    return text.replace(/\[([^\]\n]{1,300})\]\(([^\s()\u0000\uE000\uE001]*(?:\([^\s()\u0000\uE000\uE001]*\)[^\s()\u0000\uE000\uE001]*)*)\)|(https?:\/\/[^\s<>"'`\u0000\uE000\uE001]+)/gi, (match, title, href, bare) => {
+      if (bare === undefined) return /^https?:\/\//i.test(href) ? keep(href, title) : match;
+      const [url, tail] = splitTrailing(bare);
+      return /^https?:\/\/./i.test(url) ? keep(url, readableUrl(url)) + tail : match;
+    });
+  }
   // --- end flow helpers ---
 
   const $ = (sel) => document.querySelector(sel);
