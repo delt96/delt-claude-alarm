@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { parsePlanTasks } from '../src/flow/tasks.js';
 
 const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
 
@@ -15,7 +16,7 @@ function loadHelpers(html: string) {
   return ctx as any;
 }
 
-const { inlineMarkdown } = loadHelpers(FLOW_HTML);
+const { inlineMarkdown, renderMarkdown } = loadHelpers(FLOW_HTML);
 
 const INLINE_INPUTS: string[] = [];
 function inline(text: string): string {
@@ -118,13 +119,171 @@ test('inline: no italic conversion', () => {
   assert.equal(inline('*x*'), '*x*');
 });
 
+const INLINE_EXTRA = [
+  '<a href="javascript:alert(1)">x</a>',
+  '[<img src=x onerror=1>](http://h/)',
+  '`</code><script>x</script>`',
+  'https://h/<script>',
+  '**<script>**',
+];
+
 test('inline: no active HTML in any result', () => {
-  const extra = [
-    '<a href="javascript:alert(1)">x</a>',
-    '[<img src=x onerror=1>](http://h/)',
-    '`</code><script>x</script>`',
-    'https://h/<script>',
-    '**<script>**',
+  for (const input of [...INLINE_INPUTS, ...INLINE_EXTRA]) assertNoActiveHtml(inlineMarkdown(input));
+});
+
+const BLOCK_INPUTS: string[] = [];
+function md(text: string): string {
+  BLOCK_INPUTS.push(text);
+  return renderMarkdown(text);
+}
+
+const A = (href: string, label = href) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+
+test('block: headings 1 to 6 need a space and use inline rendering', () => {
+  assert.equal(md('# a\n## b\n### c\n#### d\n##### e\n###### `f`'),
+    '<h1>a</h1><h2>b</h2><h3>c</h3><h4>d</h4><h5>e</h5><h6><code>f</code></h6>');
+  assert.equal(md('#a'), '<p>#a</p>');
+  assert.equal(md('####### x'), '<p>####### x</p>');
+  assert.equal(md('## 제목 ##'), '<h2>제목</h2>');
+  assert.equal(md('# <script>alert(1)</script>'), '<h1>&lt;script&gt;alert(1)&lt;/script&gt;</h1>');
+});
+
+test('block: nested bullet list three levels deep', () => {
+  assert.equal(md('- a\n  - b\n    - c\n- d'),
+    '<ul><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li>d</li></ul>');
+});
+
+test('block: numbered list without a start attribute', () => {
+  assert.equal(md('1. a\n2. b\n3) c'), '<ol><li>a</li><li>b</li><li>c</li></ol>');
+  assert.equal(md('3. a\n4. b'), '<ol><li>a</li><li>b</li></ol>');
+});
+
+test('block: switching between ul and ol opens a new list', () => {
+  assert.equal(md('- a\n1. b\n2. c\n- d'), '<ul><li>a</li></ul><ol><li>b</li><li>c</li></ol><ul><li>d</li></ul>');
+  assert.equal(md('1. a\n   - b\n   - c\n2. d'), '<ol><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ol>');
+});
+
+test('block: list continuation lines and blank lines', () => {
+  assert.equal(md('- a\n  more\n- b'), '<ul><li>a<br>more</li><li>b</li></ul>');
+  assert.equal(md('- a\n\n- b'), '<ul><li>a</li><li>b</li></ul>');
+  assert.equal(md('- a\n\ntext'), '<ul><li>a</li></ul><p>text</p>');
+  assert.equal(md('- <script>x</script>'), '<ul><li>&lt;script&gt;x&lt;/script&gt;</li></ul>');
+});
+
+test('block: only "1." or a bullet interrupts a paragraph', () => {
+  assert.equal(md('회의\n2026. 12. 19. 결정'), '<p>회의<br>2026. 12. 19. 결정</p>');
+  assert.equal(md('목록\n- a'), '<p>목록</p><ul><li>a</li></ul>');
+  assert.equal(md('목록\n1. a'), '<p>목록</p><ol><li>a</li></ol>');
+});
+
+test('block: tables with empty cells, escaped pipes and a following paragraph', () => {
+  assert.equal(md('| a | b |\n|---|:-:|\n| 1 |  |\n|  | x \\| y |\n뒤 문단'),
+    '<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody>'
+    + '<tr><td>1</td><td></td></tr><tr><td></td><td>x | y</td></tr></tbody></table><p>뒤 문단</p>');
+  assert.equal(md('a | b\n--- | ---\n| 1 | 2 | 3 |'),
+    '<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>');
+  assert.equal(md('| a |\n|---|\n| 1 |\n\n| 2 |'),
+    '<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table><p>| 2 |</p>');
+  assert.equal(md('| <script>x</script> |\n|---|\n| [l](https://h/) |'),
+    '<table><thead><tr><th>&lt;script&gt;x&lt;/script&gt;</th></tr></thead><tbody><tr><td>' + A('https://h/', 'l') + '</td></tr></tbody></table>');
+});
+
+test('block: paragraph text followed by --- is not a table or rule', () => {
+  assert.equal(md('a\n---'), '<p>a<br>---</p>');
+  assert.equal(md('a\n\n---\n\n***'), '<p>a</p><hr><hr>');
+});
+
+test('block: paragraphs split on blank lines and keep line breaks', () => {
+  assert.equal(md('a\nb **c**\n\nd'), '<p>a<br>b <strong>c</strong></p><p>d</p>');
+  assert.equal(md('a\r\nb'), '<p>a<br>b</p>');
+});
+
+test('block: frontmatter is shown as raw code', () => {
+  assert.equal(md('---\ntitle: <b>x</b>\nstatus: **y**\n---\n# T'),
+    '<pre><code>---\ntitle: &lt;b&gt;x&lt;/b&gt;\nstatus: **y**\n---</code></pre><h1>T</h1>');
+  assert.equal(md('---\nno end'), '<hr><p>no end</p>');
+});
+
+test('block: fences keep their contents raw', () => {
+  assert.equal(md('~~~\n<b>x</b> **y** `z`\n~~~'), '<pre><code>&lt;b&gt;x&lt;/b&gt; **y** `z`</code></pre>');
+  assert.equal(md('````md\n```js\nx\n```\n````\nafter'), '<pre><code>```js\nx\n```</code></pre><p>after</p>');
+  assert.equal(md('```\na\n~~~\n```'), '<pre><code>a\n~~~</code></pre>');
+  assert.equal(md('```\na\n``` js\n```'), '<pre><code>a\n``` js</code></pre>');
+  const notFence = md('``` a`b\n# h');
+  assert.doesNotMatch(notFence, /<pre>/);
+  assert.match(notFence, /^<p>.*<\/p><h1>h<\/h1>$/);
+});
+
+test('block: indented fences are code too', () => {
+  assert.equal(md('- item\n  ```\n  # not heading\n    deeper\n  ```\n- next'),
+    '<ul><li>item</li></ul><pre><code># not heading\n  deeper</code></pre><ul><li>next</li></ul>');
+});
+
+test('block: an unclosed fence runs to the end as escaped code', () => {
+  const html = md('text\n```\n<script>alert(1)</script>\n# x');
+  assert.equal(html, '<p>text</p><pre><code>&lt;script&gt;alert(1)&lt;/script&gt;\n# x</code></pre>');
+  assertNoActiveHtml(html);
+});
+
+test('block: fences that tasks.ts treats as code are rendered as code', () => {
+  const plans = [
+    '~~~\n### T9: hidden\n~~~',
+    '````\n```\n### T9: hidden\n```\n````',
+    '   ```\n### T9: hidden\n   ```',
+    '```\n### T9: hidden\n``` x\n```',
   ];
-  for (const input of [...INLINE_INPUTS, ...extra]) assertNoActiveHtml(inlineMarkdown(input));
+  for (const fenced of plans) {
+    const plan = '### T1: 보이는 작업\n본문\n' + fenced + '\n완료 조건: 끝';
+    const parsed = parsePlanTasks(plan);
+    assert.ok(parsed.ok, fenced);
+    assert.deepEqual(parsed.tasks.map((t: { id: string }) => t.id), ['T1'], fenced);
+    const html = md(plan);
+    assert.equal(html.match(/<h3>/g)!.length, 1, html);
+    assert.match(html, /<pre><code>[^<]*### T9: hidden/, html);
+  }
+});
+
+test('block: HTML mixed into every kind of block stays text', () => {
+  const html = md([
+    '<script>alert(1)</script>',
+    '# <img src=x onerror=alert(1)>',
+    '- <a href="javascript:alert(1)">x</a>',
+    '  1. [x](javascript:alert(1)) [y](data:text/html,1)',
+    '',
+    '| <b>h</b> | [a](http://h/"onmouseover=x) |',
+    '|---|---|',
+    '| `<b>x</b>` | <iframe> |',
+    '',
+    '\uE0000\uE001 `c`',
+  ].join('\n'));
+  assertNoActiveHtml(html);
+  assert.doesNotMatch(html, /<b>|<iframe/);
+  assert.doesNotMatch(html, /[\uE000\uE001]/);
+});
+
+const ALLOWED_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'pre', 'code', 'a', 'strong', 'hr']);
+
+function assertOnlyAllowedMarkup(html: string, input: string) {
+  const tags = [...html.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9]*)([^>]*)>/g)];
+  assert.equal(tags.length, (html.match(/</g) || []).length, `stray "<" for ${JSON.stringify(input)}: ${html}`);
+  for (const [whole, closing, name, attrs] of tags) {
+    assert.ok(ALLOWED_TAGS.has(name), `tag ${whole} for ${JSON.stringify(input)}`);
+    if (closing || name !== 'a') {
+      assert.equal(attrs, '', `attributes on ${whole} for ${JSON.stringify(input)}`);
+      continue;
+    }
+    const pairs = [...attrs.matchAll(/ ([a-z]+)="([^"]*)"/g)];
+    assert.equal(pairs.map((p) => p[0]).join(''), attrs, `unparsed attributes in ${whole}`);
+    assert.deepEqual(pairs.map((p) => p[1]), ['href', 'target', 'rel'], whole);
+    assert.match(pairs[0][2], /^https?:\/\//i, whole);
+  }
+}
+
+test('invariant: rendered output only uses allowed tags and link attributes', () => {
+  const inputs = [...BLOCK_INPUTS, ...INLINE_INPUTS, ...INLINE_EXTRA];
+  assert.ok(inputs.length > 40);
+  for (const input of inputs) {
+    assertOnlyAllowedMarkup(renderMarkdown(input), input);
+    assertOnlyAllowedMarkup(inlineMarkdown(input), input);
+  }
 });

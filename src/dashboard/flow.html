@@ -591,6 +591,158 @@
     html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
     return restore(html);
   }
+
+  // Same fence rules as readFence/closesFence in src/flow/tasks.ts, so task parsing and the preview agree on what is code.
+  function mdFence(line) {
+    const marker = /^(?:`{3,}|~{3,})/.exec(line)?.[0];
+    if (!marker) return undefined;
+    const info = line.slice(marker.length).trim();
+    if (marker[0] === '`' && info.includes('`')) return undefined;
+    return { marker, info };
+  }
+
+  function mdIndent(line) {
+    let width = 0;
+    for (const c of line) {
+      if (c === ' ') width++;
+      else if (c === '\t') width += 4 - (width % 4);
+      else break;
+    }
+    return width;
+  }
+
+  const MD_TABLE_SEP = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
+  const MD_PIPE = /(?<!\\)\|/;
+
+  function mdCells(line) {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+    return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+  }
+
+  function renderMarkdown(text) {
+    const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    let para = [];
+    const lists = [];
+    let listGap = false;
+    const code = (body) => '<pre><code>' + esc(body) + '</code></pre>';
+    const flushPara = () => {
+      if (para.length) out.push('<p>' + para.map(inlineMarkdown).join('<br>') + '</p>');
+      para = [];
+    };
+    const closeLists = () => {
+      while (lists.length) out.push('</li></' + lists.pop().type + '>');
+      listGap = false;
+    };
+    const flush = () => { flushPara(); closeLists(); };
+
+    let i = 0;
+    if (lines[0].trimEnd() === '---') {
+      const end = lines.findIndex((l, n) => n > 0 && l.trimEnd() === '---');
+      if (end > 0) {
+        out.push(code(lines.slice(0, end + 1).join('\n')));
+        i = end + 1;
+      }
+    }
+
+    for (; i < lines.length; i++) {
+      const line = lines[i];
+      const content = line.trim();
+
+      const fence = mdFence(content);
+      if (fence) {
+        flush();
+        const strip = new RegExp('^[ \\t]{0,' + /^[ \t]*/.exec(line)[0].length + '}');
+        const body = [];
+        let j = i + 1;
+        for (; j < lines.length; j++) {
+          const close = mdFence(lines[j].trim());
+          if (close && close.marker.startsWith(fence.marker) && !close.info) break;
+          body.push(lines[j].replace(strip, ''));
+        }
+        out.push(code(body.join('\n')));
+        i = j;
+        continue;
+      }
+
+      if (!content) {
+        flushPara();
+        if (lists.length) listGap = true;
+        continue;
+      }
+
+      const heading = /^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?$/.exec(content);
+      if (heading) {
+        flush();
+        const n = heading[1].length;
+        out.push('<h' + n + '>' + inlineMarkdown(heading[2]) + '</h' + n + '>');
+        continue;
+      }
+
+      if (!para.length && /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(content)) {
+        flush();
+        out.push('<hr>');
+        continue;
+      }
+
+      const next = lines[i + 1];
+      if (MD_PIPE.test(content) && next !== undefined && next.includes('|') && MD_TABLE_SEP.test(next.trim())) {
+        flush();
+        const head = mdCells(content);
+        const rows = [];
+        let j = i + 2;
+        for (; j < lines.length && lines[j].trim().startsWith('|'); j++) rows.push(mdCells(lines[j]));
+        const cell = (tag, c) => '<' + tag + '>' + inlineMarkdown(c) + '</' + tag + '>';
+        out.push('<table><thead><tr>' + head.map((c) => cell('th', c)).join('') + '</tr></thead>'
+          + (rows.length ? '<tbody>' + rows.map((r) => '<tr>' + head.map((_, k) => cell('td', r[k] ?? '')).join('') + '</tr>').join('') + '</tbody>' : '')
+          + '</table>');
+        i = j - 1;
+        continue;
+      }
+
+      const item = /^([ \t]*)([-*+]|(\d{1,9})[.)])(?:[ \t]+(.*))?$/.exec(line);
+      // Like CommonMark, only "1." or a non-empty bullet may interrupt a paragraph, so "2026. 12. 19." stays text.
+      if (item && (!para.length || (item[4] && (item[3] === undefined || Number(item[3]) === 1)))) {
+        flushPara();
+        const indent = mdIndent(item[1]);
+        const type = item[3] === undefined ? 'ul' : 'ol';
+        if (!lists.length) {
+          out.push('<' + type + '><li>');
+          lists.push({ type, indent });
+        } else {
+          let top = lists[lists.length - 1];
+          while (lists.length > 1 && indent < top.indent) {
+            out.push('</li></' + lists.pop().type + '>');
+            top = lists[lists.length - 1];
+          }
+          if (indent >= top.indent + 2) {
+            out.push('<' + type + '><li>');
+            lists.push({ type, indent });
+          } else if (top.type !== type) {
+            out.push('</li></' + top.type + '><' + type + '><li>');
+            top.type = type;
+            top.indent = indent;
+          } else {
+            out.push('</li><li>');
+          }
+        }
+        out.push(inlineMarkdown((item[4] ?? '').trim()));
+        listGap = false;
+        continue;
+      }
+
+      if (lists.length && !listGap) {
+        out.push('<br>' + inlineMarkdown(content));
+        continue;
+      }
+      closeLists();
+      para.push(content);
+    }
+    flush();
+    return out.join('');
+  }
   // --- end flow helpers ---
 
   const $ = (sel) => document.querySelector(sel);
