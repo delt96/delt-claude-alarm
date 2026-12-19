@@ -125,10 +125,40 @@ test('the review rework target comes from the reject edge, not from the sent rew
   assert.deepEqual(prepared(input).nodes.find(({ id }) => id === 'review')!.review, { reworkTo: 'implement' });
 });
 
-test('a review without a reject edge fails with missing_field on that node', () => {
+test('a review without a reject edge returns the template validator errors as they are', () => {
   const input = implementReview();
   input.edges = (input.edges as Array<{ kind: string }>).filter(({ kind }) => kind !== 'reject');
-  assert.deepEqual(errorsOf(input), [{ code: 'missing_field', nodeId: 'review' }]);
+  const result = prepareEntry(input);
+  assert.equal(result.ok, false);
+
+  const expected = structuredClone(input) as unknown as StoredEntry;
+  expected.nodes.find(({ id }) => id === 'review')!.review = { reworkTo: '' };
+  const validated = validateDefinition({ ...expected, preset: false }, { mode: 'template' });
+  assert.equal(validated.ok, false);
+  assert.deepEqual(result.ok ? [] : result.errors, validated.ok ? [] : validated.errors);
+  assert.deepEqual(errorsOf(input), [
+    { code: 'missing_field', nodeId: 'review' }, { code: 'reject_mismatch', nodeId: 'review' },
+  ]);
+});
+
+test('a review that sends only maxRework, or a malformed reworkTo, takes its target from the reject edge', (t) => {
+  for (const review of [{ maxRework: 3 }, { maxRework: 3, reworkTo: 7 }]) {
+    const input = implementReview();
+    nodeOf(input, 'review').review = review;
+    const entry = prepared(input);
+    assert.deepEqual(entry.nodes.find(({ id }) => id === 'review')!.review, { maxRework: 3, reworkTo: 'implement' });
+    assert.deepEqual(roundTrip(t, entry).errors, []);
+  }
+
+  const approve = implementReview();
+  nodeOf(approve, 'approve').approve = { reworkTo: 7 };
+  assert.equal('approve' in prepared(approve).nodes.find(({ id }) => id === 'approve')!, false);
+});
+
+test('a review whose review field is not an object still fails the shape check', () => {
+  const input = implementReview();
+  nodeOf(input, 'review').review = 'implement';
+  assert.deepEqual(errorsOf(input), [{ code: 'bad_value', nodeId: 'review' }]);
 });
 
 test('the approval rework target follows the reject edge and is removed when there is none', (t) => {

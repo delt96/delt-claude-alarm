@@ -81,6 +81,19 @@ function hasNonFiniteNumber(value: unknown): boolean {
   return isRecord(value) && Object.values(value).some(hasNonFiniteNumber);
 }
 
+// The sent reworkTo is replaced from the reject edge later, so its shape (or absence) must not fail the node.
+function withoutSentTargets(node: unknown): unknown {
+  if (!isRecord(node)) return node;
+  if (node.kind === 'review' && (node.review === undefined || isRecord(node.review))) {
+    return { ...node, review: { ...node.review, reworkTo: '' } };
+  }
+  if (node.kind === 'approve' && isRecord(node.approve)) {
+    const { reworkTo: _sent, ...approve } = node.approve;
+    return { ...node, approve };
+  }
+  return node;
+}
+
 function isPresetId(id: string): boolean {
   return PRESETS.some((preset) => preset.id.toLowerCase() === id.toLowerCase());
 }
@@ -98,7 +111,10 @@ function shapeErrors({ id, name, nodes, edges }: EntryInput): DefinitionError[] 
       const unknown = unknownKeys(node);
       let message: string | undefined;
       if (unknown.length) message = `${label} has unknown keys: ${unknown.join(', ')}.`;
-      else if (!isStoredNode(node) || hasNonFiniteNumber(node)) message = `${label} has invalid fields.`;
+      else {
+        const checked = withoutSentTargets(node);
+        if (!isStoredNode(checked) || hasNonFiniteNumber(checked)) message = `${label} has invalid fields.`;
+      }
       if (message !== undefined) errors.push(nodeId === undefined ? { code: 'bad_value', message } : { code: 'bad_value', message, nodeId });
     }
   }
@@ -155,9 +171,7 @@ export function prepareEntry(input: EntryInput):
   const entry: StoredEntry = { id: input.id, name: input.name as string, nodes, edges };
   // validateDefinition fills defaults (maxRework, approve targets) into its result; only the input is stored.
   const result = validateDefinition({ ...structuredClone(entry), preset: false }, { mode: 'template' });
-  if (result.ok) return { ok: true, entry };
-  // reworkTo is derived from the reject edge, so a mismatch only echoes the missing_field of a review with no edge.
-  return { ok: false, errors: result.errors.filter(({ code }) => code !== 'reject_mismatch') };
+  return result.ok ? { ok: true, entry } : { ok: false, errors: result.errors };
 }
 
 const ID_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';
