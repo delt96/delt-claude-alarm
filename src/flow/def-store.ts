@@ -19,14 +19,15 @@ export function readRaw(file: string): RawDefinitions {
     const code = (error as NodeJS.ErrnoException).code;
     // No problem here: callers tell a missing file (first save may create it) from a broken one by this.
     if (code === 'ENOENT') return { hash: NO_FILE_HASH, entries: null };
-    // An unreadable file must never match a client's hash, or a save could overwrite it.
+    // The hash here is only a marker and repeats for the same error; callers must refuse on `problem` before comparing hashes.
     return { hash: `unreadable:${code ?? 'unknown'}`, entries: null, problem: `Could not read definitions file (${code ?? 'unknown error'}).` };
   }
   const hash = hashBytes(bytes);
   let text: string;
   try {
     // Buffer.toString would turn invalid bytes into U+FFFD and a later save would write them back changed.
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    // ignoreBOM keeps the BOM for parseJsonText to strip, so a doubled BOM still fails like it does in loadDefinitions.
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return { hash, entries: null, problem: 'Definitions file is not valid UTF-8.' };
   }

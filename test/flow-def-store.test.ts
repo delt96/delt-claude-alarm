@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isStoredEdge, isStoredNode } from '../src/flow/catalog.js';
+import { isStoredEdge, isStoredNode, loadDefinitions } from '../src/flow/catalog.js';
 import { NO_FILE_HASH, readRaw, unknownKeys } from '../src/flow/def-store.js';
 
 function tempDir(t: TestContext): string {
@@ -47,13 +47,25 @@ test('invalid UTF-8 bytes read as null entries with the hash of the raw bytes', 
   assert.equal(raw.hash, createHash('sha256').update(bytes).digest('hex'));
 });
 
-test('an unreadable path never yields a hash a client could send back', (t) => {
+test('an unreadable path reports a problem with a marker hash that is neither "none" nor a sha256', (t) => {
   const dir = tempDir(t);
   const raw = readRaw(dir);
   assert.equal(raw.entries, null);
   assert.equal(typeof raw.problem, 'string');
   assert.notEqual(raw.hash, NO_FILE_HASH);
   assert.match(raw.hash, /^unreadable:/);
+  assert.doesNotMatch(raw.hash, /^[0-9a-f]{64}$/);
+});
+
+test('a single BOM is accepted but a doubled BOM reads as broken, as loadDefinitions does', (t) => {
+  const file = path.join(tempDir(t), 'definitions.json');
+  fs.writeFileSync(file, '\ufeff[]');
+  assert.deepEqual(readRaw(file).entries, []);
+  fs.writeFileSync(file, '\ufeff\ufeff[]');
+  const raw = readRaw(file);
+  assert.equal(raw.entries, null);
+  assert.equal(typeof raw.problem, 'string');
+  assert.equal(loadDefinitions(file).errors.length, 1);
 });
 
 test('an array mixing broken and valid entries comes back exactly as stored', (t) => {
