@@ -742,6 +742,27 @@
     flush();
     return out.join('');
   }
+
+  function previewHtml(preview, raw) {
+    if (!preview) return '';
+    const text = preview.text ?? '';
+    if (!preview.ok) return '<div class="dim">' + esc(text) + '</div>';
+    return '<div class="actions"><button type="button" data-preview-raw>' + (raw ? '렌더링 보기' : '원문 보기') + '</button></div>'
+      + (raw ? '<pre class="preview">' + esc(text) + '</pre>' : '<div class="preview md">' + renderMarkdown(text) + '</div>');
+  }
+
+  function tasksHtml(artifactId, tasks, openSet) {
+    return '<ol class="tasks">' + (tasks || []).map((t) => {
+      const key = artifactId + ':' + t.id;
+      const body = String(t.body ?? '');
+      const done = String(t.done ?? '');
+      return '<li><details data-task-key="' + esc(key) + '"' + (openSet && openSet.has(key) ? ' open' : '') + '>'
+        + '<summary>' + esc(t.id + ' ' + t.title) + '</summary>'
+        + (body.trim() ? '<div class="md">' + renderMarkdown(body) + '</div>' : '')
+        + (done.trim() ? '<div class="why">완료 조건: ' + esc(done) + '</div>' : '')
+        + '</details></li>';
+    }).join('') + '</ol>';
+  }
   // --- end flow helpers ---
 
   const $ = (sel) => document.querySelector(sel);
