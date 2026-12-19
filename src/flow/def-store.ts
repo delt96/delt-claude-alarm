@@ -71,8 +71,13 @@ export function readEditable(file: string): EditableDefinitions {
   const entries = parseJsonText(read.bytes.toString('utf8'));
   if (!Array.isArray(entries)) return { hash: read.hash, defs: [], problems: ['Definitions file must contain a JSON array.'] };
   const { indexes, errors } = acceptEntries(entries);
-  return { hash: read.hash, defs: indexes.map((index) => entries[index]), problems: errors };
+  const lossy = indexes.filter((index) => hasNonFiniteNumber(entries[index]))
+    .map((index) => lossyProblem((entries[index] as { id: string }).id));
+  return { hash: read.hash, defs: indexes.map((index) => entries[index]), problems: [...errors, ...lossy] };
 }
+
+const lossyProblem = (id: string) =>
+  `Definition "${id}" has a number JSON cannot hold (such as 1e400); it cannot be edited here until the file is fixed by hand.`;
 
 type KeyTree = { readonly [key: string]: KeyTree | null };
 
@@ -249,6 +254,7 @@ export type StoreDeps = { rename?: (from: string, to: string) => void; policy?: 
 export const NOT_ARRAY_MESSAGE = '정의 파일이 올바른 JSON 배열이 아님 — 손으로 고친 뒤 다시 시도';
 export const FILE_BUSY_MESSAGE = '파일이 사용 중 — 잠시 뒤 다시 시도';
 const STALE_MESSAGE = '다른 곳에서 정의 파일이 바뀜 — 다시 불러온 뒤 시도';
+const LOSSY_MESSAGE = '정의에 JSON으로 다시 쓸 수 없는 숫자(1e400 등)가 있음 — 파일을 손으로 고친 뒤 다시 시도';
 const PRESET_MESSAGE = '프리셋은 고치거나 지울 수 없음';
 
 type Span = { start: number; end: number };
@@ -427,6 +433,8 @@ export function saveDefinition(file: string, input: SaveInput, deps: StoreDeps =
 function saveLocked(file: string, input: SaveInput, deps: StoreDeps): SaveResult {
   const loaded = loadForWrite(file, input.baseHash);
   const index = input.id === undefined ? -1 : targetIndex(loaded.entries, input.id);
+  // JSON.parse reads 1e400 as Infinity and the editor gets it back as null; an overwrite would silently drop the stored value.
+  if (index >= 0 && hasNonFiniteNumber(loaded.entries[index])) throw new FlowError('conflict', LOSSY_MESSAGE);
   const id = input.id ?? newFlowId(loaded.entries.flatMap((entry) => entryId(entry) ?? []));
 
   const prepared = prepareEntry({ id, name: input.name, nodes: input.nodes, edges: input.edges });

@@ -750,3 +750,21 @@ test('the definition list shows a flow the hub runs even with invalid UTF-8 byte
   await saveDef(`${DEFS}/mine/delete`, { baseHash: listed.hash }, 409);
   assert.deepEqual(fs.readFileSync(file), bytes);
 });
+
+test('a definition with a number JSON cannot write back is listed with a problem and an overwrite of it gets 409', async (t) => {
+  const fx = fixture(t);
+  const file = path.join(fx.dir, 'definitions.json');
+  const nodes = editable().nodes.map((node) => node.id === 'chat' ? { ...node, onFail: { mode: 'ask', times: 7 } } : node);
+  const text = `[${JSON.stringify({ id: 'mine', name: 'Mine', nodes, edges: editable().edges }).replace('"times":7', '"times":1e400')}]`;
+  fs.writeFileSync(file, text);
+  await fx.start();
+  const listed = await readDefs();
+  assert.deepEqual(listed.defs.map((d: { id: string }) => d.id), ['mine']);
+  assert.ok(listed.problems.some((p: string) => p.includes('"mine"') && p.includes('1e400')), JSON.stringify(listed.problems));
+  const { name, nodes: sentNodes, edges } = listed.defs[0];
+  const refused = await saveDef(`${DEFS}/mine`, { name, nodes: sentNodes, edges, baseHash: listed.hash }, 409);
+  assert.match(refused.error, /1e400/);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  await saveDef(`${DEFS}/mine/delete`, { baseHash: listed.hash }, 200);
+  assert.deepEqual((await readDefs()).defs, []);
+});

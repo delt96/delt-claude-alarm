@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isStoredEdge, isStoredNode, loadDefinitions } from '../src/flow/catalog.js';
-import { NO_FILE_HASH, readEditable, readRaw, saveDefinition, unknownKeys } from '../src/flow/def-store.js';
+import { deleteDefinition, NO_FILE_HASH, readEditable, readRaw, saveDefinition, unknownKeys } from '../src/flow/def-store.js';
 
 function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-def-store-'));
@@ -165,4 +165,29 @@ test('readEditable matches loadDefinitions for missing, non-array, unreadable an
   const editable = readEditable(file);
   assert.deepEqual(editable.defs, [goodEntry]);
   assert.deepEqual(editable.problems, loadDefinitions(file).errors);
+});
+
+test('an entry holding a number JSON cannot write back is listed with a problem, refuses an overwrite and can still be deleted', (t) => {
+  const file = path.join(tempDir(t), 'definitions.json');
+  const lossy = JSON.stringify({ ...goodEntry, nodes: [{ ...goodEntry.nodes[0], onFail: { mode: 'ask', times: 7 } }] })
+    .replace('"times":7', '"times":1e400');
+  const other = JSON.stringify({ ...goodEntry, id: 'other' });
+  const text = `[\n  ${lossy},\n  ${other}\n]\n`;
+  fs.writeFileSync(file, text);
+  assert.deepEqual(loadDefinitions(file).defs.map(({ id }) => id), ['mine', 'other']);
+
+  const listed = readEditable(file);
+  assert.deepEqual(listed.defs.map((def) => (def as { id: string }).id), ['mine', 'other']);
+  assert.equal(listed.problems.length, 1);
+  assert.match(listed.problems[0], /"mine".*1e400/);
+
+  const sentBack = JSON.parse(JSON.stringify(listed.defs[0])) as { name: string; nodes: unknown; edges: unknown };
+  assert.equal((sentBack.nodes as Array<{ onFail: { times: unknown } }>)[0].onFail.times, null);
+  assert.throws(() => saveDefinition(file, { id: 'mine', ...sentBack, baseHash: listed.hash }), { code: 'conflict' });
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+
+  const saved = saveDefinition(file, { id: 'other', name: 'Other', nodes: goodEntry.nodes, edges: [], baseHash: listed.hash });
+  assert.ok(fs.readFileSync(file, 'utf8').includes(lossy), 'saving another entry keeps the stored text');
+  deleteDefinition(file, 'mine', saved.hash);
+  assert.deepEqual(loadDefinitions(file).defs.map(({ id }) => id), ['other']);
 });
