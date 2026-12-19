@@ -222,9 +222,8 @@ export class InvalidDefinitionError extends Error {
 
 export type SaveInput = { id?: string; name: unknown; nodes: unknown; edges: unknown; baseHash: string };
 export type SaveResult = { id: string; hash: string; warnings: FlowWarnings };
-export type StoreDeps = { rename: (from: string, to: string) => void };
-
-const defaultDeps: StoreDeps = { rename: fs.renameSync };
+// Without a policy there is nothing to check combos against, so warnings come back empty; the hub passes its policy.
+export type StoreDeps = { rename?: (from: string, to: string) => void; policy?: FlowPolicy };
 
 export const NOT_ARRAY_MESSAGE = '정의 파일이 올바른 JSON 배열이 아님 — 손으로 고친 뒤 다시 시도';
 export const FILE_BUSY_MESSAGE = '파일이 사용 중 — 잠시 뒤 다시 시도';
@@ -297,10 +296,7 @@ type LoadedFile = { text: string; entries: unknown[] };
 
 function loadForWrite(file: string, baseHash: string): LoadedFile {
   const raw = readRawText(file);
-  if (raw.problem !== undefined) {
-    const message = raw.hash.startsWith(UNREADABLE_PREFIX) ? `정의 파일을 읽을 수 없음 — ${raw.problem}` : NOT_ARRAY_MESSAGE;
-    throw new FlowError('conflict', message);
-  }
+  if (raw.problem !== undefined) throw new FlowError('conflict', NOT_ARRAY_MESSAGE);
   if (raw.hash !== baseHash) throw new FlowError('conflict', STALE_MESSAGE);
   if (raw.text === undefined || raw.entries === null) return { text: '[]\n', entries: [] };
   return { text: raw.text, entries: raw.entries };
@@ -310,18 +306,16 @@ function entryId(entry: unknown): string | undefined {
   return isRecord(entry) && typeof entry.id === 'string' ? entry.id : undefined;
 }
 
-// Exact preset ids never live in the file. A case variant (a user flow "SDD") is a real user flow
-// loadDefinitions accepts, so it stays editable; one that is not in the file is refused like a preset.
 function targetIndex(entries: unknown[], id: string): number {
   const index = isSafeId(id) ? entries.findIndex((entry) => entryId(entry) === id) : -1;
-  const lower = id.toLowerCase();
-  if (index < 0 && PRESETS.some((preset) => preset.id.toLowerCase() === lower)) throw new FlowError('forbidden', PRESET_MESSAGE);
   if (index < 0) throw new FlowError('not_found', `흐름이 없음: ${id}`);
   return index;
 }
 
-function refuseExactPreset(id: string): void {
-  if (isPresetId(id)) throw new FlowError('forbidden', PRESET_MESSAGE);
+// Case-insensitive on purpose: a user flow saved by hand as "SDD" stays in the file but cannot be edited or deleted here.
+function refusePreset(id: string): void {
+  const lower = id.toLowerCase();
+  if (PRESETS.some((preset) => preset.id.toLowerCase() === lower)) throw new FlowError('forbidden', PRESET_MESSAGE);
 }
 
 function writeAtomic(file: string, text: string, deps: StoreDeps): string {
@@ -330,7 +324,12 @@ function writeAtomic(file: string, text: string, deps: StoreDeps): string {
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(tmp, bytes, { flag: 'wx' });
-    deps.rename(tmp, file);
+  } catch (error) {
+    fs.rmSync(tmp, { force: true });
+    throw error;
+  }
+  try {
+    (deps.rename ?? fs.renameSync)(tmp, file);
   } catch (error) {
     fs.rmSync(tmp, { force: true });
     const code = (error as NodeJS.ErrnoException).code;
@@ -341,8 +340,8 @@ function writeAtomic(file: string, text: string, deps: StoreDeps): string {
   return hashBytes(bytes);
 }
 
-export function saveDefinition(file: string, input: SaveInput, policy: FlowPolicy, deps: StoreDeps = defaultDeps): SaveResult {
-  if (input.id !== undefined) refuseExactPreset(input.id);
+export function saveDefinition(file: string, input: SaveInput, deps: StoreDeps = {}): SaveResult {
+  if (input.id !== undefined) refusePreset(input.id);
   const loaded = loadForWrite(file, input.baseHash);
   const index = input.id === undefined ? -1 : targetIndex(loaded.entries, input.id);
   const id = input.id ?? newFlowId(loaded.entries.flatMap((entry) => entryId(entry) ?? []));
@@ -356,14 +355,14 @@ export function saveDefinition(file: string, input: SaveInput, policy: FlowPolic
     ? appendItem(loaded.text, layout, prepared.entry)
     : replaceItem(loaded.text, layout, index, prepared.entry);
   const hash = writeAtomic(file, text, deps);
-  return { id, hash, warnings: warningsFor(prepared.entry, policy) };
+  return { id, hash, warnings: deps.policy ? warningsFor(prepared.entry, deps.policy) : {} };
 }
 
-export function deleteDefinition(file: string, id: string, baseHash: string, deps: StoreDeps = defaultDeps): { hash: string } {
-  refuseExactPreset(id);
+export function deleteDefinition(file: string, id: string, baseHash: string, deps: StoreDeps = {}): SaveResult {
+  refusePreset(id);
   const loaded = loadForWrite(file, baseHash);
   const index = targetIndex(loaded.entries, id);
   const layout = scanArray(loaded.text);
   if (layout.items.length !== loaded.entries.length) throw new Error('Definitions file layout does not match its entries.');
-  return { hash: writeAtomic(file, removeItem(loaded.text, layout, index), deps) };
+  return { id, hash: writeAtomic(file, removeItem(loaded.text, layout, index), deps), warnings: {} };
 }
