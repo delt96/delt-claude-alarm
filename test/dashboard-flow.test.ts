@@ -768,3 +768,122 @@ test('leaving is refused while a save or reload is out, asks with changes, and i
   assert.equal(leaveCheck(edit, false), 'confirm');
   assert.equal(leaveCheck(edit, true), 'busy');
 });
+
+test('the node form shows the rows each kind takes', () => {
+  const { formFieldsFor, onFailModes } = loadHelpers(FLOW_HTML);
+  const fields = (kind: string) => plain(formFieldsFor(kind));
+  assert.deepEqual(fields('chat'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail']);
+  assert.deepEqual(fields('write'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'write.plan']);
+  assert.deepEqual(fields('implement'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(fields('review'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'review.maxRework', 'reworkTo']);
+  assert.deepEqual(fields('approve'), ['label', 'onFail', 'reworkTo'], 'no AI row on a person step');
+  assert.deepEqual(fields('report'), ['label', 'onFail'], 'the hub writes the report');
+  assert.deepEqual(plain(onFailModes('approve')), ['ask', 'retry'], 'approval cannot be skipped');
+  assert.deepEqual(plain(onFailModes('implement')), ['ask', 'retry', 'skip']);
+});
+
+test('model and effort pick from the allowed combos and keep a stored value outside them', () => {
+  const { comboOptions } = loadHelpers(FLOW_HTML);
+  const combos = {
+    codex: [{ model: 'gpt-5', effort: 'high' }, { model: 'gpt-5', effort: 'low' }, { model: 'gpt-mini', effort: 'medium' }],
+    claude: [],
+  };
+  const values = (items: any[]) => plain(items).map((it: any) => it.value);
+  assert.deepEqual(values(comboOptions(combos, { ai: 'codex' }, 'model')), ['', 'gpt-5', 'gpt-mini']);
+  assert.equal(plain(comboOptions(combos, { ai: 'codex' }, 'model'))[0].text, '기본값(비움)');
+  assert.deepEqual(values(comboOptions(combos, { ai: 'codex' }, 'effort')), ['', 'high', 'low', 'medium'], 'no model: every effort');
+  assert.deepEqual(values(comboOptions(combos, { ai: 'codex', model: 'gpt-5' }, 'effort')), ['', 'high', 'low'], 'efforts of the chosen model');
+  assert.deepEqual(values(comboOptions(combos, { ai: 'codex', model: 'old' }, 'effort')), ['', 'high', 'low', 'medium'], 'a model outside the list offers every effort');
+  const outside = plain(comboOptions(combos, { ai: 'codex', model: 'old' }, 'model'));
+  assert.deepEqual(outside.at(-1), { value: 'old', text: 'old (허용 목록 밖)' });
+  assert.deepEqual(values(comboOptions(combos, { ai: 'claude' }, 'model')), ['']);
+  assert.deepEqual(values(comboOptions(undefined, { ai: 'codex', effort: 'x' }, 'effort')), ['', 'x']);
+  assert.deepEqual(values(comboOptions({ constructor: [{ model: 'm', effort: 'e' }] }, { ai: 'constructor' }, 'model')), [''], 'not an AI name');
+});
+
+test('form values go into the node; an emptied field loses its key', () => {
+  const { applyFormValue } = loadHelpers(FLOW_HTML);
+  const chat = { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', model: 'gpt-5', effort: 'high' };
+  const set = (node: any, ...pairs: Array<[string, unknown]>) => plain(pairs.reduce((n, [f, v]) => applyFormValue(n, f, v), node));
+
+  assert.deepEqual(set(chat, ['label', 'Talk'], ['instruction', 'be brief']),
+    { ...chat, label: 'Talk', instruction: 'be brief' });
+  assert.equal(set(chat, ['label', '']).label, '', 'the file needs a label string, so it stays');
+  assert.deepEqual(set(chat, ['model', ''], ['effort', '']), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex' });
+  assert.deepEqual(set({ ...chat, instruction: 'x' }, ['instruction', '   ']), chat);
+  assert.deepEqual(set(chat, ['ai', 'claude']), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'claude' }, 'another AI drops the old model and effort');
+  assert.deepEqual(set(chat, ['ai', 'codex']), chat, 'the same AI keeps them');
+  assert.equal(applyFormValue(chat, 'ai', 'gpt'), chat, 'unknown AI is ignored');
+  assert.equal(applyFormValue(chat, 'nope', 'x'), chat);
+  assert.notEqual(applyFormValue(chat, 'label', 'Talk'), chat, 'a new node, the old one untouched');
+  assert.equal(chat.label, 'Chat');
+
+  // Failure handling: ask is the default, so it is no key.
+  const retry = set(chat, ['onFail.mode', 'retry']);
+  assert.deepEqual(retry.onFail, { mode: 'retry', times: 1 });
+  assert.deepEqual(set(retry, ['onFail.times', '9']).onFail, { mode: 'retry', times: 5 });
+  assert.deepEqual(set(retry, ['onFail.times', '0']).onFail, { mode: 'retry', times: 1 });
+  assert.deepEqual(set(retry, ['onFail.times', '2.6']).onFail, { mode: 'retry', times: 3 });
+  assert.deepEqual(set(retry, ['onFail.times', '']).onFail, { mode: 'retry', times: 1 }, 'retry needs a count; empty is ignored');
+  assert.deepEqual(set(retry, ['onFail.times', 'abc']).onFail, { mode: 'retry', times: 1 });
+  assert.deepEqual(set({ ...chat, onFail: { mode: 'retry', times: 4 } }, ['onFail.mode', 'retry']).onFail, { mode: 'retry', times: 4 });
+  assert.equal('onFail' in set(retry, ['onFail.mode', 'ask']), false);
+  assert.deepEqual(set(chat, ['onFail.mode', 'skip']).onFail, { mode: 'skip' });
+  assert.equal(set(chat, ['onFail.times', '3']).onFail, undefined, 'no count without retry');
+
+  // Person steps and the report run no AI.
+  const approve = { id: 'approve', kind: 'approve', label: 'OK', x: 0, y: 0 };
+  assert.equal(applyFormValue(approve, 'onFail.mode', 'skip'), approve, 'approval cannot be skipped');
+  assert.deepEqual(set(approve, ['onFail.mode', 'retry']).onFail, { mode: 'retry', times: 1 });
+  for (const kind of ['approve', 'report']) {
+    const n = { id: kind, kind, label: kind, x: 0, y: 0 };
+    for (const [field, value] of [['ai', 'codex'], ['model', 'm'], ['effort', 'e'], ['instruction', 'i']] as const) {
+      assert.equal(applyFormValue(n, field, value), n, `${kind} takes no ${field}`);
+    }
+  }
+
+  // Plan output belongs to write steps only.
+  const write = { id: 'plan', kind: 'write', label: 'Plan', x: 0, y: 0, ai: 'claude' };
+  assert.deepEqual(set(write, ['write.plan', true]).write, { plan: true });
+  assert.equal('write' in set({ ...write, write: { plan: true } }, ['write.plan', false]), false);
+  assert.equal(applyFormValue(chat, 'write.plan', true), chat);
+
+  // Per-task review on implement steps.
+  const impl = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex' };
+  const on = set(impl, ['reviewEach', true]);
+  assert.deepEqual(on.implement, { mode: 'sequential', reviewEach: { ai: 'codex' } });
+  assert.deepEqual(set(on, ['reviewEach.ai', 'claude'], ['reviewEach.model', 'opus'], ['reviewEach.effort', 'high'], ['reviewEach.maxRework', '7']).implement,
+    { mode: 'sequential', reviewEach: { ai: 'claude', model: 'opus', effort: 'high', maxRework: 5 } });
+  const full = set(on, ['reviewEach.model', 'gpt-5'], ['reviewEach.maxRework', '3']);
+  assert.deepEqual(set(full, ['reviewEach.model', ''], ['reviewEach.maxRework', '']).implement, { mode: 'sequential', reviewEach: { ai: 'codex' } });
+  assert.deepEqual(set(full, ['reviewEach.ai', 'gemini']).implement.reviewEach, { ai: 'gemini', maxRework: 3 }, 'another AI drops the old model');
+  assert.deepEqual(set(full, ['reviewEach.maxRework', '-2']).implement.reviewEach.maxRework, 0);
+  assert.deepEqual(set(full, ['reviewEach', false]).implement, { mode: 'sequential' });
+  assert.deepEqual(set(full, ['reviewEach', true]).implement, full.implement, 'turning on again keeps the settings');
+  assert.equal(applyFormValue(impl, 'reviewEach.model', 'x'), impl, 'no per-task review to set');
+  assert.equal(applyFormValue(chat, 'reviewEach', true), chat);
+
+  // Review rework count; the reject line, not the form, sets reworkTo.
+  const review = { id: 'review', kind: 'review', label: 'Review', x: 0, y: 0, ai: 'codex' };
+  assert.deepEqual(set(review, ['review.maxRework', '3']).review, { reworkTo: '', maxRework: 3 });
+  assert.deepEqual(set({ ...review, review: { reworkTo: 'implement', maxRework: 3 } }, ['review.maxRework', '']).review, { reworkTo: 'implement' });
+  assert.deepEqual(set(review, ['review.maxRework', '10']).review.maxRework, 5);
+  assert.equal(set(review, ['review.maxRework', 'x']).review, undefined);
+  assert.equal(applyFormValue(chat, 'review.maxRework', '3'), chat);
+});
+
+test('a node edited through the form still passes the hub shape check', async () => {
+  const { applyFormValue, newNode } = loadHelpers(FLOW_HTML);
+  const { isStoredNode } = await import('../src/flow/catalog.js');
+  const { unknownKeys } = await import('../src/flow/def-store.js');
+  for (const kind of ['chat', 'write', 'implement', 'review', 'approve', 'report']) {
+    let n = newNode(kind, [], { codex: [{ model: 'gpt-5', effort: 'high' }] }, 0);
+    for (const [field, value] of [
+      ['label', 'L'], ['model', 'gpt-5'], ['effort', 'high'], ['instruction', 'do it'], ['onFail.mode', 'retry'], ['onFail.times', '2'],
+      ['write.plan', true], ['reviewEach', true], ['reviewEach.maxRework', '1'], ['review.maxRework', '4'],
+    ] as const) n = applyFormValue(n, field, value);
+    const node = plain(n);
+    assert.equal(isStoredNode(node), true, `${kind}: ${JSON.stringify(node)}`);
+    assert.deepEqual(unknownKeys(node), [], kind);
+  }
+});
