@@ -264,6 +264,35 @@ test('block: a fence indented under a list item stays in that item and the numbe
   assert.equal(md('1. a\n   ```\n   <script>x</script>'), '<ol><li>a<pre><code>&lt;script&gt;x&lt;/script&gt;</code></pre></li></ol>');
 });
 
+test('block: a fence opened on the list marker line stays in the item', () => {
+  assert.equal(md('1. ```sh\n   npm i <b>\n   ```\n2. 확인\n\n## 다음'),
+    '<ol><li><pre><code>npm i &lt;b&gt;</code></pre></li><li>확인</li></ol><h2>다음</h2>');
+  assert.equal(md('- ~~~\n  a\n    b\n  ~~~\n- c'), '<ul><li><pre><code>a\n  b</code></pre></li><li>c</li></ul>');
+  assert.equal(md('-\t```\n\tx\n\t```'), '<ul><li><pre><code>x</code></pre></li></ul>');
+  assert.equal(md('1. ```\n   <script>x</script>'), '<ol><li><pre><code>&lt;script&gt;x&lt;/script&gt;</code></pre></li></ol>');
+});
+
+test('block: a closing fence followed by characters the engine counts as blank still closes', () => {
+  for (const blank of ['\u200B', '\u2060', ' \u200B ']) {
+    const plan = ['### T1: 첫 작업', '본문', '```', 'code', '```' + blank, '완료 조건: 하나', '', '### T2: 둘째 작업', '완료 조건: 둘'].join('\n');
+    const parsed = parsePlanTasks(plan);
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    assert.deepEqual((parsed as any).tasks.map((t: { id: string }) => t.id), ['T1', 'T2']);
+    const html = md(plan);
+    assert.equal(html.match(/<h3>/g)!.length, 2, html);
+    assert.match(html, /<pre><code>code<\/code><\/pre><p>완료 조건: 하나<\/p>/, html);
+  }
+  assert.equal(md('```\na\n``` x\u200B\n```'), '<pre><code>a\n``` x\u200B</code></pre>');
+});
+
+test('block: a list item right after a table ends the table', () => {
+  assert.equal(md('| A | B |\n|---|---|\n| 1 | 2 |\n- 선택지 A | B\n- 둘째'),
+    '<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>'
+    + '<ul><li>선택지 A | B</li><li>둘째</li></ul>');
+  assert.equal(md('A | B\n---|---\n1. a | b'),
+    '<table><thead><tr><th>A</th><th>B</th></tr></thead></table><ol><li>a | b</li></ol>');
+});
+
 test('block: table rows without a leading pipe stay in the table', () => {
   assert.equal(md('A | B\n--- | ---\nfoo | bar\nbaz | <b>q</b>\n\n뒤'),
     '<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>'

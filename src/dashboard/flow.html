@@ -649,6 +649,16 @@
     return { marker, info };
   }
 
+  // Same as isBlank in src/flow/text.ts: the engine counts U+200B and U+2060 as blank, so a closing fence followed by them still closes.
+  function mdBlank(s) {
+    return !/[^\s\u200B\u2060]/u.test(s);
+  }
+
+  function mdClosesFence(opener, line) {
+    const close = mdFence(line.trim());
+    return !!close && close.marker.startsWith(opener.marker) && mdBlank(close.info);
+  }
+
   function mdIndent(line) {
     let width = 0;
     for (const c of line) {
@@ -659,18 +669,23 @@
     return width;
   }
 
+  function mdColumns(s) {
+    let width = 0;
+    for (const c of s) width += c === '\t' ? 4 - (width % 4) : 1;
+    return width;
+  }
+
   // Same wrapper rule as parsePlanTasks in src/flow/tasks.ts: the engine parses a plan without its outer fence but stores the text as is.
   function unwrapPlanFence(text) {
     const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
-    const blank = (l) => !/[^\s\u200B\u2060]/u.test(l);
-    const first = lines.findIndex((l) => !blank(l));
+    const first = lines.findIndex((l) => !mdBlank(l));
     if (first === -1) return String(text ?? '');
     let last = lines.length - 1;
-    while (last > first && blank(lines[last])) last--;
+    while (last > first && mdBlank(lines[last])) last--;
     const opening = mdFence(lines[first].trim());
     const closing = mdFence(lines[last].trim());
     if (first < last && opening && opening.marker[0] === '`' && closing && ['', 'markdown', 'md'].includes(opening.info.toLowerCase())
-      && closing.marker.startsWith(opening.marker) && blank(closing.info)) {
+      && closing.marker.startsWith(opening.marker) && mdBlank(closing.info)) {
       return lines.slice(first + 1, last).join('\n');
     }
     return String(text ?? '');
@@ -688,6 +703,7 @@
 
   const MD_TABLE_SEP = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
   const MD_PIPE = /(?<!\\)\|/;
+  const MD_ITEM = /^([ \t]*)([-*+]|(\d+)[.)])(?:[ \t]+(.*))?$/;
 
   function mdCells(line) {
     let s = line.trim();
@@ -712,6 +728,14 @@
       listGap = false;
     };
     const flush = () => { flushPara(); closeLists(); };
+    // Returns the index of the closing fence line (or lines.length when the fence is never closed).
+    const codeBlock = (start, fence, dedent) => {
+      const body = [];
+      let j = start;
+      for (; j < lines.length && !mdClosesFence(fence, lines[j]); j++) body.push(dedent ? mdDedent(lines[j], dedent) : lines[j]);
+      out.push(code(body.join('\n')));
+      return j;
+    };
 
     let i = 0;
     if (lines[0].trimEnd() === '---') {
@@ -733,16 +757,8 @@
         const inItem = lists.length > 0 && fenceIndent > lists[lists.length - 1].last;
         if (inItem) flushPara();
         else flush();
-        const body = [];
-        let j = i + 1;
-        for (; j < lines.length; j++) {
-          const close = mdFence(lines[j].trim());
-          if (close && close.marker.startsWith(fence.marker) && !close.info) break;
-          body.push(inItem ? mdDedent(lines[j], fenceIndent) : lines[j]);
-        }
-        out.push(code(body.join('\n')));
+        i = codeBlock(i + 1, fence, inItem ? fenceIndent : 0);
         if (inItem) listGap = false;
-        i = j;
         continue;
       }
 
@@ -775,7 +791,7 @@
         let j = i + 2;
         for (; j < lines.length; j++) {
           const row = lines[j].trim();
-          if (!row || !MD_PIPE.test(row) || mdFence(row) || /^#{1,6}[ \t]/.test(row)) break;
+          if (!row || !MD_PIPE.test(row) || mdFence(row) || /^#{1,6}[ \t]/.test(row) || MD_ITEM.test(lines[j])) break;
           rows.push(mdCells(lines[j]));
         }
         const cell = (tag, c) => '<' + tag + '>' + inlineMarkdown(c) + '</' + tag + '>';
@@ -786,7 +802,7 @@
         continue;
       }
 
-      const item = /^([ \t]*)([-*+]|(\d+)[.)])(?:[ \t]+(.*))?$/.exec(line);
+      const item = MD_ITEM.exec(line);
       if (item && (!para.length || item[4])) {
         flushPara();
         const indent = mdIndent(item[1]);
@@ -811,8 +827,13 @@
           out.push('</li><li>');
           top.last = indent;
         }
-        out.push(inlineMarkdown((item[4] ?? '').trim()));
         listGap = false;
+        const itemFence = item[4] && mdFence(item[4].trim());
+        if (itemFence) {
+          i = codeBlock(i + 1, itemFence, mdColumns(line.slice(0, line.length - item[4].length)));
+          continue;
+        }
+        out.push(inlineMarkdown((item[4] ?? '').trim()));
         continue;
       }
 
