@@ -873,9 +873,17 @@
     return Math.min(hi, Math.max(lo, Math.round(n)));
   }
 
+  // The hub runs only listed model/effort pairs; an effort the new model has no pair with is cleared, so the hub
+  // picks the model's own. A model outside the list (or none) keeps the effort: it has no pairs to check against.
+  function dropUnpairedEffort(target, combos) {
+    const list = combos && isAiName(target.ai) && Array.isArray(combos[target.ai]) ? combos[target.ai] : [];
+    const efforts = list.filter((c) => c && c.model === target.model).map((c) => c.effort);
+    if (target.effort && efforts.length && !efforts.includes(target.effort)) delete target.effort;
+  }
+
   // Returns a new node with one form value applied; a value the node's kind does not take returns the node as is.
   // An emptied field loses its key, so the file keeps only what the user set and the hub fills the rest.
-  function applyFormValue(node, field, value) {
+  function applyFormValue(node, field, value, combos) {
     if (!node || typeof node !== 'object') return node;
     const n = JSON.parse(JSON.stringify(node));
     const text = typeof value === 'string' ? value : '';
@@ -898,6 +906,7 @@
         if (!hasAi) return node;
         if (text) n[field] = text;
         else delete n[field];
+        if (field === 'model') dropUnpairedEffort(n, combos);
         return n;
       case 'instruction':
         if (!hasAi) return node;
@@ -912,8 +921,10 @@
         return n;
       case 'onFail.times': {
         const times = formNumber(value, field);
-        if (!n.onFail || n.onFail.mode !== 'retry' || times === undefined || times === null) return node;
-        n.onFail.times = times;
+        if (!n.onFail || n.onFail.mode !== 'retry' || times === null) return node;
+        // Retry needs a count, so an emptied count falls back to the default, ask.
+        if (times === undefined) delete n.onFail;
+        else n.onFail.times = times;
         return n;
       }
       case 'write.plan':
@@ -938,6 +949,7 @@
         const key = field.slice('reviewEach.'.length);
         if (text) each[key] = text;
         else delete each[key];
+        if (key === 'model') dropUnpairedEffort(each, combos);
         return n;
       }
       case 'reviewEach.maxRework':
@@ -2162,10 +2174,18 @@
     side.innerHTML = '<h2>선택한 단계</h2><div><b>' + esc(KIND_NAMES[node.kind] || node.kind) + '</b> <span class="dim">' + esc(node.id) + '</span></div>'
       + nodeFormHtml(node, edit);
     side.querySelectorAll('[data-field]').forEach((el) => {
+      const field = el.dataset.field;
       const read = () => (el.type === 'checkbox' ? el.checked : el.value);
-      // Text is applied as typed without redrawing the form, which would take the caret away.
-      if ('live' in el.dataset) el.oninput = () => updateEditNode(raw.id, el.dataset.field, read(), false);
-      else el.onchange = () => updateEditNode(raw.id, el.dataset.field, read(), true);
+      // Text and numbers are applied as typed without redrawing the form, which would take the caret away; a save
+      // answered meanwhile must see the change. Numbers redraw once typing ends, to show the value they were fitted to.
+      if ('live' in el.dataset || el.type === 'number') {
+        el.oninput = () => {
+          // An emptied retry count turns retry off; while typing, empty is only the step before the next digit.
+          if (field === 'onFail.times' && el.value.trim() === '') return;
+          updateEditNode(raw.id, field, read(), false);
+        };
+      }
+      if (!('live' in el.dataset)) el.onchange = () => updateEditNode(raw.id, field, read(), true);
     });
   }
 
@@ -2173,8 +2193,8 @@
     const edit = state.edit;
     const index = edit ? edit.nodes.findIndex((n) => n.id === nodeId) : -1;
     if (index < 0) return;
-    const next = applyFormValue(edit.nodes[index], field, value);
-    if (next !== edit.nodes[index]) {
+    const next = applyFormValue(edit.nodes[index], field, value, state.meta && state.meta.combos);
+    if (stableJson(next) !== stableJson(edit.nodes[index])) {
       edit.nodes = edit.nodes.map((n, i) => (i === index ? next : n));
       refreshCanvasNode(nodeId);
       renderEditBar();

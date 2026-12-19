@@ -824,7 +824,8 @@ test('form values go into the node; an emptied field loses its key', () => {
   assert.deepEqual(set(retry, ['onFail.times', '9']).onFail, { mode: 'retry', times: 5 });
   assert.deepEqual(set(retry, ['onFail.times', '0']).onFail, { mode: 'retry', times: 1 });
   assert.deepEqual(set(retry, ['onFail.times', '2.6']).onFail, { mode: 'retry', times: 3 });
-  assert.deepEqual(set(retry, ['onFail.times', '']).onFail, { mode: 'retry', times: 1 }, 'retry needs a count; empty is ignored');
+  assert.equal('onFail' in set({ ...chat, onFail: { mode: 'retry', times: 4 } }, ['onFail.times', '']), false, 'retry needs a count; emptied, it falls back to ask');
+  assert.equal('onFail' in set(retry, ['onFail.times', '  ']), false);
   assert.deepEqual(set(retry, ['onFail.times', 'abc']).onFail, { mode: 'retry', times: 1 });
   assert.deepEqual(set({ ...chat, onFail: { mode: 'retry', times: 4 } }, ['onFail.mode', 'retry']).onFail, { mode: 'retry', times: 4 });
   assert.equal('onFail' in set(retry, ['onFail.mode', 'ask']), false);
@@ -886,4 +887,23 @@ test('a node edited through the form still passes the hub shape check', async ()
     assert.equal(isStoredNode(node), true, `${kind}: ${JSON.stringify(node)}`);
     assert.deepEqual(unknownKeys(node), [], kind);
   }
+});
+
+test('a new model clears an effort it has no allowed pair with, on the node and on per-task review', () => {
+  const { applyFormValue } = loadHelpers(FLOW_HTML);
+  const combos = { codex: [{ model: 'm1', effort: 'high' }, { model: 'm2', effort: 'low' }, { model: 'm3', effort: 'high' }, { model: 'm3', effort: 'low' }] };
+  const node = { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', model: 'm1', effort: 'high' };
+  const set = (n: any, field: string, value: unknown) => plain(applyFormValue(n, field, value, combos));
+
+  assert.deepEqual(set(node, 'model', 'm2'), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', model: 'm2' },
+    'm2/high is not allowed, so the hub fills m2\'s own effort');
+  assert.equal(set(node, 'model', 'm3').effort, 'high', 'm3/high is allowed');
+  assert.equal(set(node, 'model', '').effort, 'high', 'no model: the hub picks one that pairs with the effort');
+  assert.equal(set(node, 'model', 'outside').effort, 'high', 'a model outside the list has no pairs to check');
+  assert.equal(plain(applyFormValue(node, 'model', 'm2')).effort, 'high', 'without combos nothing is checked');
+
+  const impl = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'claude',
+    implement: { mode: 'sequential', reviewEach: { ai: 'codex', model: 'm1', effort: 'high', maxRework: 1 } } };
+  assert.deepEqual(set(impl, 'reviewEach.model', 'm2').implement.reviewEach, { ai: 'codex', model: 'm2', maxRework: 1 });
+  assert.equal(set(impl, 'reviewEach.model', 'm3').implement.reviewEach.effort, 'high');
 });
