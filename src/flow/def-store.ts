@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { checkRunnable, isStoredEdge, isStoredNode } from './catalog.js';
 import { validateDefinition, type DefinitionError } from './definition.js';
+import { FlowError } from './errors.js';
 import type { FlowPolicy } from './policy.js';
 import { PRESETS } from './presets.js';
 import { isBlank } from './text.js';
@@ -17,7 +19,9 @@ export function hashBytes(bytes: Buffer | string): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-export function readRaw(file: string): RawDefinitions {
+type RawText = RawDefinitions & { text?: string };
+
+function readRawText(file: string): RawText {
   let bytes: Buffer;
   try {
     bytes = fs.readFileSync(file);
@@ -26,7 +30,7 @@ export function readRaw(file: string): RawDefinitions {
     // No problem here: callers tell a missing file (first save may create it) from a broken one by this.
     if (code === 'ENOENT') return { hash: NO_FILE_HASH, entries: null };
     // The hash here is only a marker and repeats for the same error; callers must refuse on `problem` before comparing hashes.
-    return { hash: `unreadable:${code ?? 'unknown'}`, entries: null, problem: `Could not read definitions file (${code ?? 'unknown error'}).` };
+    return { hash: `${UNREADABLE_PREFIX}${code ?? 'unknown'}`, entries: null, problem: `Could not read definitions file (${code ?? 'unknown error'}).` };
   }
   const hash = hashBytes(bytes);
   let text: string;
@@ -39,7 +43,14 @@ export function readRaw(file: string): RawDefinitions {
   }
   const entries = parseJsonText(text);
   if (!Array.isArray(entries)) return { hash, entries: null, problem: 'Definitions file must contain a JSON array.' };
-  return { hash, entries };
+  return { hash, entries, text };
+}
+
+const UNREADABLE_PREFIX = 'unreadable:';
+
+export function readRaw(file: string): RawDefinitions {
+  const { text: _text, ...raw } = readRawText(file);
+  return raw;
 }
 
 type KeyTree = { readonly [key: string]: KeyTree | null };
@@ -200,4 +211,159 @@ export function warningsFor(entry: StoredEntry, policy: FlowPolicy): FlowWarning
     else grouped.set(key, [issue]);
   }
   return Object.fromEntries(grouped);
+}
+
+export class InvalidDefinitionError extends Error {
+  constructor(readonly errors: DefinitionError[]) {
+    super('Definition is invalid.');
+    this.name = 'InvalidDefinitionError';
+  }
+}
+
+export type SaveInput = { id?: string; name: unknown; nodes: unknown; edges: unknown; baseHash: string };
+export type SaveResult = { id: string; hash: string; warnings: FlowWarnings };
+export type StoreDeps = { rename: (from: string, to: string) => void };
+
+const defaultDeps: StoreDeps = { rename: fs.renameSync };
+
+export const NOT_ARRAY_MESSAGE = '정의 파일이 올바른 JSON 배열이 아님 — 손으로 고친 뒤 다시 시도';
+export const FILE_BUSY_MESSAGE = '파일이 사용 중 — 잠시 뒤 다시 시도';
+const STALE_MESSAGE = '다른 곳에서 정의 파일이 바뀜 — 다시 불러온 뒤 시도';
+const PRESET_MESSAGE = '프리셋은 고치거나 지울 수 없음';
+
+type Span = { start: number; end: number };
+type ArrayLayout = { open: number; close: number; items: Span[] };
+
+const isJsonSpace = (char: string | undefined): boolean => char === ' ' || char === '\t' || char === '\n' || char === '\r';
+
+// Only called on text that JSON.parse already accepted as an array, so the scan does not re-check syntax.
+function scanArray(text: string): ArrayLayout {
+  let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (isJsonSpace(text[pos])) pos++;
+  const open = pos++;
+  const items: Span[] = [];
+  for (;;) {
+    while (isJsonSpace(text[pos])) pos++;
+    if (text[pos] === ']') return { open, close: pos, items };
+    const start = pos;
+    let depth = 0;
+    while (depth > 0 || (text[pos] !== ',' && text[pos] !== ']')) {
+      const char = text[pos];
+      if (char === '"') {
+        pos++;
+        while (text[pos] !== '"') pos += text[pos] === '\\' ? 2 : 1;
+      } else if (char === '{' || char === '[') depth++;
+      else if (char === '}' || char === ']') depth--;
+      pos++;
+    }
+    let end = pos;
+    while (isJsonSpace(text[end - 1])) end--;
+    items.push({ start, end });
+    if (text[pos] === ',') pos++;
+  }
+}
+
+function lineIndent(text: string, at: number): string {
+  const lineStart = text.lastIndexOf('\n', at - 1) + 1;
+  const before = text.slice(lineStart, at);
+  return /^[ \t]*$/.test(before) ? before : '';
+}
+
+function entryText(entry: StoredEntry, indent: string): string {
+  return JSON.stringify(entry, null, 2).replaceAll('\n', `\n${indent}`);
+}
+
+// Edits splice the original text so every other entry keeps its exact bytes (formatting, odd numbers, duplicate keys).
+function replaceItem(text: string, layout: ArrayLayout, index: number, entry: StoredEntry): string {
+  const { start, end } = layout.items[index];
+  return text.slice(0, start) + entryText(entry, lineIndent(text, start)) + text.slice(end);
+}
+
+function appendItem(text: string, layout: ArrayLayout, entry: StoredEntry): string {
+  const last = layout.items.at(-1);
+  if (!last) return `${text.slice(0, layout.open + 1)}\n  ${entryText(entry, '  ')}\n${text.slice(layout.close)}`;
+  const indent = lineIndent(text, last.start) || '  ';
+  return `${text.slice(0, last.end)},\n${indent}${entryText(entry, indent)}${text.slice(last.end)}`;
+}
+
+function removeItem(text: string, layout: ArrayLayout, index: number): string {
+  const { items } = layout;
+  if (items.length === 1) return text.slice(0, layout.open + 1) + text.slice(layout.close);
+  if (index < items.length - 1) return text.slice(0, items[index].start) + text.slice(items[index + 1].start);
+  return text.slice(0, items[index - 1].end) + text.slice(items[index].end);
+}
+
+type LoadedFile = { text: string; entries: unknown[] };
+
+function loadForWrite(file: string, baseHash: string): LoadedFile {
+  const raw = readRawText(file);
+  if (raw.problem !== undefined) {
+    const message = raw.hash.startsWith(UNREADABLE_PREFIX) ? `정의 파일을 읽을 수 없음 — ${raw.problem}` : NOT_ARRAY_MESSAGE;
+    throw new FlowError('conflict', message);
+  }
+  if (raw.hash !== baseHash) throw new FlowError('conflict', STALE_MESSAGE);
+  if (raw.text === undefined || raw.entries === null) return { text: '[]\n', entries: [] };
+  return { text: raw.text, entries: raw.entries };
+}
+
+function entryId(entry: unknown): string | undefined {
+  return isRecord(entry) && typeof entry.id === 'string' ? entry.id : undefined;
+}
+
+// Exact preset ids never live in the file. A case variant (a user flow "SDD") is a real user flow
+// loadDefinitions accepts, so it stays editable; one that is not in the file is refused like a preset.
+function targetIndex(entries: unknown[], id: string): number {
+  const index = isSafeId(id) ? entries.findIndex((entry) => entryId(entry) === id) : -1;
+  const lower = id.toLowerCase();
+  if (index < 0 && PRESETS.some((preset) => preset.id.toLowerCase() === lower)) throw new FlowError('forbidden', PRESET_MESSAGE);
+  if (index < 0) throw new FlowError('not_found', `흐름이 없음: ${id}`);
+  return index;
+}
+
+function refuseExactPreset(id: string): void {
+  if (isPresetId(id)) throw new FlowError('forbidden', PRESET_MESSAGE);
+}
+
+function writeAtomic(file: string, text: string, deps: StoreDeps): string {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const bytes = Buffer.from(text, 'utf8');
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, bytes, { flag: 'wx' });
+    deps.rename(tmp, file);
+  } catch (error) {
+    fs.rmSync(tmp, { force: true });
+    const code = (error as NodeJS.ErrnoException).code;
+    // Windows reports a target held open by an editor or a virus scanner this way; retrying later usually works.
+    if (code === 'EPERM' || code === 'EBUSY') throw new FlowError('conflict', FILE_BUSY_MESSAGE);
+    throw error;
+  }
+  return hashBytes(bytes);
+}
+
+export function saveDefinition(file: string, input: SaveInput, policy: FlowPolicy, deps: StoreDeps = defaultDeps): SaveResult {
+  if (input.id !== undefined) refuseExactPreset(input.id);
+  const loaded = loadForWrite(file, input.baseHash);
+  const index = input.id === undefined ? -1 : targetIndex(loaded.entries, input.id);
+  const id = input.id ?? newFlowId(loaded.entries.flatMap((entry) => entryId(entry) ?? []));
+
+  const prepared = prepareEntry({ id, name: input.name, nodes: input.nodes, edges: input.edges });
+  if (!prepared.ok) throw new InvalidDefinitionError(prepared.errors);
+
+  const layout = scanArray(loaded.text);
+  if (layout.items.length !== loaded.entries.length) throw new Error('Definitions file layout does not match its entries.');
+  const text = index < 0
+    ? appendItem(loaded.text, layout, prepared.entry)
+    : replaceItem(loaded.text, layout, index, prepared.entry);
+  const hash = writeAtomic(file, text, deps);
+  return { id, hash, warnings: warningsFor(prepared.entry, policy) };
+}
+
+export function deleteDefinition(file: string, id: string, baseHash: string, deps: StoreDeps = defaultDeps): { hash: string } {
+  refuseExactPreset(id);
+  const loaded = loadForWrite(file, baseHash);
+  const index = targetIndex(loaded.entries, id);
+  const layout = scanArray(loaded.text);
+  if (layout.items.length !== loaded.entries.length) throw new Error('Definitions file layout does not match its entries.');
+  return { hash: writeAtomic(file, removeItem(loaded.text, layout, index), deps) };
 }

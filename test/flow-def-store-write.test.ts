@@ -1,0 +1,264 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { loadDefinitions } from '../src/flow/catalog.js';
+import {
+  deleteDefinition, FILE_BUSY_MESSAGE, hashBytes, InvalidDefinitionError, NO_FILE_HASH, NOT_ARRAY_MESSAGE, readRaw,
+  saveDefinition, type SaveInput,
+} from '../src/flow/def-store.js';
+import { FlowError } from '../src/flow/errors.js';
+import { FlowPolicy } from '../src/flow/policy.js';
+
+const policy = new FlowPolicy({
+  combos: [
+    { ai: 'claude', model: 'claude-opus-4-6', effort: 'high' },
+    { ai: 'codex', model: 'gpt-5.4', effort: 'medium' },
+  ],
+});
+
+function tempFile(t: TestContext): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-def-write-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, 'flows', 'definitions.json');
+}
+
+function writeFile(file: string, text: string): string {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+  return hashBytes(Buffer.from(text, 'utf8'));
+}
+
+function leftovers(file: string): string[] {
+  return fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp'));
+}
+
+function flow(name = 'Mine'): Omit<SaveInput, 'baseHash'> {
+  return {
+    name,
+    nodes: [
+      { id: 'implement', kind: 'implement', label: 'Implement', x: 0, y: 0, ai: 'codex' },
+      { id: 'review', kind: 'review', label: 'Review', x: 240, y: 0, ai: 'codex' },
+      { id: 'report', kind: 'report', label: 'Report', x: 480, y: 0 },
+    ],
+    edges: [
+      { from: 'implement', to: 'review', kind: 'next' },
+      { from: 'review', to: 'report', kind: 'next' },
+      { from: 'review', to: 'implement', kind: 'reject' },
+    ],
+  };
+}
+
+const userEntry = (id: string, name = 'Old') => ({
+  id, name,
+  nodes: [{ id: 'design', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' }],
+  edges: [],
+});
+
+const brokenBefore = '{ "id": "broken-a",   "name": 1e400, "odd":  [1,2 , "x\\"]"] }';
+const brokenAfter = '"just a string ]"';
+
+function fileWithBroken(entry: object): string {
+  return `[\n  ${brokenBefore},\n  ${JSON.stringify(entry)},\n    ${brokenAfter}\n]\n`;
+}
+
+function assertFlowError(code: FlowError['code'], message?: string) {
+  return (error: unknown) => {
+    assert.ok(error instanceof FlowError, String(error));
+    assert.equal(error.code, code);
+    if (message !== undefined) assert.equal(error.message, message);
+    return true;
+  };
+}
+
+test('the first save creates the folder and file and stores only the input values', (t) => {
+  const file = tempFile(t);
+  const result = saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, policy);
+  assert.match(result.id, /^flow-[a-z0-9]{8}$/);
+  assert.equal(result.hash, hashBytes(fs.readFileSync(file)));
+  assert.deepEqual(result.warnings, {});
+  const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].id, result.id);
+  assert.equal(stored[0].preset, undefined);
+  for (const node of stored[0].nodes) {
+    assert.equal(node.model, undefined);
+    assert.equal(node.effort, undefined);
+  }
+  assert.deepEqual(stored[0].nodes[1].review, { reworkTo: 'implement' });
+  const { defs, errors } = loadDefinitions(file);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(defs.map(({ id }) => id), [result.id]);
+  assert.deepEqual(leftovers(file), []);
+});
+
+test('saving with a stale hash is a conflict and leaves the file unchanged', (t) => {
+  const file = tempFile(t);
+  const text = JSON.stringify([userEntry('mine')]);
+  writeFile(file, text);
+  assert.throws(() => saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, policy), assertFlowError('conflict'));
+  assert.throws(() => saveDefinition(file, { ...flow(), id: 'mine', baseHash: 'f'.repeat(64) }, policy), assertFlowError('conflict'));
+  assert.throws(() => deleteDefinition(file, 'mine', 'stale'), assertFlowError('conflict'));
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+test('a file that is not a JSON array refuses saves and deletes even with its own hash', (t) => {
+  const file = tempFile(t);
+  for (const text of ['{"id":"mine"}', '[{"id":"mine"},', '']) {
+    const hash = writeFile(file, text);
+    assert.throws(() => saveDefinition(file, { ...flow(), baseHash: hash }, policy), assertFlowError('conflict', NOT_ARRAY_MESSAGE));
+    assert.throws(() => deleteDefinition(file, 'mine', hash), assertFlowError('conflict', NOT_ARRAY_MESSAGE));
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+  }
+});
+
+test('an unreadable definitions path is a conflict that names the read error', (t) => {
+  const file = tempFile(t);
+  fs.mkdirSync(file, { recursive: true });
+  const { hash } = readRaw(file);
+  assert.throws(() => saveDefinition(file, { ...flow(), baseHash: hash }, policy), (error: unknown) => {
+    assert.ok(error instanceof FlowError);
+    assert.equal(error.code, 'conflict');
+    assert.notEqual(error.message, NOT_ARRAY_MESSAGE);
+    return true;
+  });
+});
+
+for (const code of ['EPERM', 'EBUSY']) {
+  test(`a rename failing with ${code} is a busy conflict, removes the temp file and keeps the original bytes`, (t) => {
+    const file = tempFile(t);
+    const text = fileWithBroken(userEntry('mine'));
+    const hash = writeFile(file, text);
+    let renamed = 0;
+    const rename = () => {
+      renamed++;
+      throw Object.assign(new Error(code), { code });
+    };
+    assert.throws(() => saveDefinition(file, { ...flow(), id: 'mine', baseHash: hash }, policy, { rename }),
+      assertFlowError('conflict', FILE_BUSY_MESSAGE));
+    assert.throws(() => deleteDefinition(file, 'mine', hash, { rename }), assertFlowError('conflict', FILE_BUSY_MESSAGE));
+    assert.equal(renamed, 2);
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+    assert.deepEqual(leftovers(file), []);
+  });
+}
+
+test('any other rename failure is rethrown as is and still removes the temp file', (t) => {
+  const file = tempFile(t);
+  const failure = Object.assign(new Error('disk gone'), { code: 'EIO' });
+  assert.throws(() => saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, policy, { rename: () => { throw failure; } }),
+    (error: unknown) => error === failure);
+  assert.deepEqual(leftovers(file), []);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('preset ids are forbidden for overwrite and delete, including case variants that are not user flows', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, '[]');
+  for (const id of ['sdd', 'SDD', 'design-then-implement']) {
+    assert.throws(() => saveDefinition(file, { ...flow(), id, baseHash: hash }, policy), assertFlowError('forbidden'));
+    assert.throws(() => deleteDefinition(file, id, hash), assertFlowError('forbidden'));
+  }
+  assert.throws(() => deleteDefinition(file, 'sdd', 'stale-hash'), assertFlowError('forbidden'));
+});
+
+test('a user flow whose id only differs from a preset by case can still be saved and deleted', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([userEntry('SDD')]));
+  const saved = saveDefinition(file, { ...flow('Renamed'), id: 'SDD', baseHash: hash }, policy);
+  assert.equal(saved.id, 'SDD');
+  assert.deepEqual(loadDefinitions(file).defs.map(({ name }) => name), ['Renamed']);
+  deleteDefinition(file, 'SDD', saved.hash);
+  assert.deepEqual(loadDefinitions(file).defs, []);
+});
+
+test('an id missing from the file is not found for overwrite and delete', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([userEntry('mine')]));
+  assert.throws(() => saveDefinition(file, { ...flow(), id: 'other', baseHash: hash }, policy), assertFlowError('not_found'));
+  assert.throws(() => deleteDefinition(file, 'other', hash), assertFlowError('not_found'));
+  assert.throws(() => deleteDefinition(file, 'MINE', hash), assertFlowError('not_found'));
+  assert.throws(() => deleteDefinition(path.join(path.dirname(file), 'none.json'), 'mine', NO_FILE_HASH), assertFlowError('not_found'));
+});
+
+test('overwriting replaces only that entry and keeps broken entries before and after byte for byte', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, fileWithBroken(userEntry('mine')));
+  const result = saveDefinition(file, { ...flow('New name'), id: 'mine', baseHash: hash }, policy);
+  assert.equal(result.id, 'mine');
+  const text = fs.readFileSync(file, 'utf8');
+  assert.ok(text.startsWith(`[\n  ${brokenBefore},\n  {`), text);
+  assert.ok(text.endsWith(`},\n    ${brokenAfter}\n]\n`), text);
+  assert.equal(result.hash, hashBytes(Buffer.from(text, 'utf8')));
+  const { defs, errors } = loadDefinitions(file);
+  assert.deepEqual(defs.map(({ id, name }) => [id, name]), [['mine', 'New name']]);
+  assert.equal(errors.length, 2);
+  assert.deepEqual(leftovers(file), []);
+});
+
+test('a new flow is appended after the last entry and keeps the earlier bytes', (t) => {
+  const file = tempFile(t);
+  const original = fileWithBroken(userEntry('mine'));
+  const hash = writeFile(file, original);
+  const result = saveDefinition(file, { ...flow(), baseHash: hash }, policy);
+  const text = fs.readFileSync(file, 'utf8');
+  const lastItemEnd = original.lastIndexOf(brokenAfter) + brokenAfter.length;
+  assert.ok(text.startsWith(original.slice(0, lastItemEnd) + ',\n    {'), text);
+  assert.ok(text.endsWith('}\n]\n'));
+  assert.deepEqual(loadDefinitions(file).defs.map(({ id }) => id), ['mine', result.id]);
+  assert.notEqual(result.id.toLowerCase(), 'mine');
+});
+
+test('a BOM and an empty array are kept as they are when appending', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, '\ufeff[ ]');
+  saveDefinition(file, { ...flow(), baseHash: hash }, policy);
+  const bytes = fs.readFileSync(file);
+  assert.deepEqual([...bytes.subarray(0, 4)], [0xef, 0xbb, 0xbf, 0x5b]);
+  assert.equal(loadDefinitions(file).defs.length, 1);
+});
+
+test('deleting removes only that entry, keeps broken entries byte for byte and drops it from loadDefinitions', (t) => {
+  const file = tempFile(t);
+  const other = userEntry('other', 'Other');
+  const original = `[\n  ${brokenBefore},\n  ${JSON.stringify(userEntry('mine'))},\n  ${JSON.stringify(other)},\n    ${brokenAfter}\n]\n`;
+  const hash = writeFile(file, original);
+  const result = deleteDefinition(file, 'mine', hash);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.equal(text, `[\n  ${brokenBefore},\n  ${JSON.stringify(other)},\n    ${brokenAfter}\n]\n`);
+  assert.equal(result.hash, hashBytes(Buffer.from(text, 'utf8')));
+  assert.deepEqual(loadDefinitions(file).defs.map(({ id }) => id), ['other']);
+  assert.deepEqual(leftovers(file), []);
+});
+
+test('deleting the last or the only entry leaves a valid array', (t) => {
+  const file = tempFile(t);
+  let hash = writeFile(file, `[\n  ${brokenBefore},\n  ${JSON.stringify(userEntry('mine'))}\n]\n`);
+  hash = deleteDefinition(file, 'mine', hash).hash;
+  assert.equal(fs.readFileSync(file, 'utf8'), `[\n  ${brokenBefore}\n]\n`);
+  hash = writeFile(file, `[\n  ${JSON.stringify(userEntry('mine'))}\n]\n`);
+  deleteDefinition(file, 'mine', hash);
+  assert.equal(fs.readFileSync(file, 'utf8'), '[]\n');
+});
+
+test('an invalid definition throws the structured errors and writes nothing', (t) => {
+  const file = tempFile(t);
+  const input = flow();
+  input.edges = (input.edges as Array<{ kind: string }>).filter(({ kind }) => kind !== 'reject');
+  assert.throws(() => saveDefinition(file, { ...input, baseHash: NO_FILE_HASH }, policy), (error: unknown) => {
+    assert.ok(error instanceof InvalidDefinitionError);
+    assert.ok(error.errors.some(({ code, nodeId }) => code === 'missing_field' && nodeId === 'review'));
+    return true;
+  });
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a combo outside the policy is saved and comes back as a node warning', (t) => {
+  const file = tempFile(t);
+  const input = flow();
+  (input.nodes as Array<Record<string, unknown>>)[0].model = 'not-allowed';
+  const result = saveDefinition(file, { ...input, baseHash: NO_FILE_HASH }, policy);
+  assert.ok(result.warnings.implement?.some(({ code }) => code === 'combo_not_allowed'));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].model, 'not-allowed');
+});
