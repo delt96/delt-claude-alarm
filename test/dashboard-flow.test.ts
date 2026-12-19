@@ -529,3 +529,73 @@ test('a node whose id is _flow still gets its warning, while flow-level warnings
   assert.deepEqual(plain(nodeErrorMap([], { _flow: [{ code: 'no_end', message: 'flow-level' }] })), {});
   assert.deepEqual(plain(nodeErrorMap([{ code: 'bad_value', nodeId: '_flow', message: 'x' }], { _flow: [{ code: 'combo_not_allowed', nodeId: '_flow', message: 'z' }] })), { _flow: 'error' });
 });
+
+test('an edit starts from a deep copy that is not dirty and keeps the target id and hash', () => {
+  const { startEdit, isDirty } = loadHelpers(FLOW_HTML);
+  const preset = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  const edit = startEdit(preset, { id: null, name: 'SDD 복사본', hash: 'h1' });
+  assert.equal(edit.sourceId, 'sdd');
+  assert.equal(edit.id, null);
+  assert.equal(edit.name, 'SDD 복사본');
+  assert.equal(edit.hash, 'h1');
+  assert.deepEqual(plain(edit.errors), []);
+  assert.deepEqual(plain(edit.warnings), {});
+  assert.equal(isDirty(edit), false);
+  assert.deepEqual(plain(edit.nodes), plain(preset.nodes));
+  assert.ok(!('preset' in edit), 'the preset flag is not carried over');
+  edit.nodes[0].label = 'changed';
+  edit.edges.pop();
+  assert.equal(preset.nodes[0].label, 'Design', 'source nodes are not shared');
+  assert.equal(preset.edges.length, PRESETS.find((p) => p.id === 'sdd')!.edges.length, 'source edges are not shared');
+  assert.equal(isDirty(edit), true);
+
+  const own = startEdit({ id: 'flow-abc', name: 'Mine', nodes: [], edges: [] }, { id: 'flow-abc', name: 'Mine', hash: 'h2' });
+  assert.equal(own.id, 'flow-abc');
+  assert.equal(own.sourceId, 'flow-abc');
+  assert.equal(startEdit(undefined, { name: null, hash: 'none' }).name, '');
+});
+
+test('edit and delete show only for a user flow, copy for both, and nothing while a run is chosen or an edit is open', () => {
+  const { flowTools, editSourceOf } = loadHelpers(FLOW_HTML);
+  const defs = { hash: 'h', presets: PRESETS, defs: [{ id: 'flow-a', name: 'A', nodes: [], edges: [] }], problems: [] };
+  const preset = { id: 'sdd', name: 'SDD', preset: true };
+  const mine = { id: 'flow-a', name: 'A', preset: false };
+  assert.deepEqual(plain(flowTools(preset, defs, false, false)), { edit: false, copy: true, remove: false });
+  assert.deepEqual(plain(flowTools(mine, defs, false, false)), { edit: true, copy: true, remove: true });
+  const none = { edit: false, copy: false, remove: false };
+  assert.deepEqual(plain(flowTools(mine, defs, true, false)), none, 'a chosen run hides the tools');
+  assert.deepEqual(plain(flowTools(mine, defs, false, true)), none, 'an open edit hides the tools');
+  assert.deepEqual(plain(flowTools(mine, null, false, false)), none, 'nothing until the definitions are read');
+  assert.deepEqual(plain(flowTools(undefined, defs, false, false)), none);
+  assert.deepEqual(plain(flowTools({ id: 'flow-gone', preset: false }, defs, false, false)), none, 'a flow missing from the file cannot be edited');
+  assert.equal(editSourceOf(defs, preset).id, 'sdd');
+  assert.equal(editSourceOf(defs, mine).name, 'A');
+  assert.equal(editSourceOf(defs, { id: 'flow-a', preset: true }), null, 'a preset is never looked up among user entries');
+});
+
+test('while editing, run updates and meta reloads do not redraw the canvas', () => {
+  const { shouldRedraw } = loadHelpers(FLOW_HTML);
+  assert.equal(shouldRedraw(true, 'edit:1', 'edit:1'), false, 'a run event during an edit keeps the canvas');
+  assert.equal(shouldRedraw(true, 'run:r1:4', 'edit:1'), false, 'a run source never replaces an open edit');
+  assert.equal(shouldRedraw(true, 'def:sdd:{}', 'edit:1'), false, 'a meta reload never replaces an open edit');
+  assert.equal(shouldRedraw(true, 'edit:2', 'edit:1'), true, 'a new edit session draws');
+  assert.equal(shouldRedraw(true, 'edit:1', ''), true, 'reopening the hidden tab redraws the edit');
+  assert.equal(shouldRedraw(false, 'run:r1:5', 'run:r1:4'), true);
+  assert.equal(shouldRedraw(false, 'run:r1:4', 'run:r1:4'), false);
+  assert.equal(shouldRedraw(false, '', ''), false);
+});
+
+test('leaving an edit asks only when it has changes', () => {
+  const { startEdit, needsLeaveConfirm } = loadHelpers(FLOW_HTML);
+  assert.equal(needsLeaveConfirm(null), false);
+  const edit = startEdit({ id: 'flow-a', name: 'A', nodes: [{ id: 'chat', kind: 'chat', label: 'C', x: 0, y: 0, ai: 'claude' }], edges: [] }, { id: 'flow-a', name: 'A', hash: 'h' });
+  assert.equal(needsLeaveConfirm(edit), false);
+  edit.errors = [{ code: 'cycle', message: 'x' }];
+  edit.hash = 'h2';
+  assert.equal(needsLeaveConfirm(edit), false, 'save errors and a new hash are not changes');
+  edit.name = 'B';
+  assert.equal(needsLeaveConfirm(edit), true);
+  edit.name = 'A';
+  edit.nodes[0].x = 40;
+  assert.equal(needsLeaveConfirm(edit), true);
+});

@@ -34,10 +34,11 @@
   pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 
   /* Explicit rows: a hidden notice or run bar must not shift main and footer into other rows. */
-  .app { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) 30vh; grid-template-areas: "top" "notice" "runbar" "main" "bottom"; height: 100vh; }
+  .app { display: grid; grid-template-rows: auto auto auto auto minmax(0, 1fr) 30vh; grid-template-areas: "top" "notice" "runbar" "editbar" "main" "bottom"; height: 100vh; }
   .topbar { grid-area: top; }
   #notice { grid-area: notice; }
   #runBar { grid-area: runbar; }
+  #editBar { grid-area: editbar; }
   main { grid-area: main; }
   footer { grid-area: bottom; }
   .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
@@ -61,6 +62,13 @@
 
   .runbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
   .runbar[hidden] { display: none; }
+  .flow-tools { display: inline-flex; gap: 6px; }
+  .flow-tools button[hidden] { display: none; }
+  .editbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
+  .editbar[hidden], .editbar [hidden] { display: none; }
+  .editbar label { display: flex; align-items: center; gap: 6px; color: var(--text-dim); }
+  .editbar input { width: 240px; color: var(--text); }
+  .editbar .grow { flex: 1; min-width: 0; }
   .runbar .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); font-size: 12px; }
   .badge.s-running { border-color: var(--blue); color: var(--blue); }
@@ -151,7 +159,7 @@
   .hist button { min-height: 0; padding: 0 6px; margin-left: 6px; font-size: 11px; }
 
   @media (max-width: 900px) {
-    .app { grid-template-rows: auto auto auto auto auto; height: auto; min-height: 100vh; overflow: auto; }
+    .app { grid-template-rows: auto auto auto auto auto auto; height: auto; min-height: 100vh; overflow: auto; }
     body { overflow: auto; }
     main { grid-template-columns: 1fr; }
     .graph { height: 360px; }
@@ -165,6 +173,11 @@
   <header class="topbar">
     <div class="start">
       <label>흐름 <select id="flowSelect" aria-label="흐름"></select></label>
+      <span class="flow-tools" id="flowTools">
+        <button id="flowEdit" type="button" hidden>편집</button>
+        <button id="flowCopy" type="button" hidden>복제</button>
+        <button id="flowDelete" type="button" class="danger" hidden>삭제</button>
+      </span>
       <label>저장소 <select id="repoSelect" aria-label="대상 저장소"></select></label>
       <label>문서 폴더 <select id="docSelect" aria-label="문서 저장 폴더"></select></label>
       <textarea id="instruction" rows="1" placeholder="작업 지시" aria-label="작업 지시"></textarea>
@@ -175,6 +188,13 @@
   </header>
   <div class="notice" id="notice" hidden></div>
   <div class="runbar" id="runBar" hidden></div>
+  <div class="editbar" id="editBar" hidden>
+    <label>이름 <input id="editName" type="text" aria-label="흐름 이름"></label>
+    <button id="editSave" type="button" class="primary">저장</button>
+    <button id="editCancel" type="button">취소</button>
+    <span id="editDirty" class="warn" hidden>저장 안 됨 ●</span>
+    <span id="editMsg" class="grow"></span>
+  </div>
   <main>
     <section class="panel chat" aria-label="대화">
       <h2 id="chatTitle">대화</h2>
@@ -639,6 +659,45 @@
     }
     return map;
   }
+
+  // A deep copy, so canvas and form edits never reach the loaded definitions list.
+  function startEdit(source, opts) {
+    const copy = JSON.parse(JSON.stringify({ nodes: (source && source.nodes) || [], edges: (source && source.edges) || [] }));
+    const edit = {
+      sourceId: source && source.id, id: opts.id || null, name: String(opts.name ?? ''), nodes: copy.nodes, edges: copy.edges,
+      hash: opts.hash, base: '', errors: [], warnings: {},
+    };
+    edit.base = editSnapshot(edit);
+    return edit;
+  }
+
+  function rawDefOf(defs, id) {
+    return ((defs && defs.defs) || []).find((d) => d && d.id === id) || null;
+  }
+
+  function editSourceOf(defs, flow) {
+    if (!flow) return null;
+    if (flow.preset) return ((defs && defs.presets) || []).find((p) => p.id === flow.id) || null;
+    return rawDefOf(defs, flow.id);
+  }
+
+  // Which of edit/copy/delete the toolbar shows; a selected run or an open edit hides all three.
+  function flowTools(flow, defs, runSelected, editing) {
+    if (!flow || !defs || runSelected || editing) return { edit: false, copy: false, remove: false };
+    const own = !flow.preset && !!rawDefOf(defs, flow.id);
+    return { edit: own, copy: !!editSourceOf(defs, flow), remove: own };
+  }
+
+  // While editing, the key is fixed per edit session, so run events and meta reloads never redraw the canvas.
+  function shouldRedraw(editActive, srcKey, graphKey) {
+    if (!srcKey) return false;
+    if (editActive && !String(srcKey).startsWith('edit:')) return false;
+    return srcKey !== graphKey;
+  }
+
+  function needsLeaveConfirm(edit) {
+    return isDirty(edit);
+  }
   // --- end flow helpers ---
 
   const $ = (sel) => document.querySelector(sel);
@@ -646,6 +705,7 @@
   const state = {
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
     flash: null, decisionBusy: null, confirmRelease: null, preview: null, graphKey: '', connected: false,
+    defs: null, defsError: '', defNotice: null, edit: null, editSeq: 0, editBusy: false, editMsg: null, wantFlow: null,
   };
   let socket = null;
   let editor = null;
@@ -666,7 +726,12 @@
     const res = await fetch(path, init);
     let data = null;
     try { data = await res.json(); } catch {}
-    if (!res.ok) throw new Error((data && data.error) || 'HTTP ' + res.status);
+    if (!res.ok) {
+      const err = new Error((data && data.error) || 'HTTP ' + res.status);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
     return data;
   }
 
@@ -694,6 +759,17 @@
     }
     renderStart();
     renderGraph();
+    loadDefs();
+  }
+
+  async function loadDefs() {
+    try {
+      state.defs = await api('GET', '/api/flows/definitions');
+      state.defsError = '';
+    } catch (err) {
+      state.defsError = err.message;
+    }
+    renderStart();
   }
 
   async function loadRuns() {
@@ -730,6 +806,7 @@
   }
 
   function selectRun(runId) {
+    if (!leaveEdit()) return;
     beginSelection(runId);
     state.selectedNode = null;
     state.preview = null;
@@ -911,6 +988,128 @@
     renderChat();
   }
 
+  // --- definition editing ---
+  function leaveEdit() {
+    if (!state.edit) return true;
+    if (needsLeaveConfirm(state.edit) && !confirm('저장하지 않은 흐름 편집이 있습니다. 버리고 나갈까요?')) return false;
+    closeEdit();
+    return true;
+  }
+
+  function openEdit(edit) {
+    state.edit = edit;
+    state.editSeq++;
+    state.editMsg = null;
+    state.editBusy = false;
+    state.defNotice = null;
+    state.selectedNode = null;
+    state.preview = null;
+    renderAll();
+    renderSide(true);
+  }
+
+  function closeEdit() {
+    state.edit = null;
+    state.editMsg = null;
+    state.editBusy = false;
+    state.selectedNode = null;
+    state.graphKey = '';
+    state.graphFocus = '';
+  }
+
+  async function editFlow() {
+    const flow = metaFlow();
+    if (!flow || flow.preset) return;
+    await loadDefs();
+    if (state.edit || selectedRunId()) return;
+    const raw = rawDefOf(state.defs, flow.id);
+    if (!raw) { state.defNotice = { text: '이 흐름의 정의를 파일에서 찾지 못함 — 다시 읽어 보세요', ok: false }; renderStart(); return; }
+    openEdit(startEdit(raw, { id: raw.id, name: raw.name, hash: state.defs.hash }));
+  }
+
+  async function copyFlow() {
+    const flow = metaFlow();
+    if (!flow) return;
+    await loadDefs();
+    if (state.edit || selectedRunId()) return;
+    const source = editSourceOf(state.defs, flow);
+    if (!source) { state.defNotice = { text: '복제할 정의를 찾지 못함 — 다시 읽어 보세요', ok: false }; renderStart(); return; }
+    const name = prompt('새 흐름 이름', source.name + ' 복사본');
+    if (name === null || state.edit || selectedRunId()) return;
+    openEdit(startEdit(source, { id: null, name, hash: state.defs.hash }));
+  }
+
+  async function deleteFlow() {
+    const flow = metaFlow();
+    if (!flow || flow.preset || !state.defs) return;
+    if (!confirm('흐름 "' + flow.name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.')) return;
+    try {
+      await api('POST', '/api/flows/definitions/' + encodeURIComponent(flow.id) + '/delete', { baseHash: state.defs.hash });
+      state.defNotice = { text: '흐름 "' + flow.name + '"을 지웠습니다', ok: true };
+      state.selectedNode = null;
+    } catch (err) {
+      state.defNotice = { text: '지우지 못함: ' + err.message + (err.status === 409 ? ' — 정의를 다시 읽었습니다. 확인 뒤 다시 시도하세요' : ''), ok: false };
+    }
+    await loadMeta();
+  }
+
+  async function saveEdit() {
+    const edit = state.edit;
+    if (!edit || state.editBusy || !edit.name.trim()) return;
+    state.editBusy = true;
+    state.editMsg = { text: '저장하는 중…', ok: true };
+    renderEditBar();
+    const body = { name: edit.name, nodes: edit.nodes, edges: edit.edges, baseHash: edit.hash };
+    try {
+      const saved = await api('POST', '/api/flows/definitions' + (edit.id ? '/' + encodeURIComponent(edit.id) : ''), body);
+      if (state.edit !== edit) return;
+      const warnings = Object.values((saved && saved.warnings) || {}).reduce((n, list) => n + (Array.isArray(list) ? list.length : 0), 0);
+      closeEdit();
+      state.wantFlow = saved && saved.id;
+      state.defNotice = { text: '흐름 "' + edit.name + '"을 저장했습니다' + (warnings ? ' — 경고 ' + warnings + '건(실행 전에 확인하세요)' : ''), ok: true };
+      renderAll();
+      await loadMeta();
+    } catch (err) {
+      if (state.edit !== edit) return;
+      state.editBusy = false;
+      edit.errors = err.status === 400 && err.data && Array.isArray(err.data.errors) ? err.data.errors : [];
+      if (err.status === 409) state.editMsg = { text: '다른 곳에서 파일이 바뀌었습니다(' + err.message + ') — 다시 불러오기', ok: false, reload: true };
+      else if (err.status === 400 && edit.errors.length) state.editMsg = { text: '저장하지 못함: ' + err.message + ' (' + edit.errors.length + '건)', ok: false };
+      else state.editMsg = { text: '저장하지 못함: ' + err.message, ok: false };
+      renderEditBar();
+    }
+  }
+
+  // A new flow is appended, so a fresh hash is all it needs; an existing one would overwrite the other change,
+  // so it reopens from the file after the user agrees to drop their edits.
+  async function reloadEdit() {
+    const edit = state.edit;
+    if (!edit) return;
+    if (edit.id && isDirty(edit) && !confirm('고친 내용을 버리고 파일에서 다시 불러올까요?')) return;
+    await loadDefs();
+    if (state.edit !== edit || !state.defs) return;
+    if (!edit.id) {
+      edit.hash = state.defs.hash;
+      state.editMsg = { text: '파일을 다시 읽었습니다 — 다시 저장하세요', ok: true };
+      renderEditBar();
+      return;
+    }
+    const raw = rawDefOf(state.defs, edit.id);
+    if (!raw) {
+      closeEdit();
+      state.defNotice = { text: '흐름 "' + edit.name + '"이 파일에서 사라졌습니다', ok: false };
+      renderAll();
+      loadMeta();
+      return;
+    }
+    openEdit(startEdit(raw, { id: raw.id, name: raw.name, hash: state.defs.hash }));
+  }
+
+  function cancelEdit() {
+    if (!leaveEdit()) return;
+    renderAll();
+  }
+
   // --- render ---
   function renderAll() {
     renderStart();
@@ -931,7 +1130,7 @@
   function fillSelect(el, items) {
     const before = el.value;
     el.innerHTML = items.map((it) => '<option value="' + esc(it.value) + '"' + (it.disabled ? ' disabled' : '') + (it.title ? ' title="' + esc(it.title) + '"' : '') + '>' + esc(it.text) + '</option>').join('');
-    const usable = items.find((it) => it.value === before) || items.find((it) => !it.disabled) || items[0];
+    const usable = items.find((it) => it.value === before) || items.find((it) => !it.disabled && !it.skip) || items[0];
     if (usable) el.value = usable.value;
   }
 
@@ -943,8 +1142,13 @@
     if (meta) {
       fillSelect($('#flowSelect'), meta.flows.map((f) => {
         const why = runBlockedReasons(f);
-        return { value: f.id, text: f.name + (f.preset ? ' [프리셋]' : '') + (why.length ? ' — 쓸 수 없음' : ''), disabled: why.length > 0, title: why.join('\n') };
+        return { value: f.id, text: f.name + (f.preset ? ' [프리셋]' : '') + (why.length ? ' — 쓸 수 없음' : ''), skip: why.length > 0, title: why.join('\n') };
       }));
+      if (state.wantFlow && meta.flows.some((f) => f.id === state.wantFlow)) {
+        $('#flowSelect').value = state.wantFlow;
+        state.wantFlow = null;
+      }
+      state.flowId = $('#flowSelect').value;
       fillSelect($('#repoSelect'), meta.repos.map((id) => ({ value: id, text: id })));
       fillSelect($('#docSelect'), meta.docDirs.map((id) => ({ value: id, text: id })));
       if (meta.empty) {
@@ -956,6 +1160,8 @@
       }
       if (meta.problems.length) parts.push('<div class="warn">설정 문제</div><ul>' + meta.problems.map((p) => '<li>' + esc(p) + '</li>').join('') + '</ul>');
     }
+    if (state.defsError) parts.push('<div class="err">흐름 정의를 읽지 못함: ' + esc(state.defsError) + '</div>');
+    if (state.defNotice) parts.push('<div class="' + (state.defNotice.ok ? 'dim' : 'err') + '">' + esc(state.defNotice.text) + '</div>');
     if (state.startError) parts.push('<div class="err">실행을 시작하지 못함: ' + esc(state.startError) + '</div>');
     notice.innerHTML = parts.join('');
     notice.hidden = parts.length === 0;
@@ -963,8 +1169,36 @@
     if (reload) reload.onclick = () => loadMeta();
     const why = runBlockedReasons(metaFlow());
     const missing = !$('#repoSelect').value || !$('#docSelect').value || !$('#instruction').value.trim();
-    $('#runBtn').disabled = !meta || meta.empty || why.length > 0 || missing;
-    $('#runBtn').title = why.length ? why.join('\n') : missing ? '저장소·문서 폴더·작업 지시를 채우세요' : '';
+    $('#runBtn').disabled = !meta || meta.empty || why.length > 0 || missing || !!state.edit;
+    $('#runBtn').title = state.edit ? '편집을 마친 뒤 실행하세요' : why.length ? why.join('\n') : missing ? '저장소·문서 폴더·작업 지시를 채우세요' : '';
+    renderFlowTools();
+    renderEditBar();
+  }
+
+  function renderFlowTools() {
+    const flow = metaFlow();
+    const tools = flowTools(flow, state.defs, !!selectedRunId(), !!state.edit);
+    $('#flowEdit').hidden = !tools.edit;
+    $('#flowCopy').hidden = !tools.copy;
+    $('#flowDelete').hidden = !tools.remove;
+    $('#flowCopy').title = flow && flow.preset ? '프리셋은 복제해서 고치세요' : '';
+  }
+
+  function renderEditBar() {
+    const edit = state.edit;
+    $('#editBar').hidden = !edit;
+    if (!edit) return;
+    const name = $('#editName');
+    if (name.value !== edit.name) name.value = edit.name;
+    $('#editSave').disabled = state.editBusy || !edit.name.trim();
+    $('#editSave').title = edit.name.trim() ? '' : '이름을 적으세요';
+    $('#editDirty').hidden = !isDirty(edit);
+    const msg = state.editMsg;
+    $('#editMsg').innerHTML = msg
+      ? '<span class="' + (msg.ok ? 'dim' : 'err') + '">' + esc(msg.text) + '</span>' + (msg.reload ? ' <button type="button" id="editReload">다시 불러오기</button>' : '')
+      : '<span class="dim">' + (edit.id ? '사용자 흐름 고치는 중' : '새 흐름 — 저장하면 파일에 추가됩니다') + '</span>';
+    const reload = $('#editReload');
+    if (reload) reload.onclick = reloadEdit;
   }
 
   function renderLimits() {
@@ -1056,7 +1290,7 @@
       state.selectedNode = drawIds.get(el.id);
       state.preview = null;
       markSelected();
-      renderSide();
+      renderSide(true);
     });
     let timer;
     window.addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(fitGraph, 150); });
@@ -1076,6 +1310,8 @@
   }
 
   function graphSource() {
+    const edit = state.edit;
+    if (edit) return { def: { id: edit.id, name: edit.name, nodes: edit.nodes, edges: edit.edges }, run: null, key: 'edit:' + state.editSeq, edit: true };
     const run = currentRun();
     if (run && run.definition) return { def: run.definition, run: run.steps ? run : null, key: 'run:' + run.id + ':' + run.rev };
     const flow = metaFlow();
@@ -1089,7 +1325,7 @@
     const ed = ensureEditor();
     if (!ed) return;
     if (!src) { ed.clear(); state.graphKey = ''; return; }
-    if (src.key === state.graphKey) { markSelected(); return; }
+    if (!shouldRedraw(!!state.edit, src.key, state.graphKey)) { markSelected(); return; }
     if ($('#drawflow').clientWidth === 0) return;
     const focus = src.key.split(':').slice(0, 2).join(':') + ':' + (src.run ? src.run.current : '');
     const refit = focus !== state.graphFocus;
@@ -1272,7 +1508,12 @@
       + '<div class="actions"><button type="button" class="danger" id="releaseYes">해제</button><button type="button" id="releaseNo">그만두기</button></div></div>';
   }
 
-  function renderSide() {
+  // Run events re-render the side panel; while editing only edit actions may, so the form keeps its input.
+  function renderSide(force) {
+    if (state.edit) {
+      if (force) renderEditSide();
+      return;
+    }
     const side = $('#side');
     const src = graphSource();
     const run = currentRun();
@@ -1297,6 +1538,13 @@
     }
     side.innerHTML = html;
     wireSide(run, step);
+  }
+
+  function renderEditSide() {
+    const side = $('#side');
+    const src = graphSource();
+    const node = nodeOf(src.def, state.selectedNode || defaultNode());
+    side.innerHTML = '<h2>선택한 단계</h2>' + (node ? '<div><b>' + esc(node.label) + '</b> <span class="dim">' + esc(node.id) + '</span></div>' + settingsHtml(src.def, node) : '<div class="dim">노드를 고르세요.</div>');
   }
 
   function wireSide(run, step) {
@@ -1354,7 +1602,31 @@
     $('#history').querySelectorAll('[data-artifact]').forEach((b) => { b.onclick = () => openArtifact(run.id, rows[Number(b.dataset.artifact)].artifactId); });
   }
 
-  $('#flowSelect').onchange = () => { state.selectedNode = null; renderStart(); renderGraph(); renderSide(); };
+  $('#flowSelect').onchange = () => {
+    if (!leaveEdit()) {
+      $('#flowSelect').value = state.flowId;
+      return;
+    }
+    state.selectedNode = null;
+    state.defNotice = null;
+    renderAll();
+    loadDefs();
+  };
+  $('#flowEdit').onclick = editFlow;
+  $('#flowCopy').onclick = copyFlow;
+  $('#flowDelete').onclick = deleteFlow;
+  $('#editName').oninput = () => {
+    if (!state.edit) return;
+    state.edit.name = $('#editName').value;
+    renderEditBar();
+  };
+  $('#editSave').onclick = saveEdit;
+  $('#editCancel').onclick = cancelEdit;
+  window.addEventListener('beforeunload', (e) => {
+    if (!needsLeaveConfirm(state.edit)) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
   $('#repoSelect').onchange = renderStart;
   $('#docSelect').onchange = renderStart;
   $('#instruction').oninput = () => { state.startError = ''; renderStart(); };
