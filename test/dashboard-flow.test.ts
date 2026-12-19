@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { prepareEntry, warningsFor, type EntryInput } from '../src/flow/def-store.js';
+import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import type { FlowRun, StepState } from '../src/flow/types.js';
 
@@ -659,6 +661,95 @@ test('a node whose id is _flow still gets its warning, while flow-level warnings
   assert.deepEqual(map, { _flow: 'warning' });
   assert.deepEqual(plain(nodeErrorMap([], { _flow: [{ code: 'no_end', message: 'flow-level' }] })), {});
   assert.deepEqual(plain(nodeErrorMap([{ code: 'bad_value', nodeId: '_flow', message: 'x' }], { _flow: [{ code: 'combo_not_allowed', nodeId: '_flow', message: 'z' }] })), { _flow: 'error' });
+});
+
+function sddInput(): EntryInput {
+  const { preset: _preset, ...rest } = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  return { ...rest, id: 'flow-copy0001', name: 'SDD 복사본' };
+}
+
+// The hub's 400 body carries prepareEntry's errors as is; feed the same shape the screen gets.
+function refused(input: EntryInput) {
+  const result = prepareEntry(input);
+  assert.equal(result.ok, false, 'the hub must refuse this definition');
+  return plain((result as { errors: unknown[] }).errors);
+}
+
+test('a review with no reject line is a blocking error on that node, in Korean', () => {
+  const { nodeErrorMap, issueRows } = loadHelpers(FLOW_HTML);
+  const input = sddInput();
+  input.edges = (input.edges as any[]).filter((e) => !(e.from === 'final-review' && e.kind === 'reject'));
+  const errors = refused(input);
+  const map = plain(nodeErrorMap(errors, {}));
+  assert.equal(map['final-review'], 'error');
+  const rows = plain(issueRows(errors, {}, input.nodes));
+  const row = rows.find((r: any) => r.code === 'missing_field' && r.nodeId === 'final-review');
+  assert.deepEqual(row, {
+    level: 'error', code: 'missing_field', nodeId: 'final-review', where: 'Final review', text: '필수 값이 비었습니다(예: 리뷰의 반려 선)',
+  });
+  assert.ok(rows.every((r: any) => r.level === 'error'));
+});
+
+test('a cycle is a blocking error for the whole flow and marks no node', () => {
+  const { nodeErrorMap, issueRows } = loadHelpers(FLOW_HTML);
+  const input: EntryInput = {
+    id: 'flow-loop0001', name: 'loop',
+    nodes: [
+      { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },
+      { id: 'implement', kind: 'implement', label: 'Implement', x: 240, y: 0, ai: 'codex' },
+      { id: 'write', kind: 'write', label: 'Notes', x: 480, y: 0, ai: 'claude' },
+      { id: 'report', kind: 'report', label: 'Report', x: 720, y: 0 },
+    ],
+    edges: [
+      { from: 'chat', to: 'implement', kind: 'next' },
+      { from: 'implement', to: 'write', kind: 'next' },
+      { from: 'write', to: 'implement', kind: 'next' },
+    ],
+  };
+  const errors = refused(input);
+  const rows = plain(issueRows(errors, {}, input.nodes));
+  assert.deepEqual(rows.find((r: any) => r.code === 'cycle'), {
+    level: 'error', code: 'cycle', nodeId: null, where: '흐름 전체', text: '다음 선이 고리를 만듭니다',
+  });
+  const marked = plain(nodeErrorMap(errors, {}));
+  assert.deepEqual(Object.keys(marked).sort(), [...new Set(errors.filter((e: any) => typeof e.nodeId === 'string').map((e: any) => e.nodeId))].sort());
+});
+
+test('a combination outside the policy saves and comes back as a yellow warning on that node', () => {
+  const { nodeErrorMap, issueRows, warningNotice } = loadHelpers(FLOW_HTML);
+  const policy = new FlowPolicy({ combos: [{ ai: 'claude', model: 'claude-opus-4-6', effort: 'high' }, { ai: 'codex', model: 'gpt-5.4', effort: 'medium' }] });
+  const input = sddInput();
+  input.nodes = (input.nodes as any[]).map((n) => (n.id === 'implement' ? { ...n, model: 'not-allowed', effort: 'high' } : n));
+  const prepared = prepareEntry(input);
+  assert.equal(prepared.ok, true, 'a combination warning must not block the save');
+  const warnings = plain(warningsFor((prepared as any).entry, policy));
+  assert.deepEqual(plain(nodeErrorMap([], warnings)), { implement: 'warning' });
+  assert.deepEqual(plain(issueRows([], warnings, input.nodes)), [
+    { level: 'warning', code: 'combo_not_allowed', nodeId: 'implement', where: 'Implement', text: '허용된 모델·effort 조합이 아닙니다(경고)' },
+  ]);
+  assert.equal(warningNotice(warnings, input.nodes), ' — 경고 1건(실행 전에 확인하세요): Implement: 허용된 모델·effort 조합이 아닙니다(경고)');
+  assert.equal(warningNotice({}, input.nodes), '');
+});
+
+test('issue rows fall back to the hub message, name removed nodes, and keep errors before warnings', () => {
+  const { issueRows, warningNotice } = loadHelpers(FLOW_HTML);
+  const nodes = [{ id: 'a', kind: 'chat', label: '' }, { id: '__proto__', kind: 'write', label: 'Proto' }];
+  const rows = plain(issueRows(
+    [{ code: 'new_code', nodeId: 'a', message: 'Something new.' }, { code: 'bad_value', nodeId: 'gone', message: 'x' }, { code: 'constructor', message: 'Hub text.' }],
+    // Parsed like the hub's JSON body, where "__proto__" is an own key.
+    JSON.parse('{"_flow":[{"code":"combo_not_allowed","message":"flow-level"}],"__proto__":[{"code":"combo_not_allowed","message":"z"}]}'),
+    nodes,
+  ));
+  assert.deepEqual(rows.map((r: any) => [r.level, r.nodeId, r.where, r.text]), [
+    ['error', 'a', 'a', 'Something new.'],
+    ['error', null, 'gone (지운 노드)', '값이 허용 범위를 벗어났습니다'],
+    ['error', null, '흐름 전체', 'Hub text.'],
+    ['warning', null, '흐름 전체', '허용된 모델·effort 조합이 아닙니다(경고)'],
+    ['warning', '__proto__', 'Proto', '허용된 모델·effort 조합이 아닙니다(경고)'],
+  ]);
+  assert.deepEqual(plain(issueRows(undefined, undefined, nodes)), []);
+  const many = { a: [1, 2, 3].map(() => ({ code: 'combo_not_allowed', nodeId: 'a', message: 'm' })) };
+  assert.match(warningNotice(many, nodes), /경고 3건.* 외 1건$/);
 });
 
 test('an edit starts from a deep copy that is not dirty and keeps the target id and hash', () => {
