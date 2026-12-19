@@ -343,6 +343,27 @@ test('(i) removing a combination during a pause turns the resume into a permissi
   await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /권한/);
 });
 
+test('preflight allows a Claude implementation only with full access and still refuses a Gemini one', async (t) => {
+  const caps = { ...ALL_CAPS, claude: { readOnly: true, containedWrite: false }, gemini: { readOnly: true, containedWrite: false } };
+  const fx = setup(t, { caps });
+  const resolved = fx.catalog.resolve('sdd');
+  assert.ok(resolved.ok);
+  const withAi = (ai: 'claude' | 'gemini') => {
+    const def = structuredClone(resolved.def);
+    const node = def.nodes.find((n) => n.kind === 'implement')!;
+    node.ai = ai;
+    const combo = COMBOS.find((c) => c.ai === ai)!;
+    node.model = combo.model;
+    node.effort = combo.effort;
+    return def;
+  };
+  const claudeProblems = fx.engine.preflight(withAi('claude'), 'implement').filter((r) => r.includes('(claude)') && r.includes('"implement"'));
+  assert.deepEqual(claudeProblems, []);
+  assert.ok(fx.engine.preflight(withAi('gemini'), 'implement').some((r) => r.includes('(gemini)')));
+  fx.setPolicy({ allowFullAccessImplement: false });
+  assert.ok(fx.engine.preflight(withAi('claude'), 'implement').some((r) => r.includes('(claude)') && r.includes('전체 권한이 꺼져 있음')));
+});
+
 test('(i) a step start rechecks the policy, and preflight reports combinations and capabilities', async (t) => {
   const fx = setup(t, { caps: { ...ALL_CAPS, claude: { readOnly: false, containedWrite: false } } });
   const resolved = fx.catalog.resolve('sdd');

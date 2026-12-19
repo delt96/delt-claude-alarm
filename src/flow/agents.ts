@@ -388,9 +388,9 @@ function claudeArgs(req: AgentRequest, tools: string[]): string[] {
     ...(resume ? ['--resume', resume] : []),
     '--strict-mcp-config',
     '--tools', tools.join(','),
-    // Always explicit: left out, the user's defaultMode (auto on this PC) would approve tool calls by classifier.
+    // An implementation runs with full access like Codex's yolo: the user chose to allow writes outside the worktree. Always explicit: left out, the user's defaultMode (auto on this PC) would approve tool calls by classifier.
     ...(req.writes
-      ? ['--permission-mode', 'acceptEdits', '--permission-prompts', 'none']
+      ? ['--permission-mode', 'bypassPermissions']
       : ['--permission-mode', 'dontAsk', ...req.readDirs.flatMap((dir) => ['--add-dir', dir])]),
     ...(req.outputSchema !== undefined ? ['--json-schema', JSON.stringify(req.outputSchema)] : []),
   ];
@@ -438,6 +438,7 @@ function deniedOf(result: any): AgentResult['denied'] {
 
 async function runClaudeAgent(req: AgentRequest, d: Resolved): Promise<AgentResult> {
   const started = Date.now();
+  if (req.writes && !req.fullAccess) return failed('구현 단계 전체 권한이 꺼져 있음', started);
   const tools = req.writes ? WRITE_TOOLS : READ_TOOLS;
   const { file, shell } = resolveCommand('claude');
   const handles: AgentHandle[] = [];

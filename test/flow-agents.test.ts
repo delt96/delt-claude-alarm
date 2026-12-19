@@ -338,17 +338,23 @@ test('a non-writing Claude call runs in the worktree with the brief on stdin and
   assert.ok(probe.progress.includes('tool Read'));
 });
 
-test('a writing Claude call accepts edits, denies prompts and gets no read folders', async () => {
+test('a writing Claude call runs with bypassPermissions and gets no read folders, and is refused without spawning when full access is off', async () => {
   const { claude, runner } = claudeRunner('ok');
   const r = await runner(request({ ai: 'claude', model: 'opus', effort: 'high', writes: true, readDirs: [docs] })[0]);
   const { args } = claude.calls[0];
   assert.equal(flagValue(args, '--tools'), 'Read,Grep,Glob,Edit,Write,Bash');
-  assert.equal(flagValue(args, '--permission-mode'), 'acceptEdits');
-  assert.equal(flagValue(args, '--permission-prompts'), 'none');
+  assert.equal(flagValue(args, '--permission-mode'), 'bypassPermissions');
+  assert.ok(!args.includes('--permission-prompts'));
   assert.ok(!args.includes('--add-dir'));
   assert.ok(!args.includes('--resume'));
   assert.ok(!args.includes('--json-schema'));
   assert.equal(r.status, 'completed');
+
+  const off = claudeRunner('ok');
+  const refused = await off.runner(request({ ai: 'claude', model: 'opus', effort: 'high', writes: true, fullAccess: false })[0]);
+  assert.equal(off.claude.calls.length, 0);
+  assert.equal(refused.status, 'failed');
+  assert.match(refused.error ?? '', /구현 단계 전체 권한이 꺼져 있음/);
 });
 
 test('the Claude process is reported with its pid, this process as parent and its creation time, and its end is confirmed', async () => {
