@@ -163,6 +163,11 @@ test('block: switching between ul and ol opens a new list', () => {
   assert.equal(md('1. a\n   - b\n   - c\n2. d'), '<ol><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ol>');
 });
 
+test('block: nesting compares with the previous item, not the first one', () => {
+  assert.equal(md('- a\n - b\n  - c'), '<ul><li>a</li><li>b</li><li>c</li></ul>');
+  assert.equal(md('- a\n - b\n   - c'), '<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>');
+});
+
 test('block: list continuation lines and blank lines', () => {
   assert.equal(md('- a\n  more\n- b'), '<ul><li>a<br>more</li><li>b</li></ul>');
   assert.equal(md('- a\n\n- b'), '<ul><li>a</li><li>b</li></ul>');
@@ -170,8 +175,9 @@ test('block: list continuation lines and blank lines', () => {
   assert.equal(md('- <script>x</script>'), '<ul><li>&lt;script&gt;x&lt;/script&gt;</li></ul>');
 });
 
-test('block: only "1." or a bullet interrupts a paragraph', () => {
-  assert.equal(md('회의\n2026. 12. 19. 결정'), '<p>회의<br>2026. 12. 19. 결정</p>');
+test('block: a list right after a paragraph starts a list', () => {
+  assert.equal(md('본문\n3) 첫 항목\n4) 둘째 항목'), '<p>본문</p><ol><li>첫 항목</li><li>둘째 항목</li></ol>');
+  assert.equal(md('본문\n-'), '<p>본문<br>-</p>');
   assert.equal(md('목록\n- a'), '<p>목록</p><ul><li>a</li></ul>');
   assert.equal(md('목록\n1. a'), '<p>목록</p><ol><li>a</li></ol>');
 });
@@ -182,6 +188,8 @@ test('block: tables with empty cells, escaped pipes and a following paragraph', 
     + '<tr><td>1</td><td></td></tr><tr><td></td><td>x | y</td></tr></tbody></table><p>뒤 문단</p>');
   assert.equal(md('a | b\n--- | ---\n| 1 | 2 | 3 |'),
     '<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>');
+  assert.equal(md('| 제목 |\n:---:\n| 값 |'),
+    '<table><thead><tr><th>제목</th></tr></thead><tbody><tr><td>값</td></tr></tbody></table>');
   assert.equal(md('| a |\n|---|\n| 1 |\n\n| 2 |'),
     '<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table><p>| 2 |</p>');
   assert.equal(md('| <script>x</script> |\n|---|\n| [l](https://h/) |'),
@@ -216,7 +224,7 @@ test('block: fences keep their contents raw', () => {
 
 test('block: indented fences are code too', () => {
   assert.equal(md('- item\n  ```\n  # not heading\n    deeper\n  ```\n- next'),
-    '<ul><li>item</li></ul><pre><code># not heading\n  deeper</code></pre><ul><li>next</li></ul>');
+    '<ul><li>item</li></ul><pre><code>  # not heading\n    deeper</code></pre><ul><li>next</li></ul>');
 });
 
 test('block: an unclosed fence runs to the end as escaped code', () => {

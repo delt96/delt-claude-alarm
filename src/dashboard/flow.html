@@ -654,13 +654,12 @@
       const fence = mdFence(content);
       if (fence) {
         flush();
-        const strip = new RegExp('^[ \\t]{0,' + /^[ \t]*/.exec(line)[0].length + '}');
         const body = [];
         let j = i + 1;
         for (; j < lines.length; j++) {
           const close = mdFence(lines[j].trim());
           if (close && close.marker.startsWith(fence.marker) && !close.info) break;
-          body.push(lines[j].replace(strip, ''));
+          body.push(lines[j]);
         }
         out.push(code(body.join('\n')));
         i = j;
@@ -688,7 +687,7 @@
       }
 
       const next = lines[i + 1];
-      if (MD_PIPE.test(content) && next !== undefined && next.includes('|') && MD_TABLE_SEP.test(next.trim())) {
+      if (MD_PIPE.test(content) && next !== undefined && MD_TABLE_SEP.test(next.trim())) {
         flush();
         const head = mdCells(content);
         const rows = [];
@@ -703,8 +702,7 @@
       }
 
       const item = /^([ \t]*)([-*+]|(\d{1,9})[.)])(?:[ \t]+(.*))?$/.exec(line);
-      // Like CommonMark, only "1." or a non-empty bullet may interrupt a paragraph, so "2026. 12. 19." stays text.
-      if (item && (!para.length || (item[4] && (item[3] === undefined || Number(item[3]) === 1)))) {
+      if (item && (!para.length || item[4])) {
         flushPara();
         const indent = mdIndent(item[1]);
         const type = item[3] === undefined ? 'ul' : 'ol';
@@ -726,6 +724,7 @@
             top.indent = indent;
           } else {
             out.push('</li><li>');
+            top.indent = indent;
           }
         }
         out.push(inlineMarkdown((item[4] ?? '').trim()));
