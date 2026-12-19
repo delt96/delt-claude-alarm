@@ -573,6 +573,19 @@
       return /^https?:\/\/./i.test(url) ? keep(url, readableUrl(url)) + tail : match;
     });
   }
+
+  function inlineMarkdown(text) {
+    const kept = [];
+    const keep = (part) => `\uE000${kept.push(part) - 1}\uE001`;
+    // Single restore pass on purpose: a recursive restore would expand code into href attributes.
+    const restore = (html) => html.replace(/\uE000(\d+)\uE001/g, (m, n) => kept[Number(n)] ?? m);
+    let src = String(text ?? '').replace(/[\uE000\uE001]/g, '\uFFFD');
+    src = src.replace(/`([^`]+)`/g, (_m, body) => keep(`<code>${esc(body)}</code>`));
+    src = linkify(src, (href, label) => keep(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${restore(esc(label))}</a>`));
+    let html = esc(src);
+    html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    return restore(html);
+  }
   // --- end flow helpers ---
 
   const $ = (sel) => document.querySelector(sel);
