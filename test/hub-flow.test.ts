@@ -558,3 +558,154 @@ test('an authenticated request to the same machine on its bound interface can sh
   assert.equal((await request(AUTH)).status, 200);
   await until(() => shutdown, Boolean);
 });
+
+const DEFS = '/api/flows/definitions';
+const SDD = PRESETS.find((preset) => preset.id === 'sdd')!;
+const editable = () => ({ nodes: structuredClone(SDD.nodes), edges: structuredClone(SDD.edges) });
+
+async function readDefs() {
+  const res = await get(DEFS);
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+async function saveDef(url: string, body: object, status: number) {
+  const res = await post(url, body);
+  assert.equal(res.status, status, await res.clone().text());
+  return res.json();
+}
+
+test('definition routes create, overwrite and delete user flows with the file hash', async (t) => {
+  const fx = fixture(t);
+  await fx.start({ ...fx.flow, allowFullAccessImplement: false });
+  const file = path.join(fx.dir, 'definitions.json');
+  const empty = await readDefs();
+  assert.deepEqual({ ...empty, presets: empty.presets.map((p: { id: string }) => p.id) },
+    { hash: 'none', presets: PRESETS.map(({ id }) => id), defs: [], problems: [], allowFullAccess: false });
+  assert.deepEqual(empty.presets, JSON.parse(JSON.stringify(PRESETS)));
+
+  const created = await saveDef(DEFS, { name: '내 SDD', ...editable(), baseHash: empty.hash }, 201);
+  assert.match(created.id, /^flow-[a-z0-9]{8}$/);
+  assert.deepEqual(created.warnings, {});
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(saved, [{ id: created.id, name: '내 SDD', ...editable() }]);
+  assert.equal(JSON.stringify(saved).includes(COMBOS[0].model), false, 'policy defaults are not stored');
+  const listed = await readDefs();
+  assert.equal(listed.hash, created.hash);
+  assert.deepEqual(listed.defs, saved);
+  assert.ok((await (await get(META)).json()).flows.some((f: { id: string }) => f.id === created.id));
+
+  const changed = editable();
+  changed.nodes[0].label = '설계';
+  const url = `${DEFS}/${created.id}`;
+  const updated = await saveDef(url, { name: '고친 SDD', ...changed, baseHash: created.hash }, 200);
+  assert.equal(updated.id, created.id);
+  assert.notEqual(updated.hash, created.hash);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), [{ id: created.id, name: '고친 SDD', ...changed }]);
+
+  const before = fs.readFileSync(file);
+  const stale = await saveDef(url, { name: '옛 해시', ...editable(), baseHash: created.hash }, 409);
+  assert.ok(stale.error);
+  assert.equal((await saveDef(`${url}/delete`, { baseHash: created.hash }, 409)).error, stale.error);
+  for (const preset of ['sdd', 'SDD']) {
+    await saveDef(`${DEFS}/${preset}`, { name: 'x', ...editable(), baseHash: updated.hash }, 403);
+    await saveDef(`${DEFS}/${preset}/delete`, { baseHash: updated.hash }, 403);
+  }
+  await saveDef(`${DEFS}/missing`, { name: 'x', ...editable(), baseHash: updated.hash }, 404);
+  await saveDef(`${DEFS}/missing/delete`, { baseHash: updated.hash }, 404);
+  assert.deepEqual(fs.readFileSync(file), before);
+
+  const deleted = await saveDef(`${url}/delete`, { baseHash: updated.hash }, 200);
+  assert.deepEqual(Object.keys(deleted), ['hash']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), []);
+  assert.deepEqual((await readDefs()).defs, []);
+  assert.equal((await readDefs()).hash, deleted.hash);
+});
+
+test('definition routes reject bad ids and bodies with plain 400s and invalid graphs with structured 400s', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+  const file = path.join(fx.dir, 'definitions.json');
+  const { hash } = await readDefs();
+  const body = { name: '새 흐름', ...editable(), baseHash: hash };
+  for (const [url, sent] of [
+    [`${DEFS}/bad.id`, body], [`${DEFS}/bad.id/delete`, { baseHash: hash }],
+    [DEFS, { ...body, name: ' ' }], [DEFS, { ...body, name: 1 }], [DEFS, { ...body, baseHash: 1 }],
+    [DEFS, { ...body, id: 'chosen' }], [DEFS, { ...body, preset: true }],
+  ] as const) {
+    const res = await post(url, sent);
+    assert.equal(res.status, 400, `${url} ${JSON.stringify(sent)}`);
+    const reply = await res.json();
+    assert.equal(typeof reply.error, 'string');
+    assert.equal(reply.errors, undefined);
+  }
+  const extraDelete = await post(`${DEFS}/x/delete`, { baseHash: hash, name: 'x' });
+  assert.equal(extraDelete.status, 400);
+  for (const url of [`${DEFS}/`, `${DEFS}/a/b`, `${DEFS}/a/delete/x`]) assert.equal((await post(url, body)).status, 404, url);
+
+  const noReject = editable();
+  noReject.edges = noReject.edges.filter((edge) => !(edge.from === 'final-review' && edge.kind === 'reject'));
+  const missing = await saveDef(DEFS, { ...body, ...noReject }, 400);
+  assert.equal(missing.error, '정의가 올바르지 않음');
+  assert.ok(missing.errors.some((e: { code: string; nodeId?: string }) => e.code === 'missing_field' && e.nodeId === 'final-review'),
+    JSON.stringify(missing.errors));
+
+  const cycle = editable();
+  cycle.edges.push({ from: 'report', to: 'chat', kind: 'next' });
+  const looped = await saveDef(DEFS, { ...body, ...cycle }, 400);
+  assert.ok(looped.errors.some((e: { code: string }) => e.code === 'cycle'), JSON.stringify(looped.errors));
+
+  const unknownKey = editable();
+  Object.assign(unknownKey.nodes[0], { extra: true });
+  const shape = await saveDef(DEFS, { ...body, ...unknownKey }, 400);
+  assert.deepEqual(shape.errors.map((e: { code: string; nodeId?: string }) => [e.code, e.nodeId]), [['bad_value', 'chat']]);
+
+  assert.equal(fs.existsSync(file), false, 'nothing is written for a rejected save');
+
+  const offCombo = editable();
+  offCombo.nodes[0].model = 'not-allowed';
+  const warned = await saveDef(DEFS, { ...body, ...offCombo }, 201);
+  assert.ok(warned.warnings.chat?.length, JSON.stringify(warned.warnings));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].model, 'not-allowed');
+});
+
+test('definition routes keep broken entries and refuse a file that is not a JSON array', async (t) => {
+  const fx = fixture(t);
+  const file = path.join(fx.dir, 'definitions.json');
+  const broken = '{ "id": "broken", "name": 1 }';
+  fs.writeFileSync(file, `[\n  ${broken},\n  ${JSON.stringify({ id: 'mine', name: '내 흐름', ...editable() })}\n]\n`);
+  await fx.start();
+  const listed = await readDefs();
+  assert.deepEqual(listed.defs.map((d: { id: string }) => d.id), ['mine']);
+  assert.deepEqual(listed.problems, ['Definition "broken" has invalid fields.']);
+
+  const updated = await saveDef(`${DEFS}/mine`, { name: '고침', ...editable(), baseHash: listed.hash }, 200);
+  assert.ok(fs.readFileSync(file, 'utf8').includes(broken));
+  await saveDef(`${DEFS}/mine/delete`, { baseHash: updated.hash }, 200);
+  assert.ok(fs.readFileSync(file, 'utf8').includes(broken));
+  await saveDef(`${DEFS}/broken`, { name: 'x', ...editable(), baseHash: (await readDefs()).hash }, 404);
+
+  const bytes = Buffer.from('{"not": "an array"}');
+  fs.writeFileSync(file, bytes);
+  const notArray = await readDefs();
+  assert.deepEqual([notArray.defs, notArray.problems], [[], ['Definitions file must contain a JSON array.']]);
+  const refused = await saveDef(DEFS, { name: 'x', ...editable(), baseHash: notArray.hash }, 409);
+  assert.match(refused.error, /올바른 JSON 배열이 아님/);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
+test('definition writes stay open while recovery gates run writes', async (t) => {
+  const fx = fixture(t);
+  seedInterrupted(fx.dir);
+  const recover = deferred<'ended'>();
+  try {
+    await fx.start(fx.flow, { termination: { ...TERMINATION, confirmEnded: async () => recover.promise } });
+    assert.equal((await post(RUNS, INPUT)).status, 409);
+    const created = await saveDef(DEFS, { name: '복구 중', ...editable(), baseHash: (await readDefs()).hash }, 201);
+    const updated = await saveDef(`${DEFS}/${created.id}`, { name: '복구 중 고침', ...editable(), baseHash: created.hash }, 200);
+    await saveDef(`${DEFS}/${created.id}/delete`, { baseHash: updated.hash }, 200);
+    assert.equal((await post(RUNS, INPUT)).status, 409, 'runs are still gated');
+  } finally {
+    recover.resolve('ended');
+  }
+});

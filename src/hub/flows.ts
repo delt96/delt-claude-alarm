@@ -3,10 +3,12 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
 import { FlowCatalog } from '../flow/catalog.js';
+import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition } from '../flow/def-store.js';
 import { mainPath } from '../flow/definition.js';
 import { FlowEngine, type FlowEngineDeps } from '../flow/engine.js';
 import { FlowError } from '../flow/errors.js';
 import { writeContainedDoc } from '../flow/paths.js';
+import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
 import { RunStore } from '../flow/run-store.js';
 import { isBlank } from '../flow/text.js';
@@ -32,6 +34,9 @@ const START_KINDS = ['chat', 'write', 'implement'] as const;
 const DECISION_ACTIONS = ['approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release'] as const;
 const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
+const DEFINITIONS = '/api/flows/definitions';
+const DEFINITION_ROUTE = /^\/api\/flows\/definitions\/([^/]+?)(\/delete)?$/;
+const SAVE_FIELDS = ['name', 'nodes', 'edges', 'baseHash'] as const;
 
 const bad = (error: string) => new FlowError('bad_request', error);
 const notFound = () => new FlowError('not_found', 'Not found');
@@ -82,6 +87,11 @@ function oneOf<T extends string>(value: unknown, choices: readonly T[], field: s
   return choice;
 }
 
+function text(value: unknown, field: string): string {
+  if (typeof value !== 'string') throw bad(`${field} 값이 문자열이 아님`);
+  return value;
+}
+
 function integer(value: unknown, field: string, minimum: number): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum) {
     throw bad(`${field} 값이 올바르지 않음`);
@@ -117,6 +127,7 @@ export class FlowManager {
   private readonly store: RunStore;
   private readonly catalog: FlowCatalog;
   private readonly engine: FlowEngine;
+  private readonly defFile: string;
   private readonly pending = new Map<string, { run: FlowRun; timer: ReturnType<typeof setTimeout> }>();
   private policy: FlowPolicy;
   private policyMtime?: number;
@@ -132,7 +143,8 @@ export class FlowManager {
     this.policy = new FlowPolicy(config);
     this.store = new RunStore(path.join(dir, 'runs'));
     const policy = () => this.readPolicy();
-    this.catalog = new FlowCatalog({ file: path.join(dir, 'definitions.json'), policy });
+    this.defFile = path.join(dir, 'definitions.json');
+    this.catalog = new FlowCatalog({ file: this.defFile, policy });
     this.engine = new FlowEngine({
       store: this.store, policy, catalog: this.catalog,
       agent: options.agent ?? makeAgentRunner(),
@@ -174,6 +186,11 @@ export class FlowManager {
         return;
       }
       if (req.method !== 'POST') throw notFound();
+      // Saving a definition does not touch runs (each run keeps its own copy), so it stays open during recovery and stop.
+      if (pathname === DEFINITIONS || pathname.startsWith(`${DEFINITIONS}/`)) {
+        await this.handleDefinitionWrite(req, res, pathname);
+        return;
+      }
       this.requireWritable();
       if (pathname === '/api/flows/runs') {
         const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = await readFlowBody(req,
@@ -239,7 +256,34 @@ export class FlowManager {
     }
   }
 
+  private async handleDefinitionWrite(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+    const match = pathname === DEFINITIONS ? null : DEFINITION_ROUTE.exec(pathname);
+    if (pathname !== DEFINITIONS && !match) throw notFound();
+    const defId = match ? id(match[1], 'flow') : undefined;
+    try {
+      if (defId !== undefined && match?.[2]) {
+        const { baseHash } = await readFlowBody(req, ['baseHash']);
+        const { hash } = deleteDefinition(this.defFile, defId, text(baseHash, 'baseHash'));
+        json(res, 200, { hash });
+        return;
+      }
+      const { name, nodes, edges, baseHash } = await readFlowBody(req, SAVE_FIELDS);
+      const saved = saveDefinition(this.defFile, {
+        id: defId, name: nonblank(name, 'name'), nodes, edges, baseHash: text(baseHash, 'baseHash'),
+      }, { policy: this.readPolicy() });
+      json(res, defId === undefined ? 201 : 200, saved);
+    } catch (err) {
+      if (!(err instanceof InvalidDefinitionError)) throw err;
+      json(res, 400, { error: '정의가 올바르지 않음', errors: err.errors });
+    }
+  }
+
   private handleRead(res: ServerResponse, pathname: string): void {
+    if (pathname === DEFINITIONS) {
+      const { hash, defs, problems } = readEditable(this.defFile);
+      json(res, 200, { hash, presets: PRESETS, defs, problems, allowFullAccess: this.readPolicy().allowFullAccess() });
+      return;
+    }
     if (pathname === '/api/flows/meta') {
       const policy = this.readPolicy();
       const empty = policy.isEmpty();

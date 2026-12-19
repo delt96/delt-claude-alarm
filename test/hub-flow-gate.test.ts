@@ -223,3 +223,30 @@ test('the hub remembers for each dashboard socket whether it is local and authen
   await settle();
   assert.deepEqual(info(), []);
 });
+
+function post(port: number, rawPath: string, headers: Record<string, string> = AUTH): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: rawPath, method: 'POST', agent: false,
+      headers: { ...headers, 'Content-Type': 'application/json' } }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ name: 'x', nodes: [], edges: [], baseHash: 'none' }));
+  });
+}
+
+test('the definition editor API needs a token and a local request on a flow-enabled hub', async () => {
+  const writes = ['/api/flows/definitions', '/api/flows/definitions/flow-abc', '/api/flows/definitions/flow-abc/delete'];
+  for (const port of [OFF, ON, REMOTE]) {
+    assert.equal((await get(port, '/api/flows/definitions', {})).status, 401, `${port} GET`);
+    for (const p of writes) assert.equal((await post(port, p, {})).status, 401, `${port} ${p}`);
+  }
+  for (const port of [OFF, REMOTE]) {
+    assert.equal((await get(port, '/api/flows/definitions')).status, 404, `${port} GET`);
+    for (const p of writes) assert.equal((await post(port, p)).status, 404, `${port} ${p}`);
+  }
+  assert.equal((await get(ON, '/api/flows/definitions')).status, 200);
+});

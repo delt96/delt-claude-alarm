@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { checkRunnable, checkStoredEntry, isStoredEdge, isStoredNode } from './catalog.js';
+import { acceptEntries, checkRunnable, checkStoredEntry, isStoredEdge, isStoredNode } from './catalog.js';
 import { validateDefinition, type DefinitionError } from './definition.js';
 import { FlowError } from './errors.js';
 import type { FlowPolicy } from './policy.js';
@@ -51,6 +51,17 @@ const UNREADABLE_PREFIX = 'unreadable:';
 export function readRaw(file: string): RawDefinitions {
   const { text: _text, ...raw } = readRawText(file);
   return raw;
+}
+
+export type EditableDefinitions = { hash: string; defs: unknown[]; problems: string[] };
+
+// `defs` are the untouched file entries (no policy defaults filled in) for the ids loadDefinitions accepts,
+// so the editor saves back only what the user wrote.
+export function readEditable(file: string): EditableDefinitions {
+  const { hash, entries, problem } = readRaw(file);
+  if (entries === null) return { hash, defs: [], problems: problem === undefined ? [] : [problem] };
+  const { indexes, errors } = acceptEntries(entries);
+  return { hash, defs: indexes.map((index) => entries[index]), problems: errors };
 }
 
 type KeyTree = { readonly [key: string]: KeyTree | null };

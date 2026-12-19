@@ -64,8 +64,14 @@ export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors:
   }
   const entries = parseJsonText(text);
   if (!Array.isArray(entries)) return { defs: [], errors: ['Definitions file must contain a JSON array.'] };
+  const { defs, errors } = acceptEntries(entries);
+  return { defs, errors };
+}
 
+// The editor lists the raw entries at `indexes`, so it must accept exactly what loadDefinitions accepts.
+export function acceptEntries(entries: unknown[]): { defs: FlowDefinition[]; indexes: number[]; errors: string[] } {
   const defs: FlowDefinition[] = [];
+  const indexes: number[] = [];
   const errors: string[] = [];
   const ids = new Set<string>();
   for (const [index, entry] of entries.entries()) {
@@ -80,8 +86,9 @@ export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors:
     }
     ids.add(checked.def.id);
     defs.push(checked.def);
+    indexes.push(index);
   }
-  return { defs, errors };
+  return { defs, indexes, errors };
 }
 
 function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy: FlowPolicy): void {
