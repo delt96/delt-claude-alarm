@@ -516,3 +516,16 @@ test('error nodes are marked red over warnings, and flow-level warnings mark no 
   assert.equal(proto.constructor, 'warning');
   assert.deepEqual(plain(nodeErrorMap(undefined, undefined)), {});
 });
+
+test('a node whose id is _flow still gets its warning, while flow-level warnings in the same bucket mark nothing', () => {
+  const { nodeErrorMap } = loadHelpers(FLOW_HTML);
+  const map = plain(nodeErrorMap([], {
+    _flow: [
+      { code: 'combo_not_allowed', nodeId: '_flow', message: 'combination is not allowed' },
+      { code: 'no_end', message: 'flow-level' },
+    ],
+  }));
+  assert.deepEqual(map, { _flow: 'warning' });
+  assert.deepEqual(plain(nodeErrorMap([], { _flow: [{ code: 'no_end', message: 'flow-level' }] })), {});
+  assert.deepEqual(plain(nodeErrorMap([{ code: 'bad_value', nodeId: '_flow', message: 'x' }], { _flow: [{ code: 'combo_not_allowed', nodeId: '_flow', message: 'z' }] })), { _flow: 'error' });
+});

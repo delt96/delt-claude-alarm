@@ -625,10 +625,14 @@
   }
 
   // Node ids such as "__proto__" are valid, so the map has no prototype.
+  // The hub files issues without a node under "_flow", which is also a valid node id, so read each issue's nodeId.
   function nodeErrorMap(errors, warnings) {
     const map = Object.create(null);
-    for (const [nodeId, list] of Object.entries(warnings || {})) {
-      if (nodeId !== '_flow' && Array.isArray(list) && list.length > 0) map[nodeId] = 'warning';
+    for (const [key, list] of Object.entries(warnings || {})) {
+      for (const w of Array.isArray(list) ? list : []) {
+        const nodeId = w && typeof w.nodeId === 'string' ? w.nodeId : key !== '_flow' ? key : null;
+        if (nodeId !== null) map[nodeId] = 'warning';
+      }
     }
     for (const e of errors || []) {
       if (e && typeof e.nodeId === 'string') map[e.nodeId] = 'error';
