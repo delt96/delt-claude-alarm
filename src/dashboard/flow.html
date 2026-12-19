@@ -82,6 +82,7 @@
   .chat { display: flex; flex-direction: column; border-right: 1px solid var(--border); padding: 0; }
   .chat h2 { padding: 10px 12px 0; }
   .chat-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .chat-list[hidden] { display: none; }
   .msg { max-width: 92%; padding: 6px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; }
   .msg.user { align-self: flex-end; background: var(--surface-2); }
   .msg .who { display: block; margin-bottom: 2px; font-size: 11px; color: var(--text-dim); }
@@ -98,14 +99,24 @@
   .legend i.reject { border-top: 2px dashed var(--red-text); }
   .graph-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-dim); }
   .graph-empty[hidden] { display: none; }
+  .graph-tools { position: absolute; right: 10px; top: 8px; z-index: 5; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+  .graph-tools[hidden] { display: none; }
+  .palette { display: flex; flex-direction: column; gap: 6px; padding: 4px 12px; }
+  .palette[hidden] { display: none; }
+  .palette button { text-align: left; }
+  .palette .note { font-size: 12px; color: var(--text-dim); }
 
   .drawflow .drawflow-node { width: 196px; min-height: 0; padding: 8px 10px; border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px; background: var(--surface); color: var(--text); box-shadow: none; cursor: pointer; }
   .drawflow .drawflow-node:hover { box-shadow: 0 0 0 1px var(--accent); }
   .drawflow .drawflow-node.sel { box-shadow: 0 0 0 2px var(--accent); }
+  .drawflow .drawflow-node.selected { background: var(--surface); }
   .drawflow .drawflow-node .input, .drawflow .drawflow-node .output { width: 10px; height: 10px; border: 1px solid var(--text-dim); background: var(--surface); pointer-events: none; }
   .drawflow .drawflow-node .input { left: -16px; }
   .drawflow .drawflow-node .output { right: -16px; }
   .drawflow .drawflow-node .output_2 { border-color: var(--red-text); }
+  #drawflow.editing .drawflow-node .input, #drawflow.editing .drawflow-node .output { pointer-events: auto; cursor: crosshair; }
+  #drawflow.editing .drawflow-node .output:hover, #drawflow.editing .drawflow-node .input:hover { background: var(--accent); }
+  #drawflow.editing .connection .main-path.selected { stroke: var(--accent); opacity: 1; }
   .node-title { font-size: 14px; font-weight: 600; }
   .node-line { margin-top: 2px; font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .node-status { margin-top: 4px; font-size: 12px; font-weight: 600; }
@@ -199,6 +210,7 @@
     <section class="panel chat" aria-label="대화">
       <h2 id="chatTitle">대화</h2>
       <div class="chat-list" id="chatList"></div>
+      <div class="palette" id="palette" hidden></div>
       <div class="composer" id="composer" hidden>
         <textarea id="chatInput" placeholder="메시지 입력" aria-label="메시지"></textarea>
         <div class="row">
@@ -211,6 +223,7 @@
     <section class="graph" aria-label="흐름 도식">
       <div id="drawflow"></div>
       <div class="graph-empty" id="graphEmpty">흐름을 고르면 도식이 보입니다</div>
+      <div class="graph-tools" id="graphTools" hidden></div>
       <div class="legend"><span><i></i>다음</span><span><i class="pass"></i>통과</span><span><i class="reject"></i>반려(되돌림)</span><span>끌어서 이동 · Ctrl+휠 확대</span></div>
     </section>
     <aside class="panel side" id="side" aria-label="선택한 단계"></aside>
@@ -626,6 +639,49 @@
     return 1;
   }
 
+  // Drawflow places a node at its stored x/y plus this offset; node moves are read back through the same offset.
+  const DRAW_OFFSET = { x: 30, y: 40 };
+  const NODE_GAP_X = 240;
+
+  // Drawflow reports numbered nodes and output_1/output_2; the flow's lines use node ids and next/reject.
+  function edgeFromConnection(drawIds, conn) {
+    if (!drawIds || !conn) return null;
+    const from = drawIds.get('node-' + conn.output_id);
+    const to = drawIds.get('node-' + conn.input_id);
+    const kind = conn.output_class === 'output_1' ? 'next' : conn.output_class === 'output_2' ? 'reject' : null;
+    if (from === undefined || to === undefined || !kind || conn.input_class !== 'input_1') return null;
+    return { from, to, kind };
+  }
+
+  function connectionOf(drawIds, edge) {
+    let out;
+    let inp;
+    for (const [key, id] of drawIds || []) {
+      if (id === edge.from) out = key.slice('node-'.length);
+      if (id === edge.to) inp = key.slice('node-'.length);
+    }
+    if (out === undefined || inp === undefined) return null;
+    return { output_id: out, input_id: inp, output_class: edge.kind === 'reject' ? 'output_2' : 'output_1', input_class: 'input_1' };
+  }
+
+  // A line the definition already has keeps its port even on a kind that should not have one, so it stays removable.
+  function drawOutputs(node, edges) {
+    const outs = (edges || []).filter((e) => e.from === node.id);
+    const needed = outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0;
+    return Math.max(outputsFor(node.kind), needed);
+  }
+
+  function canvasSpot(nodes) {
+    const list = (nodes || []).filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y));
+    if (!list.length) return { x: 0, y: 0 };
+    const right = list.reduce((a, b) => (b.x > a.x ? b : a));
+    return { x: right.x + NODE_GAP_X, y: right.y };
+  }
+
+  function nodePosition(posX, posY) {
+    return { x: Math.round(posX - DRAW_OFFSET.x), y: Math.round(posY - DRAW_OFFSET.y) };
+  }
+
   // Key order is not stable after form edits, so compare with sorted keys.
   function stableJson(value) {
     if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
@@ -724,6 +780,8 @@
   let socket = null;
   let editor = null;
   let drawIds = new Map();
+  // True while the page itself draws or removes lines, so Drawflow's events for those are not taken as user edits.
+  let canvasQuiet = false;
 
   function initTheme() {
     document.documentElement.setAttribute('data-theme', localStorage.getItem('claude-alarm-theme') || 'dark');
@@ -1309,6 +1367,19 @@
     const run = currentRun();
     const list = $('#chatList');
     const composer = $('#composer');
+    const palette = $('#palette');
+    list.hidden = !!state.edit;
+    palette.hidden = !state.edit;
+    if (state.edit) {
+      $('#chatTitle').textContent = '노드 추가';
+      composer.hidden = true;
+      if (!palette.childElementCount) {
+        palette.innerHTML = Object.keys(KIND_NAMES).map((kind) => '<button type="button" data-add-kind="' + esc(kind) + '">' + esc(KIND_NAMES[kind]) + '</button>').join('')
+          + '<div class="note">누르면 도식 오른쪽 끝에 놓입니다. 오른쪽 단자에서 다른 노드의 왼쪽 단자로 끌어 선을 잇습니다. 리뷰·사람 확인의 아래(빨간) 단자는 반려 선입니다. 선이나 노드를 고르고 Delete로 지웁니다.</div>';
+        palette.querySelectorAll('[data-add-kind]').forEach((b) => { b.onclick = () => addEditNode(b.dataset.addKind); });
+      }
+      return;
+    }
     if (!run || !run.steps) {
       $('#chatTitle').textContent = '대화';
       list.innerHTML = '<div class="dim">위에서 흐름을 골라 실행하거나, 아래 목록에서 실행을 고르세요.</div>';
@@ -1347,6 +1418,10 @@
       return ' M ' + sx + ' ' + sy + ' C ' + (sx + 60) + ' ' + (sy + drop) + ' ' + (ex - 60) + ' ' + (ey + drop) + ' ' + ex + ' ' + ey;
     };
     editor.start();
+    editor.on('connectionCreated', onConnectionCreated);
+    editor.on('connectionRemoved', onConnectionRemoved);
+    editor.on('nodeRemoved', onNodeRemoved);
+    editor.on('nodeMoved', onNodeMoved);
     $('#drawflow').addEventListener('click', (e) => {
       const el = e.target.closest('.drawflow-node');
       if (!el || !drawIds.has(el.id)) return;
@@ -1388,60 +1463,207 @@
     $('#graphEmpty').hidden = !!src;
     const ed = ensureEditor();
     if (!ed) return;
-    if (!src) { ed.clear(); state.graphKey = ''; return; }
+    ed.editor_mode = state.edit ? 'edit' : 'view';
+    $('#drawflow').classList.toggle('editing', !!state.edit);
+    if (!src) { ed.clear(); state.graphKey = ''; drawIds = new Map(); renderGraphTools(); return; }
     if (!shouldRedraw(!!state.edit, src.key, state.graphKey)) { markSelected(); return; }
     if ($('#drawflow').clientWidth === 0) return;
     const focus = src.key.split(':').slice(0, 2).join(':') + ':' + (src.run ? src.run.current : '');
     const refit = focus !== state.graphFocus;
     state.graphFocus = focus;
     state.graphKey = src.key;
-    ed.clear();
-    drawIds = new Map();
-    const order = mainPathOf(src.def);
-    const byStep = new Map();
-    const index = (id) => (order.includes(id) ? order.indexOf(id) : src.def.nodes.findIndex((n) => n.id === id));
-    for (const n of src.def.nodes) {
-      const outs = src.def.edges.filter((e) => e.from === n.id);
-      const outputs = outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0;
-      const step = src.run ? src.run.steps[n.id] : null;
-      const status = step ? (step.pause ? (step.pause.kind === 'limit_wait' ? 'limit_wait' : step.pause.kind === 'failure' ? 'failed' : step.pause.kind === 'recovery' ? 'aborted' : 'awaiting') : step.status) : 'pending';
-      const id = ed.addNode(n.id, 1, outputs, n.x + 30, n.y + 40, 'st-' + status, {}, nodeHtml(n, index(n.id), step));
-      byStep.set(n.id, id);
-      drawIds.set('node-' + id, n.id);
-    }
-    for (const e of edgeStates(src.def, src.run)) {
-      const from = byStep.get(e.from);
-      const to = byStep.get(e.to);
-      if (from === undefined || to === undefined) continue;
-      const out = e.kind === 'reject' ? 'output_2' : 'output_1';
-      ed.addConnection(from, to, out, 'input_1');
-      const svg = $('#drawflow').querySelector('.connection.node_in_node-' + to + '.node_out_node-' + from + '.' + out);
-      if (!svg) continue;
-      const fromNode = nodeOf(src.def, e.from);
-      const pass = e.kind === 'next' && fromNode && (fromNode.kind === 'review' || fromNode.kind === 'approve');
-      svg.classList.add(e.kind === 'reject' ? 'edge-reject' : pass ? 'edge-pass' : 'edge-next', 'edge-' + e.state);
-      if (e.kind === 'reject' || pass) labelEdge(svg, e.kind === 'reject' ? '반려 → ' + (nodeOf(src.def, e.to) || {}).label : '통과');
+    // Drawflow keeps the selected node and line across clear(); a Delete on that stale element would throw.
+    ed.node_selected = null;
+    ed.connection_selected = null;
+    canvasQuiet = true;
+    try {
+      ed.clear();
+      drawIds = new Map();
+      const order = mainPathOf(src.def);
+      const byStep = new Map();
+      const index = (id) => (order.includes(id) ? order.indexOf(id) : src.def.nodes.findIndex((n) => n.id === id));
+      for (const n of src.def.nodes) {
+        const outs = src.def.edges.filter((e) => e.from === n.id);
+        const outputs = src.edit ? drawOutputs(n, src.def.edges) : outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0;
+        const step = src.run ? src.run.steps[n.id] : null;
+        const status = step ? (step.pause ? (step.pause.kind === 'limit_wait' ? 'limit_wait' : step.pause.kind === 'failure' ? 'failed' : step.pause.kind === 'recovery' ? 'aborted' : 'awaiting') : step.status) : 'pending';
+        byStep.set(n.id, drawNode(ed, n, index(n.id), step, status, outputs));
+      }
+      for (const e of edgeStates(src.def, src.run)) {
+        const from = byStep.get(e.from);
+        const to = byStep.get(e.to);
+        if (from === undefined || to === undefined) continue;
+        const conn = { output_id: from, input_id: to, output_class: e.kind === 'reject' ? 'output_2' : 'output_1', input_class: 'input_1' };
+        ed.addConnection(from, to, conn.output_class, conn.input_class);
+        styleEdge(src.def, e, conn);
+      }
+    } finally {
+      canvasQuiet = false;
     }
     markSelected();
     if (refit) fitGraph();
   }
 
+  function drawNode(ed, n, index, step, status, outputs) {
+    const id = ed.addNode(n.id, 1, outputs, n.x + DRAW_OFFSET.x, n.y + DRAW_OFFSET.y, 'st-' + status, {}, nodeHtml(n, index, step));
+    drawIds.set('node-' + id, n.id);
+    return id;
+  }
+
+  function styleEdge(def, e, conn) {
+    const svg = $('#drawflow').querySelector('.connection.node_in_node-' + conn.input_id + '.node_out_node-' + conn.output_id + '.' + conn.output_class);
+    if (!svg) return;
+    const fromNode = nodeOf(def, e.from);
+    const pass = e.kind === 'next' && fromNode && (fromNode.kind === 'review' || fromNode.kind === 'approve');
+    svg.classList.add(e.kind === 'reject' ? 'edge-reject' : pass ? 'edge-pass' : 'edge-next', 'edge-' + (e.state || 'idle'));
+    if (e.kind === 'reject' || pass) labelEdge(svg, e.kind === 'reject' ? '반려 → ' + (nodeOf(def, e.to) || {}).label : '통과');
+  }
+
   function labelEdge(svg, text) {
-    const path = svg.querySelector('.main-path');
-    if (!path || !path.getTotalLength) return;
-    const len = path.getTotalLength();
-    const p = path.getPointAtLength(len / 2);
     const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
     t.setAttribute('class', 'edge-label');
-    t.setAttribute('x', String(p.x));
-    t.setAttribute('y', String(p.y - 8));
     t.textContent = text;
     svg.appendChild(t);
+    placeLabel(t);
+  }
+
+  function placeLabel(t) {
+    const path = t.parentNode && t.parentNode.querySelector('.main-path');
+    if (!path || !path.getTotalLength) return;
+    const p = path.getPointAtLength(path.getTotalLength() / 2);
+    t.setAttribute('x', String(p.x));
+    t.setAttribute('y', String(p.y - 8));
+  }
+
+  // --- canvas editing ---
+  function editCanvasLive() {
+    return !!state.edit && !canvasQuiet && state.graphKey === 'edit:' + state.editSeq;
+  }
+
+  function removeCanvasConnection(conn) {
+    const was = canvasQuiet;
+    canvasQuiet = true;
+    try {
+      editor.removeSingleConnection(conn.output_id, conn.input_id, conn.output_class, conn.input_class);
+    } finally {
+      canvasQuiet = was;
+    }
+    dropStaleSelection();
+  }
+
+  // Drawflow keeps pointing at a removed node or line; the next Delete key would then throw inside Drawflow.
+  function dropStaleSelection() {
+    if (editor.node_selected && !editor.node_selected.isConnected) editor.node_selected = null;
+    if (editor.connection_selected && !editor.connection_selected.isConnected) editor.connection_selected = null;
+  }
+
+  function sameEdge(a, b) {
+    return a.from === b.from && a.to === b.to && a.kind === b.kind;
+  }
+
+  function editChanged(side) {
+    renderEditBar();
+    markSelected();
+    if (side) renderSide(true);
+  }
+
+  function onConnectionCreated(conn) {
+    if (!editCanvasLive()) return;
+    const edit = state.edit;
+    const edge = edgeFromConnection(drawIds, conn);
+    if (!edge) { removeCanvasConnection(conn); return; }
+    const result = connectEdge(edit.edges, edge.from, edge.to, edge.kind);
+    edit.edges = result.edges;
+    for (const old of result.removed) {
+      const c = connectionOf(drawIds, old);
+      if (c) removeCanvasConnection(c);
+    }
+    if (!edit.edges.some((e) => sameEdge(e, edge))) removeCanvasConnection(conn);
+    else styleEdge({ nodes: edit.nodes }, edge, conn);
+    editChanged(true);
+  }
+
+  function onConnectionRemoved(conn) {
+    if (!editCanvasLive()) return;
+    const edit = state.edit;
+    const edge = edgeFromConnection(drawIds, conn);
+    if (!edge) return;
+    const left = edit.edges.filter((e) => !sameEdge(e, edge));
+    if (left.length === edit.edges.length) return;
+    edit.edges = left;
+    editChanged(true);
+  }
+
+  // Drawflow drops the node's lines first (each fires connectionRemoved), then fires this.
+  function onNodeRemoved(drawId) {
+    if (!editCanvasLive()) return;
+    const edit = state.edit;
+    const key = 'node-' + drawId;
+    const nodeId = drawIds.get(key);
+    dropStaleSelection();
+    if (nodeId === undefined) return;
+    drawIds.delete(key);
+    edit.nodes = edit.nodes.filter((n) => n.id !== nodeId);
+    edit.edges = removeNodeEdges(edit.edges, nodeId);
+    if (state.selectedNode === nodeId) state.selectedNode = null;
+    editChanged(true);
+  }
+
+  function onNodeMoved(drawId) {
+    if (!editCanvasLive()) return;
+    const nodeId = drawIds.get('node-' + drawId);
+    const node = state.edit.nodes.find((n) => n.id === nodeId);
+    const data = editor.getNodeFromId(drawId);
+    if (!node || !data) return;
+    Object.assign(node, nodePosition(data.pos_x, data.pos_y));
+    $('#drawflow').querySelectorAll('.edge-label').forEach(placeLabel);
+    editChanged(false);
+  }
+
+  function addEditNode(kind) {
+    const edit = state.edit;
+    if (!edit) return;
+    const spot = canvasSpot(edit.nodes);
+    const node = newNode(kind, edit.nodes, state.meta && state.meta.combos, spot.x);
+    node.y = spot.y;
+    edit.nodes = [...edit.nodes, node];
+    state.selectedNode = node.id;
+    if (editCanvasLive()) drawNode(editor, node, edit.nodes.length - 1, null, 'pending', drawOutputs(node, edit.edges));
+    else renderGraph();
+    editChanged(true);
+  }
+
+  function removeEditNode(nodeId) {
+    const edit = state.edit;
+    if (!edit) return;
+    const entry = [...drawIds].find(([, id]) => id === nodeId);
+    if (editCanvasLive() && entry) {
+      editor.removeNodeId(entry[0]);
+      return;
+    }
+    edit.nodes = edit.nodes.filter((n) => n.id !== nodeId);
+    edit.edges = removeNodeEdges(edit.edges, nodeId);
+    if (state.selectedNode === nodeId) state.selectedNode = null;
+    state.graphKey = '';
+    renderGraph();
+    editChanged(true);
+  }
+
+  function renderGraphTools() {
+    const tools = $('#graphTools');
+    const edit = state.edit;
+    const id = edit ? state.selectedNode || defaultNode() : null;
+    const node = id ? edit.nodes.find((n) => n.id === id) : null;
+    tools.hidden = !node;
+    if (!node) { tools.innerHTML = ''; return; }
+    tools.innerHTML = '<span>선택: <b>' + esc(node.label) + '</b> <span class="dim">' + esc(node.id) + '</span></span><button type="button" class="danger" id="nodeDelete">노드 삭제</button>';
+    $('#nodeDelete').onclick = () => removeEditNode(node.id);
   }
 
   function markSelected() {
     const selected = state.selectedNode || defaultNode();
     $('#drawflow').querySelectorAll('.drawflow-node').forEach((el) => el.classList.toggle('sel', drawIds.get(el.id) === selected));
+    renderGraphTools();
   }
 
   function fitGraph() {

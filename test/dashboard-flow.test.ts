@@ -481,6 +481,75 @@ test('review and approve have next and reject outputs, report none, the rest one
   for (const kind of ['chat', 'write', 'implement']) assert.equal(outputsFor(kind), 1, kind);
 });
 
+test('canvas ports map to lines: output 1 is next, output 2 is reject, unknown nodes or ports give nothing', () => {
+  const { edgeFromConnection } = loadHelpers(FLOW_HTML);
+  const drawIds = new Map([['node-1', 'implement'], ['node-2', 'review'], ['node-3', 'report']]);
+  assert.deepEqual(plain(edgeFromConnection(drawIds, { output_id: '1', input_id: '2', output_class: 'output_1', input_class: 'input_1' })),
+    { from: 'implement', to: 'review', kind: 'next' });
+  assert.deepEqual(plain(edgeFromConnection(drawIds, { output_id: 2, input_id: 1, output_class: 'output_2', input_class: 'input_1' })),
+    { from: 'review', to: 'implement', kind: 'reject' }, 'numeric ids from addConnection');
+  assert.equal(edgeFromConnection(drawIds, { output_id: '9', input_id: '2', output_class: 'output_1', input_class: 'input_1' }), null);
+  assert.equal(edgeFromConnection(drawIds, { output_id: '1', input_id: '9', output_class: 'output_1', input_class: 'input_1' }), null);
+  assert.equal(edgeFromConnection(drawIds, { output_id: '2', input_id: '1', output_class: 'output_3', input_class: 'input_1' }), null);
+  assert.equal(edgeFromConnection(drawIds, { output_id: '1', input_id: '2', output_class: 'output_1', input_class: 'input_2' }), null);
+  assert.equal(edgeFromConnection(drawIds, null), null);
+  assert.equal(edgeFromConnection(null, { output_id: '1', input_id: '2', output_class: 'output_1', input_class: 'input_1' }), null);
+});
+
+test('a line maps back to the canvas connection that draws it', () => {
+  const { edgeFromConnection, connectionOf } = loadHelpers(FLOW_HTML);
+  const drawIds = new Map([['node-4', 'implement'], ['node-5', 'review']]);
+  for (const edge of [{ from: 'implement', to: 'review', kind: 'next' }, { from: 'review', to: 'implement', kind: 'reject' }]) {
+    const conn = connectionOf(drawIds, edge);
+    assert.deepEqual(plain(edgeFromConnection(drawIds, conn)), edge);
+  }
+  assert.deepEqual(plain(connectionOf(drawIds, { from: 'review', to: 'implement', kind: 'reject' })),
+    { output_id: '5', input_id: '4', output_class: 'output_2', input_class: 'input_1' });
+  assert.equal(connectionOf(drawIds, { from: 'gone', to: 'review', kind: 'next' }), null);
+});
+
+test('drawing a line from a port and then removing a node keeps the lines in step', () => {
+  const { edgeFromConnection, connectEdge, removeNodeEdges } = loadHelpers(FLOW_HTML);
+  const drawIds = new Map([['node-1', 'implement'], ['node-2', 'review'], ['node-3', 'report'], ['node-4', 'implement-2']]);
+  const conn = (out: string, inp: string, port: number) => ({ output_id: out, input_id: inp, output_class: 'output_' + port, input_class: 'input_1' });
+  let edges: any[] = [];
+  for (const c of [conn('1', '2', 1), conn('2', '3', 1), conn('2', '1', 2)]) {
+    const e = edgeFromConnection(drawIds, c);
+    edges = connectEdge(edges, e.from, e.to, e.kind).edges;
+  }
+  assert.deepEqual(plain(edges), [
+    { from: 'implement', to: 'review', kind: 'next' },
+    { from: 'review', to: 'report', kind: 'next' },
+    { from: 'review', to: 'implement', kind: 'reject' },
+  ]);
+  const again = edgeFromConnection(drawIds, conn('2', '4', 2));
+  const moved = connectEdge(edges, again.from, again.to, again.kind);
+  assert.deepEqual(plain(moved.removed), [{ from: 'review', to: 'implement', kind: 'reject' }]);
+  edges = moved.edges;
+  edges = removeNodeEdges(edges, 'review');
+  assert.deepEqual(plain(edges), []);
+});
+
+test('edit canvas ports follow the node kind, and lines already drawn keep theirs', () => {
+  const { drawOutputs } = loadHelpers(FLOW_HTML);
+  assert.equal(drawOutputs({ id: 'r', kind: 'review' }, []), 2, 'review has a reject port before any line');
+  assert.equal(drawOutputs({ id: 'a', kind: 'approve' }, []), 2);
+  assert.equal(drawOutputs({ id: 'i', kind: 'implement' }, []), 1);
+  assert.equal(drawOutputs({ id: 'p', kind: 'report' }, []), 0);
+  assert.equal(drawOutputs({ id: 'p', kind: 'report' }, [{ from: 'p', to: 'x', kind: 'next' }]), 1);
+  assert.equal(drawOutputs({ id: 'i', kind: 'implement' }, [{ from: 'i', to: 'x', kind: 'reject' }]), 2);
+  assert.equal(drawOutputs({ id: 'i', kind: 'implement' }, undefined), 1);
+});
+
+test('a new node goes right of the rightmost node, and moves read back through the draw offset', () => {
+  const { canvasSpot, nodePosition, DRAW_OFFSET } = loadHelpers(FLOW_HTML, ['DRAW_OFFSET']);
+  assert.deepEqual(plain(canvasSpot([])), { x: 0, y: 0 });
+  assert.deepEqual(plain(canvasSpot(undefined)), { x: 0, y: 0 });
+  assert.deepEqual(plain(canvasSpot([{ x: 0, y: 0 }, { x: 480, y: 60 }, { x: 240, y: 200 }])), { x: 720, y: 60 });
+  assert.deepEqual(plain(canvasSpot([{ x: Number.NaN, y: 0 }, { x: -100, y: 5 }])), { x: 140, y: 5 });
+  assert.deepEqual(plain(nodePosition(100 + DRAW_OFFSET.x, 50.6 + DRAW_OFFSET.y)), { x: 100, y: 51 });
+});
+
 test('an edit is dirty only when name, nodes or edges differ from the loaded copy', () => {
   const { isDirty, editSnapshot } = loadHelpers(FLOW_HTML);
   const def = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
