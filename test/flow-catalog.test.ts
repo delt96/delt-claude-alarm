@@ -56,8 +56,14 @@ test('reports missing Codex combinations and resolves against the current policy
   for (const { id, available, reasons } of flows) {
     assert.equal(available, false);
     assert.ok(reasons.some((reason) => reason.includes('codex')), reasons.join('\n'));
-    assert.deepEqual(catalog.resolve(id), { ok: false, reasons });
+    const resolved = catalog.resolve(id);
+    assert.equal(resolved.ok, false);
+    assert.deepEqual(resolved.ok ? [] : resolved.reasons, reasons);
   }
+  const sdd = flows.find(({ id }) => id === 'sdd')!;
+  const claudeNodes = sdd.def.nodes.filter((node) => node.ai === 'claude');
+  assert.ok(claudeNodes.length > 0);
+  assert.ok(claudeNodes.every((node) => node.model && node.effort), 'a node the policy can fill keeps its defaults when another node cannot be filled');
   current = policy;
   assert.equal(catalog.resolve('sdd').ok, true);
   assert.ok(catalog.list().every(({ available }) => available));

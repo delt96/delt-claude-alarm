@@ -543,6 +543,7 @@ test('flow assets and feature advertising require a hub token', async (t) => {
 test('an authenticated request to the same machine on its bound interface can shut down gracefully', async (t) => {
   const host = Object.values(os.networkInterfaces()).flat().find((entry) =>
     entry && !entry.internal && isIP(entry.address) === 4)?.address;
+  if (process.env.FLOW_TEST_LAN !== '1') return t.skip('binds a LAN address, which can raise a firewall prompt; set FLOW_TEST_LAN=1 to run');
   if (!host) return t.skip('no non-loopback IPv4 interface');
   let shutdown = false;
   const hub = new HubServer({ hub: { host, port: PORT, token: TOKEN }, notifications: { desktop: false, sound: false } },

@@ -96,7 +96,7 @@ function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy:
 }
 
 export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
-  { ok: true; def: FlowDefinition } | { ok: false; reasons: string[] } {
+  { ok: true; def: FlowDefinition } | { ok: false; reasons: string[]; def?: FlowDefinition } {
   const candidate = structuredClone(def);
   for (const node of candidate.nodes) {
     if (node.kind !== 'approve' && node.kind !== 'report') fillDefaults(node, policy);
@@ -113,7 +113,7 @@ export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
     const ai = message.startsWith('reviewEach.') ? node?.implement?.reviewEach?.ai : node?.ai;
     return `Node "${nodeId}"${ai ? ` (${ai})` : ''}. ${message}`;
   });
-  return { ok: false, reasons };
+  return { ok: false, reasons, def: candidate };
 }
 
 type CatalogEntry = {
@@ -137,7 +137,7 @@ export class FlowCatalog {
         id: def.id, name: def.name, preset: def.preset,
         available: result.ok,
         reasons: result.ok ? [] : result.reasons,
-        def: result.ok ? result.def : structuredClone(def),
+        def: result.def ?? structuredClone(def),
       };
     });
   }
