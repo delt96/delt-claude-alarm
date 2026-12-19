@@ -1382,7 +1382,7 @@
           + (artifact ? '<div class="dim">' + esc(artifact.file) + '</div>' : '')
           + (p.tasks && p.tasks.length ? '<div>작업 목록</div>' + tasksHtml(p.artifactId, p.tasks, state.openTasks) : '')
           + '<div class="actions"><button type="button" id="showArtifact">산출물 보기</button></div>'
-          + (state.preview && state.preview.artifactId === p.artifactId ? previewHtml(state.preview, state.previewRaw) : '')
+          + (state.preview && state.preview.artifactId === p.artifactId ? artifactPreviewHtml(run) : '')
           + '<div class="actions"><button type="button" class="ok" id="approveBtn"' + (busy ? ' disabled' : '') + '>승인</button></div>'
           + '<label>반려 의견(필수)<textarea id="rejectComment" rows="3">' + esc(state.rejectComment || '') + '</textarea></label>'
           + '<label>되돌릴 단계<select id="rejectTo">' + targets.map((t) => '<option value="' + esc(t.id) + '"' + (t.id === chosen ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('') + '</select></label>'
@@ -1424,8 +1424,34 @@
       + '<div class="actions"><button type="button" class="danger" id="releaseYes">해제</button><button type="button" id="releaseNo">그만두기</button></div></div>';
   }
 
+  function artifactPreviewHtml(run) {
+    return '<div data-preview-for="' + esc((run ? run.id : '') + ':' + state.preview.artifactId) + '">' + previewHtml(state.preview, state.previewRaw) + '</div>';
+  }
+
+  function savePanelState(side) {
+    // 'toggle' arrives asynchronously, so a redraw can come before it; read the open state from the DOM first.
+    // Skip a panel drawn for another run, or selectRun's clear of openTasks would be undone.
+    if (side.dataset.runId === (selectedRunId() || '')) {
+      side.querySelectorAll('details[data-task-key]').forEach((d) => {
+        if (d.open) state.openTasks.add(d.dataset.taskKey);
+        else state.openTasks.delete(d.dataset.taskKey);
+      });
+    }
+    const el = side.querySelector('[data-preview-for] .preview');
+    return el ? { key: el.closest('[data-preview-for]').dataset.previewFor, top: el.scrollTop } : null;
+  }
+
+  function restorePreviewScroll(side, saved) {
+    if (!saved || !saved.top) return;
+    const box = [...side.querySelectorAll('[data-preview-for]')].find((el) => el.dataset.previewFor === saved.key);
+    const el = box && box.querySelector('.preview');
+    if (el) el.scrollTop = saved.top;
+  }
+
   function renderSide() {
     const side = $('#side');
+    const saved = savePanelState(side);
+    side.dataset.runId = selectedRunId() || '';
     const src = graphSource();
     const run = currentRun();
     if (!src) { side.innerHTML = '<div class="dim">흐름을 고르거나 실행을 고르세요.</div>'; return; }
@@ -1445,11 +1471,10 @@
       html += attemptsHtml(step);
     }
     if (state.preview && !(step && step.pause && step.pause.kind === 'approve' && step.pause.artifactId === state.preview.artifactId)) {
-      html += '<div class="box"><h3>산출물 ' + esc(state.preview.artifactId) + '</h3>' + previewHtml(state.preview, state.previewRaw) + '</div>';
+      html += '<div class="box"><h3>산출물 ' + esc(state.preview.artifactId) + '</h3>' + artifactPreviewHtml(run) + '</div>';
     }
-    const scrolls = [...side.querySelectorAll('.preview')].map((el) => el.scrollTop);
     side.innerHTML = html;
-    side.querySelectorAll('.preview').forEach((el, i) => { if (scrolls[i]) el.scrollTop = scrolls[i]; });
+    restorePreviewScroll(side, saved);
     wireSide(run, step);
   }
 
@@ -1464,6 +1489,7 @@
     // 'toggle' does not bubble, so each <details> needs its own listener.
     $('#side').querySelectorAll('details[data-task-key]').forEach((d) => {
       d.addEventListener('toggle', () => {
+        if (!d.isConnected) return;
         if (d.open) state.openTasks.add(d.dataset.taskKey);
         else state.openTasks.delete(d.dataset.taskKey);
       });
