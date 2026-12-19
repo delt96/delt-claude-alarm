@@ -752,6 +752,36 @@ test('issue rows fall back to the hub message, name removed nodes, and keep erro
   assert.match(warningNotice(many, nodes), /경고 3건.* 외 1건$/);
 });
 
+test('a node added after removing a marked node does not take its id or its marks', () => {
+  const { reservedNodes, newNode, nodeErrorMap } = loadHelpers(FLOW_HTML);
+  const edit = {
+    nodes: [{ id: 'implement', kind: 'implement', label: 'Implement' }],
+    edges: [],
+    errors: [{ code: 'missing_field', nodeId: 'review', message: 'x' }],
+    warnings: JSON.parse('{"implement":[{"code":"combo_not_allowed","message":"z"}],"_flow":[{"code":"combo_not_allowed","nodeId":"write","message":"z"}]}'),
+  };
+  const added = newNode('review', reservedNodes(edit), {}, 0);
+  assert.equal(added.id, 'review-2');
+  assert.equal(newNode('write', reservedNodes(edit), {}, 0).id, 'write-2', 'a warning id filed under _flow is kept too');
+  assert.equal(newNode('chat', reservedNodes(edit), {}, 0).id, 'chat');
+  assert.equal(nodeErrorMap(edit.errors, edit.warnings)[added.id], undefined);
+  assert.deepEqual(plain(reservedNodes(null)), []);
+  assert.deepEqual(plain(reservedNodes({ nodes: [{ id: 'a' }] })), [{ id: 'a' }]);
+});
+
+test('warnings of a save that went back to view mode show only for that flow, file and no run', () => {
+  const { viewWarnings } = loadHelpers(FLOW_HTML);
+  const warnings = { implement: [{ code: 'combo_not_allowed', nodeId: 'implement', message: 'z' }] };
+  const saved = { flowId: 'flow-a', hash: 'h2', warnings };
+  const view = { flowId: 'flow-a', defsHash: 'h2', editing: false, runSelected: false };
+  assert.deepEqual(plain(viewWarnings(saved, view)), warnings);
+  assert.equal(viewWarnings(saved, { ...view, defsHash: 'h1' }), null, 'the defs read before the save, or a file changed since');
+  assert.equal(viewWarnings(saved, { ...view, flowId: 'sdd' }), null);
+  assert.equal(viewWarnings(saved, { ...view, runSelected: true }), null);
+  assert.equal(viewWarnings(saved, { ...view, editing: true }), null, 'an open edit shows its own issues');
+  assert.equal(viewWarnings(null, view), null);
+});
+
 test('an edit starts from a deep copy that is not dirty and keeps the target id and hash', () => {
   const { startEdit, isDirty } = loadHelpers(FLOW_HTML);
   const preset = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);

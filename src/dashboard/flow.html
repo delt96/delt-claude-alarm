@@ -826,6 +826,27 @@
     return rows;
   }
 
+  // Ids the last save answer points at stay taken: a node added under a removed node's id would inherit its marks.
+  function reservedNodes(edit) {
+    if (!edit) return [];
+    const ids = new Set();
+    for (const e of edit.errors || []) if (e && typeof e.nodeId === 'string') ids.add(e.nodeId);
+    for (const [key, list] of Object.entries(edit.warnings || {})) {
+      for (const w of Array.isArray(list) ? list : []) {
+        const id = w && typeof w.nodeId === 'string' ? w.nodeId : key !== '_flow' ? key : null;
+        if (id !== null) ids.add(id);
+      }
+    }
+    return [...edit.nodes, ...[...ids].map((id) => ({ id }))];
+  }
+
+  // Warnings of a save that went back to view mode hold only while that flow's file is unchanged and no run is shown.
+  function viewWarnings(saved, view) {
+    if (!saved || view.editing || view.runSelected) return null;
+    if (view.flowId !== saved.flowId || view.defsHash !== saved.hash) return null;
+    return saved.warnings;
+  }
+
   function warningNotice(warnings, nodes, max) {
     const rows = issueRows([], warnings, nodes);
     if (!rows.length) return '';
@@ -1063,7 +1084,7 @@
   const state = {
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
     flash: null, decisionBusy: null, confirmRelease: null, preview: null, graphKey: '', connected: false,
-    defs: null, defsError: '', defNotice: null, edit: null, editSeq: 0, editBusy: false, editMsg: null, wantFlow: null,
+    defs: null, defsError: '', defNotice: null, savedIssues: null, edit: null, editSeq: 0, editBusy: false, editMsg: null, wantFlow: null,
   };
   let socket = null;
   let editor = null;
@@ -1365,13 +1386,13 @@
     return true;
   }
 
-  function openEdit(edit) {
+  function openEdit(edit, focus) {
     state.edit = edit;
     state.editSeq++;
     state.editMsg = null;
     state.editBusy = false;
     state.defNotice = null;
-    state.selectedNode = null;
+    state.selectedNode = focus && edit.nodes.some((n) => n.id === focus) ? focus : null;
     state.preview = null;
     renderAll();
     renderSide(true);
@@ -1391,7 +1412,7 @@
     return { flowId: $('#flowSelect').value, seq: editRequestSeq, editing: !!state.edit, runSelected: !!selectedRunId() };
   }
 
-  async function editFlow() {
+  async function editFlow(focus) {
     const flow = metaFlow();
     if (!flow || flow.preset) return;
     const request = { flowId: flow.id, seq: editRequestSeq };
@@ -1400,7 +1421,10 @@
     if (!defs) return;
     const raw = rawDefOf(defs, flow.id);
     if (!raw) { state.defNotice = { text: '이 흐름의 정의를 파일에서 찾지 못함 — 다시 읽어 보세요', ok: false }; renderStart(); return; }
-    openEdit(startEdit(raw, { id: raw.id, name: raw.name, hash: defs.hash }));
+    const edit = startEdit(raw, { id: raw.id, name: raw.name, hash: defs.hash });
+    const warnings = viewWarnings(state.savedIssues, { flowId: raw.id, defsHash: defs.hash, editing: false, runSelected: false });
+    if (warnings) edit.warnings = warnings;
+    openEdit(edit, typeof focus === 'string' ? focus : null);
   }
 
   async function copyFlow() {
@@ -1424,6 +1448,7 @@
     try {
       await api('POST', '/api/flows/definitions/' + encodeURIComponent(flow.id) + '/delete', { baseHash: state.defs.hash });
       state.defNotice = { text: '흐름 "' + flow.name + '"을 지웠습니다', ok: true };
+      if (state.savedIssues && state.savedIssues.flowId === flow.id) state.savedIssues = null;
       state.selectedNode = null;
     } catch (err) {
       state.defNotice = { text: '지우지 못함: ' + err.message + (err.status === 409 ? ' — 정의를 다시 읽었습니다. 확인 뒤 다시 시도하세요' : ''), ok: false };
@@ -1444,6 +1469,7 @@
       const saved = await api('POST', '/api/flows/definitions' + (edit.id ? '/' + encodeURIComponent(edit.id) : ''), body);
       if (state.edit !== edit) return;
       const warnings = Object.values((saved && saved.warnings) || {}).reduce((n, list) => n + (Array.isArray(list) ? list.length : 0), 0);
+      state.savedIssues = warnings ? { flowId: saved.id, hash: saved.hash, warnings: saved.warnings } : null;
       if (editSnapshot(edit) !== sent) {
         edit.id = saved.id;
         edit.hash = saved.hash;
@@ -1614,10 +1640,19 @@
   }
 
   // Issues come from the last save answer and stay until the next one, even if the nodes have changed since.
+  function issueSource() {
+    if (state.edit) return { errors: state.edit.errors, warnings: state.edit.warnings, nodes: state.edit.nodes, editing: true };
+    const flow = metaFlow();
+    const warnings = viewWarnings(state.savedIssues, {
+      flowId: flow && flow.id, defsHash: state.defs && state.defs.hash, editing: false, runSelected: !!selectedRunId(),
+    });
+    return warnings && flow && flow.def ? { errors: [], warnings, nodes: flow.def.nodes, editing: false } : null;
+  }
+
   function renderIssues() {
     const box = $('#editIssues');
-    const edit = state.edit;
-    const rows = edit ? issueRows(edit.errors, edit.warnings, edit.nodes) : [];
+    const src = issueSource();
+    const rows = src ? issueRows(src.errors, src.warnings, src.nodes) : [];
     markIssues();
     renderNodeIssues();
     box.hidden = rows.length === 0;
@@ -1629,12 +1664,14 @@
         + list.map((r) => '<li><button type="button" class="issue-row ' + level + '"' + (r.nodeId === null ? ' disabled' : ' data-issue="' + rows.indexOf(r) + '" title="이 노드 고르기"')
           + '><span class="where">' + esc(r.where) + '</span><span>' + esc(r.text) + '</span></button></li>').join('') + '</ul>';
     };
-    box.innerHTML = group('error', '저장 막힘') + group('warning', '경고(저장됨)') + '<div class="dim">마지막 저장 시도 기준입니다. 고친 뒤 다시 저장하면 새로 확인합니다.</div>';
+    box.innerHTML = group('error', '저장 막힘') + group('warning', '경고(저장됨)')
+      + '<div class="dim">' + (src.editing ? '마지막 저장 시도 기준입니다. 고친 뒤 다시 저장하면 새로 확인합니다.' : '방금 저장한 흐름의 경고입니다. 항목을 누르면 편집을 열고 그 노드를 고릅니다.') + '</div>';
     box.querySelectorAll('[data-issue]').forEach((b) => { b.onclick = () => selectIssueNode(rows[Number(b.dataset.issue)].nodeId); });
   }
 
   function selectIssueNode(nodeId) {
-    if (!state.edit || !state.edit.nodes.some((n) => n.id === nodeId)) return;
+    if (!state.edit) { editFlow(nodeId); return; }
+    if (!state.edit.nodes.some((n) => n.id === nodeId)) return;
     state.selectedNode = nodeId;
     state.preview = null;
     markSelected();
@@ -1642,7 +1679,8 @@
   }
 
   function markIssues() {
-    const map = state.edit ? nodeErrorMap(state.edit.errors, state.edit.warnings) : Object.create(null);
+    const src = issueSource();
+    const map = src ? nodeErrorMap(src.errors, src.warnings) : Object.create(null);
     $('#drawflow').querySelectorAll('.drawflow-node').forEach((el) => {
       const id = drawIds.get(el.id);
       const level = id === undefined ? undefined : map[id];
@@ -2019,7 +2057,7 @@
     const edit = state.edit;
     if (!edit) return;
     const spot = canvasSpot(edit.nodes);
-    const node = newNode(kind, edit.nodes, state.meta && state.meta.combos, spot.x);
+    const node = newNode(kind, reservedNodes(edit), state.meta && state.meta.combos, spot.x);
     node.y = spot.y;
     edit.nodes = [...edit.nodes, node];
     state.selectedNode = node.id;
@@ -2430,10 +2468,11 @@
     }
     state.selectedNode = null;
     state.defNotice = null;
+    state.savedIssues = null;
     renderAll();
     loadDefs();
   };
-  $('#flowEdit').onclick = editFlow;
+  $('#flowEdit').onclick = () => editFlow();
   $('#flowCopy').onclick = copyFlow;
   $('#flowDelete').onclick = deleteFlow;
   $('#editName').oninput = () => {
