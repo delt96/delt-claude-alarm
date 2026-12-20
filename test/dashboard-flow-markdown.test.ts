@@ -237,6 +237,14 @@ test('block: frontmatter is shown as raw code', () => {
   assert.equal(md('---\nno end'), '<hr><p>no end</p>');
 });
 
+test('block: a wrapped document is not frontmatter', () => {
+  assert.equal(md('---\n# 제목\n본문\n---\n뒤'), '<hr><h1>제목</h1><p>본문<br>---<br>뒤</p>');
+});
+
+test('block: an indented paragraph after a blank line keeps the ordered list going', () => {
+  assert.equal(md('1. 가\n\n   설명\n\n2. 나'), '<ol><li>가<br><br>설명</li><li>나</li></ol>');
+});
+
 test('block: fences keep their contents raw', () => {
   assert.equal(md('~~~\n<b>x</b> **y** `z`\n~~~'), '<pre><code>&lt;b&gt;x&lt;/b&gt; **y** `z`</code></pre>');
   assert.equal(md('````md\n```js\nx\n```\n````\nafter'), '<pre><code>```js\nx\n```</code></pre><p>after</p>');

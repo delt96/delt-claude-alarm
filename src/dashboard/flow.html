@@ -740,7 +740,8 @@
     let i = 0;
     if (lines[0].trimEnd() === '---') {
       const end = lines.findIndex((l, n) => n > 0 && l.trimEnd() === '---');
-      if (end > 0) {
+      // Only YAML-looking lines count; a document wrapped in "---" rules must not turn into one code block.
+      if (end > 0 && lines.slice(1, end).every((l) => /^(?:\s*|\s*#.*|\s+\S.*|\s*-(?:\s.*)?|[^\s:][^:]*:(?:\s.*)?)$/.test(l))) {
         out.push(code(lines.slice(0, end + 1).join('\n')));
         i = end + 1;
       }
@@ -839,6 +840,12 @@
 
       if (lists.length && !listGap) {
         out.push('<br>' + inlineMarkdown(content));
+        continue;
+      }
+      // An indented line after a blank line is still part of the current item, so the list keeps its numbering.
+      if (lists.length && mdIndent(line) > lists[lists.length - 1].last) {
+        out.push('<br><br>' + inlineMarkdown(content));
+        listGap = false;
         continue;
       }
       closeLists();
