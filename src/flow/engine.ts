@@ -85,6 +85,14 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   diffStatSince: worktreeOps.diffStatSince,
   diffSummary: worktreeOps.diffSummary,
   removeRunWorktree: worktreeOps.removeRunWorktree,
+  taskLocation: worktreeOps.taskLocation,
+  createTaskWorktree: worktreeOps.createTaskWorktree,
+  mergeTask: worktreeOps.mergeTask,
+  removeTaskWorktree: worktreeOps.removeTaskWorktree,
+  keepTaskBranch: worktreeOps.keepTaskBranch,
+  abortLeftoverMerge: worktreeOps.abortLeftoverMerge,
+  isAncestor: worktreeOps.isAncestor,
+  mergeCommitOf: worktreeOps.mergeCommitOf,
 };
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));

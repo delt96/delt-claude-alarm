@@ -10,7 +10,8 @@ import { FlowError } from '../src/flow/errors.js';
 import { FLOW_DIR } from '../src/shared/constants.js';
 import {
   WORKTREE_IN_USE, commitAll, commitsSince, createRunWorktree, diffRange, diffSince, diffStatSince,
-  headOf, removeRunWorktree, snapshotRepo,
+  abortLeftoverMerge, createTaskWorktree, headOf, isAncestor, keepTaskBranch, mergeCommitOf, mergeTask, removeRunWorktree,
+  removeTaskWorktree, snapshotRepo, taskLocation,
 } from '../src/flow/worktree.js';
 
 function git(cwd: string, ...args: string[]): string {
@@ -298,4 +299,155 @@ test('review diff reads can cap a large tracked or untracked patch while retaini
   const head = await commitAll(worktree, 'large change');
   assert.ok(head);
   assert.equal(await diffRange(worktree, base, head, cap), workingPatch);
+});
+
+async function taskFixture(t: TestContext) {
+  const f = fixture(t);
+  await createRunWorktree(f.repo, f.runId);
+  t.after(() => {
+    for (const id of ['T1', 'T2']) fs.rmSync(path.join(FLOW_DIR, 'worktrees', `${f.runId}-${id}`), { recursive: true, force: true });
+  });
+  return f;
+}
+
+function commitFile(cwd: string, name: string, text: string, message: string): string {
+  fs.writeFileSync(path.join(cwd, name), text);
+  git(cwd, 'add', '-A');
+  git(cwd, 'commit', '-qm', message);
+  return git(cwd, 'rev-parse', 'HEAD').trim();
+}
+
+test('a task worktree branches off the given commit as a sibling of the run branch', async (t) => {
+  const { repo, runId, worktree, base } = await taskFixture(t);
+  const made = await createTaskWorktree(repo, runId, 'T1', base);
+  assert.deepEqual(made, taskLocation(runId, 'T1'));
+  assert.equal(made.branch, `flow/${runId}-T1`);
+  assert.equal(made.worktree, path.join(path.dirname(worktree), `${runId}-T1`));
+  assert.equal(await headOf(made.worktree), base);
+  assert.equal(git(made.worktree, 'branch', '--show-current').trim(), made.branch);
+  assert.throws(() => taskLocation(runId, 'T1x'), (err) => err instanceof FlowError && err.code === 'bad_request');
+  assert.throws(() => taskLocation(runId, '../T1'), (err) => err instanceof FlowError && err.code === 'bad_request');
+});
+
+test('mergeTask makes a no-ff merge commit with the given message', async (t) => {
+  const { repo, runId, worktree, base } = await taskFixture(t);
+  const task = await createTaskWorktree(repo, runId, 'T1', base);
+  const tip = commitFile(task.worktree, 'one.txt', 'one\n', 'task work');
+  git(repo, 'config', 'commit.gpgsign', 'true');
+  git(repo, 'config', 'gpg.program', path.join(repo, 'missing-gpg'));
+  const result = await mergeTask(worktree, task.branch, 'Merge T1: 제목');
+  assert.equal(result.ok, true);
+  assert.equal(result.ok && result.commit, git(worktree, 'rev-parse', 'HEAD').trim());
+  assert.equal(git(worktree, 'log', '-1', '--format=%s').trim(), 'Merge T1: 제목');
+  assert.equal(git(worktree, 'log', '-1', '--format=%P').trim().split(' ').length, 2);
+  assert.equal(await isAncestor(worktree, tip, 'HEAD'), true);
+  assert.equal(await isAncestor(worktree, 'HEAD', tip), false);
+  assert.equal(await mergeCommitOf(worktree, tip, base), result.ok ? result.commit : null);
+  assert.equal(await mergeCommitOf(worktree, base, base), null);
+});
+
+test('a conflicting merge reports the files and leaves the run worktree clean', async (t) => {
+  const { repo, runId, worktree, base } = await taskFixture(t);
+  const one = await createTaskWorktree(repo, runId, 'T1', base);
+  const two = await createTaskWorktree(repo, runId, 'T2', base);
+  commitFile(one.worktree, 'same.txt', 'from one\n', 'one');
+  commitFile(two.worktree, 'same.txt', 'from two\n', 'two');
+  assert.equal((await mergeTask(worktree, one.branch, 'Merge T1: a')).ok, true);
+  const before = await headOf(worktree);
+  assert.deepEqual(await mergeTask(worktree, two.branch, 'Merge T2: b'), { ok: false, files: ['same.txt'] });
+  assert.equal(git(worktree, 'status', '--porcelain'), '');
+  assert.equal(await headOf(worktree), before);
+  assert.equal(await abortLeftoverMerge(worktree), false);
+});
+
+test('a merge failing without conflicts is thrown', async (t) => {
+  const { repo, runId, worktree } = await taskFixture(t);
+  await assert.rejects(mergeTask(worktree, `flow/${runId}-T9`, 'Merge T9: none'));
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+});
+
+test('removeTaskWorktree keeps the target of an ignored link', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const outside = fs.mkdtempSync(path.join(os.homedir(), 'outside-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const sentinel = path.join(outside, 'keep.txt');
+  fs.writeFileSync(sentinel, 'outside the worktree\n');
+  const task = await createTaskWorktree(repo, runId, 'T1', base);
+  commitFile(task.worktree, '.gitignore', '/build/\n', 'ignore build');
+  fs.mkdirSync(path.join(task.worktree, 'build'));
+  fs.symlinkSync(outside, path.join(task.worktree, 'build', 'deps'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(git(task.worktree, 'check-ignore', 'build/deps').trim(), 'build/deps');
+
+  await removeTaskWorktree(repo, runId, 'T1');
+  assert.equal(fs.existsSync(task.worktree), false);
+  assert.equal(git(repo, 'branch', '--list', task.branch), '');
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'outside the worktree\n');
+});
+
+test('removeTaskWorktree can keep the branch', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const task = await createTaskWorktree(repo, runId, 'T1', base);
+  await removeTaskWorktree(repo, runId, 'T1', { keepBranch: true });
+  assert.equal(fs.existsSync(task.worktree), false);
+  assert.equal(git(repo, 'branch', '--list', task.branch).trim(), task.branch);
+});
+
+test('a task worktree folder held by another process is a conflict', {
+  skip: process.platform !== 'win32' && 'only Windows refuses to delete a process working directory',
+}, async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const task = await createTaskWorktree(repo, runId, 'T1', base);
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: task.worktree, stdio: 'ignore', windowsHide: true });
+  try {
+    await once(holder, 'spawn');
+    await assert.rejects(removeTaskWorktree(repo, runId, 'T1'),
+      (err) => err instanceof FlowError && err.code === 'conflict' && err.message === WORKTREE_IN_USE);
+  } finally {
+    holder.kill();
+    await once(holder, 'exit');
+  }
+  await removeTaskWorktree(repo, runId, 'T1');
+  assert.equal(fs.existsSync(task.worktree), false);
+});
+
+test('keepTaskBranch leaves the commits under -r<round>', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const task = await createTaskWorktree(repo, runId, 'T2', base);
+  const tip = commitFile(task.worktree, 'two.txt', 'two\n', 'two');
+  const kept = await keepTaskBranch(repo, runId, 'T2', 1);
+  assert.equal(kept, `flow/${runId}-T2-r1`);
+  assert.equal(git(repo, 'rev-parse', kept).trim(), tip);
+  assert.equal(git(repo, 'branch', '--list', task.branch), '');
+  assert.equal(fs.existsSync(task.worktree), false);
+});
+
+test('abortLeftoverMerge undoes a merge left in progress', async (t) => {
+  const { repo, runId, worktree, base } = await taskFixture(t);
+  const task = await createTaskWorktree(repo, runId, 'T1', base);
+  commitFile(task.worktree, 'same.txt', 'from task\n', 'task');
+  commitFile(worktree, 'same.txt', 'from run\n', 'run');
+  assert.throws(() => git(worktree, 'merge', '--no-ff', '--no-edit', task.branch));
+  assert.match(git(worktree, 'status', '--porcelain'), /same\.txt/);
+  assert.equal(await abortLeftoverMerge(worktree), true);
+  assert.equal(git(worktree, 'status', '--porcelain'), '');
+  assert.equal(await abortLeftoverMerge(worktree), false);
+});
+
+test('removeRunWorktree also removes task branches and worktrees of that run only', async (t) => {
+  const { repo, runId, worktree, base } = await taskFixture(t);
+  const other = `${runId}x`;
+  const otherTree = path.join(FLOW_DIR, 'worktrees', `${other}-T1`);
+  t.after(() => fs.rmSync(otherTree, { recursive: true, force: true }));
+  const one = await createTaskWorktree(repo, runId, 'T1', base);
+  await createTaskWorktree(repo, runId, 'T2', base);
+  await keepTaskBranch(repo, runId, 'T2', 1);
+  git(repo, 'worktree', 'add', '-qb', `flow/${other}-T1`, otherTree, base);
+
+  await removeRunWorktree(repo, runId);
+  assert.equal(fs.existsSync(worktree), false);
+  assert.equal(fs.existsSync(one.worktree), false);
+  assert.equal(git(repo, 'branch', '--list', `flow/${runId}`, `flow/${runId}-T*`), '');
+  assert.equal(git(repo, 'branch', '--list', `flow/${other}-T1`).trim(), `+ flow/${other}-T1`);
+  assert.equal(fs.existsSync(otherTree), true);
+  git(repo, 'worktree', 'remove', '--force', otherTree);
 });
