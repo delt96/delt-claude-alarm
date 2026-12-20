@@ -63,8 +63,8 @@ export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
 type LiveContext = StepContext & {
   dead: boolean;
   docDir: string;
-  controller?: AbortController;
-  inflight?: Promise<unknown>;
+  controllers: Map<string, AbortController>;
+  inflight: Map<string, Promise<unknown>>;
 };
 
 const STOP_WAIT_MS = 8_000;
@@ -322,7 +322,7 @@ export class FlowEngine extends EventEmitter {
     const ctx = this.active.get(runId);
     if (ctx) {
       ctx.dead = true;
-      ctx.controller?.abort();
+      for (const controller of ctx.controllers.values()) controller.abort();
       this.active.delete(runId);
     }
     this.write(runId, (r) => {
@@ -330,7 +330,7 @@ export class FlowEngine extends EventEmitter {
       r.status = 'cancelled';
       r.finishedAt = now;
       for (const s of Object.values(r.steps)) {
-        delete s.currentAttemptId;
+        delete s.currentAttemptIds;
         delete s.pause;
         if (s.status === 'running' || s.status === 'awaiting' || s.status === 'limit_wait' || s.status === 'aborted') {
           s.status = 'cancelled';
@@ -401,11 +401,11 @@ export class FlowEngine extends EventEmitter {
     const waits: Promise<unknown>[] = [];
     for (const [runId, ctx] of [...this.active]) {
       ctx.dead = true;
-      ctx.controller?.abort();
-      if (ctx.inflight) waits.push(ctx.inflight.catch(() => {}));
+      for (const controller of ctx.controllers.values()) controller.abort();
+      for (const work of ctx.inflight.values()) waits.push(work.catch(() => {}));
       try {
         this.write(runId, (r) => {
-          for (const s of Object.values(r.steps)) delete s.currentAttemptId;
+          for (const s of Object.values(r.steps)) delete s.currentAttemptIds;
         });
       } catch (err) {
         logger.warn(`flow stop could not clear the attempt of ${runId}: ${messageOf(err)}`);
@@ -557,7 +557,7 @@ export class FlowEngine extends EventEmitter {
         this.write(runId, (r) => {
           consume(r);
           for (const a of attemptsOf(r)) if (isOpen(a)) a.termination = 'abandoned';
-          for (const s of Object.values(r.steps)) delete s.currentAttemptId;
+          for (const s of Object.values(r.steps)) delete s.currentAttemptIds;
           r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
           r.status = 'aborted';
           r.finishedAt = this.deps.now();
@@ -613,7 +613,7 @@ export class FlowEngine extends EventEmitter {
         const s = r.steps[nodeId];
         const now = this.deps.now();
         delete s.pause;
-        delete s.currentAttemptId;
+        delete s.currentAttemptIds;
         if (s.status !== 'failed') s.status = 'aborted';
         s.endedAt ??= now;
         r.status = 'aborted';
@@ -721,7 +721,7 @@ export class FlowEngine extends EventEmitter {
       const s = r.steps[id];
       s.status = 'pending';
       delete s.pause;
-      delete s.currentAttemptId;
+      delete s.currentAttemptIds;
       delete s.startedAt;
       delete s.endedAt;
       // Redoing an earlier step changes what this implementation was built from, so it starts over.
@@ -821,7 +821,7 @@ export class FlowEngine extends EventEmitter {
           const s = r.steps[nodeId];
           s.status = 'done';
           s.endedAt = this.deps.now();
-          delete s.currentAttemptId;
+          delete s.currentAttemptIds;
           delete s.pause;
         });
       case 'pause':
@@ -848,7 +848,7 @@ export class FlowEngine extends EventEmitter {
             const s = r.steps[nodeId];
             s.status = 'skipped';
             s.endedAt = this.deps.now();
-            delete s.currentAttemptId;
+            delete s.currentAttemptIds;
           });
           return true;
         }
@@ -865,7 +865,7 @@ export class FlowEngine extends EventEmitter {
       s.pause = { ...body, visit: r.pauseSeq } as Pause;
       s.status = body.kind === 'failure' ? 'failed' : body.kind === 'limit_wait' ? 'limit_wait' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
       r.status = body.kind === 'failure' ? 'failed' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
-      delete s.currentAttemptId;
+      delete s.currentAttemptIds;
       if (body.kind === 'failure') s.endedAt = this.deps.now();
     };
     if (guard) this.tryWrite(runId, guard, mutate);
@@ -889,9 +889,9 @@ export class FlowEngine extends EventEmitter {
     const nodeId = node.id;
     const liveStep = (r: FlowRun) => !this.stopped && !ctx.dead && r.finishedAt === undefined && r.status === 'running'
       && r.current === nodeId && r.steps[nodeId]?.status === 'running';
-    const liveAttempt = (r: FlowRun, attemptId: string) => liveStep(r) && r.steps[nodeId].currentAttemptId === attemptId;
+    const liveAttempt = (r: FlowRun, attemptId: string) => liveStep(r) && (r.steps[nodeId].currentAttemptIds ?? []).includes(attemptId);
     const ctx: LiveContext = {
-      runId, node, fresh, repoPath, docDir, dead: false,
+      runId, node, fresh, repoPath, docDir, dead: false, controllers: new Map(), inflight: new Map(),
       worktree: run.worktree!,
       baseCommit: run.baseCommit!,
       wt: this.wt,
@@ -950,8 +950,17 @@ export class FlowEngine extends EventEmitter {
     if (problems.length) return { type: 'pause', pause: this.permissionPause(problems) };
     const check = checkLimit(before, call.limitKind, this.deps.now());
     if (!check.ok) return { type: 'pause', pause: { kind: 'limit_wait', ai: call.ai, reason: check.reason, threshold: check.threshold, resetsAt: check.resetsAt } };
+    let base: string | undefined;
+    if (call.writes) {
+      try {
+        base = await this.wt.headOf(call.cwd ?? ctx.worktree);
+      } catch (err) {
+        throw new Error(`작업 폴더 HEAD를 읽지 못함: ${messageOf(err)}`);
+      }
+    }
     const attemptId = this.newId();
     const nodeId = ctx.node.id;
+    const lane = call.lane ?? '';
     const created = this.tryWrite(ctx.runId, liveStep, (r) => {
       const s = r.steps[nodeId];
       const attempt: Attempt = {
@@ -959,27 +968,28 @@ export class FlowEngine extends EventEmitter {
         startedAt: this.deps.now(), handles: [], termination: 'running', checkpoint: { commits: [], artifactIds: [] }, limitBefore: before,
       };
       if (call.taskId !== undefined) attempt.taskId = call.taskId;
+      if (call.lane !== undefined) attempt.lane = call.lane;
       if (call.headBefore !== undefined) attempt.checkpoint.headBefore = call.headBefore;
+      if (base !== undefined) attempt.checkpoint.base = base;
       const rework = call.taskFix && call.taskId ? s.taskRework[call.taskId] : undefined;
       if (rework?.pendingFix && !rework.pendingFix.charged) {
         rework.pendingFix.charged = true;
         rework.count += 1;
       }
+      const others = (s.currentAttemptIds ?? []).filter((id) => (s.attempts.find((a) => a.id === id)?.lane ?? '') !== lane);
       s.attempts.push(attempt);
-      s.currentAttemptId = attemptId;
+      s.currentAttemptIds = [...others, attemptId];
     });
     if (!created) return STALE;
     const controller = new AbortController();
+    ctx.controllers.set(attemptId, controller);
     const work = this.runAttempt(ctx, call, attemptId, controller.signal, liveAttempt, policy.allowFullAccess());
-    ctx.controller = controller;
-    ctx.inflight = work;
+    ctx.inflight.set(attemptId, work);
     try {
       return await work;
     } finally {
-      if (ctx.inflight === work) {
-        ctx.inflight = undefined;
-        ctx.controller = undefined;
-      }
+      ctx.inflight.delete(attemptId);
+      ctx.controllers.delete(attemptId);
     }
   }
 
@@ -996,7 +1006,7 @@ export class FlowEngine extends EventEmitter {
     let result: AgentResult;
     try {
       result = await this.deps.agent({
-        ai: call.ai, model: call.model, effort: call.effort, brief: call.brief, cwd: ctx.worktree, readDirs: [ctx.docDir],
+        ai: call.ai, model: call.model, effort: call.effort, brief: call.brief, cwd: call.cwd ?? ctx.worktree, readDirs: [ctx.docDir],
         writes: call.writes, fullAccess: call.writes && allowFullAccess, threadRef: call.threadRef,
         outputSchema: call.outputSchema, timeoutMs: TIMEOUT_MS[call.limitKind], signal,
         onProgress: () => {},
@@ -1031,7 +1041,10 @@ export class FlowEngine extends EventEmitter {
         a.outcome = result.status;
         if (result.error) a.error = result.error;
       }
-      if (call.keepThread && result.threadRef) s.threadRef = result.threadRef;
+      if (call.keepThread && result.threadRef) {
+        if (call.lane === undefined) s.threadRef = result.threadRef;
+        else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = result.threadRef;
+      }
     });
     if (!current) return STALE;
     if (call.writes && !result.terminationConfirmed) {
@@ -1056,11 +1069,11 @@ export class FlowEngine extends EventEmitter {
 
   private async inspect(runId: string): Promise<void> {
     const run = this.mustGet(runId);
-    const inflight = this.active.get(runId);
+    const live = this.active.get(runId);
     const verdicts = new Map<string, { termination: 'confirmed' | 'unconfirmed'; reason?: string }>();
     for (const s of Object.values(run.steps)) {
       for (const a of s.attempts) {
-        if (!isOpen(a) || (inflight && s.currentAttemptId === a.id)) continue;
+        if (!isOpen(a) || live?.inflight.has(a.id)) continue;
         verdicts.set(a.id, await this.confirmAttempt(a));
       }
     }

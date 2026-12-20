@@ -116,6 +116,11 @@ export class RunStore {
         delete run.busy;
         this.hadBusy.add(id);
       }
+      for (const s of Object.values(run.steps) as Array<StepState & { currentAttemptId?: unknown }>) {
+        if (typeof s.currentAttemptId !== 'string') continue;
+        s.currentAttemptIds = [s.currentAttemptId];
+        delete s.currentAttemptId;
+      }
       this.runs.set(id, run);
     }
   }

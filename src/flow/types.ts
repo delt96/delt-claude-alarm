@@ -50,8 +50,9 @@ export type Attempt = {
   error?: string;
   denied?: Array<{ tool: string | null; detail: string }>;
   handles: AgentHandle[];
-  // abandoned: a person released the reservation without the end being confirmed.
+  // task id of a parallel implementation; absent elsewhere
   lane?: string;
+  // abandoned: a person released the reservation without the end being confirmed.
   termination: 'n/a' | 'running' | 'confirmed' | 'unconfirmed' | 'abandoned';
   pendingCommit?: string;
   checkpoint: { headBefore?: string; base?: string; commits: string[]; artifactIds: string[] };
@@ -114,7 +115,6 @@ export type StepState = {
   nodeId: string;
   status: StepStatus;
   attempts: Attempt[];
-  currentAttemptId?: string;
   currentAttemptIds?: string[];
   tasks?: Record<string, TaskState>;
   taskEvents?: TaskEvent[];

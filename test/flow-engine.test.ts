@@ -714,7 +714,7 @@ test('(n) stop() first saves what markInterrupted() would, then records the runn
   const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-mark-'));
   t.after(() => fs.rmSync(copy, { recursive: true, force: true }));
   const before = fx.get(id);
-  delete before.steps.chat.currentAttemptId;
+  delete before.steps.chat.currentAttemptIds;
   seedRun(copy, before);
   const [expected] = new RunStore(copy).markInterrupted();
 
@@ -1086,4 +1086,41 @@ test('the git common directory reserves a checkout, its subfolder and its linked
   await rejectsWith(fx.start({ repoId: 'linked' }), 'conflict');
   await fx.engine.cancel(id);
   assert.ok(await fx.start({ repoId: 'linked' }));
+});
+
+test('every writing call records the worktree HEAD it started from and commits from there', async (t) => {
+  const fx = setup(t);
+  let finalReviews = 0;
+  let headAtFix: string | undefined;
+  fx.agent.script = (req, role) => {
+    if (role === 'fix') headAtFix = fx.wt.head;
+    if (role === 'review' && req.brief.includes('# 최종 리뷰')) return ++finalReviews === 1 ? REJECT : undefined;
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const fix = run.steps.implement.attempts.find((a) => a.taskId === undefined)!;
+  assert.ok(headAtFix);
+  assert.equal(fix.checkpoint.base, headAtFix);
+  const fixCommit = fx.wt.commits.find((c) => c.subject === 'fix: review round 1')!;
+  assert.deepEqual(fix.checkpoint.commits, [fixCommit.hash]);
+  for (const a of run.steps.implement.attempts) {
+    const writes = a.taskId === undefined || a.checkpoint.headBefore !== undefined;
+    assert.equal(a.checkpoint.base !== undefined, writes, `attempt ${a.no}`);
+  }
+});
+
+test('an implementation call runs in the worktree the call names', async (t) => {
+  const fx = setup(t);
+  let finalReviews = 0;
+  fx.agent.script = (req, role) => (role === 'review' && req.brief.includes('# 최종 리뷰') && ++finalReviews === 1 ? REJECT : undefined);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(run.worktree, path.join(fx.root, `wt-${id}`));
+  assert.ok(fx.agent.roles().includes('implement') && fx.agent.roles().includes('fix'));
+  for (const call of fx.agent.calls) assert.equal(call.cwd, run.worktree);
 });

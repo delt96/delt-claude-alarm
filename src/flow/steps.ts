@@ -27,12 +27,16 @@ export type AgentCall = {
   writes: boolean;
   taskId?: string;
   headBefore?: string;
+  cwd?: string;
+  lane?: string;
   threadRef?: { ai: Ai; id: string };
   outputSchema?: object;
   keepThread: boolean;
   commitMessage?: string;
   taskFix?: boolean;
 };
+
+export type Place = { worktree: string; lane?: string };
 
 export type CallResult = { type: 'ok'; attemptId: string; result: AgentResult } | { type: 'pause'; pause: PauseBody } | { type: 'stale' };
 
@@ -95,9 +99,9 @@ const REVIEW_FORMAT = [
 ].join('\n');
 const REVIEW_DIFF_LIMIT = 32_768;
 
-async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: string): Promise<string> {
+async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: string, worktree = ctx.worktree): Promise<string> {
   if (diff.length <= REVIEW_DIFF_LIMIT) return diff;
-  const { stat, files } = await ctx.wt.diffSummary(ctx.worktree, from, to);
+  const { stat, files } = await ctx.wt.diffSummary(worktree, from, to);
   const range = to ? `${from} ${to}` : from;
   return join([
     '## 변경 통계', stat, '## 변경 파일', files,
@@ -183,7 +187,10 @@ function transcript(messages: FlowRun['chat']): string {
 }
 
 const taskSection = (task: PlanTask) => `# 작업 ${task.id}: ${task.title}\n${task.body}${task.done ? `\n완료 조건: ${task.done}` : ''}`;
-const sameThread = (step: StepState, node: StepNode) => (step.threadRef && step.threadRef.ai === node.ai ? step.threadRef : undefined);
+const sameThread = (step: StepState, node: StepNode, lane?: string) => {
+  const ref = lane === undefined ? step.threadRef : step.tasks?.[lane]?.threadRef;
+  return ref && ref.ai === node.ai ? ref : undefined;
+};
 const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
 
 function notCompleted(c: CallResult): StepOutcome | null {
@@ -290,17 +297,17 @@ function implementationAttempts(step: StepState, taskId: string): Attempt[] {
     && a.startedAt >= (step.startedAt ?? 0));
 }
 
-async function commitAttempt(ctx: StepContext, attemptId: string, message: string): Promise<StepOutcome | null> {
+export async function commitAttempt(ctx: StepContext, attemptId: string, message: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
   const run = ctx.run();
   const attempt = run.steps[ctx.node.id].attempts.find((a) => a.id === attemptId);
-  const base = lastCheckpoint(run) ?? run.baseCommit;
+  const base = attempt?.checkpoint.base ?? lastCheckpoint(run) ?? run.baseCommit;
   let commits: string[];
   try {
-    const head = attempt?.checkpoint.headBefore && base ? await ctx.wt.headOf(ctx.worktree) : base;
-    const commit = await ctx.wt.commitAll(ctx.worktree, message);
+    const head = attempt?.checkpoint.headBefore && base ? await ctx.wt.headOf(place.worktree) : base;
+    const commit = await ctx.wt.commitAll(place.worktree, message);
     // A retry can find commits created before the previous process persisted its checkpoint.
     if (base && head !== base) {
-      commits = (await ctx.wt.commitsSince(ctx.worktree, base)).map((c) => c.hash);
+      commits = (await ctx.wt.commitsSince(place.worktree, base)).map((c) => c.hash);
       const recorded = new Set(Object.values(run.steps).flatMap((s) => s.attempts.flatMap((a) => a.checkpoint.commits)));
       commits = commits.filter((hash) => !recorded.has(hash));
       if (commit && !commits.includes(commit)) commits.push(commit);
@@ -313,22 +320,25 @@ async function commitAttempt(ctx: StepContext, attemptId: string, message: strin
   return ctx.settle(attemptId, { outcome: 'completed', commits }) ? null : STALE;
 }
 
-async function fixCall(ctx: StepContext, brief: string, message: string, taskId?: string): Promise<StepOutcome | null> {
+export async function fixCall(
+  ctx: StepContext, brief: string, message: string, taskId?: string, place: Place = { worktree: ctx.worktree },
+): Promise<StepOutcome | null> {
   const node = ctx.node;
   const c = await ctx.callAgent({
     ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement', brief, writes: true,
-    ...(taskId && { taskId, taskFix: true }), threadRef: sameThread(ctx.run().steps[node.id], node), keepThread: true, commitMessage: message,
+    ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
+    threadRef: sameThread(ctx.run().steps[node.id], node, place.lane), keepThread: true, commitMessage: message,
   });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
-  return commitAttempt(ctx, c.attemptId, message);
+  return commitAttempt(ctx, c.attemptId, message, place);
 }
 
 function readVerdict(result: AgentResult) {
   return parseReview(result.structured ?? (result.text ? jsonFromText(result.text) : null));
 }
 
-async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string): Promise<StepOutcome | null> {
+export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
   const reviewEach = ctx.node.implement!.reviewEach!;
   const max = reviewEach.maxRework ?? 2;
   for (;;) {
@@ -336,14 +346,14 @@ async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string):
     const pending = rework?.pendingFix;
     if (pending) {
       const round = rework.count + (pending.charged ? 0 : 1);
-      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending.findings)}`]), `fix: review round ${round}`, task.id);
+      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending.findings)}`]), `fix: review round ${round}`, task.id, place);
       if (fixed) return fixed;
     }
     let head: string;
     let diff: string;
     try {
-      head = await ctx.wt.headOf(ctx.worktree);
-      diff = await reviewDiff(ctx, await ctx.wt.diffRange(ctx.worktree, headBefore, head, REVIEW_DIFF_LIMIT + 1), headBefore, head);
+      head = await ctx.wt.headOf(place.worktree);
+      diff = await reviewDiff(ctx, await ctx.wt.diffRange(place.worktree, headBefore, head, REVIEW_DIFF_LIMIT + 1), headBefore, head, place.worktree);
     } catch (err) {
       return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
     }
@@ -356,7 +366,7 @@ async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string):
     ]);
     const c = await ctx.callAgent({
       ai: reviewEach.ai, model: reviewEach.model!, effort: reviewEach.effort!, limitKind: 'review', brief, writes: false,
-      taskId: task.id, outputSchema: REVIEW_SCHEMA, keepThread: false,
+      taskId: task.id, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), outputSchema: REVIEW_SCHEMA, keepThread: false,
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -440,10 +450,10 @@ function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]):
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
   const initial = ctx.run().steps[node.id];
-  const pending = initial.attempts.find((a) => a.pendingCommit);
+  const pending = initial.attempts.find((a) => a.pendingCommit && a.lane === undefined);
   if (pending) {
     if (pending.termination !== 'confirmed') return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
-    if (!ctx.progress((s) => { s.currentAttemptId = pending.id; })) return STALE;
+    if (!ctx.progress((s) => { s.currentAttemptIds = [pending.id]; })) return STALE;
     const committed = await commitAttempt(ctx, pending.id, pending.pendingCommit!);
     if (committed) return committed;
   }
