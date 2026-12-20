@@ -237,6 +237,13 @@ test('block: frontmatter is shown as raw code', () => {
   assert.equal(md('---\nno end'), '<hr><p>no end</p>');
 });
 
+test('inline: a bold bare URL followed by text keeps its own address', () => {
+  assert.equal(inline('**https://example.com/a**뒤'),
+    '<strong><a href="https://example.com/a" target="_blank" rel="noopener noreferrer">https://example.com/a</a></strong>뒤');
+  assert.equal(inline('**https://example.com/a.**에서'),
+    '<strong><a href="https://example.com/a" target="_blank" rel="noopener noreferrer">https://example.com/a</a>.</strong>에서');
+});
+
 test('block: a wrapped document is not frontmatter', () => {
   assert.equal(md('---\n# 제목\n본문\n---\n뒤'), '<hr><h1>제목</h1><p>본문<br>---<br>뒤</p>');
 });

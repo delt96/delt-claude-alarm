@@ -1190,11 +1190,14 @@
     const restore = (html) => html.replace(/\uE000(\d+)\uE001/g, (m, n) => kept[Number(n)] ?? m);
     let src = String(text ?? '').replace(/[\uE000\uE001]/g, '\uFFFD');
     src = keepCodeSpans(src, keep);
-    src = linkify(src, (href, label, bare) => {
+    const link = (href, label, bare) => {
       // Bare-URL labels come from readableUrl, which can percent-decode markers; only explicit [label](url) text holds real placeholders.
       const text = bare ? esc(label.replace(/[\uE000\uE001]/g, '\uFFFD')) : restore(esc(label));
       return keep(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`);
-    });
+    };
+    // A bare URL stops only at whitespace, so text glued after "**url**" would end up in the address; link the bold URL first.
+    src = src.replace(/\*\*(https?:\/\/[^\s*<>"'`\u0000\uE000\uE001]+)\*\*/gi, (m, url) => '**' + linkify(url, link) + '**');
+    src = linkify(src, link);
     let html = esc(src);
     html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
     return restore(html);
@@ -2846,7 +2849,13 @@
       const { action } = state.confirmRelease;
       sendDecision(run.id, action.nodeId, action.visit, 'release');
     });
-    on('[data-preview-raw]', () => { state.previewRaw = !state.previewRaw; renderSide(); });
+    on('[data-preview-raw]', () => {
+      state.previewRaw = !state.previewRaw;
+      renderSide();
+      // renderSide replaces the button, so keyboard focus would fall back to the page body.
+      const again = document.querySelector('#side [data-preview-raw]');
+      if (again) again.focus();
+    });
     // 'toggle' does not bubble, so each <details> needs its own listener.
     $('#side').querySelectorAll('details[data-task-key]').forEach((d) => {
       d.addEventListener('toggle', () => {
