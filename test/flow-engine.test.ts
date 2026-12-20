@@ -11,6 +11,7 @@ import { resolveDefinition } from '../src/flow/catalog.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { RunStore } from '../src/flow/run-store.js';
+import { commitBase } from '../src/flow/steps.js';
 import type { FlowRun } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
 import {
@@ -1123,4 +1124,42 @@ test('an implementation call runs in the worktree the call names', async (t) => 
   assert.equal(run.worktree, path.join(fx.root, `wt-${id}`));
   assert.ok(fx.agent.roles().includes('implement') && fx.agent.roles().includes('fix'));
   for (const call of fx.agent.calls) assert.equal(call.cwd, run.worktree);
+});
+
+test('a sequential retry also records the commit the failed attempt\'s AI made itself', async (t) => {
+  const fx = setup(t);
+  let implementCalls = 0;
+  fx.agent.script = (_req, role) => {
+    if (role !== 'implement' || ++implementCalls > 1) return undefined;
+    fx.wt.head = 'ai1';
+    fx.wt.commits.push({ hash: 'ai1', subject: 'AI committed by itself' });
+    return FAIL('broke after committing');
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [failed, retry] = run.steps.implement.attempts.filter((a) => a.checkpoint.headBefore !== undefined);
+  assert.equal(failed.outcome, 'failed');
+  assert.deepEqual(failed.checkpoint.commits, []);
+  assert.equal(retry.checkpoint.base, 'ai1');
+  const own = fx.wt.commits.find((c) => c.subject === 'flow: T1 전체 작업')!;
+  assert.deepEqual(retry.checkpoint.commits, ['ai1', own.hash]);
+});
+
+test('commitBase uses the attempt base only in a parallel run', () => {
+  const attempt = (id: string, over: Partial<FlowRun['steps'][string]['attempts'][number]> = {}) => ({
+    no: 1, id, startedAt: 1, handles: [], termination: 'confirmed' as const, checkpoint: { commits: [] as string[], artifactIds: [] as string[] }, ...over,
+  });
+  const done = attempt('a0', { checkpoint: { commits: ['c1'], artifactIds: [] } });
+  const own = attempt('a1', { checkpoint: { base: 'b1', commits: [], artifactIds: [] } });
+  const runOf = (step: FlowRun['steps'][string]) => ({ baseCommit: 'base0', steps: { implement: step } }) as unknown as FlowRun;
+  assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [done, own] })), own), 'c1');
+  assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [own] })), own), 'base0');
+  assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [done, own], tasks: {} })), own), 'b1');
+  const laned = { ...own, lane: 'T1' };
+  assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [done, laned] })), laned), 'b1');
+  const old = attempt('a2', { lane: 'T2' });
+  assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [done, old] })), old), 'c1');
 });

@@ -297,15 +297,23 @@ function implementationAttempts(step: StepState, taskId: string): Attempt[] {
     && a.startedAt >= (step.startedAt ?? 0));
 }
 
+// Sequential runs keep the last checkpoint as the base so a retry also records commits a failed attempt's AI made itself.
+// A parallel run cannot: its last checkpoint may sit on another task's branch, so each attempt commits from the HEAD it started at.
+export function commitBase(run: FlowRun, attempt: Attempt | undefined): string | undefined {
+  const parallel = attempt?.lane !== undefined
+    || Object.values(run.steps).some((s) => s.tasks !== undefined || s.attempts.some((a) => a.lane !== undefined));
+  return (parallel ? attempt?.checkpoint.base : undefined) ?? lastCheckpoint(run) ?? run.baseCommit;
+}
+
 export async function commitAttempt(ctx: StepContext, attemptId: string, message: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
   const run = ctx.run();
   const attempt = run.steps[ctx.node.id].attempts.find((a) => a.id === attemptId);
-  const base = attempt?.checkpoint.base ?? lastCheckpoint(run) ?? run.baseCommit;
+  const base = commitBase(run, attempt);
   let commits: string[];
   try {
     const head = attempt?.checkpoint.headBefore && base ? await ctx.wt.headOf(place.worktree) : base;
     const commit = await ctx.wt.commitAll(place.worktree, message);
-    // A retry can find commits created before the previous process persisted its checkpoint.
+    // A retry can find commits no checkpoint recorded: made by the AI of a failed attempt, or before a crashed process persisted its checkpoint.
     if (base && head !== base) {
       commits = (await ctx.wt.commitsSince(place.worktree, base)).map((c) => c.hash);
       const recorded = new Set(Object.values(run.steps).flatMap((s) => s.attempts.flatMap((a) => a.checkpoint.commits)));
