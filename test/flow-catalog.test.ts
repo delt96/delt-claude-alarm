@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FlowCatalog, loadDefinitions, resolveDefinition } from '../src/flow/catalog.js';
+import { FlowCatalog, isStoredNode, loadDefinitions, resolveDefinition } from '../src/flow/catalog.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import type { FlowDefinition } from '../src/flow/types.js';
@@ -11,7 +11,7 @@ import type { FlowDefinition } from '../src/flow/types.js';
 const claude = { ai: 'claude', model: 'claude-opus-4-6', effort: 'high' };
 const codex = { ai: 'codex', model: 'gpt-5.4', effort: 'medium' };
 const policy = new FlowPolicy({ combos: [claude, codex] });
-const presetIds = ['design-then-implement', 'sdd'];
+const presetIds = ['design-then-implement', 'sdd', 'flow'];
 
 function definitionsFile(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-catalog-'));
@@ -45,6 +45,20 @@ test('lists available presets with defaults on each AI node and on SDD reviewEac
   const reviewEach = flows[1].def.nodes.find(({ kind }) => kind === 'implement')?.implement?.reviewEach;
   assert.deepEqual(reviewEach, { ...codex, maxRework: 2 });
   assert.deepEqual(PRESETS, before);
+});
+
+test('stored parallel nodes are accepted and the flow preset resolves', (t) => {
+  const base = { id: 'implement', kind: 'implement', label: 'Implement', x: 0, y: 0, ai: 'codex' };
+  assert.equal(isStoredNode({ ...base, implement: { mode: 'parallel', maxParallel: 4 } }), true);
+  assert.equal(isStoredNode({ ...base, implement: { mode: 'parallel', maxParallel: '4' } }), false);
+  assert.equal(isStoredNode({ ...base, implement: { mode: 'both' } }), false);
+  const catalog = new FlowCatalog({ policy: () => policy, file: definitionsFile(t) });
+  assert.ok(catalog.list().some(({ id }) => id === 'flow'));
+  const resolved = catalog.resolve('flow');
+  assert.equal(resolved.ok, true);
+  if (!resolved.ok) return;
+  const implement = resolved.def.nodes.find(({ kind }) => kind === 'implement')?.implement;
+  assert.deepEqual(implement, { mode: 'parallel', maxParallel: 3, reviewEach: { ...codex, maxRework: 2 } });
 });
 
 test('reports missing Codex combinations and resolves against the current policy on every call', (t) => {
@@ -127,7 +141,7 @@ test('loads and resolves saved definitions while skipping malformed entries with
   const catalog = new FlowCatalog({ policy: () => policy, file });
   const flows = catalog.list();
   assert.deepEqual(flows.map(({ id }) => id), [...presetIds, saved.id]);
-  const savedEntry = flows[2];
+  const savedEntry = flows[presetIds.length];
   assert.equal(savedEntry.preset, false);
   assert.equal(savedEntry.available, true);
   assert.deepEqual(catalog.resolve(saved.id), { ok: true, def: savedEntry.def });

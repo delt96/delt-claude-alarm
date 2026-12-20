@@ -119,16 +119,32 @@ function normalizeNode(node: StepNode, opts: ValidationOptions, addError: AddErr
       maxRework: normalizeMaxRework(node.review.maxRework, 'review.maxRework', node.id, addError),
     };
   }
-  if (node.kind === 'implement' && node.implement?.reviewEach) {
+  if (node.kind === 'implement' && node.implement) {
+    const { mode, maxParallel } = node.implement;
+    if (mode !== 'sequential' && mode !== 'parallel') {
+      addError('bad_value', 'implement.mode is invalid.', node.id);
+    } else if (mode === 'sequential') {
+      if (maxParallel !== undefined) addError('bad_value', 'implement.maxParallel is only for parallel mode.', node.id);
+    } else {
+      if (maxParallel !== undefined && (!Number.isInteger(maxParallel) || maxParallel < 2 || maxParallel > 5)) {
+        addError('bad_value', 'implement.maxParallel must be an integer from 2 to 5.', node.id);
+      }
+      if (node.onFail?.mode === 'skip') {
+        addError('skip_not_allowed', 'A parallel implementation cannot be skipped on failure.', node.id);
+      }
+      result.implement = { ...node.implement, maxParallel: maxParallel ?? 3 };
+    }
     const { reviewEach } = node.implement;
-    validateCombo(reviewEach, node.id, opts, addError, 'reviewEach.');
-    result.implement = {
-      ...node.implement,
-      reviewEach: {
-        ...reviewEach,
-        maxRework: normalizeMaxRework(reviewEach.maxRework, 'reviewEach.maxRework', node.id, addError),
-      },
-    };
+    if (reviewEach) {
+      validateCombo(reviewEach, node.id, opts, addError, 'reviewEach.');
+      result.implement = {
+        ...result.implement!,
+        reviewEach: {
+          ...reviewEach,
+          maxRework: normalizeMaxRework(reviewEach.maxRework, 'reviewEach.maxRework', node.id, addError),
+        },
+      };
+    }
   }
   return result;
 }

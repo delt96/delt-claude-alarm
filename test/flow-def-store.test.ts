@@ -119,6 +119,22 @@ test('readEditable lists what loadDefinitions accepts, invalid UTF-8 bytes inclu
   assert.deepEqual(fs.readFileSync(file), bytes);
 });
 
+test('a parallel implementation node is saved as given', (t) => {
+  const file = path.join(tempDir(t), 'definitions.json');
+  const plain = { id: 'implement', kind: 'implement', label: 'Implement', x: 0, y: 0, ai: 'codex' };
+  const nodes = [
+    { ...goodEntry.nodes[0], id: 'a' },
+    { ...plain, id: 'b', implement: { mode: 'parallel' } },
+    { ...plain, id: 'c', implement: { mode: 'parallel', maxParallel: 4, reviewEach: { ai: 'codex' } } },
+  ] as unknown as Parameters<typeof saveDefinition>[1]['nodes'];
+  const edges = [{ from: 'a', to: 'b', kind: 'next' }, { from: 'b', to: 'c', kind: 'next' }] as const;
+  const saved = saveDefinition(file, { name: 'Mine', nodes, edges: [...edges], baseHash: NO_FILE_HASH });
+  assert.ok(saved);
+  const back = readEditable(file).defs[0] as { nodes: { id: string; implement?: unknown }[] };
+  assert.deepEqual(back.nodes[1].implement, { mode: 'parallel' });
+  assert.deepEqual(back.nodes[2].implement, { mode: 'parallel', maxParallel: 4, reviewEach: { ai: 'codex' } });
+});
+
 test('readEditable matches loadDefinitions for missing, non-array, unreadable and mixed files', (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, 'definitions.json');

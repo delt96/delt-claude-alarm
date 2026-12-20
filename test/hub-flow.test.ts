@@ -373,7 +373,7 @@ test('meta resolves preset nodes, reports preflight and includes catalog problem
   await fx.start(fx.flow, { caps: { ...ALL_CAPS, claude: { ...ALL_CAPS.claude, readOnly: false } } });
   const meta = await (await get(META)).json();
   assert.ok(meta.problems.includes('Definitions file must contain a JSON array.'));
-  assert.deepEqual(meta.flows.map((f: { id: string }) => f.id), ['design-then-implement', 'sdd']);
+  assert.deepEqual(meta.flows.map((f: { id: string }) => f.id), ['design-then-implement', 'sdd', 'flow']);
   for (const flow of meta.flows) {
     assert.equal(flow.available, true);
     assert.equal(flow.def.nodes[0].model, COMBOS[0].model);
