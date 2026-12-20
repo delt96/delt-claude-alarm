@@ -1,0 +1,106 @@
+<style>
+.mk{font:13px/1.45 system-ui,'Segoe UI',sans-serif;color:#ddd}
+.mk h2{font-size:15px;margin:18px 0 6px;color:#fff}
+.scr{background:#1b1d22;border:1px solid #3a3d45;border-radius:8px;padding:10px;margin-bottom:8px}
+.row{display:flex;gap:10px}
+.col{flex:1;min-width:0}
+.pn{background:#23262d;border:1px solid #3a3d45;border-radius:6px;padding:8px}
+.new{outline:2px dashed #e0a030;outline-offset:2px;position:relative}
+.chg{outline:2px dashed #4aa3ff;outline-offset:2px;position:relative}
+.no{position:absolute;top:-10px;left:-10px;background:#e0a030;color:#111;border-radius:50%;width:20px;height:20px;font-weight:700;text-align:center;line-height:20px;font-size:12px}
+.chg .no{background:#4aa3ff}
+.node{display:inline-block;width:170px;border:1px solid #555;border-left:4px solid #2f80ed;border-radius:6px;padding:6px 8px;margin:4px;background:#2a2d34;font-size:12px;vertical-align:top}
+.node.ylw{border-left-color:#e0a030}.node.grn{border-left-color:#27ae60}
+.dim{color:#999;font-size:11px}
+.btn{display:inline-block;border:1px solid #666;border-radius:5px;padding:2px 9px;margin:2px;font-size:12px}
+.btn.p{border-color:#e0a030;color:#e0a030}.btn.d{border-color:#e05050;color:#e07070}
+table.t{border-collapse:collapse;width:100%;font-size:12px}
+table.t td,table.t th{border-bottom:1px solid #3a3d45;padding:3px 6px;text-align:left}
+.b{display:inline-block;border-radius:9px;padding:0 7px;font-size:11px;border:1px solid #666}
+.b.run{border-color:#2f80ed;color:#6aa8ff}.b.ok{border-color:#27ae60;color:#5fd38d}.b.w{border-color:#e0a030;color:#e0a030}.b.q{color:#aaa}
+.legend span{margin-right:14px}
+ol.notes li{margin:3px 0}
+select,.inp{background:#2a2d34;border:1px solid #555;border-radius:4px;color:#ddd;padding:2px 6px;font-size:12px}
+</style>
+<div class="mk">
+<p class="legend"><span><b style="color:#e0a030">주황 점선</b> = 새로 생김</span><span><b style="color:#4aa3ff">파란 점선</b> = 바뀜</span><span>나머지는 지금 화면 그대로</span></p>
+
+<h2>A. 흐름 편집 — 구현 노드를 고른 상태</h2>
+<div class="scr"><div class="row">
+ <div class="col" style="flex:2">
+  <div class="dim">도식</div>
+  <span class="node">2 Write plan<br><span class="dim">작성 · Claude · opus</span></span>
+  <span class="node chg"><span class="no">2</span>4 Implement<br><span class="dim">구현 · Codex · gpt-6.2-sol<br>동시에 · 최대 3 · 작업마다 리뷰</span></span>
+ </div>
+ <div class="col pn">
+  <div class="dim">선택한 단계 — 구현</div>
+  <div>담당 AI <select><option>Codex</option></select> 모델 <select><option>gpt-6.2-sol</option></select></div>
+  <div class="new" style="margin:10px 0;padding:6px"><span class="no">1</span>
+   방식 <select><option>동시에</option><option>순서대로</option></select><br>
+   최대 동시 수 <input class="inp" value="3" style="width:40px"> <span class="dim">2~5, 기본 3</span><br>
+   <span class="dim">계획의 '의존:'·'파일:' 줄로 함께 돌 작업을 고릅니다. 파일 줄이 없는 작업은 혼자 돕니다.</span>
+  </div>
+  <label>☑ 작업마다 리뷰</label> <span class="dim">(그대로)</span>
+ </div>
+</div></div>
+
+<h2>B. 실행 화면 — 구현 단계가 도는 중, 작업 하나가 충돌</h2>
+<div class="scr">
+ <div class="chg" style="padding:4px 6px;margin-bottom:10px"><span class="no">3</span>
+  실행 <b>mxab12-…</b> · flow 방식 · claude-alarm &nbsp; <span class="b run">진행</span> &nbsp; <b>4 Implement</b> — 작업 2개 진행 · <span style="color:#e0a030">1개 확인 필요</span> · 2/6 합침
+ </div>
+ <div class="row">
+  <div class="col" style="flex:2">
+   <span class="node grn">3 Approve plan<br><span class="dim">완료</span></span>
+   <span class="node ylw chg"><span class="no">4</span>4 Implement<br><span class="dim">진행 · 확인 필요 1</span></span>
+   <span class="node">5 Final review<br><span class="dim">대기</span></span>
+  </div>
+  <div class="col pn" style="flex:1.4">
+   <div class="dim">선택한 단계 — 4 Implement</div>
+   <div class="new pn" style="margin:10px 0;border-color:#e0a030"><span class="no">5</span>
+    <b>T3 합치기 충돌</b> <span class="dim">— 작업 브랜치를 실행 브랜치에 합치다 충돌</span><br>
+    <span class="dim">충돌 파일:</span> src/dashboard/flow.html<br>
+    <span class="dim">먼저 합쳐진 T2가 같은 곳을 고쳤습니다. 다른 작업은 계속 돌고 있습니다.</span><br>
+    <span class="btn p">AI 재작업</span><span class="btn d">중단</span>
+    <div class="dim">AI 재작업: 지금 실행 브랜치 위에서 T3을 다시 구현하고, 리뷰·합치기를 다시 거칩니다. 중단: 실행 전체를 멈춥니다.</div>
+   </div>
+   <div class="new" style="padding:4px"><span class="no">6</span>
+   <table class="t"><tr><th>작업</th><th>제목</th><th>의존</th><th>상태</th><th>시도</th></tr>
+    <tr><td>T1</td><td>계획 형식 파싱</td><td>없음</td><td><span class="b ok">합침</span></td><td>1</td></tr>
+    <tr><td>T2</td><td>노드 폼 방식 선택</td><td>없음</td><td><span class="b ok">합침</span></td><td>1</td></tr>
+    <tr><td>T3</td><td>승인 목록 의존 표시</td><td>T1</td><td><span class="b w">충돌 확인</span></td><td>1</td></tr>
+    <tr><td>T4</td><td>엔진 시도 집합</td><td>T1</td><td><span class="b run">구현 중</span></td><td>1</td></tr>
+    <tr><td>T5</td><td>합치기 대기열</td><td>T4</td><td><span class="b q">대기 (T4)</span></td><td>–</td></tr>
+    <tr><td>T6</td><td>프리셋</td><td>없음</td><td><span class="b run">리뷰 중</span></td><td>2</td></tr>
+   </table></div>
+  </div>
+ </div>
+ <div class="chg" style="margin-top:10px;padding:4px 6px;font-size:12px"><span class="no">7</span>
+  <div class="dim">기록</div>
+  오후 3:12:40 Implement 작업 T2 합침 · a1b2c3d<br>
+  오후 3:13:05 Implement 작업 T3 <span style="color:#e0a030">합치기 충돌</span> · src/dashboard/flow.html<br>
+  오후 3:13:06 Implement 시도 7 (작업 T6) · Codex · completed
+ </div>
+</div>
+
+<h2>C. 계획 승인 — 작업 목록</h2>
+<div class="scr"><div class="pn chg" style="max-width:560px"><span class="no">8</span>
+ <b>작업 목록</b>
+ <div>▸ T3 승인 목록 의존 표시 &nbsp;<span class="dim">의존: T1 · 파일: src/dashboard/flow.html, test/dashboard-flow.test.ts</span></div>
+ <div>▸ T4 엔진 시도 집합 &nbsp;<span class="dim">의존: T1 · 파일: src/flow/engine.ts, src/flow/types.ts</span></div>
+ <div>▸ T6 프리셋 &nbsp;<span class="dim">의존: 없음 · 파일: (적지 않음 — 혼자 돎)</span></div>
+ <span class="btn p">승인</span><span class="btn">반려</span>
+</div></div>
+
+<h2>번호 설명</h2>
+<ol class="notes">
+<li><b>방식 선택 (새로 생김)</b>: 구현 노드 폼에 "순서대로/동시에"와 "최대 동시 수"(동시에일 때만). 프리셋은 지금처럼 편집 불가, "flow 방식" 프리셋이 목록에 더해짐</li>
+<li><b>노드 상자 문구 (바뀜)</b>: 지금 "순서대로 · 작업마다 리뷰" 자리에 방식과 최대 수</li>
+<li><b>실행 막대 (바뀜)</b>: 구현 단계가 돌 때 "작업 N개 진행 · M개 확인 필요 · 합친 수/전체"</li>
+<li><b>도식 노드 색 (바뀜)</b>: 구현이 도는 중이어도 확인 대기 작업이 있으면 노란 테두리와 "확인 필요 N"</li>
+<li><b>작업 확인 카드 (새로 생김)</b>: 확인 대기 작업마다 카드 하나. 합치기 충돌은 충돌 파일과 "AI 재작업/중단". 작업 실패·리뷰 한도 소진도 같은 자리에 지금의 선택지로 나옴</li>
+<li><b>작업 표 (새로 생김)</b>: 구현 노드를 고르면 작업마다 의존·상태·시도 수. 대기 중이면 무엇을 기다리는지(의존 작업 또는 겹치는 파일)</li>
+<li><b>기록 줄 (바뀜)</b>: "작업 Tx 합침", "작업 Tx 합치기 충돌" 줄이 더해짐</li>
+<li><b>승인 화면 작업 목록 (바뀜)</b>: 작업 제목 옆에 의존과 파일. 펼치면 본문은 지금처럼</li>
+</ol>
+</div>
