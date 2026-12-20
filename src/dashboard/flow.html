@@ -182,10 +182,35 @@
   .box .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .box .why { margin-top: 4px; font-size: 12px; color: var(--text-dim); }
   .box textarea, .box select { width: 100%; margin-top: 4px; }
-  .preview { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+  .preview { max-height: 400px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+  .preview.md { white-space: normal; }
+  .md { line-height: 1.5; overflow-wrap: anywhere; }
+  .md > * + * { margin-top: 6px; }
+  .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin-top: 12px; font-weight: 600; line-height: 1.3; }
+  .md > :first-child { margin-top: 0; }
+  .md h1 { font-size: 17px; }
+  .md h2 { font-size: 15px; }
+  .md h3 { font-size: 14px; }
+  .md h4, .md h5, .md h6 { font-size: 13px; }
+  .md h6 { color: var(--text-dim); }
+  .md ul, .md ol { padding-left: 20px; }
+  .md li > ul, .md li > ol { margin-top: 2px; }
+  .md pre { overflow-x: auto; white-space: pre; word-break: normal; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
+  .md code { padding: 0 3px; border-radius: 4px; background: var(--surface-2); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .md pre code { padding: 0; background: none; }
+  .md a { color: var(--blue); }
+  .md hr { border: 0; border-top: 1px solid var(--border); }
+  .md table { width: auto; max-width: 100%; display: block; overflow-x: auto; border-collapse: collapse; }
+  .md th, .md td { padding: 4px 8px; border: 1px solid var(--border); white-space: normal; vertical-align: top; }
+  .md th { background: var(--surface-2); color: var(--text); font-weight: 600; }
+  .md tbody tr { cursor: auto; }
+  .md tbody tr:hover { background: none; }
   .flash { margin-bottom: 8px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--red); color: var(--red-text); }
   .flash.ok { border-color: var(--green); color: var(--green-text); }
   .tasks { margin: 4px 0 0 18px; }
+  .tasks summary { cursor: pointer; }
+  .tasks details > .md { margin: 4px 0 6px; padding: 6px 8px; border-left: 2px solid var(--border); }
+  .tasks details > .why { margin-bottom: 6px; }
 
   footer { display: grid; grid-template-columns: 40% 60%; min-height: 0; border-top: 1px solid var(--border); }
   footer .panel + .panel { border-left: 1px solid var(--border); }
@@ -1105,13 +1130,318 @@
     else if (field === 'reviewEach.maxRework') value = node.implement && node.implement.reviewEach && node.implement.reviewEach.maxRework;
     return value === undefined || value === null ? '' : String(value);
   }
+
+  function readableUrl(url) {
+    try { return decodeURI(url); } catch { return url; }
+  }
+
+  function splitTrailing(url) {
+    const count = (s, ch) => s.split(ch).length - 1;
+    let opens = count(url, '('), closes = count(url, ')');
+    let openBrackets = count(url, '['), closeBrackets = count(url, ']');
+    let end = url.length;
+    while (end > 0) {
+      const c = url[end - 1];
+      if (`.,;:!?'"*_~`.includes(c)) end--;
+      else if (c === ')' && closes > opens) { closes--; end--; }
+      else if (c === ']' && closeBrackets > openBrackets) { closeBrackets--; end--; }
+      else break;
+    }
+    return [url.slice(0, end), url.slice(end)];
+  }
+
+  // Copy of src/shared/links.ts (also copied in index.html); test/dashboard-links.test.ts runs every copy on one case list.
+  // Unlike the other copies, keep gets a third argument (true for a bare URL) so inlineMarkdown can tell label sources apart.
+  function linkify(text, keep) {
+    return text.replace(/\[([^\]\n]{1,300})\]\(([^\s()\u0000\uE000\uE001]*(?:\([^\s()\u0000\uE000\uE001]*\)[^\s()\u0000\uE000\uE001]*)*)\)|(https?:\/\/[^\s<>"'`\u0000\uE000\uE001]+)/gi, (match, title, href, bare) => {
+      if (bare === undefined) return /^https?:\/\//i.test(href) ? keep(href, title, false) : match;
+      const [url, tail] = splitTrailing(bare);
+      return /^https?:\/\/./i.test(url) ? keep(url, readableUrl(url), true) + tail : match;
+    });
+  }
+
+  // A code span closes only on a backtick run of the same length; precomputing the next run of each length keeps this linear.
+  function keepCodeSpans(src, keep) {
+    const runs = [...src.matchAll(/`+/g)];
+    const nextSame = [];
+    const seen = new Map();
+    for (let k = runs.length - 1; k >= 0; k--) {
+      nextSame[k] = seen.get(runs[k][0].length);
+      seen.set(runs[k][0].length, k);
+    }
+    let out = '';
+    let pos = 0;
+    for (let k = 0; k < runs.length; k++) {
+      const open = runs[k];
+      const m = nextSame[k];
+      if (open.index < pos || m === undefined) continue;
+      let body = src.slice(open.index + open[0].length, runs[m].index);
+      if (body.length >= 2 && body[0] === ' ' && body.at(-1) === ' ' && body.trim()) body = body.slice(1, -1);
+      out += src.slice(pos, open.index) + keep(`<code>${esc(body)}</code>`);
+      pos = runs[m].index + runs[m][0].length;
+    }
+    return out + src.slice(pos);
+  }
+
+  function inlineMarkdown(text) {
+    const kept = [];
+    const keep = (part) => `\uE000${kept.push(part) - 1}\uE001`;
+    // Single restore pass on purpose: a recursive restore would expand code into href attributes.
+    const restore = (html) => html.replace(/\uE000(\d+)\uE001/g, (m, n) => kept[Number(n)] ?? m);
+    let src = String(text ?? '').replace(/[\uE000\uE001]/g, '\uFFFD');
+    src = keepCodeSpans(src, keep);
+    src = linkify(src, (href, label, bare) => {
+      // Bare-URL labels come from readableUrl, which can percent-decode markers; only explicit [label](url) text holds real placeholders.
+      const text = bare ? esc(label.replace(/[\uE000\uE001]/g, '\uFFFD')) : restore(esc(label));
+      return keep(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`);
+    });
+    let html = esc(src);
+    html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    return restore(html);
+  }
+
+  // Same fence rules as readFence/closesFence in src/flow/tasks.ts, so task parsing and the preview agree on what is code.
+  function mdFence(line) {
+    const marker = /^(?:`{3,}|~{3,})/.exec(line)?.[0];
+    if (!marker) return undefined;
+    const info = line.slice(marker.length).trim();
+    if (marker[0] === '`' && info.includes('`')) return undefined;
+    return { marker, info };
+  }
+
+  // Same as isBlank in src/flow/text.ts: the engine counts U+200B and U+2060 as blank, so a closing fence followed by them still closes.
+  function mdBlank(s) {
+    return !/[^\s\u200B\u2060]/u.test(s);
+  }
+
+  function mdClosesFence(opener, line) {
+    const close = mdFence(line.trim());
+    return !!close && close.marker.startsWith(opener.marker) && mdBlank(close.info);
+  }
+
+  function mdIndent(line) {
+    let width = 0;
+    for (const c of line) {
+      if (c === ' ') width++;
+      else if (c === '\t') width += 4 - (width % 4);
+      else break;
+    }
+    return width;
+  }
+
+  function mdColumns(s) {
+    let width = 0;
+    for (const c of s) width += c === '\t' ? 4 - (width % 4) : 1;
+    return width;
+  }
+
+  // Same wrapper rule as parsePlanTasks in src/flow/tasks.ts: the engine parses a plan without its outer fence but stores the text as is.
+  function unwrapPlanFence(text) {
+    const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+    const first = lines.findIndex((l) => !mdBlank(l));
+    if (first === -1) return String(text ?? '');
+    let last = lines.length - 1;
+    while (last > first && mdBlank(lines[last])) last--;
+    const opening = mdFence(lines[first].trim());
+    const closing = mdFence(lines[last].trim());
+    if (first < last && opening && opening.marker[0] === '`' && closing && ['', 'markdown', 'md'].includes(opening.info.toLowerCase())
+      && closing.marker.startsWith(opening.marker) && mdBlank(closing.info)) {
+      return lines.slice(first + 1, last).join('\n');
+    }
+    return String(text ?? '');
+  }
+
+  function mdDedent(line, width) {
+    let col = 0;
+    let k = 0;
+    while (k < line.length && col < width && (line[k] === ' ' || line[k] === '\t')) {
+      col += line[k] === '\t' ? 4 - (col % 4) : 1;
+      k++;
+    }
+    return line.slice(k);
+  }
+
+  const MD_TABLE_SEP = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
+  const MD_PIPE = /(?<!\\)\|/;
+  const MD_ITEM = /^([ \t]*)([-*+]|(\d+)[.)])(?:[ \t]+(.*))?$/;
+
+  function mdCells(line) {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+    return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+  }
+
+  function renderMarkdown(text) {
+    const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let para = [];
+    const lists = [];
+    let listGap = false;
+    const code = (body) => '<pre><code>' + esc(body) + '</code></pre>';
+    const flushPara = () => {
+      if (para.length) out.push('<p>' + para.map(inlineMarkdown).join('<br>') + '</p>');
+      para = [];
+    };
+    const closeLists = () => {
+      while (lists.length) out.push('</li></' + lists.pop().type + '>');
+      listGap = false;
+    };
+    const flush = () => { flushPara(); closeLists(); };
+    // Returns the index of the closing fence line (or lines.length when the fence is never closed).
+    const codeBlock = (start, fence, dedent) => {
+      const body = [];
+      let j = start;
+      for (; j < lines.length && !mdClosesFence(fence, lines[j]); j++) body.push(dedent ? mdDedent(lines[j], dedent) : lines[j]);
+      out.push(code(body.join('\n')));
+      return j;
+    };
+
+    let i = 0;
+    if (lines[0].trimEnd() === '---') {
+      const end = lines.findIndex((l, n) => n > 0 && l.trimEnd() === '---');
+      // Only YAML-looking lines count; a document wrapped in "---" rules must not turn into one code block.
+      if (end > 0 && lines.slice(1, end).every((l) => /^(?:\s*|\s*#.*|\s+\S.*|\s*-(?:\s.*)?|[^\s:][^:]*:(?:\s.*)?)$/.test(l))) {
+        out.push(code(lines.slice(0, end + 1).join('\n')));
+        i = end + 1;
+      }
+    }
+
+    for (; i < lines.length; i++) {
+      const line = lines[i];
+      const content = line.trim();
+
+      const fence = mdFence(content);
+      if (fence) {
+        const fenceIndent = mdIndent(line);
+        // A fence indented past the current item's marker belongs to that item, so the list (and its numbering) goes on after it.
+        const inItem = lists.length > 0 && fenceIndent > lists[lists.length - 1].last;
+        if (inItem) flushPara();
+        else flush();
+        i = codeBlock(i + 1, fence, inItem ? fenceIndent : 0);
+        if (inItem) listGap = false;
+        continue;
+      }
+
+      if (!content) {
+        flushPara();
+        if (lists.length) listGap = true;
+        continue;
+      }
+
+      const heading = /^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?$/.exec(content);
+      if (heading) {
+        flush();
+        const n = heading[1].length;
+        out.push('<h' + n + '>' + inlineMarkdown(heading[2]) + '</h' + n + '>');
+        continue;
+      }
+
+      if (!para.length && /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(content)) {
+        flush();
+        out.push('<hr>');
+        continue;
+      }
+
+      const next = lines[i + 1];
+      // A pipe on either the header or the separator is required, otherwise "text\n---" would become a table.
+      if (next !== undefined && MD_TABLE_SEP.test(next.trim()) && (MD_PIPE.test(content) || next.includes('|'))) {
+        flush();
+        const head = mdCells(content);
+        const rows = [];
+        let j = i + 2;
+        for (; j < lines.length; j++) {
+          const row = lines[j].trim();
+          if (!row || !MD_PIPE.test(row) || mdFence(row) || /^#{1,6}[ \t]/.test(row) || MD_ITEM.test(lines[j])) break;
+          rows.push(mdCells(lines[j]));
+        }
+        const cell = (tag, c) => '<' + tag + '>' + inlineMarkdown(c) + '</' + tag + '>';
+        out.push('<table><thead><tr>' + head.map((c) => cell('th', c)).join('') + '</tr></thead>'
+          + (rows.length ? '<tbody>' + rows.map((r) => '<tr>' + Array.from({ length: Math.max(head.length, r.length) }, (_, k) => cell('td', r[k] ?? '')).join('') + '</tr>').join('') + '</tbody>' : '')
+          + '</table>');
+        i = j - 1;
+        continue;
+      }
+
+      const item = MD_ITEM.exec(line);
+      if (item && (!para.length || item[4])) {
+        flushPara();
+        const indent = mdIndent(item[1]);
+        const type = item[3] === undefined ? 'ul' : 'ol';
+        // base: first item's indent, closes the level when a later item is shallower; last: previous item's indent, decides nesting.
+        let top = lists[lists.length - 1];
+        if (top && indent < top.last + 2) {
+          while (lists.length > 1 && indent < top.base) {
+            out.push('</li></' + lists.pop().type + '>');
+            top = lists[lists.length - 1];
+          }
+        }
+        if (!top || indent >= top.last + 2) {
+          out.push('<' + type + '><li>');
+          lists.push({ type, base: indent, last: indent });
+        } else if (top.type !== type) {
+          out.push('</li></' + top.type + '><' + type + '><li>');
+          top.type = type;
+          top.base = indent;
+          top.last = indent;
+        } else {
+          out.push('</li><li>');
+          top.last = indent;
+        }
+        listGap = false;
+        const itemFence = item[4] && mdFence(item[4].trim());
+        if (itemFence) {
+          i = codeBlock(i + 1, itemFence, mdColumns(line.slice(0, line.length - item[4].length)));
+          continue;
+        }
+        out.push(inlineMarkdown((item[4] ?? '').trim()));
+        continue;
+      }
+
+      if (lists.length && !listGap) {
+        out.push('<br>' + inlineMarkdown(content));
+        continue;
+      }
+      // An indented line after a blank line is still part of the current item, so the list keeps its numbering.
+      if (lists.length && mdIndent(line) > lists[lists.length - 1].last) {
+        out.push('<br><br>' + inlineMarkdown(content));
+        listGap = false;
+        continue;
+      }
+      closeLists();
+      para.push(content);
+    }
+    flush();
+    return out.join('');
+  }
+
+  function previewHtml(preview, raw, plan) {
+    if (!preview) return '';
+    const text = preview.text ?? '';
+    if (!preview.ok) return '<div class="dim">' + esc(text) + '</div>';
+    return '<div class="actions"><button type="button" data-preview-raw>' + (raw ? '렌더링 보기' : '원문 보기') + '</button></div>'
+      + (raw ? '<pre class="preview">' + esc(text) + '</pre>' : '<div class="preview md">' + renderMarkdown(plan ? unwrapPlanFence(text) : text) + '</div>');
+  }
+
+  function tasksHtml(artifactId, tasks, openSet) {
+    return '<ol class="tasks">' + (tasks || []).map((t) => {
+      const key = artifactId + ':' + t.id;
+      const body = String(t.body ?? '');
+      const done = String(t.done ?? '');
+      return '<li><details data-task-key="' + esc(key) + '"' + (openSet && openSet.has(key) ? ' open' : '') + '>'
+        + '<summary>' + esc(t.id + ' ' + t.title) + '</summary>'
+        + (body.trim() ? '<div class="md">' + renderMarkdown(body) + '</div>' : '')
+        + (done.trim() ? '<div class="why">완료 조건: ' + esc(done) + '</div>' : '')
+        + '</details></li>';
+    }).join('') + '</ol>';
+  }
   // --- end flow helpers ---
 
   const $ = (sel) => document.querySelector(sel);
   const CONFIG_EXAMPLE = '"flow": { "enabled": true, "combos": [{ "ai": "codex", "model": "…", "effort": "high" }], "repos": [{ "id": "alarm", "path": "C:/workspace/claude-alarm" }], "docDirs": [{ "id": "vault-alarm", "path": "…" }], "allowFullAccessImplement": true }';
   const state = {
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
-    flash: null, decisionBusy: null, confirmRelease: null, preview: null, graphKey: '', connected: false,
+    flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), graphKey: '', connected: false,
     defs: null, defsError: '', defNotice: null, savedIssues: null, edit: null, editSeq: 0, editBusy: false, editMsg: null, wantFlow: null,
   };
   let socket = null;
@@ -1225,6 +1555,8 @@
     beginSelection(runId);
     state.selectedNode = null;
     state.preview = null;
+    state.previewRaw = false;
+    state.openTasks.clear();
     state.flash = null;
     state.confirmRelease = null;
     state.chatPending = null;
@@ -1238,16 +1570,20 @@
     const url = artifactUrl(runId, artifactId);
     if (!url) return;
     const token = { runId, seq: selection.seq };
-    state.preview = { artifactId, text: '불러오는 중…' };
+    const loading = { artifactId, ok: false, text: '불러오는 중…' };
+    state.preview = loading;
+    state.previewRaw = false;
     renderSide();
+    // A later open (or closing the preview) replaces state.preview, so a slower earlier response must not land on it.
+    const stillMine = () => isCurrentSelection(token) && state.preview === loading;
     try {
       const res = await fetch(url, { credentials: 'same-origin' });
       const text = res.ok ? await res.text() : '산출물을 읽지 못함(HTTP ' + res.status + ')';
-      if (!isCurrentSelection(token)) return;
-      state.preview = { artifactId, text };
+      if (!stillMine()) return;
+      state.preview = { artifactId, ok: res.ok, text };
     } catch (err) {
-      if (!isCurrentSelection(token)) return;
-      state.preview = { artifactId, text: '산출물을 읽지 못함: ' + err.message };
+      if (!stillMine()) return;
+      state.preview = { artifactId, ok: false, text: '산출물을 읽지 못함: ' + err.message };
     }
     renderSide();
   }
@@ -2264,9 +2600,9 @@
         const artifact = (run.artifacts || []).find((a) => a.id === p.artifactId);
         body = '<h3>사람 확인 — 산출물 v' + esc(p.artifactVersion) + '</h3>'
           + (artifact ? '<div class="dim">' + esc(artifact.file) + '</div>' : '')
-          + (p.tasks && p.tasks.length ? '<div>작업 목록</div><ol class="tasks">' + p.tasks.map((t) => '<li>' + esc(t.id + ' ' + t.title) + '</li>').join('') + '</ol>' : '')
+          + (p.tasks && p.tasks.length ? '<div>작업 목록</div>' + tasksHtml(p.artifactId, p.tasks, state.openTasks) : '')
           + '<div class="actions"><button type="button" id="showArtifact">산출물 보기</button></div>'
-          + (state.preview && state.preview.artifactId === p.artifactId ? '<pre class="preview">' + esc(state.preview.text) + '</pre>' : '')
+          + (state.preview && state.preview.artifactId === p.artifactId ? artifactPreviewHtml(run) : '')
           + '<div class="actions"><button type="button" class="ok" id="approveBtn"' + (busy ? ' disabled' : '') + '>승인</button></div>'
           + '<label>반려 의견(필수)<textarea id="rejectComment" rows="3">' + esc(state.rejectComment || '') + '</textarea></label>'
           + '<label>되돌릴 단계<select id="rejectTo">' + targets.map((t) => '<option value="' + esc(t.id) + '"' + (t.id === chosen ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('') + '</select></label>'
@@ -2308,6 +2644,33 @@
       + '<div class="actions"><button type="button" class="danger" id="releaseYes">해제</button><button type="button" id="releaseNo">그만두기</button></div></div>';
   }
 
+  function artifactPreviewHtml(run) {
+    // kind 'plan' is stored only after parsePlanTasks succeeded, so its outer fence is the one the engine stripped.
+    const artifact = ((run && run.artifacts) || []).find((a) => a.id === state.preview.artifactId);
+    return '<div data-preview-for="' + esc((run ? run.id : '') + ':' + state.preview.artifactId) + '">'
+      + previewHtml(state.preview, state.previewRaw, !!artifact && artifact.kind === 'plan') + '</div>';
+  }
+
+  function savePanelState(side) {
+    // 'toggle' arrives asynchronously, so a redraw can come before it; read the open state from the DOM first.
+    // Skip a panel drawn for an earlier selection (even of the same run), or selectRun's clear of openTasks would be undone.
+    if (side.dataset.selectionSeq === String(selection.seq)) {
+      side.querySelectorAll('details[data-task-key]').forEach((d) => {
+        if (d.open) state.openTasks.add(d.dataset.taskKey);
+        else state.openTasks.delete(d.dataset.taskKey);
+      });
+    }
+    const el = side.querySelector('[data-preview-for] .preview');
+    return el ? { key: el.closest('[data-preview-for]').dataset.previewFor, top: el.scrollTop } : null;
+  }
+
+  function restorePreviewScroll(side, saved) {
+    if (!saved || !saved.top) return;
+    const box = [...side.querySelectorAll('[data-preview-for]')].find((el) => el.dataset.previewFor === saved.key);
+    const el = box && box.querySelector('.preview');
+    if (el) el.scrollTop = saved.top;
+  }
+
   // Run events re-render the side panel; while editing only edit actions may, so the form keeps its input.
   function renderSide(force) {
     if (state.edit) {
@@ -2315,6 +2678,8 @@
       return;
     }
     const side = $('#side');
+    const saved = savePanelState(side);
+    side.dataset.selectionSeq = String(selection.seq);
     const src = graphSource();
     const run = currentRun();
     if (!src) { side.innerHTML = '<div class="dim">흐름을 고르거나 실행을 고르세요.</div>'; return; }
@@ -2334,9 +2699,10 @@
       html += attemptsHtml(step);
     }
     if (state.preview && !(step && step.pause && step.pause.kind === 'approve' && step.pause.artifactId === state.preview.artifactId)) {
-      html += '<div class="box"><h3>산출물 ' + esc(state.preview.artifactId) + '</h3><pre class="preview">' + esc(state.preview.text) + '</pre></div>';
+      html += '<div class="box"><h3>산출물 ' + esc(state.preview.artifactId) + '</h3>' + artifactPreviewHtml(run) + '</div>';
     }
     side.innerHTML = html;
+    restorePreviewScroll(side, saved);
     wireSide(run, step);
   }
 
@@ -2479,6 +2845,15 @@
     on('#releaseYes', () => {
       const { action } = state.confirmRelease;
       sendDecision(run.id, action.nodeId, action.visit, 'release');
+    });
+    on('[data-preview-raw]', () => { state.previewRaw = !state.previewRaw; renderSide(); });
+    // 'toggle' does not bubble, so each <details> needs its own listener.
+    $('#side').querySelectorAll('details[data-task-key]').forEach((d) => {
+      d.addEventListener('toggle', () => {
+        if (!d.isConnected) return;
+        if (d.open) state.openTasks.add(d.dataset.taskKey);
+        else state.openTasks.delete(d.dataset.taskKey);
+      });
     });
     if (!step || !step.pause) return;
     const p = step.pause;
