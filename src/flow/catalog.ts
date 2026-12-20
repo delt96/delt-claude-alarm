@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { validateDefinition } from './definition.js';
+import { validateDefinition, type DefinitionError } from './definition.js';
 import type { FlowPolicy } from './policy.js';
 import { PRESETS } from './presets.js';
 import { isBlank } from './text.js';
@@ -12,7 +12,7 @@ const optionalString = (value: unknown): boolean => value === undefined || typeo
 const optionalNumber = (value: unknown): boolean => value === undefined || typeof value === 'number';
 
 // Check the JSON shape before passing it to the graph validator, which expects typed nodes and edges.
-function isStoredNode(value: unknown): value is StepNode {
+export function isStoredNode(value: unknown): value is StepNode {
   if (!isRecord(value)) return false;
   const { id, kind, label, x, y, ai, model, effort, instruction, onFail, write, implement, review, approve } = value;
   if (!isSafeId(id) || typeof kind !== 'string' || !stepKinds.has(kind) || typeof label !== 'string'
@@ -32,8 +32,26 @@ function isStoredNode(value: unknown): value is StepNode {
     && optionalString(reviewEach.model) && optionalString(reviewEach.effort) && optionalNumber(reviewEach.maxRework));
 }
 
-function isStoredEdge(value: unknown): value is Edge {
+export function isStoredEdge(value: unknown): value is Edge {
   return isRecord(value) && isSafeId(value.from) && isSafeId(value.to) && (value.kind === 'next' || value.kind === 'reject');
+}
+
+export type StoredEntryCheck = { ok: true; def: FlowDefinition } | { ok: false; error: string };
+
+// The one acceptance rule for a file entry; def-store picks its edit target with it, so both must stay in step.
+export function checkStoredEntry(entry: unknown, index: number): StoredEntryCheck {
+  const id = isRecord(entry) && isSafeId(entry.id) ? entry.id : undefined;
+  const label = id === undefined ? `Definition at index ${index}` : `Definition "${id}"`;
+  if (PRESETS.some((preset) => preset.id === id)) return { ok: false, error: `${label} uses a preset id.` };
+  if (!isRecord(entry) || id === undefined || typeof entry.name !== 'string' || isBlank(entry.name)
+    || !Array.isArray(entry.nodes) || !entry.nodes.every(isStoredNode)
+    || !Array.isArray(entry.edges) || !entry.edges.every(isStoredEdge)) {
+    return { ok: false, error: `${label} has invalid fields.` };
+  }
+  const def: FlowDefinition = { ...entry, id, name: entry.name, nodes: entry.nodes, edges: entry.edges, preset: false };
+  const result = validateDefinition(def, { mode: 'template' });
+  if (!result.ok) return { ok: false, error: `${label} is invalid. ${result.errors.map(({ message }) => message).join(' ')}` };
+  return { ok: true, def: result.def };
 }
 
 export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors: string[] } {
@@ -46,37 +64,31 @@ export function loadDefinitions(file: string): { defs: FlowDefinition[]; errors:
   }
   const entries = parseJsonText(text);
   if (!Array.isArray(entries)) return { defs: [], errors: ['Definitions file must contain a JSON array.'] };
+  const { defs, errors } = acceptEntries(entries);
+  return { defs, errors };
+}
 
+// The editor lists the raw entries at `indexes`, so it must accept exactly what loadDefinitions accepts.
+export function acceptEntries(entries: unknown[]): { defs: FlowDefinition[]; indexes: number[]; errors: string[] } {
   const defs: FlowDefinition[] = [];
+  const indexes: number[] = [];
   const errors: string[] = [];
   const ids = new Set<string>();
   for (const [index, entry] of entries.entries()) {
-    const id = isRecord(entry) && isSafeId(entry.id) ? entry.id : undefined;
-    const label = id === undefined ? `Definition at index ${index}` : `Definition "${id}"`;
-    if (PRESETS.some((preset) => preset.id === id)) {
-      errors.push(`${label} uses a preset id.`);
+    const checked = checkStoredEntry(entry, index);
+    if (!checked.ok) {
+      errors.push(checked.error);
       continue;
     }
-    if (!isRecord(entry) || id === undefined || typeof entry.name !== 'string' || isBlank(entry.name)
-      || !Array.isArray(entry.nodes) || !entry.nodes.every(isStoredNode)
-      || !Array.isArray(entry.edges) || !entry.edges.every(isStoredEdge)) {
-      errors.push(`${label} has invalid fields.`);
+    if (ids.has(checked.def.id)) {
+      errors.push(`Definition "${checked.def.id}" has a duplicate id.`);
       continue;
     }
-    if (ids.has(id)) {
-      errors.push(`${label} has a duplicate id.`);
-      continue;
-    }
-    const def: FlowDefinition = { ...entry, id, name: entry.name, nodes: entry.nodes, edges: entry.edges, preset: false };
-    const result = validateDefinition(def, { mode: 'template' });
-    if (!result.ok) {
-      errors.push(`${label} is invalid. ${result.errors.map(({ message }) => message).join(' ')}`);
-      continue;
-    }
-    ids.add(id);
-    defs.push(result.def);
+    ids.add(checked.def.id);
+    defs.push(checked.def);
+    indexes.push(index);
   }
-  return { defs, errors };
+  return { defs, indexes, errors };
 }
 
 function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy: FlowPolicy): void {
@@ -95,8 +107,10 @@ function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy:
   if (missingEffort) target.effort = defaults.effort;
 }
 
-export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
-  { ok: true; def: FlowDefinition } | { ok: false; reasons: string[]; def?: FlowDefinition } {
+export type RunnableIssue = DefinitionError;
+
+export function checkRunnable(def: FlowDefinition, policy: FlowPolicy):
+  { ok: true; def: FlowDefinition } | { ok: false; issues: RunnableIssue[]; def: FlowDefinition } {
   const candidate = structuredClone(def);
   for (const node of candidate.nodes) {
     if (node.kind !== 'approve' && node.kind !== 'report') fillDefaults(node, policy);
@@ -107,13 +121,21 @@ export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
   });
   if (result.ok) return result;
 
-  const reasons = result.errors.map(({ nodeId, message }) => {
-    if (nodeId === undefined) return message;
+  const issues = result.errors.map((error) => {
+    const { nodeId, message } = error;
+    if (nodeId === undefined) return error;
     const node = candidate.nodes.find(({ id }) => id === nodeId);
     const ai = message.startsWith('reviewEach.') ? node?.implement?.reviewEach?.ai : node?.ai;
-    return `Node "${nodeId}"${ai ? ` (${ai})` : ''}. ${message}`;
+    return { ...error, message: `Node "${nodeId}"${ai ? ` (${ai})` : ''}. ${message}` };
   });
-  return { ok: false, reasons, def: candidate };
+  return { ok: false, issues, def: candidate };
+}
+
+export function resolveDefinition(def: FlowDefinition, policy: FlowPolicy):
+  { ok: true; def: FlowDefinition } | { ok: false; reasons: string[]; def?: FlowDefinition } {
+  const result = checkRunnable(def, policy);
+  if (result.ok) return result;
+  return { ok: false, reasons: result.issues.map(({ message }) => message), def: result.def };
 }
 
 type CatalogEntry = {

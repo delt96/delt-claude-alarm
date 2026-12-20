@@ -263,11 +263,13 @@ test('startup marks running files aborted and sends recovered summaries', async 
   assert.ok(recovered.rev > seeded.rev);
 });
 
-test('enabled alone yields empty metadata and rejects a start with a reason', async (t) => {
+test('enabled alone lists flows as unusable, keeps the rest empty and rejects a start with a reason', async (t) => {
   await fixture(t).start({ enabled: true });
   const meta = await (await get(META)).json();
   assert.equal(meta.empty, true);
-  for (const list of [meta.flows, meta.repos, meta.docDirs, ...Object.values(meta.combos)]) assert.deepEqual(list, []);
+  assert.ok(meta.flows.length > 0, 'definitions stay listed so they can still be edited');
+  assert.ok(meta.flows.every((f: { available: boolean }) => f.available === false));
+  for (const list of [meta.repos, meta.docDirs, ...Object.values(meta.combos)]) assert.deepEqual(list, []);
   const res = await post(RUNS, INPUT);
   assert.equal(res.status, 400);
   assert.match((await res.json()).error, /허용 목록이 비어 있음/);
@@ -557,4 +559,214 @@ test('an authenticated request to the same machine on its bound interface can sh
   assert.equal((await request({})).status, 401);
   assert.equal((await request(AUTH)).status, 200);
   await until(() => shutdown, Boolean);
+});
+
+const DEFS = '/api/flows/definitions';
+const SDD = PRESETS.find((preset) => preset.id === 'sdd')!;
+const editable = () => ({ nodes: structuredClone(SDD.nodes), edges: structuredClone(SDD.edges) });
+
+async function readDefs() {
+  const res = await get(DEFS);
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+async function saveDef(url: string, body: object, status: number) {
+  const res = await post(url, body);
+  assert.equal(res.status, status, await res.clone().text());
+  return res.json();
+}
+
+test('definition routes create, overwrite and delete user flows with the file hash', async (t) => {
+  const fx = fixture(t);
+  await fx.start({ ...fx.flow, allowFullAccessImplement: false });
+  const file = path.join(fx.dir, 'definitions.json');
+  const empty = await readDefs();
+  assert.deepEqual({ ...empty, presets: empty.presets.map((p: { id: string }) => p.id) },
+    { hash: 'none', presets: PRESETS.map(({ id }) => id), defs: [], problems: [], allowFullAccess: false });
+  assert.deepEqual(empty.presets, JSON.parse(JSON.stringify(PRESETS)));
+
+  const created = await saveDef(DEFS, { name: '내 SDD', ...editable(), baseHash: empty.hash }, 201);
+  assert.match(created.id, /^flow-[a-z0-9]{8}$/);
+  assert.deepEqual(created.warnings, {});
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(saved, [{ id: created.id, name: '내 SDD', ...editable() }]);
+  assert.equal(JSON.stringify(saved).includes(COMBOS[0].model), false, 'policy defaults are not stored');
+  const listed = await readDefs();
+  assert.equal(listed.hash, created.hash);
+  assert.deepEqual(listed.defs, saved);
+  assert.ok((await (await get(META)).json()).flows.some((f: { id: string }) => f.id === created.id));
+
+  const changed = editable();
+  changed.nodes[0].label = '설계';
+  const url = `${DEFS}/${created.id}`;
+  const updated = await saveDef(url, { name: '고친 SDD', ...changed, baseHash: created.hash }, 200);
+  assert.equal(updated.id, created.id);
+  assert.notEqual(updated.hash, created.hash);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), [{ id: created.id, name: '고친 SDD', ...changed }]);
+
+  const before = fs.readFileSync(file);
+  const stale = await saveDef(url, { name: '옛 해시', ...editable(), baseHash: created.hash }, 409);
+  assert.ok(stale.error);
+  assert.equal((await saveDef(`${url}/delete`, { baseHash: created.hash }, 409)).error, stale.error);
+  for (const preset of ['sdd', 'SDD']) {
+    await saveDef(`${DEFS}/${preset}`, { name: 'x', ...editable(), baseHash: updated.hash }, 403);
+    await saveDef(`${DEFS}/${preset}/delete`, { baseHash: updated.hash }, 403);
+  }
+  await saveDef(`${DEFS}/missing`, { name: 'x', ...editable(), baseHash: updated.hash }, 404);
+  await saveDef(`${DEFS}/missing/delete`, { baseHash: updated.hash }, 404);
+  assert.deepEqual(fs.readFileSync(file), before);
+
+  const deleted = await saveDef(`${url}/delete`, { baseHash: updated.hash }, 200);
+  assert.deepEqual(Object.keys(deleted), ['hash']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), []);
+  assert.deepEqual((await readDefs()).defs, []);
+  assert.equal((await readDefs()).hash, deleted.hash);
+});
+
+test('definition routes reject bad ids and bodies with plain 400s and invalid graphs with structured 400s', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+  const file = path.join(fx.dir, 'definitions.json');
+  const { hash } = await readDefs();
+  const body = { name: '새 흐름', ...editable(), baseHash: hash };
+  for (const [url, sent] of [
+    [`${DEFS}/bad.id`, body], [`${DEFS}/bad.id/delete`, { baseHash: hash }],
+    [DEFS, { ...body, name: ' ' }], [DEFS, { ...body, name: 1 }], [DEFS, { ...body, baseHash: 1 }],
+    [DEFS, { ...body, id: 'chosen' }], [DEFS, { ...body, preset: true }],
+  ] as const) {
+    const res = await post(url, sent);
+    assert.equal(res.status, 400, `${url} ${JSON.stringify(sent)}`);
+    const reply = await res.json();
+    assert.equal(typeof reply.error, 'string');
+    assert.equal(reply.errors, undefined);
+  }
+  const extraDelete = await post(`${DEFS}/x/delete`, { baseHash: hash, name: 'x' });
+  assert.equal(extraDelete.status, 400);
+  for (const url of [`${DEFS}/`, `${DEFS}/a/b`, `${DEFS}/a/delete/x`]) assert.equal((await post(url, body)).status, 404, url);
+
+  const noReject = editable();
+  noReject.edges = noReject.edges.filter((edge) => !(edge.from === 'final-review' && edge.kind === 'reject'));
+  const missing = await saveDef(DEFS, { ...body, ...noReject }, 400);
+  assert.equal(missing.error, '정의가 올바르지 않음');
+  assert.ok(missing.errors.some((e: { code: string; nodeId?: string }) => e.code === 'missing_field' && e.nodeId === 'final-review'),
+    JSON.stringify(missing.errors));
+
+  const cycle = editable();
+  cycle.edges.push({ from: 'report', to: 'chat', kind: 'next' });
+  const looped = await saveDef(DEFS, { ...body, ...cycle }, 400);
+  assert.ok(looped.errors.some((e: { code: string }) => e.code === 'cycle'), JSON.stringify(looped.errors));
+
+  const badField = editable();
+  Object.assign(badField.nodes[0], { label: 5 });
+  const shape = await saveDef(DEFS, { ...body, ...badField }, 400);
+  assert.deepEqual(shape.errors.map((e: { code: string; nodeId?: string }) => [e.code, e.nodeId]), [['bad_value', 'chat']]);
+
+  assert.equal(fs.existsSync(file), false, 'nothing is written for a rejected save');
+
+  const offCombo = editable();
+  offCombo.nodes[0].model = 'not-allowed';
+  const warned = await saveDef(DEFS, { ...body, ...offCombo }, 201);
+  assert.ok(warned.warnings.chat?.length, JSON.stringify(warned.warnings));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].model, 'not-allowed');
+});
+
+test('definition routes keep broken entries and refuse a file that is not a JSON array', async (t) => {
+  const fx = fixture(t);
+  const file = path.join(fx.dir, 'definitions.json');
+  const broken = '{ "id": "broken", "name": 1 }';
+  fs.writeFileSync(file, `[\n  ${broken},\n  ${JSON.stringify({ id: 'mine', name: '내 흐름', ...editable() })}\n]\n`);
+  await fx.start();
+  const listed = await readDefs();
+  assert.deepEqual(listed.defs.map((d: { id: string }) => d.id), ['mine']);
+  assert.deepEqual(listed.problems, ['Definition "broken" has invalid fields.']);
+
+  const updated = await saveDef(`${DEFS}/mine`, { name: '고침', ...editable(), baseHash: listed.hash }, 200);
+  assert.ok(fs.readFileSync(file, 'utf8').includes(broken));
+  await saveDef(`${DEFS}/mine/delete`, { baseHash: updated.hash }, 200);
+  assert.ok(fs.readFileSync(file, 'utf8').includes(broken));
+  await saveDef(`${DEFS}/broken`, { name: 'x', ...editable(), baseHash: (await readDefs()).hash }, 404);
+
+  const bytes = Buffer.from('{"not": "an array"}');
+  fs.writeFileSync(file, bytes);
+  const notArray = await readDefs();
+  assert.deepEqual([notArray.defs, notArray.problems], [[], ['Definitions file must contain a JSON array.']]);
+  const refused = await saveDef(DEFS, { name: 'x', ...editable(), baseHash: notArray.hash }, 409);
+  assert.match(refused.error, /올바른 JSON 배열이 아님/);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
+test('definition writes stay open while recovery gates run writes', async (t) => {
+  const fx = fixture(t);
+  seedInterrupted(fx.dir);
+  const recover = deferred<'ended'>();
+  try {
+    await fx.start(fx.flow, { termination: { ...TERMINATION, confirmEnded: async () => recover.promise } });
+    assert.equal((await post(RUNS, INPUT)).status, 409);
+    const created = await saveDef(DEFS, { name: '복구 중', ...editable(), baseHash: (await readDefs()).hash }, 201);
+    const updated = await saveDef(`${DEFS}/${created.id}`, { name: '복구 중 고침', ...editable(), baseHash: created.hash }, 200);
+    await saveDef(`${DEFS}/${created.id}/delete`, { baseHash: updated.hash }, 200);
+    assert.equal((await post(RUNS, INPUT)).status, 409, 'runs are still gated');
+  } finally {
+    recover.resolve('ended');
+  }
+});
+
+test('an overwrite with an invalid graph gets the structured 400 and leaves the file alone', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+  const file = path.join(fx.dir, 'definitions.json');
+  const created = await saveDef(DEFS, { name: '내 흐름', ...editable(), baseHash: (await readDefs()).hash }, 201);
+  const bytes = fs.readFileSync(file);
+  const url = `${DEFS}/${created.id}`;
+
+  const noReject = editable();
+  noReject.edges = noReject.edges.filter((edge) => !(edge.from === 'final-review' && edge.kind === 'reject'));
+  const missing = await saveDef(url, { name: '고침', ...noReject, baseHash: created.hash }, 400);
+  assert.equal(missing.error, '정의가 올바르지 않음');
+  assert.ok(missing.errors.some((e: { code: string; nodeId?: string }) => e.code === 'missing_field' && e.nodeId === 'final-review'),
+    JSON.stringify(missing.errors));
+
+  const cycle = editable();
+  cycle.edges.push({ from: 'report', to: 'chat', kind: 'next' });
+  const looped = await saveDef(url, { name: '고침', ...cycle, baseHash: created.hash }, 400);
+  assert.equal(looped.error, '정의가 올바르지 않음');
+  assert.ok(looped.errors.some((e: { code: string }) => e.code === 'cycle'), JSON.stringify(looped.errors));
+
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.equal((await readDefs()).hash, created.hash);
+});
+
+test('the definition list shows a flow the hub runs even with invalid UTF-8 bytes, and a save refuses that file', async (t) => {
+  const fx = fixture(t);
+  const file = path.join(fx.dir, 'definitions.json');
+  const [before, after] = JSON.stringify({ id: 'mine', name: 'Mine', ...editable() }).split('"Mine"');
+  const bytes = Buffer.concat([Buffer.from(`[${before}"Mi`), Buffer.from([0xff]), Buffer.from(`ne"${after}]`)]);
+  fs.writeFileSync(file, bytes);
+  await fx.start();
+  assert.ok((await (await get(META)).json()).flows.some((f: { id: string }) => f.id === 'mine'));
+  const listed = await readDefs();
+  assert.deepEqual(listed.defs.map((d: { id: string; name: string }) => [d.id, d.name]), [['mine', 'Mi\ufffdne']]);
+  assert.deepEqual(listed.problems, []);
+  await saveDef(`${DEFS}/mine`, { name: 'x', ...editable(), baseHash: listed.hash }, 409);
+  await saveDef(`${DEFS}/mine/delete`, { baseHash: listed.hash }, 409);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
+test('a definition with a number JSON cannot write back is listed with a problem and an overwrite of it gets 409', async (t) => {
+  const fx = fixture(t);
+  const file = path.join(fx.dir, 'definitions.json');
+  const nodes = editable().nodes.map((node) => node.id === 'chat' ? { ...node, onFail: { mode: 'ask', times: 7 } } : node);
+  const text = `[${JSON.stringify({ id: 'mine', name: 'Mine', nodes, edges: editable().edges }).replace('"times":7', '"times":1e400')}]`;
+  fs.writeFileSync(file, text);
+  await fx.start();
+  const listed = await readDefs();
+  assert.deepEqual(listed.defs.map((d: { id: string }) => d.id), ['mine']);
+  assert.ok(listed.problems.some((p: string) => p.includes('"mine"') && p.includes('1e400')), JSON.stringify(listed.problems));
+  const { name, nodes: sentNodes, edges } = listed.defs[0];
+  const refused = await saveDef(`${DEFS}/mine`, { name, nodes: sentNodes, edges, baseHash: listed.hash }, 409);
+  assert.match(refused.error, /1e400/);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  await saveDef(`${DEFS}/mine/delete`, { baseHash: listed.hash }, 200);
+  assert.deepEqual((await readDefs()).defs, []);
 });

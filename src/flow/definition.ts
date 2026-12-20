@@ -8,7 +8,7 @@ export type DefErrorCode =
   | 'review_without_implement' | 'plan_without_implement' | 'combo_not_allowed' | 'missing_field'
   | 'bad_value' | 'skip_not_allowed';
 
-type DefinitionError = { code: DefErrorCode; nodeId?: string; message: string };
+export type DefinitionError = { code: DefErrorCode; nodeId?: string; message: string };
 type ValidationOptions = {
   mode: 'template' | 'runnable';
   comboAllowed?: (ai: Ai, model: string, effort: string) => boolean;

@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { prepareEntry, warningsFor, type EntryInput } from '../src/flow/def-store.js';
+import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import type { FlowRun, StepState } from '../src/flow/types.js';
 
@@ -9,13 +11,14 @@ const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.m
 const INDEX_HTML = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
 
 // The screens are inline-script HTML files; evaluate the marked helper block in a sandbox.
-function loadHelpers(html: string) {
+// Top-level consts stay out of the sandbox global; list them in `expose` to read them.
+function loadHelpers(html: string, expose: string[] = []) {
   const start = html.indexOf('// --- flow helpers ---');
   const end = html.indexOf('// --- end flow helpers ---');
   assert.ok(start > 0 && end > start, 'flow helper anchors not found');
   const ctx: Record<string, unknown> = {};
   vm.createContext(ctx);
-  vm.runInContext(html.slice(start, end), ctx);
+  vm.runInContext(html.slice(start, end) + expose.map((name) => `;globalThis.${name} = ${name};`).join(''), ctx);
   return ctx as any;
 }
 
@@ -394,3 +397,724 @@ test('only calls nobody is watching are warned about; the current call and relea
   assert.equal(released[0].warn, false);
   assert.deepEqual(notes([at('a1', 'confirmed'), at('a2', 'n/a')]), []);
 });
+
+test('every definition error code has Korean wording', () => {
+  const { DEF_ERROR_TEXT } = loadHelpers(FLOW_HTML, ['DEF_ERROR_TEXT']);
+  const source = fs.readFileSync(new URL('../src/flow/definition.ts', import.meta.url), 'utf8');
+  const union = source.slice(source.indexOf('export type DefErrorCode'), source.indexOf(';', source.indexOf('export type DefErrorCode')));
+  const codes = [...union.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+  assert.ok(codes.length >= 19);
+  assert.deepEqual(Object.keys(DEF_ERROR_TEXT).sort(), [...codes].sort());
+  assert.equal(DEF_ERROR_TEXT.no_start, '시작 노드가 없습니다');
+  assert.equal(DEF_ERROR_TEXT.multiple_end, '끝 노드가 여러 개입니다');
+});
+
+test('a new node id follows the kind and skips taken ids regardless of case', () => {
+  const { nextNodeId } = loadHelpers(FLOW_HTML);
+  assert.equal(nextNodeId('review', [{ id: 'chat' }]), 'review');
+  assert.equal(nextNodeId('implement', [{ id: 'implement' }]), 'implement-2');
+  assert.equal(nextNodeId('implement', [{ id: 'Implement' }, { id: 'IMPLEMENT-2' }]), 'implement-3');
+  assert.equal(nextNodeId('chat', []), 'chat');
+  assert.equal(nextNodeId('chat', undefined), 'chat');
+});
+
+test('a new node takes the first AI that has a combo, falls back to claude, and approve/report get none', () => {
+  const { newNode } = loadHelpers(FLOW_HTML);
+  const combos = { claude: [], codex: [{ model: 'gpt', effort: 'high' }], gemini: [{ model: 'g', effort: 'low' }] };
+  const node = plain(newNode('implement', [{ id: 'implement' }], combos, 960));
+  assert.deepEqual(node, { id: 'implement-2', kind: 'implement', label: '구현', x: 960, y: 0, ai: 'codex' });
+  const geminiFirst = { gemini: [{ model: 'g', effort: 'low' }], codex: [{ model: 'gpt', effort: 'high' }], claude: [] };
+  assert.equal(newNode('review', [], geminiFirst, 0).ai, 'gemini', 'follows the order the combos come in');
+  assert.equal(newNode('chat', [], { other: [{ model: 'x', effort: 'y' }], constructor: [{ model: 'x', effort: 'y' }], codex: [{ model: 'gpt', effort: 'high' }] }, 0).ai, 'codex', 'unknown AI names are skipped');
+  assert.equal(newNode('chat', [], { claude: [], codex: [], gemini: [] }, 0).ai, 'claude');
+  assert.equal(newNode('write', [], undefined, 0).ai, 'claude');
+  for (const kind of ['approve', 'report']) {
+    const n = plain(newNode(kind, [], combos, 10));
+    assert.equal('ai' in n, false, kind);
+    assert.equal('model' in n || 'effort' in n, false, kind);
+  }
+  assert.equal(newNode('review', [], combos, Number.NaN).x, 0);
+});
+
+test('connecting: a new reject replaces the old one, a repeated line is a no-op, next lines add', () => {
+  const { connectEdge } = loadHelpers(FLOW_HTML);
+  const edges = [
+    { from: 'implement', to: 'review', kind: 'next' },
+    { from: 'review', to: 'implement', kind: 'reject' },
+  ];
+  const same = connectEdge(edges, 'review', 'implement', 'reject');
+  assert.equal(same.added, false);
+  assert.equal(same.edges, edges);
+  assert.deepEqual(plain(same.removed), []);
+
+  const moved = plain(connectEdge(edges, 'review', 'implement-2', 'reject'));
+  assert.equal(moved.added, true);
+  assert.deepEqual(moved.removed, [{ from: 'review', to: 'implement', kind: 'reject' }]);
+  assert.deepEqual(moved.edges, [
+    { from: 'implement', to: 'review', kind: 'next' },
+    { from: 'review', to: 'implement-2', kind: 'reject' },
+  ]);
+  assert.equal(edges.length, 2, 'input not mutated');
+
+  const next = plain(connectEdge(edges, 'review', 'report', 'next'));
+  assert.equal(next.added, true);
+  assert.deepEqual(next.removed, []);
+  assert.equal(next.edges.length, 3);
+
+  assert.equal(connectEdge(edges, 'review', 'review', 'reject').added, false);
+  assert.equal(connectEdge(edges, 'a', 'b', 'other').added, false);
+});
+
+test('removing a node drops every line into or out of it', () => {
+  const { removeNodeEdges } = loadHelpers(FLOW_HTML);
+  const def = PRESETS.find((p) => p.id === 'sdd')!;
+  const left = plain(removeNodeEdges(def.edges, 'implement'));
+  assert.ok(left.every((e: any) => e.from !== 'implement' && e.to !== 'implement'));
+  assert.equal(left.length, def.edges.filter((e) => e.from !== 'implement' && e.to !== 'implement').length);
+  assert.ok(left.length < def.edges.length);
+  assert.deepEqual(plain(removeNodeEdges(undefined, 'x')), []);
+});
+
+test('review and approve have next and reject outputs, every other kind including report one next output', () => {
+  const { outputsFor, edgeFromConnection } = loadHelpers(FLOW_HTML);
+  assert.equal(outputsFor('review'), 2);
+  assert.equal(outputsFor('approve'), 2);
+  for (const kind of ['chat', 'write', 'implement', 'report']) assert.equal(outputsFor(kind), 1, kind);
+  const drawIds = new Map([['node-1', 'report'], ['node-2', 'chat']]);
+  const edge = plain(edgeFromConnection(drawIds, { output_id: '1', input_id: '2', output_class: 'output_1', input_class: 'input_1' }));
+  assert.deepEqual(edge, { from: 'report', to: 'chat', kind: 'next' });
+  const def = { id: 'f', name: 'f', preset: false, edges: [edge], nodes: [
+    { id: 'report', kind: 'report', label: 'R', x: 0, y: 0 },
+    { id: 'chat', kind: 'chat', label: 'C', x: 240, y: 0, ai: 'claude' },
+  ] };
+  assert.equal(prepareEntry(def as EntryInput).ok, true, 'the line drawn from a report is one the hub saves');
+});
+
+test('a delete pairs the shown meta with a hash only when the file did not change between the two reads', () => {
+  const { pairMetaWithHash } = loadHelpers(FLOW_HTML);
+  const meta = { flows: [] };
+  assert.deepEqual(plain(pairMetaWithHash({ hash: 'h1' }, meta, { hash: 'h1' })), { meta, hash: 'h1' });
+  assert.equal(pairMetaWithHash({ hash: 'h1' }, meta, { hash: 'h2' }), null, 'changed in between: the meta may be either version');
+  assert.equal(pairMetaWithHash(null, meta, { hash: 'h1' }), null);
+  assert.equal(pairMetaWithHash({ hash: 'h1' }, null, { hash: 'h1' }), null);
+});
+
+test('a delete goes ahead only when the flow on screen is the one just read back', () => {
+  const { sameShownFlow } = loadHelpers(FLOW_HTML);
+  const def = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  const shown = { id: 'flow-a', name: 'Mine', def, available: true };
+  assert.equal(sameShownFlow(shown, structuredClone({ ...shown, available: false })), true, 'only name and definition count');
+  assert.equal(sameShownFlow(shown, { ...shown, name: 'Renamed elsewhere' }), false);
+  const relabelled = structuredClone(def);
+  relabelled.nodes[0].label = 'Changed elsewhere';
+  assert.equal(sameShownFlow(shown, { ...shown, def: relabelled }), false);
+  const remodelled = structuredClone(def);
+  (remodelled.nodes[0] as any).model = 'other-model';
+  assert.equal(sameShownFlow(shown, { ...shown, def: remodelled }), false, 'a setting changed elsewhere counts too');
+  assert.equal(sameShownFlow(shown, undefined), false, 'deleted elsewhere');
+});
+
+test('a meta reload redraws the side panel only when it shows a flow, not a run or an open edit', () => {
+  const { sideFollowsMeta } = loadHelpers(FLOW_HTML);
+  assert.equal(sideFollowsMeta(false, false), true, 'after a save or delete the panel follows the newly selected flow');
+  assert.equal(sideFollowsMeta(false, true), false, 'a run panel keeps a half-typed answer');
+  assert.equal(sideFollowsMeta(true, false), false, 'an open edit keeps its form');
+});
+
+test('canvas ports map to lines: output 1 is next, output 2 is reject, unknown nodes or ports give nothing', () => {
+  const { edgeFromConnection } = loadHelpers(FLOW_HTML);
+  const drawIds = new Map([['node-1', 'implement'], ['node-2', 'review'], ['node-3', 'report']]);
+  assert.deepEqual(plain(edgeFromConnection(drawIds, { output_id: '1', input_id: '2', output_class: 'output_1', input_class: 'input_1' })),
+    { from: 'implement', to: 'review', kind: 'next' });
+  assert.deepEqual(plain(edgeFromConnection(drawIds, { output_id: 2, input_id: 1, output_class: 'output_2', input_class: 'input_1' })),
+    { from: 'review', to: 'implement', kind: 'reject' }, 'numeric ids from addConnection');
+  assert.equal(edgeFromConnection(drawIds, { output_id: '9', input_id: '2', output_class: 'output_1', input_class: 'input_1' }), null);
+  assert.equal(edgeFromConnection(drawIds, { output_id: '1', input_id: '9', output_class: 'output_1', input_class: 'input_1' }), null);
+  assert.equal(edgeFromConnection(drawIds, { output_id: '2', input_id: '1', output_class: 'output_3', input_class: 'input_1' }), null);
+  assert.equal(edgeFromConnection(drawIds, { output_id: '1', input_id: '2', output_class: 'output_1', input_class: 'input_2' }), null);
+  assert.equal(edgeFromConnection(drawIds, null), null);
+  assert.equal(edgeFromConnection(null, { output_id: '1', input_id: '2', output_class: 'output_1', input_class: 'input_1' }), null);
+});
+
+test('a line maps back to the canvas connection that draws it', () => {
+  const { edgeFromConnection, connectionOf } = loadHelpers(FLOW_HTML);
+  const drawIds = new Map([['node-4', 'implement'], ['node-5', 'review']]);
+  for (const edge of [{ from: 'implement', to: 'review', kind: 'next' }, { from: 'review', to: 'implement', kind: 'reject' }]) {
+    const conn = connectionOf(drawIds, edge);
+    assert.deepEqual(plain(edgeFromConnection(drawIds, conn)), edge);
+  }
+  assert.deepEqual(plain(connectionOf(drawIds, { from: 'review', to: 'implement', kind: 'reject' })),
+    { output_id: '5', input_id: '4', output_class: 'output_2', input_class: 'input_1' });
+  assert.equal(connectionOf(drawIds, { from: 'gone', to: 'review', kind: 'next' }), null);
+});
+
+test('drawing a line from a port and then removing a node keeps the lines in step', () => {
+  const { edgeFromConnection, connectEdge, removeNodeEdges } = loadHelpers(FLOW_HTML);
+  const drawIds = new Map([['node-1', 'implement'], ['node-2', 'review'], ['node-3', 'report'], ['node-4', 'implement-2']]);
+  const conn = (out: string, inp: string, port: number) => ({ output_id: out, input_id: inp, output_class: 'output_' + port, input_class: 'input_1' });
+  let edges: any[] = [];
+  for (const c of [conn('1', '2', 1), conn('2', '3', 1), conn('2', '1', 2)]) {
+    const e = edgeFromConnection(drawIds, c);
+    edges = connectEdge(edges, e.from, e.to, e.kind).edges;
+  }
+  assert.deepEqual(plain(edges), [
+    { from: 'implement', to: 'review', kind: 'next' },
+    { from: 'review', to: 'report', kind: 'next' },
+    { from: 'review', to: 'implement', kind: 'reject' },
+  ]);
+  const again = edgeFromConnection(drawIds, conn('2', '4', 2));
+  const moved = connectEdge(edges, again.from, again.to, again.kind);
+  assert.deepEqual(plain(moved.removed), [{ from: 'review', to: 'implement', kind: 'reject' }]);
+  edges = moved.edges;
+  edges = removeNodeEdges(edges, 'review');
+  assert.deepEqual(plain(edges), []);
+});
+
+test('edit canvas ports follow the node kind; ports kept only for lines already drawn take no new line', () => {
+  const { drawOutputs, portAllowed } = loadHelpers(FLOW_HTML);
+  assert.deepEqual(plain(drawOutputs({ id: 'r', kind: 'review' }, [])), { count: 2, usable: 2 }, 'review has a reject port before any line');
+  assert.deepEqual(plain(drawOutputs({ id: 'a', kind: 'approve' }, [])), { count: 2, usable: 2 });
+  assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, [])), { count: 1, usable: 1 });
+  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [])), { count: 1, usable: 1 }, 'a report can take a next line again');
+  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [{ from: 'p', to: 'x', kind: 'next' }])), { count: 1, usable: 1 });
+  assert.deepEqual(plain(drawOutputs({ id: 'p', kind: 'report' }, [{ from: 'p', to: 'x', kind: 'reject' }])), { count: 2, usable: 1 });
+  assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, [{ from: 'i', to: 'x', kind: 'reject' }])), { count: 2, usable: 1 });
+  assert.deepEqual(plain(drawOutputs({ id: 'i', kind: 'implement' }, undefined)), { count: 1, usable: 1 });
+
+  assert.equal(portAllowed('report', 'next'), true);
+  assert.equal(portAllowed('report', 'reject'), false);
+  assert.equal(portAllowed('implement', 'next'), true);
+  assert.equal(portAllowed('implement', 'reject'), false);
+  assert.equal(portAllowed('review', 'reject'), true);
+  assert.equal(portAllowed('approve', 'reject'), true);
+});
+
+test('while editing, the panel reads the rework target from the reject line, not the stored field', () => {
+  const { withLineRework } = loadHelpers(FLOW_HTML);
+  const approve = { id: 'approve', kind: 'approve', label: 'Approve plan', x: 0, y: 0, approve: { reworkTo: 'plan' } };
+  const toChat = [{ from: 'approve', to: 'chat', kind: 'reject' }, { from: 'approve', to: 'implement', kind: 'next' }];
+  assert.equal(withLineRework(approve, toChat).approve.reworkTo, 'chat');
+  assert.equal('reworkTo' in withLineRework(approve, []).approve, false);
+  assert.equal(approve.approve.reworkTo, 'plan', 'input not mutated');
+  assert.equal(withLineRework({ id: 'a', kind: 'approve', label: 'A', x: 0, y: 0 }, []).approve, undefined);
+
+  const review = { id: 'review', kind: 'review', label: 'Review', x: 0, y: 0, review: { reworkTo: 'implement', maxRework: 3 } };
+  assert.deepEqual(plain(withLineRework(review, [{ from: 'review', to: 'implement-2', kind: 'reject' }]).review), { reworkTo: 'implement-2', maxRework: 3 });
+  assert.equal(withLineRework(review, []).review.reworkTo, '');
+  assert.equal(review.review.reworkTo, 'implement', 'input not mutated');
+  assert.equal(withLineRework({ id: 'r', kind: 'review', label: 'R', x: 0, y: 0 }, [{ from: 'r', to: 'i', kind: 'reject' }]).review.reworkTo, 'i');
+
+  const implement = { id: 'implement', kind: 'implement', label: 'I', x: 0, y: 0 };
+  assert.equal(withLineRework(implement, [{ from: 'implement', to: 'x', kind: 'reject' }]), implement);
+  assert.equal(withLineRework(undefined, []), undefined);
+});
+
+test('a new node goes right of the rightmost node, and moves read the element position back through the draw offset', () => {
+  const { canvasSpot, nodePosition, DRAW_OFFSET } = loadHelpers(FLOW_HTML, ['DRAW_OFFSET']);
+  assert.deepEqual(plain(canvasSpot([])), { x: 0, y: 0 });
+  assert.deepEqual(plain(canvasSpot(undefined)), { x: 0, y: 0 });
+  assert.deepEqual(plain(canvasSpot([{ x: 0, y: 0 }, { x: 480, y: 60 }, { x: 240, y: 200 }])), { x: 720, y: 60 });
+  assert.deepEqual(plain(canvasSpot([{ x: Number.NaN, y: 0 }, { x: -100, y: 5 }])), { x: 140, y: 5 });
+  // A node at model (0, 0) dropped 100 right and 60 down sits at style left/top = offset + (100, 60).
+  assert.deepEqual(plain(nodePosition((100 + DRAW_OFFSET.x) + 'px', (60 + DRAW_OFFSET.y) + 'px')), { x: 100, y: 60 });
+  assert.deepEqual(plain(nodePosition((100 + DRAW_OFFSET.x) + 'px', (50.6 + DRAW_OFFSET.y) + 'px')), { x: 100, y: 51 });
+  assert.equal(nodePosition('', '10px'), null);
+  assert.equal(nodePosition(undefined, undefined), null);
+});
+
+test('one Delete press removes one thing: the selected line first, else the node; held repeats do nothing', () => {
+  const { deleteKeyAction } = loadHelpers(FLOW_HTML);
+  assert.equal(deleteKeyAction({ key: 'Delete' }, true, false), 'node');
+  assert.equal(deleteKeyAction({ key: 'Delete' }, true, true), 'line');
+  assert.equal(deleteKeyAction({ key: 'Delete', repeat: true }, true, false), 'ignore');
+  assert.equal(deleteKeyAction({ key: 'Delete', repeat: true }, true, true), 'ignore');
+  assert.equal(deleteKeyAction({ key: 'Backspace', metaKey: true }, true, false), 'node');
+  assert.equal(deleteKeyAction({ key: 'Backspace' }, true, false), 'drawflow');
+  assert.equal(deleteKeyAction({ key: 'a' }, true, false), 'drawflow');
+  assert.equal(deleteKeyAction({ key: 'Delete' }, false, false), 'drawflow', 'view mode keeps Drawflow as is');
+});
+
+test('step numbers follow the main path, then the rest in list order, and never repeat mid-edit', () => {
+  const { nodeNumbers } = loadHelpers(FLOW_HTML);
+  const sdd = PRESETS.find((p) => p.id === 'sdd')!;
+  const nums = plain(nodeNumbers(sdd));
+  assert.deepEqual(sdd.nodes.map((n) => nums[n.id]), sdd.nodes.map((_, i) => i + 1));
+
+  const node = (id: string) => ({ id, kind: 'implement', label: id, x: 0, y: 0 });
+  // 1-2-3 with 2 removed and a new node added and linked: the old 3 becomes 2, the new one 3.
+  const relinked = { nodes: [node('new'), node('a'), node('c')], edges: [{ from: 'a', to: 'c', kind: 'next' }, { from: 'c', to: 'new', kind: 'next' }] };
+  assert.deepEqual(plain(nodeNumbers(relinked)), { a: 1, c: 2, new: 3 });
+  // Not yet relinked there are two starts and no main path; list order still gives distinct numbers.
+  const unlinked = { nodes: [node('a'), node('c'), node('new')], edges: [{ from: 'a', to: 'c', kind: 'next' }] };
+  assert.deepEqual(plain(nodeNumbers(unlinked)), { a: 1, c: 2, new: 3 });
+  // A path that does not start at the first listed node: off-path nodes come after it.
+  const later = { nodes: [node('x'), node('b'), node('c')], edges: [{ from: 'b', to: 'c', kind: 'next' }, { from: 'x', to: 'x', kind: 'reject' }] };
+  const n = plain(nodeNumbers(later));
+  assert.equal(new Set(Object.values(n)).size, 3);
+  assert.deepEqual(plain(nodeNumbers(undefined)), {});
+});
+
+test('an edit is dirty only when name, nodes or edges differ from the loaded copy', () => {
+  const { isDirty, editSnapshot } = loadHelpers(FLOW_HTML);
+  const def = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  const edit: any = { sourceId: 'sdd', id: null, name: def.name, nodes: def.nodes, edges: def.edges, hash: 'none', errors: [], warnings: {} };
+  edit.base = editSnapshot(edit);
+  assert.equal(isDirty(edit), false);
+  edit.hash = 'other';
+  edit.errors = [{ code: 'cycle', message: 'x' }];
+  assert.equal(isDirty(edit), false, 'only content counts');
+  const reordered = edit.nodes.map((n: any) => Object.fromEntries(Object.entries(n).reverse()));
+  assert.equal(isDirty({ ...edit, nodes: reordered }), false, 'key order does not count');
+  assert.equal(isDirty({ ...edit, name: 'other' }), true);
+  assert.equal(isDirty({ ...edit, nodes: edit.nodes.map((n: any, i: number) => (i === 0 ? { ...n, x: n.x + 1 } : n)) }), true);
+  assert.equal(isDirty({ ...edit, edges: edit.edges.slice(1) }), true);
+  assert.equal(isDirty({ ...edit, nodes: edit.nodes.map((n: any, i: number) => (i === 0 ? { ...n, model: 'm' } : n)) }), true);
+  assert.equal(isDirty(null), false);
+});
+
+test('error nodes are marked red over warnings, and flow-level warnings mark no node', () => {
+  const { nodeErrorMap } = loadHelpers(FLOW_HTML);
+  const map = plain(nodeErrorMap(
+    [{ code: 'missing_field', nodeId: 'review', message: 'x' }, { code: 'cycle', message: 'y' }],
+    {
+      review: [{ code: 'combo_not_allowed', nodeId: 'review', message: 'z' }],
+      implement: [{ code: 'combo_not_allowed', nodeId: 'implement', message: 'z' }],
+      _flow: [{ code: 'no_end', message: 'w' }],
+      empty: [],
+    },
+  ));
+  assert.deepEqual(map, { review: 'error', implement: 'warning' });
+  const proto = nodeErrorMap([{ code: 'bad_value', nodeId: '__proto__', message: 'x' }], { constructor: [{ code: 'combo_not_allowed', message: 'z' }] });
+  assert.equal(Object.getOwnPropertyDescriptor(proto, '__proto__')?.value, 'error');
+  assert.equal(proto.constructor, 'warning');
+  assert.deepEqual(plain(nodeErrorMap(undefined, undefined)), {});
+});
+
+test('a node whose id is _flow still gets its warning, while flow-level warnings in the same bucket mark nothing', () => {
+  const { nodeErrorMap } = loadHelpers(FLOW_HTML);
+  const map = plain(nodeErrorMap([], {
+    _flow: [
+      { code: 'combo_not_allowed', nodeId: '_flow', message: 'combination is not allowed' },
+      { code: 'no_end', message: 'flow-level' },
+    ],
+  }));
+  assert.deepEqual(map, { _flow: 'warning' });
+  assert.deepEqual(plain(nodeErrorMap([], { _flow: [{ code: 'no_end', message: 'flow-level' }] })), {});
+  assert.deepEqual(plain(nodeErrorMap([{ code: 'bad_value', nodeId: '_flow', message: 'x' }], { _flow: [{ code: 'combo_not_allowed', nodeId: '_flow', message: 'z' }] })), { _flow: 'error' });
+});
+
+function sddInput(): EntryInput {
+  const { preset: _preset, ...rest } = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  return { ...rest, id: 'flow-copy0001', name: 'SDD 복사본' };
+}
+
+// The hub's 400 body carries prepareEntry's errors as is; feed the same shape the screen gets.
+function refused(input: EntryInput) {
+  const result = prepareEntry(input);
+  assert.equal(result.ok, false, 'the hub must refuse this definition');
+  return plain((result as { errors: unknown[] }).errors);
+}
+
+test('a review with no reject line is a blocking error on that node, in Korean', () => {
+  const { nodeErrorMap, issueRows } = loadHelpers(FLOW_HTML);
+  const input = sddInput();
+  input.edges = (input.edges as any[]).filter((e) => !(e.from === 'final-review' && e.kind === 'reject'));
+  const errors = refused(input);
+  const map = plain(nodeErrorMap(errors, {}));
+  assert.equal(map['final-review'], 'error');
+  const rows = plain(issueRows(errors, {}, input.nodes));
+  const row = rows.find((r: any) => r.code === 'missing_field' && r.nodeId === 'final-review');
+  assert.deepEqual(row, {
+    level: 'error', code: 'missing_field', nodeId: 'final-review', where: 'Final review', text: '필수 값이 비었습니다(예: 리뷰의 반려 선)',
+  });
+  assert.ok(rows.every((r: any) => r.level === 'error'));
+});
+
+test('a cycle is a blocking error for the whole flow, while the nodes it breaks are marked red', () => {
+  const { nodeErrorMap, issueRows } = loadHelpers(FLOW_HTML);
+  const input: EntryInput = {
+    id: 'flow-loop0001', name: 'loop',
+    nodes: [
+      { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },
+      { id: 'implement', kind: 'implement', label: 'Implement', x: 240, y: 0, ai: 'codex' },
+      { id: 'write', kind: 'write', label: 'Notes', x: 480, y: 0, ai: 'claude' },
+      { id: 'report', kind: 'report', label: 'Report', x: 720, y: 0 },
+    ],
+    edges: [
+      { from: 'chat', to: 'implement', kind: 'next' },
+      { from: 'implement', to: 'write', kind: 'next' },
+      { from: 'write', to: 'implement', kind: 'next' },
+    ],
+  };
+  const errors = refused(input);
+  const rows = plain(issueRows(errors, {}, input.nodes));
+  assert.deepEqual(rows.find((r: any) => r.code === 'cycle'), {
+    level: 'error', code: 'cycle', nodeId: null, where: '흐름 전체', text: '다음 선이 고리를 만듭니다',
+  });
+  // implement gets a merge error and report an orphan error; the cycle itself has no node.
+  assert.deepEqual(plain(nodeErrorMap(errors, {})), { implement: 'error', report: 'error' });
+});
+
+test('a combination outside the policy saves and comes back as a yellow warning on that node', () => {
+  const { nodeErrorMap, issueRows, warningNotice } = loadHelpers(FLOW_HTML);
+  const policy = new FlowPolicy({ combos: [{ ai: 'claude', model: 'claude-opus-4-6', effort: 'high' }, { ai: 'codex', model: 'gpt-5.4', effort: 'medium' }] });
+  const input = sddInput();
+  input.nodes = (input.nodes as any[]).map((n) => (n.id === 'implement' ? { ...n, model: 'not-allowed', effort: 'high' } : n));
+  const prepared = prepareEntry(input);
+  assert.equal(prepared.ok, true, 'a combination warning must not block the save');
+  const warnings = plain(warningsFor((prepared as any).entry, policy));
+  assert.deepEqual(plain(nodeErrorMap([], warnings)), { implement: 'warning' });
+  assert.deepEqual(plain(issueRows([], warnings, input.nodes)), [
+    { level: 'warning', code: 'combo_not_allowed', nodeId: 'implement', where: 'Implement', text: '허용된 모델·effort 조합이 아닙니다(경고)' },
+  ]);
+  assert.equal(warningNotice(warnings, input.nodes), ' — 경고 1건(실행 전에 확인하세요): Implement: 허용된 모델·effort 조합이 아닙니다(경고)');
+  assert.equal(warningNotice({}, input.nodes), '');
+});
+
+test('issue rows fall back to the hub message, name removed nodes, and keep errors before warnings', () => {
+  const { issueRows, warningNotice } = loadHelpers(FLOW_HTML);
+  const nodes = [{ id: 'a', kind: 'chat', label: '' }, { id: '__proto__', kind: 'write', label: 'Proto' }];
+  const rows = plain(issueRows(
+    [{ code: 'new_code', nodeId: 'a', message: 'Something new.' }, { code: 'bad_value', nodeId: 'gone', message: 'x' }, { code: 'constructor', message: 'Hub text.' }],
+    // Parsed like the hub's JSON body, where "__proto__" is an own key.
+    JSON.parse('{"_flow":[{"code":"combo_not_allowed","message":"flow-level"}],"__proto__":[{"code":"combo_not_allowed","message":"z"}]}'),
+    nodes,
+  ));
+  assert.deepEqual(rows.map((r: any) => [r.level, r.nodeId, r.where, r.text]), [
+    ['error', 'a', 'a', 'Something new.'],
+    ['error', null, 'gone (지운 노드)', '값이 허용 범위를 벗어났습니다'],
+    ['error', null, '흐름 전체', 'Hub text.'],
+    ['warning', null, '흐름 전체', '허용된 모델·effort 조합이 아닙니다(경고)'],
+    ['warning', '__proto__', 'Proto', '허용된 모델·effort 조합이 아닙니다(경고)'],
+  ]);
+  assert.deepEqual(plain(issueRows(undefined, undefined, nodes)), []);
+  const many = { a: [1, 2, 3].map(() => ({ code: 'combo_not_allowed', nodeId: 'a', message: 'm' })) };
+  assert.match(warningNotice(many, nodes), /경고 3건.* 외 1건$/);
+});
+
+test('a node added after removing a marked node does not take its id or its marks', () => {
+  const { reservedNodes, newNode, nodeErrorMap } = loadHelpers(FLOW_HTML);
+  const edit = {
+    nodes: [{ id: 'implement', kind: 'implement', label: 'Implement' }],
+    edges: [],
+    errors: [{ code: 'missing_field', nodeId: 'review', message: 'x' }],
+    warnings: JSON.parse('{"implement":[{"code":"combo_not_allowed","message":"z"}],"_flow":[{"code":"combo_not_allowed","nodeId":"write","message":"z"}]}'),
+  };
+  const added = newNode('review', reservedNodes(edit), {}, 0);
+  assert.equal(added.id, 'review-2');
+  assert.equal(newNode('write', reservedNodes(edit), {}, 0).id, 'write-2', 'a warning id filed under _flow is kept too');
+  assert.equal(newNode('chat', reservedNodes(edit), {}, 0).id, 'chat');
+  assert.equal(nodeErrorMap(edit.errors, edit.warnings)[added.id], undefined);
+  assert.deepEqual(plain(reservedNodes(null)), []);
+  const waiting = { nodes: [{ id: 'implement' }], edges: [], errors: [], warnings: {}, pendingIds: ['implement', 'review'] };
+  assert.equal(newNode('review', reservedNodes(waiting), {}, 0).id, 'review-2', 'a node removed while its save is out keeps its id taken');
+  assert.deepEqual(plain(reservedNodes({ nodes: [{ id: 'a' }] })), [{ id: 'a' }]);
+});
+
+test('warnings of a save that went back to view mode show only for that flow, file and no run', () => {
+  const { viewWarnings } = loadHelpers(FLOW_HTML);
+  const warnings = { implement: [{ code: 'combo_not_allowed', nodeId: 'implement', message: 'z' }] };
+  const saved = { flowId: 'flow-a', hash: 'h2', warnings };
+  const view = { flowId: 'flow-a', defsHash: 'h2', editing: false, runSelected: false };
+  assert.deepEqual(plain(viewWarnings(saved, view)), warnings);
+  assert.equal(viewWarnings(saved, { ...view, defsHash: 'h1' }), null, 'the defs read before the save, or a file changed since');
+  assert.equal(viewWarnings(saved, { ...view, flowId: 'sdd' }), null);
+  assert.equal(viewWarnings(saved, { ...view, runSelected: true }), null);
+  assert.equal(viewWarnings(saved, { ...view, editing: true }), null, 'an open edit shows its own issues');
+  assert.equal(viewWarnings(null, view), null);
+});
+
+test('an edit starts from a deep copy that is not dirty and keeps the target id and hash', () => {
+  const { startEdit, isDirty } = loadHelpers(FLOW_HTML);
+  const preset = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  const edit = startEdit(preset, { id: null, name: 'SDD 복사본', hash: 'h1' });
+  assert.equal(edit.sourceId, 'sdd');
+  assert.equal(edit.id, null);
+  assert.equal(edit.name, 'SDD 복사본');
+  assert.equal(edit.hash, 'h1');
+  assert.deepEqual(plain(edit.errors), []);
+  assert.deepEqual(plain(edit.warnings), {});
+  assert.equal(isDirty(edit), false);
+  assert.deepEqual(plain(edit.nodes), plain(preset.nodes));
+  assert.ok(!('preset' in edit), 'the preset flag is not carried over');
+  edit.nodes[0].label = 'changed';
+  edit.edges.pop();
+  assert.equal(preset.nodes[0].label, 'Design', 'source nodes are not shared');
+  assert.equal(preset.edges.length, PRESETS.find((p) => p.id === 'sdd')!.edges.length, 'source edges are not shared');
+  assert.equal(isDirty(edit), true);
+
+  const own = startEdit({ id: 'flow-abc', name: 'Mine', nodes: [], edges: [] }, { id: 'flow-abc', name: 'Mine', hash: 'h2' });
+  assert.equal(own.id, 'flow-abc');
+  assert.equal(own.sourceId, 'flow-abc');
+  assert.equal(startEdit(undefined, { name: null, hash: 'none' }).name, '');
+});
+
+test('edit and delete show only for a user flow, copy for both, and nothing while a run is chosen or an edit is open', () => {
+  const { flowTools, editSourceOf } = loadHelpers(FLOW_HTML);
+  const defs = { hash: 'h', presets: PRESETS, defs: [{ id: 'flow-a', name: 'A', nodes: [], edges: [] }], problems: [] };
+  const preset = { id: 'sdd', name: 'SDD', preset: true };
+  const mine = { id: 'flow-a', name: 'A', preset: false };
+  assert.deepEqual(plain(flowTools(preset, defs, false, false)), { edit: false, copy: true, remove: false });
+  assert.deepEqual(plain(flowTools(mine, defs, false, false)), { edit: true, copy: true, remove: true });
+  const none = { edit: false, copy: false, remove: false };
+  assert.deepEqual(plain(flowTools(mine, defs, true, false)), none, 'a chosen run hides the tools');
+  assert.deepEqual(plain(flowTools(mine, defs, false, true)), none, 'an open edit hides the tools');
+  assert.deepEqual(plain(flowTools(mine, null, false, false)), none, 'nothing until the definitions are read');
+  assert.deepEqual(plain(flowTools(undefined, defs, false, false)), none);
+  assert.deepEqual(plain(flowTools({ id: 'flow-gone', preset: false }, defs, false, false)), none, 'a flow missing from the file cannot be edited');
+  assert.equal(editSourceOf(defs, preset).id, 'sdd');
+  assert.equal(editSourceOf(defs, mine).name, 'A');
+  assert.equal(editSourceOf(defs, { id: 'flow-a', preset: true }), null, 'a preset is never looked up among user entries');
+});
+
+test('while editing, run updates and meta reloads do not redraw the canvas', () => {
+  const { shouldRedraw } = loadHelpers(FLOW_HTML);
+  assert.equal(shouldRedraw(true, 'edit:1', 'edit:1'), false, 'a run event during an edit keeps the canvas');
+  assert.equal(shouldRedraw(true, 'run:r1:4', 'edit:1'), false, 'a run source never replaces an open edit');
+  assert.equal(shouldRedraw(true, 'def:sdd:{}', 'edit:1'), false, 'a meta reload never replaces an open edit');
+  assert.equal(shouldRedraw(true, 'edit:2', 'edit:1'), true, 'a new edit session draws');
+  assert.equal(shouldRedraw(true, 'edit:1', ''), true, 'reopening the hidden tab redraws the edit');
+  assert.equal(shouldRedraw(false, 'run:r1:5', 'run:r1:4'), true);
+  assert.equal(shouldRedraw(false, 'run:r1:4', 'run:r1:4'), false);
+  assert.equal(shouldRedraw(false, '', ''), false);
+});
+
+test('leaving an edit asks only when it has changes', () => {
+  const { startEdit, needsLeaveConfirm } = loadHelpers(FLOW_HTML);
+  assert.equal(needsLeaveConfirm(null), false);
+  const edit = startEdit({ id: 'flow-a', name: 'A', nodes: [{ id: 'chat', kind: 'chat', label: 'C', x: 0, y: 0, ai: 'claude' }], edges: [] }, { id: 'flow-a', name: 'A', hash: 'h' });
+  assert.equal(needsLeaveConfirm(edit), false);
+  edit.errors = [{ code: 'cycle', message: 'x' }];
+  edit.hash = 'h2';
+  assert.equal(needsLeaveConfirm(edit), false, 'save errors and a new hash are not changes');
+  edit.name = 'B';
+  assert.equal(needsLeaveConfirm(edit), true);
+  edit.name = 'A';
+  edit.nodes[0].x = 40;
+  assert.equal(needsLeaveConfirm(edit), true);
+});
+
+test('an edit or copy opens only if the same flow is still chosen and nothing else took over meanwhile', () => {
+  const { canOpenEdit } = loadHelpers(FLOW_HTML);
+  const now = (over: object = {}) => ({ flowId: 'flow-a', seq: 3, editing: false, runSelected: false, ...over });
+  const req = { flowId: 'flow-a', seq: 3 };
+  assert.equal(canOpenEdit(req, now()), true);
+  assert.equal(canOpenEdit(req, now({ flowId: 'flow-b' })), false, 'the user picked another flow while the read was out');
+  assert.equal(canOpenEdit(req, now({ editing: true })), false, 'a second click already opened an edit');
+  assert.equal(canOpenEdit(req, now({ runSelected: true })), false, 'a run was chosen meanwhile');
+  assert.equal(canOpenEdit(req, now({ seq: 4 })), false, 'the Flow tab was closed while the read was out');
+  assert.equal(canOpenEdit({ flowId: undefined, seq: 3 }, now({ flowId: undefined })), false);
+  assert.equal(canOpenEdit(undefined, now()), false);
+  assert.equal(canOpenEdit(req, null), false);
+});
+
+test('the dashboard keeps the Flow tab open when the flow page refuses to drop an edit', () => {
+  const { flowCanClose } = loadHelpers(INDEX_HTML);
+  let asked = 0;
+  assert.equal(flowCanClose({ flowCanLeave: () => { asked++; return false; } }), false);
+  assert.equal(flowCanClose({ flowCanLeave: () => { asked++; return true; } }), true);
+  assert.equal(asked, 2);
+  assert.equal(flowCanClose(undefined), true, 'no iframe yet');
+  assert.equal(flowCanClose({}), true, 'the flow page has not loaded its script yet');
+  const blocked = { get flowCanLeave() { throw new Error('cross-origin'); } };
+  assert.equal(flowCanClose(blocked), true);
+});
+
+test('leaving is refused while a save or reload is out, asks with changes, and is free otherwise', () => {
+  const { startEdit, leaveCheck } = loadHelpers(FLOW_HTML);
+  assert.equal(leaveCheck(null, false), 'free');
+  assert.equal(leaveCheck(null, true), 'free', 'no edit, nothing to wait for');
+  const edit = startEdit({ id: 'flow-a', name: 'A', nodes: [], edges: [] }, { id: 'flow-a', name: 'A', hash: 'h' });
+  assert.equal(leaveCheck(edit, false), 'free');
+  assert.equal(leaveCheck(edit, true), 'busy', 'an unchanged edit still waits for its save');
+  edit.name = 'B';
+  assert.equal(leaveCheck(edit, false), 'confirm');
+  assert.equal(leaveCheck(edit, true), 'busy');
+});
+
+test('the node form shows the rows each kind takes', () => {
+  const { formFieldsFor, onFailModes } = loadHelpers(FLOW_HTML);
+  const fields = (kind: string) => plain(formFieldsFor(kind));
+  assert.deepEqual(fields('chat'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail']);
+  assert.deepEqual(fields('write'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'write.plan']);
+  assert.deepEqual(fields('implement'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(fields('review'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'review.maxRework', 'reworkTo']);
+  assert.deepEqual(fields('approve'), ['label', 'onFail', 'reworkTo'], 'no AI row on a person step');
+  assert.deepEqual(fields('report'), ['label', 'onFail'], 'the hub writes the report');
+  assert.deepEqual(plain(onFailModes('approve')), ['ask', 'retry'], 'approval cannot be skipped');
+  assert.deepEqual(plain(onFailModes('implement')), ['ask', 'retry', 'skip']);
+});
+
+test('model and effort pick from the allowed combos and keep a stored value outside them', () => {
+  const { comboOptions } = loadHelpers(FLOW_HTML);
+  const combos = {
+    codex: [{ model: 'gpt-5', effort: 'high' }, { model: 'gpt-5', effort: 'low' }, { model: 'gpt-mini', effort: 'medium' }],
+    claude: [],
+  };
+  const values = (items: any[]) => plain(items).map((it: any) => it.value);
+  assert.deepEqual(values(comboOptions(combos, { ai: 'codex' }, 'model')), ['', 'gpt-5', 'gpt-mini']);
+  assert.equal(plain(comboOptions(combos, { ai: 'codex' }, 'model'))[0].text, '기본값(비움)');
+  assert.deepEqual(values(comboOptions(combos, { ai: 'codex' }, 'effort')), ['', 'high', 'low', 'medium'], 'no model: every effort');
+  assert.deepEqual(values(comboOptions(combos, { ai: 'codex', model: 'gpt-5' }, 'effort')), ['', 'high', 'low'], 'efforts of the chosen model');
+  assert.deepEqual(values(comboOptions(combos, { ai: 'codex', model: 'old' }, 'effort')), ['', 'high', 'low', 'medium'], 'a model outside the list offers every effort');
+  const outside = plain(comboOptions(combos, { ai: 'codex', model: 'old' }, 'model'));
+  assert.deepEqual(outside.at(-1), { value: 'old', text: 'old (허용 목록 밖)' });
+  assert.deepEqual(values(comboOptions(combos, { ai: 'claude' }, 'model')), ['']);
+  assert.deepEqual(values(comboOptions(undefined, { ai: 'codex', effort: 'x' }, 'effort')), ['', 'x']);
+  assert.deepEqual(values(comboOptions({ constructor: [{ model: 'm', effort: 'e' }] }, { ai: 'constructor' }, 'model')), [''], 'not an AI name');
+});
+
+test('form values go into the node; an emptied field loses its key', () => {
+  const { applyFormValue } = loadHelpers(FLOW_HTML);
+  const chat = { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', model: 'gpt-5', effort: 'high' };
+  const set = (node: any, ...pairs: Array<[string, unknown]>) => plain(pairs.reduce((n, [f, v]) => applyFormValue(n, f, v), node));
+
+  assert.deepEqual(set(chat, ['label', 'Talk'], ['instruction', 'be brief']),
+    { ...chat, label: 'Talk', instruction: 'be brief' });
+  assert.equal(set(chat, ['label', '']).label, '', 'the file needs a label string, so it stays');
+  assert.deepEqual(set(chat, ['model', ''], ['effort', '']), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex' });
+  assert.deepEqual(set({ ...chat, instruction: 'x' }, ['instruction', '   ']), chat);
+  assert.deepEqual(set(chat, ['ai', 'claude']), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'claude' }, 'another AI drops the old model and effort');
+  assert.deepEqual(set(chat, ['ai', 'codex']), chat, 'the same AI keeps them');
+  assert.equal(applyFormValue(chat, 'ai', 'gpt'), chat, 'unknown AI is ignored');
+  assert.equal(applyFormValue(chat, 'nope', 'x'), chat);
+  assert.notEqual(applyFormValue(chat, 'label', 'Talk'), chat, 'a new node, the old one untouched');
+  assert.equal(chat.label, 'Chat');
+
+  // Failure handling: ask is the default, so it is no key.
+  const retry = set(chat, ['onFail.mode', 'retry']);
+  assert.deepEqual(retry.onFail, { mode: 'retry', times: 1 });
+  assert.deepEqual(set(retry, ['onFail.times', '9']).onFail, { mode: 'retry', times: 5 });
+  assert.deepEqual(set(retry, ['onFail.times', '0']).onFail, { mode: 'retry', times: 1 });
+  assert.deepEqual(set(retry, ['onFail.times', '2.6']).onFail, { mode: 'retry', times: 3 });
+  assert.equal('onFail' in set({ ...chat, onFail: { mode: 'retry', times: 4 } }, ['onFail.times', '']), false, 'retry needs a count; emptied, it falls back to ask');
+  assert.equal('onFail' in set(retry, ['onFail.times', '  ']), false);
+  assert.deepEqual(set(retry, ['onFail.times', 'abc']).onFail, { mode: 'retry', times: 1 });
+  assert.deepEqual(set({ ...chat, onFail: { mode: 'retry', times: 4 } }, ['onFail.mode', 'retry']).onFail, { mode: 'retry', times: 4 });
+  assert.equal('onFail' in set(retry, ['onFail.mode', 'ask']), false);
+  assert.deepEqual(set(chat, ['onFail.mode', 'skip']).onFail, { mode: 'skip' });
+  assert.equal(set(chat, ['onFail.times', '3']).onFail, undefined, 'no count without retry');
+
+  // Person steps and the report run no AI.
+  const approve = { id: 'approve', kind: 'approve', label: 'OK', x: 0, y: 0 };
+  assert.equal(applyFormValue(approve, 'onFail.mode', 'skip'), approve, 'approval cannot be skipped');
+  assert.deepEqual(set(approve, ['onFail.mode', 'retry']).onFail, { mode: 'retry', times: 1 });
+  for (const kind of ['approve', 'report']) {
+    const n = { id: kind, kind, label: kind, x: 0, y: 0 };
+    for (const [field, value] of [['ai', 'codex'], ['model', 'm'], ['effort', 'e'], ['instruction', 'i']] as const) {
+      assert.equal(applyFormValue(n, field, value), n, `${kind} takes no ${field}`);
+    }
+  }
+
+  // Plan output belongs to write steps only.
+  const write = { id: 'plan', kind: 'write', label: 'Plan', x: 0, y: 0, ai: 'claude' };
+  assert.deepEqual(set(write, ['write.plan', true]).write, { plan: true });
+  assert.equal('write' in set({ ...write, write: { plan: true } }, ['write.plan', false]), false);
+  assert.equal(applyFormValue(chat, 'write.plan', true), chat);
+
+  // Per-task review on implement steps.
+  const impl = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex' };
+  const on = set(impl, ['reviewEach', true]);
+  assert.deepEqual(on.implement, { mode: 'sequential', reviewEach: { ai: 'codex' } });
+  assert.deepEqual(set(on, ['reviewEach.ai', 'claude'], ['reviewEach.model', 'opus'], ['reviewEach.effort', 'high'], ['reviewEach.maxRework', '7']).implement,
+    { mode: 'sequential', reviewEach: { ai: 'claude', model: 'opus', effort: 'high', maxRework: 5 } });
+  const full = set(on, ['reviewEach.model', 'gpt-5'], ['reviewEach.maxRework', '3']);
+  assert.deepEqual(set(full, ['reviewEach.model', ''], ['reviewEach.maxRework', '']).implement, { mode: 'sequential', reviewEach: { ai: 'codex' } });
+  assert.deepEqual(set(full, ['reviewEach.ai', 'gemini']).implement.reviewEach, { ai: 'gemini', maxRework: 3 }, 'another AI drops the old model');
+  assert.deepEqual(set(full, ['reviewEach.maxRework', '-2']).implement.reviewEach.maxRework, 0);
+  assert.equal('implement' in set(full, ['reviewEach', false]), false, 'nothing left but the mode, so no key');
+  assert.deepEqual(set(impl, ['reviewEach', true], ['reviewEach', false]), impl, 'on and off again is the node it was');
+  assert.deepEqual(set(full, ['reviewEach', true]).implement, full.implement, 'turning on again keeps the settings');
+  assert.equal(applyFormValue(impl, 'reviewEach.model', 'x'), impl, 'no per-task review to set');
+  assert.equal(applyFormValue(chat, 'reviewEach', true), chat);
+
+  // Review rework count; the reject line, not the form, sets reworkTo.
+  const review = { id: 'review', kind: 'review', label: 'Review', x: 0, y: 0, ai: 'codex' };
+  assert.deepEqual(set(review, ['review.maxRework', '3']).review, { reworkTo: '', maxRework: 3 });
+  assert.deepEqual(set({ ...review, review: { reworkTo: 'implement', maxRework: 3 } }, ['review.maxRework', '']).review, { reworkTo: 'implement' });
+  assert.deepEqual(set(review, ['review.maxRework', '3'], ['review.maxRework', '']), review, 'a count typed and cleared leaves no placeholder');
+  assert.deepEqual(set(review, ['review.maxRework', '10']).review.maxRework, 5);
+  assert.equal(set(review, ['review.maxRework', 'x']).review, undefined);
+  assert.equal(applyFormValue(chat, 'review.maxRework', '3'), chat);
+});
+
+test('a node edited through the form still passes the hub shape check', async () => {
+  const { applyFormValue, newNode } = loadHelpers(FLOW_HTML);
+  const { isStoredNode } = await import('../src/flow/catalog.js');
+  for (const kind of ['chat', 'write', 'implement', 'review', 'approve', 'report']) {
+    let n = newNode(kind, [], { codex: [{ model: 'gpt-5', effort: 'high' }] }, 0);
+    for (const [field, value] of [
+      ['label', 'L'], ['model', 'gpt-5'], ['effort', 'high'], ['instruction', 'do it'], ['onFail.mode', 'retry'], ['onFail.times', '2'],
+      ['write.plan', true], ['reviewEach', true], ['reviewEach.maxRework', '1'], ['review.maxRework', '4'],
+    ] as const) n = applyFormValue(n, field, value);
+    const node = plain(n);
+    assert.equal(isStoredNode(node), true, `${kind}: ${JSON.stringify(node)}`);
+  }
+});
+
+test('a new model clears an effort it has no allowed pair with, on the node and on per-task review', () => {
+  const { applyFormValue } = loadHelpers(FLOW_HTML);
+  const combos = { codex: [{ model: 'm1', effort: 'high' }, { model: 'm2', effort: 'low' }, { model: 'm3', effort: 'high' }, { model: 'm3', effort: 'low' }] };
+  const node = { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', model: 'm1', effort: 'high' };
+  const set = (n: any, field: string, value: unknown) => plain(applyFormValue(n, field, value, combos));
+
+  assert.deepEqual(set(node, 'model', 'm2'), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', model: 'm2' },
+    'm2/high is not allowed, so the hub fills m2\'s own effort');
+  assert.equal(set(node, 'model', 'm3').effort, 'high', 'm3/high is allowed');
+  assert.equal(set(node, 'model', '').effort, 'high', 'no model: the hub picks one that pairs with the effort');
+  assert.equal(set(node, 'model', 'outside').effort, 'high', 'a model outside the list has no pairs to check');
+  assert.equal(plain(applyFormValue(node, 'model', 'm2')).effort, 'high', 'without combos nothing is checked');
+
+  const impl = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'claude',
+    implement: { mode: 'sequential', reviewEach: { ai: 'codex', model: 'm1', effort: 'high', maxRework: 1 } } };
+  assert.deepEqual(set(impl, 'reviewEach.model', 'm2').implement.reviewEach, { ai: 'codex', model: 'm2', maxRework: 1 });
+  assert.equal(set(impl, 'reviewEach.model', 'm3').implement.reviewEach.effort, 'high');
+});
+
+test('the retry count box applies every keystroke, an emptied box included', () => {
+  const { applyRetryCount, formNumberValue } = loadHelpers(FLOW_HTML);
+  const chat = { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', onFail: { mode: 'retry', times: 4 } };
+  const emptied = plain(applyRetryCount(chat, ''));
+  assert.equal('onFail' in emptied, false, 'an emptied count turns retry off at once');
+  assert.deepEqual(plain(applyRetryCount(emptied, '2')).onFail, { mode: 'retry', times: 2 }, 'the next digit typed in the same box turns it back on');
+  assert.deepEqual(plain(applyRetryCount(chat, '9')).onFail, { mode: 'retry', times: 5 });
+  assert.deepEqual(plain(applyRetryCount(chat, 'x')).onFail, { mode: 'retry', times: 4 }, 'not a number: ignored');
+  const approve = { id: 'approve', kind: 'approve', label: 'OK', x: 0, y: 0 };
+  assert.deepEqual(plain(applyRetryCount(approve, '3')).onFail, { mode: 'retry', times: 3 });
+
+  assert.equal(formNumberValue(chat, 'onFail.times'), '4');
+  assert.equal(formNumberValue(emptied, 'onFail.times'), '');
+  assert.equal(formNumberValue({ ...chat, onFail: { mode: 'skip' } }, 'onFail.times'), '');
+  assert.equal(formNumberValue({ kind: 'review', review: { reworkTo: 'i', maxRework: 0 } }, 'review.maxRework'), '0');
+  assert.equal(formNumberValue({ kind: 'review', review: { reworkTo: 'i' } }, 'review.maxRework'), '');
+  assert.equal(formNumberValue({ kind: 'implement', implement: { mode: 'sequential', reviewEach: { ai: 'codex', maxRework: 3 } } }, 'reviewEach.maxRework'), '3');
+  assert.equal(formNumberValue({ kind: 'implement' }, 'reviewEach.maxRework'), '');
+});
+
+test('an implement block holding only its mode does not count as a change', () => {
+  const { startEdit, isDirty, applyFormValue } = loadHelpers(FLOW_HTML);
+  const withMode = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex', implement: { mode: 'sequential' } };
+  const edit = startEdit({ id: 'f', name: 'F', nodes: [withMode], edges: [] }, { id: 'f', name: 'F', hash: 'h' });
+  edit.nodes = [applyFormValue(applyFormValue(edit.nodes[0], 'reviewEach', true), 'reviewEach', false)];
+  assert.equal('implement' in edit.nodes[0], false);
+  assert.equal(isDirty(edit), false, 'the file block said nothing the kind does not');
+  edit.nodes = [applyFormValue(edit.nodes[0], 'reviewEach', true)];
+  assert.equal(isDirty(edit), true);
+  const bare = startEdit({ id: 'f', name: 'F', nodes: [{ ...withMode, implement: undefined }], edges: [] }, { id: 'f', name: 'F', hash: 'h' });
+  bare.nodes[0].implement = { mode: 'sequential' };
+  assert.equal(isDirty(bare), false);
+  bare.nodes[0].implement = { mode: 'parallel' };
+  assert.equal(isDirty(bare), true, 'only the one mode there is compares as nothing');
+});
+test('sameStoredDef tells a stored entry that changed even when the shown flow looks the same', () => {
+  const { sameStoredDef } = loadHelpers(FLOW_HTML);
+  const shown = { defs: [{ id: 'mine', name: 'Mine', nodes: [{ id: 'chat', kind: 'chat' }], edges: [] }] };
+  const same = JSON.parse(JSON.stringify(shown));
+  const modelWritten = JSON.parse(JSON.stringify(shown));
+  Object.assign(modelWritten.defs[0].nodes[0], { model: 'opus', effort: 'high' });
+  assert.equal(sameStoredDef(shown, same, 'mine'), true);
+  assert.equal(sameStoredDef(shown, modelWritten, 'mine'), false, 'a default written out explicitly is still a change on disk');
+  assert.equal(sameStoredDef(shown, { defs: [] }, 'mine'), false);
+  assert.equal(sameStoredDef(null, same, 'mine'), false);
+});
+
