@@ -4,6 +4,8 @@ export type StepKind = 'chat' | 'write' | 'implement' | 'review' | 'approve' | '
 export type Ai = 'claude' | 'codex' | 'gemini';
 export type OnFail = { mode: 'ask' } | { mode: 'retry'; times: number } | { mode: 'skip' };
 
+export type ReviewEach = { ai: Ai; model?: string; effort?: string; maxRework?: number };
+
 export type StepNode = {
   id: string;
   kind: StepKind;
@@ -16,14 +18,14 @@ export type StepNode = {
   instruction?: string;
   onFail?: OnFail;
   write?: { plan: boolean };
-  implement?: { mode: 'sequential'; reviewEach?: { ai: Ai; model?: string; effort?: string; maxRework?: number } };
+  implement?: { mode: 'sequential' | 'parallel'; maxParallel?: number; reviewEach?: ReviewEach };
   review?: { maxRework?: number; reworkTo: string };
   approve?: { reworkTo?: string };
 };
 
 export type Edge = { from: string; to: string; kind: 'next' | 'reject' };
 export type FlowDefinition = { id: string; name: string; preset: boolean; nodes: StepNode[]; edges: Edge[] };
-export type PlanTask = { id: string; title: string; body: string; done: string };
+export type PlanTask = { id: string; title: string; body: string; done: string; deps?: string[]; files?: string[] };
 
 export type StepStatus = 'pending' | 'running' | 'awaiting' | 'done' | 'failed' | 'skipped' | 'cancelled' | 'aborted' | 'limit_wait';
 export type RunStatus = 'running' | 'awaiting' | 'done' | 'failed' | 'cancelled' | 'aborted';
@@ -49,9 +51,10 @@ export type Attempt = {
   denied?: Array<{ tool: string | null; detail: string }>;
   handles: AgentHandle[];
   // abandoned: a person released the reservation without the end being confirmed.
+  lane?: string;
   termination: 'n/a' | 'running' | 'confirmed' | 'unconfirmed' | 'abandoned';
   pendingCommit?: string;
-  checkpoint: { headBefore?: string; commits: string[]; artifactIds: string[] };
+  checkpoint: { headBefore?: string; base?: string; commits: string[]; artifactIds: string[] };
   limitBefore?: LimitSnapshot;
   limitAfter?: LimitSnapshot;
 };
@@ -79,11 +82,42 @@ export type ArtifactRecord = {
   createdAt: number;
 };
 
+export type TaskStatus = 'queued' | 'running' | 'reviewing' | 'merge_wait' | 'merged' | 'awaiting' | 'failed' | 'limit_wait';
+
+export type TaskPause = { visit: number } & (
+  | { kind: 'merge_conflict'; files: string[] }
+  | { kind: 'failure'; error: string; permission?: boolean }
+  | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number }
+  | { kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null }
+);
+
+export type TaskState = {
+  status: TaskStatus;
+  worktree?: string;
+  branch?: string;
+  headBefore?: string;
+  mergeCommit?: string;
+  empty?: boolean;
+  pause?: TaskPause;
+  retryBlockedReason?: string;
+  threadRef?: { ai: Ai; id: string };
+  stage?: 'implement' | 'review';
+  failures: number;
+  conflictRounds: number;
+  keptBranches: string[];
+  rework?: { files: string[]; keptBranch?: string; keptBase?: string };
+};
+
+export type TaskEvent = { at: number; taskId: string; kind: 'merged' | 'merged_empty' | 'conflict' | 'rework'; detail: string };
+
 export type StepState = {
   nodeId: string;
   status: StepStatus;
   attempts: Attempt[];
   currentAttemptId?: string;
+  currentAttemptIds?: string[];
+  tasks?: Record<string, TaskState>;
+  taskEvents?: TaskEvent[];
   reworkCount: number;
   reworkExtra: number;
   taskRework: Record<string, { count: number; extra: number; pendingFix?: { findings: ReviewFinding[]; charged?: boolean } }>;

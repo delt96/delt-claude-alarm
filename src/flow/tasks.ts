@@ -1,10 +1,47 @@
 import { isBlank } from './text.js';
 import type { PlanTask } from './types.js';
 
+export function normalizePlanPath(raw: string): string {
+  return raw.trim().replace(/^`+|`+$/g, '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function pathPrefix(entry: string): string | undefined {
+  const star = entry.indexOf('*');
+  if (star >= 0) return entry.slice(0, star);
+  if (entry.endsWith('/')) return entry;
+  return undefined;
+}
+
+function entriesOverlap(a: string, b: string): boolean {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  if (x === y) return true;
+  const px = pathPrefix(x);
+  const py = pathPrefix(y);
+  if (px !== undefined && y.startsWith(px)) return true;
+  if (py !== undefined && x.startsWith(py)) return true;
+  return false;
+}
+
+export function filesOverlap(a: string[] | undefined, b: string[] | undefined): boolean {
+  if (!a || !b) return true;
+  return a.some(x => b.some(y => entriesOverlap(x, y)));
+}
+
+export function effectiveDeps(tasks: PlanTask[]): Map<string, string[]> {
+  const result = new Map<string, string[]>();
+  tasks.forEach((task, index) => {
+    result.set(task.id, task.deps ?? (index > 0 ? [tasks[index - 1].id] : []));
+  });
+  return result;
+}
+
 export const PLAN_TASK_FORMAT = [
   '작업을 구현 순서대로 나열하고 각 작업을 `### T<번호>: 제목` 형식의 제목으로 시작한다.',
   '작업마다 고유한 ID를 붙이고 제목 아래에 작업 본문을 작성한다.',
   '각 작업에는 `완료 조건:` 뒤에 완료 기준을 적은 줄을 한 줄 넣는다.',
+  '각 작업에는 `의존:` 줄을 넣는다. 이 작업 전에 끝나 있어야 하는 앞 작업의 ID를 쉼표로 적고(`의존: T1, T3`), 없으면 `의존: 없음`이라고 적는다.',
+  '각 작업에는 `파일:` 줄을 넣는다. 이 작업이 만들거나 고칠 파일을 저장소 기준 경로로 쉼표로 적는다(`파일: src/a.ts, test/a.test.ts`). 폴더 전체면 `/`로 끝내고, 고칠 파일이 없으면 `파일: 없음`이라고 적는다.',
 ].join('\n');
 
 type Fence = { marker: string; info: string };
@@ -15,7 +52,15 @@ type PendingTask = {
   body: string[];
   bodyEnd: number;
   completion?: { line: number; value: string };
+  deps?: string[];
+  files?: string[];
+  depsSeen?: boolean;
+  filesSeen?: boolean;
 };
+
+function splitList(value: string): string[] {
+  return value.split(/[,，]/).map(item => item.trim()).filter(item => item !== '');
+}
 
 function readFence(line: string): Fence | undefined {
   const marker = /^(?:`{3,}|~{3,})/.exec(line)?.[0];
@@ -58,7 +103,10 @@ export function parsePlanTasks(markdown: string):
     } else if (isBlank(task.completion.value)) {
       errors.push({ line: task.completion.line, message: `${task.id} 작업의 완료 조건이 비어 있습니다.` });
     } else {
-      tasks.push({ id: task.id, title: task.title, body: task.body.slice(0, task.bodyEnd).join('\n'), done: task.completion.value });
+      const planTask: PlanTask = { id: task.id, title: task.title, body: task.body.slice(0, task.bodyEnd).join('\n'), done: task.completion.value };
+      if (task.deps) planTask.deps = task.deps;
+      if (task.files) planTask.files = task.files;
+      tasks.push(planTask);
     }
   }
 
@@ -89,6 +137,30 @@ export function parsePlanTasks(markdown: string):
           ids.add(id);
           current = { id, title, line, body: [], bodyEnd: 0 };
         }
+        continue;
+      }
+
+      if (current && !current.depsSeen && /^의존\s*[:：]/.test(content)) {
+        current.depsSeen = true;
+        const items = splitList(content.replace(/^의존\s*[:：]/, ''));
+        if (items.length === 0) {
+          errors.push({ line, message: `${current.id} 작업의 의존이 비어 있습니다.` });
+        } else if (items.length === 1 && items[0] === '없음') {
+          current.deps = [];
+        } else {
+          const bad = items.find(item => !/^T[0-9]+$/.test(item) || !ids.has(item) || item === current!.id);
+          if (bad !== undefined) errors.push({ line, message: `${current.id} 작업의 의존 ${bad}는 앞에 나온 작업이 아닙니다.` });
+          else current.deps = items;
+        }
+        continue;
+      }
+
+      if (current && !current.filesSeen && /^파일\s*[:：]/.test(content)) {
+        current.filesSeen = true;
+        const items = splitList(content.replace(/^파일\s*[:：]/, ''));
+        if (items.length === 0) errors.push({ line, message: `${current.id} 작업의 파일이 비어 있습니다.` });
+        else if (items.length === 1 && items[0] === '없음') current.files = [];
+        else current.files = items.map(normalizePlanPath).filter(item => item !== '');
         continue;
       }
 
