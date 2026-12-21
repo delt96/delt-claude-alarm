@@ -17,7 +17,7 @@
 - 기존 테스트는 고치지 않고 통과해야 한다. 정의 모양 비교(`reviewEach` → `taskReview`, `ai` → `roles`)만 바뀌는 테스트는 고치고, 고친 이유를 보고서에 적는다. 고칠 기존 테스트는 그 작업의 Files에 이유와 함께 적혀 있다. 거기 없는 기존 테스트가 깨지면 구현을 먼저 의심한다
 - 담당 목록: 항목 1~5개, 항목마다 허용 조합(`comboAllowed`) 검사를 저장 경고·시작·재개 때 한다. 목록 밖 모델로는 넘기지 않는다. 넘김은 호출 기록(`attempt.fellBack`)과 화면 기록 줄에 `"<앞 모델> 한도 초과 → <쓴 모델>"`로 남는다
 - 지휘자는 파일을 쓰지 않는다(비쓰기 호출). 사람 확인 노드, 계획 승인, 원본 저장소 변화(`repo_changed`), 재시작 복구(`recovery`), 권한 검사 실패, 종료 미확인 호출(`retryBlockedReason`·열린 시도), 한도 대기, 실행 전체 중단은 판단하지 않는다(R2)
-- 지휘자 결정은 모두 `run.conductor.log`에 한 줄로 남는다. 같은 자리(노드·작업·종류)에서 이번 단계 시작 뒤(그 자리의 마지막 `applied: 'person'` 줄 뒤) `applied: 'auto'`로 적용된 결정이 3번이면 4번째는 지휘자를 부르지 않고 사람에게 넘긴다(`STREAK_MAX = 3`). 종류(지적 판정·다음 수·브리프 보강·묻기) 모두에 같다
+- 지휘자 결정은 모두 `run.conductor.log`에 한 줄로 남는다. 다음 수(`failure`·`review_exhausted`·`merge_conflict`·`loop_max`)는 같은 자리(노드·작업·종류)에서 실행 시작 뒤(그 자리의 마지막 `applied: 'person'` 줄이 있으면 그 뒤) `applied: 'auto'`로 적용된 결정이 3번이면 4번째는 지휘자를 부르지 않고 사람에게 넘긴다(`STREAK_MAX = 3`). 단계가 다시 시작해도(리뷰 노드 되돌림) 0부터 다시 세지 않는다. 지적 판정은 `maxRework + extra`, 묻기는 `askLimit`가 이미 막고 브리프 보강은 작업마다 한 번이라 이 상한을 보지 않는다
 - 기본값: 지휘자 `autoProceed` 켜짐, `askLimit` 3, loop `maxRounds` 5, 작업 리뷰 `maxRework` 옛 정의·생략 시 2(모든 회차 같은 대화). 화면에서 새로 켠 작업 리뷰의 기본은 `maxRework` 5, `fixRounds` `[{ upTo: 3, by: 'same' }, { upTo: 5, by: 'tierUp' }]`(R10)
 - Gemini 구현·수정 호출은 `allowFullAccessImplement`가 켜져 있고 Task 1 실측이 쓰기를 확인했을 때만 허용한다
 - R14 실측(2026-12-21, `agy usage --json`): "Gemini Models" 그룹 하나에 Neon·Carbon·Helium·Hydrogen이 함께 들어 있다. 모델별 한도 값은 없으므로 지금처럼 그룹 값 하나를 읽고, 규칙(5시간 잔여 15% 미만, 대화는 주간 30% 미만)은 모든 Gemini 모델에 같다. 한도 코드는 바꾸지 않는다
@@ -214,8 +214,8 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 - Modify: `src/flow/def-store.ts`
 - Modify: `src/hub/flows.ts` (저장 필드 `conductor`)
 - Modify: `src/flow/steps.ts`, `src/flow/parallel.ts`, `src/flow/engine.ts` (새 모양 읽기로만 바꿈, Step 3)
-- Test: `test/flow-definition.test.ts`, `test/flow-catalog.test.ts`, `test/flow-def-store-write.test.ts`, `test/flow-def-store-prepare.test.ts`
-- 고칠 기존 시험(옛 모양을 읽는 단언만 새 경로로, 이유는 보고서에): `flow-catalog.test.ts`(프리셋·풀린 정의의 `node.ai`·`model`·`effort`·`reviewEach` 비교 30~61·78~80·91~117행 → `roles[0]`·`taskReview.reviewers[0][0]`), `flow-def-store-prepare.test.ts`(저장 항목과 입력 노드 비교 → `toStoredShape`한 입력, `reviewEach` 단언 95·104~115·189~194행 → `taskReview`), `flow-def-store-write.test.ts:278`·`hub-flow.test.ts:379·615·700`(저장·풀린 정의의 `model` → `roles[0].model`, 저장 파일 전체 비교는 새 모양), `flow-engine.test.ts:227`(`reviewEach` → `taskReview.reviewers[0][0]`)·`:356`(`node.ai = ai` 등 → `node.roles = [{ ai, model, effort }]`, 안 바꾸면 `roles`가 이겨 시험이 뜻을 잃음), `flow-definition.test.ts:144`(`reviewEach`의 `maxRework` 6 → 11: 작업 리뷰 범위가 0~10, 리뷰 노드 6은 그대로)·205~234·269~311행(`reviewEach` 결과 경로·문구 앞머리 → `taskReview`)
+- Test: `test/flow-definition.test.ts`, `test/flow-catalog.test.ts`, `test/flow-def-store-write.test.ts`, `test/flow-def-store-prepare.test.ts`, `test/flow-def-store.test.ts`
+- 고칠 기존 시험(옛 모양을 읽는 단언만 새 경로로, 이유는 보고서에): `flow-catalog.test.ts`(프리셋·풀린 정의의 `node.ai`·`model`·`effort`·`reviewEach` 비교 30~61·78~80·91~117행 → `roles[0]`·`taskReview.reviewers[0][0]`), `flow-def-store-prepare.test.ts`(저장 항목과 입력 노드 비교 → `toStoredShape`한 입력, `reviewEach` 단언 95·104~115·189~194행 → `taskReview`), `flow-def-store-write.test.ts:278`·`hub-flow.test.ts:379·615·700`(저장·풀린 정의의 `model` → `roles[0].model`, 저장 파일 전체 비교는 새 모양), `flow-engine.test.ts:227`(`reviewEach` → `taskReview.reviewers[0][0]`)·`:356`(`node.ai = ai` 등 → `node.roles = [{ ai, model, effort }]`, 안 바꾸면 `roles`가 이겨 시험이 뜻을 잃음), `flow-def-store.test.ts:135`(`reviewEach` 노드를 저장한 뒤 다시 읽은 `implement`를 통째로 비교 → `reviewEach` 대신 새 모양 `taskReview`), `flow-definition.test.ts:144`(`reviewEach`의 `maxRework` 6 → 11: 작업 리뷰 범위가 0~10, 리뷰 노드 6은 그대로)·205~234·269~311행(`reviewEach` 결과 경로·문구 앞머리 → `taskReview`)
 
 **Interfaces:**
 - Consumes: Task 2의 타입·`roleLists`·`toStoredShape`·`taskReviewOf`, Task 3의 `TierSetup` 모양·`markWord`
@@ -256,19 +256,20 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 **Interfaces:**
 - Produces (`src/flow/policy.ts`):
   - `type AllowedCommand = { id: string; label: string; run: string[]; cwd: 'worktree' | 'repo'; needsApprove: boolean; timeoutMs: number }`
-  - `FlowPolicy`가 `commands` 배열을 읽는다. 항목 오류는 `problems()`에: `commands[<i>] must have a safe id, a label and a nonempty run array of strings.`, `commands[<i>] must have cwd worktree or repo.`, `commands[<i>].needsApprove must be a boolean.`, `commands[<i>].timeoutMs must be an integer from 1000 to 3600000.`(기본 600000), `commands[<i>] has duplicate id "<id>".`, `commands[<i>].run[0] needs a shell (.cmd or .bat); give an executable.`(대소문자 무시로 `.cmd`·`.bat`로 끝남 — 셸 없이는 Windows에서 못 띄움), `commands[<i>].run uses an unknown placeholder {<이름>}.` — 자리 표시는 `/\{([A-Za-z][A-Za-z0-9_]*)\}/g`로 찾고(그 밖 중괄호는 그대로, 예 `-e` 스크립트의 `{ a: 1 }`), 허용 치환 값은 `{runId}`, `{branch}`, `{baseCommit}`(묶음 3이 늘린다)
+  - `FlowPolicy`가 `commands` 배열을 읽는다. 항목 오류는 `problems()`에: `commands[<i>] must have a safe id, a label and a nonempty run array of strings.`, `commands[<i>] must have cwd worktree or repo.`, `commands[<i>].needsApprove must be a boolean.`, `commands[<i>].timeoutMs must be an integer from 1000 to 3600000.`(기본 600000), `commands[<i>] has duplicate id "<id>".`, `commands[<i>].run[0] needs a shell (.cmd or .bat); give an executable.`(대소문자 무시로 `.cmd`·`.bat`로 끝남, 또는 Windows에서 경로 구분자·확장자 없는 `run[0]`을 `findOnPath`(`src/codex/transport.ts`, `.exe` → `.cmd` 순)로 찾았는데 `.cmd`로만 찾힘 — 셸 없는 `spawn`은 PATH에서 `.exe`·`.com`만 찾으므로 `npm`·`npx`·npm 전역 설치 명령이 여기 걸린다. 아예 못 찾으면 통과하고 실행 때 `spawn` 오류로 실패), `commands[<i>].run uses an unknown placeholder {<이름>}.` — 자리 표시는 `/\{([A-Za-z][A-Za-z0-9_]*)\}/g`로 찾고(그 밖 중괄호는 그대로, 예 `-e` 스크립트의 `{ a: 1 }`), 허용 치환 값은 `{runId}`, `{branch}`, `{baseCommit}`(묶음 3이 늘린다)
   - `command(id: string): AllowedCommand | null`, `commandList(): AllowedCommand[]`. `isEmpty()`는 바꾸지 않는다
+  - `new FlowPolicy(cfg, opts?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv })` — 위 PATH 검사용(기본 `process.platform`·`process.env`). 지금 호출처는 그대로
 - Produces (`src/flow/commands.ts`):
   - `type CommandResult = { ok: boolean; code: number | null; tail: string; timedOut: boolean }`
-  - `runAllowedCommand(cmd: AllowedCommand, opts: { cwd: string; vars: Record<string, string>; signal: AbortSignal; spawnFn?: typeof spawn; killTree?: KillTreeFn }): Promise<CommandResult>` — 치환 뒤 `spawn`(`node:child_process`, 시험은 `spawnFn`)`(run[0], run.slice(1), { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })`로 띄운다(`resolveCommand`·`spawnClaudeProcess`는 쓰지 않는다 — `.cmd` shim을 셸 문자열로 띄우기 때문). 확장자 없는 이름은 Node가 PATH에서 찾는 대로(Windows는 `.exe`). 띄운 직후 `killTree.track?.(child)`(기본 `processTreeKiller()`). stdout·stderr를 합친 끝 4000자, 종료 코드 0이면 `ok`. 정해진 실패:
+  - `runAllowedCommand(cmd: AllowedCommand, opts: { cwd: string; vars: Record<string, string>; signal: AbortSignal; spawnFn?: typeof spawn; killTree?: KillTreeFn }): Promise<CommandResult>` — 치환 뒤 `spawn`(`node:child_process`, 시험은 `spawnFn`)`(run[0], run.slice(1), { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })`로 띄운다(`resolveCommand`·`spawnClaudeProcess`는 쓰지 않는다 — `.cmd` shim을 셸 문자열로 띄우기 때문). 확장자 없는 이름은 Node가 PATH에서 찾는 대로(Windows는 `.exe`). 띄운 직후 `killTree.track?.(child)`(기본 `processTreeKiller()`). stdout·stderr를 `setEncoding('utf8')`로 읽어(청크 경계의 한글이 U+FFFD로 깨지지 않게) 합친 끝 4000자, 종료 코드 0이면 `ok`. 정해진 실패:
     - `signal`이 이미 끊겼으면 띄우지 않고 `{ ok: false, code: null, tail: '시작 전에 취소됨', timedOut: false }`
     - `spawn` 오류(`ENOENT` 등) → `{ ok: false, code: null, tail: '명령을 실행하지 못함: <오류 메시지>', timedOut: false }`
     - 시간 초과·`signal` 중단 → `await killTree(child)`로 그 프로세스 트리만 끝내고 `close`까지 기다린 뒤 `ok: false`(`timedOut`은 시간 초과일 때만). 정리가 실패하면 `tail` 끝에 `\n(프로세스 정리 실패: <이유>)`
 - `/api/flows/meta` 응답에 `commands: policy.commandList().map(({ id, label, cwd, needsApprove }) => ({ id, label, cwd, needsApprove }))`
 
 - [ ] **Step 1: 실패하는 테스트 작성**
-  - `flow-policy.test.ts`: `'commands are read with defaults and bad entries are reported'` — 정상 항목 `timeoutMs` 600000, 위 문구 각각(`run[0]`이 `npm.cmd`·`x.BAT`면 셸 문구, `{ a: 1 }`이 든 인자는 통과)
-  - `flow-commands.test.ts`: `'a command runs without a shell in the given folder and passes on exit 0'` — `run: [process.execPath, '-e', "process.stdout.write(process.cwd())"]` → `ok`, `tail`이 cwd. `'placeholders are replaced'`, `'a nonzero exit fails and keeps the output tail'`(5000자 출력 → `tail.length` 4000), `'a timeout ends the process tree and reports timedOut'`(`timeoutMs` 1000, 자식 `node`를 하나 띄우고 무한 대기하는 스크립트, 끝난 뒤 두 PID 모두 없음), `'a missing executable fails with a reason'`(`tail`이 `명령을 실행하지 못함:`으로 시작), `'an aborted signal does not start the command'`
+  - `flow-policy.test.ts`: `'commands are read with defaults and bad entries are reported'` — 정상 항목 `timeoutMs` 600000, 위 문구 각각(`run[0]`이 `npm.cmd`·`x.BAT`면 셸 문구, `{ a: 1 }`이 든 인자는 통과). `'a bare command found only as a .cmd on PATH needs a shell'` — `platform: 'win32'`, `env.PATH`가 `x.cmd`만 든 임시 폴더 → `run: ['x', 'test']`에 셸 문구, 같은 폴더에 `x.exe`도 두면 통과, PATH에 없는 이름은 통과
+  - `flow-commands.test.ts`: `'a command runs without a shell in the given folder and passes on exit 0'` — `run: [process.execPath, '-e', "process.stdout.write(process.cwd())"]` → `ok`, `tail`이 cwd. `'placeholders are replaced'`, `'a nonzero exit fails and keeps the output tail'`(5000자 출력 → `tail.length` 4000), `'a timeout ends the process tree and reports timedOut'`(`timeoutMs` 1000, 자식 `node`를 하나 띄우고 무한 대기하는 스크립트, 끝난 뒤 두 PID 모두 없음), `'a missing executable fails with a reason'`(`tail`이 `명령을 실행하지 못함:`으로 시작), `'an aborted signal does not start the command'`, `'output split inside a Korean character reads whole'`(자식이 한글 한 글자의 바이트를 두 번에 나눠 씀 → `tail`에 U+FFFD 없음)
   - `hub-flow.test.ts`: `'meta lists the allowed commands without their run arrays'`
 - [ ] **Step 2: 실행해 실패 확인** — `node --import tsx --import ./test/isolate-home.ts --test test/flow-policy.test.ts test/flow-commands.test.ts test/hub-flow.test.ts` Expected: 새 테스트 FAIL
 - [ ] **Step 3: 구현** — 위 Interfaces대로
@@ -289,7 +290,7 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 **Interfaces:**
 - Consumes: Task 2의 `RoleList`·`ThreadRef`·`roleLists`·`roleLabel`, Task 1의 `callProblems`, Task 5의 `policy.command`
 - Produces:
-  - `AgentCall`: `ai`·`model`·`effort`를 지우고 `roles: Assignee[]`(모든 항목에 model·effort 있음)를 둔다. `brief: string | ((pick: { used: Assignee; index: number; resumed: boolean }) => string)` — 함수면 `startCall`이 넘김과 대화 잇기를 정한 뒤 불러 글을 만든다(넘긴 모델이 새 대화면 문맥을 다시 넣게). 더함: `slot?: string`, `side?: { parent?: string }`, `readDirs?: string[]`(기본 `[docDir]`에 더함), `withAsk?: true`(Task 12가 씀), `tier?`, `reviewer?`, `round?`(시도에 그대로 적음), `timeoutMs?: number`(없으면 `TIMEOUT_MS[limitKind]`), `signal?: AbortSignal`(끊기면 호출도 끊음)
+  - `AgentCall`: `ai`·`model`·`effort`를 지우고 `roles: Assignee[]`(모든 항목에 model·effort 있음)를 둔다. `brief: string | ((pick: { used: Assignee; index: number; resumed: boolean }) => string)` — 함수면 `startCall`이 넘김과 대화 잇기를 정한 뒤 불러 글을 만든다(넘긴 모델이 새 대화면 문맥을 다시 넣게). 더함: `slot?: string`, `side?: { parent?: string }`, `readDirs?: string[]`(기본 `[docDir]`에 더함), `withAsk?: true`(Task 12가 씀), `tier?`, `reviewer?`, `round?`(시도에 그대로 적음), `timeoutMs?: number`(없으면 `TIMEOUT_MS[limitKind]`), `signal?: AbortSignal`(끊기면 호출도 끊음). 지휘자·도움·판정 호출의 `limitKind`는 모두 `'review'`(Gemini 주간 규칙은 대화만 받고, 기본 시간 제한은 리뷰 것)
   - `CallResult`의 `ok`에 `used: Assignee`, `index: number`(목록에서 쓴 위치)
   - `callAgent`: 권한 검사는 목록의 모든 항목에 한다(하나라도 문제면 지금처럼 권한 일시정지). 한도는 앞에서부터 읽어 처음 통과한 항목을 쓰고, 건너뛴 항목은 `attempt.fellBack`에 `{ ai, model, effort, reason }`. 모두 막히면 `limit_wait`(ai·threshold는 첫 항목, `reason`은 항목별 `"<roleLabel>: <이유>"`를 ` / `로 이음, `resetsAt`은 null 아닌 값 중 가장 이른 것, 모두 null이면 null). 대화 잇기: `call.threadRef`가 있고 `ai`가 `used.ai`와 같고 `model`이 없거나(옛 기록) `model`·`effort`가 `used`와 같을 때만 잇는다(`resumed: true`), 아니면 버리고 새 대화(같은 AI의 다른 모델로 넘어가도 새 대화). `keepThread`로 저장하는 대화 참조는 `{ ...result.threadRef, model: used.model, effort: used.effort }`. 시도에 `roleIndex: index`
   - 열린 시도 집합: 새 시도를 넣을 때 같은 `(lane ?? '', slot ?? '')` 짝의 id만 뺀다. `side` 호출은 집합에 넣지 않고, 결과 기록의 생존 검사는 `liveAttempt` 대신 단계 생존(`liveStep`)으로 한다. 곁 호출은 `attempt.side = true`, `parent`가 있으면 적는다. 곁 호출의 결과는 `pendingCommit`·`threadRef` 저장을 하지 않는다(`keepThread` 무시)
@@ -361,12 +362,12 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 - Produces:
   - `fixCall(ctx, brief, message, taskId?, place?, who?: { roles: RoleList; threadRef?: ThreadRef; keepThread: boolean; round?: number })` — `who`가 없으면 지금처럼(구현 담당, 저장된 대화)
   - `reviewTask`의 한 바퀴:
-    1. `pendingFix`가 있으면 회차 `round = count + (charged ? 0 : 1)`, `by = fixAssignee(review, round)`: `'same'` → 작업 등급 목록을 그 작업의 마지막 completed 구현 시도(`role: 'implement'`)의 `roleIndex`부터 자른 목록(넘김으로 구현한 모델이 이어 고침), `sameThread`의 대화, `keepThread: true`(그 모델이 막히면 Task 6 규칙대로 다음 모델이 새 대화, R10) / `'tierUp'` → `higherTier`의 목록(없으면 같은 등급), 새 대화, `keepThread: false` / 목록 → 그 목록, 새 대화, `keepThread: false`. 시도에 `round`
+    1. `pendingFix`가 있으면 회차 `round = count + (charged ? 0 : 1)`, `by = fixAssignee(review, round)`: `'same'` → 작업 등급 목록을 그 작업의 마지막 completed 구현 시도(`role: 'implement'`)의 `roleIndex`부터 자른 목록(넘김으로 구현한 모델이 이어 고침), `sameThread`의 대화, `keepThread: true`(그 모델이 막히면 Task 6 규칙대로 다음 모델이 새 대화, R10) / `'tierUp'` → `higherTier`의 목록(없으면 같은 등급), 새 대화, `keepThread: false` / 목록 → 그 목록, 새 대화, `keepThread: false`. 시도에 `round`. 수정 호출을 부르기 직전에 `reviewRounds[task.id]`를 지운다(`ctx.progress`, 실패면 STALE). 수정이 커밋 없이 끝나 HEAD가 그대로여도 지난 회차 결과를 다시 합치지 않게 하려는 것이고, `pendingFix`를 쓰는 모든 경로(규칙 반려·지휘자 `fix`·`rule_findings`·`extra_rework`)가 여기를 지난다
     2. 검토자와 범위를 따로 정한다. 검토자: `recheckOf`가 있고 `review.recheck`가 있으면 `[review.recheck]`, 아니면 `review.reviewers`. 범위: `recheckOf`가 있고 `review.recheck` 또는 `review.fixRounds`가 있으면(화면에서 만든 작업 리뷰) 범위를 좁힌 재검토 글, 둘 다 없으면(옛 `reviewEach`·프리셋·생략 모양) 지금처럼 전체 리뷰(R10 옛 정의 그대로)
     3. 회차 기록: `s.reviewRounds[task.id]`의 `head`가 지금 작업 worktree HEAD와 다르면 `{ head, results: 검토자 수만큼 null }`로 새로 둔다. 결과가 없는 검토자만 `slot: 'r<i>'`, `reviewer: i`로 동시에 부르고, 각 결과를 받는 즉시 그 시도 id로 지켜 `results[i] = { verdict, findings, by: roleLabel(c.used) }`에 쓴다(R11, 실제로 돈 모델)
     4. 모두 끝나기를 기다린다. 하나라도 `ok`가 아니면 우선순위 `stale` > `pause` > `fail`로 하나를 돌려준다(끝난 검토자의 결과는 남는다)
     5. 합치기 `mergeVerdicts(results: Array<{ verdict; findings; by }>)`(export): `verdict`는 하나라도 reject면 reject, 지적은 검토자 순서로 이어 붙이며 `id`를 `F1`부터, `by`를 그 결과의 `by`로
-    6. 지금 규칙(지휘자 없음): pass면 통과, reject면 소진 검사 뒤 `pendingFix`. 판정이 끝나면 `reviewRounds[task.id]`를 지운다
+    6. 지금 규칙(지휘자 없음): pass면 통과, reject면 소진 검사 뒤 `pendingFix`. 통과하면 `reviewRounds[task.id]`를 지운다. 반려·소진 정지·`conductor_ask`를 돌려줄 때는 그대로 두고(같은 HEAD에서 이어지는 한도 재확인이 남은 결과를 씀) 수정이 시작될 때 1단계가 지운다
   - `findingsText`: 지적에 `id`·`by`가 있으면 줄을 `- F1 [<심각도>] <제목> (<파일>) — <by>: <내용>`으로(없으면 지금 문자열 그대로 — 옛 결정 기록 문구 유지)
   - `reworkInPlace`: 대상이 아닌 구현 단계에서 `reviewRounds`와 각 `taskRework` 값의 `recheckOf`도 지운다. `decideTask`의 `rework_task`는 `reviewRounds[taskId]`도 지운다
   - 재검토 글: 정확한 문구 `'# 재검토\n아래 직전 지적이 고쳐졌는지만 본다. 고쳐지지 않은 지적만 findings에 다시 적는다.'` + `findingsText(recheckOf)` + 수정 커밋 범위의 diff(수정 시도의 `checkpoint.base`..HEAD)
@@ -381,6 +382,7 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `'without a recheck list the original reviewers recheck only the last findings'` — `fixRounds`가 있는 작업 리뷰: 수정 뒤 처음 검토자들 호출 글에 `# 재검토`
   - `'a legacy reviewEach keeps two rounds on the same thread'` — sdd 프리셋으로 리뷰 3번 반려 → 2번 수정 뒤 `review_exhausted`, 수정이 모두 같은 대화, 수정 뒤 검토 글에 `# 재검토` 없음(전체 리뷰)
   - `'a same-thread fix after a fallback implementation stays with the fallback model'` — 등급 첫 모델이 막혀 둘째가 구현 → 수정 1회 `req.model`이 둘째, `req.threadRef.id`가 그 구현 대화
+  - `'a fix that commits nothing still gets a new review round'` — 규칙 반려 뒤, 그리고 `review_exhausted` → `extra_rework` 뒤 각각 수정 AI가 아무것도 바꾸지 않음 → 검토 호출이 한 번 더 생긴다(`fixRounds`가 있으면 글에 `# 재검토`)
   - `'maxRework 0 with an empty fixRounds fixes on the same thread after a person allows one more'` — `{ maxRework: 0, fixRounds: [] }`, 리뷰 반려 → `review_exhausted` → `extra_rework` → 수정 호출이 구현 대화
   - `flow-parallel.test.ts`: `'a limited reviewer waits and a recheck reruns only that reviewer'` — 검토자 둘 중 둘째만 한도 → 작업 `limit_wait`, 첫 검토 결과가 `reviewRounds`에 남음, 한도 풀고 작업 `recheck` → 둘째 검토 호출 하나만 더 생기고 합쳐짐. 첫째가 넘김 모델로 돌았으면 그 결과의 `by`와 합친 지적의 `by`가 넘김 모델 이름
 - [ ] **Step 2: 실행해 실패 확인** — `node --import tsx --import ./test/isolate-home.ts --test test/flow-engine.test.ts test/flow-parallel.test.ts` Expected: 새 테스트 FAIL
@@ -406,15 +408,15 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `CONDUCTOR_SCHEMAS = { brief, findings, next }` — Codex 구조화 답 규칙(모든 속성 required, `additionalProperties: false`): brief `{ addition: string }`, findings `{ rulings: [{ id, action: 'fix'|'keep'|'ask', reason, dupOf }], summary: string }`(`dupOf`: 겹치는 지적이면 대표 지적 id, 아니면 `''`), next `{ decision: string, reason: string }`
   - `conductorBrief(run: FlowRun, kind: ConductorKind, question: string, opts: { fresh: boolean }): string` — `consult`가 Task 6의 글 함수로 넘겨 `fresh = !resumed`(실제로 쓴 모델·대화로 정함). `BRIEF_HEAD.conductor` + (fresh면 `# 흐름 실행`(흐름 이름, 작업 지시, 지금 노드) + `# 지금까지의 판단`(기록 마지막 20줄 `- [<종류>] <결정> — <이유>`)) + `question` + 종류별 `# 답 형식` 절
   - `parseBriefAnswer(v: unknown): string | null`, `parseRulings(v: unknown, ids: string[]): { rulings: Ruling[]; summary: string } | null` — 모든 id에 정확히 하나씩, 없는 id·빠진 id·중복이면 `null`. `dupOf`가 비어 있지 않으면 다른 id를 가리키고, 그 대표의 `dupOf`는 비어 있고, 자기 `action`은 `keep`이어야 한다(아니면 `null`). 결과 `Ruling`에는 비지 않은 `dupOf`만 싣는다, `parseNext(v: unknown, allowed: string[]): { decision: string; reason: string } | null`
-  - `streakCount(run: FlowRun, spot: { nodeId: string; taskId?: string; kind: ConductorKind }, since: number): number` — `since` 뒤, 그 자리의 마지막 `applied: 'person'` 줄 뒤에 있는 `applied: 'auto'` 줄 수(`opinion`·`failed`는 세지 않음). `STREAK_MAX = 3`. 브리프 보강·지적 판정·다음 수·묻기 모두 부르기 전에 이것을 본다(Global Constraints)
+  - `streakCount(run: FlowRun, spot: { nodeId: string; taskId?: string; kind: ConductorKind }): number` — 기록 전체(실행 시작부터)에서 그 자리의 마지막 `applied: 'person'` 줄 뒤에 있는 그 자리의 `applied: 'auto'` 줄 수(`opinion`·`failed`는 세지 않음). 단계 `startedAt`은 보지 않는다(리뷰 노드 되돌림으로 단계가 다시 시작해도 이어서 셈). `STREAK_MAX = 3`. 다음 수(`failure`·`review_exhausted`·`merge_conflict`·`loop_max`)만 부르기 전에 이것을 본다. 지적 판정(`maxRework + extra`가 막음)·묻기(`askLimit`가 막음)·브리프 보강(작업마다 한 번)은 보지 않는다(Global Constraints)
 - Produces (`src/flow/engine.ts`):
-  - `private consult(runId: string, nodeId: string, req: { kind: ConductorKind; question: string; schema?: object; lane?: string; guard: (r: FlowRun) => boolean; registry: { controllers; inflight }; cwd: string }): Promise<{ ok: true; value: unknown; text: string; by: string } | { ok: false; reason: string }>` — 실행마다 `Map<runId, Promise>`로 줄 세운다(R4). 차례가 오면 `req.guard`를 다시 보고 거짓이면 부르지 않고 `{ ok: false, reason: '실행이나 부른 호출이 끝남' }`. `req`에 더함: `timeoutMs?`, `signal?`, `parent?: string`(곁 시도의 `parent`). 목록은 `def.conductor.roles`(한도 넘김은 Task 6 규칙). 대화 잇기도 Task 6 규칙: `run.conductor.threadRef`의 `ai`·`model`·`effort`가 실제로 쓴 담당과 같으면 이어 가고(`fresh: false`), 아니면 새 대화(`fresh: true`, 판단 기록 요약을 글에 넣음). 호출은 그 단계의 곁 시도(`role: 'conductor'`, `lane` 있으면 적음, 비쓰기, `cwd`), 끝나면 `run.conductor.threadRef` 갱신. 호출 실패·한도·형식 오류는 `{ ok: false, reason }`
+  - `private consult(runId: string, nodeId: string, req: { kind: ConductorKind; question: string; schema?: object; lane?: string; guard: (r: FlowRun) => boolean; registry: { controllers; inflight } }): Promise<{ ok: true; value: unknown; text: string; by: string } | { ok: false; reason: string; called: boolean }>` — 실행마다 `Map<runId, Promise>`로 줄 세운다(R4). 차례가 오면 `req.guard`를 다시 보고 거짓이면 부르지 않고 `{ ok: false, reason: '실행이나 부른 호출이 끝남', called: false }`. `req`에 더함: `timeoutMs?`, `signal?`, `parent?: string`(곁 시도의 `parent`). 목록은 `def.conductor.roles`(한도 넘김은 Task 6 규칙). 대화 잇기도 Task 6 규칙: `run.conductor.threadRef`의 `ai`·`model`·`effort`가 실제로 쓴 담당과 같으면 이어 가고(`fresh: false`), 아니면 새 대화(`fresh: true`, 판단 기록 요약을 글에 넣음). 호출은 그 단계의 곁 시도(`role: 'conductor'`, `limitKind: 'review'`, `lane` 있으면 적음, 비쓰기), 끝나면 `run.conductor.threadRef` 갱신. 호출 `cwd`는 늘 실행 worktree다(Claude `--resume`은 대화를 만든 폴더에서만 대화를 찾으므로 작업 worktree·표의 폴더를 넘기지 않는다). 호출 실패·한도·형식 오류는 `{ ok: false, reason, called }`(`called`: 지휘자 시도를 만들었는지 — 줄에서 버려짐·모든 모델 한도·권한 문제면 거짓. Task 12가 묻기 횟수를 되돌릴지 정할 때 씀)
   - `private logConductor(runId, entry: Omit<ConductorEntry, 'at'>): void` — `run.conductor.log`에 더함
-  - `StepContext.consult(kind: ConductorKind, question: string, schema?: object, lane?: string): Promise<...같은 결과>` — 문맥의 guard(`liveStep`)·registry·실행 worktree로 `consult`를 부른다. 흐름에 지휘자가 없으면 `{ ok: false, reason: '지휘자 없음' }`
+  - `StepContext.consult(kind: ConductorKind, question: string, schema?: object, lane?: string): Promise<...같은 결과>` — 문맥의 guard(`liveStep`)·registry로 `consult`를 부른다. 흐름에 지휘자가 없으면 `{ ok: false, reason: '지휘자 없음', called: false }`
   - 브리프 보강(R4): 순서대로·동시에의 작업마다 첫 구현 호출 전에, 지휘자가 있고 `s.briefNotes[task.id] === undefined`이면 `ctx.consult('brief', …, CONDUCTOR_SCHEMAS.brief, lane)`. 물음 글: `# 물음: 작업 브리프 보강` + 계획의 작업 목록(ID·제목) + 이 작업 절 + 끝난 작업의 결과 줄 + "이 작업을 맡은 AI가 알아야 할 앞 작업 결과나 계획의 모호한 점이 있으면 addition에 적는다. 없으면 빈 문자열로 둔다." `reworkInPlace`는 대상이 아닌 구현 단계에서 `briefNotes`도 지운다. 결과를 `briefNotes[task.id]`(실패면 `''`)에 적고 기록(`decision`: `메모 더함` | `더할 것 없음` | `실패`, 실패면 `applied: 'failed'`와 이유). 구현 글에 비지 않은 메모를 `# 지휘자 메모` 절로 넣는다. `autoProceed`가 꺼져 있어도 보강은 한다(판단이 아니라 정보 추가, 내 판단 — 결정 기록에 남긴다)
 
 - [ ] **Step 1: 실패하는 테스트 작성**
-  - `flow-conductor.test.ts`: `'parseRulings needs every id exactly once'`, `'parseNext accepts only the allowed decisions'`, `'conductorBrief carries the log only on a fresh thread'`, `'streakCount counts auto decisions at the same spot since the step started and the last person decision'`, `'parseRulings accepts a duplicate kept under its representative'`(`dupOf`가 `fix`인 지적·자기 자신·없는 id면 `null`), `'the schemas follow the strict structured output rules'`(모든 객체의 `required`가 모든 속성)
+  - `flow-conductor.test.ts`: `'parseRulings needs every id exactly once'`, `'parseNext accepts only the allowed decisions'`, `'conductorBrief carries the log only on a fresh thread'`, `'streakCount counts auto decisions at the same spot since the run started or the last person decision'`(단계 `startedAt` 앞의 `auto` 줄도 셈, 다른 자리·`opinion`·`failed` 줄은 안 셈), `'parseRulings accepts a duplicate kept under its representative'`(`dupOf`가 `fix`인 지적·자기 자신·없는 id면 `null`), `'the schemas follow the strict structured output rules'`(모든 객체의 `required`가 모든 속성)
   - `flow-engine.test.ts`: `'the conductor adds a note to each task brief once and keeps one thread'` — 지휘자 `claude-m low`, 계획 2작업 → 지휘자 호출 2번, 둘째의 `req.threadRef.id`가 첫 답의 대화, 구현 글에 `# 지휘자 메모`, `run.conductor.log` 두 줄
   - `'conductor calls of one run never overlap'` — 동시에 두 작업의 보강을 `deferred`로 붙잡아 지휘자 호출이 한 번에 하나만 진행 중
   - `'a failed or limited brief note lets the task go on and is logged'`
@@ -430,17 +432,17 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 의존: Task 8, Task 9
 
 **Files:**
-- Modify: `src/flow/steps.ts` (`reviewTask`, `reviewStep`)
+- Modify: `src/flow/steps.ts` (`reviewTask`, `reviewStep`, `fixMessage`)
 - Modify: `src/flow/parallel.ts` (`asTaskPause`)
 - Modify: `src/flow/engine.ts` (`decideNow`, `decideTask`)
 - Modify: `src/hub/flows.ts` (`rulings` 필드)
 - Test: `test/flow-engine.test.ts`, `test/flow-parallel.test.ts`, `test/hub-flow.test.ts`
 
 **Interfaces:**
-- Consumes: Task 8의 `mergeVerdicts`·`findingsText`, Task 9의 `ctx.consult`·`parseRulings`·`streakCount`·`STREAK_MAX`
+- Consumes: Task 8의 `mergeVerdicts`·`findingsText`, Task 9의 `ctx.consult`·`parseRulings`
 - Produces:
   - 판정 전에 검토 결과를 `mergeVerdicts`로 합쳐 `F1..`·`by`를 붙인다(리뷰 노드의 한 검토자 결과도 같은 식, `by`는 `roleLabel(c.used)`)
-  - 판정 규칙(지휘자 있음, 지적이 하나라도 있으면 pass여도 판정, R11): 같은 자리 횟수(`streakCount`, 종류 `findings`)가 `STREAK_MAX` 이상이면 부르지 않고 모든 지적 `ask`, `summary` `같은 자리에서 3번 결정해 사람에게 넘김`으로 `conductor_ask`. 아니면 `ctx.consult('findings', …)` 물음 글 `# 물음: 리뷰 지적 판정` + 작업(또는 단계) 이름 + `F<n> [<심각도>] <제목> (<파일>) — <검토자>: <내용>` 줄들 + `같은 문제를 다른 검토자가 적었으면 하나를 대표로 판정하고 나머지는 dupOf에 대표 id를 적고 keep으로 둔다.`
+  - 판정 규칙(지휘자 있음, 지적이 하나라도 있으면 pass여도 판정, R11): 같은 자리 상한(`STREAK_MAX`)은 보지 않는다(판정 횟수는 `maxRework + extra`가 막는다 — 새 작업 리뷰 기본값의 4~5회 `tierUp`도 지휘자 아래에서 돈다). `ctx.consult('findings', …)` 물음 글 `# 물음: 리뷰 지적 판정` + 작업(또는 단계) 이름 + `F<n> [<심각도>] <제목> (<파일>) — <검토자>: <내용>` 줄들 + `같은 문제를 다른 검토자가 적었으면 하나를 대표로 판정하고 나머지는 dupOf에 대표 id를 적고 keep으로 둔다.`
     - 겹침(`dupOf`)은 수정에 보내지 않는다(대표만 `fix`로 감). 사람 화면에는 `<대표 id>와 같음`으로 보인다
     - 답을 읽지 못함·호출 실패·한도 → 모든 지적 `ask`, `summary`는 `지휘자 판정 실패: <이유>`로 `conductor_ask`
     - `autoProceed === false` → 판정과 상관없이 `conductor_ask`(R3, 판정을 의견으로 보임)
@@ -454,6 +456,8 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
     - 동시에 작업: `changeTask`로(깨우기·알림을 그대로 씀) 고침 있음 → `pendingFix`(소진이면 `extra += 1`), `t.status = 'queued'`, `t.stage = 'review'` / 없음 → `t.status = 'merge_wait'`, `delete t.stage`
     - 리뷰 노드: 고침 있음 → `reworkTargetProblem(run, nodeId, node.review.reworkTo, ['implement'])`, `reworkInPlace(r, nodeId, target, { ...record, comment: findingsText(고친 것), reworkTo: target })`, `reworkCount += 1`, 소진이었으면 `reworkExtra += 1` / 없음 → 단계 `done`, `wake`
     - 결정 기록에 `rulings`를 싣고 지휘자 기록에 `applied: 'person'` 줄
+  - 회차 기록(`reviewRounds`)은 `conductor_ask`를 돌려줄 때 그대로 둔다. 고침이 있으면 수정 호출을 시작할 때 Task 8 1단계가 지운다(수정이 커밋 없이 끝나도 다시 검토함)
+  - `fixMessage`(`src/flow/steps.ts`)가 리뷰 결정으로 보는 `action`에 `rule_findings`를 더한다(사람 판정으로 최종 리뷰가 되돌린 전체 수정의 커밋 제목이 `fix: review round <n>`)
   - `src/hub/flows.ts`: `DECISION_ACTIONS`에 `'rule_findings'`, `decide`의 허용 필드에 `'rulings'`(객체이고 값이 `fix`|`keep`인지 검사, 아니면 `bad('rulings 값이 올바르지 않음')`)
 
 - [ ] **Step 1: 실패하는 테스트 작성**
@@ -465,7 +469,9 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `'a final review judged by the conductor reworks with the fix findings only'` — 리뷰 노드 반려 기록 `comment`·`reworkTo`가 설정 대상, 다시 돈 구현의 수정 글에 고침 지적만
   - `'repeated conductor rejections of a final review reach review_exhausted'` — `maxRework: 1`, 지휘자가 두 번 `fix` → 둘째에 `review_exhausted`
   - `'two reviewers reporting the same issue send it to the fix once'` — 답 `F1 fix`, `F2 keep dupOf F1` → 수정 글에 F1만, `conductor_ask`였다면 `F2`가 `F1와 같음`
-  - `'the fourth ruling at the same task goes to the person'` — 같은 작업에서 `auto` 판정 3번 뒤 넷째는 지휘자 호출 없이 `conductor_ask`
+  - `'rulings are bounded by maxRework, not by the same-spot limit'` — 작업 리뷰 `maxRework: 5`, 지휘자가 늘 `F1 fix` → 수정 5번이 `conductor_ask` 없이 돌고, 여섯째 반려에서 `review_exhausted`
+  - `'a fix after rule_findings that commits nothing is reviewed again'` — 순서대로 `conductor_ask` → `rule_findings { F1:'fix', F2:'keep' }` → 수정 AI가 아무것도 바꾸지 않음 → 검토 호출이 한 번 더 생긴다(지난 회차 결과를 다시 쓰지 않음)
+  - `'a person ruling on a final review names the whole fix commit as a review round'` — 리뷰 노드 `conductor_ask` → `rule_findings`(고침 있음) → 다시 돈 구현의 전체 수정 커밋 제목이 `fix: review round 1`
   - `'rule_findings refuses missing, null and extra rulings'` — `rulings` 없음·`null`·id 하나 빠짐·없는 id 더함 → 각각 `bad_request`, 실행 파일 그대로
   - `flow-parallel.test.ts`: `'a conductor_ask pauses only its task'` — 다른 작업은 합쳐지고 결정 뒤 그 작업도 합쳐짐. `'a ruling made after the other tasks drained wakes the step'` — 다른 작업이 모두 합쳐져 단계가 `awaiting`이 된 뒤 `rule_findings { F1:'fix' }` → 수정·재검토 뒤 합쳐지고 단계 끝
   - `hub-flow.test.ts`: `'flow_decision carries rulings and refuses bad values'`
@@ -488,19 +494,19 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 - Consumes: Task 9의 `consult`·`parseNext`·`streakCount`, Task 7의 `taskTiers`·`higherTier`
 - Produces:
   - `StepContext.pausedTask(taskId: string): void` — parallel의 작업 일시정지 쓰기(`pauseTask`, 합치기 충돌)가 성공한 뒤 부른다. 엔진은 `pauseStep`이 쓴 뒤에도 같은 처리를 부른다
-  - `private afterPause(runId: string, nodeId: string, taskId?: string): void` — 비동기로 돈다. 지휘자가 없으면 아무것도 안 함. 다룰 종류와 고를 수 있는 값:
+  - `private afterPause(runId: string, nodeId: string, taskId?: string): void` — 비동기로 돈다(부르는 쪽은 기다리지 않고 `.catch`로 로그만 남김). 본문은 `try/finally`로, 중간에 예외가 나면 visit이 그대로일 때 `judging`을 지우고 의견 `{ decision: 'ask', reason: '지휘자 판단 중 오류: <메시지>' }`를 쓰고 기록 `applied: 'failed'`. 지휘자가 없으면 아무것도 안 함. 다룰 종류와 고를 수 있는 값:
     - `failure`(권한 실패가 아니고, 단계면 `retryBlock`, 작업이면 `taskRetryBlock`이 없을 때만): `retry` | `tier_up:<등급>` | `ask`. `tier_up:<등급>`은 `order`에서 대상 작업의 지금 등급보다 높은 등급마다 하나씩(R7: 지휘자가 그중 하나를 고름) 내놓는다. 등급 설정이 있고, 다시 시도가 구현을 다시 하는 자리일 때만(그 작업에 이번 단계의 completed 구현 시도가 없고, 동시에면 작업 `stage`가 `review`가 아님) — 리뷰·수정·합치기 중 실패에는 내놓지 않는다. 순서대로 단계 실패의 대상 작업은 계획 순서에서 `tasksDone`에 없는 첫 작업
     - `review_exhausted`: `proceed` | `extra_rework` | `ask`
     - `merge_conflict`: `rework_task` | `ask`
     - `loop_max`: `loop_more` | `loop_next_model` | `ask` — 이 분기와 그 적용은 Task 14가 더한다(이 작업은 만들지 않고 시험하지 않음)
     - 그 밖(`chat`·`approve`·`limit_wait`·`repo_changed`·`recovery`·`conductor_ask`)은 다루지 않는다
   - 처리 순서:
-    1. 같은 자리 횟수(`streakCount`, 이번 단계 `startedAt` 이후)가 `STREAK_MAX` 이상이면 의견 `{ decision: 'ask', reason: '같은 자리에서 3번 결정해 사람에게 넘김' }`을 쓰고 끝
+    1. 같은 자리 횟수(`streakCount` — 실행 시작부터, 그 자리의 마지막 `person` 줄 뒤. 리뷰 노드가 되돌려져 단계가 다시 시작해도 이어서 셈)가 `STREAK_MAX` 이상이면 의견 `{ decision: 'ask', reason: '같은 자리에서 3번 결정해 사람에게 넘김' }`을 쓰고 끝
     2. 일시정지에 `judging: true`를 쓴다(visit이 그대로일 때만)
-    3. `consult`: guard = 실행이 끝나지 않음(`r.finishedAt === undefined`) — visit이 바뀌어도 호출을 `stale`로 버리지 않고 끝까지 받아 의견으로 남긴다. registry = 엔진의 `sideCalls: Map<runId, { controllers; inflight }>`, cwd = 실행 worktree. `run.conductor.threadRef`는 답이 오면 갱신
-    4. 답(실패면 `{ decision: 'ask', reason: <실패 이유> }`)을 받으면 `acquire`를 시도한다. 얻지 못하면(사람이 처리 중) visit이 그대로일 때만 `judging`을 지우고 `opinion`을 쓰고 기록 `applied: 'opinion'`. 얻으면 `try … finally release()` 안에서 실행을 다시 읽어, 그 일시정지가 없거나 visit이 바뀌었으면 일시정지를 건드리지 않고 기록 `applied: 'opinion'`. 그대로면 `judging`을 지우고 `opinion`을 쓴 뒤, `autoProceed`이고 `decision !== 'ask'`면 적용
-  - 적용(사람이 누르는 것과 같은 경로, 같은 visit): `retry` → `resolveNow(retry)` / `resolveTask(retry, { taskId, visit })`, `tier_up:<등급>` → 적용 직전에 `taskTiers[taskId] = { tier: <등급>, by: 'conductor' }`를 쓰고 `retry`(적용이 거부되거나 다시 멈추면 이전 값으로 되돌림), `proceed`·`extra_rework`·`rework_task` → `decideNow` / `decideTask`. 결정 기록에 `by: 'conductor'`. 적용 뒤 그 단계(작업)가 다시 돌기 시작했는지(단계 `running`, 작업 `queued`·`merge_wait`) 보고, 거부(`FlowError`)되었거나 다시 멈췄으면(예: `blockResume`이 권한 실패로 바꿈) 기록 `applied: 'failed'`와 이유(오류 문구 또는 새 일시정지 종류), 아니면 `applied: 'auto'`
-  - 살아 있는 곁 호출: `liveSideIds(runId): Set<string>` = 살아 있는 문맥 registry와 `sideCalls`에 든 `side` 시도 id. `retryBlock`과 `taskRetryBlock(step, taskId, liveSide?: ReadonlySet<string>)`은 이 id를 세지 않고(사람의 다시 시도가 판단 중인 지휘자 호출에 막히지 않게), `inspect()`도 이 id를 건너뛴다(살아 있는 호출을 끝내지 않게). 재시작 뒤 남은 곁 시도는 지금처럼 센다
+    3. `consult`: guard = 실행이 끝나지 않음(`r.finishedAt === undefined`) — visit이 바뀌어도 호출을 `stale`로 버리지 않고 끝까지 받아 의견으로 남긴다. registry = 엔진의 `sideCalls: Map<runId, { controllers; inflight }>`. 곁 시도의 `lane`은 작업 일시정지(`step.tasks[id].pause`)를 판단할 때 그 `taskId`, 단계 일시정지면 없음(대상 작업이 있으면 시도의 `taskId`에 적음). `run.conductor.threadRef`는 답이 오면 갱신
+    4. 답(실패면 `{ decision: 'ask', reason: <실패 이유> }`)을 받으면 `acquire`를 시도한다. 얻지 못하면 500ms 뒤 한 번 더 시도한다(같은 실행의 다른 작업을 처리하는 짧은 요청일 수 있음). 그래도 얻지 못하면(사람이 처리 중) visit이 그대로일 때만 `judging`을 지우고 `opinion`을 쓰고 기록 `applied: 'opinion'`. 얻으면 `try … finally release()` 안에서 실행을 다시 읽어, 그 일시정지가 없거나 visit이 바뀌었으면 일시정지를 건드리지 않고 기록 `applied: 'opinion'`. 그대로면 `judging`을 지우고 `opinion`을 쓴 뒤, `autoProceed`이고 `decision !== 'ask'`면 적용
+  - 적용(사람이 누르는 것과 같은 경로, 같은 visit): `retry` → `resolveNow(retry)` / `resolveTask(retry, { taskId, visit })`, `tier_up:<등급>` → 적용 직전에 `taskTiers[taskId] = { tier: <등급>, by: 'conductor' }`를 쓰고 `retry`(적용이 거부되거나 다시 멈추면 이전 값으로 되돌림), `proceed`·`extra_rework`·`rework_task` → `decideNow` / `decideTask`. 결정 기록에 `by: 'conductor'`. 적용 직후(같은 `acquire` 안에서) 결정마다 정한 상태인지 본다 — `retry`·`tier_up`·순서대로 작업의 `proceed`·`extra_rework`(단계 일시정지에 `taskId`)·`loop_more`·`loop_next_model` → 단계 `running`; 리뷰 노드(작업 없음) `proceed` → 그 단계 `done`; 리뷰 노드 `extra_rework` → `run.current === node.review.reworkTo`이고 그 리뷰 단계·되돌린 단계에 일시정지 없음; 동시에 작업의 결정 → 그 작업 `queued`·`merge_wait`. 거부(`FlowError`)되었거나 그 상태가 아니면(예: `blockResume`이 권한 실패로 바꿈) 기록 `applied: 'failed'`와 이유(오류 문구 또는 새 일시정지 종류), 아니면 `applied: 'auto'`
+  - 살아 있는 곁 호출: `liveSideIds(runId): Set<string>` = 살아 있는 문맥 registry와 `sideCalls`에 든 `side` 시도 id. `retryBlock`과 `taskRetryBlock(step, taskId, liveSide?: ReadonlySet<string>)`은 이 id를 세지 않고(사람의 다시 시도가 판단 중인 지휘자 호출에 막히지 않게), `inspect()`도 이 id를 건너뛴다(살아 있는 호출을 끝내지 않게). `release`·`releaseFinished`의 열린 시도 검사와 `abandoned` 처리도 이 id를 뺀다 — 살아 있는 곁 호출만 열려 있으면 `bad('종료 미확인 AI 호출이 없어 해제할 것이 없음')`(판단 중인 지휘자 호출을 버리고 실행을 끝내지 않게). 재시작 뒤 남은 곁 시도는 지금처럼 센다
   - `cancel`·`abortRun`·`stop`은 `sideCalls`의 호출도 끊고, `stop`은 기다린다. 줄에서 기다리던 판단은 차례가 와도 guard가 거짓이라 부르지 않는다
   - `recover()`: `markInterrupted` 뒤, 끝나지 않은 모든 실행(복구 정지·열린 시도가 없어도)에서 `s.pause.judging`과 `s.tasks[*].pause.judging`을 지우고 `opinion { decision: 'ask', reason: '허브 재시작으로 지휘자 판단이 끊김' }`을 쓴다
 
@@ -511,6 +517,9 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `'onFail retry runs before the conductor is asked'` — `onFail: retry 1`이면 첫 실패에 지휘자 호출 없음
   - `'a permission failure and an unconfirmed call never go to the conductor'`
   - `'three decisions at the same spot hand the fourth to the person'`
+  - `'a conductor cannot extend a final review forever'` — 최종 리뷰 `maxRework: 0`, 지휘자가 늘 `extra_rework` → 세 번 적용(기록 `auto` 3줄) 뒤 넷째 `review_exhausted`는 지휘자 호출 없이 의견 `ask`로 멈춘다
+  - `'final review exhaustion: the conductor proceeds and the log says auto'` — 리뷰 노드 `review_exhausted` → 지휘자 `proceed` → 단계 `done`, 다음 단계로 감, 기록 `applied: 'auto'`(`extra_rework`도 `run.current`가 `reworkTo`이면 `auto`)
+  - `'release ignores a running conductor call'` — 작업 실패를 지휘자가 판단 중(`deferred`)이고 다른 열린 호출이 없음 → `release`가 `종료 미확인 AI 호출이 없어 해제할 것이 없음`으로 거부, 곁 시도는 `running` 그대로
   - `'a person deciding first wins over a conductor still judging'` — 지휘자 호출을 `deferred`로 붙잡고 사람이 `retry`(단계, 그리고 동시에 작업 각각) → 사람의 `retry`가 열린 곁 호출 때문에 거부되지 않음, 늦은 지휘자 답 뒤 구현 호출이 한 번만 더 생기고 기록 `applied: 'opinion'`, 새 일시정지는 그대로
   - `'an applied decision refused by a policy check is logged as failed'` — 판단 중에 정책에서 조합을 빼고 답 `retry` → 단계는 권한 실패, 기록 `applied: 'failed'`
   - `'cancel during a conductor call aborts it and drops a queued one'` — 지휘자 호출의 `signal.aborted`, 줄에서 기다리던 판단은 호출되지 않음
@@ -537,27 +546,28 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 - Consumes: Task 3의 `matches`·`taskFacts`, Task 6의 곁 호출·`withAsk`·`timeoutMs`·`signal`, Task 9의 `consult`
 - Produces:
   - `BRIEF_HEAD.helper` 정확한 문구: `'도움 요청이다. 다른 AI가 작업 중에 의견을 묻는다. 파일을 만들거나 고치지 않고 답만 한다.'`
-  - 도움 A: 작업의 첫 구현 호출 전(브리프 보강 뒤), `s.helperNotes[task.id] === undefined`이면 맞는 규칙마다 차례로 곁 호출(비쓰기, `role: 'helper'`, `taskId`, `lane`, cwd = 작업 폴더). 결과가 `STALE`이면 작업도 `STALE`, `pause`(한도·권한)와 실패는 아래 실패 메모로 두고 진행. 글: `BRIEF_HEAD.helper` + `# 할 일\n<rule.task>` + 계획 작업 목록 + 이 작업 절. 답을 `## <roleLabel> — <rule.task>\n<답>`으로, 실패는 `## <roleLabel> — <rule.task>\n(도움 호출 실패: <이유>)`로 `helperNotes[task.id]`에 모은다(맞는 규칙이 없으면 `[]`). 구현 글에 `# 도움 모델의 답` 절
-  - 묻기 표: `FlowEngineDeps.askCommand?: string[]`(기본 `['claude-alarm']`. 허브는 Task 13에서 같은 설치본의 `cli.js`를 넘긴다). 구현·수정 호출과 loop 바퀴(`withAsk: true`)이고 노드에 `askable`이 있거나 흐름에 지휘자가 있으면, `startCall`이 시도 id를 만든 뒤 24바이트 무작위 hex 표를 메모리 `tickets: Map<string, { runId; nodeId; lane?: string; taskId?: string; attemptId; askKey: string; cwd: string; controllers: Set<AbortController> }>`에 넣고 글 끝에 아래 절을 붙인다. 시도가 끝나면(`finally`) 표를 지우고 그 표로 진행 중인 묻기를 모두 끊는다. `askKey`는 작업 id, loop면 `loop-<바퀴>`, 작업 없는 전체 수정은 `fix`
+  - 도움 A: 작업의 첫 구현 호출 전(브리프 보강 뒤), `s.helperNotes[task.id] === undefined`이면 맞는 규칙마다 차례로 곁 호출(비쓰기, `role: 'helper'`, `limitKind: 'review'`, `taskId`, `lane`, cwd = 작업 폴더). 결과가 `STALE`이면 작업도 `STALE`, `pause`(한도·권한)와 실패는 아래 실패 메모로 두고 진행. 글: `BRIEF_HEAD.helper` + `# 할 일\n<rule.task>` + 계획 작업 목록 + 이 작업 절. 답을 `## <roleLabel> — <rule.task>\n<답>`으로, 실패는 `## <roleLabel> — <rule.task>\n(도움 호출 실패: <이유>)`로 `helperNotes[task.id]`에 모은다(맞는 규칙이 없으면 `[]`). 구현 글에 `# 도움 모델의 답` 절
+  - 묻기 표: `FlowEngineDeps.askCommand?: string[]`(기본 `['claude-alarm']`. 허브는 Task 13에서 같은 설치본의 `cli.js`를 넘긴다). 구현·수정 호출과 loop 바퀴(`withAsk: true`)이고 노드에 `askable`이 있거나 흐름에 지휘자가 있으면, `startCall`이 시도 id를 만든 뒤 24바이트 무작위 hex 표를 메모리 `tickets: Map<string, { runId; nodeId; lane?: string; taskId?: string; attemptId; askKey: string; cwd: string; controllers: Set<AbortController> }>`에 넣고 글 끝에 아래 절을 붙인다. 시도가 끝나면(`finally`) 표를 지우고 그 표로 진행 중인 묻기를 모두 끊은 뒤, 끊은 묻기의 곁 시도가 종료 기록을 쓸 때까지 최대 `ASK_DRAIN_MS = 5000`을 기다리고 부모 결과를 돌려준다(부모 실패를 처리하는 parallel `finish`의 `taskRetryBlock`·`applyOutcome`의 `retryBlock`이 끊긴 묻기를 열린 호출로 세어 `onFail: retry`·지휘자 판단을 막지 않게). `askKey`는 작업 id, loop면 `loop-<바퀴>`, 작업 없는 전체 수정은 `fix`
   - `reworkInPlace`는 대상이 아닌 구현 단계에서 `helperNotes`·`asks`도 지운다
-  - 붙이는 절(정확한 문구, `<명령>`은 `askCommand`의 항목마다 큰따옴표로 감싼 것. `- <name>` 줄은 `askable`마다, `- conductor` 줄은 흐름에 지휘자가 있을 때만):
+  - 붙이는 절(정확한 문구, `<명령>`은 `askCommand`의 항목마다 큰따옴표로 감싼 것. PowerShell은 따옴표로 시작하는 줄을 식으로 읽으므로 `& `를 앞에 붙인 줄을 따로 둔다. `- <name>` 줄은 `askable`마다, `- conductor` 줄은 흐름에 지휘자가 있을 때만):
 
 ```text
 # 다른 모델에게 묻기
-작업 중 다른 모델의 의견이 필요하면 아래 명령으로 묻는다. 답은 명령 출력으로 온다. 몇 분 걸릴 수 있으니 명령 실행 시간 제한을 10분 이상으로 둔다.
-<명령> flow ask --ticket <표> --helper <이름> --brief <질문 파일 또는 ->
+작업 중 다른 모델의 의견이 필요하면 질문을 UTF-8 파일로 써서 아래 명령으로 묻는다. 답은 명령 출력으로 온다. 몇 분 걸릴 수 있으니 명령 실행 시간 제한을 600000ms로 둔다.
+PowerShell: & <명령> flow ask --ticket <표> --helper <이름> --brief <질문 파일>
+bash·cmd: <명령> flow ask --ticket <표> --helper <이름> --brief <질문 파일>
 쓸 수 있는 이름:
 - <name>: <about> (<roleLabel(roles[0])>)
 - conductor: 이 실행의 지휘자
 이 작업에서 최대 <askLimit>번 물을 수 있다.
 ```
 
-  - `FlowEngine.ask(input: { ticket: string; helper: string; brief: string }, signal: AbortSignal): Promise<{ ok: true; answer: string } | { ok: false; error: string }>` — 거부 문구(정확히): 표 없음 `이 표가 없거나 끝난 호출의 것임`, 지휘자 없는 흐름의 `conductor` `이 흐름에는 지휘자가 없음`, 목록 밖 `허락 목록에 없는 이름: <이름> (쓸 수 있는 이름: <이름들>)`, 상한 `이 작업에서 물을 수 있는 <n>번을 다 씀`, 빈 질문 `질문이 비어 있음`, 모든 모델 한도 `모든 모델이 한도에 막힘: <이유>`, 시간 초과 `도움 호출 시간 초과`. 도움·지휘자 공통 순서(R12):
+  - `FlowEngine.ask(input: { ticket: string; helper: string; brief: string }, signal: AbortSignal): Promise<{ ok: true; answer: string } | { ok: false; error: string }>` — 거부 문구(정확히): 표 없음 `이 표가 없거나 끝난 호출의 것임`, 지휘자 없는 흐름의 `conductor` `이 흐름에는 지휘자가 없음`, 목록 밖 `허락 목록에 없는 이름: <이름> (쓸 수 있는 이름: <이름들>)`, 상한 `이 작업에서 물을 수 있는 <n>번을 다 씀`, 빈 질문 `질문이 비어 있음`, 모든 모델 한도 `모든 모델이 한도에 막힘: <이유>`, 권한 문제(허용 조합에서 빠짐 등, 호출을 띄우지 않음) `권한 문제로 부를 수 없음: <이유>`, 도움 호출 실패(한도 아님) `도움 호출 실패: <이유>`, 지휘자 답 실패(`consult`의 `{ ok: false }`, 한도·권한·줄에서 버려짐 밖) `지휘자 답을 받지 못함: <이유>`, 부모 시도가 끝나 끊김 `묻던 호출이 끝나 끊김`, 시간 초과 `도움 호출 시간 초과`. 같은 자리 상한(`STREAK_MAX`)은 보지 않는다(`askLimit`가 막음). 지휘자 답 기록은 `kind: 'ask'`, `decision: '답함'`, `applied: 'auto'`(실패면 `'failed'`와 이유). 도움·지휘자 공통 순서(R12):
     1. 표·이름·빈 질문 검사
     2. 한 번의 동기 쓰기 안에서 표의 시도가 아직 그 단계의 열린 시도인지 보고 `s.asks[askKey]`를 상한과 비교해 올린다(작업 단위 합계, 동시에 온 두 묻기가 마지막 한 번을 둘 다 쓰지 못하게)
-    3. 끊김 = 요청 `signal`, 부모 시도 끝(표의 `controllers`), `HELPER_TIMEOUT_MS = 10 * 60_000`(시험은 `FlowEngineDeps.helperTimeoutMs?`로 줄임) 중 먼저 오는 것. 부모 호출은 그대로 둔다
-    4. `conductor` → `consult('ask', …, { parent: 표의 시도, timeoutMs, signal })`(스키마 없음, 답 글 그대로, 기록 `decision: '답함'`). 줄에서 기다리다 차례가 오면 표가 아직 있는지 guard로 다시 보고, 없으면 부르지 않고 `이 표가 없거나 끝난 호출의 것임`. 그 밖 → 곁 호출(`role: 'helper'`, `parent`: 표의 시도, `lane`, `taskId`, 비쓰기, cwd 표의 것, `timeoutMs`, `signal`)
-    5. 모든 모델 한도로 거부되면 올린 횟수를 되돌린다
+    3. 끊김 = 요청 `signal`, 부모 시도 끝(표의 `controllers`), `HELPER_TIMEOUT_MS = 9 * 60_000`(글이 안내하는 AI 쪽 명령 시간 제한 600000ms보다 먼저 끝나 답·거부 문구가 명령 출력으로 돌아가게. 시험은 `FlowEngineDeps.helperTimeoutMs?`로 줄임) 중 먼저 오는 것. 부모 호출은 그대로 둔다
+    4. `conductor` → `consult('ask', …, { parent: 표의 시도, timeoutMs, signal })`(스키마 없음, 답 글 그대로, 기록 `decision: '답함'`, cwd는 표의 것이 아니라 실행 worktree — Task 9). 줄에서 기다리다 차례가 오면 표가 아직 있는지 guard로 다시 보고, 없으면 부르지 않고 `이 표가 없거나 끝난 호출의 것임`. 그 밖 → 곁 호출(`role: 'helper'`, `limitKind: 'review'`, `parent`: 표의 시도, `lane`, `taskId`, 비쓰기, cwd 표의 것, `timeoutMs`, `signal`)
+    5. 호출을 띄우지 못한 거부(모든 모델 한도, 권한 문제, 지휘자 줄에서 버려짐 — `consult`의 `called: false`)는 올린 횟수를 되돌린다. 띄운 뒤의 실패(호출 실패·시간 초과·부모 끝·요청 끊김)는 되돌리지 않는다
     곁 시도는 부모 문맥의 registry에 넣어 `kill`·`inspect`·`stop`이 함께 다룬다
 
 - [ ] **Step 1: 실패하는 테스트 작성**
@@ -572,6 +582,8 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `'a queued conductor ask is dropped when its parent ends'` — 앞 지휘자 판단을 붙잡아 둔 채 `ask conductor`, 그 사이 구현 호출이 끝남 → 지휘자 호출 없이 `이 표가 없거나 끝난 호출의 것임`
   - `'an ask past its deadline fails and the parent goes on'` — 짧은 시간 제한 주입, 도움 호출이 안 끝남 → `도움 호출 시간 초과`, 구현 호출은 끝까지 감
   - `'all models limited refuses the ask and gives the count back'` — 거부 뒤 `s.asks[askKey]` 그대로
+  - `'a helper failure keeps the count and a permission refusal gives it back'` — 도움 호출이 실패 → `도움 호출 실패:`, `s.asks[askKey]` 올라감; 그 조합을 정책에서 뺀 뒤 묻기 → `권한 문제로 부를 수 없음:`, 횟수 그대로
+  - `flow-parallel.test.ts`: `'a cut ask does not keep the failed parent from retrying'` — 동시에 작업의 구현 중 도움 묻기가 진행 중(`deferred`)일 때 구현이 실패 → 묻기는 `묻던 호출이 끝나 끊김`, `onFail: retry 1`이 막히지 않고 구현을 다시 부름
   - `'cancel during a helper A call leaves no note'` — 도움 A 호출 중 취소 → `helperNotes`에 그 작업 키 없음(실패 메모로 남기지 않음)
 - [ ] **Step 2: 실행해 실패 확인** — `node --import tsx --import ./test/isolate-home.ts --test test/flow-engine.test.ts test/flow-parallel.test.ts` Expected: 새 테스트 FAIL
 - [ ] **Step 3: 구현** — 위 Interfaces대로. fixture `roleOf`에 `helper`
@@ -593,11 +605,11 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `resolveCliScript(baseDir: string): string | undefined`(`src/hub/flows.ts` export) — `[path.join(baseDir, '..', 'cli.js'), path.join(baseDir, 'cli.js')]` 중 있는 첫 파일(`resolveAdapterScript`와 같은 방식: 허브 묶음 `dist/hub/server.js`와 CLI 묶음 `dist/cli.js` 둘 다에서 `dist/cli.js`). `FlowManager`는 이 모듈 폴더(`fileURLToPath(import.meta.url)`의 폴더)로 찾아 `askCommand: script ? [process.execPath, script] : ['claude-alarm']`를 엔진에 넘긴다(데몬 허브는 `dist/hub/server.js`로 떠 `process.argv[1]`이 CLI가 아님). `FlowManagerOptions.askCommand?`가 있으면 그것
   - `POST /api/flows/ask` 본문 `{ ticket, helper, brief }`(그 밖 필드 거부, 셋 다 문자열). `requireWritable`·`readFlowBody`·문자열 검사를 헤더를 보내기 전에 마친다(실패는 지금처럼 JSON 오류 응답). 그 뒤 `200`, `Content-Type: application/x-ndjson`을 보내고, 답이 올 때까지 20초마다 빈 줄(`\n`)을 쓰며(fetch의 본문 시간 제한 300초를 넘기지 않게), 끝에 한 줄 `{"answer":"…"}` 또는 `{"error":"…"}`를 쓰고 닫는다. 끊김은 `res.on('close', () => { if (!res.writableEnded) ac.abort(); })`(`req`의 `close`는 본문을 다 읽으면 오므로 쓰지 않음). 스트리밍 부분은 `try/catch/finally`: `finally`에서 간격을 지우고, 예외는 응답이 아직 쓸 수 있으면 `{"error":"Internal server error"}` 줄로 끝낸다(헤더를 보낸 뒤라 `sendFlowError`로 보내지 않음)
   - `FLOW_USAGE`에 줄 더함: `  claude-alarm flow ask --ticket <ticket> --helper <name> --brief <file|->`
-  - `runFlowCli`의 `ask`: 세 옵션 모두 필요, `--brief -`는 stdin, 파일은 그 경로 그대로 읽는다(작업 폴더 기준, 읽지 못하면 stderr에 `질문 파일을 읽지 못함: <이유>`와 1). 응답 본문의 마지막 비지 않은 줄을 JSON으로 읽어 `answer`면 출력하고 0, `error`면 stderr에 그 문구와 1, 허브 연결 실패는 `허브가 꺼져 있다`와 1, 형식이 다르면 `허브 응답 <status>의 본문 형식이 올바르지 않음`과 1
+  - `runFlowCli`의 `ask`: 세 옵션 모두 필요, `--brief -`는 stdin, 파일은 그 경로 그대로 UTF-8로 읽는다(작업 폴더 기준, 읽지 못하면 stderr에 `질문 파일을 읽지 못함: <이유>`와 1). stdin·파일 모두 맨 앞 BOM(U+FEFF)을 뗀다(Windows PowerShell 5.1이 UTF-8 파일에 BOM을 붙임). 응답 본문의 마지막 비지 않은 줄을 JSON으로 읽어 `answer`면 출력하고 0, `error`면 stderr에 그 문구와 1, 허브 연결 실패는 `허브가 꺼져 있다`와 1, 형식이 다르면 `허브 응답 <status>의 본문 형식이 올바르지 않음`과 1
 
 - [ ] **Step 1: 실패하는 테스트 작성**
   - `hub-flow.test.ts`: `'ask streams keepalive lines and ends with the answer'` — 가짜 엔진 `ask`가 25초 걸리게(가짜 시계 또는 짧은 간격 주입) → 빈 줄 하나 이상 뒤 `{"answer":…}`. `'ask reports a refusal as an error line'`, `'ask rejects unknown fields'`(헤더 전 400 JSON), `'a client that disconnects during the wait aborts the ask'`(실제 http 요청을 기다리는 중에 끊음 → 가짜 `ask`의 `signal.aborted`), `'a normal ask is not aborted when its body has been read'`, `'an engine error after the headers ends with an error line'`, `'resolveCliScript finds cli.js beside the hub bundle and the cli bundle'`(임시 폴더 `x/cli.js`: `x/hub`·`x` 모두 찾음, 없으면 `undefined`)
-  - `flow-cli.test.ts`: `'flow ask prints the answer and exits 0'`, `'flow ask exits 1 with the hub reason'`, `'flow ask reads the brief from stdin'`, `'flow ask needs all three options'`, `'flow ask exits 1 when the brief file cannot be read'`
+  - `flow-cli.test.ts`: `'flow ask prints the answer and exits 0'`, `'flow ask exits 1 with the hub reason'`, `'flow ask reads the brief from stdin'`, `'flow ask needs all three options'`, `'flow ask exits 1 when the brief file cannot be read'`, `'flow ask strips a BOM from a UTF-8 brief file'`(BOM 붙은 한글 질문 → 허브가 받은 `brief`가 BOM 없는 그 한글)
 - [ ] **Step 2: 실행해 실패 확인** — `node --import tsx --import ./test/isolate-home.ts --test test/hub-flow.test.ts test/flow-cli.test.ts` Expected: 새 테스트 FAIL
 - [ ] **Step 3: 구현** — 위 Interfaces대로. 빈 줄 간격은 `FlowManagerOptions.askKeepaliveMs`(기본 20000)로 시험에서 줄인다
 - [ ] **Step 4: 실행해 통과 확인** — `npm test` PASS, `npx tsc --noEmit` 0
@@ -626,7 +638,7 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
     - 상태 `s.loop ??= { roleIndex: 0, budget: maxRounds, remaining: [], rounds: [] }`. 새로 들어왔고(`ctx.fresh`) 반려 의견이 있고 바퀴 기록이 있으면 `budget = rounds.length + 1`, `remaining = 반려 의견들`, `delete done`(R9: 직전 바퀴가 달성이어도 한 바퀴 더)
     - 목표: `{ text }`면 그 글, 아니면 `latestActiveBefore(run, nodeId)`의 `goalSection` → 없으면 산출물 전체. 산출물이 없거나 목표가 `isBlank`면 바퀴를 시작하지 않고 `fail('반복의 성공 목표가 없음')`
     - 순서: (1) `s.loop.done`이면 끝(`null`). (2) 마지막 바퀴가 끝나지 않았으면(`outcome === undefined`) 바퀴 수를 보지 않고 그 단계부터 잇는다(구현 시도 `role: 'implement'`·`round: n`이 completed면 구현 끝, `check`가 있으면 확인 끝, `judge`가 있으면 판정 끝). `implementStep`이 그 구현 시도의 남은 커밋을 처리했으면 `commit`을 그 시도의 `checkpoint.commits.at(-1)`로 채운다. (3) `rounds.length >= budget`이면 `{ type: 'pause', pause: { kind: 'loop_max', rounds: rounds.length, remaining } }`. (4) 새 바퀴
-    - 바퀴 n: 구현(`roles: nodeRoles(node).slice(roleIndex)`, 쓰기, 새 대화, `withAsk`, `round: n`, `readDirs: [runDir]`(R13 읽기 허용 폴더, Gemini 쓰기 호출은 읽기 폴더를 못 받으므로 글에도 넣음), 메시지 `flow: loop round <n>`, 글 = `BRIEF_HEAD.loop` + `# 성공 목표` + `# 진행 기록`(파일 내용, 없으면 `(첫 바퀴)`) + `# 남은 것`(있으면) + `context`, 바퀴에 `roleIndex = s.loop.roleIndex + c.index`(실제로 돈 위치)) → 커밋(바뀐 것이 없으면 `commit` 없음) → 확인 명령: 띄우기 직전에 `policy.command(id)`를 다시 읽어 없거나 `cwd !== 'worktree'`이거나 `needsApprove`면 `{ type: 'pause', pause: { kind: 'failure', permission: true, error: <Task 6 문구> } }`, 아니면 `runAllowedCommand`(cwd 실행 worktree, vars `{ runId, branch, baseCommit }`, 문맥 죽으면 끊김) → 판정(`role: 'judge'`, 비쓰기, `readDirs`에 `runDir`, 글 = `BRIEF_HEAD.judge` + 목표 + 확인 결과 + 기준 커밋부터의 변경 요약; 답이 `JUDGE_SCHEMA` 모양이 아니면 그 시도를 `failAttempt(… '판정 응답이 {achieved, remaining} 형식이 아님')`) → `outcome = (check?.ok ?? true) && (judge?.achieved ?? true) ? 'achieved' : 'not_yet'`(달성이면 `s.loop.done = true`), `remaining = judge?.remaining ?? (check && !check.ok ? [`확인 명령 실패(코드 ${code}): ${tail 끝 500자}`] : [])`
+    - 바퀴 n: 구현(`roles: nodeRoles(node).slice(roleIndex)`, 쓰기, 새 대화, `withAsk`, `round: n`, `readDirs: [runDir]`(R13 읽기 허용 폴더, Gemini 쓰기 호출은 읽기 폴더를 못 받으므로 글에도 넣음), 메시지 `flow: loop round <n>`, 글 = `BRIEF_HEAD.loop` + `# 성공 목표` + `# 진행 기록`(파일 내용, 없으면 `(첫 바퀴)`) + `# 남은 것`(있으면) + `context`, 바퀴에 `roleIndex = s.loop.roleIndex + c.index`(실제로 돈 위치)) → 커밋(바뀐 것이 없으면 `commit` 없음) → 확인 명령: 띄우기 직전에 `policy.command(id)`를 다시 읽어 없거나 `cwd !== 'worktree'`이거나 `needsApprove`면 `{ type: 'pause', pause: { kind: 'failure', permission: true, error: <Task 6 문구> } }`, 아니면 `runAllowedCommand`(cwd 실행 worktree, vars `{ runId, branch, baseCommit }`, 문맥 죽으면 끊김) → 판정(`role: 'judge'`, `limitKind: 'review'`, 비쓰기, `readDirs`에 `runDir`, 글 = `BRIEF_HEAD.judge` + 목표 + 확인 결과 + 기준 커밋부터의 변경 요약; 답이 `JUDGE_SCHEMA` 모양이 아니면 그 시도를 `failAttempt(… '판정 응답이 {achieved, remaining} 형식이 아님')`) → `outcome = (check?.ok ?? true) && (judge?.achieved ?? true) ? 'achieved' : 'not_yet'`(달성이면 `s.loop.done = true`), `remaining = [...(judge?.remaining ?? []), ...(check && !check.ok ? [`확인 명령 실패(코드 ${code}): ${tail 끝 500자}`] : [])]`(판정 AI가 있어도 확인 명령 실패 끝부분을 다음 바퀴 `# 남은 것`에 넣는다)
     - 바퀴마다 진행 기록 파일(`ctx.runFile(`${nodeId}-loop.md`)`)에 덧붙임: `## 바퀴 <n>\n- 커밋: <12자>|없음\n- 확인 명령: 통과|실패(코드 <c>)|시간 초과\n- 판정: 달성|남음\n- 남은 것: <줄들>`. `outcome`을 쓴 뒤 덧붙이고 그 바퀴에 `logged: true`를 쓴다. 재개 때 `outcome`이 있고 `logged`가 없으면 파일에 `## 바퀴 <n>` 줄이 없을 때만 덧붙인다(재시작으로 두 번 쓰거나 빠뜨리지 않게)
   - `reworkInPlace`: 대상이 이 loop 노드가 아니면(앞 단계가 다시 돎) `s.loop`를 지운다. 대상이 이 노드면 그대로(위 한 바퀴 더)
   - 결정(`DecisionInput.action`에 `'loop_more' | 'loop_next_model'`, `loop_max` 일시정지에서만): 다음 위치 = 마지막 바퀴의 `roleIndex` + 1(없으면 `s.loop.roleIndex` + 1). `loop_more` → `budget += maxRounds`, `loop_next_model` → 다음 위치가 목록 밖이면 `bad('다음 모델이 없음')`, 아니면 `roleIndex = 다음 위치`·`budget += maxRounds`. 둘 다 `blockResume` 뒤 단계 `running`으로 다시. `abort`는 지금 `resolve abort`
@@ -640,7 +652,7 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `'a check command removed from the config stops the round on permissions'` — 구현 호출 중에 정책에서 그 명령을 뺌 → 명령을 띄우지 않고 권한 실패
   - `'an unreadable judge answer fails the round'`
   - `'the goal comes from the 성공 목표 section of the earlier artifact'`
-  - `'a failing check feeds its output tail into the next round'`
+  - `'a failing check feeds its output tail into the next round'` — 판정 AI가 `{ achieved: true, remaining: [] }`를 내도 다음 바퀴 `# 남은 것`에 확인 명령 실패 줄
   - `'loop_max pauses after maxRounds and loop_more gives more rounds'`, `'loop_next_model moves to the next model and refuses past the end'`, `'loop_next_model counts from the model that actually ran'` — 첫 모델이 막혀 둘째가 돈 바퀴 뒤 `loop_max` → `loop_next_model`은 셋째로, 둘째가 마지막이면 거부하고 지휘자에게도 내놓지 않음
   - `'the conductor picks loop_next_model at loop_max'`
   - `'a rework into the loop node runs one more round with the findings as remaining'` — 직전 바퀴가 `achieved`인 loop를 뒤의 리뷰가 반려 → 한 바퀴 더, 그 글의 `# 남은 것`에 반려 의견
@@ -663,7 +675,7 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 - Modify: `src/dashboard/flow.html`
 - Modify: `src/hub/flows.ts` (`/api/flows/meta` 응답에 `geminiWrite`)
 - Test: `test/dashboard-flow.test.ts`, `test/hub-flow.test.ts`
-- 고칠 기존 시험(`ai` → `roles` 모양만, 이유는 보고서에): `dashboard-flow.test.ts`의 `newNode` 시험(422~436행: `.ai` → `.roles[0].ai`, 승인·보고는 `roles` 없음), 프리셋 복사 `startEdit` 시험(828~849행: `edit.nodes`를 `toEditShape(preset).nodes`와 비교), `formFieldsFor` 시험(936~940·1146·1150행: `'ai','model','effort'` → `'roles'`)
+- 고칠 기존 시험(`ai` → `roles` 모양만, 이유는 보고서에): `dashboard-flow.test.ts`의 `newNode` 시험(422~436행: `.ai` → `.roles[0].ai`, 승인·보고는 `roles` 없음), 프리셋 복사 `startEdit` 시험(828~849행: `edit.nodes`를 `toEditShape(preset).nodes`와 비교), `formFieldsFor` 시험(936~941·1146·1150행: `'ai','model','effort'` → `'roles'`, 941행 `fields('review')`도)
 
 **Interfaces:**
 - Consumes: Task 4의 저장 모양(`roles`, `conductor`, 정의 응답의 `allowFullAccess`), Task 1의 `AGENT_CAPS.gemini.fullWrite`, 메타의 `combos`
@@ -683,6 +695,7 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - 옛 모양을 읽던 곳은 모두 `rolesOfNode`·`nodeAiOf`로 읽는다(실행 화면은 `run.definition`을 그대로 그리므로 옛 실행·새 실행 모두): `comboText`, `chatComposer`, `renderChat`(AI 이름), `renderLimits`(그 ai가 노드 목록에 있으면 그 노드 종류). `settingsHtml`의 줄 만들기는 도우미 `settingsRows(def, n)`로 옮겨 시험한다: `담당`(`roleListText`), 작업 리뷰(`taskReview`·옛 `reviewEach` 모두 읽어 `검토자 <n>명 · 되돌림 <m>회`), 등급 수, loop, 흐름의 지휘자
   - 흐름 설정(노드를 고르지 않은 상태, 목업 ②): 도우미 `editSelection(edit, selectedNode)` — 편집 중 고른 노드가 그 편집에 있으면 그 id, 아니면 `null`(= 흐름 설정). 편집 중 `selectedEditNode()`는 이것을 쓴다(`defaultNode()`로 채우지 않음, 보기 모드는 그대로). 편집을 열 때와 캔버스 빈 곳을 누를 때 `state.selectedNode = null`. 흐름 설정 패널: 이름, `지휘자 — 판단할 자리마다 부르는 AI. 실행 내내 같은 대화` 칩 칸, `맡는 일: 작업 브리프 보강 · 리뷰 지적 판정 · 실패·소진 때 다음 수 · 합치기 충돌 · 구현 AI의 질문` 안내, 체크 `결정하고 바로 진행 (확신 없을 때만 사람에게)`. `applyConductor(edit, list, autoProceed)` — 목록이 비면 `conductor` 키를 지운다. 저장 본문에 `conductor`
   - `comboText(n)`·노드 상자: `KIND_NAMES[kind] + ' · ' + roleText(목록 첫 항목)`(목록이 둘 이상이면 뒤에 ` 외 <n-1>`)
+  - `issueRows`: `bad_value` 행의 `text`는 `DEF_ERROR_TEXT.bad_value` 뒤에 ` — <issue.message>`를 붙인다(목록 크기·등급·회차·묻기 이름처럼 어느 값이 틀렸는지는 문구에만 있음). 다른 코드는 그대로
 
 - [ ] **Step 1: 실패하는 테스트 작성** (`loadHelpers`로)
   - `'short model names and role texts'` — 위 예 셋, `roleListText`가 `Neon medium → Opus medium`, effort 없는 항목은 모델 이름만
@@ -695,6 +708,7 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `'old and new node shapes read the same in settings rows, chat and limits'` — 옛 `ai` 노드와 `roles` 노드에 `settingsRows`·`nodeAiOf`·`chatComposer`가 같은 담당을 보임
   - `'an edit with no node selected shows the flow settings'` — `editSelection(edit, null)`·지운 노드 id → `null`, 있는 id → 그 id
   - `'a saved node reopens as it was'` — 칩으로 만든 노드를 `prepareEntry`(`src/flow/def-store.js` import)로 저장 모양으로 만든 뒤 `startEdit` → `isDirty` 거짓, `roles`·`conductor` 같음
+  - `'a bad_value row carries the message'` — `issueRows([{ code:'bad_value', nodeId:'impl', message:'implement.taskReview.fixRounds must end at maxRework.' }], {}, nodes)`의 `text`에 그 문구
   - `hub-flow.test.ts`: `'meta carries geminiWrite from the caps'`
 - [ ] **Step 2: 실행해 실패 확인** — `node --import tsx --import ./test/isolate-home.ts --test test/dashboard-flow.test.ts test/hub-flow.test.ts` Expected: 새 테스트 FAIL
 - [ ] **Step 3: 구현** — 배치는 목업 A를 따른다. Files의 고칠 기존 시험을 함께 고친다. 인라인 스크립트 전체를 `vm.Script`로 읽는 기존 테스트가 통과해야 한다
@@ -716,8 +730,8 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - ③ 방식 선택에 `반복 (loop)`. `applyFormValue(node, 'implement.mode', 'loop')` → `implement = { mode: 'loop', loop: { goal: { from: 'artifact' }, maxRounds: 5 }, askable?, askLimit? }`(등급·리뷰·미리 정한 도움(`helpers`)·`fixAll`·`maxParallel`은 지우고 `askable`·`askLimit`은 남김 — R12: loop 바퀴에서도 즉석 도움. 지운다는 확인 없이, 저장 전이면 되돌리기는 "취소"). `loop`에서 다른 방식으로 바꾸면 `loop`를 지운다. `formFieldsFor`의 구현 노드에서 `'reviewEach'`를 뺀다(탭이 대신함). `onFailModes`는 지금 그대로
   - `implementTabs(node)` → loop면 `['loop']`(⑧ 아래에 ⑦의 B 행을 `바퀴당 최대 [n]회`로 둠), 아니면 `['tiers', 'review', 'help']`. 탭 이름 `등급과 구현 담당`·`리뷰·수정`·`도움`
   - ④ 등급 규칙: `defaultTiers()` = `{ order: ['하','중','상'], rules: [{ tier: '상', when: [[{ kind:'files', op:'gte', value:5 }], [{ kind:'deps', op:'gte', value:3 }]] }, { tier: '하', when: [[{ kind:'files', op:'eq', value:1 }, { kind:'deps', op:'eq', value:0 }]] }], rest: '중', roles: {} }`(등급 규칙을 처음 켤 때). `conditionText(c)`: `파일 ≥ 5`·`의존 = 0`·`표시 화면`(연산 글자 `≥`·`≤`·`=`), `whenText(when)`: 묶음 안 ` 그리고 `, 묶음 사이 ` 또는 `. 편집 함수(모두 새 tiers 반환): `addTierRule(t)`, `moveTierRule(t, i, dir)`, `removeTierRule(t, i)`, `setRuleTier(t, i, tier)`, `setCondition(t, i, g, c, cond)`, `addCondition(t, i, g)`, `addGroup(t, i)`, `removeCondition(t, i, g, c)`(묶음이 비면 묶음을, 규칙의 묶음이 다 비면 규칙을 지움). 마지막 줄은 늘 맨 아래 `<등급 선택> 나머지 전부`이고 등급을 바꿀 수 있다(`setRestTier(t, tier)`). 행마다 조건 칸 = 종류 선택(파일/의존/표시) + 연산 선택 또는 낱말 입력 + 숫자, `+ 그리고`·`+ 또는`, ↑↓✕. 새 요소(목업 밖, R7): `등급 (낮음→높음)` 입력 한 줄 — `parseTierOrder(text, tiers)` → `{ ok: true, order } | { ok: false, why }`(`'하, 중, 상'` → `['하','중','상']`). 거부: 빈 이름, 중복, 1~5개 밖, 규칙이나 `rest`가 가리키는 등급을 지움(`why`에 그 등급). 받으면 지운 등급의 `roles` 목록도 지운다
-  - ⑤ 등급별 구현 담당: 등급마다 칩 칸(`implement.tiers.roles.<등급>`), 등급이 없을 때는 `기본 담당` 칩 칸(`roles`). 안내 `칩은 끌어서 순서 바꿈. 고를 수 있는 모델은 허브 설정의 허용 조합 전체. Gemini 칩은 "구현 전체 권한"이 켜져 있을 때만 쓸 수 있음`
-  - ⑥ 리뷰·수정: `작업 리뷰` 검토자 칩 칸들(`+ 검토자`, 검토자 사이 `와 동시에`), 처음 검토자를 더할 때 `maxRework: 5`·`fixRounds` 기본(R10). `수정 — 회차별` 행: `[a]~[b]회` + 선택(`구현 담당이 같은 대화로`·`한 등급 위 (새 대화)`·`직접 고름 (새 대화)`) + 직접이면 칩 칸(`applyRoles(node, 'implement.taskReview.fixRounds[<i>]', list)`). `fixRoundRows(review)` → `[{ from, to, by }]`, `setFixRound(review, i, patch)`, `addFixRound`, `removeFixRound` — 마지막 `upTo`를 바꾸면 `maxRework`도 같이 바꾼다. `재검토` 칩 칸(비면 안내 `비우면 처음 검토자들이 다시 봄`), 새 요소(목업 밖, R9): `전체 수정 담당` 칩 칸(비면 `비우면 가장 높은 등급의 담당`). 안내 `<maxRework>회 뒤에도 남으면 → 지휘자 판정`(지휘자가 없으면 `→ 사람 확인`)
+  - ⑤ 등급별 구현 담당: 등급마다 칩 칸(`implement.tiers.roles.<등급>`), 등급이 없을 때는 `기본 담당` 칩 칸(`roles`), 등급이 있으면 `기본 담당 (목록 없는 등급)` 칩 칸(같은 `roles` — 목록 없는 등급이 이 목록으로 돌고 시작·재개 때 검사되므로 고칠 칸이 있어야 함). 안내 `칩은 끌어서 순서 바꿈. 고를 수 있는 모델은 허브 설정의 허용 조합 전체. Gemini 칩은 "구현 전체 권한"이 켜져 있을 때만 쓸 수 있음`
+  - ⑥ 리뷰·수정: `작업 리뷰` 검토자 칩 칸들(`+ 검토자`, 검토자 사이 `와 동시에`), 처음 검토자를 더할 때 `maxRework: 5`·`fixRounds` 기본(R10). `수정 — 회차별` 행: `[a]~[b]회` + 선택(`구현 담당이 같은 대화로`·`한 등급 위 (새 대화)`·`직접 고름 (새 대화)`) + 직접이면 칩 칸(`applyRoles(node, 'implement.taskReview.fixRounds[<i>]', list)`). `fixRoundRows(review)` → `[{ from, to, by }]`, `setFixRound(review, i, patch)`, `addFixRound`, `removeFixRound` — 마지막 `upTo`를 바꾸면 `maxRework`도 같이 바꾼다. 반대로 `applyFormValue(node, 'implement.taskReview.maxRework', n)`은 마지막 범위의 `upTo`를 `n`으로 바꾸고 그 앞 범위 중 `upTo >= n`인 것을 지운다(`n`이 0이면 `fixRounds: []`). `재검토` 칩 칸(비면 안내 `비우면 처음 검토자들이 다시 봄`), 새 요소(목업 밖, R9): `전체 수정 담당` 칩 칸(비면 `비우면 가장 높은 등급의 담당`). 안내 `<maxRework>회 뒤에도 남으면 → 지휘자 판정`(지휘자가 없으면 `→ 사람 확인`). 회차 안의 지적 판정은 같은 자리 상한을 보지 않으므로 `maxRework`까지 지휘자가 판정하고, 그 뒤 소진 정지에서 지휘자가 다음 수를 고른다
   - ⑦ 도움: `미리 정한 도움 (A)` 행 = 조건 칸(④와 같은 편집기) + `이면 구현 전에` + 칩 칸 + `가` + 할 일 입력. `구현 AI가 부를 수 있는 모델 (B · claude-alarm flow ask)` 행 = 이름 입력 + 칩 칸 + 설명 입력, `작업당 최대 [3]회`(`implement.askLimit`, 1~10)
   - ⑧ 반복: `성공 목표` 선택(`앞 단계 산출물의 '성공 목표' 절` / `직접 입력` + 글 칸), `구현 담당` 칩 칸(`roles`, 안내 `(바퀴마다 새 대화)`), `성공 확인` ☑ `확인 명령` + 선택(메타 `commands` 중 `cwd === 'worktree' && !needsApprove`, 목업의 글 입력 대신 R13) ☑ `판정 AI` + 칩 칸, `최대 바퀴` 숫자(1~20), 안내 `넘으면 지휘자가 더 돌릴지·다른 모델로 돌릴지·사람에게 넘길지 판단`. `applyFormValue`에 `'implement.loop.goal'`·`'implement.loop.command'`·`'implement.loop.maxRounds'`·`'implement.askLimit'`·`'implement.taskReview.maxRework'`
   - 노드 상자 문구 `implementText(node)`: loop면 `반복 · 최대 <n>바퀴`, 아니면 지금 문구에 등급이 있으면 ` · 등급 <등급 수>`, 검토자가 둘 이상이면 `작업마다 리뷰` 대신 ` · 리뷰 <n>명`(목업 A의 `동시에 · 등급 3 · 리뷰 2명`). 검토자 수는 `taskReview`와 옛 `reviewEach`(1명) 모두 읽는다(옛 실행 화면)
@@ -726,7 +740,8 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
   - `'switching to loop drops task settings, keeps askable and askLimit, and back drops the loop'`
   - `'tier rule edits and texts'` — `whenText(defaultTiers().rules[0].when) === '파일 ≥ 5 또는 의존 ≥ 3'`, 조건·묶음·규칙 지우기 연쇄, `setRestTier`가 바꾼 나머지 등급이 맨 아래 줄
   - `'tier order input refuses blanks, duplicates, more than five and removing a tier a rule or the rest uses'`
-  - `'first reviewer brings the new defaults and the last range follows maxRework'`
+  - `'first reviewer brings the new defaults and the last range follows maxRework'` — 마지막 범위 `upTo`를 6으로 바꾸면 `maxRework` 6, 기본값에서 `maxRework`를 3으로 바꾸면 `fixRounds` `[{ upTo: 3, by: 'tierUp' }]`, 0이면 `[]`
+  - `'the default list stays editable when tiers are on'` — 등급이 있는 노드에도 `기본 담당 (목록 없는 등급)` 칩 칸
   - `'loop check commands list only worktree commands without approval'`
   - `'implement node box texts'` — `'동시에 · 최대 3 · 등급 3 · 리뷰 2명'`, `'반복 · 최대 5바퀴'`
   - `'every tab setting survives a save and reopen'` — 등급(나머지 포함)·등급별 목록·검토자 둘·직접 고른 수정 회차 목록·재검토·전체 수정·도움 A·B·loop(`askable` 포함)를 도우미로 만든 노드를 `prepareEntry`(import)로 저장 모양으로 만든 뒤 `startEdit` → `isDirty` 거짓, 값 그대로
@@ -746,20 +761,21 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 **Interfaces:**
 - Consumes: 실행 파일 모양(Task 2), 결정 `rule_findings`(`rulings`)·`loop_more`·`loop_next_model`·`tier_up:<등급>`, Task 12의 `helperNotes`·`asks`, Task 14의 바퀴 `roleIndex`
 - Produces (목업 번호):
-  - ⑨ `taskRows(run, nodeId)`에 `tier`(`step.taskTiers[id].tier`, 지휘자가 올렸으면 뒤에 `↑`)와 `who`를 더한다. 계획이 없으면 엔진처럼 `[{ id: 'T1', title: '전체 작업' }]` 한 줄. AI 호출 수는 `(a.lane ?? a.taskId) === t.id`로 센다(순서대로는 `lane`이 없음). 순서대로 구현에도 표를 보인다(상태: `tasksDone`이면 `완료`, 단계 일시정지의 `taskId`가 이 작업이면 그 일시정지 이름(`PAUSE_STATUS`), 열린 시도의 `taskId`면 `진행`, 아니면 `대기`). `taskWho(step, taskId)` → `{ main, notes }`: `main`은 그 작업의 마지막 구현·수정 시도의 `roleText`, `notes`는 넘김 `"<앞> 한도 초과로 넘김"`, 수정 회차 `수정 <n>회차`, 도움 A는 `step.helperNotes[taskId]`의 `## <roleLabel> — <할 일>` 제목마다 `+ <roleLabel> <할 일 앞 10자>(A)`, 묻기 `묻기 <n>회(B)`(`step.asks[taskId]`). 열 이름 `작업 · 제목 · 등급 · 담당 · 상태 · AI 호출`
-  - 곁 호출 표시: `openAttempts`는 `a.side`이고 `termination === 'running'`인 시도를 `leftover`로 보이지 않고, 실행 전체 다시 시도 막힘(지금 `a.lane === undefined`인 열린 시도를 모으는 곳)도 그 시도를 세지 않는다(엔진의 살아 있는 곁 호출 규칙과 같음). `ROLE_NAMES`에 `conductor: '지휘'`, `helper: '도움'`, `judge: '판정'`
+  - ⑨ `taskRows(run, nodeId)`에 `tier`(`step.taskTiers[id].tier`, 지휘자가 올렸으면 뒤에 `↑`)와 `who`를 더한다. 계획이 없으면 엔진처럼 `[{ id: 'T1', title: '전체 작업' }]` 한 줄. AI 호출 수는 `(a.lane ?? a.taskId) === t.id`로 센다(순서대로는 `lane`이 없음). 순서대로 구현에도 표를 보인다(상태: `tasksDone`이면 `완료`, 단계 일시정지의 `taskId`가 이 작업이면, 또는 단계 일시정지에 `taskId`가 없으면 `tasksDone`에 없는 첫 작업에 그 일시정지 이름(`PAUSE_STATUS`), 열린 시도의 `taskId`면 `진행`, 아니면 `대기`). `taskWho(step, taskId)` → `{ main, notes }`: `main`은 그 작업의 마지막 구현·수정 시도의 `roleText`, `notes`는 넘김 `"<앞> 한도 초과로 넘김"`, 수정 회차 `수정 <n>회차`, 도움 A는 `step.helperNotes[taskId]`의 `## <roleLabel> — <할 일>` 제목마다 `+ <roleLabel> <할 일 앞 10자>(A)`, 묻기 `묻기 <n>회(B)`(`step.asks[taskId]`). 열 이름 `작업 · 제목 · 등급 · 담당 · 상태 · AI 호출`
+  - 곁 호출 표시: `a.side`이고 `termination === 'running'`인 시도는 `openAttempts`의 `leftover`로 보이지 않고, 대시보드의 `retryBlock`(실행 전체, 지금 `a.lane === undefined`인 열린 시도를 모으는 곳)·`taskRetryBlock`(작업, 같은 lane의 열린 시도)·`pauseActions`의 `open`·`runActions`의 열린 호출 목록 모두 세지 않는다(엔진의 살아 있는 곁 호출 규칙과 같음 — 판단 중인 지휘자 호출 때문에 다시 시도가 잠기거나 `종료 다시 확인`·`해제`가 나타나지 않게). `ROLE_NAMES`에 `conductor: '지휘'`, `helper: '도움'`, `judge: '판정'`
   - ⑩ `conductorRows(run, nodeId?)` → `[{ at, text, detail }]` 시간순. `text`: findings `"<작업> 리뷰 지적 <n>건: <decision>"`, 다음 수 `"<작업> <일시정지 이름>: <ACTION_NAMES[decision]>"`, brief `"<작업> 브리프 보강: <decision>"`, ask `"<작업> 구현 AI 질문 → 지휘자가 답함"`; `applied`가 `opinion`이면 뒤에 ` (의견만)`, `failed`면 ` (실패)`, `person`이면 ` (사람)`. `detail`은 이유와 지적 id. 구현 노드 옆 패널에 `지휘자 판단` 목록(펼치면 이유), `runHistory`에 `지휘자: <text>` 줄로 섞는다
   - `ACTION_NAMES`에 `rule_findings: '지적 판정'`, `loop_more: '더 돌림'`, `loop_next_model: '다음 모델로'`, `retry: '다시 시도'`, `tier_up: '등급 올려 다시'`, `ask: '사람에게'`. 결정 이름은 도우미 `actionName(decision)`으로 읽는다(`tier_up:상` → `등급 올려 다시(상)`). `PAUSE_STATUS`에 `conductor_ask: '지휘자 질문'`, `loop_max: '바퀴 소진'`
-  - 확인 카드: `conductor_ask` — 요약, 지적마다 `고침`·`둠` 선택(지휘자 판정이 `fix`·`keep`이면 미리 고름, `ask`면 비움, 판정 이유를 옆에, `dupOf`가 있으면 `<대표 id>와 같음`), 모두 고르기 전에는 `판정 보내기`가 잠김. 고른 값은 DOM이 아니라 `state.rulingPicks`에 `${runId}:${nodeId}:${taskId ?? ''}:${visit}` 키로 둔다(실행 갱신으로 옆 패널을 다시 그려도 남음, visit이 바뀌거나 결정이 받아들여지면 지움). 보내기는 `sendDecision(runId, nodeId, visit, 'rule_findings', { rulings, taskId? })`. 작업 일시정지면 `taskId`·그 `visit`. `conductorAskActions(pause)`·`rulingsReady(pause, picks)` 도우미
+  - 확인 카드: `conductor_ask` — 요약, 지적마다 `고침`·`둠` 선택(지휘자 판정이 `fix`·`keep`이면 미리 고름, `ask`면 비움, 판정 이유를 옆에, `dupOf`가 있으면 `<대표 id>와 같음`), 모두 고르기 전에는 `판정 보내기`가 잠김. 고른 값은 DOM이 아니라 `state.rulingPicks`에 `${runId}:${nodeId}:${taskId ?? ''}:${visit}` 키로 둔다(실행 갱신으로 옆 패널을 다시 그려도 남음, visit이 바뀌거나 결정이 받아들여지면 지움). 보내기는 `sendDecision(runId, nodeId, visit, 'rule_findings', { rulings, taskId? })`. `taskId`는 작업 일시정지(`step.tasks[id].pause`)일 때만 그 `visit`과 함께 보낸다(순서대로의 단계 일시정지에 실린 `taskId`를 보내면 `decideTask`로 가 409). 카드에 `중단`(resolve `abort`)도 둔다. `conductorAskActions(pause)`·`rulingsReady(pause, picks)` 도우미
   - 실패·소진·충돌·`loop_max` 카드: `opinion`이 있으면 `지휘자 의견: <ACTION_NAMES[decision]> — <reason>`, `judging`이면 `지휘자가 보는 중…`(버튼은 그대로 눌 수 있음)
   - `loop_max` 카드: `더 돌림`(`loop_more`), `다음 모델로`(`loop_next_model`, 다음 위치 = 마지막 바퀴의 `roleIndex` + 1이 목록 밖이면 잠김과 이유 `다음 모델이 없음`), `중단`(resolve `abort`). loop 단계 옆 패널에 바퀴 표 `바퀴 · 커밋 · 확인 명령 · 판정 · 남은 것`. 실행 막대에 `반복 <바퀴 수>/<budget>바퀴`
   - 기록 줄: 넘김이 있는 호출 `호출 <no>: <앞> 한도 초과 → <쓴 것>`
 
 - [ ] **Step 1: 실패하는 테스트 작성**
   - `'task rows show tier and who ran it with fallbacks, fix rounds and helpers'`
-  - `'sequential implementation shows the task table too'` — 호출 수가 `taskId`로 세지고, 단계 일시정지의 작업은 그 일시정지 이름
+  - `'sequential implementation shows the task table too'` — 호출 수가 `taskId`로 세지고, 단계 일시정지의 작업은 그 일시정지 이름(`taskId` 없는 실패 정지면 `tasksDone`에 없는 첫 작업). 순서대로의 `conductor_ask` 카드가 보내는 `extra`에 `taskId`가 없음
   - `'a run without a plan shows one whole task row'`
   - `'a running conductor call is not shown as a leftover and does not block retry'`
+  - `'a running conductor call neither locks task retry nor offers release'` — 작업 실패 정지와 그 작업 lane의 `side`·`running` 지휘자 시도 → `taskRetryBlock` null, `pauseActions`·`runActions`에 `종료 다시 확인`·`해제` 없음
   - `'conductor rows read the log in time order with how it was applied'`
   - `'conductor_ask card preselects rulings and locks until every finding is picked'` — 보내는 `extra`에 `rulings`와 작업이면 `taskId`
   - `'ruling picks survive a run update and reset on a new visit'`
@@ -783,7 +799,7 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 - Consumes: 앞 작업 전체(허브 HTTP·쿠키 소켓, 실제 `worktree.ts`, `runFlowCli`)
 
 - [ ] **Step 1: 테스트 작성**
-  - `'a flow with a conductor, tiers, two reviewers and a helper question runs on real git'` — 정의: 대화 → 계획 → 승인 → 구현(동시에, 등급 상·하, 검토자 둘, 묻기 `design`) → 최종 리뷰 → 보고, 지휘자 있음. 가짜 구현 AI는 `req.cwd`에 파일을 쓰고, 한 작업의 구현 중에 글에서 표를 읽어 `runFlowCli(['ask','--ticket',…,'--helper','design','--brief','-'], deps)`를 불러 답을 받는다. `deps`는 `flow-cli.test.ts`처럼 모두 준다: `config`(시험 허브 주소·토큰), `env: {}`, `hubFetch`(시험 허브로 가는 `fetch`), `store`, `policy`, `readFile`, `readStdin`, `out`, `err`. 검토자 하나가 지적 2개를 내고 지휘자가 `F1 fix, F2 ask` → 그 작업만 `conductor_ask` → 쿠키 소켓 `flow_decision { action:'rule_findings', rulings:{ F1:'fix', F2:'keep' }, taskId, visit }` → 수정·재검토 뒤 합쳐짐 → 보고. 확인: 작업 표의 등급(`step.taskTiers`), `run.conductor.log`에 브리프·지적 줄(`design`은 도움 모델이라 `답함` 줄은 없음), 시도에 `role: 'helper'`(`parent` = 그 구현 시도, `taskId`), 원본 저장소 지문 그대로
+  - `'a flow with a conductor, tiers, two reviewers and a helper question runs on real git'` — 정의: 대화 → 계획 → 승인 → 구현(동시에, 등급 상·하, 검토자 둘, 묻기 `design`) → 최종 리뷰 → 보고, 지휘자 있음. 가짜 구현 AI는 `req.cwd`에 파일을 쓰고, 한 작업의 구현 중에 글에서 표를 읽어 `runFlowCli(['ask','--ticket',…,'--helper','design','--brief',<임시 파일>], deps)`(질문은 BOM 붙은 UTF-8 한글 파일, 도움 모델이 받은 글에 BOM 없이 그 한글)를 불러 답을 받는다. `deps`는 `flow-cli.test.ts`처럼 모두 준다: `config`(시험 허브 주소·토큰), `env: {}`, `hubFetch`(시험 허브로 가는 `fetch`), `store`, `policy`, `readFile`, `readStdin`, `out`, `err`. 검토자 하나가 지적 2개를 내고 지휘자가 `F1 fix, F2 ask` → 그 작업만 `conductor_ask` → 쿠키 소켓 `flow_decision { action:'rule_findings', rulings:{ F1:'fix', F2:'keep' }, taskId, visit }` → 수정·재검토 뒤 합쳐짐 → 보고. 확인: 작업 표의 등급(`step.taskTiers`), `run.conductor.log`에 브리프·지적 줄(`design`은 도움 모델이라 `답함` 줄은 없음), 시도에 `role: 'helper'`(`parent` = 그 구현 시도, `taskId`), 원본 저장소 지문 그대로
   - `'a loop flow runs a real check command until it passes'` — 허용 명령 `[process.execPath, '-e', "process.exit(require('fs').existsSync('done.txt') ? 0 : 1)"]`, 가짜 구현은 첫 바퀴에 `step1.txt`, 둘째 바퀴에 `done.txt`를 만든다(바퀴마다 바뀐 파일이 있어야 커밋이 생김) → 바퀴 2개, 진행 기록 파일, 실행 브랜치에 `flow: loop round 1`·`flow: loop round 2`
   - `'the sdd and flow presets still run as before'` — 기존 e2e 그대로 통과
   - R4(지휘자 대기가 동시 처리량을 얼마나 줄이는지)는 가짜 AI로는 잴 수 없어 이 작업에서 재지 않는다. 병합 뒤 실제 AI 실행에서 재고 배포 뒤 테스트 문서에 넘긴다(결정 기록)
@@ -804,15 +820,16 @@ export type ConductorEntry = { at: number; nodeId: string; taskId?: string; kind
 - 지휘자의 다음 수는 일시정지를 먼저 쓰고 그 위에서 판단한 뒤, 사람이 누르는 결정과 같은 엔진 경로로 적용한다. visit이 바뀌었거나 사람이 처리 중이면 적용하지 않는다(사람 우선)
 - 브리프 보강은 `autoProceed`가 꺼져 있어도 한다(판단이 아니라 정보 추가)
 - `flow ask`의 실행·작업 식별은 글에 적은 한 번용 표(메모리에만, 시도가 끝나면 무효)로 한다. Codex 데몬 스레드에는 프로세스 환경변수가 닿지 않을 수 있어 모든 AI에 같은 방식을 쓴다. 명령은 허브와 같은 설치본의 `cli.js`(`resolveCliScript`)로 적어 전역 설치 버전과 어긋나지 않게 한다(데몬 허브의 `process.argv[1]`은 `dist/hub/server.js`라 쓰지 않음, 못 찾으면 `claude-alarm`)
-- `flow ask` 응답은 빈 줄로 살려 두는 ndjson(fetch 본문 시간 제한 300초 대비). AI 쪽 명령 시간 제한은 글로 안내한다(Claude Bash 기본 2분) — 실제 실행에서 확인할 것
+- `flow ask` 응답은 빈 줄로 살려 두는 ndjson(fetch 본문 시간 제한 300초 대비). 허브 쪽 묻기 시한은 9분, 글은 AI 쪽 명령 시간 제한을 600000ms(Claude Bash 최대 기본값)로 두라고 안내해 허브가 먼저 답·거부를 돌려준다. 명령 줄은 셸별 두 줄(PowerShell은 `& ` 붙임, bash·cmd)이고 질문은 UTF-8 파일로 넘기는 것이 기본(CLI가 BOM을 뗌, Windows PowerShell 5.1 파이프는 한글을 `?`로 바꿀 수 있음). 실제 실행에서 확인할 것: Codex·Gemini 구현에서 어느 셸로 명령을 돌리는지, 한글 질문·답 왕복(답이 콘솔 코드 페이지로 깨지면 `--out <파일>` 같은 출력 파일 옵션을 더한다)
 - loop 진행 기록 파일은 `FLOW_DIR/loop/<runId>-<nodeId>-loop.md`. 그 폴더를 구현·판정 호출의 읽기 폴더로 넘기고(R13), 내용은 매 바퀴 글에도 넣는다(Gemini 쓰기 호출은 읽기 폴더를 못 받음)
-- 허용 명령은 셸 없이 `spawn(run[0], …, { shell: false })`로 띄운다. Windows의 `.cmd`·`.bat`는 셸이 필요해 설정 검사에서 거부한다(`resolveCommand`·shim 인용은 셸 문자열을 만들어 쓰지 않음). 치환 값은 묶음 1에서 `{runId}`·`{branch}`·`{baseCommit}`만
+- 허용 명령은 셸 없이 `spawn(run[0], …, { shell: false })`로 띄운다. Windows의 `.cmd`·`.bat`는 셸이 필요해 설정 검사에서 거부한다(`resolveCommand`·shim 인용은 셸 문자열을 만들어 쓰지 않음). `npm`처럼 경로·확장자 없는 이름이 PATH에서 `.cmd`로만 찾히면 같은 문구로 거부한다(셸 없는 `spawn`은 `.exe`·`.com`만 찾음). 대안은 `run: ["node", "<npm-cli.js 경로>", "test"]`처럼 실행 파일을 직접 적는 것. 치환 값은 묶음 1에서 `{runId}`·`{branch}`·`{baseCommit}`만
 - 대화 참조에 그 대화를 만든 담당의 `model`·`effort`를 적고, 실제로 쓸 담당과 같을 때만 잇는다(같은 AI라도 다른 모델이면 새 대화, 옛 참조는 AI만 비교). 호출 글은 쓸 담당과 잇기 여부를 정한 뒤 만든다(새 대화면 문맥·대화 기록·판단 기록을 다시 넣음). 같은 대화 수정은 그 작업을 실제로 구현한 모델부터 시작한다
 - 재검토 범위: 재검토 목록이 있거나 화면에서 만든 작업 리뷰(`fixRounds` 있음)면 직전 지적만 보는 재검토, 옛 `reviewEach`·프리셋 모양은 지금처럼 전체 리뷰(R10)
 - 지휘자의 지적 겹침은 `dupOf`(대표 id)로 나타내고 겹친 지적은 `keep`으로 두어 수정에는 대표만 간다
-- 같은 자리 상한(`STREAK_MAX`)은 모든 판단 종류에 건다. `auto`로 적용된 결정만 세고, 그 자리에 사람 결정이 끼면 다시 센다
+- 같은 자리 상한(`STREAK_MAX`)은 다음 수(`failure`·`review_exhausted`·`merge_conflict`·`loop_max`)에만 건다(설계의 목적 "무한 반복을 막는다"에 맞춤). 지적 판정은 `maxRework + extra`, 묻기는 `askLimit`가 이미 막고, 브리프 보강은 작업마다 한 번이다. `auto`로 적용된 결정만 실행 시작부터 세고(단계 `startedAt`을 보지 않아 리뷰 노드 되돌림으로 다시 0이 되지 않음), 그 자리에 사람 결정이 끼면 다시 센다. 적용 성공은 결정마다 정한 상태(Task 11)로 가린다
 - "등급 올려 다시"는 `tier_up:<등급>`으로 더 높은 등급 중 하나를 고른다(R7). 다시 시도가 구현을 다시 하는 자리에서만 내놓는다
 - 앞 단계가 다시 돌아 구현 입력이 바뀌면 작업별 새 상태(`taskTiers`·`briefNotes`·`helperNotes`·`asks`·`reviewRounds`·`recheckOf`·`loop`)를 지운다. 같은 노드로 되돌아오는 반려(loop 한 바퀴 더)는 남긴다. 작업별 재작업 횟수(`taskRework`)는 지금처럼 남긴다
 - R4(지휘자 대기가 동시 처리량을 얼마나 줄이는지)는 가짜 AI를 쓰는 Task 18에서 재지 않는다. 병합 뒤 실제 실행에서 재어 배포 뒤 테스트 문서에 넘긴다
 - R14: 실측으로 그룹 값 하나라 한도 코드는 그대로
+- 알려진 한계: loop 확인 명령 프로세스는 AI 시도처럼 핸들을 기록하지 않는다. 허브가 죽은 뒤 재개하면 남은 확인 명령과 새 확인 명령이 같은 worktree에서 겹쳐 돌 수 있다(바퀴 기록에 PID를 남기는 것은 묶음 3의 명령 노드와 함께 본다)
 - Task 1 실측 결과: (실행 뒤 여기에 적는다)
