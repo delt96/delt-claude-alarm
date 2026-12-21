@@ -1189,9 +1189,11 @@ test('node box and run bar texts for a parallel implementation', () => {
   const plan = run.artifacts[0].tasks;
   assert.equal(taskSummaryText(step, plan), '작업 2개 진행 · 1개 확인 필요 · 2/6 합침');
   step.tasks.T5 = mk('limit_wait');
+  assert.equal(taskSummaryText(step, []), '작업 2개 진행 · 2개 확인 필요 · 2/6 합침', 'an empty plan falls back to the task states');
   step.tasks.T3.status = 'failed';
   assert.equal(taskSummaryText(step, plan), '작업 2개 진행 · 2개 확인 필요 · 2/6 합침');
   assert.match(stepStatusText(step), /확인 필요 2/);
+  assert.doesNotMatch(stepStatusText(step, false), /확인 필요/);
 });
 
 test('a running step with a paused task draws as awaiting', () => {
@@ -1232,9 +1234,21 @@ test('task rows and task pause actions carry taskId and visit', () => {
   assert.deepEqual(conflict.map((a: any) => [a.id, a.label, a.via, a.taskId, a.visit]),
     [['rework_task', 'AI 재작업', 'decision', 'T3', 7], ['abort', '중단', 'resolve', 'T3', 7]]);
   const failure = plain(taskPauseActions(run, step, 'T4'));
-  assert.deepEqual(failure.map((a: any) => [a.id, a.label, a.via, a.visit]), [['retry', '다시 시도', 'resolve', 8], ['abort', '중단', 'resolve', 8]]);
+  assert.deepEqual(failure.map((a: any) => [a.id, a.label, a.via, a.taskId, a.visit]),
+    [['retry', '다시 시도', 'resolve', 'T4', 8], ['recheck', '종료 다시 확인', 'resolve', 'T4', 8], ['abort', '중단', 'resolve', 'T4', 8]]);
   assert.equal(failure[0].blocked, 'call not confirmed');
   assert.equal(failure[1].blocked, null);
+  step.tasks.T4.retryBlockedReason = undefined;
+  assert.deepEqual(plain(taskPauseActions(run, step, 'T4')).map((a: any) => a.id), ['retry', 'abort'], 'nothing blocks, so no recheck');
+  step.attempts.push({ ...attempt('unconfirmed'), id: 'u1', no: 4, lane: 'T4' });
+  const openCall = plain(taskPauseActions(run, step, 'T4'));
+  assert.deepEqual(openCall.map((a: any) => a.id), ['retry', 'recheck', 'abort']);
+  assert.match(openCall[0].blocked, /시도 4/);
+  step.attempts.push({ ...attempt('unconfirmed'), id: 'u2', no: 5, lane: 'T5' });
+  assert.equal(plain(taskPauseActions(run, step, 'T3')).find((a: any) => a.id === 'abort').blocked, null, 'another lane does not matter');
+  step.tasks.T4.retryBlockedReason = 'call not confirmed';
+  step.attempts.pop();
+  step.attempts.pop();
   const limit = plain(taskPauseActions(run, step, 'T5'));
   assert.deepEqual(limit.map((a: any) => [a.id, a.label, a.via, a.visit]), [['recheck', '다시 확인', 'resolve', 9], ['abort', '중단', 'resolve', 9]]);
   const exhausted = plain(taskPauseActions(run, step, 'T6'));
@@ -1248,6 +1262,10 @@ test('run history lists merges and conflicts in time order', () => {
   const { runHistory } = loadHelpers(FLOW_HTML);
   const { run, nodeId } = parallelRun();
   const step: any = run.steps[nodeId];
+  run.decisions.push(
+    { nodeId, visit: 3, action: 'rework_task', taskId: 'T2', active: true, at: NOW + 4 },
+    { nodeId, visit: 4, action: 'proceed', taskId: 'T6', active: true, at: NOW + 6 },
+  );
   step.taskEvents = [
     { at: NOW + 3, taskId: 'T2', kind: 'conflict', detail: 'same.txt' },
     { at: NOW + 1, taskId: 'T3', kind: 'merged', detail: 'abc1234' },
@@ -1257,7 +1275,8 @@ test('run history lists merges and conflicts in time order', () => {
   step.attempts.push({ ...attempt('confirmed'), lane: 'T6', outcome: 'completed', startedAt: NOW + 5 });
   const rows = plain(runHistory(run)).filter((r: any) => r.kind !== 'artifact');
   const taskRowsText = rows.filter((r: any) => r.kind === 'task').map((r: any) => r.text);
-  assert.deepEqual(rows.map((r: any) => r.kind), ['task', 'task', 'task', 'task', 'attempt']);
+  assert.deepEqual(rows.map((r: any) => r.kind), ['task', 'task', 'task', 'task', 'attempt', 'decision']);
+  assert.match(rows[5].text, /작업 T6 진행/);
   const label = run.definition.nodes.find((n) => n.id === nodeId)!.label;
   assert.deepEqual(taskRowsText, [
     label + ' 작업 T3 합침', label + ' 작업 T4 합침(변경 없음)', label + ' 작업 T2 합치기 충돌: same.txt', label + ' 작업 T2 AI 재작업',

@@ -594,10 +594,10 @@
     return Object.values((step && step.tasks) || {}).filter((t) => t && typeof t === 'object');
   }
 
-  function stepStatusText(step) {
+  function stepStatusText(step, withWaiting = true) {
     if (!step) return '';
     if (step.pause) return PAUSE_STATUS[step.pause.kind] || STEP_STATUS[step.status] || step.status;
-    const waiting = step.status === 'running' ? taskList(step).filter((t) => TASK_WAITING.includes(t.status)).length : 0;
+    const waiting = withWaiting && step.status === 'running' ? taskList(step).filter((t) => TASK_WAITING.includes(t.status)).length : 0;
     return (STEP_STATUS[step.status] || step.status) + (waiting ? ' · 확인 필요 ' + waiting : '');
   }
 
@@ -621,7 +621,8 @@
   }
 
   function taskSummaryText(step, tasks) {
-    const total = Array.isArray(tasks) ? tasks.length : Object.keys(tasks || step.tasks || {}).length;
+    const given = Array.isArray(tasks) ? tasks.length : Object.keys(tasks || {}).length;
+    const total = given || Object.keys(step.tasks || {}).length;
     const list = taskList(step);
     const count = (...names) => list.filter((t) => names.includes(t.status)).length;
     return '작업 ' + count('running', 'reviewing') + '개 진행 · ' + count(...TASK_WAITING) + '개 확인 필요 · ' + count('merged') + '/' + total + ' 합침';
@@ -648,6 +649,15 @@
     });
   }
 
+  // Same rule as taskRetryBlock in src/flow/parallel.ts.
+  function taskRetryBlock(step, taskId) {
+    const open = ((step && step.attempts) || []).filter((a) => a.lane === taskId && (a.termination === 'running' || a.termination === 'unconfirmed' || a.termination === 'abandoned'))
+      .map((a) => '시도 ' + a.no);
+    const reason = step && step.tasks && step.tasks[taskId] && step.tasks[taskId].retryBlockedReason;
+    if (open.length > 0) return '작업 ' + taskId + '의 이전 AI 호출 종료를 확인하지 못함(' + open.join(', ') + ')' + (reason ? ': ' + reason : '');
+    return reason || null;
+  }
+
   function taskPauseActions(run, step, taskId) {
     const task = step && step.tasks && step.tasks[taskId];
     const pause = task && task.pause;
@@ -656,8 +666,10 @@
     switch (pause.kind) {
       case 'merge_conflict':
         return [act('rework_task', 'AI 재작업', 'decision'), act('abort', '중단', 'resolve')];
-      case 'failure':
-        return [act('retry', '다시 시도', 'resolve', task.retryBlockedReason), act('abort', '중단', 'resolve')];
+      case 'failure': {
+        const blocked = taskRetryBlock(step, taskId);
+        return [act('retry', '다시 시도', 'resolve', blocked), ...(blocked ? [act('recheck', '종료 다시 확인', 'resolve')] : []), act('abort', '중단', 'resolve')];
+      }
       case 'review_exhausted':
         return [act('proceed', '진행', 'decision'), act('extra_rework', '한 번 더', 'decision'), act('abort', '중단', 'resolve')];
       case 'limit_wait':
@@ -725,9 +737,10 @@
       });
     }
     for (const d of run.decisions || []) {
+      if (d.action === 'rework_task' && d.taskId) continue;
       rows.push({
         kind: 'decision', at: d.at, nodeId: d.nodeId, active: d.active,
-        text: label(d.nodeId) + ' ' + (ACTION_NAMES[d.action] || d.action) + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
+        text: label(d.nodeId) + (d.taskId ? ' 작업 ' + d.taskId : '') + ' ' + (ACTION_NAMES[d.action] || d.action) + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
           + (d.comment ? ': ' + d.comment : '') + (d.active ? '' : ' (비활성)'),
       });
     }
@@ -2230,7 +2243,7 @@
     const node = run.steps ? nodeOf(run.definition, run.current) : null;
     const order = run.definition ? mainPathOf(run.definition) : [];
     const pos = node ? order.indexOf(node.id) + 1 : 0;
-    const now = node ? '지금: ' + pos + '/' + order.length + ' ' + node.label + ' (' + comboText(node) + ', ' + stepStatusText(run.steps[node.id]) + ')'
+    const now = node ? '지금: ' + pos + '/' + order.length + ' ' + node.label + ' (' + comboText(node) + ', ' + stepStatusText(run.steps[node.id], !(isParallel(node) && run.steps[node.id])) + ')'
       + (isParallel(node) && run.steps[node.id] ? ' — ' + taskSummaryText(run.steps[node.id], planTasksOf(run)) : '') : '';
     const actions = runActions(run);
     bar.hidden = false;
@@ -2787,7 +2800,9 @@
   function taskPanelHtml(run, step, node) {
     if (!step || node.kind !== 'implement' || (!isParallel(node) && !step.tasks)) return '';
     const busy = !!state.decisionBusy && state.decisionBusy.runId === run.id;
-    const cards = Object.keys(step.tasks || {}).filter((id) => step.tasks[id] && step.tasks[id].pause).map((id) => taskCardHtml(run, step, id, busy)).join('');
+    const planIds = planTasksOf(run).map((t) => t.id);
+    const ordered = [...planIds, ...Object.keys(step.tasks || {}).filter((id) => !planIds.includes(id))];
+    const cards = ordered.filter((id) => step.tasks && step.tasks[id] && step.tasks[id].pause).map((id) => taskCardHtml(run, step, id, busy)).join('');
     const rows = taskRows(run, node.id);
     const table = rows.length ? '<table class="task-table"><thead><tr><th>작업</th><th>제목</th><th>의존</th><th>상태</th><th>시도</th></tr></thead><tbody>'
       + rows.map((r) => '<tr><td>' + esc(r.id) + '</td><td>' + esc(r.title) + '</td><td>' + esc(r.deps) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.attempts || '–') + '</td></tr>').join('')
