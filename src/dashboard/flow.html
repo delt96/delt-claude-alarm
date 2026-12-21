@@ -173,6 +173,19 @@
   .node-form .ro { display: flex; flex-direction: column; gap: 2px; }
   .node-form .ro span:first-child { color: var(--text-dim); }
   .node-form .why { font-size: 12px; color: var(--text-dim); }
+  .node-form .tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--border); }
+  .node-form .tabs button { border-radius: 6px 6px 0 0; }
+  .node-form .tabs button[aria-pressed="true"] { border-color: var(--accent); color: var(--text); background: var(--surface-2); }
+  .implement-panel, .implement-stack { display: grid; gap: 8px; min-width: 0; }
+  .implement-panel fieldset { min-width: 0; }
+  .implement-row { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; min-width: 0; }
+  .implement-row > button { flex: none; }
+  .implement-row > select, .implement-row > input[type="text"] { flex: 1 1 75px; width: auto; min-width: 0; }
+  .implement-row > input[type="number"] { width: 65px; }
+  .implement-rule + .implement-rule, .implement-rest { border-top: 1px solid var(--border); padding-top: 6px; }
+  .implement-panel .implement-rest select, .implement-panel .implement-rule > .implement-row select { flex: 0 1 auto; }
+  .implement-limit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .implement-limit input[type="number"] { width: 65px; }
   .role-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
   .role-chips .chip { display: inline-flex; align-items: center; gap: 3px; padding: 0 3px 0 8px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); cursor: grab; }
   .role-chips .chip.c { border-color: #d97757; }
@@ -655,9 +668,12 @@
   function implementText(node) {
     const impl = node && node.implement;
     if (!impl) return '';
-    const reviews = taskReviewOf(impl)?.reviewers.length;
-    if (impl.mode === 'parallel') return '동시에 · 최대 ' + (impl.maxParallel ?? 3) + (reviews ? ' · 작업마다 리뷰' : '');
-    return reviews ? '순서대로 · 작업마다 리뷰' : '';
+    if (impl.mode === 'loop') return '반복 · 최대 ' + (impl.loop?.maxRounds ?? 5) + '바퀴';
+    const reviews = taskReviewOf(impl)?.reviewers.length || 0;
+    if (impl.mode !== 'parallel' && !impl.tiers && !reviews) return '';
+    const mode = impl.mode === 'parallel' ? '동시에 · 최대 ' + (impl.maxParallel ?? 3) : '순서대로';
+    return mode + (impl.tiers ? ' · 등급 ' + impl.tiers.order.length : '')
+      + (reviews > 1 ? ' · 리뷰 ' + reviews + '명' : reviews ? ' · 작업마다 리뷰' : '');
   }
 
   function onFailText(onFail) {
@@ -1302,7 +1318,7 @@
     if (kind === 'implement') {
       fields.push('implement.mode');
       if (isParallel(node)) fields.push('implement.maxParallel');
-      fields.push('reviewEach', 'fullAccess');
+      fields.push('fullAccess');
     }
     if (kind === 'review') fields.push('review.maxRework');
     if (kind === 'review' || kind === 'approve') fields.push('reworkTo');
@@ -1311,6 +1327,411 @@
 
   function onFailModes(kind, node) {
     return kind === 'approve' || isParallel(node) ? ['ask', 'retry'] : ['ask', 'retry', 'skip'];
+  }
+
+  function implementTabs(node) {
+    return node.implement?.mode === 'loop' ? ['loop'] : ['tiers', 'review', 'help'];
+  }
+
+  function withImplement(node, implement) {
+    const next = { ...node, implement };
+    if (implement.mode === 'sequential' && Object.keys(implement).length === 1) delete next.implement;
+    return next;
+  }
+
+  function setImplementSetting(node, key, value) {
+    const implement = { mode: 'sequential', ...node.implement };
+    if (value === undefined) delete implement[key];
+    else implement[key] = value;
+    return withImplement(node, implement);
+  }
+
+  const CONDITION_KINDS = { files: '파일', deps: '의존', mark: '표시' };
+  const CONDITION_OPS = { gte: '≥', lte: '≤', eq: '=' };
+  const newCondition = () => ({ kind: 'files', op: 'gte', value: 1 });
+
+  function defaultTiers() {
+    return {
+      order: ['하', '중', '상'],
+      rules: [
+        { tier: '상', when: [[{ kind: 'files', op: 'gte', value: 5 }], [{ kind: 'deps', op: 'gte', value: 3 }]] },
+        { tier: '하', when: [[{ kind: 'files', op: 'eq', value: 1 }, { kind: 'deps', op: 'eq', value: 0 }]] },
+      ],
+      rest: '중',
+      roles: {},
+    };
+  }
+
+  function conditionText(c) {
+    return CONDITION_KINDS[c.kind] + ' ' + (c.kind === 'mark' ? c.word : CONDITION_OPS[c.op] + ' ' + c.value);
+  }
+
+  function whenText(when) {
+    return when.map((group) => group.map(conditionText).join(' 그리고 ')).join(' 또는 ');
+  }
+
+  function addTierRule(t) {
+    return { ...t, rules: [...t.rules, { tier: t.order.at(-1), when: [[newCondition()]] }] };
+  }
+
+  function moveTierRule(t, i, dir) {
+    const rules = [...t.rules];
+    const to = i + dir;
+    if (i >= 0 && i < rules.length && to >= 0 && to < rules.length) {
+      [rules[i], rules[to]] = [rules[to], rules[i]];
+    }
+    return { ...t, rules };
+  }
+
+  function removeTierRule(t, i) {
+    return { ...t, rules: t.rules.filter((_, index) => index !== i) };
+  }
+
+  function setRuleTier(t, i, tier) {
+    return { ...t, rules: t.rules.map((rule, index) => index === i ? { ...rule, tier } : rule) };
+  }
+
+  function editWhen(when, action, g, c, cond) {
+    if (action === 'group') return [...when, [newCondition()]];
+    return when.map((group, index) => {
+      if (index !== g) return group;
+      if (action === 'add') return [...group, newCondition()];
+      if (action === 'remove') return group.filter((_, position) => position !== c);
+      return group.map((item, position) => position === c ? cond : item);
+    }).filter((group) => group.length);
+  }
+
+  function editRuleWhen(t, i, action, g, c, cond) {
+    if (!t.rules[i]) return { ...t };
+    const when = editWhen(t.rules[i].when, action, g, c, cond);
+    if (!when.length) return removeTierRule(t, i);
+    return { ...t, rules: t.rules.map((rule, index) => index === i ? { ...rule, when } : rule) };
+  }
+
+  const setCondition = (t, i, g, c, cond) => editRuleWhen(t, i, 'set', g, c, cond);
+  const addCondition = (t, i, g) => editRuleWhen(t, i, 'add', g);
+  const addGroup = (t, i) => editRuleWhen(t, i, 'group');
+  const removeCondition = (t, i, g, c) => editRuleWhen(t, i, 'remove', g, c);
+  const setRestTier = (t, tier) => ({ ...t, rest: tier });
+
+  function parseTierOrder(text, tiers) {
+    const order = text.split(/[,，]/).map((name) => name.trim());
+    if (order.some((name) => !name)) return { ok: false, why: '빈 등급 이름을 지워 주세요.' };
+    if (order.length > 5) return { ok: false, why: '등급은 1~5개로 입력하세요.' };
+    if (new Set(order).size !== order.length) return { ok: false, why: '등급 이름이 중복됩니다.' };
+    const used = [...tiers.rules.map(({ tier }) => tier), tiers.rest].find((tier) => !order.includes(tier));
+    if (used !== undefined) return { ok: false, why: '등급 규칙에서 사용하는 이름입니다: ' + used };
+    return { ok: true, order };
+  }
+
+  function applyTierOrder(tiers, order) {
+    return { ...tiers, order, roles: Object.fromEntries(Object.entries(tiers.roles || {}).filter(([tier]) => order.includes(tier))) };
+  }
+
+  function addTaskReviewer(node) {
+    const review = node.implement?.taskReview ?? {
+      reviewers: [], maxRework: 5, fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: 'tierUp' }],
+    };
+    if (review.reviewers.length >= 4) return node;
+    return setImplementSetting(node, 'taskReview', { ...review, reviewers: [...review.reviewers, []] });
+  }
+
+  function removeTaskReviewer(node, i) {
+    const review = node.implement.taskReview;
+    const reviewers = review.reviewers.filter((_, index) => index !== i);
+    return setImplementSetting(node, 'taskReview', reviewers.length ? { ...review, reviewers } : undefined);
+  }
+
+  function fixRoundRows(review) {
+    return (review.fixRounds ?? []).map(({ upTo, by }, i, rounds) => ({
+      from: i === 0 ? 1 : rounds[i - 1].upTo + 1, to: upTo, by,
+    }));
+  }
+
+  function setFixRound(review, i, patch) {
+    const rows = fixRoundRows(review);
+    if (!rows[i]) return review;
+    const last = i === rows.length - 1;
+    const limit = last ? 10 : rows[i + 1].to - 1;
+    const upTo = Math.max(rows[i].from, Math.min(limit, patch.upTo ?? rows[i].to));
+    const fixRounds = review.fixRounds.map((row, index) => index === i ? { ...row, ...patch, upTo } : row);
+    return { ...review, fixRounds, ...(last && patch.upTo !== undefined && { maxRework: upTo }) };
+  }
+
+  function addFixRound(review) {
+    const rows = fixRoundRows(review);
+    const fixRounds = [...(review.fixRounds || [])];
+    const maxRework = review.maxRework ?? 2;
+    if (!rows.length) {
+      const upTo = maxRework || 1;
+      return { ...review, maxRework: upTo, fixRounds: [{ upTo, by: 'same' }] };
+    }
+    const split = rows.findLastIndex(({ from, to }) => from < to);
+    if (split >= 0 && (split === rows.length - 1 || maxRework === 10)) {
+      const { to, by } = rows[split];
+      fixRounds.splice(split, 1, { upTo: to - 1, by }, { upTo: to, by: 'same' });
+      return { ...review, fixRounds };
+    }
+    if (maxRework === 10) return review;
+    return { ...review, maxRework: maxRework + 1, fixRounds: [...fixRounds, { upTo: maxRework + 1, by: 'same' }] };
+  }
+
+  function removeFixRound(review, i) {
+    const fixRounds = review.fixRounds.filter((_, index) => index !== i);
+    if (fixRounds.length && i === review.fixRounds.length - 1) {
+      fixRounds[fixRounds.length - 1] = { ...fixRounds.at(-1), upTo: review.maxRework ?? 2 };
+    }
+    return { ...review, fixRounds };
+  }
+
+  function addImplementHelp(node, key) {
+    const row = key === 'helpers' ? { when: [[newCondition()]], roles: [], task: '' } : { name: '', roles: [], about: '' };
+    const rows = node.implement?.[key] || [];
+    return rows.length >= 10 ? node : setImplementSetting(node, key, [...rows, row]);
+  }
+
+  function setImplementHelp(node, key, i, patch) {
+    return setImplementSetting(node, key, node.implement[key].map((row, index) => index === i ? { ...row, ...patch } : row));
+  }
+
+  function removeImplementHelp(node, key, i) {
+    const rows = node.implement[key].filter((_, index) => index !== i);
+    return setImplementSetting(node, key, rows.length ? rows : undefined);
+  }
+
+  function loopCommandChoices(commands) {
+    return (commands || []).filter(({ cwd, needsApprove }) => cwd === 'worktree' && needsApprove === false)
+      .map(({ id, label }) => ({ value: id, text: label }));
+  }
+
+  const IMPLEMENT_TAB_NAMES = { tiers: '등급과 구현 담당', review: '리뷰·수정', help: '도움' };
+  const FIX_ROUND_NAMES = {
+    same: '구현 담당이 같은 대화로', tierUp: '한 등급 위 (새 대화)', direct: '직접 고름 (새 대화)',
+  };
+
+  function changeCondition(node, scope, i, g, c, action, value) {
+    const tiers = node.implement.tiers;
+    const when = scope === 'tiers' ? tiers.rules[i].when : node.implement.helpers[i].when;
+    const previous = when[g]?.[c];
+    let cond;
+    if (action === 'kind') {
+      cond = value === 'mark' ? { kind: 'mark', word: '' }
+        : { ...newCondition(), ...(previous.kind !== 'mark' && previous), kind: value };
+    } else if (action === 'value') {
+      cond = { ...previous, value: Math.min(999, Math.max(0, Math.round(Number(value)))) };
+    } else if (action === 'op' || action === 'word') {
+      cond = { ...previous, [action]: value };
+    }
+    if (scope === 'helpers') {
+      const next = editWhen(when, cond ? 'set' : action, g, c, cond);
+      return next.length ? setImplementHelp(node, scope, i, { when: next }) : removeImplementHelp(node, scope, i);
+    }
+    const next = cond ? setCondition(tiers, i, g, c, cond)
+      : action === 'group' ? addGroup(tiers, i)
+      : action === 'add' ? addCondition(tiers, i, g)
+      : removeCondition(tiers, i, g, c);
+    return setImplementSetting(node, 'tiers', next);
+  }
+
+  function applyImplementEdit(node, field, value, commands) {
+    const [action, index, ...parts] = field.split('.');
+    const i = Number(index);
+    const { tiers, taskReview: review, loop } = node.implement || {};
+    switch (action) {
+      case 'tiers': return setImplementSetting(node, 'tiers', value ? defaultTiers() : undefined);
+      case 'tierOrder': {
+        const result = parseTierOrder(value, tiers);
+        return result.ok ? setImplementSetting(node, 'tiers', applyTierOrder(tiers, result.order)) : node;
+      }
+      case 'ruleAdd': return setImplementSetting(node, 'tiers', addTierRule(tiers));
+      case 'ruleUp': return setImplementSetting(node, 'tiers', moveTierRule(tiers, i, -1));
+      case 'ruleDown': return setImplementSetting(node, 'tiers', moveTierRule(tiers, i, 1));
+      case 'ruleRemove': return setImplementSetting(node, 'tiers', removeTierRule(tiers, i));
+      case 'ruleTier': return setImplementSetting(node, 'tiers', setRuleTier(tiers, i, value));
+      case 'rest': return setImplementSetting(node, 'tiers', setRestTier(tiers, value));
+      case 'condition': {
+        const [row, group, condition, change] = parts;
+        return changeCondition(node, index, Number(row), Number(group), Number(condition), change, value);
+      }
+      case 'reviewerAdd': return addTaskReviewer(node);
+      case 'reviewerRemove': return removeTaskReviewer(node, i);
+      case 'fixTo':
+        return value === '' ? node : setImplementSetting(node, 'taskReview', setFixRound(review, i, { upTo: Math.round(Number(value)) }));
+      case 'fixBy': return setImplementSetting(node, 'taskReview', setFixRound(review, i, { by: value === 'direct' ? [] : value }));
+      case 'fixAdd': return setImplementSetting(node, 'taskReview', addFixRound(review));
+      case 'fixRemove': return setImplementSetting(node, 'taskReview', removeFixRound(review, i));
+      case 'helpAdd': return addImplementHelp(node, 'helpers');
+      case 'helpRemove': return removeImplementHelp(node, 'helpers', i);
+      case 'helpTask': return setImplementHelp(node, 'helpers', i, { task: value });
+      case 'askAdd': return addImplementHelp(node, 'askable');
+      case 'askRemove': return removeImplementHelp(node, 'askable', i);
+      case 'askName': return setImplementHelp(node, 'askable', i, { name: value });
+      case 'askAbout': return setImplementHelp(node, 'askable', i, { about: value });
+      case 'goalMode': return applyFormValue(node, 'implement.loop.goal', value === 'direct' ? { text: '' } : { from: 'artifact' });
+      case 'goalText': return applyFormValue(node, 'implement.loop.goal', { text: value });
+      case 'commandCheck': {
+        const command = value ? loopCommandChoices(commands)[0]?.value : '';
+        return applyFormValue(node, 'implement.loop.command', command);
+      }
+      case 'judgeCheck': return value ? setImplementSetting(node, 'loop', { ...loop, judge: [] })
+        : applyRoles(node, 'implement.loop.judge', []);
+      default: return node;
+    }
+  }
+
+  function namedOptions(names) {
+    return Object.entries(names).map(([value, text]) => ({ value, text }));
+  }
+
+  function optionsHtml(items, selected) {
+    return items.map((it) => '<option value="' + esc(it.value) + '"' + (it.value === selected ? ' selected' : '') + '>' + esc(it.text) + '</option>').join('');
+  }
+
+  function numberHtml(field, value, title, placeholder) {
+    const [lo, hi] = FORM_RANGES[field];
+    return '<label>' + esc(title) + '<input type="number" data-field="' + field + '" min="' + lo + '" max="' + hi + '" step="1"'
+      + ' value="' + esc(value ?? '') + '" placeholder="' + esc(placeholder) + '"></label>';
+  }
+
+  function implementButton(action, text, label = text, disabled = false) {
+    return '<button type="button" data-implement-edit="' + action + '" aria-label="' + esc(label) + '"'
+      + (disabled ? ' disabled' : '') + '>' + esc(text) + '</button>';
+  }
+
+  function implementSelect(action, options, value, label) {
+    return '<select data-implement-edit="' + action + '" aria-label="' + esc(label) + '">' + optionsHtml(options, value) + '</select>';
+  }
+
+  function implementInput(action, value, label, placeholder = '') {
+    return '<input type="text" data-implement-edit="' + action + '" value="' + esc(value) + '" aria-label="' + esc(label)
+      + '" placeholder="' + esc(placeholder) + '">';
+  }
+
+  function implementNumber(action, value, min, max, label, attr = 'data-implement-edit', placeholder = '') {
+    return '<input type="number" ' + attr + '="' + action + '" value="' + esc(value ?? '') + '" min="' + min + '" max="' + max
+      + '" step="1" aria-label="' + esc(label) + '" placeholder="' + esc(placeholder) + '">';
+  }
+
+  function whenEditorHtml(when, path) {
+    return when.map((group, g) => '<div class="implement-stack">'
+      + (g ? '<span class="dim">또는</span>' : '')
+      + group.map((cond, c) => {
+        const key = 'condition.' + path + '.' + g + '.' + c;
+        return (c ? '<span class="dim">그리고</span>' : '') + '<div class="implement-row">'
+          + implementSelect(key + '.kind', namedOptions(CONDITION_KINDS), cond.kind, '조건 종류')
+          + (cond.kind === 'mark' ? implementInput(key + '.word', cond.word, '표시 낱말')
+            : implementSelect(key + '.op', namedOptions(CONDITION_OPS), cond.op, '조건 연산')
+              + implementNumber(key + '.value', cond.value, 0, 999, '조건 숫자'))
+          + implementButton(key + '.remove', '✕', conditionText(cond) + ' 조건 제거') + '</div>';
+      }).join('')
+      + '<div class="implement-row">' + implementButton('condition.' + path + '.' + g + '.0.add', '+ 그리고') + '</div></div>').join('')
+      + '<div class="implement-row">' + implementButton('condition.' + path + '.0.0.group', '+ 또는') + '</div>';
+  }
+
+  function tierRulesHtml(tiers) {
+    const options = tiers.order.map((tier) => ({ value: tier, text: tier }));
+    return '<fieldset><legend>등급 규칙</legend><div class="why">위에서부터 처음 맞는 줄</div>'
+      + tiers.rules.map((rule, i) => '<div class="implement-rule implement-stack"><div class="implement-row">'
+        + implementSelect('ruleTier.' + i, options, rule.tier, '규칙 등급')
+        + implementButton('ruleUp.' + i, '↑', '규칙 위로', i === 0)
+        + implementButton('ruleDown.' + i, '↓', '규칙 아래로', i === tiers.rules.length - 1)
+        + implementButton('ruleRemove.' + i, '✕', '규칙 제거') + '</div>'
+        + '<div class="implement-stack" aria-label="' + esc(whenText(rule.when)) + '" role="group">'
+        + whenEditorHtml(rule.when, 'tiers.' + i) + '</div></div>').join('')
+      + '<div class="implement-row">' + implementButton('ruleAdd', '+ 규칙') + '</div>'
+      + '<div class="why">계획의 \'파일:\'·\'의존:\' 줄 수와, 계획 작성 AI가 적는 표시 줄로 판정</div>'
+      + '<div class="implement-row implement-rest">' + implementSelect('rest', options, tiers.rest, '나머지 등급') + '나머지 전부</div></fieldset>';
+  }
+
+  function tiersTabHtml(node, chips) {
+    const tiers = node.implement?.tiers;
+    return '<label class="check"><input type="checkbox" data-implement-edit="tiers"' + (tiers ? ' checked' : '') + '>등급 규칙</label>'
+      + (tiers ? '<label>등급 (낮음→높음)<input type="text" data-implement-edit="tierOrder" value="' + esc(tiers.order.join(', '))
+        + '" aria-describedby="tierOrderError"></label><span id="tierOrderError" class="err" aria-live="polite" hidden></span>'
+        + tierRulesHtml(tiers) : '')
+      + '<fieldset>' + (tiers ? '<legend>등급별 구현 담당</legend>' + tiers.order.map((tier) =>
+        '<span>' + esc(tier) + '</span>' + chips(Object.hasOwn(tiers.roles || {}, tier) ? tiers.roles[tier] : [], 'implement.tiers.roles.' + tier, true)).join('') : '')
+      + '<span>' + (tiers ? '기본 담당 (목록 없는 등급)' : '기본 담당') + '</span>' + chips(rolesOfNode(node), 'roles', true)
+      + '<div class="why">칩은 끌어서 순서 바꿈. 고를 수 있는 모델은 허브 설정의 허용 조합 전체. Gemini 칩은 "구현 전체 권한"이 켜져 있을 때만 쓸 수 있음</div></fieldset>';
+  }
+
+  function fixRoundsHtml(review, chips) {
+    return fixRoundRows(review).map(({ from, to, by }, i, rows) => '<div class="implement-stack"><div class="implement-row">'
+      + '<span data-fix-from="' + i + '">' + from + '~</span>'
+      + implementNumber('fixTo.' + i, to, from, rows[i + 1] ? rows[i + 1].to - 1 : 10, '수정 범위 끝 회차') + '회'
+      + implementSelect('fixBy.' + i, namedOptions(FIX_ROUND_NAMES), Array.isArray(by) ? 'direct' : by, '수정 담당')
+      + implementButton('fixRemove.' + i, '✕', '수정 회차 범위 제거') + '</div>'
+      + (Array.isArray(by) ? chips(by, 'implement.taskReview.fixRounds[' + i + ']', true) : '') + '</div>').join('')
+      + '<div class="implement-row">' + implementButton('fixAdd', '+ 회차', '+ 회차', (review.fixRounds?.length ?? 0) >= 10) + '</div>';
+  }
+
+  function reviewTabHtml(node, hasConductor, chips) {
+    const review = node.implement?.taskReview;
+    const reviewers = review?.reviewers || [];
+    return '<fieldset><legend>작업 리뷰</legend>'
+      + reviewers.map((list, i) => (i ? '<span class="dim">와 동시에</span>' : '')
+        + '<div class="implement-row"><span>검토자</span>' + implementButton('reviewerRemove.' + i, '✕', '검토자 제거') + '</div>'
+        + chips(list, 'implement.taskReview.reviewers[' + i + ']', false)).join('')
+      + '<div class="implement-row">' + implementButton('reviewerAdd', '+ 검토자', '+ 검토자', reviewers.length >= 4) + '</div>'
+      + (reviewers.length > 1 ? '<div class="why">검토자가 둘 이상이면 지적은 지휘자가 모아 판정</div>' : '') + '</fieldset>'
+      + (review ? '<fieldset><legend>수정 — 회차별</legend>'
+        + numberHtml('implement.taskReview.maxRework', review.maxRework, '최대 수정 횟수(0~10)', '기본 2')
+        + '<div class="implement-stack" data-fix-rounds>' + fixRoundsHtml(review, chips) + '</div></fieldset>'
+        + '<fieldset><legend>재검토</legend>' + chips(review.recheck || [], 'implement.taskReview.recheck', false)
+        + (review.recheck?.length ? '' : '<div class="why">비우면 처음 검토자들이 다시 봄</div>') + '</fieldset>' : '')
+      + '<fieldset><legend>전체 수정 담당</legend>' + chips(node.implement?.fixAll || [], 'implement.fixAll', true)
+      + (node.implement?.fixAll?.length ? '' : '<div class="why">비우면 가장 높은 등급의 담당</div>') + '</fieldset>'
+      + (review ? '<div class="why"><span data-max-rework>' + (review.maxRework ?? 2) + '</span>회 뒤에도 남으면 → '
+        + (hasConductor ? '지휘자 판정' : '사람 확인') + '</div>' : '');
+  }
+
+  function askableHtml(node, chips, loop) {
+    const askable = node.implement?.askable || [];
+    return '<fieldset><legend>구현 AI가 부를 수 있는 모델 (B · claude-alarm flow ask)</legend>'
+      + askable.map(({ name, roles, about }, i) => '<div class="implement-stack"><div class="implement-row">'
+        + implementInput('askName.' + i, name, '이름', '이름')
+        + implementButton('askRemove.' + i, '✕', '호출 모델 제거') + '</div>'
+        + chips(roles, 'implement.askable[' + i + '].roles', false)
+        + implementInput('askAbout.' + i, about, '설명', '설명') + '</div>').join('')
+      + '<div class="implement-limit">' + implementButton('askAdd', '+', '호출 모델 추가', askable.length >= 10)
+      + (loop ? '바퀴당 최대 ' : '작업당 최대 ')
+      + implementNumber('implement.askLimit', node.implement?.askLimit, 1, 10, '도움 호출 최대 횟수', 'data-field', '3') + '회</div></fieldset>';
+  }
+
+  function helpTabHtml(node, chips) {
+    const helpers = node.implement?.helpers || [];
+    return '<fieldset><legend>미리 정한 도움 (A)</legend>'
+      + helpers.map(({ when, roles, task }, i) => '<div class="implement-stack">'
+        + whenEditorHtml(when, 'helpers.' + i) + '<span class="dim">이면 구현 전에</span>'
+        + chips(roles, 'implement.helpers[' + i + '].roles', false)
+        + '<div class="implement-row"><span class="dim">가</span>' + implementInput('helpTask.' + i, task, '할 일', '할 일')
+        + implementButton('helpRemove.' + i, '✕', '미리 정한 도움 제거') + '</div></div>').join('')
+      + '<div class="implement-row">' + implementButton('helpAdd', '+', '미리 정한 도움 추가', helpers.length >= 10) + '</div></fieldset>'
+      + askableHtml(node, chips, false);
+  }
+
+  function loopTabHtml(node, commands, chips) {
+    const loop = node.implement.loop;
+    const direct = 'text' in loop.goal;
+    const choices = loopCommandChoices(commands);
+    const hasCommand = !!loop.command;
+    return '<fieldset><legend>성공 목표</legend>'
+      + implementSelect('goalMode', [{ value: 'artifact', text: "앞 단계 산출물의 '성공 목표' 절" }, { value: 'direct', text: '직접 입력' }],
+        direct ? 'direct' : 'artifact', '성공 목표 출처')
+      + (direct ? '<textarea data-implement-edit="goalText" aria-label="성공 목표">' + esc(loop.goal.text) + '</textarea>' : '') + '</fieldset>'
+      + '<fieldset><legend>구현 담당</legend>' + chips(rolesOfNode(node), 'roles', true)
+      + '<div class="why">(바퀴마다 새 대화)</div></fieldset>'
+      + '<fieldset><legend>성공 확인</legend><label class="check"><input type="checkbox" data-implement-edit="commandCheck"'
+      + (hasCommand ? ' checked' : choices.length ? '' : ' disabled') + '>확인 명령</label>'
+      + (hasCommand ? '<label>확인 명령 선택<select data-field="implement.loop.command">'
+        + optionsHtml(choices.some(({ value }) => value === loop.command) ? choices
+          : [{ value: '', text: '허용 목록에 없는 명령' }, ...choices], loop.command) + '</select></label>' : '')
+      + (choices.length ? '' : '<div class="why">승인 없이 실행할 수 있는 작업폴더 명령이 없습니다.</div>')
+      + '<label class="check"><input type="checkbox" data-implement-edit="judgeCheck"' + (loop.judge ? ' checked' : '') + '>판정 AI</label>'
+      + (loop.judge ? chips(loop.judge, 'implement.loop.judge', false) : '') + '</fieldset>'
+      + numberHtml('implement.loop.maxRounds', loop.maxRounds, '최대 바퀴', '5')
+      + '<div class="why">넘으면 지휘자가 더 돌릴지·다른 모델로 돌릴지·사람에게 넘길지 판단</div>'
+      + askableHtml(node, chips, true);
   }
 
   // Model and effort pick from the allowed combos of the target's AI. A stored value outside the list stays
@@ -1327,7 +1748,11 @@
     return items;
   }
 
-  const FORM_RANGES = { 'onFail.times': [1, 5], 'review.maxRework': [0, 5], 'reviewEach.maxRework': [0, 5], 'taskReview.maxRework': [0, 10], 'implement.maxParallel': [2, 5] };
+  const FORM_RANGES = {
+    'onFail.times': [1, 5], 'review.maxRework': [0, 5], 'reviewEach.maxRework': [0, 5],
+    'implement.maxParallel': [2, 5], 'implement.taskReview.maxRework': [0, 10],
+    'implement.askLimit': [1, 10], 'implement.loop.maxRounds': [1, 20],
+  };
 
   // undefined: left empty; null: not a number, so the input is ignored.
   function formNumber(value, field) {
@@ -1406,38 +1831,57 @@
           if (Object.keys(n.implement).every((k) => k === 'mode') && n.implement.mode !== 'parallel') delete n.implement;
         }
         return n;
-      case 'taskReview': {
-        if (n.kind !== 'implement' || typeof value !== 'boolean' || n.implement?.mode === 'loop') return node;
-        if (value) {
-          n.implement ??= { mode: 'sequential' };
-          n.implement.taskReview ??= { reviewers: [[{ ai: nodeAiOf(n) || 'claude' }]] };
-        } else if (n.implement) {
-          delete n.implement.taskReview;
-          if (Object.keys(n.implement).length === 1 && n.implement.mode === 'sequential') delete n.implement;
-        }
-        return n;
-      }
-      case 'taskReview.maxRework': {
+      case 'implement.taskReview.maxRework': {
         const review = n.implement?.taskReview;
         const count = formNumber(value, field);
-        if (!review || review.fixRounds?.length || count === null) return node;
+        if (!review || count === null) return node;
+        const rounds = review.fixRounds;
+        const limit = count ?? 2;
+        if (limit === 0) review.fixRounds = [];
+        else if (rounds?.length) {
+          review.fixRounds = [...rounds.slice(0, -1).filter(({ upTo }) => upTo < limit), { ...rounds.at(-1), upTo: limit }];
+        }
         if (count === undefined) delete review.maxRework;
         else review.maxRework = count;
         return n;
       }
-      case 'implement.mode':
+      case 'implement.askLimit':
+      case 'implement.loop.maxRounds': {
         if (n.kind !== 'implement') return node;
-        if (value === 'parallel') {
-          n.implement = { ...(n.implement || {}), mode: 'parallel' };
-          if (n.onFail && n.onFail.mode === 'skip') delete n.onFail;
-        } else if (value === 'sequential') {
-          if (n.implement) {
-            n.implement.mode = 'sequential';
-            delete n.implement.maxParallel;
-            if (Object.keys(n.implement).every((k) => k === 'mode')) delete n.implement;
-          }
-        } else return node;
+        const isLoopField = field === 'implement.loop.maxRounds';
+        const target = isLoopField ? n.implement?.loop : n.implement || { mode: 'sequential' };
+        const count = formNumber(value, field);
+        if (!target || count === null) return node;
+        const key = isLoopField ? 'maxRounds' : 'askLimit';
+        if (count === undefined) delete target[key];
+        else target[key] = count;
+        if (!isLoopField) return withImplement(n, target);
         return n;
+      }
+      case 'implement.loop.goal':
+        if (!n.implement?.loop || (value?.from !== 'artifact' && typeof value?.text !== 'string')) return node;
+        n.implement.loop.goal = value.from === 'artifact' ? { from: 'artifact' } : { text: value.text };
+        return n;
+      case 'implement.loop.command':
+        if (!n.implement?.loop || typeof value !== 'string') return node;
+        if (value) n.implement.loop.command = value;
+        else delete n.implement.loop.command;
+        return n;
+      case 'implement.mode': {
+        if (n.kind !== 'implement' || !['sequential', 'parallel', 'loop'].includes(value)) return node;
+        const impl = n.implement || {};
+        if (value === 'loop') {
+          if (impl.mode === 'loop') return node;
+          const { askable, askLimit } = impl;
+          return { ...n, implement: { mode: 'loop', loop: { goal: { from: 'artifact' }, maxRounds: 5 },
+            ...(askable !== undefined && { askable }), ...(askLimit !== undefined && { askLimit }) } };
+        }
+        impl.mode = value;
+        delete impl.loop;
+        if (value === 'sequential') delete impl.maxParallel;
+        if (value === 'parallel' && n.onFail?.mode === 'skip') delete n.onFail;
+        return withImplement(n, impl);
+      }
       case 'implement.maxParallel': {
         const count = formNumber(value, field);
         if (!isParallel(n) || count === null) return node;
@@ -1499,7 +1943,9 @@
     if (field === 'onFail.times') value = node.onFail && node.onFail.mode === 'retry' ? node.onFail.times : undefined;
     else if (field === 'review.maxRework') value = node.review && node.review.maxRework;
     else if (field === 'reviewEach.maxRework') value = node.implement && node.implement.reviewEach && node.implement.reviewEach.maxRework;
-    else if (field === 'taskReview.maxRework') value = node.implement?.taskReview?.maxRework;
+    else if (field === 'implement.taskReview.maxRework') value = node.implement?.taskReview?.maxRework;
+    else if (field === 'implement.askLimit') value = node.implement?.askLimit;
+    else if (field === 'implement.loop.maxRounds') value = node.implement?.loop?.maxRounds;
     else if (field === 'implement.maxParallel') value = node.implement && node.implement.maxParallel;
     return value === undefined || value === null ? '' : String(value);
   }
@@ -1824,6 +2270,7 @@
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
     flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), graphKey: '', connected: false,
     defs: null, defsError: '', defNotice: null, savedIssues: null, edit: null, editSeq: 0, editBusy: false, editMsg: null, wantFlow: null,
+    implementTab: null,
   };
   let socket = null;
   let editor = null;
@@ -3153,10 +3600,6 @@
     wireSide(run, step);
   }
 
-  function optionsHtml(items, selected) {
-    return items.map((it) => '<option value="' + esc(it.value) + '"' + (it.value === selected ? ' selected' : '') + '>' + esc(it.text) + '</option>').join('');
-  }
-
   function rolePickerOptions(writes) {
     return { combos: state.meta?.combos, writes, allowFullAccess: state.defs?.allowFullAccess, geminiWrite: state.meta?.geminiWrite };
   }
@@ -3200,21 +3643,13 @@
     });
   }
 
-  function numberHtml(field, value, title, placeholder) {
-    const [lo, hi] = FORM_RANGES[field];
-    return '<label>' + esc(title) + '<input type="number" data-field="' + field + '" min="' + lo + '" max="' + hi + '" step="1"'
-      + ' value="' + esc(value ?? '') + '" placeholder="' + esc(placeholder) + '"></label>';
-  }
-
-  function nodeFormHtml(node, edit) {
+  function nodeFormHtml(node, edit, chips, tab, commands) {
     const fields = formFieldsFor(node.kind, node);
     const has = (f) => fields.includes(f);
     const labelOf = (id) => (edit.nodes.find((n) => n.id === id) || { label: id }).label;
     const parts = ['<label>이름<input type="text" data-field="label" data-live value="' + esc(node.label) + '"></label>'];
-    if (has('roles')) {
-      const writes = node.kind === 'implement';
-      parts.push('<fieldset><span>' + (writes ? '기본 담당' : '담당') + '</span>'
-        + roleChipsHtml(rolesOfNode(node), 'roles', rolePickerOptions(writes)) + '</fieldset>');
+    if (has('roles') && node.kind !== 'implement') {
+      parts.push('<fieldset><span>담당</span>' + chips(rolesOfNode(node), 'roles', false) + '</fieldset>');
     }
     if (has('instruction')) {
       parts.push('<label>지시문<textarea data-field="instruction" data-live placeholder="비우면 기본 지시문">' + esc(node.instruction || '') + '</textarea></label>');
@@ -3228,21 +3663,23 @@
       parts.push('<label class="check"><input type="checkbox" data-field="write.plan"' + (node.write && node.write.plan ? ' checked' : '') + '>구현계획(작업 목록)으로 쓰기</label>');
     }
     if (has('implement.mode')) {
-      const mode = isParallel(node) ? 'parallel' : 'sequential';
-      parts.push('<fieldset><label>방식<select data-field="implement.mode">'
-        + optionsHtml([{ value: 'sequential', text: '순서대로' }, { value: 'parallel', text: '동시에' }], mode) + '</select></label>'
-        + (has('implement.maxParallel') ? numberHtml('implement.maxParallel', node.implement.maxParallel, '최대 동시 수(2~5)', '기본 3')
-          + '<div class="why">계획의 \'의존:\'·\'파일:\' 줄로 함께 돌 작업을 고릅니다. 파일 줄이 없는 작업은 혼자 돕니다.</div>' : '') + '</fieldset>');
-    }
-    if (has('reviewEach') && node.implement?.mode !== 'loop') {
-      const review = node.implement?.taskReview;
-      parts.push('<label class="check"><input type="checkbox" data-field="taskReview"' + (review ? ' checked' : '') + '>작업마다 리뷰</label>');
-      if (review) {
-        const lists = review.reviewers.map((list, i) => roleChipsHtml(list, 'implement.taskReview.reviewers[' + i + ']', rolePickerOptions(false)));
-        const maxRework = review.fixRounds?.length ? '<span class="dim">되돌림 ' + esc(review.maxRework ?? 2) + '회</span>'
-          : numberHtml('taskReview.maxRework', review.maxRework, '되돌림 횟수(0~10)', '기본 2');
-        parts.push('<fieldset><span>검토자</span>' + lists.join('<span class="dim">와 동시에</span>') + maxRework + '</fieldset>');
+      const mode = node.implement?.mode ?? 'sequential';
+      parts.push('<fieldset><div class="pair"><label>방식<select data-field="implement.mode">'
+        + optionsHtml([{ value: 'parallel', text: '동시에 (flow)' }, { value: 'sequential', text: '하나씩 (sdd)' },
+          { value: 'loop', text: '반복 (loop)' }], mode) + '</select></label>'
+        + (has('implement.maxParallel') ? numberHtml('implement.maxParallel', node.implement.maxParallel, '최대 동시 수(2~5)', '기본 3') : '')
+        + '</div>' + (has('implement.maxParallel')
+          ? '<div class="why">계획의 \'의존:\'·\'파일:\' 줄로 함께 돌 작업을 고릅니다. 파일 줄이 없는 작업은 혼자 돕니다.</div>' : '') + '</fieldset>');
+      const tabs = implementTabs(node);
+      if (tabs.length > 1) {
+        parts.push('<div class="tabs" role="group" aria-label="구현 설정">' + tabs.map((name) =>
+          '<button type="button" data-implement-tab="' + name + '" aria-pressed="' + (name === tab) + '">' + IMPLEMENT_TAB_NAMES[name] + '</button>').join('') + '</div>');
       }
+      const panels = {
+        tiers: () => tiersTabHtml(node, chips), review: () => reviewTabHtml(node, !!edit.conductor, chips),
+        help: () => helpTabHtml(node, chips), loop: () => loopTabHtml(node, commands, chips),
+      };
+      parts.push('<section class="implement-panel" aria-label="' + (IMPLEMENT_TAB_NAMES[tab] || '반복') + '">' + panels[tab]() + '</section>');
     }
     if (has('review.maxRework')) parts.push(numberHtml('review.maxRework', node.review && node.review.maxRework, '되돌림 횟수(0~5)', '기본 2'));
     if (has('reworkTo')) {
@@ -3286,36 +3723,111 @@
     const edit = state.edit;
     const id = selectedEditNode();
     const raw = id ? edit.nodes.find((n) => n.id === id) : null;
-    if (!raw) { renderFlowSettings(side, edit); return; }
+    if (!raw) { state.implementTab = null; renderFlowSettings(side, edit); return; }
     const node = withLineRework(raw, edit.edges);
-    side.innerHTML = '<h2>선택한 단계</h2><div><b>' + esc(KIND_NAMES[node.kind] || node.kind) + '</b> <span class="dim">' + esc(node.id) + '</span></div>'
-      + '<div id="nodeIssues"></div>' + nodeFormHtml(node, edit);
-    renderNodeIssues();
-    const roleLists = { roles: rolesOfNode(node) };
-    node.implement?.taskReview?.reviewers.forEach((list, i) => { roleLists['implement.taskReview.reviewers[' + i + ']'] = list; });
-    side.querySelectorAll('[data-role-field]').forEach((box) => {
+    const tabs = node.kind === 'implement' ? implementTabs(node) : [];
+    const previous = state.implementTab;
+    const tab = previous?.edit === edit && previous.nodeId === id && tabs.includes(previous.tab) ? previous.tab : tabs[0];
+    state.implementTab = tab ? { edit, nodeId: id, tab } : null;
+    const commands = state.meta?.commands;
+    const roleLists = new Map();
+    const chips = (list, path, writes) => {
+      roleLists.set(path, list);
+      return roleChipsHtml(list, path, rolePickerOptions(writes));
+    };
+    const wireRoles = (root) => root.querySelectorAll('[data-role-field]').forEach((box) => {
       const path = box.dataset.roleField;
-      wireRoleChips(box, roleLists[path], (list) => updateEditNode(raw.id, (n) => applyRoles(n, path, list)));
+      wireRoleChips(box, roleLists.get(path), (list) => updateEditNode(id, (n) => applyRoles(n, path, list)));
+    });
+    side.innerHTML = '<h2>선택한 단계</h2><div><b>' + esc(KIND_NAMES[node.kind] || node.kind) + '</b> <span class="dim">' + esc(node.id) + '</span></div>'
+      + '<div id="nodeIssues"></div>' + nodeFormHtml(node, edit, chips, tab, commands);
+    renderNodeIssues();
+    wireRoles(side);
+    wireImplementControls(side, side, id, commands);
+    side.querySelectorAll('[data-implement-tab]').forEach((button) => {
+      button.onclick = () => {
+        state.implementTab.tab = button.dataset.implementTab;
+        renderSide(true);
+        side.querySelector('[data-implement-tab][aria-pressed="true"]')?.focus();
+      };
     });
     side.querySelectorAll('[data-field]').forEach((el) => {
       const field = el.dataset.field;
       const read = () => (el.type === 'checkbox' ? el.checked : el.value);
       // Text and numbers are applied as typed without redrawing the form, which would take the caret away; a save
       // answered meanwhile must see every change, an emptied box included.
-      if ('live' in el.dataset) el.oninput = () => updateEditNode(raw.id, (n) => applyFormValue(n, field, read()));
-      else if (el.type === 'number') {
+      if ('live' in el.dataset) el.oninput = () => updateEditNode(id, (n) => applyFormValue(n, field, read()));
+      else if (field === 'implement.taskReview.maxRework') {
+        let originalReview;
+        el.onfocus = () => { originalReview = nodeOf(edit, id).implement.taskReview; };
+        el.onblur = () => { originalReview = undefined; };
+        el.oninput = () => {
+          updateEditNode(id, (n) => applyFormValue(originalReview ? setImplementSetting(n, 'taskReview', originalReview) : n, field, read()));
+          const review = nodeOf(edit, id).implement.taskReview;
+          const ranges = side.querySelector('[data-fix-rounds]');
+          ranges.innerHTML = fixRoundsHtml(review, chips);
+          wireRoles(ranges);
+          wireImplementControls(ranges, side, id, commands);
+          side.querySelector('[data-max-rework]').textContent = review.maxRework ?? 2;
+        };
+        el.onchange = () => fitNumberBox(el, id, field);
+      } else if (el.type === 'number') {
         const apply = field === 'onFail.times' ? (n) => applyRetryCount(n, read()) : (n) => applyFormValue(n, field, read());
-        el.oninput = () => updateEditNode(raw.id, apply);
+        el.oninput = () => updateEditNode(id, apply);
         // Ends with the box losing focus, often to a click on another control in this panel; rebuilding the panel
         // now would swap that control out from under the click, so only this box is brought in line.
-        el.onchange = () => fitNumberBox(el, raw.id, field);
+        el.onchange = () => fitNumberBox(el, id, field);
       } else {
         el.onchange = () => {
-          updateEditNode(raw.id, (n) => applyFormValue(n, field, read(), state.meta && state.meta.combos));
-          // Other rows depend on these (retry count, per-task review); the click that changed it is over.
+          updateEditNode(id, (n) => applyFormValue(n, field, read(), state.meta && state.meta.combos));
+          // Other rows depend on these choices, and the click that changed the select is over.
           renderSide(true);
         };
       }
+    });
+  }
+
+  function wireImplementControls(root, side, id, commands) {
+    const current = () => nodeOf(state.edit, id);
+    root.querySelectorAll('[data-implement-edit]').forEach((el) => {
+      const field = el.dataset.implementEdit;
+      const read = () => el.type === 'checkbox' ? el.checked : el.value;
+      const apply = () => updateEditNode(id, (n) => applyImplementEdit(n, field, read(), commands));
+      const redraw = () => { apply(); renderSide(true); };
+      if (el.tagName === 'BUTTON') el.onclick = redraw;
+      else if (field === 'tierOrder') {
+        const validate = () => {
+          const result = parseTierOrder(el.value, current().implement.tiers);
+          const error = side.querySelector('#tierOrderError');
+          el.setAttribute('aria-invalid', String(!result.ok));
+          error.hidden = result.ok;
+          error.textContent = result.why || '';
+          return result.ok;
+        };
+        el.oninput = validate;
+        el.onchange = () => { if (validate()) redraw(); };
+      } else if (field.startsWith('fixTo.')) {
+        const sync = (active) => {
+          const review = current().implement.taskReview;
+          const rows = fixRoundRows(review);
+          rows.forEach(({ from, to }, i) => {
+            const box = side.querySelector('[data-implement-edit="fixTo.' + i + '"]');
+            box.min = from;
+            box.max = rows[i + 1] ? rows[i + 1].to - 1 : 10;
+            if (box !== active) box.value = to;
+            side.querySelector('[data-fix-from="' + i + '"]').textContent = from + '~';
+          });
+          const max = review.maxRework ?? 2;
+          side.querySelector('[data-field="implement.taskReview.maxRework"]').value = review.maxRework ?? '';
+          side.querySelector('[data-max-rework]').textContent = max;
+        };
+        el.oninput = () => { apply(); sync(el); };
+        el.onchange = () => sync(null);
+      } else if (el.type === 'number') {
+        el.oninput = apply;
+        el.onchange = () => { el.value = Math.min(999, Math.max(0, Math.round(Number(el.value)))); };
+      } else if (el.type === 'text' || el.tagName === 'TEXTAREA') el.oninput = apply;
+      else el.onchange = redraw;
     });
   }
 

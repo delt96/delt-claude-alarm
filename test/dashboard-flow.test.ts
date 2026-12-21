@@ -567,18 +567,14 @@ test('the conductor field saves and clears', () => {
 });
 
 test('node forms show a role list instead of ai, model and effort', () => {
-  const { formFieldsFor, newNode, applyFormValue } = loadHelpers(FLOW_HTML);
+  const { formFieldsFor } = loadHelpers(FLOW_HTML);
   for (const kind of ['chat', 'write', 'implement', 'review']) {
     const fields = formFieldsFor(kind);
     assert.ok(fields.includes('roles'), kind);
     assert.ok(!fields.some((field: string) => ['ai', 'model', 'effort'].includes(field)), kind);
   }
   for (const kind of ['approve', 'report']) assert.ok(!formFieldsFor(kind).includes('roles'), kind);
-  const node = newNode('implement', [], { codex: [{ model: 'gpt-6.2-sol', effort: 'high' }] }, 0);
-  const withReview = applyFormValue(node, 'taskReview', true);
-  const withRework = applyFormValue(withReview, 'taskReview.maxRework', '3');
-  assert.deepEqual(plain(withRework.implement), { mode: 'sequential', taskReview: { reviewers: [[{ ai: 'codex' }]], maxRework: 3 } });
-  assert.deepEqual(plain(applyFormValue(withRework, 'taskReview', false)), plain(node));
+  assert.ok(!formFieldsFor('implement').includes('reviewEach'));
 });
 
 test('old and new node shapes read the same in settings rows, chat and limits', () => {
@@ -1148,7 +1144,7 @@ test('the node form shows the rows each kind takes', () => {
   const fields = (kind: string) => plain(formFieldsFor(kind));
   assert.deepEqual(fields('chat'), ['label', 'roles', 'instruction', 'onFail']);
   assert.deepEqual(fields('write'), ['label', 'roles', 'instruction', 'onFail', 'write.plan']);
-  assert.deepEqual(fields('implement'), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(fields('implement'), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'fullAccess']);
   assert.deepEqual(fields('review'), ['label', 'roles', 'instruction', 'onFail', 'review.maxRework', 'reworkTo']);
   assert.deepEqual(fields('approve'), ['label', 'onFail', 'reworkTo'], 'no AI row on a person step');
   assert.deepEqual(fields('report'), ['label', 'onFail'], 'the hub writes the report');
@@ -1354,11 +1350,11 @@ function parallelRun(): { run: FlowRun; nodeId: string } {
 test('the implement form switches mode, keeps reviewEach and drops skip for parallel', () => {
   const { formFieldsFor, applyFormValue, onFailModes, formNumberValue } = loadHelpers(FLOW_HTML);
   const base = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex' };
-  assert.deepEqual(plain(formFieldsFor('implement')), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(plain(formFieldsFor('implement')), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'fullAccess']);
   const par = applyFormValue({ ...base, onFail: { mode: 'skip' } }, 'implement.mode', 'parallel');
   assert.deepEqual(plain(par.implement), { mode: 'parallel' });
   assert.equal('onFail' in par, false, 'skip is not allowed for parallel');
-  assert.deepEqual(plain(formFieldsFor('implement', par)), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'implement.maxParallel', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(plain(formFieldsFor('implement', par)), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'implement.maxParallel', 'fullAccess']);
   assert.deepEqual(plain(onFailModes('implement', par)), ['ask', 'retry']);
   assert.deepEqual(plain(onFailModes('implement', base)), ['ask', 'retry', 'skip']);
   const retry = applyFormValue({ ...base, onFail: { mode: 'retry', times: 2 } }, 'implement.mode', 'parallel');
@@ -1382,6 +1378,160 @@ test('the implement form switches mode, keeps reviewEach and drops skip for para
   const plainSeq = applyFormValue(four, 'implement.mode', 'sequential');
   assert.equal('implement' in plainSeq, false, 'only the mode left, so the block goes');
   assert.equal(applyFormValue({ ...base, kind: 'review' }, 'implement.mode', 'parallel').implement, undefined);
+});
+
+test('switching to loop drops task settings, keeps askable and askLimit, and back drops the loop', () => {
+  const { applyFormValue, implementTabs, onFailModes } = loadHelpers(FLOW_HTML);
+  const roles = [{ ai: 'codex' }];
+  const askable = [{ name: 'design', roles, about: '디자인' }];
+  const node = { kind: 'implement', roles, implement: {
+    mode: 'parallel', maxParallel: 4, tiers: {}, taskReview: { reviewers: [roles] },
+    reviewEach: { ai: 'claude' }, helpers: [{}], fixAll: roles, askable, askLimit: 4,
+  } };
+  const loop = applyFormValue(node, 'implement.mode', 'loop');
+  assert.deepEqual(plain(loop.implement), { mode: 'loop', loop: { goal: { from: 'artifact' }, maxRounds: 5 }, askable, askLimit: 4 });
+  assert.deepEqual(plain(implementTabs(loop)), ['loop']);
+  assert.deepEqual(plain(onFailModes('implement', loop)), ['ask', 'retry', 'skip']);
+  for (const mode of ['sequential', 'parallel']) {
+    const back = applyFormValue(loop, 'implement.mode', mode);
+    assert.deepEqual(plain(back.implement), { mode, askable, askLimit: 4 });
+    assert.deepEqual(plain(implementTabs(back)), ['tiers', 'review', 'help']);
+  }
+  assert.equal(node.implement.maxParallel, 4);
+});
+
+test('tier rule edits and texts', () => {
+  const { defaultTiers, whenText, conditionText, addTierRule, moveTierRule, removeTierRule, setRuleTier,
+    setCondition, addCondition, addGroup, removeCondition, setRestTier, tierRulesHtml } = loadHelpers(FLOW_HTML,
+    ['setCondition', 'addCondition', 'addGroup', 'removeCondition', 'setRestTier']);
+  const tiers = defaultTiers();
+  assert.deepEqual(plain(tiers), { order: ['하', '중', '상'], rules: [
+    { tier: '상', when: [[{ kind: 'files', op: 'gte', value: 5 }], [{ kind: 'deps', op: 'gte', value: 3 }]] },
+    { tier: '하', when: [[{ kind: 'files', op: 'eq', value: 1 }, { kind: 'deps', op: 'eq', value: 0 }]] },
+  ], rest: '중', roles: {} });
+  assert.equal(whenText(tiers.rules[0].when), '파일 ≥ 5 또는 의존 ≥ 3');
+  assert.equal(whenText(tiers.rules[1].when), '파일 = 1 그리고 의존 = 0');
+  assert.equal(conditionText({ kind: 'deps', op: 'lte', value: 0 }), '의존 ≤ 0');
+  assert.equal(conditionText({ kind: 'mark', word: '화면' }), '표시 화면');
+  const moved = moveTierRule(setRuleTier(addTierRule(tiers), 2, '중'), 2, -1);
+  assert.deepEqual(plain(moved.rules.map((rule: { tier: string }) => rule.tier)), ['상', '중', '하']);
+  const edited = setCondition(addCondition(addGroup(moved, 1), 1, 1), 1, 1, 1, { kind: 'mark', word: '화면' });
+  assert.equal(edited.rules[1].when[1][1].word, '화면');
+  const trimmed = removeCondition(edited, 1, 1, 1);
+  assert.equal(trimmed.rules[1].when[1].length, 1);
+  const oneGroup = removeCondition(trimmed, 1, 1, 0);
+  assert.equal(oneGroup.rules[1].when.length, 1);
+  assert.deepEqual(plain(removeCondition(oneGroup, 1, 0, 0)), plain(removeTierRule(moved, 1)));
+  assert.equal(tiers.rules.length, 2);
+  const rest = setRestTier(tiers, '하');
+  assert.equal(rest.rest, '하');
+  const html = tierRulesHtml(rest);
+  assert.match(html, /data-implement-edit="rest"[^>]*>.*value="하" selected.*<\/select>나머지 전부<\/div><\/fieldset>$/);
+});
+
+test('tier order input refuses blanks, duplicates, more than five and removing a tier a rule or the rest uses', () => {
+  const { defaultTiers, parseTierOrder, applyTierOrder } = loadHelpers(FLOW_HTML);
+  const tiers = defaultTiers();
+  assert.deepEqual(plain(parseTierOrder('하, 중, 상', tiers)), { ok: true, order: ['하', '중', '상'] });
+  for (const text of ['', '하, , 중, 상', '하, 중, 상, 하', '하, 중, 상, A, B, C']) {
+    assert.equal(parseTierOrder(text, tiers).ok, false, text);
+  }
+  for (const [text, removed] of [['하, 중', '상'], ['하, 상', '중']]) {
+    const result = parseTierOrder(text, tiers);
+    assert.equal(result.ok, false, text);
+    assert.ok(result.why.includes(removed));
+  }
+  const roles = [{ ai: 'codex' }];
+  const extended = { ...tiers, order: ['하', '중', '상', '특'], roles: { 하: roles, 특: roles } };
+  assert.deepEqual(plain(applyTierOrder(extended, ['하', '중', '상']).roles), { 하: roles });
+  assert.deepEqual(Object.keys(extended.roles), ['하', '특']);
+});
+
+test('first reviewer brings the new defaults and the last range follows maxRework', () => {
+  const { addTaskReviewer, applyFormValue, fixRoundRows, setFixRound, addFixRound, removeFixRound } = loadHelpers(FLOW_HTML);
+  const node = addTaskReviewer({ kind: 'implement' });
+  const review = node.implement.taskReview;
+  assert.equal(review.reviewers.length, 1);
+  assert.equal(review.maxRework, 5);
+  assert.deepEqual(plain(fixRoundRows(review)), [{ from: 1, to: 3, by: 'same' }, { from: 4, to: 5, by: 'tierUp' }]);
+  const six = setFixRound(review, 1, { upTo: 6 });
+  assert.equal(six.maxRework, 6);
+  assert.deepEqual(plain(fixRoundRows(six).at(-1)), { from: 4, to: 6, by: 'tierUp' });
+  assert.equal(review.maxRework, 5);
+  const three = applyFormValue(node, 'implement.taskReview.maxRework', 3).implement.taskReview;
+  assert.deepEqual(plain(three.fixRounds), [{ upTo: 3, by: 'tierUp' }]);
+  assert.deepEqual(plain(applyFormValue(node, 'implement.taskReview.maxRework', 0).implement.taskReview.fixRounds), []);
+  const added = addFixRound(review);
+  assert.equal(added.fixRounds.length, 3);
+  assert.equal(added.fixRounds.at(-1).upTo, added.maxRework);
+  assert.equal(removeFixRound(added, 2).fixRounds.at(-1).upTo, added.maxRework);
+});
+
+test('the default list stays editable when tiers are on', () => {
+  const { defaultTiers, tiersTabHtml, roleChipsHtml } = loadHelpers(FLOW_HTML);
+  const roles = [{ ai: 'codex' }];
+  const node = { kind: 'implement', roles, implement: { mode: 'parallel', tiers: defaultTiers() } };
+  const html = tiersTabHtml(node, (list: unknown[], field: string) => roleChipsHtml(list, field, {}));
+  assert.match(html, /기본 담당 \(목록 없는 등급\)<\/span>\s*<div class="role-chips" data-role-field="roles">/);
+  assert.match(html, /data-role-field="implement\.tiers\.roles\.상"/);
+});
+
+test('loop check commands list only worktree commands without approval', () => {
+  const { loopCommandChoices, loopTabHtml, applyFormValue, applyImplementEdit } = loadHelpers(FLOW_HTML);
+  const commands = [
+    { id: 'tests', label: 'Tests', cwd: 'worktree', needsApprove: false },
+    { id: 'build', label: 'Build', cwd: 'worktree', needsApprove: true },
+    { id: 'lint', label: 'Lint', cwd: 'repo', needsApprove: false },
+  ];
+  assert.deepEqual(plain(loopCommandChoices(commands)), [{ value: 'tests', text: 'Tests' }]);
+  assert.deepEqual(plain(loopCommandChoices(undefined)), []);
+  const loop = applyFormValue({ kind: 'implement' }, 'implement.mode', 'loop');
+  const checked = applyImplementEdit(loop, 'commandCheck', true, commands);
+  const html = loopTabHtml(checked, commands, () => '');
+  assert.match(html, /data-field="implement\.loop\.command"><option value="tests" selected>Tests<\/option><\/select>/);
+  assert.match(html, /바퀴당 최대/);
+  assert.deepEqual(plain(applyImplementEdit(checked, 'commandCheck', false, commands)), plain(loop));
+});
+
+test('implement node box texts', () => {
+  const { defaultTiers, implementText } = loadHelpers(FLOW_HTML);
+  const node = { kind: 'implement', implement: {
+    mode: 'parallel', tiers: defaultTiers(), taskReview: { reviewers: [[{ ai: 'codex' }], [{ ai: 'claude' }]] },
+  } };
+  assert.equal(implementText(node), '동시에 · 최대 3 · 등급 3 · 리뷰 2명');
+  assert.equal(implementText({ kind: 'implement', implement: { mode: 'loop', loop: { maxRounds: 5 } } }), '반복 · 최대 5바퀴');
+});
+
+test('every tab setting survives a save and reopen', () => {
+  const { newNode, applyFormValue, applyRoles, applyImplementEdit, startEdit, editSaveBody, isDirty } = loadHelpers(FLOW_HTML);
+  const roles = [{ ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' }];
+  const other = [{ ai: 'claude', model: 'claude-opus-5-5', effort: 'high' }];
+  let tasks = applyRoles(newNode('implement', [], {}, 0), 'roles', roles);
+  tasks = applyFormValue(tasks, 'implement.mode', 'parallel');
+  tasks = applyFormValue(tasks, 'implement.maxParallel', 4);
+  for (const [action, value] of [
+    ['tiers', true], ['rest', '상'], ['reviewerAdd'], ['reviewerAdd'], ['fixBy.1', 'direct'],
+    ['helpAdd'], ['condition.helpers.0.0.0.kind', 'mark'], ['condition.helpers.0.0.0.word', '화면'],
+    ['helpTask.0', '디자인 안을 쓴다'], ['askAdd'], ['askName.0', 'design'], ['askAbout.0', '디자인'],
+  ] as const) tasks = applyImplementEdit(tasks, action, value);
+  tasks = applyFormValue(tasks, 'implement.askLimit', 4);
+  for (const [field, list] of [
+    ['implement.tiers.roles.상', other], ['implement.taskReview.reviewers[0]', other],
+    ['implement.taskReview.reviewers[1]', roles], ['implement.taskReview.fixRounds[1]', roles],
+    ['implement.taskReview.recheck', other], ['implement.fixAll', roles],
+    ['implement.helpers[0].roles', other], ['implement.askable[0].roles', other],
+  ] as const) tasks = applyRoles(tasks, field, list);
+  let loop = { ...applyFormValue(tasks, 'implement.mode', 'loop'), id: 'repeat' };
+  loop = applyFormValue(loop, 'implement.loop.goal', { text: '모든 시험 통과' });
+  loop = applyFormValue(loop, 'implement.loop.command', 'tests');
+  loop = applyFormValue(loop, 'implement.loop.maxRounds', 7);
+  loop = applyRoles(loop, 'implement.loop.judge', other);
+  const edit = startEdit({ nodes: [tasks, loop], edges: [{ from: tasks.id, to: loop.id, kind: 'next' }] }, { name: 'A', hash: 'none' });
+  const saved = prepareEntry({ id: 'flow-a', ...plain(editSaveBody(edit)) });
+  assert.ok(saved.ok, JSON.stringify(saved));
+  const reopened = startEdit(saved.entry, { ...saved.entry, hash: 'h1' });
+  assert.equal(isDirty(reopened), false);
+  assert.deepEqual(plain(reopened.nodes), plain([tasks, loop]));
 });
 
 test('node box and run bar texts for a parallel implementation', () => {
