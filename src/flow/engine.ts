@@ -9,11 +9,11 @@ import { AGENT_CAPS, type AgentResult, type AgentRunner, type confirmEnded, type
 import type { FlowCatalog } from './catalog.js';
 import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
-import { checkLimit, type LimitReader } from './limits.js';
+import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import type { FlowPolicy } from './policy.js';
-import { nodeRoles, taskReviewOf } from './roles.js';
+import { roleLabel, roleLists } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
@@ -22,8 +22,8 @@ import {
 } from './steps.js';
 import { isBlank } from './text.js';
 import type {
-  AgentHandle, Ai, ArtifactRecord, Attempt, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask, StepKind, StepNode, StepState, TaskPause,
-  TaskState,
+  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask, StepKind, StepNode, StepState,
+  TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import type { WorktreeOps } from './worktree.js';
@@ -69,11 +69,15 @@ type DecisionRecord = Omit<FlowRun['decisions'][number], 'active' | 'at'>;
 
 type Signal = { promise: Promise<void>; resolve: () => void };
 
-type LiveContext = StepContext & {
+type CallGuard = { step: (r: FlowRun) => boolean; attempt: (r: FlowRun, attemptId: string) => boolean };
+type CallRegistry = { controllers: Map<string, AbortController>; inflight: Map<string, Promise<unknown>> };
+type RolePick =
+  | { ok: true; used: Assignee; index: number; before: LimitSnapshot; fellBack: NonNullable<Attempt['fellBack']> }
+  | { ok: false; pause: PauseBody };
+
+type LiveContext = StepContext & CallRegistry & {
   dead: boolean;
   docDir: string;
-  controllers: Map<string, AbortController>;
-  inflight: Map<string, Promise<unknown>>;
   changed: Signal;
   aborting: boolean;
 };
@@ -741,26 +745,31 @@ export class FlowEngine extends EventEmitter {
         return;
       }
       if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
+      // The policy may have changed while the task waited.
+      if (this.blockTask(runId, run, nodeId, taskId)) return;
       this.changeTask(runId, nodeId, taskId, null, (_s, t) => { t.status = 'queued'; });
       return;
     }
     if (pause.kind !== 'failure') throw bad('실패 정지에서만 다시 시도할 수 있음');
     const blocked = taskRetryBlock(run.steps[nodeId], taskId);
     if (blocked) throw conflict(blocked);
-    const problems = this.problemsFrom(run, nodeId);
-    if (problems.length > 0) {
-      this.write(runId, (r) => {
-        const t = r.steps[nodeId].tasks![taskId];
-        r.pauseSeq += 1;
-        t.status = 'failed';
-        t.pause = { kind: 'failure', error: problems.join('\n'), permission: true, visit: r.pauseSeq };
-      });
-      return;
-    }
+    if (this.blockTask(runId, run, nodeId, taskId)) return;
     this.changeTask(runId, nodeId, taskId, null, (_s, t) => {
       t.failures = 0;
       t.status = mergeLeft(t) ? 'merge_wait' : 'queued';
     });
+  }
+
+  private blockTask(runId: string, run: FlowRun, nodeId: string, taskId: string): boolean {
+    const problems = this.problemsFrom(run, nodeId);
+    if (problems.length === 0) return false;
+    this.write(runId, (r) => {
+      const t = r.steps[nodeId].tasks![taskId];
+      r.pauseSeq += 1;
+      t.status = 'failed';
+      t.pause = { kind: 'failure', error: problems.join('\n'), permission: true, visit: r.pauseSeq };
+    });
+    return true;
   }
 
   private taskPauseOf(run: FlowRun, nodeId: string, taskId: string, visit: unknown): TaskPause {
@@ -1102,7 +1111,7 @@ export class FlowEngine extends EventEmitter {
       wt: this.wt,
       now: () => this.deps.now(),
       run: () => this.mustGet(runId),
-      callAgent: (call) => this.callAgent(ctx, call, liveStep, liveAttempt),
+      callAgent: (call) => this.startCall(runId, nodeId, call, { step: liveStep, attempt: liveAttempt }, ctx, docDir),
       settle: (attemptId, patch) => !!this.tryWrite(runId, (r) => liveAttempt(r, attemptId), (r) => {
         const a = r.steps[nodeId].attempts.find((x) => x.id === attemptId);
         if (!a) return;
@@ -1144,50 +1153,92 @@ export class FlowEngine extends EventEmitter {
         ctx.aborting = true;
         for (const controller of ctx.controllers.values()) controller.abort();
       },
-      checkLimit: async (ai, model, kind) => {
-        const check = checkLimit(await this.readLimit(ai, model), kind, this.deps.now());
-        return check.ok ? null : { kind: 'limit_wait', ai, reason: check.reason, threshold: check.threshold, resetsAt: check.resetsAt };
+      checkLimit: async (roles, kind) => {
+        if (roles.length === 0) return null;
+        const pick = await this.pickRole(roles, kind);
+        return pick.ok ? null : pick.pause;
       },
     };
     return ctx;
   }
 
-  private async callAgent(
-    ctx: LiveContext,
+  private async pickRole(roles: Assignee[], kind: StepKind): Promise<RolePick> {
+    const blocked: Array<{ role: Assignee; check: Extract<LimitCheck, { ok: false }> }> = [];
+    for (const [index, role] of roles.entries()) {
+      const before = await this.readLimit(role.ai, role.model!);
+      const check = checkLimit(before, kind, this.deps.now());
+      if (check.ok) {
+        const fellBack = blocked.map(({ role: r, check: c }) => ({ ai: r.ai, model: r.model!, effort: r.effort!, reason: c.reason }));
+        return { ok: true, used: role, index, before, fellBack };
+      }
+      blocked.push({ role, check });
+    }
+    const resets = blocked.flatMap(({ check }) => (check.resetsAt === null ? [] : [check.resetsAt]));
+    return {
+      ok: false,
+      pause: {
+        kind: 'limit_wait', ai: roles[0].ai, threshold: blocked[0].check.threshold,
+        reason: blocked.map(({ role, check }) => `${roleLabel(role)}: ${check.reason}`).join(' / '),
+        resetsAt: resets.length > 0 ? Math.min(...resets) : null,
+      },
+    };
+  }
+
+  private async startCall(
+    runId: string,
+    nodeId: string,
     call: AgentCall,
-    liveStep: (r: FlowRun) => boolean,
-    liveAttempt: (r: FlowRun, attemptId: string) => boolean,
+    guard: CallGuard,
+    registry: CallRegistry,
+    docDir: string,
   ): Promise<CallResult> {
-    if (ctx.dead || ctx.aborting || this.stopped) return STALE;
-    const before = await this.readLimit(call.ai, call.model);
-    const run = this.mustGet(ctx.runId);
-    if (!liveStep(run)) return STALE;
+    const live = (r: FlowRun | null): r is FlowRun => !this.stopped && !!r && guard.step(r);
+    if (!live(this.deps.store.get(runId))) return STALE;
+    const pick = call.roles.length > 0 ? await this.pickRole(call.roles, call.limitKind) : null;
+    const run = this.deps.store.get(runId);
+    if (!live(run)) return STALE;
     const policy = this.deps.policy();
+    const label = `노드 "${nodeId}"`;
     const problems = [...this.runPaths(run, policy).problems,
-      ...this.callProblems(`노드 "${ctx.node.id}"`, call, call.writes, policy)];
-    if (problems.length) return { type: 'pause', pause: this.permissionPause(problems) };
-    const check = checkLimit(before, call.limitKind, this.deps.now());
-    if (!check.ok) return { type: 'pause', pause: { kind: 'limit_wait', ai: call.ai, reason: check.reason, threshold: check.threshold, resetsAt: check.resetsAt } };
+      ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy)))];
+    if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
+    if (!pick.ok) return { type: 'pause', pause: pick.pause };
+    const { used, index, before, fellBack } = pick;
+    const ref = call.threadRef;
+    const resumed = ref !== undefined && ref.ai === used.ai
+      && (ref.model === undefined || (ref.model === used.model && ref.effort === used.effort));
+    const brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
+    const cwd = call.cwd ?? run.worktree;
+    if (cwd === undefined) throw new Error('worktree 정보가 없어 AI를 부를 수 없음');
     let base: string | undefined;
     if (call.writes) {
       try {
-        base = await this.wt.headOf(call.cwd ?? ctx.worktree);
+        base = await this.wt.headOf(cwd);
       } catch (err) {
         throw new Error(`작업 폴더 HEAD를 읽지 못함: ${messageOf(err)}`);
       }
     }
     const attemptId = this.newId();
-    const nodeId = ctx.node.id;
     const lane = call.lane ?? '';
-    const created = this.tryWrite(ctx.runId, liveStep, (r) => {
+    const slot = call.slot ?? '';
+    const created = this.tryWrite(runId, guard.step, (r) => {
       const s = r.steps[nodeId];
       const attempt: Attempt = {
-        no: s.attempts.length + 1, id: attemptId, ai: call.ai, model: call.model, effort: call.effort,
+        no: s.attempts.length + 1, id: attemptId, ai: used.ai, model: used.model, effort: used.effort, roleIndex: index,
         startedAt: this.deps.now(), handles: [], termination: 'running', checkpoint: { commits: [], artifactIds: [] }, limitBefore: before,
       };
+      if (fellBack.length > 0) attempt.fellBack = fellBack;
       if (call.taskId !== undefined) attempt.taskId = call.taskId;
       if (call.lane !== undefined) attempt.lane = call.lane;
+      if (call.slot !== undefined) attempt.slot = call.slot;
       if (call.role !== undefined) attempt.role = call.role;
+      if (call.side) {
+        attempt.side = true;
+        if (call.side.parent !== undefined) attempt.parent = call.side.parent;
+      }
+      if (call.tier !== undefined) attempt.tier = call.tier;
+      if (call.reviewer !== undefined) attempt.reviewer = call.reviewer;
+      if (call.round !== undefined) attempt.round = call.round;
       if (call.headBefore !== undefined) attempt.checkpoint.headBefore = call.headBefore;
       if (base !== undefined) attempt.checkpoint.base = base;
       const rework = call.taskFix && call.taskId ? s.taskRework[call.taskId] : undefined;
@@ -1195,39 +1246,50 @@ export class FlowEngine extends EventEmitter {
         rework.pendingFix.charged = true;
         rework.count += 1;
       }
-      const others = (s.currentAttemptIds ?? []).filter((id) => (s.attempts.find((a) => a.id === id)?.lane ?? '') !== lane);
       s.attempts.push(attempt);
+      if (call.side) return;
+      const others = (s.currentAttemptIds ?? []).filter((id) => {
+        const a = s.attempts.find((x) => x.id === id);
+        return (a?.lane ?? '') !== lane || (a?.slot ?? '') !== slot;
+      });
       s.currentAttemptIds = [...others, attemptId];
     });
     if (!created) return STALE;
     const controller = new AbortController();
-    ctx.controllers.set(attemptId, controller);
-    const work = this.runAttempt(ctx, call, attemptId, controller.signal, liveAttempt, policy.allowFullAccess());
-    ctx.inflight.set(attemptId, work);
+    const cut = () => controller.abort();
+    if (call.signal?.aborted) cut();
+    else call.signal?.addEventListener('abort', cut, { once: true });
+    registry.controllers.set(attemptId, controller);
+    // A side call is not in the open set, so only the step has to be alive for its result to count.
+    const current = (r: FlowRun) => (call.side ? guard.step(r) : guard.attempt(r, attemptId));
+    const work = this.runAttempt(runId, nodeId, call, { attemptId, used, index, brief, cwd, docDir, threadRef: resumed ? ref : undefined },
+      controller.signal, current, policy.allowFullAccess());
+    registry.inflight.set(attemptId, work);
     try {
       return await work;
     } finally {
-      ctx.inflight.delete(attemptId);
-      ctx.controllers.delete(attemptId);
+      registry.inflight.delete(attemptId);
+      registry.controllers.delete(attemptId);
+      call.signal?.removeEventListener('abort', cut);
     }
   }
 
   private async runAttempt(
-    ctx: LiveContext,
+    runId: string,
+    nodeId: string,
     call: AgentCall,
-    attemptId: string,
+    sent: { attemptId: string; used: Assignee; index: number; brief: string; cwd: string; docDir: string; threadRef?: ThreadRef },
     signal: AbortSignal,
-    liveAttempt: (r: FlowRun, attemptId: string) => boolean,
+    current: (r: FlowRun) => boolean,
     allowFullAccess: boolean,
   ): Promise<CallResult> {
-    const { runId } = ctx;
-    const nodeId = ctx.node.id;
+    const { attemptId, used } = sent;
     let result: AgentResult;
     try {
       result = await this.deps.agent({
-        ai: call.ai, model: call.model, effort: call.effort, brief: call.brief, cwd: call.cwd ?? ctx.worktree, readDirs: [ctx.docDir],
-        writes: call.writes, fullAccess: call.writes && allowFullAccess, threadRef: call.threadRef,
-        outputSchema: call.outputSchema, timeoutMs: TIMEOUT_MS[call.limitKind], signal,
+        ai: used.ai, model: used.model!, effort: used.effort!, brief: sent.brief, cwd: sent.cwd, readDirs: [sent.docDir, ...(call.readDirs ?? [])],
+        writes: call.writes, fullAccess: call.writes && allowFullAccess, threadRef: sent.threadRef,
+        outputSchema: call.outputSchema, timeoutMs: call.timeoutMs ?? TIMEOUT_MS[call.limitKind], signal,
         onProgress: () => {},
         onHandle: (h) => this.recordHandle(runId, nodeId, attemptId, h),
       });
@@ -1236,10 +1298,10 @@ export class FlowEngine extends EventEmitter {
     }
     const stillLive = () => {
       const r = this.deps.store.get(runId);
-      return !!r && liveAttempt(r, attemptId);
+      return !!r && current(r);
     };
-    const after = stillLive() ? await this.readLimit(call.ai, call.model) : undefined;
-    let current = false;
+    const after = stillLive() ? await this.readLimit(used.ai, used.model!) : undefined;
+    let counted = false;
     // Always written, even for a cancelled or stopped attempt: whether the call ended decides the reservation.
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
@@ -1253,26 +1315,27 @@ export class FlowEngine extends EventEmitter {
         const task = call.lane === undefined ? undefined : s.tasks?.[call.lane];
         (task ?? s).retryBlockedReason = `AI 호출 ${a.no}의 종료를 확인하지 못함`;
       }
-      current = liveAttempt(r, attemptId);
-      if (!current) {
+      counted = current(r);
+      if (!counted) {
         a.outcome = 'stale';
         return;
       }
-      if (call.commitMessage && result.status === 'completed') a.pendingCommit = call.commitMessage;
+      if (call.commitMessage && result.status === 'completed' && !call.side) a.pendingCommit = call.commitMessage;
       else {
         a.outcome = result.status;
         if (result.error) a.error = result.error;
       }
-      if (call.keepThread && result.threadRef) {
-        if (call.lane === undefined) s.threadRef = result.threadRef;
-        else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = result.threadRef;
+      if (call.keepThread && result.threadRef && !call.side) {
+        const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort };
+        if (call.lane === undefined) s.threadRef = kept;
+        else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = kept;
       }
     });
-    if (!current) return STALE;
+    if (!counted) return STALE;
     if (call.writes && !result.terminationConfirmed) {
       return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
     }
-    return { type: 'ok', attemptId, result };
+    return { type: 'ok', attemptId, result, used, index: sent.index };
   }
 
   private recordHandle(runId: string, nodeId: string, attemptId: string, h: AgentHandle): void {
@@ -1425,19 +1488,31 @@ export class FlowEngine extends EventEmitter {
     const order = mainPath(def);
     const at = order.indexOf(fromNodeId);
     if (at < 0) return [`시작 노드가 경로에 없음: ${fromNodeId}`];
-    const problems: string[] = [];
-    for (const id of order.slice(at)) {
-      const node = nodeOf(def, id)!;
-      problems.push(...this.nodeCallProblems(node, policy));
-    }
-    return problems;
+    return this.nodeCallProblems(def, order.slice(at), policy);
   }
 
-  private nodeCallProblems(node: StepNode, policy: FlowPolicy): string[] {
-    if (node.kind === 'approve' || node.kind === 'report') return [];
-    const problems = this.callProblems(`노드 "${node.id}"`, nodeRoles(node)[0] ?? {}, node.kind === 'implement', policy);
-    const each = node.kind === 'implement' ? taskReviewOf(node.implement)?.reviewers[0]?.[0] : undefined;
-    if (each) problems.push(...this.callProblems(`노드 "${node.id}" 작업별 리뷰`, each, false, policy));
+  // Any entry of a list may be called after a fallback, and the conductor (a list without a node) from any step.
+  private nodeCallProblems(def: FlowDefinition, nodeIds: string[], policy: FlowPolicy): string[] {
+    const on = new Set(nodeIds.filter((id) => {
+      const kind = nodeOf(def, id)?.kind;
+      return kind !== 'approve' && kind !== 'report';
+    }));
+    const problems: string[] = [];
+    for (const { nodeId, path, roles, writes } of roleLists(def)) {
+      if (nodeId !== undefined && !on.has(nodeId)) continue;
+      const head = nodeId === undefined ? '지휘자' : `노드 "${nodeId}" ${path}`;
+      if (roles.length === 0) problems.push(`${head}: 담당 목록이 비어 있음`);
+      for (const role of roles) problems.push(...this.callProblems(head, role, writes, policy));
+    }
+    for (const id of on) {
+      const implement = nodeOf(def, id)?.implement;
+      const command = implement?.mode === 'loop' ? implement.loop?.command : undefined;
+      if (command === undefined) continue;
+      const allowed = policy.command(command);
+      if (!allowed || allowed.cwd !== 'worktree' || allowed.needsApprove) {
+        problems.push(`노드 "${id}": 반복의 확인 명령 ${command}를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)`);
+      }
+    }
     return problems;
   }
 
@@ -1481,7 +1556,7 @@ export class FlowEngine extends EventEmitter {
 
   private nodeProblems(run: FlowRun, nodeId: string): string[] {
     const policy = this.deps.policy();
-    return [...this.runPaths(run, policy).problems, ...this.nodeCallProblems(nodeOf(run.definition, nodeId)!, policy)];
+    return [...this.runPaths(run, policy).problems, ...this.nodeCallProblems(run.definition, [nodeId], policy)];
   }
 
   private chatStepOf(run: FlowRun, nodeId: string): StepState {

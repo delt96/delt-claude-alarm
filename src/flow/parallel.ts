@@ -1,8 +1,8 @@
 import { logger } from '../shared/logger.js';
-import { taskReviewOf } from './roles.js';
+import { nodeRoles, taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
-  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, join, leadRole, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, join, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
@@ -121,8 +121,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
   if (kept) return kept;
   let state = taskStates(ctx)[task.id];
   if (state.worktree === undefined || state.headBefore === undefined) {
-    const lead = leadRole(node);
-    const limited = await ctx.checkLimit(lead.ai, lead.model, 'implement');
+    const limited = await ctx.checkLimit(nodeRoles(node), 'implement');
     if (limited) return { type: 'pause', pause: limited };
     let head: string;
     let made: { worktree: string; branch: string };
@@ -150,10 +149,10 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
     const message = `flow: ${task.id} ${task.title}`;
     const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
     const c = await ctx.callAgent({
-      ...leadRole(node), limitKind: 'implement',
+      roles: nodeRoles(node), limitKind: 'implement',
       brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework]), writes: true,
       taskId: task.id, headBefore, cwd: place.worktree, lane: task.id,
-      threadRef: sameThread(ctx.run().steps[node.id], node, task.id), keepThread: true, commitMessage: message, role: 'implement',
+      threadRef: sameThread(ctx.run().steps[node.id], task.id), keepThread: true, commitMessage: message, role: 'implement',
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;

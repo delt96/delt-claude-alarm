@@ -11,7 +11,7 @@ import { resolveDefinition } from '../src/flow/catalog.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { RunStore } from '../src/flow/run-store.js';
-import { commitBase } from '../src/flow/steps.js';
+import { BRIEF_HEAD, EXECUTORS, commitBase } from '../src/flow/steps.js';
 import type { FlowRun } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
 import {
@@ -1180,4 +1180,227 @@ test('commitBase uses the attempt base only in a parallel run', () => {
   assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [done, laned] })), laned), 'b1');
   const old = attempt('a2', { lane: 'T2' });
   assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [done, old] })), old), 'c1');
+});
+
+const CLAUDE_M = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
+const CODEX_M = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
+const busy = (usedPercent: number, resetsAt: number | null = null) => ({ fiveHour: { usedPercent, resetsAt }, updatedAt: 0 });
+
+test('a node with two models falls back to the second when the first is over its limit', async (t) => {
+  const def = linearDef('fallback', [
+    { id: 'draft', kind: 'write', roles: [{ ...CLAUDE_M }, { ...CODEX_M }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' ? busy(85) : null) });
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.calls.map((req) => [req.ai, req.model, req.effort]), [['codex', 'codex-m', 'high']]);
+  assert.equal(run.steps.draft.status, 'done');
+  const [attempt] = run.steps.draft.attempts;
+  assert.deepEqual([attempt.ai, attempt.model, attempt.effort, attempt.roleIndex], ['codex', 'codex-m', 'high', 1]);
+  assert.equal(attempt.limitBefore?.ai, 'codex');
+  assert.equal(attempt.fellBack?.length, 1);
+  const [skipped] = attempt.fellBack!;
+  assert.deepEqual([skipped.ai, skipped.model, skipped.effort], ['claude', 'claude-m', 'low']);
+  assert.match(skipped.reason, /5시간 85% 사용/);
+});
+
+test('every model of a list over its limit waits with the earliest reset', async (t) => {
+  const def = linearDef('all-limited', [
+    { id: 'draft', kind: 'write', roles: [{ ...CLAUDE_M }, { ...CODEX_M }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' ? busy(85, 9_000_000) : busy(90, 5_000_000)) });
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.pauseOf(id, 'limit_wait');
+  assert.equal(run.steps.draft.status, 'limit_wait');
+  assert.deepEqual(run.steps.draft.attempts, []);
+  assert.deepEqual(fx.agent.calls, []);
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'limit_wait');
+  assert.equal(pause.ai, 'claude');
+  assert.equal(pause.reason, 'claude-m low: Claude 5시간 85% 사용 / codex-m high: Codex 5시간 90% 사용');
+  assert.equal(pause.threshold, '5시간 사용 80% 이상이면 차단');
+  assert.equal(pause.resetsAt, 5_000_000);
+});
+
+test('a fallback starts a new conversation with the transcript', async (t) => {
+  let claudeBusy = false;
+  const def = linearDef('talk', [
+    { id: 'chat', kind: 'chat', roles: [{ ...CLAUDE_M }, { ...CODEX_M }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' && claudeBusy ? busy(85) : null) });
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'chat', '첫 메시지');
+  await fx.until(id, (r) => r.chat.length === 2 && r.steps.chat.status === 'awaiting');
+  claudeBusy = true;
+  await fx.engine.chatSend(id, 'chat', '둘째 메시지');
+  const run = await fx.until(id, (r) => r.chat.length === 4 && r.steps.chat.status === 'awaiting');
+  const [first, second] = fx.agent.calls;
+  assert.deepEqual([first.ai, second.ai], ['claude', 'codex']);
+  assert.equal(second.threadRef, undefined);
+  assert.ok(second.brief.startsWith(BRIEF_HEAD.chat));
+  assert.match(second.brief, /# 지금까지의 대화\n## 사용자\n첫 메시지\n\n## AI\nchat answer 0/);
+  assert.match(second.brief, /# 사용자 메시지\n둘째 메시지$/);
+  assert.deepEqual(run.steps.chat.threadRef, { ai: 'codex', id: 'thread-1', model: 'codex-m', effort: 'high' });
+});
+
+test('a fallback thread goes on while the fallback runs and ends when the first model is back', async (t) => {
+  let firstBusy = false;
+  const CLAUDE_S = { ai: 'claude', model: 'claude-s', effort: 'low' } as const;
+  const def = linearDef('talk-same-ai', [
+    { id: 'chat', kind: 'chat', roles: [{ ...CLAUDE_M }, { ...CLAUDE_S }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, {
+    defs: [def], combos: [...COMBOS, CLAUDE_S],
+    limitsFor: (_ai, model) => (model === 'claude-m' && firstBusy ? busy(85) : null),
+  });
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'chat');
+  const send = async (text: string, turn: number) => {
+    await fx.engine.chatSend(id, 'chat', text);
+    return fx.until(id, (r) => r.chat.length === turn * 2 && r.steps.chat.status === 'awaiting');
+  };
+  await send('첫 메시지', 1);
+  firstBusy = true;
+  await send('둘째 메시지', 2);
+  await send('셋째 메시지', 3);
+  firstBusy = false;
+  const run = await send('넷째 메시지', 4);
+
+  const calls = fx.agent.calls;
+  assert.deepEqual(calls.map((req) => req.model), ['claude-m', 'claude-s', 'claude-s', 'claude-m']);
+  assert.equal(calls[1].threadRef, undefined);
+  assert.match(calls[1].brief, /# 지금까지의 대화/);
+  assert.equal(calls[2].threadRef?.id, 'thread-1');
+  assert.equal(calls[2].brief, '셋째 메시지');
+  assert.equal(calls[3].threadRef, undefined);
+  assert.match(calls[3].brief, /# 지금까지의 대화[\s\S]*셋째 메시지\n\n## AI\nchat answer 2/);
+  assert.deepEqual(run.steps.chat.attempts.map((a) => [a.roleIndex, a.fellBack?.length ?? 0]), [[0, 0], [1, 1], [1, 1], [0, 0]]);
+});
+
+test('a combo outside the allowed list anywhere in the definition refuses the start', async (t) => {
+  const outside = { ai: 'claude', model: 'claude-x', effort: 'low' } as const;
+  const tiers = {
+    order: ['상', '하'], rest: '하',
+    rules: [{ tier: '상', when: [[{ kind: 'files' as const, op: 'gte' as const, value: 3 }]] }],
+    roles: { 상: [{ ...CODEX_M }, { ...outside }], 하: [{ ...CODEX_M }] },
+  };
+  const def = linearDef('tiered', [
+    { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'sequential', tiers } },
+    { id: 'report', kind: 'report' },
+  ]);
+  let codexBusy = true;
+  const fx = setup(t, { defs: [def], combos: [...COMBOS, outside], limitsFor: (ai) => (ai === 'codex' && codexBusy ? busy(90) : null) });
+  const resolved = fx.catalog.resolve(def.id);
+  assert.ok(resolved.ok);
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'implement'), []);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'limit_wait');
+
+  fx.setPolicy({ combos: COMBOS.map((c) => ({ ...c })) });
+  const problems = fx.engine.preflight(resolved.def, 'implement');
+  assert.deepEqual(problems, ['노드 "implement" implement.tiers.roles.상(claude): 허용 목록에 없는 조합 (claude, claude-x, low)']);
+  await rejectsWith(fx.start({ defId: def.id }), 'bad_request', /implement\.tiers\.roles\.상/);
+
+  codexBusy = false;
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.permission === true, JSON.stringify(pause));
+  assert.match(pause.error, /implement\.tiers\.roles\.상/);
+  assert.deepEqual(fx.agent.calls, []);
+});
+
+test('an old run file whose nodes carry ai, model and effort still runs', async (t) => {
+  const legacy = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  const comboOf = (ai: string) => COMBOS.find((c) => c.ai === ai)!;
+  for (const node of legacy.nodes) {
+    if (node.ai) Object.assign(node, { model: comboOf(node.ai).model, effort: comboOf(node.ai).effort });
+    const each = node.implement?.reviewEach;
+    if (each) Object.assign(each, { model: comboOf(each.ai).model, effort: comboOf(each.ai).effort });
+  }
+  const root = seededRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  seedRun(path.join(root, 'runs'), {
+    id: 'old', rev: 0, defId: 'sdd', defName: legacy.name, definition: legacy, instruction: '할 일', repoId: 'repo',
+    repoKey: repoKeyOf(path.join(root, 'repo')), docDirId: 'docs', worktree: path.join(root, 'wt'), baseCommit: 'base0',
+    status: 'running', current: 'chat', steps: Object.fromEntries(legacy.nodes.map((n) => [n.id, emptyStep(n.id)])),
+    artifacts: [], chat: [], decisions: [], pauseSeq: 0, createdAt: 1, updatedAt: 1,
+  });
+  fs.mkdirSync(path.join(root, 'wt'));
+  const fx = setup(t, { root });
+  await fx.engine.recover();
+  assert.equal(fx.get('old').steps.chat.pause?.kind, 'recovery');
+  await fx.engine.resolve('old', 'chat', 'retry');
+  await fx.confirmChat('old');
+  await fx.approve('old');
+  const run = await fx.until('old', (r) => r.status === 'done');
+  const implement = run.definition.nodes.find((n) => n.id === 'implement')!;
+  assert.deepEqual([implement.roles, implement.ai, implement.implement?.reviewEach?.ai], [undefined, 'codex', 'codex']);
+
+  const fresh = setup(t);
+  const { id } = await fresh.start({ defId: 'sdd' });
+  await fresh.confirmChat(id);
+  await fresh.approve(id);
+  await fresh.until(id, (r) => r.status === 'done');
+  const callsOf = (agent: FakeAgent) => agent.calls.map((req) => [roleOf(req), req.ai, req.model, req.effort, req.writes]);
+  assert.deepEqual(callsOf(fx.agent), callsOf(fresh.agent));
+});
+
+test('a side call does not replace the open attempt of its lane', async (t) => {
+  const def = linearDef('side-call', [{ id: 'draft', kind: 'write', roles: [{ ...CLAUDE_M }] }, { id: 'report', kind: 'report' }]);
+  const fx = setup(t, { defs: [def] });
+  const original = EXECUTORS.write;
+  t.after(() => { EXECUTORS.write = original; });
+  const held = deferred<Partial<AgentResult>>();
+  const open: Record<'afterSide' | 'duringSlot', string[] | undefined> = { afterSide: undefined, duringSlot: undefined };
+  fx.agent.script = (req) => {
+    if (req.brief === 'slot') open.duringSlot = fx.store.list()[0].steps.draft.currentAttemptIds;
+    return req.brief === 'main' ? held.promise : undefined;
+  };
+  EXECUTORS.write = async (ctx) => {
+    const roles = [{ ...CLAUDE_M }];
+    const main = ctx.callAgent({ roles, limitKind: 'write', brief: 'main', writes: false, keepThread: false, role: 'implement' });
+    await fx.waitFor(() => fx.agent.calls.length === 1);
+    const mainId = ctx.run().steps.draft.attempts[0].id;
+    const side = await ctx.callAgent({
+      roles, limitKind: 'review', brief: 'side', writes: false, side: { parent: mainId }, keepThread: true, commitMessage: 'never kept', role: 'helper',
+    });
+    open.afterSide = ctx.run().steps.draft.currentAttemptIds;
+    const slot = await ctx.callAgent({ roles, limitKind: 'review', brief: 'slot', writes: false, slot: 'r1', keepThread: false, role: 'review' });
+    held.resolve({});
+    const results = [side, slot, await main];
+    return results.every((c) => c.type === 'ok') ? { type: 'done' } : { type: 'fail', error: results.map((c) => c.type).join(',') };
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [main, side, slot] = run.steps.draft.attempts;
+  assert.deepEqual(open.afterSide, [main.id]);
+  assert.deepEqual(open.duringSlot, [main.id, slot.id]);
+  assert.deepEqual([main.outcome, main.side], ['completed', undefined]);
+  assert.deepEqual([side.side, side.parent, side.outcome, side.pendingCommit], [true, main.id, 'completed', undefined]);
+  assert.deepEqual([slot.slot, slot.outcome], ['r1', 'completed']);
+  assert.equal(run.steps.draft.threadRef, undefined);
+});
+
+test('a loop check command must be an allowed worktree command without a person check', async (t) => {
+  const def = linearDef('looped', [
+    { id: 'loop', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'loop', loop: { goal: { text: '목표' }, command: 'check' } } },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  const resolved = fx.catalog.resolve(def.id);
+  assert.ok(resolved.ok, resolved.ok ? '' : resolved.reasons.join(' '));
+  const refusal = '노드 "loop": 반복의 확인 명령 check를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)';
+  const command = (over: Record<string, unknown>) => ({ commands: [{ id: 'check', label: '검사', run: ['node', '-v'], cwd: 'worktree', needsApprove: false, ...over }] });
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), [refusal]);
+  fx.setPolicy(command({ cwd: 'repo' }));
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), [refusal]);
+  fx.setPolicy(command({ needsApprove: true }));
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), [refusal]);
+  fx.setPolicy(command({}));
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), []);
 });

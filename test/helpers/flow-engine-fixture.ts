@@ -35,9 +35,18 @@ export const PLAN_TEXT = [
   '완료 조건: 둘째 작업이 끝남',
 ].join('\n');
 
-export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review';
+export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review' | 'conductor' | 'helper' | 'judge' | 'loop';
+
+// Each key is read once the task that adds it to BRIEF_HEAD lands; until then the lookup finds nothing.
+const SIDE_ROLES = ['conductor', 'helper', 'judge', 'loop'] as const;
 
 export function roleOf(req: AgentRequest): Role {
+  const heads: Partial<Record<Role, string>> = BRIEF_HEAD;
+  const side = SIDE_ROLES.find((role) => {
+    const head = heads[role];
+    return head !== undefined && req.brief.startsWith(head);
+  });
+  if (side) return side;
   if (req.outputSchema !== undefined) return 'review';
   if (req.brief.startsWith(BRIEF_HEAD.fix)) return 'fix';
   if (req.writes) return 'implement';
@@ -282,6 +291,7 @@ export type SetupOptions = {
   realCreate?: boolean;
   realRepositoryKey?: boolean;
   clock?: { value: number };
+  limitsFor?: (ai: Ai, model: string) => AgentLimits | null;
 };
 
 // Engines that share a root (a restarted hub) are stopped before the owner removes the folder.
@@ -331,7 +341,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     limits: async (ai, model): Promise<LimitSnapshot> => {
       limitCalls.push([ai, model]);
       if (limitGate.current) await limitGate.current;
-      return { ai, model, readAt: now(), limits: limitValues[ai] ?? null };
+      return { ai, model, readAt: now(), limits: opts.limitsFor ? opts.limitsFor(ai, model) : limitValues[ai] ?? null };
     },
     termination: {
       confirmEnded: async (h, d) => { confirmCalls.push(h); return termination.confirmEnded(h, d); },
