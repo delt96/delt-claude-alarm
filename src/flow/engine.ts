@@ -1668,7 +1668,7 @@ export class FlowEngine extends EventEmitter {
         if (!real) throw new Error(`산출물을 문서 폴더 안에서 찾을 수 없음: ${record.id}`);
         return fs.readFileSync(real, 'utf8');
       },
-      runFile: (name) => path.join(this.deps.runDir, `${runId}-${name}`),
+      runFile: (name) => path.join(this.deps.runDir, runId, name),
       command: (id) => this.deps.policy().command(id),
       runCommand: (cmd, vars) => {
         // Not an attempt id, so inspect() and the open-attempt checks never read it as a live call.

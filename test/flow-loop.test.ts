@@ -62,7 +62,7 @@ async function startChatLoop(fx: Fixture, def: FlowDefinition): Promise<string> 
   return id;
 }
 
-const progressFile = (fx: Fixture, runId: string) => path.join(fx.runDir, runId + '-loop-loop.md');
+const progressFile = (fx: Fixture, runId: string) => path.join(fx.runDir, runId, 'loop-loop.md');
 const progressOf = (fx: Fixture, runId: string) => fs.readFileSync(progressFile(fx, runId), 'utf8');
 const roundHeads = (text: string) => text.match(/^## 바퀴 \d+$/gm) ?? [];
 
@@ -110,7 +110,8 @@ test('a loop runs rounds until the command and the judge both pass', async (t) =
     assert.equal(req.threadRef, undefined);
     assert.equal(req.writes, true);
     assert.equal(req.cwd, run.worktree);
-    assert.ok(req.readDirs.includes(fx.runDir), JSON.stringify(req.readDirs));
+    assert.ok(req.readDirs.includes(path.join(fx.runDir, id)), JSON.stringify(req.readDirs));
+    assert.ok(!req.readDirs.includes(fx.runDir), JSON.stringify(req.readDirs));
   }
   assert.match(rounds[0].brief, /# 진행 기록\n\(첫 바퀴\)\n\n# 작업 지시\n할 일/);
   assert.doesNotMatch(rounds[0].brief, /# 남은 것/);
@@ -123,7 +124,7 @@ test('a loop runs rounds until the command and the judge both pass', async (t) =
   ]);
   for (const req of judgeCalls) {
     assert.deepEqual(req.outputSchema, JUDGE_SCHEMA);
-    assert.ok(req.readDirs.includes(fx.runDir));
+    assert.ok(req.readDirs.includes(path.join(fx.runDir, id)));
     assert.match(req.brief, /# 성공 목표\n# 설계\n대화 요약/);
     assert.match(req.brief, /# 확인 명령 결과\n완료 파일 확인: 통과/);
     assert.match(req.brief, /# 변경 요약/);
@@ -464,6 +465,30 @@ test('recovering the last allowed round finishes it instead of pausing at loop_m
   assert.equal(run.steps.loop.attempts[0].outcome, 'completed');
 });
 
+test('each loop run reads only its own run folder', async (t) => {
+  const def = textLoopDef('loop-own-folder');
+  const fx = loopFixture(t, [def]);
+  fx.agent.script = (req, role) => {
+    if (role === 'loop') writeDone(req);
+  };
+  const ids: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const { id } = await fx.start({ defId: def.id });
+    await fx.until(id, (r) => r.status === 'done');
+    ids.push(id);
+  }
+  for (const [mine, other] of [ids, [...ids].reverse()]) {
+    const calls = fx.agent.calls.filter((req) => ['loop', 'judge'].includes(roleOf(req)) && req.cwd === fx.get(mine).worktree);
+    assert.equal(calls.length, 2, mine);
+    for (const req of calls) {
+      assert.ok(req.readDirs.includes(path.join(fx.runDir, mine)), JSON.stringify(req.readDirs));
+      assert.ok(!req.readDirs.includes(path.join(fx.runDir, other)), JSON.stringify(req.readDirs));
+      assert.ok(!req.readDirs.includes(fx.runDir), JSON.stringify(req.readDirs));
+    }
+    assert.match(progressOf(fx, mine), /^## 바퀴 1\n/);
+  }
+});
+
 test('a restart between a round outcome and its progress entry writes the entry once', async (t) => {
   const fx = loopFixture(t, [SEED_DEF]);
   const finished: LoopState = {
@@ -472,7 +497,7 @@ test('a restart between a round outcome and its progress entry writes the entry 
   };
   seedLoop(fx, SEED_DEF, 'seed-a', structuredClone(finished), [builtAttempt()]);
   seedLoop(fx, SEED_DEF, 'seed-b', structuredClone(finished), [builtAttempt()]);
-  fs.mkdirSync(fx.runDir, { recursive: true });
+  fs.mkdirSync(path.dirname(progressFile(fx, 'seed-a')), { recursive: true });
   fs.writeFileSync(progressFile(fx, 'seed-a'), '## 바퀴 1\n- 커밋: c9\n- 확인 명령: 통과\n- 판정: 달성\n- 남은 것: 없음\n');
   const restarted = await restartAndRetry(fx, ['seed-a', 'seed-b']);
   assert.deepEqual(restarted.agent.calls, []);
