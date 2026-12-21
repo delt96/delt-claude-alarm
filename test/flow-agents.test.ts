@@ -324,6 +324,21 @@ test('the wrapped agy spawn reports the process as a handle, and denied tools co
   assert.equal(r.terminationConfirmed, true);
 });
 
+test('a writing Gemini call that reports denied tools ends as failed; a reading call stays completed', async () => {
+  const denied = [{ tool: 'mcp_claude-alarm_status', detail: 'denied by settings' }, { tool: null, detail: 'unknown' }];
+  const gemini = fakeGemini(async () => geminiResult({ deniedTools: denied }));
+  const runner = makeAgentRunner({ runGemini: gemini.fn });
+  const wrote = await runner(request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high', writes: true })[0]);
+  assert.equal(wrote.status, 'failed');
+  assert.equal(wrote.error, '거부된 도구를 쓰려 함: mcp_claude-alarm_status, ?');
+  assert.deepEqual(wrote.denied, denied);
+  assert.deepEqual(wrote.threadRef, { ai: 'gemini', id: 'conv-1' });
+  const read = await runner(request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high' })[0]);
+  assert.equal(read.status, 'completed');
+  assert.equal(read.error, null);
+  assert.deepEqual(read.denied, denied);
+});
+
 test('a non-writing Claude call runs in the worktree with the brief on stdin and only the read tools', async () => {
   const { claude, runner } = claudeRunner('ok');
   const schema = { type: 'object', properties: { verdict: { type: 'string' } } };

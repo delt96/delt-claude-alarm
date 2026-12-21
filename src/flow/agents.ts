@@ -367,11 +367,13 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
       },
     });
     await Promise.all(reports);
+    // agy finishes a write call whose refused tool it worked around, so the work may be missing what that tool would have done.
+    const refused = req.writes && r.deniedTools.length > 0;
     return {
-      status: r.status,
+      status: refused ? 'failed' : r.status,
       text: r.finalText,
       structured: r.result,
-      error: r.error,
+      error: refused ? `거부된 도구를 쓰려 함: ${[...new Set(r.deniedTools.map((d) => d.tool ?? '?'))].join(', ')}` : r.error,
       threadRef: r.conversationId ? { ai: 'gemini', id: r.conversationId } : null,
       durationMs: Date.now() - started,
       terminationConfirmed: await allEnded(handles, d),
