@@ -1,8 +1,9 @@
 import { logger } from '../shared/logger.js';
-import { nodeRoles, taskReviewOf } from './roles.js';
+import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
-  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, join, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, implementRoles, join, messageOf, notCompleted, reviewTask, sameThread, short,
+  taskSection, taskTier,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
@@ -115,13 +116,15 @@ async function keepOldBranch(ctx: StepContext, task: PlanTask): Promise<StepOutc
   }) ? null : STALE;
 }
 
-async function runTask(ctx: StepContext, task: PlanTask, context: string): Promise<StepOutcome | null> {
+async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, context: string): Promise<StepOutcome | null> {
   const node = ctx.node;
+  const tier = await taskTier(ctx, tasks, task);
+  const roles = implementRoles(node, tier);
   const kept = await keepOldBranch(ctx, task);
   if (kept) return kept;
   let state = taskStates(ctx)[task.id];
   if (state.worktree === undefined || state.headBefore === undefined) {
-    const limited = await ctx.checkLimit(nodeRoles(node), 'implement');
+    const limited = await ctx.checkLimit(roles, 'implement');
     if (limited) return { type: 'pause', pause: limited };
     let head: string;
     let made: { worktree: string; branch: string };
@@ -149,7 +152,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
     const message = `flow: ${task.id} ${task.title}`;
     const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
     const c = await ctx.callAgent({
-      roles: nodeRoles(node), limitKind: 'implement',
+      roles, limitKind: 'implement', tier: tier ?? undefined,
       brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework]), writes: true,
       taskId: task.id, headBefore, cwd: place.worktree, lane: task.id,
       threadRef: sameThread(ctx.run().steps[node.id], task.id), keepThread: true, commitMessage: message, role: 'implement',
@@ -388,7 +391,7 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       t.status = t.stage === 'review' ? 'reviewing' : 'running';
       delete t.pause;
     })) return false;
-    const work = runTask(ctx, task, context)
+    const work = runTask(ctx, tasks, task, context)
       .catch((err: unknown) => fail(messageOf(err)))
       .then((result) => {
         running.delete(task.id);

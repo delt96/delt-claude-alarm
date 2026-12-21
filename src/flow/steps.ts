@@ -5,8 +5,9 @@ import { runParallel } from './parallel.js';
 import { nodeRoles, taskReviewOf } from './roles.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
+import { markFormatLine, markWords, taskFacts, tierFor } from './tiers.js';
 import type {
-  ArtifactRecord, Assignee, Attempt, AttemptRole, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, StepKind, StepNode, StepState,
+  ArtifactRecord, Assignee, Attempt, AttemptRole, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, RoleList, StepKind, StepNode, StepState,
   TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
@@ -291,7 +292,17 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
   const run = ctx.run();
   const node = ctx.node;
   const plan = node.write?.plan === true;
-  const brief = join([BRIEF_HEAD.write, inputText(ctx, run, false), plan ? `# 계획 형식\n${PLAN_TASK_FORMAT}` : '']);
+  let format = '';
+  if (plan) {
+    const path = mainPath(run.definition);
+    const nodes = new Map(run.definition.nodes.map((n) => [n.id, n]));
+    const words = [...new Set(path.slice(path.indexOf(node.id) + 1).flatMap((id) => {
+      const later = nodes.get(id);
+      return later?.kind === 'implement' ? markWords(later.implement) : [];
+    }))];
+    format = ['# 계획 형식', ...(words.length ? [markFormatLine(words)] : []), PLAN_TASK_FORMAT].join('\n');
+  }
+  const brief = join([BRIEF_HEAD.write, inputText(ctx, run, false), format]);
   const c = await ctx.callAgent({
     roles: nodeRoles(node), limitKind: 'write', brief, writes: false,
     threadRef: sameThread(run.steps[node.id]), keepThread: true,
@@ -316,6 +327,29 @@ async function approveStep(ctx: StepContext): Promise<StepOutcome> {
     type: 'pause',
     pause: { kind: 'approve', artifactId: artifact.id, artifactVersion: artifact.version, ...(artifact.tasks && { tasks: artifact.tasks }) },
   };
+}
+
+export async function taskTier(ctx: StepContext, tasks: PlanTask[], task: PlanTask): Promise<string | null> {
+  const { node } = ctx;
+  const setup = node.implement?.tiers;
+  if (!setup) return null;
+  const saved = ctx.run().steps[node.id].taskTiers?.[task.id];
+  if (saved) return saved.tier;
+
+  const tier = tierFor(setup, taskFacts(tasks, task));
+  ctx.progress((s) => { (s.taskTiers ??= {})[task.id] = { tier, by: 'rule' }; });
+  return tier;
+}
+
+export function implementRoles(node: StepNode, tier: string | null): RoleList {
+  const roles = node.implement?.tiers?.roles;
+  if (tier !== null && roles && Object.hasOwn(roles, tier)) return roles[tier];
+  return nodeRoles(node);
+}
+
+export function wholeFixRoles(node: StepNode): RoleList {
+  const setup = node.implement?.tiers;
+  return node.implement?.fixAll ?? implementRoles(node, setup?.order.at(-1) ?? null);
 }
 
 // The implementation attempt of this pass; a reworked step starts a new pass, so a task id reused by a new plan is not mistaken for done work.
@@ -360,7 +394,7 @@ export async function fixCall(
 ): Promise<StepOutcome | null> {
   const node = ctx.node;
   const c = await ctx.callAgent({
-    roles: nodeRoles(node), limitKind: 'implement', brief, writes: true,
+    roles: taskId === undefined ? wholeFixRoles(node) : nodeRoles(node), limitKind: 'implement', brief, writes: true,
     ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
     threadRef: sameThread(ctx.run().steps[node.id], place.lane), keepThread: true, commitMessage: message, role: 'fix',
   });
@@ -418,8 +452,9 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
   }
 }
 
-async function runTask(ctx: StepContext, task: PlanTask, context: string, leftover: string): Promise<StepOutcome | null> {
+async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, context: string, leftover: string): Promise<StepOutcome | null> {
   const node = ctx.node;
+  const tier = await taskTier(ctx, tasks, task);
   const attempts = implementationAttempts(ctx.run().steps[node.id], task.id);
   let headBefore = attempts[0]?.checkpoint.headBefore;
   if (headBefore === undefined) {
@@ -432,7 +467,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string, leftov
   if (!attempts.some((a) => a.outcome === 'completed')) {
     const message = `flow: ${task.id} ${task.title}`;
     const c = await ctx.callAgent({
-      roles: nodeRoles(node), limitKind: 'implement',
+      roles: implementRoles(node, tier), limitKind: 'implement', tier: tier ?? undefined,
       brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task)]), writes: true,
       taskId: task.id, headBefore, keepThread: true, commitMessage: message, role: 'implement',
     });
@@ -552,7 +587,7 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   } else {
     for (const task of tasks) {
       if (ctx.run().steps[node.id].tasksDone.includes(task.id)) continue;
-      const out = await runTask(ctx, task, context, leftover);
+      const out = await runTask(ctx, tasks, task, context, leftover);
       if (out) return out;
     }
   }

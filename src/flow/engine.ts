@@ -911,6 +911,7 @@ export class FlowEngine extends EventEmitter {
       if (id !== target && nodeOf(r.definition, id)?.kind === 'implement') {
         s.tasksDone = [];
         delete s.tasks;
+        delete s.taskTiers;
       }
     }
     for (const a of r.artifacts) if (a.kind !== 'prior' && range.has(a.nodeId)) a.active = false;

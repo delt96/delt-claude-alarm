@@ -12,7 +12,9 @@ import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, EXECUTORS, commitBase } from '../src/flow/steps.js';
-import type { FlowRun } from '../src/flow/types.js';
+import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
+import { markFormatLine } from '../src/flow/tiers.js';
+import type { FlowRun, RoleList, TierSetup } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
 import {
   ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup,
@@ -21,6 +23,15 @@ import {
 const FAIL = (error: string, over: Partial<AgentResult> = {}): Partial<AgentResult> => ({ status: 'failed', text: null, error, ...over });
 const REJECT = { structured: { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '이 부분을 고쳐라', file: null }] } };
 const BUSY_CODEX = { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 };
+
+const FILE_TIERS: TierSetup = {
+  order: ['하', '상'],
+  rules: [{ tier: '상', when: [[{ kind: 'files', op: 'gte', value: 2 }]] }],
+  rest: '하',
+  roles: { 상: [{ ai: 'codex' }], 하: [{ ai: 'claude' }] },
+};
+const TWO_FILE_PLAN = '### T1: 첫 작업\n완료 조건: 첫 작업이 끝남\n파일: a.txt, b.txt';
+const ONE_FILE_REPLAN = '### T1: 첫 작업\n완료 조건: 첫 작업이 끝남\n파일: a.txt';
 
 function resolvedDef(defId: string) {
   const result = resolveDefinition(PRESETS.find((p) => p.id === defId)!, new FlowPolicy({ combos: COMBOS.map((c) => ({ ...c })) }));
@@ -832,6 +843,98 @@ test('(p) per-task review counts are per task: task 2 still has two reworks afte
   const run = await fx.until(id, (r) => r.status === 'done');
   assert.deepEqual(run.steps.implement.taskRework, { T1: { count: 2, extra: 0 }, T2: { count: 2, extra: 0 } });
   assert.equal(fx.agent.roles().filter((r) => r === 'fix').length, 4);
+});
+
+test('each task runs with the list of its tier', async (t) => {
+  const def = linearDef('tiered', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'implement', kind: 'implement', ai: 'gemini', implement: { mode: 'sequential', tiers: FILE_TIERS } },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (_req, role) => role === 'plan'
+    ? { text: `${TWO_FILE_PLAN}\n### T2: 둘째 작업\n완료 조건: 둘째 작업이 끝남\n파일: c.txt` }
+    : undefined;
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const calls = fx.agent.calls.filter((req) => roleOf(req) === 'implement');
+  assert.deepEqual(calls.map((req) => [/^# 작업 (T\d+):/m.exec(req.brief)?.[1], req.model]), [
+    ['T1', 'codex-m'], ['T2', 'claude-m'],
+  ]);
+  const step = run.steps.implement;
+  assert.deepEqual(step.taskTiers, { T1: { tier: '상', by: 'rule' }, T2: { tier: '하', by: 'rule' } });
+  assert.deepEqual(step.attempts.map((a) => [a.taskId, a.tier]), [['T1', '상'], ['T2', '하']]);
+});
+
+test('a whole fix after a final review rejection uses fixAll, else the top tier', async (t) => {
+  const cases: Array<{ tiers: TierSetup; fixAll?: RoleList; model: string }> = [
+    { tiers: FILE_TIERS, fixAll: [{ ai: 'claude' }], model: 'claude-m' },
+    { tiers: FILE_TIERS, model: 'codex-m' },
+    {
+      tiers: { order: ['하', 'constructor'], rules: [], rest: '하', roles: { 하: FILE_TIERS.roles.하 } },
+      model: 'gemini-4-neon-low',
+    },
+  ];
+  for (const { tiers, fixAll, model } of cases) {
+    const def = linearDef('tiered-fix', [
+      { id: 'implement', kind: 'implement', ai: 'gemini', implement: { mode: 'sequential', tiers, fixAll } },
+      { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'implement' } },
+    ], [['review', 'implement']]);
+    const fx = setup(t, { defs: [def] });
+    let rejected = false;
+    fx.agent.script = (_req, role) => {
+      if (role === 'review' && !rejected) {
+        rejected = true;
+        return REJECT;
+      }
+      return undefined;
+    };
+    const { id } = await fx.start({ defId: def.id });
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(fx.agent.roles(), ['implement', 'review', 'fix', 'review']);
+    const fix = fx.agent.calls.find((req) => roleOf(req) === 'fix');
+    assert.equal(fix?.model, model);
+    const attempt = run.steps.implement.attempts.find((a) => a.role === 'fix');
+    assert.ok(attempt);
+    assert.equal(attempt.taskId, undefined);
+  }
+});
+
+test('the plan brief asks for 표시 lines when a later implementation uses marks', async (t) => {
+  const markedTiers: TierSetup = { ...FILE_TIERS, rules: [{ tier: '상', when: [[{ kind: 'mark', word: '화면' }]] }] };
+  const markLine = markFormatLine(['화면']);
+  for (const tiers of [FILE_TIERS, markedTiers]) {
+    const def = linearDef('marked-plan', [
+      { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+      { id: 'implement', kind: 'implement', ai: 'codex', implement: { mode: 'sequential', tiers } },
+    ], [['approve', 'plan']]);
+    const fx = setup(t, { defs: [def] });
+    const { id } = await fx.start({ defId: def.id });
+    await fx.pauseOf(id, 'approve');
+    const brief = fx.agent.calls[0].brief;
+    const format = tiers === markedTiers ? `${markLine}\n${PLAN_TASK_FORMAT}` : PLAN_TASK_FORMAT;
+    assert.equal(brief.slice(brief.indexOf('# 계획 형식')), `# 계획 형식\n${format}`);
+  }
+});
+
+test('a plan redone after a rejection picks the tiers again', async (t) => {
+  const def = linearDef('redo-tiered', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'implement', kind: 'implement', ai: 'gemini', implement: { mode: 'sequential', tiers: FILE_TIERS } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']]);
+  const fx = setup(t, { defs: [def] });
+  let plans = 0;
+  fx.agent.script = (_req, role) => role === 'plan' ? { text: plans++ === 0 ? TWO_FILE_PLAN : ONE_FILE_REPLAN } : undefined;
+
+  const { id } = await fx.start({ defId: def.id });
+  const first = await fx.pauseOf(id, 'approve');
+  const visit = fx.pause(id).visit;
+  await fx.engine.decide(id, { nodeId: 'approve', visit, action: 'reject', comment: '파일 하나만 고치기' });
+  const redone = await fx.until(id, (r) => (r.steps.approve.pause?.visit ?? 0) > visit);
+  assert.equal(redone.steps.implement.taskTiers?.T1?.tier, '하');
+  assert.equal(first.steps.implement.taskTiers?.T1?.tier, '상');
+  assert.deepEqual(redone.steps.implement.attempts.map((a) => a.tier), ['상', '하']);
 });
 
 test('(p) a retry after task 2 failed sends only task 2 and keeps the task 1 commit', async (t) => {

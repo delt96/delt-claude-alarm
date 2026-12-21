@@ -651,6 +651,39 @@ test('skip and release are refused on a task pause', async (t) => {
 
 const BUSY_CODEX = { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 };
 
+test('parallel tasks check the limit of their own tier list before making a worktree', async (t) => {
+  const { fx, id } = await startParallel(t, [
+    { id: 'T1', deps: '없음', files: 'a.txt, b.txt' },
+    { id: 'T2', deps: '없음', files: 'c.txt' },
+  ], {
+    node: { ai: 'gemini' },
+    implement: {
+      tiers: {
+        order: ['하', '상'],
+        rules: [{ tier: '상', when: [[{ kind: 'files', op: 'gte', value: 2 }]] }],
+        rest: '하',
+        roles: { 상: [{ ai: 'codex' }], 하: [{ ai: 'claude' }] },
+      },
+    },
+    before: (fx) => { fx.limitValues.codex = BUSY_CODEX; },
+  });
+  const waiting = await fx.until(id, (r) => ['limit_wait', 'done'].includes(r.steps.implement.status));
+  const { T1, T2 } = waiting.steps.implement.tasks!;
+  assert.equal(T1.status, 'limit_wait');
+  assert.ok(T1.pause?.kind === 'limit_wait' && T1.pause.ai === 'codex');
+  assert.equal(T1.worktree, undefined);
+  assert.equal(T2.status, 'merged');
+  assert.deepEqual(fx.wt.taskCreated.map((c) => c.taskId), ['T2']);
+  const calls = () => fx.agent.calls.filter((c) => roleOf(c) === 'implement').map((c) => [taskOf(c), c.model]);
+  assert.deepEqual(calls(), [['T2', 'claude-m']]);
+
+  fx.limitValues.codex = null;
+  await fx.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit: T1.pause.visit });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(calls(), [['T2', 'claude-m'], ['T1', 'codex-m']]);
+  assert.deepEqual(done.steps.implement.attempts.map((a) => [a.taskId, a.tier]), [['T2', '하'], ['T1', '상']]);
+});
+
 test('a limit hit in one task review pauses that task while the others go on', async (t) => {
   const t2Reviewing = deferred();
   const t2Review = deferred();
