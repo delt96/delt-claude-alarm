@@ -217,6 +217,7 @@
   table { width: 100%; border-collapse: collapse; }
   th, td { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th { font-weight: 500; color: var(--text-dim); }
+  .task-table td:nth-child(2) { white-space: normal; }
   tbody tr { cursor: pointer; }
   tbody tr:hover { background: var(--surface); }
   tbody tr.sel { background: var(--surface-2); }
@@ -315,8 +316,13 @@
   const RUN_STATUS = { running: '진행', awaiting: '대기', done: '완료', failed: '실패', cancelled: '취소됨', aborted: '중단됨' };
   const ACTION_NAMES = {
     approve: '승인', reject: '반려', proceed: '진행', extra_rework: '한 번 더', continue: '계속', release: '해제',
-    confirm: '대화 확정', abort: '중단', review_reject: '리뷰 반려',
+    confirm: '대화 확정', abort: '중단', review_reject: '리뷰 반려', rework_task: 'AI 재작업',
   };
+  const TASK_STATUS = {
+    queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침',
+    awaiting: '확인 대기', failed: '실패', limit_wait: '한도 대기',
+  };
+  const TASK_WAITING = ['awaiting', 'failed', 'limit_wait'];
   const CLAUDE_STALE_MS = 10 * 60_000;
   const LIMIT_WINDOWS = [['fiveHour', '5시간'], ['sevenDay', '주간']];
 
@@ -542,10 +548,11 @@
   // The engine creates every attempt as 'running'; only a running attempt that is no longer the step's current one
   // (left over from a hub restart) is a call whose end nobody is watching.
   function openAttempts(step) {
+    const current = (step && step.currentAttemptIds) || (step && step.currentAttemptId ? [step.currentAttemptId] : []);
     return ((step && step.attempts) || []).flatMap((a) => {
       const base = { no: a.no, handles: (a.handles || []).map(describeHandle), error: a.error || '' };
       if (a.termination === 'unconfirmed') return [{ ...base, kind: 'unconfirmed', warn: true }];
-      if (a.termination === 'running' && a.id !== step.currentAttemptId) return [{ ...base, kind: 'leftover', warn: true }];
+      if (a.termination === 'running' && !current.includes(a.id)) return [{ ...base, kind: 'leftover', warn: true }];
       if (a.termination === 'abandoned') return [{ ...base, kind: 'abandoned', warn: false }];
       return [];
     });
@@ -583,10 +590,81 @@
     });
   }
 
+  function taskList(step) {
+    return Object.values((step && step.tasks) || {}).filter((t) => t && typeof t === 'object');
+  }
+
   function stepStatusText(step) {
     if (!step) return '';
     if (step.pause) return PAUSE_STATUS[step.pause.kind] || STEP_STATUS[step.status] || step.status;
-    return STEP_STATUS[step.status] || step.status;
+    const waiting = step.status === 'running' ? taskList(step).filter((t) => TASK_WAITING.includes(t.status)).length : 0;
+    return (STEP_STATUS[step.status] || step.status) + (waiting ? ' · 확인 필요 ' + waiting : '');
+  }
+
+  // A task pause stops only that task, so the step stays 'running'; the diagram still marks it as needing a person.
+  function graphStatus(step) {
+    if (!step) return 'pending';
+    if (step.pause) return step.pause.kind === 'limit_wait' ? 'limit_wait' : step.pause.kind === 'failure' ? 'failed' : step.pause.kind === 'recovery' ? 'aborted' : 'awaiting';
+    if (step.status === 'running' && taskList(step).some((t) => t.pause)) return 'awaiting';
+    return step.status;
+  }
+
+  function isParallel(node) {
+    return !!node && node.kind === 'implement' && !!node.implement && node.implement.mode === 'parallel';
+  }
+
+  function implementText(node) {
+    const impl = node && node.implement;
+    if (!impl) return '';
+    if (impl.mode === 'parallel') return '동시에 · 최대 ' + (impl.maxParallel ?? 3) + (impl.reviewEach ? ' · 작업마다 리뷰' : '');
+    return impl.reviewEach ? '순서대로 · 작업마다 리뷰' : '';
+  }
+
+  function taskSummaryText(step, tasks) {
+    const total = Array.isArray(tasks) ? tasks.length : Object.keys(tasks || step.tasks || {}).length;
+    const list = taskList(step);
+    const count = (...names) => list.filter((t) => names.includes(t.status)).length;
+    return '작업 ' + count('running', 'reviewing') + '개 진행 · ' + count(...TASK_WAITING) + '개 확인 필요 · ' + count('merged') + '/' + total + ' 합침';
+  }
+
+  function planTasksOf(run) {
+    const plans = ((run && run.artifacts) || []).filter((a) => a.active && a.kind === 'plan' && Array.isArray(a.tasks));
+    return plans.length ? plans[plans.length - 1].tasks : [];
+  }
+
+  function taskRows(run, nodeId) {
+    const step = run && run.steps && run.steps[nodeId];
+    const states = (step && step.tasks) || {};
+    return planTasksOf(run).map((t) => {
+      const s = states[t.id];
+      const key = s ? s.status : 'queued';
+      return {
+        id: t.id,
+        title: t.title,
+        deps: t.deps === undefined ? '앞 작업' : t.deps.length ? t.deps.join(', ') : '없음',
+        status: key === 'merged' && s.empty ? '합침(변경 없음)' : TASK_STATUS[key] || key,
+        attempts: ((step && step.attempts) || []).filter((a) => a.lane === t.id).length,
+      };
+    });
+  }
+
+  function taskPauseActions(run, step, taskId) {
+    const task = step && step.tasks && step.tasks[taskId];
+    const pause = task && task.pause;
+    if (!pause) return [];
+    const act = (id, label, via, blocked) => ({ id, label, via, taskId, visit: pause.visit, blocked: blocked || null });
+    switch (pause.kind) {
+      case 'merge_conflict':
+        return [act('rework_task', 'AI 재작업', 'decision'), act('abort', '중단', 'resolve')];
+      case 'failure':
+        return [act('retry', '다시 시도', 'resolve', task.retryBlockedReason), act('abort', '중단', 'resolve')];
+      case 'review_exhausted':
+        return [act('proceed', '진행', 'decision'), act('extra_rework', '한 번 더', 'decision'), act('abort', '중단', 'resolve')];
+      case 'limit_wait':
+        return [act('recheck', '다시 확인', 'resolve'), act('abort', '중단', 'resolve')];
+      default:
+        return [];
+    }
   }
 
   function comboText(n) {
@@ -607,7 +685,7 @@
   }
 
   function nodeHtml(node, index, step) {
-    const extra = node.kind === 'implement' && node.implement && node.implement.reviewEach ? '순서대로 · 작업마다 리뷰'
+    const extra = node.kind === 'implement' ? implementText(node)
       : node.kind === 'write' && node.write && node.write.plan ? '구현계획' : '';
     return '<div class="node-title">' + esc((index + 1) + ' ' + node.label) + '</div>'
       + '<div class="node-line">' + esc(KIND_NAMES[node.kind] || node.kind) + ' · ' + esc(comboText(node)) + '</div>'
@@ -628,9 +706,16 @@
         const outcome = a.outcome ? a.outcome : '진행 중';
         rows.push({
           kind: 'attempt', at: a.startedAt, nodeId: s.nodeId, active: true,
-          text: label(s.nodeId) + ' 시도 ' + a.no + (a.taskId ? ' (작업 ' + a.taskId + ')' : '') + (who ? ' · ' + who : '') + ' · ' + outcome
+          text: label(s.nodeId) + ' 시도 ' + a.no + (a.taskId || a.lane ? ' (작업 ' + (a.taskId || a.lane) + ')' : '') + (who ? ' · ' + who : '') + ' · ' + outcome
             + (a.error ? ': ' + a.error : '') + (a.termination === 'n/a' || a.termination === 'confirmed' ? '' : ' · 종료 ' + a.termination),
         });
+      }
+    }
+    for (const s of Object.values(run.steps)) {
+      for (const e of s.taskEvents || []) {
+        const what = e.kind === 'merged' ? '합침' : e.kind === 'merged_empty' ? '합침(변경 없음)'
+          : e.kind === 'conflict' ? '합치기 충돌' + (e.detail ? ': ' + e.detail : '') : 'AI 재작업';
+        rows.push({ kind: 'task', at: e.at, nodeId: s.nodeId, active: true, text: label(s.nodeId) + ' 작업 ' + e.taskId + ' ' + what });
       }
     }
     for (const a of run.artifacts || []) {
@@ -966,19 +1051,23 @@
   }
 
   // Which form rows a node kind shows. Approve and report run no AI, so they have no AI, model or instruction.
-  function formFieldsFor(kind) {
+  function formFieldsFor(kind, node) {
     const fields = ['label'];
     if (!NO_AI_KINDS.includes(kind)) fields.push('ai', 'model', 'effort', 'instruction');
     fields.push('onFail');
     if (kind === 'write') fields.push('write.plan');
-    if (kind === 'implement') fields.push('reviewEach', 'fullAccess');
+    if (kind === 'implement') {
+      fields.push('implement.mode');
+      if (isParallel(node)) fields.push('implement.maxParallel');
+      fields.push('reviewEach', 'fullAccess');
+    }
     if (kind === 'review') fields.push('review.maxRework');
     if (kind === 'review' || kind === 'approve') fields.push('reworkTo');
     return fields;
   }
 
-  function onFailModes(kind) {
-    return kind === 'approve' ? ['ask', 'retry'] : ['ask', 'retry', 'skip'];
+  function onFailModes(kind, node) {
+    return kind === 'approve' || isParallel(node) ? ['ask', 'retry'] : ['ask', 'retry', 'skip'];
   }
 
   // Model and effort pick from the allowed combos of the target's AI. A stored value outside the list stays
@@ -995,7 +1084,7 @@
     return items;
   }
 
-  const FORM_RANGES = { 'onFail.times': [1, 5], 'review.maxRework': [0, 5], 'reviewEach.maxRework': [0, 5] };
+  const FORM_RANGES = { 'onFail.times': [1, 5], 'review.maxRework': [0, 5], 'reviewEach.maxRework': [0, 5], 'implement.maxParallel': [2, 5] };
 
   // undefined: left empty; null: not a number, so the input is ignored.
   function formNumber(value, field) {
@@ -1049,7 +1138,7 @@
       case 'onFail.mode':
         if (value === 'ask' || value === '') delete n.onFail;
         else if (value === 'retry') n.onFail = { mode: 'retry', times: n.onFail && n.onFail.mode === 'retry' ? n.onFail.times : 1 };
-        else if (value === 'skip' && onFailModes(n.kind).includes('skip')) n.onFail = { mode: 'skip' };
+        else if (value === 'skip' && onFailModes(n.kind, n).includes('skip')) n.onFail = { mode: 'skip' };
         else return node;
         return n;
       case 'onFail.times': {
@@ -1068,12 +1157,32 @@
       case 'reviewEach':
         if (n.kind !== 'implement' || typeof value !== 'boolean') return node;
         if (value) {
-          if (!each) n.implement = { ...(n.implement || {}), mode: 'sequential', reviewEach: { ai: isAiName(n.ai) ? n.ai : 'claude' } };
+          if (!each) n.implement = { ...(n.implement || {}), mode: (n.implement && n.implement.mode) || 'sequential', reviewEach: { ai: isAiName(n.ai) ? n.ai : 'claude' } };
         } else if (n.implement) {
           delete n.implement.reviewEach;
-          if (Object.keys(n.implement).every((k) => k === 'mode')) delete n.implement;
+          if (Object.keys(n.implement).every((k) => k === 'mode') && n.implement.mode !== 'parallel') delete n.implement;
         }
         return n;
+      case 'implement.mode':
+        if (n.kind !== 'implement') return node;
+        if (value === 'parallel') {
+          n.implement = { ...(n.implement || {}), mode: 'parallel' };
+          if (n.onFail && n.onFail.mode === 'skip') delete n.onFail;
+        } else if (value === 'sequential') {
+          if (n.implement) {
+            n.implement.mode = 'sequential';
+            delete n.implement.maxParallel;
+            if (Object.keys(n.implement).every((k) => k === 'mode')) delete n.implement;
+          }
+        } else return node;
+        return n;
+      case 'implement.maxParallel': {
+        const count = formNumber(value, field);
+        if (!isParallel(n) || count === null) return node;
+        if (count === undefined) delete n.implement.maxParallel;
+        else n.implement.maxParallel = count;
+        return n;
+      }
       case 'reviewEach.ai':
         if (!each || !isAiName(value)) return node;
         if (each.ai !== value) { delete each.model; delete each.effort; }
@@ -1128,6 +1237,7 @@
     if (field === 'onFail.times') value = node.onFail && node.onFail.mode === 'retry' ? node.onFail.times : undefined;
     else if (field === 'review.maxRework') value = node.review && node.review.maxRework;
     else if (field === 'reviewEach.maxRework') value = node.implement && node.implement.reviewEach && node.implement.reviewEach.maxRework;
+    else if (field === 'implement.maxParallel') value = node.implement && node.implement.maxParallel;
     return value === undefined || value === null ? '' : String(value);
   }
 
@@ -1433,6 +1543,10 @@
       const done = String(t.done ?? '');
       return '<li><details data-task-key="' + esc(key) + '"' + (openSet && openSet.has(key) ? ' open' : '') + '>'
         + '<summary>' + esc(t.id + ' ' + t.title) + '</summary>'
+        + (t.deps !== undefined || t.files !== undefined ? '<div class="why">' + [
+          t.deps !== undefined ? '의존: ' + (t.deps.length ? t.deps.join(', ') : '없음') : '',
+          t.files !== undefined ? '파일: ' + (t.files.length ? t.files.join(', ') : '없음') : '',
+        ].filter(Boolean).map(esc).join(' · ') + '</div>' : '')
         + (body.trim() ? '<div class="md">' + renderMarkdown(body) + '</div>' : '')
         + (done.trim() ? '<div class="why">완료 조건: ' + esc(done) + '</div>' : '')
         + '</details></li>';
@@ -2116,7 +2230,8 @@
     const node = run.steps ? nodeOf(run.definition, run.current) : null;
     const order = run.definition ? mainPathOf(run.definition) : [];
     const pos = node ? order.indexOf(node.id) + 1 : 0;
-    const now = node ? '지금: ' + pos + '/' + order.length + ' ' + node.label + ' (' + comboText(node) + ', ' + stepStatusText(run.steps[node.id]) + ')' : '';
+    const now = node ? '지금: ' + pos + '/' + order.length + ' ' + node.label + ' (' + comboText(node) + ', ' + stepStatusText(run.steps[node.id]) + ')'
+      + (isParallel(node) && run.steps[node.id] ? ' — ' + taskSummaryText(run.steps[node.id], planTasksOf(run)) : '') : '';
     const actions = runActions(run);
     bar.hidden = false;
     bar.innerHTML = '<span class="grow">실행 <b>' + esc(run.id) + '</b> · ' + esc(run.defName) + ' · ' + esc(run.repoId) + (now ? ' · ' + esc(now) : '') + '</span>'
@@ -2276,7 +2391,7 @@
         const outs = src.def.edges.filter((e) => e.from === n.id);
         const ports = src.edit ? drawOutputs(n, src.def.edges) : { count: outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0 };
         const step = src.run ? src.run.steps[n.id] : null;
-        const status = step ? (step.pause ? (step.pause.kind === 'limit_wait' ? 'limit_wait' : step.pause.kind === 'failure' ? 'failed' : step.pause.kind === 'recovery' ? 'aborted' : 'awaiting') : step.status) : 'pending';
+        const status = graphStatus(step);
         byStep.set(n.id, drawNode(ed, n, index(n.id), step, status, ports));
       }
       for (const e of edgeStates(src.def, src.run)) {
@@ -2563,7 +2678,7 @@
     const label = (id) => (nodeOf(def, id) || { label: id }).label;
     if (n.write && n.write.plan) rows.push(['산출물', '구현계획(작업 목록)']);
     if (n.implement) {
-      rows.push(['방식', '작업 하나씩 순서대로']);
+      rows.push(['방식', n.implement.mode === 'parallel' ? '동시에 · 최대 ' + (n.implement.maxParallel ?? 3) : '작업 하나씩 순서대로']);
       const r = n.implement.reviewEach;
       if (r) rows.push(['작업마다 리뷰', [AI_NAMES[r.ai] || r.ai, r.model, r.effort].filter(Boolean).join(' · ') + ', 되돌림 ' + (r.maxRework ?? 2) + '회']);
     }
@@ -2638,6 +2753,62 @@
     return '<div class="box attn">' + body + buttons + '</div>';
   }
 
+  function taskCardHtml(run, step, taskId, busy) {
+    const task = step.tasks[taskId];
+    const p = task.pause;
+    const found = planTasksOf(run).find((t) => t.id === taskId);
+    const name = taskId + (found ? ' ' + found.title : '');
+    let body;
+    switch (p.kind) {
+      case 'merge_conflict':
+        body = '<h3>' + esc(taskId) + ' 합치기 충돌</h3><div class="dim">작업 브랜치를 실행 브랜치에 합치다 충돌 — ' + esc(name) + '</div>'
+          + '<div><span class="dim">충돌 파일:</span> ' + esc((p.files || []).join(', ') || '알 수 없음') + '</div>'
+          + '<div class="why">다른 작업은 계속 돌고 있습니다. AI 재작업: 지금 실행 브랜치 위에서 ' + esc(taskId) + '을 다시 구현하고, 리뷰·합치기를 다시 거칩니다. 중단: 실행 전체를 멈춥니다.</div>';
+        break;
+      case 'failure':
+        body = '<h3>' + esc(taskId) + (p.permission ? ' 권한 검사 실패' : ' 작업 실패') + '</h3><div class="dim">' + esc(name) + '</div><pre>' + esc(p.error) + '</pre>';
+        break;
+      case 'review_exhausted':
+        body = '<h3>' + esc(taskId) + ' 되돌림 ' + esc(p.reworkCount) + '/' + esc(p.maxRework) + '회 뒤에도 지적 있음</h3><div class="dim">' + esc(name) + '</div>'
+          + '<ul class="tasks">' + (p.findings || []).map((f) => '<li><b>' + esc(f.severity) + '</b> ' + esc(f.title) + (f.file ? ' <span class="dim">' + esc(f.file) + '</span>' : '') + '<br><span class="dim">' + esc(f.detail) + '</span></li>').join('') + '</ul>';
+        break;
+      case 'limit_wait':
+        body = '<h3>' + esc(taskId) + ' 한도 대기</h3><div class="dim">' + esc(name) + '</div><div>' + esc(p.reason) + '</div><div class="why">기준: ' + esc(p.threshold) + (p.resetsAt ? ' · 리셋 ' + esc(new Date(p.resetsAt).toLocaleString()) : ' · 리셋 시각 모름') + '</div>';
+        break;
+      default:
+        return '';
+    }
+    const actions = taskPauseActions(run, step, taskId);
+    return '<div class="box attn">' + body + '<div class="actions">' + actions.map((a, i) => '<button type="button" data-task-action="' + esc(taskId) + ':' + i + '"'
+      + (a.blocked || busy ? ' disabled' : '') + (a.id === 'abort' ? ' class="danger"' : '') + '>' + esc(a.label) + '</button>').join('') + '</div>'
+      + actions.filter((a) => a.blocked).map((a) => '<div class="why">' + esc(a.label) + ' 불가: ' + esc(a.blocked) + '</div>').join('') + '</div>';
+  }
+
+  function taskPanelHtml(run, step, node) {
+    if (!step || node.kind !== 'implement' || (!isParallel(node) && !step.tasks)) return '';
+    const busy = !!state.decisionBusy && state.decisionBusy.runId === run.id;
+    const cards = Object.keys(step.tasks || {}).filter((id) => step.tasks[id] && step.tasks[id].pause).map((id) => taskCardHtml(run, step, id, busy)).join('');
+    const rows = taskRows(run, node.id);
+    const table = rows.length ? '<table class="task-table"><thead><tr><th>작업</th><th>제목</th><th>의존</th><th>상태</th><th>시도</th></tr></thead><tbody>'
+      + rows.map((r) => '<tr><td>' + esc(r.id) + '</td><td>' + esc(r.title) + '</td><td>' + esc(r.deps) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.attempts || '–') + '</td></tr>').join('')
+      + '</tbody></table>' : '';
+    return cards + table;
+  }
+
+  async function taskPauseAction(run, step, action) {
+    if (action.blocked) return;
+    if (action.via === 'decision') {
+      sendDecision(run.id, step.nodeId, action.visit, action.id, { taskId: action.taskId });
+      return;
+    }
+    if (action.id === 'abort' && !confirm('이 실행을 중단할까요?')) return;
+    try {
+      await api('POST', '/api/flows/runs/' + encodeURIComponent(run.id) + '/resolve', { nodeId: step.nodeId, action: action.id, taskId: action.taskId, visit: action.visit });
+    } catch (err) {
+      setFlash(run.id, err.message);
+    }
+  }
+
   function releaseHtml() {
     const c = state.confirmRelease;
     const a = c.action;
@@ -2697,6 +2868,7 @@
     html += '<h2>선택한 단계</h2><div><b>' + esc((order.indexOf(node.id) + 1) + ' ' + node.label) + '</b>' + (step ? ' <span class="badge">' + esc(stepStatusText(step)) + '</span>' : '') + '</div>';
     html += settingsHtml(src.def, node);
     if (step) {
+      html += taskPanelHtml(run, step, node);
       if (step.pause && step.pause.kind !== 'chat') html += pauseHtml(run, step, node);
       if (step.pause && step.pause.kind === 'chat') html += '<div class="box attn">왼쪽 대화 패널에서 답하거나 대화를 확정하세요.</div>';
       html += attemptsHtml(step);
@@ -2736,7 +2908,7 @@
   }
 
   function nodeFormHtml(node, edit) {
-    const fields = formFieldsFor(node.kind);
+    const fields = formFieldsFor(node.kind, node);
     const has = (f) => fields.includes(f);
     const labelOf = (id) => (edit.nodes.find((n) => n.id === id) || { label: id }).label;
     const parts = ['<label>이름<input type="text" data-field="label" data-live value="' + esc(node.label) + '"></label>'];
@@ -2747,10 +2919,17 @@
     const onFail = node.onFail || { mode: 'ask' };
     const modeNames = { ask: '멈추고 묻기', retry: '다시 시도 뒤 묻기', skip: '건너뛰기' };
     parts.push('<div class="pair"><label>실패 시<select data-field="onFail.mode">'
-      + optionsHtml(onFailModes(node.kind).map((m) => ({ value: m, text: modeNames[m] })), onFail.mode) + '</select></label>'
+      + optionsHtml(onFailModes(node.kind, node).map((m) => ({ value: m, text: modeNames[m] })), onFail.mode) + '</select></label>'
       + (onFail.mode === 'retry' ? numberHtml('onFail.times', onFail.times, '다시 시도 횟수(1~5)', '1') : '') + '</div>');
     if (has('write.plan')) {
       parts.push('<label class="check"><input type="checkbox" data-field="write.plan"' + (node.write && node.write.plan ? ' checked' : '') + '>구현계획(작업 목록)으로 쓰기</label>');
+    }
+    if (has('implement.mode')) {
+      const mode = isParallel(node) ? 'parallel' : 'sequential';
+      parts.push('<fieldset><label>방식<select data-field="implement.mode">'
+        + optionsHtml([{ value: 'sequential', text: '순서대로' }, { value: 'parallel', text: '동시에' }], mode) + '</select></label>'
+        + (has('implement.maxParallel') ? numberHtml('implement.maxParallel', node.implement.maxParallel, '최대 동시 수(2~5)', '기본 3')
+          + '<div class="why">계획의 \'의존:\'·\'파일:\' 줄로 함께 돌 작업을 고릅니다. 파일 줄이 없는 작업은 혼자 돕니다.</div>' : '') + '</fieldset>');
     }
     if (has('reviewEach')) {
       const each = node.implement && node.implement.reviewEach;
@@ -2864,6 +3043,15 @@
         else state.openTasks.delete(d.dataset.taskKey);
       });
     });
+    if (step) {
+      $('#side').querySelectorAll('[data-task-action]').forEach((b) => {
+        const [taskId, index] = b.dataset.taskAction.split(':');
+        b.onclick = () => {
+          const action = taskPauseActions(run, step, taskId)[Number(index)];
+          if (action) taskPauseAction(run, step, action);
+        };
+      });
+    }
     if (!step || !step.pause) return;
     const p = step.pause;
     on('#showArtifact', () => openArtifact(run.id, p.artifactId));
