@@ -675,7 +675,7 @@ test('a loop flow runs a real check command until it passes', async (t) => {
     [2, true, 0, 'achieved'],
   ]);
   assert.equal(rounds, 2);
-  const progress = fs.readFileSync(path.join(fx.flowDir, 'loop', `${id}-loop-loop.md`), 'utf8');
+  const progress = fs.readFileSync(path.join(fx.flowDir, 'loop', id, 'loop-loop.md'), 'utf8');
   assert.deepEqual(progress.match(/^## 바퀴 \d+$/gm), ['## 바퀴 1', '## 바퀴 2']);
   assert.match(progress, /## 바퀴 1\n- 커밋: [0-9a-f]+\n- 확인 명령: 실패\(코드 1\)/);
   assert.match(progress, /## 바퀴 2\n- 커밋: [0-9a-f]+\n- 확인 명령: 통과/);
