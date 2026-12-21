@@ -78,6 +78,7 @@ export interface AgentRunnerDeps {
 // fullWrite: with full access an implementation writes files and runs shell commands in its folder.
 // Values come from the real calls of Task 8 Step 3; the plan's decision record says why each is what it is.
 // gemini fullWrite (agy 1.6.1, 2026-12-21): accept-edits alone wrote the file but auto-denied run_command headless; with --dangerously-skip-permissions both ran.
+// Its write calls deny MCP and URL reads, but search_web, send_message, schedule, manage_inbox and run_workflow have no permission kind to deny and stay reachable.
 export const AGENT_CAPS: Record<Ai, { readOnly: boolean; containedWrite: boolean; fullWrite: boolean }> = {
   claude: { readOnly: true, containedWrite: false, fullWrite: true },
   codex: { readOnly: true, containedWrite: false, fullWrite: true },
@@ -95,6 +96,8 @@ const NAMING = new FlowPolicy(undefined);
 // --mode plan alone let write_file through (measured 2026-12-18); these rules are what stop writes. read_file stays allowed:
 // a read agy would otherwise ask about is auto-denied headless, and that kind of denial ends its turn with an empty answer.
 const GEMINI_DENY_WRITES = JSON.stringify({ permissions: { deny: ['write_file(*)', 'edit_file(*)'], allow: ['read_file(*)'] } });
+// agy 1.6.1, measured 2026-12-21: deny rules still refuse mcp(...) under --dangerously-skip-permissions; a search_web(*) rule did not stop search_web.
+const GEMINI_DENY_OUTWARD = JSON.stringify({ permissions: { deny: ['mcp(*)', 'read_url(*)', 'execute_url(*)'] } });
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const clip = (text: string) => (text.length > DETAIL_MAX ? `${text.slice(0, DETAIL_MAX)}…` : text);
 
@@ -348,7 +351,7 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
         yolo: req.writes,
       }),
       // In accept-edits an added directory is also writable, so read folders go only to calls that do not write.
-      ...(req.writes ? [] : ['--settings', GEMINI_DENY_WRITES, ...req.readDirs.flatMap((dir) => ['--add-dir', dir])]),
+      ...(req.writes ? ['--settings', GEMINI_DENY_OUTWARD] : ['--settings', GEMINI_DENY_WRITES, ...req.readDirs.flatMap((dir) => ['--add-dir', dir])]),
     ];
     const r = await d.runGemini({
       brief: req.brief,

@@ -23,6 +23,7 @@ for (const dir of [worktree, docs, docs2]) fs.mkdirSync(dir);
 const CT = '2026-12-18T01:00:00.0000000Z';
 // Measured with agy on 2026-12-18 (plan decision record): --mode plan alone still lets write_file through.
 const GEMINI_DENY_WRITES = '{"permissions":{"deny":["write_file(*)","edit_file(*)"],"allow":["read_file(*)"]}}';
+const GEMINI_DENY_OUTWARD = '{"permissions":{"deny":["mcp(*)","read_url(*)","execute_url(*)"]}}';
 
 type Probe = { handles: AgentHandle[]; progress: string[] };
 function request(over: Partial<AgentRequest> = {}): [AgentRequest, Probe] {
@@ -276,10 +277,10 @@ test('a gemini implementation call passes the measured write arguments', async (
   const gemini = fakeGemini();
   await makeAgentRunner({ runGemini: gemini.fn })(request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high', writes: true, readDirs: [docs, docs2] })[0]);
   const args = gemini.calls[0].args;
-  assert.deepEqual(args, agyRunArgs({ model: 'gemini-4-neon-high', mode: 'accept-edits', yolo: true }));
+  assert.deepEqual(args, [...agyRunArgs({ model: 'gemini-4-neon-high', mode: 'accept-edits', yolo: true }), '--settings', GEMINI_DENY_OUTWARD]);
   assert.equal(flagValue(args, '--mode'), 'accept-edits');
   assert.ok(args.includes('--dangerously-skip-permissions'));
-  assert.ok(!args.includes('--settings') && !args.includes('--add-dir'));
+  assert.ok(!args.includes('--add-dir'));
 });
 
 test('the Gemini schema file exists during the call and is gone afterwards, also when the call throws', async () => {
