@@ -48,6 +48,8 @@ export type AgentCall = {
   round?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  // Called once the attempt is recorded, so a caller that stopped waiting knows whether a call went out.
+  onLaunch?: () => void;
   threadRef?: ThreadRef;
   outputSchema?: object;
   keepThread: boolean;

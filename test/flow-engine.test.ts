@@ -2955,3 +2955,62 @@ test('a queued conductor ask whose request ends answers at once and gives the co
   await release();
   assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
 });
+
+// The limit lookup an ask makes before launching its call is held by limitGate.
+async function askDuringLookup(t: Parameters<typeof setup>[0], def: ReturnType<typeof askDef>, opts: SetupOptions = {}) {
+  const held = await heldImplementation(t, def, opts);
+  const lookup = deferred();
+  held.fx.limitGate.current = lookup.promise;
+  const asked = held.fx.limitCalls.length;
+  const lookingUp = () => held.fx.limitCalls.length > asked;
+  const finish = async () => {
+    lookup.resolve();
+    held.fx.limitGate.current = null;
+    await settle();
+    held.release.resolve({});
+    return held.fx.until(held.id, (r) => r.status === 'done');
+  };
+  return { ...held, lookingUp, finish };
+}
+
+const sideAttempts = (run: FlowRun) => run.steps.implement.attempts.filter((a) => a.side);
+
+test('an ask whose deadline passes during the limit lookup answers at the deadline and launches nothing', async (t) => {
+  const { fx, id, ask, lookingUp, finish } = await askDuringLookup(t, askDef('ask-lookup-deadline'), { helperTimeoutMs: 40 });
+  const asking = ask('design');
+  await fx.waitFor(lookingUp);
+  assert.deepEqual(await Promise.race([asking, stillWaiting(2_000)]), { ok: false, error: '도움 호출 시간 초과' });
+  assert.equal(fx.get(id).steps.implement.asks, undefined);
+  const run = await finish();
+  assert.deepEqual(sideAttempts(run), []);
+  assert.equal(callsOfRole(fx, 'helper').length, 0);
+  assert.equal(run.steps.implement.asks, undefined);
+});
+
+test('an ask whose request ends during the limit lookup launches nothing and gives the count back', async (t) => {
+  const { fx, id, ticket, lookingUp, finish } = await askDuringLookup(t, askDef('ask-lookup-request'));
+  const request = new AbortController();
+  const asking = fx.engine.ask({ ticket, helper: 'design', brief: '버튼 색은?' }, request.signal);
+  await fx.waitFor(lookingUp);
+  request.abort();
+  assert.deepEqual(await Promise.race([asking, stillWaiting(2_000)]), { ok: false, error: '묻기 요청이 끊김' });
+  assert.equal(fx.get(id).steps.implement.asks, undefined);
+  const run = await finish();
+  assert.deepEqual(sideAttempts(run), []);
+  assert.equal(callsOfRole(fx, 'helper').length, 0);
+  assert.equal(run.steps.implement.asks, undefined);
+});
+
+test('a conductor ask whose deadline passes during the limit lookup answers at the deadline and launches nothing', async (t) => {
+  const def = askDef('ask-lookup-conductor', {}, { roles: [{ ...CODEX_M }] });
+  const { fx, id, ask, lookingUp, finish } = await askDuringLookup(t, def, { helperTimeoutMs: 40 });
+  const before = sideAttempts(fx.get(id)).length;
+  const asking = ask('conductor');
+  await fx.waitFor(lookingUp);
+  assert.deepEqual(await Promise.race([asking, stillWaiting(2_000)]), { ok: false, error: '도움 호출 시간 초과' });
+  assert.equal(fx.get(id).steps.implement.asks, undefined);
+  const run = await finish();
+  assert.equal(sideAttempts(run).length, before);
+  assert.equal(fx.agent.calls.filter((req) => req.brief.includes('# 물음: 구현 AI의 질문')).length, 0);
+  assert.equal(run.steps.implement.asks, undefined);
+});

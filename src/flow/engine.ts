@@ -129,6 +129,10 @@ const HELPER_TIMEOUT_MS = 9 * 60_000;
 const DEFAULT_ASK_LIMIT = 3;
 const ASK_GONE = '이 표가 없거나 끝난 호출의 것임';
 const ASK_CUT: Record<AskCut, string> = { parent: '묻던 호출이 끝나 끊김', timeout: '도움 호출 시간 초과', request: '묻기 요청이 끊김' };
+const cutOf = (signal: AbortSignal) => new Promise<null>((resolve) => {
+  if (signal.aborted) resolve(null);
+  else signal.addEventListener('abort', () => resolve(null), { once: true });
+});
 
 const DEFAULT_WORKTREE: WorktreeOps = {
   repositoryKey: worktreeOps.repositoryKey,
@@ -1698,7 +1702,7 @@ export class FlowEngine extends EventEmitter {
 
   private consult(runId: string, nodeId: string, req: {
     kind: ConductorKind; question: string; schema?: object; lane?: string; taskId?: string; guard: (r: FlowRun) => boolean; registry?: CallRegistry;
-    timeoutMs?: number; signal?: AbortSignal; parent?: string;
+    timeoutMs?: number; signal?: AbortSignal; parent?: string; onLaunch?: () => void;
   }): Promise<ConsultAnswer> {
     const live = (r: FlowRun) => !this.stopped && !req.signal?.aborted && req.guard(r);
     const stale = (called: boolean): ConsultResult => ({ ok: false, reason: '실행이나 부른 호출이 끝남', called });
@@ -1715,7 +1719,7 @@ export class FlowEngine extends EventEmitter {
         roles: setup.roles, limitKind: 'review', role: 'conductor', writes: false, keepThread: true, side: { parent: req.parent },
         brief: ({ resumed }) => conductorBrief(this.mustGet(runId), req.kind, req.question, { fresh: !resumed }),
         threadRef: ref?.model !== undefined && ref.effort !== undefined ? ref : undefined,
-        lane: req.lane, taskId: req.taskId, outputSchema: req.schema, timeoutMs: req.timeoutMs, signal: req.signal,
+        lane: req.lane, taskId: req.taskId, outputSchema: req.schema, timeoutMs: req.timeoutMs, signal: req.signal, onLaunch: req.onLaunch,
       }, { step: live, attempt: live }, registry).finally(() => {
         if (!req.registry) this.sideCalls.delete(runId);
       });
@@ -1743,11 +1747,18 @@ export class FlowEngine extends EventEmitter {
   }
 
   private async askHelper(entry: AskTicket, roles: Assignee[], question: string, how: AskSetup): Promise<AskReply> {
-    const c = await this.startCall(entry.runId, entry.nodeId, {
+    let launched = false;
+    const calling = this.startCall(entry.runId, entry.nodeId, {
       roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, `# 질문\n${question}`]), writes: false,
       taskId: entry.taskId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
-      timeoutMs: how.timeoutMs, signal: how.signal,
+      timeoutMs: how.timeoutMs, signal: how.signal, onLaunch: () => { launched = true; },
     }, { step: how.live, attempt: how.live }, entry.registry);
+    // The limit lookup and a launched call's own end can outlast the deadline; the reply does not wait for them.
+    const c = await Promise.race([calling, cutOf(how.signal)]);
+    if (c === null) {
+      calling.catch((err) => logger.warn(`flow helper call of ${entry.runId} failed after its ask was cut: ${messageOf(err)}`));
+      return launched ? { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true } : { ok: false, error: how.droppedText(), called: false };
+    }
     if (c.type === 'pause') {
       const error = c.pause.kind === 'limit_wait' ? `모든 모델이 한도에 막힘: ${c.pause.reason}`
         : `권한 문제로 부를 수 없음: ${c.pause.kind === 'failure' ? c.pause.error : c.pause.kind}`;
@@ -1764,26 +1775,19 @@ export class FlowEngine extends EventEmitter {
   }
 
   private async askConductor(entry: AskTicket, question: string, how: AskSetup): Promise<AskReply> {
-    // consult reads the guard first when the queue reaches this ask; until then a cut only waits there.
-    let turnCame = false;
+    // A cut before the launch answers at once; the consult then finds the signal aborted and calls nothing.
+    let launched = false;
     const answering = this.consult(entry.runId, entry.nodeId, {
       kind: 'ask', question: ['# 물음: 구현 AI의 질문', ...(entry.taskId === undefined ? [] : [`작업: ${entry.taskId}`]), question].join('\n'),
       lane: entry.lane, taskId: entry.taskId, registry: entry.registry, timeoutMs: how.timeoutMs, signal: how.signal, parent: entry.attemptId,
-      guard: (r) => {
-        turnCame = true;
-        return how.live(r);
-      },
+      guard: how.live, onLaunch: () => { launched = true; },
     });
-    const cut = new Promise<null>((resolve) => {
-      if (how.signal.aborted) resolve(null);
-      else how.signal.addEventListener('abort', () => resolve(null), { once: true });
-    });
-    // A cut before the turn answers at once; the queued consult then finds the signal aborted and calls nothing.
-    const first = await Promise.race([answering, cut]);
-    if (first === null && !turnCame) return { ok: false, error: how.droppedText(), called: false };
-    const answer = first ?? await answering;
+    const answer = await Promise.race([answering, cutOf(how.signal)]);
+    if (answer === null) answering.catch((err) => logger.warn(`flow conductor ask of ${entry.runId} failed after it was cut: ${messageOf(err)}`));
+    if (answer === null && !launched) return { ok: false, error: how.droppedText(), called: false };
     let reply: AskReply;
-    if (answer.ok) reply = { ok: true, answer: answer.text };
+    if (answer === null) reply = { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true };
+    else if (answer.ok) reply = { ok: true, answer: answer.text };
     else if ('refused' in answer) {
       const error = answer.refused === 'limit' ? `모든 모델이 한도에 막힘: ${answer.reason}` : `권한 문제로 부를 수 없음: ${answer.reason}`;
       reply = { ok: false, error, called: false };
@@ -1791,7 +1795,7 @@ export class FlowEngine extends EventEmitter {
     else reply = { ok: false, error: how.cutText() ?? `지휘자 답을 받지 못함: ${answer.reason}`, called: true };
     this.logConductor(entry.runId, {
       nodeId: entry.nodeId, ...(entry.taskId !== undefined && { taskId: entry.taskId }), kind: 'ask', decision: '답함',
-      reason: reply.ok ? firstLine(question.trim()) : reply.error, by: answer.ok ? answer.by : '지휘자', applied: reply.ok ? 'auto' : 'failed',
+      reason: reply.ok ? firstLine(question.trim()) : reply.error, by: answer?.ok ? answer.by : '지휘자', applied: reply.ok ? 'auto' : 'failed',
     });
     return reply;
   }
@@ -1889,7 +1893,7 @@ export class FlowEngine extends EventEmitter {
     docDir?: string,
   ): Promise<CallResult> {
     const live = (r: FlowRun | null): r is FlowRun => !this.stopped && !!r && guard.step(r);
-    if (!live(this.deps.store.get(runId))) return STALE;
+    if (!live(this.deps.store.get(runId)) || call.signal?.aborted) return STALE;
     const pick = call.roles.length > 0 ? await this.pickRole(call.roles, call.limitKind) : null;
     const run = this.deps.store.get(runId);
     if (!live(run)) return STALE;
@@ -1915,6 +1919,8 @@ export class FlowEngine extends EventEmitter {
         throw new Error(`작업 폴더 HEAD를 읽지 못함: ${messageOf(err)}`);
       }
     }
+    // A cut that came during the limit lookup launches nothing, so an ask can give its count back.
+    if (call.signal?.aborted) return STALE;
     const attemptId = this.newId();
     const lane = call.lane ?? '';
     const slot = call.slot ?? '';
@@ -1952,6 +1958,7 @@ export class FlowEngine extends EventEmitter {
       s.currentAttemptIds = [...others, attemptId];
     });
     if (!created) return STALE;
+    call.onLaunch?.();
     const ticket = call.withAsk ? this.openTicket(run, nodeId, call, attemptId, cwd, guard, registry) : null;
     if (ticket) brief = join([brief, ticket.section]);
     const controller = new AbortController();
