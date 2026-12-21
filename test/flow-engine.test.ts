@@ -366,6 +366,25 @@ test('preflight allows a Claude implementation only with full access and still r
   assert.ok(fx.engine.preflight(withAi('claude'), 'implement').some((r) => r.includes('(claude)') && r.includes('전체 권한이 꺼져 있음')));
 });
 
+test('a gemini implementation is allowed only with full access and a measured write', async (t) => {
+  const def = linearDef('gemini-implement', [
+    { id: 'implement', kind: 'implement', ai: 'gemini', implement: { mode: 'sequential' } },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status !== 'running');
+  const implement = fx.agent.calls.filter((req) => roleOf(req) === 'implement');
+  assert.ok(implement.length > 0);
+  assert.ok(implement.every((req) => req.ai === 'gemini' && req.fullAccess));
+
+  fx.setPolicy({ allowFullAccessImplement: false });
+  await rejectsWith(fx.start({ defId: def.id }), 'bad_request', /구현 단계 전체 권한이 꺼져 있음/);
+
+  const unmeasured = setup(t, { defs: [def], caps: { ...ALL_CAPS, gemini: { ...ALL_CAPS.gemini, fullWrite: false } } });
+  await rejectsWith(unmeasured.start({ defId: def.id }), 'bad_request', /구현 쓰기를 실측으로 확인하지 못함/);
+});
+
 test('(i) a step start rechecks the policy, and preflight reports combinations and capabilities', async (t) => {
   const fx = setup(t, { caps: { ...ALL_CAPS, claude: { readOnly: false, containedWrite: false } } });
   const resolved = fx.catalog.resolve('sdd');

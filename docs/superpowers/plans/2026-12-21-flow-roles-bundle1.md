@@ -832,4 +832,4 @@ bash·cmd: <명령> flow ask --ticket <표> --helper <이름> --brief <질문 �
 - R4(지휘자 대기가 동시 처리량을 얼마나 줄이는지)는 가짜 AI를 쓰는 Task 18에서 재지 않는다. 병합 뒤 실제 실행에서 재어 배포 뒤 테스트 문서에 넘긴다
 - R14: 실측으로 그룹 값 하나라 한도 코드는 그대로
 - 알려진 한계: loop 확인 명령 프로세스는 AI 시도처럼 핸들을 기록하지 않는다. 허브가 죽은 뒤 재개하면 남은 확인 명령과 새 확인 명령이 같은 worktree에서 겹쳐 돌 수 있다(바퀴 기록에 PID를 남기는 것은 묶음 3의 명령 노드와 함께 본다)
-- Task 1 실측 결과: (실행 뒤 여기에 적는다)
+- Task 1 실측 결과(2026-12-21, agy 1.6.1, 모델 `gemini-4-neon-low`, 실측마다 새 임시 git 저장소, stdin stream-json으로 Step 1 프롬프트): (a) `agyRunArgs({ mode: 'accept-edits', model: 'gemini-4-neon-low' })` — `hello.txt`는 생겼고(`write_file` DONE) `shell.txt`는 안 생김. `run_command` 단계가 ERROR `permission check failed … user denied permission to run command`, result의 `denied_actions`에 `command`, stderr에 "headless mode cannot prompt … auto-denied". init의 `permission_mode`는 `request-review`. (b) (a) + `yolo: true`(`--dangerously-skip-permissions`) — 두 파일 모두 생김, 거부된 도구 없음, `permission_mode`는 `always-proceed`. 고른 인자: (b). 쓰기 호출은 `agyRunArgs({ …, mode: 'accept-edits', yolo: true })`이고 `--settings`·`--add-dir`은 넣지 않는다. `AGENT_CAPS.gemini.fullWrite: true`

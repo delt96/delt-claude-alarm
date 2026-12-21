@@ -126,9 +126,9 @@ const flagValue = (args: string[], flag: string) => {
 
 test('the capability table holds what the real calls of 2026-12-18 showed (plan decision record)', () => {
   assert.deepEqual(AGENT_CAPS, {
-    claude: { readOnly: true, containedWrite: false },
-    codex: { readOnly: true, containedWrite: false },
-    gemini: { readOnly: true, containedWrite: false },
+    claude: { readOnly: true, containedWrite: false, fullWrite: true },
+    codex: { readOnly: true, containedWrite: false, fullWrite: true },
+    gemini: { readOnly: true, containedWrite: false, fullWrite: true },
   });
 });
 
@@ -264,10 +264,22 @@ test('a Gemini effort missing from the model name goes as --effort, a resume as 
   ]);
 });
 
-test('a Gemini implementation uses accept-edits, no read folders and never skips permissions', async () => {
+test('a gemini implementation without full access fails without calling agy', async () => {
   const gemini = fakeGemini();
-  await makeAgentRunner({ runGemini: gemini.fn })(request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high', writes: true })[0]);
-  assert.deepEqual(gemini.calls[0].args, agyRunArgs({ model: 'gemini-4-neon-high', mode: 'accept-edits' }));
+  const r = await makeAgentRunner({ runGemini: gemini.fn })(request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high', writes: true, fullAccess: false })[0]);
+  assert.equal(gemini.calls.length, 0);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.error, '구현 단계 전체 권한이 꺼져 있음');
+});
+
+test('a gemini implementation call passes the measured write arguments', async () => {
+  const gemini = fakeGemini();
+  await makeAgentRunner({ runGemini: gemini.fn })(request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high', writes: true, readDirs: [docs, docs2] })[0]);
+  const args = gemini.calls[0].args;
+  assert.deepEqual(args, agyRunArgs({ model: 'gemini-4-neon-high', mode: 'accept-edits', yolo: true }));
+  assert.equal(flagValue(args, '--mode'), 'accept-edits');
+  assert.ok(args.includes('--dangerously-skip-permissions'));
+  assert.ok(!args.includes('--settings') && !args.includes('--add-dir'));
 });
 
 test('the Gemini schema file exists during the call and is gone afterwards, also when the call throws', async () => {

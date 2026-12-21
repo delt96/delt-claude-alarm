@@ -20,9 +20,9 @@ export const COMBOS = [
   { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' },
 ] as const;
 export const ALL_CAPS = {
-  claude: { readOnly: true, containedWrite: true },
-  codex: { readOnly: true, containedWrite: true },
-  gemini: { readOnly: true, containedWrite: true },
+  claude: { readOnly: true, containedWrite: true, fullWrite: true },
+  codex: { readOnly: true, containedWrite: true, fullWrite: true },
+  gemini: { readOnly: true, containedWrite: true, fullWrite: true },
 };
 
 export const PLAN_TEXT = [

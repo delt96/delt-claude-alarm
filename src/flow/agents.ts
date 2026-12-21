@@ -75,11 +75,13 @@ export interface AgentRunnerDeps {
 }
 
 // readOnly: a non-writing call cannot write, new or resumed. containedWrite: an implementation writes only inside the worktree.
+// fullWrite: with full access an implementation writes files and runs shell commands in its folder.
 // Values come from the real calls of Task 8 Step 3; the plan's decision record says why each is what it is.
-export const AGENT_CAPS: Record<Ai, { readOnly: boolean; containedWrite: boolean }> = {
-  claude: { readOnly: true, containedWrite: false },
-  codex: { readOnly: true, containedWrite: false },
-  gemini: { readOnly: true, containedWrite: false },
+// gemini fullWrite (agy 1.6.1, 2026-12-21): accept-edits alone wrote the file but auto-denied run_command headless; with --dangerously-skip-permissions both ran.
+export const AGENT_CAPS: Record<Ai, { readOnly: boolean; containedWrite: boolean; fullWrite: boolean }> = {
+  claude: { readOnly: true, containedWrite: false, fullWrite: true },
+  codex: { readOnly: true, containedWrite: false, fullWrite: true },
+  gemini: { readOnly: true, containedWrite: false, fullWrite: true },
 };
 
 const READ_TOOLS = ['Read', 'Grep', 'Glob'];
@@ -323,6 +325,8 @@ async function runCodexAgent(req: AgentRequest, d: Resolved): Promise<AgentResul
 
 async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResult> {
   const started = Date.now();
+  if (req.writes && !req.fullAccess) return failed('구현 단계 전체 권한이 꺼져 있음', started);
+  if (req.writes && !AGENT_CAPS.gemini.fullWrite) return failed('구현 쓰기를 실측으로 확인하지 못함', started);
   const handles: AgentHandle[] = [];
   const reports: Promise<void>[] = [];
   const emit = emitter(req, handles);
@@ -341,6 +345,7 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
         model: req.model,
         effort: NAMING.effortInModelName('gemini', req.model, req.effort) ? undefined : req.effort,
         mode: req.writes ? 'accept-edits' : 'plan',
+        yolo: req.writes,
       }),
       // In accept-edits an added directory is also writable, so read folders go only to calls that do not write.
       ...(req.writes ? [] : ['--settings', GEMINI_DENY_WRITES, ...req.readDirs.flatMap((dir) => ['--add-dir', dir])]),

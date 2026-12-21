@@ -1445,8 +1445,9 @@ export class FlowEngine extends EventEmitter {
     const where = `${label}(${c.ai})`;
     if (!policy.comboAllowed(c.ai, c.model, c.effort)) return [`${where}: 허용 목록에 없는 조합 (${c.ai}, ${c.model}, ${c.effort})`];
     if (!writes) return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
-    if (c.ai === 'codex' || c.ai === 'claude') return policy.allowFullAccess() ? [] : [`${where}: 구현 단계 전체 권한이 꺼져 있음`];
-    return this.caps[c.ai].containedWrite ? [] : [`${where}: ${c.ai} 구현의 쓰기를 worktree 안으로 막을 수 없음`];
+    if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음`];
+    if (c.ai === 'gemini' && !this.caps.gemini.fullWrite) return [`${where}: gemini 구현 쓰기를 실측으로 확인하지 못함`];
+    return [];
   }
 
   private idProblems(policy: FlowPolicy, repoId: string, docDirId: string): string[] {
