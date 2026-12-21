@@ -1,21 +1,12 @@
 import { logger } from '../shared/logger.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
-  BRIEF_HEAD, commitAttempt, join, notCompleted, reviewTask, sameThread, taskSection,
+  BRIEF_HEAD, STALE, commitAttempt, fail, join, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
-import type { FlowRun, PlanTask, StepState, TaskPause, TaskState } from './types.js';
+import type { PlanTask, StepState, TaskPause, TaskState } from './types.js';
 
 type TaskPauseBody = DistributiveOmit<TaskPause, 'visit'>;
-
-const STALE: StepOutcome = { type: 'stale' };
-const fail = (error: string): StepOutcome => ({ type: 'fail', error });
-const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
-const short = (hash: string) => hash.slice(0, 12);
-
-function stepLive(run: FlowRun, nodeId: string): boolean {
-  return run.finishedAt === undefined && run.status === 'running' && run.current === nodeId && run.steps[nodeId]?.status === 'running';
-}
 
 function taskStates(ctx: StepContext): Record<string, TaskState> {
   return ctx.run().steps[ctx.node.id].tasks ?? {};
@@ -74,6 +65,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
     if (limited) return { type: 'pause', pause: limited };
     let head: string;
     let made: { worktree: string; branch: string };
+    if (!ctx.alive()) return STALE;
     try {
       head = await ctx.wt.headOf(ctx.worktree);
       made = await ctx.wt.createTaskWorktree(ctx.repoPath, ctx.runId, task.id, head);
@@ -131,6 +123,7 @@ async function removeTaskWorktree(ctx: StepContext, taskId: string): Promise<voi
 }
 
 async function mergeOne(ctx: StepContext, task: PlanTask): Promise<StepOutcome | null> {
+  if (!ctx.alive()) return STALE;
   const state = taskStates(ctx)[task.id];
   if (state.status !== 'merge_wait') return null;
   const failed = (what: string, err: unknown) =>
@@ -171,7 +164,6 @@ async function mergeOne(ctx: StepContext, task: PlanTask): Promise<StepOutcome |
 // Runs the plan's tasks in their own worktrees, at most maxParallel at once, and merges each finished task
 // into the run worktree one at a time. null: every task is merged.
 export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: string): Promise<StepOutcome | null> {
-  const nodeId = ctx.node.id;
   const max = ctx.node.implement?.maxParallel ?? DEFAULT_MAX_PARALLEL;
   const retries = ctx.node.onFail?.mode === 'retry' ? ctx.node.onFail.times : 0;
   const byId = new Map(tasks.map((task) => [task.id, task]));
@@ -189,9 +181,11 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
   const queue: string[] = [];
   let stale = false;
   let crash: { error: unknown } | undefined;
+  let ending = false;
   let includeLimited = !ctx.fresh;
 
   const finish = (task: PlanTask, result: StepOutcome | null) => {
+    if (ending) return;
     if (result === null) {
       queue.push(task.id);
       includeLimited = true;
@@ -256,7 +250,7 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       }
       if (queue.length > 0) {
         while (queue.length > 0) {
-          if (!stepLive(ctx.run(), nodeId)) return STALE;
+          if (!ctx.alive()) return STALE;
           const merged = await mergeOne(ctx, byId.get(queue.shift()!)!);
           if (merged) return merged;
         }
@@ -273,10 +267,12 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
         return fail('시작할 수 있는 작업을 시작하지 못함');
       }
       await Promise.race([...running.values(), ctx.waitChange()]);
-      if (!stepLive(ctx.run(), nodeId)) return STALE;
+      if (!ctx.alive()) return STALE;
     }
   } catch (err) {
-    // Tasks still running would write after the step's outcome; let them end first.
+    // A step failure cuts every task call; the cut tasks record nothing and restart from their stage on re-entry.
+    ending = true;
+    ctx.abortAll();
     await Promise.allSettled(running.values());
     throw err;
   }

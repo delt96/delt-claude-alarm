@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import type { AgentRequest } from '../src/flow/agents.js';
 import type { StepNode } from '../src/flow/types.js';
-import { deferred, linearDef, roleOf, settle, setup, type Script } from './helpers/flow-engine-fixture.js';
+import { FakeAgent, deferred, linearDef, roleOf, settle, setup, type Script } from './helpers/flow-engine-fixture.js';
 
 const REJECT = { structured: { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '이 부분을 고쳐라', file: null }] } };
 
@@ -232,6 +232,85 @@ test('cancel aborts every running task call and late results write nothing', asy
   assert.deepEqual(fx.wt.merged, []);
   assert.deepEqual(run.steps.implement.taskEvents ?? [], []);
   assert.deepEqual(run.artifacts.map((a) => a.nodeId), ['plan']);
+});
+
+test('a stopped engine merges no further queued task and starts no dependent one', async (t) => {
+  const removal = deferred();
+  const { fx, id } = await startParallel(t, [
+    { id: 'T1', deps: '없음', files: 'a.txt' },
+    { id: 'T2', deps: '없음', files: 'b.txt' },
+    { id: 'T3', deps: 'T1, T2', files: 'c.txt' },
+  ], { before: (fx) => { fx.wt.removeGate = removal.promise; } });
+  await fx.until(id, (r) => {
+    const tasks = r.steps.implement.tasks;
+    return fx.wt.merged.length === 1 && Object.values(tasks ?? {}).some((s) => s.status === 'merge_wait');
+  });
+  const stopping = fx.engine.stop();
+  removal.resolve();
+  await stopping;
+  await settle();
+  await pause(20);
+  assert.equal(fx.wt.merged.length, 1);
+  assert.deepEqual(fx.wt.taskCreated.map((c) => c.taskId).toSorted(), ['T1', 'T2']);
+});
+
+test('a task whose limit read outlives a cancel gets no worktree', async (t) => {
+  const fx = setup(t, { defs: [parallelDef()] });
+  const text = planText([{ id: 'T1', deps: '없음', files: 'a.txt' }]);
+  fx.agent.script = (_req, role) => (role === 'plan' ? { text } : undefined);
+  const { id } = await fx.start({ defId: 'parallel' });
+  await fx.pauseOf(id, 'approve');
+  const gate = deferred();
+  fx.limitGate.current = gate.promise;
+  const reads = fx.limitCalls.length;
+  await fx.approve(id);
+  await fx.waitFor(() => fx.limitCalls.length > reads);
+  await fx.engine.cancel(id);
+  gate.resolve();
+  await settle();
+  await pause(20);
+  assert.deepEqual(fx.wt.taskCreated, []);
+  assert.equal(fx.agent.calls.filter((c) => roleOf(c) === 'implement').length, 0);
+});
+
+test('an error in the parallel loop aborts the running task calls before the step fails', async (t) => {
+  const signals = new Map<string, AbortSignal>();
+  const { fx, id } = await startParallel(t, [
+    { id: 'T1', deps: '없음', files: 'a.txt' },
+    { id: 'T2', deps: '없음', files: 'b.txt' },
+  ], {
+    script: async (req, role) => {
+      if (role !== 'implement') return undefined;
+      signals.set(taskOf(req), req.signal);
+      if (taskOf(req) === 'T1') {
+        await fx.waitFor(() => signals.has('T2'));
+        return { status: 'failed', text: null, error: 'boom' };
+      }
+      return FakeAgent.untilAborted(req);
+    },
+    before: (fx) => {
+      const update = fx.store.update.bind(fx.store);
+      let thrown = false;
+      fx.store.update = (runId, mutate) => {
+        if (!thrown) {
+          const probe = fx.store.get(runId)!;
+          mutate(probe);
+          if (probe.steps.implement?.tasks?.T1?.status === 'failed') {
+            thrown = true;
+            throw new Error('disk full');
+          }
+        }
+        return update(runId, mutate);
+      };
+    },
+  });
+  const run = await fx.pauseOf(id, 'failure');
+  assert.equal(signals.get('T2')?.aborted, true);
+  const p = fx.pause(id);
+  assert.ok(p.kind === 'failure' && /disk full/.test(p.error));
+  assert.equal(run.steps.implement.status, 'failed');
+  assert.equal(run.steps.implement.attempts.find((a) => a.lane === 'T2')?.outcome, 'interrupted');
+  assert.notEqual(run.steps.implement.tasks?.T2.status, 'failed');
 });
 
 test('a final review rejection after parallel work is fixed once on the run worktree', async (t) => {

@@ -60,6 +60,10 @@ export interface StepContext {
   // Settles on the next notify or when this context dies. Called after the death it never settles: race it with the work being waited on.
   waitChange(): Promise<void>;
   checkLimit(ai: Ai, model: string, kind: StepKind): Promise<PauseBody | null>;
+  // The engine's own test: false once the context is dead or the engine stopped, even if the run file still reads running.
+  alive(): boolean;
+  // Cuts every call this context has in flight without ending the context, so the step can still record its outcome.
+  abortAll(): void;
 }
 
 export const BRIEF_HEAD = {
@@ -120,10 +124,10 @@ async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: str
 const REVIEW_SHAPE_ERROR = '리뷰 응답이 {verdict, findings} 형식이 아님';
 
 const DONE: StepOutcome = { type: 'done' };
-const STALE: StepOutcome = { type: 'stale' };
-const fail = (error: string): StepOutcome => ({ type: 'fail', error });
-const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
-const short = (hash: string) => hash.slice(0, 12);
+export const STALE: StepOutcome = { type: 'stale' };
+export const fail = (error: string): StepOutcome => ({ type: 'fail', error });
+export const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+export const short = (hash: string) => hash.slice(0, 12);
 
 export function parseReview(value: unknown): { verdict: 'pass' | 'reject'; findings: ReviewFinding[] } | null {
   if (!isRecord(value) || (value.verdict !== 'pass' && value.verdict !== 'reject') || !Array.isArray(value.findings)) return null;

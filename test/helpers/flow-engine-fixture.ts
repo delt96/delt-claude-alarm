@@ -112,6 +112,7 @@ export class FakeWorktree {
   conflicts = new Map<string, string[]>();
   emptyTasks = new Set<string>();
   leftoverMerge = false;
+  removeGate: Promise<void> | null = null;
   abortedMerges = 0;
   taskCreated: Array<{ taskId: string; worktree: string; from: string }> = [];
   merged: Array<{ taskId: string; branch: string; message: string; tip: string; commit: string }> = [];
@@ -208,6 +209,7 @@ export class FakeWorktree {
         return { ok: true, commit };
       },
       removeTaskWorktree: async (_repo, runId, taskId) => {
+        if (this.removeGate) await this.removeGate;
         this.removedTasks.push(taskId);
         this.forget(runId, taskId);
       },
@@ -275,6 +277,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   if (opts.realRepositoryKey) delete ops.repositoryKey;
   const limitCalls: Array<[Ai, string]> = [];
   const limitValues: Partial<Record<Ai, AgentLimits | null>> = {};
+  const limitGate: { current: Promise<void> | null } = { current: null };
   // Shared by a restarted engine so times keep increasing across the restart, as Date.now() does.
   const clock = opts.clock ?? { value: 1_000 };
   const now = () => ++clock.value;
@@ -293,6 +296,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     agent: agent.run,
     limits: async (ai, model): Promise<LimitSnapshot> => {
       limitCalls.push([ai, model]);
+      if (limitGate.current) await limitGate.current;
       return { ai, model, readAt: now(), limits: limitValues[ai] ?? null };
     },
     termination: {
@@ -317,7 +321,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   }
 
   const fx = {
-    root, repo, docs, defsFile, runsDir, store, catalog, agent, wt, engine, limitCalls, limitValues, termination,
+    root, repo, docs, defsFile, runsDir, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
     confirmCalls, endCalls, policyBox, config,
     setPolicy(next: Record<string, unknown>) {
       policyBox.current = new FlowPolicy({ ...config, ...next } as ConstructorParameters<typeof FlowPolicy>[0]);

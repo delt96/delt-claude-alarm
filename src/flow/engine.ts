@@ -986,6 +986,13 @@ export class FlowEngine extends EventEmitter {
         return fs.readFileSync(real, 'utf8');
       },
       waitChange: () => ctx.changed.promise,
+      alive: () => {
+        const current = this.deps.store.get(runId);
+        return !!current && liveStep(current);
+      },
+      abortAll: () => {
+        for (const controller of ctx.controllers.values()) controller.abort();
+      },
       checkLimit: async (ai, model, kind) => {
         const check = checkLimit(await this.readLimit(ai, model), kind, this.deps.now());
         return check.ok ? null : { kind: 'limit_wait', ai, reason: check.reason, threshold: check.threshold, resetsAt: check.resetsAt };
