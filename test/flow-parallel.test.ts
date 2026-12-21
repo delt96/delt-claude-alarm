@@ -907,6 +907,47 @@ test('a merge left by a restart is aborted and an already merged task is recorde
   assert.equal(fx2.agent.calls.filter((c) => roleOf(c) === 'implement').length, 0);
 });
 
+test('a task call that failed with its end unconfirmed is not retried by onFail', async (t) => {
+  const fx = setup(t, { defs: [{ ...parallelDef({ reviewEach: { ai: 'codex' } }), nodes: parallelDef({ reviewEach: { ai: 'codex' } }).nodes.map((n) => (n.id === 'implement' ? { ...n, onFail: { mode: 'retry' as const, times: 2 } } : n)) }] });
+  const text = planText(T1_T2);
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text };
+    if (role === 'review' && !isFinal(req) && taskOf(req) === 'T1') return { status: 'failed', text: null, error: 'gone', terminationConfirmed: false };
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: 'parallel' });
+  await fx.approve(id);
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  const t1 = waiting.steps.implement.tasks!.T1;
+  assert.equal(t1.status, 'failed');
+  assert.ok(t1.pause?.kind === 'failure' && /종료를 확인하지 못함/.test(t1.pause.error));
+  assert.equal(t1.failures, 0);
+  assert.equal(fx.agent.calls.filter((c) => roleOf(c) === 'review' && !isFinal(c) && taskOf(c) === 'T1').length, 1);
+  assert.equal(fx.agent.calls.filter((c) => roleOf(c) === 'implement' && taskOf(c) === 'T1').length, 1);
+  assert.equal(waiting.steps.implement.tasks!.T2.status, 'merged');
+});
+
+test('a task that committed before a restart keeps its commits', async (t) => {
+  const { fx, id } = await stoppedMidStep(t, T1_T2, { implement: { reviewEach: { ai: 'codex' } } });
+  fx.store.update(id, (r) => {
+    const t1 = r.steps.implement.attempts.find((a) => a.lane === 'T1')!;
+    t1.outcome = 'completed';
+    t1.checkpoint.commits = ['s1'];
+  });
+  const fx2 = restarted(fx);
+  fx2.wt.seedTask(id, 'T1', 'base0', ['s1']);
+  fx2.wt.seedTask(id, 'T2', 'base0', ['s2']);
+  await fx2.engine.recover();
+  await fx2.engine.resolve(id, 'implement', 'retry');
+  const done = await fx2.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx2.wt.taskCreated, []);
+  assert.deepEqual(fx2.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf), ['T2']);
+  assert.deepEqual(fx2.agent.calls.filter((c) => roleOf(c) === 'review' && !isFinal(c)).map(taskOf).toSorted(), ['T1', 'T2']);
+  assert.equal(fx2.wt.merged.find((m) => m.taskId === 'T1')?.tip, 's1');
+  assert.ok(fx2.wt.commits.some((c) => c.hash === 's2'));
+  assert.deepEqual(Object.values(done.steps.implement.tasks!).map((s) => s.status), ['merged', 'merged']);
+});
+
 test('the sdd preset still implements tasks one by one', async (t) => {
   const fx = setup(t);
   const seen = concurrency();

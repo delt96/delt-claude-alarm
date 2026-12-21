@@ -251,6 +251,25 @@ async function recoverActive(ctx: StepContext, task: PlanTask): Promise<StepOutc
       if (state.status === 'reviewing') t.stage = 'review';
     }) ? null : STALE;
   }
+  // Commits on the task branch are kept: settled ones from a finished implement call go on to review, and any others
+  // (the AI's own, from a cut call) stay under a new implement call in the same worktree.
+  let head: string | undefined;
+  if (state.worktree !== undefined && state.headBefore !== undefined) {
+    try {
+      head = await ctx.wt.headOf(state.worktree);
+    } catch {
+      head = undefined;
+    }
+  }
+  if (head !== undefined && head !== state.headBefore) {
+    const built = step.attempts.some((a) => a.lane === task.id && a.outcome === 'completed'
+      && a.checkpoint.headBefore === state.headBefore && a.checkpoint.commits.length > 0);
+    return ctx.progress((s) => {
+      const t = s.tasks![task.id];
+      t.status = 'queued';
+      if (built) t.stage = 'review';
+    }) ? null : STALE;
+  }
   // Removed by location, not by the recorded path: a death between making the worktree and recording it leaves one unrecorded.
   try {
     await ctx.wt.removeTaskWorktree(ctx.repoPath, ctx.runId, task.id);
@@ -343,8 +362,11 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       else if (status !== 'limit_wait') includeLimited = true;
       return;
     }
-    const error = result.type === 'fail' ? result.error : `작업 ${task.id}: 예상하지 못한 결과(${result.type})`;
-    const retry = taskStates(ctx)[task.id].failures < retries;
+    const failure = result.type === 'fail' ? result.error : `작업 ${task.id}: 예상하지 못한 결과(${result.type})`;
+    // A call whose end is unconfirmed may still be writing in the task worktree: a new call there must wait for a person.
+    const blocked = taskRetryBlock(ctx.run().steps[ctx.node.id], task.id);
+    const error = blocked ? `${failure}\n${blocked}` : failure;
+    const retry = !blocked && taskStates(ctx)[task.id].failures < retries;
     const recorded = retry
       ? ctx.progress((s) => {
         const t = s.tasks![task.id];
