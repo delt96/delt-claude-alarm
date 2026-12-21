@@ -1171,6 +1171,49 @@ test('a limited reviewer waits and a recheck reruns only that reviewer', async (
   assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
 });
 
+test('a task fix on a new thread carries the run input, the task folder and the task range', async (t) => {
+  let rejected = false;
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    implement: { taskReview: { reviewers: [[{ ai: 'codex' }]], maxRework: 1, fixRounds: [{ upTo: 1, by: [{ ai: 'claude' }] }] } },
+    script: (req, role) => {
+      if (role !== 'review' || isFinal(req) || rejected) return undefined;
+      rejected = true;
+      return REJECT;
+    },
+  });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  const [fix] = fx.agent.calls.filter((c) => roleOf(c) === 'fix');
+  assert.equal(fix.threadRef, undefined);
+  assert.equal(fix.model, 'claude-m');
+  const headBefore = done.steps.implement.attempts.find((a) => a.role === 'implement' && a.lane === 'T1')!.checkpoint.headBefore!;
+  assert.match(fix.brief, /# 작업 지시\n할 일/);
+  assert.match(fix.brief, /# 작업 폴더\n지금 폴더는 이 작업만을 위한 worktree다.[^\n]*\n이 작업의 파일: a\.txt/);
+  assert.ok(fix.brief.includes(`# 이 작업의 변경\n이 작업의 커밋은 ${headBefore}..HEAD 범위다.`), fix.brief);
+});
+
+test('a task\'s fallback fix keeps the implementer\'s lane thread for the next same-thread round', async (t) => {
+  let claudeBusy = false;
+  let reviews = 0;
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    node: { ai: undefined, roles: [{ ai: 'claude', model: 'claude-m', effort: 'low' }, { ai: 'codex', model: 'codex-m', effort: 'high' }] },
+    implement: { taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] } },
+    limitsFor: (ai) => (ai === 'claude' && claudeBusy ? BUSY_CODEX : null),
+    script: (req, role) => {
+      if (role === 'review' && !isFinal(req)) {
+        reviews += 1;
+        if (reviews === 1) claudeBusy = true;
+        return reviews <= 2 ? REJECT : undefined;
+      }
+      if (role === 'fix') claudeBusy = false;
+      return req.threadRef ? { threadRef: req.threadRef } : undefined;
+    },
+  });
+  await fx.until(id, (r) => r.status === 'done');
+  const implement = fx.agent.calls.find((c) => roleOf(c) === 'implement')!;
+  const fixes = fx.agent.calls.filter((c) => roleOf(c) === 'fix');
+  assert.deepEqual(fixes.map((c) => [c.model, c.threadRef?.id]), [['codex-m', undefined], ['claude-m', `thread-${fx.agent.calls.indexOf(implement)}`]]);
+});
+
 const JUDGE = '# 물음: 리뷰 지적 판정';
 const isJudge = (req: AgentRequest, role: string) => role === 'conductor' && req.brief.includes(JUDGE);
 const askAll = { text: JSON.stringify({ rulings: [{ id: 'F1', action: 'ask', reason: '사람이 볼 것', dupOf: '' }], summary: '판정 요약' }) };

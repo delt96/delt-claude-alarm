@@ -51,6 +51,8 @@ export type AgentCall = {
   // Called once the attempt is recorded, so a caller that stopped waiting knows whether a call went out.
   onLaunch?: () => void;
   threadRef?: ThreadRef;
+  // Threads to choose from by the model the call ends up using; tried before threadRef.
+  threads?: ThreadRef[];
   outputSchema?: object;
   keepThread: boolean;
   commitMessage?: string;
@@ -279,7 +281,24 @@ export const taskSection = (task: PlanTask) => `# 작업 ${task.id}: ${task.titl
 // The saved thread as it is: the engine resumes it only when the model it picks is the one that started it.
 export const sameThread = (step: StepState, lane?: string): ThreadRef | undefined =>
   (lane === undefined ? step.threadRef : step.tasks?.[lane]?.threadRef);
+// Each model keeps its own thread of the task, so a fallback model's fix does not replace the implementer's thread.
+// Runs saved before taskThreads fall back to the step or lane thread.
+export const taskThreads = (step: StepState, taskId: string, lane?: string): ThreadRef[] => {
+  const own = step.taskThreads?.[taskId];
+  if (own) return own;
+  const old = sameThread(step, lane);
+  return old ? [old] : [];
+};
 export const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
+
+export function folderSection(task: PlanTask): string {
+  const files = task.files === undefined ? '정해지지 않음' : task.files.length === 0 ? '없음' : task.files.join(', ');
+  return [
+    '# 작업 폴더',
+    '지금 폴더는 이 작업만을 위한 worktree다. 다른 작업이 각자의 worktree에서 동시에 돌고 있으니 이 작업의 범위 밖은 고치지 않는다.',
+    `이 작업의 파일: ${files}`,
+  ].join('\n');
+}
 
 export const CALL_FAILURE = { failed: 'AI 호출 실패', interrupted: 'AI 호출이 중단됨', timedOut: 'AI 호출 시간 초과' };
 
@@ -452,16 +471,16 @@ export async function commitAttempt(ctx: StepContext, attemptId: string, message
   return ctx.settle(attemptId, { outcome: 'completed', commits }) ? null : STALE;
 }
 
-export type FixAssignee = { roles: RoleList; threadRef?: ThreadRef; keepThread: boolean; round?: number };
+export type FixAssignee = { roles: RoleList; threads?: ThreadRef[]; keepThread: boolean; round?: number };
 
 export async function fixCall(
-  ctx: StepContext, brief: string, message: string, taskId?: string, place: Place = { worktree: ctx.worktree }, who?: FixAssignee,
+  ctx: StepContext, brief: AgentCall['brief'], message: string, taskId?: string, place: Place = { worktree: ctx.worktree }, who?: FixAssignee,
 ): Promise<StepOutcome | null> {
   const node = ctx.node;
   const c = await ctx.callAgent({
     roles: who?.roles ?? (taskId === undefined ? wholeFixRoles(node) : nodeRoles(node)), limitKind: 'implement', brief, writes: true,
     ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
-    threadRef: who ? who.threadRef : sameThread(ctx.run().steps[node.id], place.lane), keepThread: who?.keepThread ?? true,
+    ...(who ? { threads: who.threads } : { threadRef: sameThread(ctx.run().steps[node.id], place.lane) }), keepThread: who?.keepThread ?? true,
     ...(who?.round !== undefined && { round: who.round }), commitMessage: message, role: 'fix', withAsk: true,
   });
   const bad = notCompleted(c);
@@ -483,7 +502,7 @@ function taskFixAssignee(ctx: StepContext, review: TaskReview, task: PlanTask, r
     const built = step.attempts.filter((a) => a.taskId === task.id && a.role === 'implement' && a.outcome === 'completed').at(-1);
     const roles = implementRoles(node, tier);
     const from = built?.roleIndex ?? 0;
-    return { roles: from < roles.length ? roles.slice(from) : roles, threadRef: sameThread(step, lane), keepThread: true, round };
+    return { roles: from < roles.length ? roles.slice(from) : roles, threads: taskThreads(step, task.id, lane), keepThread: true, round };
   }
   if (by === 'tierUp') {
     const setup = node.implement?.tiers;
@@ -521,14 +540,17 @@ async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFi
 
 const STOP_ORDER: Array<StepOutcome['type']> = ['stale', 'pause', 'fail'];
 
-// Results already in the round for this HEAD are kept, so a retry or a limit recheck calls only the reviewers without one.
+// Results already in the round for this HEAD, scope and reviewer lists are kept, so a retry or a limit recheck calls only the
+// reviewers without one; a recheck's results never stand in for a full review's.
 async function reviewRound(
-  ctx: StepContext, task: PlanTask, reviewers: RoleList[], head: string, brief: string, place: Place,
+  ctx: StepContext, task: PlanTask, reviewers: RoleList[], scope: NonNullable<ReviewRound['scope']>, head: string, brief: string, place: Place,
 ): Promise<{ results: ReviewResult[] } | { outcome: StepOutcome }> {
   const nodeId = ctx.node.id;
   const saved = ctx.run().steps[nodeId].reviewRounds?.[task.id];
-  if (!saved || saved.head !== head || saved.results.length !== reviewers.length) {
-    if (!ctx.progress((s) => { (s.reviewRounds ??= {})[task.id] = { head, results: reviewers.map(() => null) }; })) return { outcome: STALE };
+  const same = saved !== undefined && saved.head === head && saved.scope === scope && JSON.stringify(saved.reviewers) === JSON.stringify(reviewers);
+  if (!same) {
+    const round: ReviewRound = { head, scope, reviewers, results: reviewers.map(() => null) };
+    if (!ctx.progress((s) => { (s.reviewRounds ??= {})[task.id] = round; })) return { outcome: STALE };
   }
   const missing = ctx.run().steps[nodeId].reviewRounds![task.id].results.flatMap((r, i) => (r === null ? [i] : []));
   const outcomes = await Promise.all(missing.map(async (i): Promise<StepOutcome | null> => {
@@ -567,7 +589,16 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
       const who = taskFixAssignee(ctx, review, task, round, place.lane);
       // A fix that commits nothing leaves HEAD as it was; without this the last round's results would be merged again.
       if (!ctx.progress((s) => { delete s.reviewRounds?.[task.id]; })) return STALE;
-      const brief = join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending.findings)}`]);
+      const findings = pending.findings;
+      // A new thread has none of the implementation's conversation, so it gets the run's input, the task's folder and range again.
+      const brief = ({ resumed }: BriefPick) => join([
+        BRIEF_HEAD.fix,
+        resumed ? '' : inputText(ctx, ctx.run(), true),
+        resumed || place.lane === undefined ? '' : folderSection(task),
+        taskSection(task),
+        resumed ? '' : `# 이 작업의 변경\n이 작업의 커밋은 ${headBefore}..HEAD 범위다. git log ${headBefore}..HEAD 와 git diff ${headBefore}..HEAD 로 본다.`,
+        `# 리뷰 지적\n${findingsText(findings)}`,
+      ]);
       const fixed = await fixCall(ctx, brief, `fix: review round ${round}`, task.id, place, who);
       if (fixed) return fixed;
     }
@@ -585,7 +616,7 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
     } catch (err) {
       return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
     }
-    const round = await reviewRound(ctx, task, reviewers, head, brief, place);
+    const round = await reviewRound(ctx, task, reviewers, scoped ? 'recheck' : 'full', head, brief, place);
     if ('outcome' in round) return round.outcome;
     const verdict = mergeVerdicts(round.results);
     let fix = verdict.verdict === 'pass' ? null : verdict.findings;
@@ -605,8 +636,8 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
       }) ? null : STALE;
     }
     const tr = ctx.run().steps[nodeId].taskRework[task.id] ?? { count: 0, extra: 0 };
+    // recheckOf stays until the person's or conductor's decision on this pause, so a re-entry at this HEAD rechecks the same scope.
     if (tr.count >= max + tr.extra) {
-      if (!ctx.progress((s) => { delete s.taskRework[task.id]?.recheckOf; })) return STALE;
       return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: tr.count, maxRework: max + tr.extra, taskId: task.id } };
     }
     if (!ctx.progress((s) => {

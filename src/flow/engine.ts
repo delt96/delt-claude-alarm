@@ -723,6 +723,7 @@ export class FlowEngine extends EventEmitter {
           if (pause.taskId !== undefined) {
             if (!s.tasksDone.includes(pause.taskId)) s.tasksDone.push(pause.taskId);
             delete s.taskRework[pause.taskId]?.pendingFix;
+            delete s.taskRework[pause.taskId]?.recheckOf;
             s.status = 'running';
           } else {
             s.status = 'done';
@@ -745,6 +746,7 @@ export class FlowEngine extends EventEmitter {
             const rework = (s.taskRework[taskId] ??= { count: 0, extra: 0 });
             rework.extra += 1;
             rework.pendingFix = { findings: pause.findings };
+            delete rework.recheckOf;
             s.status = 'running';
             r.status = 'running';
           });
@@ -957,6 +959,7 @@ export class FlowEngine extends EventEmitter {
         t.conflictRounds += 1;
         t.rework = { files: pause.files };
         delete t.threadRef;
+        delete s.taskThreads?.[taskId];
         delete t.stage;
         s.taskRework[taskId] = { count: 0, extra: 0 };
         delete s.reviewRounds?.[taskId];
@@ -967,6 +970,7 @@ export class FlowEngine extends EventEmitter {
         t.status = 'merge_wait';
         delete t.stage;
         delete s.taskRework[taskId]?.pendingFix;
+        delete s.taskRework[taskId]?.recheckOf;
       });
     } else if (d.action === 'extra_rework' && pause.kind === 'review_exhausted') {
       if (d.reworkTo !== undefined && d.reworkTo !== d.nodeId) throw bad('작업별 리뷰의 한 번 더는 이 구현 단계에서만 함');
@@ -974,6 +978,7 @@ export class FlowEngine extends EventEmitter {
         const rework = (s.taskRework[taskId] ??= { count: 0, extra: 0 });
         rework.extra += 1;
         rework.pendingFix = { findings: pause.findings };
+        delete rework.recheckOf;
         t.status = 'queued';
         t.stage = 'review';
       });
@@ -1207,6 +1212,7 @@ export class FlowEngine extends EventEmitter {
         delete s.helperNotes;
         delete s.asks;
         delete s.reviewRounds;
+        delete s.taskThreads;
         delete s.loop;
         for (const rework of Object.values(s.taskRework)) delete rework.recheckOf;
       }
@@ -1905,9 +1911,9 @@ export class FlowEngine extends EventEmitter {
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
     if (!pick.ok) return { type: 'pause', pause: pick.pause };
     const { used, index, before, fellBack } = pick;
-    const ref = call.threadRef;
-    const resumed = ref !== undefined && ref.ai === used.ai
-      && (ref.model === undefined || (ref.model === used.model && ref.effort === used.effort));
+    const startedBy = (r: ThreadRef) => r.ai === used.ai && (r.model === undefined || (r.model === used.model && r.effort === used.effort));
+    const ref = [...(call.threads ?? []), ...(call.threadRef ? [call.threadRef] : [])].find(startedBy);
+    const resumed = ref !== undefined;
     let brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
     const cwd = call.cwd ?? run.worktree;
     if (cwd === undefined) throw new Error('worktree 정보가 없어 AI를 부를 수 없음');
@@ -2037,6 +2043,10 @@ export class FlowEngine extends EventEmitter {
         if (call.side) (r.conductor ??= { log: [] }).threadRef = kept;
         else if (call.lane === undefined) s.threadRef = kept;
         else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = kept;
+        if (!call.side && call.taskId !== undefined) {
+          const others = (s.taskThreads?.[call.taskId] ?? []).filter((t) => t.ai !== kept.ai || t.model !== kept.model || t.effort !== kept.effort);
+          (s.taskThreads ??= {})[call.taskId] = [...others, kept];
+        }
       }
     });
     if (!counted) return { type: 'stale', attemptId };

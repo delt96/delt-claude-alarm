@@ -2,8 +2,8 @@ import { logger } from '../shared/logger.js';
 import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
-  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, implementRoles, join, messageOf, notCompleted, reviewTask, sameThread, short, taskBriefNote,
-  taskHelperNotes, taskSection, taskTier,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, folderSection, implementRoles, join, messageOf, notCompleted, reviewTask, sameThread, short,
+  taskBriefNote, taskHelperNotes, taskSection, taskTier,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
@@ -62,15 +62,6 @@ function recordMerged(s: StepState, taskId: string, at: number, mergeCommit: str
   (s.taskEvents ??= []).push(mergeCommit
     ? { at, taskId, kind: 'merged', detail: short(mergeCommit) }
     : { at, taskId, kind: 'merged_empty', detail: '' });
-}
-
-function folderSection(task: PlanTask): string {
-  const files = task.files === undefined ? '정해지지 않음' : task.files.length === 0 ? '없음' : task.files.join(', ');
-  return [
-    '# 작업 폴더',
-    '지금 폴더는 이 작업만을 위한 worktree다. 다른 작업이 각자의 worktree에서 동시에 돌고 있으니 이 작업의 범위 밖은 고치지 않는다.',
-    `이 작업의 파일: ${files}`,
-  ].join('\n');
 }
 
 async function reworkSection(ctx: StepContext, rework: NonNullable<TaskState['rework']>, worktree: string): Promise<string> {

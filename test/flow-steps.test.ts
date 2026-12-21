@@ -226,11 +226,14 @@ test('implement: past maxRework a per-task review pauses with the task id; one m
   pause = fx.pause(id);
   assert.ok(pause.kind === 'review_exhausted' && pause.reworkCount === 3 && pause.maxRework === 3);
   assert.equal(fx.agent.roles().filter((r) => r === 'fix').length, 3);
-  assert.deepEqual(fx.get(id).steps.implement.taskRework.T1, { count: 3, extra: 1 });
+  const { recheckOf, ...counts } = fx.get(id).steps.implement.taskRework.T1;
+  assert.deepEqual(counts, { count: 3, extra: 1 });
+  assert.equal(recheckOf?.[0].title, '고칠 것');
 
   await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'proceed' });
   const run = await fx.until(id, (r) => r.status === 'done');
   assert.deepEqual(run.steps.implement.tasksDone, ['T1', 'T2']);
+  assert.equal(run.steps.implement.taskRework.T1.recheckOf, undefined);
 });
 
 test('implement: a changed original repository pauses with repo_changed; continue goes on', async (t) => {

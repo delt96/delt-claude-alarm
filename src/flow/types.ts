@@ -158,6 +158,9 @@ export type TaskEvent = { at: number; taskId: string; kind: 'merged' | 'merged_e
 
 export type ReviewRound = {
   head: string;
+  // Absent in runs saved before they were recorded; such a round is never reused.
+  scope?: 'full' | 'recheck';
+  reviewers?: RoleList[];
   // by is the role label of the model that ran.
   results: Array<{ verdict: 'pass' | 'reject'; findings: ReviewFinding[]; by: string } | null>;
 };
@@ -193,6 +196,8 @@ export type StepState = {
   helperNotes?: Record<string, string[]>;
   asks?: Record<string, number>;
   reviewRounds?: Record<string, ReviewRound>; // Keyed by task id.
+  // Keyed by task id: the latest thread of each model (ai, model, effort) that implemented or fixed the task.
+  taskThreads?: Record<string, ThreadRef[]>;
   loop?: LoopState;
   tasksDone: string[];
   threadRef?: ThreadRef;

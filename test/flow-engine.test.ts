@@ -1722,6 +1722,104 @@ test('a same-thread fix whose implementer is limited moves to the next model of 
   assert.deepEqual([attempt.roleIndex, attempt.fellBack?.length, attempt.round], [1, 1, 1]);
 });
 
+test('a fix on a new thread gets the plan, the run input and the task range; a resumed fix does not', async (t) => {
+  const def = linearDef('fix-context', [
+    { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+    {
+      id: 'implement', kind: 'implement', ai: 'claude', implement: {
+        mode: 'sequential', tiers: UP_TIERS,
+        taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 5, fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: 'tierUp' }] },
+      },
+    },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  let rejects = 4;
+  fx.agent.script = (req, role) => {
+    if (role === 'review') return req.brief.includes('# 작업 T1:') && rejects-- > 0 ? REJECT : undefined;
+    return echoThread(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const fixes = callsOfRole(fx, 'fix');
+  assert.deepEqual(fixes.map((req) => [req.model, req.threadRef !== undefined]), [
+    ['claude-m', true], ['claude-m', true], ['claude-m', true], ['codex-m', false],
+  ]);
+  const head = fx.get(id).steps.implement.attempts.find((a) => a.role === 'implement' && a.taskId === 'T1')!.checkpoint.headBefore!;
+  for (const req of fixes.slice(0, 3)) {
+    assert.doesNotMatch(req.brief, /# 앞 단계 산출물: plan/);
+    assert.doesNotMatch(req.brief, /# 이 작업의 변경/);
+  }
+  const fresh = fixes[3].brief;
+  assert.ok(fresh.startsWith(`${BRIEF_HEAD.fix}\n\n# 작업 지시\n할 일\n\n# 앞 단계 산출물: plan v1\n${PLAN_TEXT}`), fresh);
+  assert.ok(fresh.includes(`# 이 작업의 변경\n이 작업의 커밋은 ${head}..HEAD 범위다.`), fresh);
+  assert.match(fresh, /# 작업 T1: 첫 작업\n[^]*# 리뷰 지적\n- F1 \[important\] 고칠 것/);
+  assert.doesNotMatch(fresh, /# 작업 폴더/);
+});
+
+test('a fallback fix keeps the implementer\'s thread: the next same-thread round goes back to it', async (t) => {
+  let claudeBusy = false;
+  const def = reviewedDef('fix-own-thread', { taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] } }, {
+    roles: [{ ...CLAUDE_M }, { ...CODEX_M }],
+  });
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' && claudeBusy ? busy(85) : null) });
+  let reviews = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'review') {
+      reviews += 1;
+      if (reviews === 1) claudeBusy = true;
+      return reviews <= 2 ? REJECT : undefined;
+    }
+    if (role === 'fix') claudeBusy = false;
+    return echoThread(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [implement] = callsOfRole(fx, 'implement');
+  const implementThread = `thread-${fx.agent.calls.indexOf(implement)}`;
+  const fixes = callsOfRole(fx, 'fix');
+  assert.deepEqual(fixes.map((req) => [req.model, req.threadRef?.id]), [['codex-m', undefined], ['claude-m', implementThread]]);
+  const fallback = `thread-${fx.agent.calls.indexOf(fixes[0])}`;
+  assert.deepEqual(run.steps.implement.taskThreads?.T1.map((r) => [r.model, r.id]).toSorted(), [['claude-m', implementThread], ['codex-m', fallback]]);
+});
+
+test('an exhausted recheck keeps its scope when the step comes back at the same HEAD without a fix', async (t) => {
+  const def = reviewedDef('recheck-exhausted', {
+    taskReview: { reviewers: [[{ ai: 'codex' }]], recheck: [{ ai: 'gemini' }], maxRework: 1, fixRounds: [{ upTo: 1, by: 'same' }] },
+  });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role !== 'review') return undefined;
+    return req.ai === 'gemini' ? findingOf('남은 지적') : REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'review_exhausted');
+  const first = fx.pause(id);
+  assert.ok(first.kind === 'review_exhausted');
+  assert.equal(first.findings[0].title, '남은 지적');
+  const exhausted = fx.get(id).steps.implement;
+  assert.equal(exhausted.taskRework.T1.recheckOf?.[0].title, '고칠 것');
+  assert.equal(exhausted.reviewRounds?.T1.scope, 'recheck');
+  const reviewsBefore = callsOfRole(fx, 'review').length;
+
+  fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex').map((c) => ({ ...c })) });
+  await fx.engine.decide(id, { nodeId: 'implement', visit: first.visit, action: 'proceed' });
+  const blocked = fx.pause(id);
+  assert.ok(blocked.kind === 'failure' && blocked.permission === true);
+  fx.setPolicy({});
+  await fx.engine.resolve(id, 'implement', 'retry');
+  await fx.until(id, (r) => r.steps.implement.pause?.kind === 'review_exhausted' && r.steps.implement.pause.visit > blocked.visit);
+  const again = fx.pause(id);
+  assert.ok(again.kind === 'review_exhausted');
+  assert.deepEqual(again.findings.map((f) => f.title), ['남은 지적']);
+  const after = callsOfRole(fx, 'review').slice(reviewsBefore);
+  assert.ok(after.every((req) => req.ai === 'gemini' && req.brief.includes(RECHECK_HEAD)), JSON.stringify(after.map((req) => req.ai)));
+  assert.equal(callsOfRole(fx, 'fix').length, 1);
+
+  await fx.engine.decide(id, { nodeId: 'implement', visit: again.visit, action: 'proceed' });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.taskRework.T1.recheckOf, undefined);
+});
+
 test('with a recheck list only that list rereads the last findings', async (t) => {
   const def = reviewedDef('recheck-list', { taskReview: { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]], recheck: [{ ai: 'claude' }] } });
   const fx = setup(t, { defs: [def] });
