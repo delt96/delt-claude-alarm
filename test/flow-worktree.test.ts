@@ -421,6 +421,17 @@ test('keepTaskBranch leaves the commits under -r<round>', async (t) => {
   assert.equal(fs.existsSync(task.worktree), false);
 });
 
+test('keepTaskBranch called again for the same round returns the kept branch', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const task = await createTaskWorktree(repo, runId, 'T2', base);
+  const tip = commitFile(task.worktree, 'two.txt', 'two\n', 'two');
+  const kept = await keepTaskBranch(repo, runId, 'T2', 1);
+  assert.equal(await keepTaskBranch(repo, runId, 'T2', 1), kept);
+  assert.equal(git(repo, 'rev-parse', kept).trim(), tip);
+  assert.equal(git(repo, 'branch', '--list', task.branch), '');
+  assert.equal(fs.existsSync(task.worktree), false);
+});
+
 test('abortLeftoverMerge undoes a merge left in progress', async (t) => {
   const { repo, runId, worktree, base } = await taskFixture(t);
   const task = await createTaskWorktree(repo, runId, 'T1', base);

@@ -480,6 +480,45 @@ test('rework_task keeps the old branch and redoes the task on a new thread with 
   assert.ok(report.includes('| T2 | 합침 | m1 | - |'));
 });
 
+test('a task whose context dies right after its old branch is kept still starts again', async (t) => {
+  const gates = { T2: deferred(), keep: deferred() };
+  let t2Calls = 0;
+  let store: { thrown: boolean } = { thrown: false };
+  const { fx, id } = await startParallel(t, T1_T2, {
+    script: async (req, role) => {
+      if (role !== 'implement' || taskOf(req) !== 'T2' || ++t2Calls > 1) return undefined;
+      await gates.T2.promise;
+      return { status: 'failed', text: null, error: 'boom' };
+    },
+    before: (fx) => {
+      conflictOnT1(fx);
+      fx.wt.keepGate = gates.keep.promise;
+      store = failStoreOnce(fx, (r) => r.steps.implement?.tasks?.T2?.status === 'failed');
+    },
+  });
+  const paused = await fx.until(id, (r) => r.steps.implement.tasks?.T1.status === 'awaiting');
+  await fx.engine.decide(id, { nodeId: 'implement', visit: taskPause(paused, 'T1').visit, action: 'rework_task', taskId: 'T1' });
+  await fx.waitFor(() => fx.wt.keepWaiting);
+  gates.T2.resolve();
+  await fx.waitFor(() => store.thrown);
+  gates.keep.resolve();
+  const failed = await fx.pauseOf(id, 'failure');
+  const kept = `flow/${id}-T1-r1`;
+  assert.equal(failed.steps.implement.tasks!.T1.rework?.keptBranch, undefined);
+  assert.deepEqual(failed.steps.implement.tasks!.T1.keptBranches, []);
+
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.wt.keptBranches.map((k) => k.branch), [kept, kept]);
+  const task = done.steps.implement.tasks!.T1;
+  assert.equal(task.status, 'merged');
+  assert.deepEqual(task.keptBranches, [kept]);
+  assert.equal(task.rework?.keptBranch, kept);
+  const t1 = fx.agent.calls.filter((c) => roleOf(c) === 'implement' && taskOf(c) === 'T1');
+  assert.equal(t1.length, 2);
+  assert.ok(t1[1].brief.includes(kept));
+});
+
 test('a stale visit or a missing taskId visit is refused', async (t) => {
   const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], { before: conflictOnT1 });
   const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');

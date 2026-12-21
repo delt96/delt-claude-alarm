@@ -115,6 +115,8 @@ export class FakeWorktree {
   removeGate: Promise<void> | null = null;
   headGate: Promise<void> | null = null;
   commitGate: Promise<void> | null = null;
+  keepGate: Promise<void> | null = null;
+  keepWaiting = false;
   headWaiting = false;
   commitWaiting = new Set<string>();
   abortedMerges = 0;
@@ -231,6 +233,10 @@ export class FakeWorktree {
         const branch = `${this.location(runId, taskId).branch}-r${round}`;
         this.keptBranches.push({ taskId, round, branch });
         this.forget(runId, taskId);
+        if (this.keepGate) {
+          this.keepWaiting = true;
+          await this.keepGate;
+        }
         return branch;
       },
       abortLeftoverMerge: async () => {

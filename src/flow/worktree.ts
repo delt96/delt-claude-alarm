@@ -272,6 +272,9 @@ export async function keepTaskBranch(repoPath: string, runId: string, taskId: st
   const { branch } = taskLocation(runId, taskId);
   await removeTaskWorktree(repoPath, runId, taskId, { keepBranch: true });
   const kept = `${branch}-r${round}`;
+  const heads = (await git(repoPath, 'for-each-ref', '--format=%(refname)', `refs/heads/${branch}`, `refs/heads/${kept}`)).split('\n');
+  // A caller that died after an earlier rename calls again for the same round; the move is already done.
+  if (!heads.includes(`refs/heads/${branch}`) && heads.includes(`refs/heads/${kept}`)) return kept;
   await git(repoPath, 'branch', '-m', '--', branch, kept);
   return kept;
 }

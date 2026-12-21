@@ -782,7 +782,7 @@ export class FlowEngine extends EventEmitter {
       delete t.pause;
       change(s, t);
       if (decision) r.decisions.push({ ...decision, active: true, at: this.deps.now() });
-      if (r.current === nodeId && (s.status === 'awaiting' || s.status === 'limit_wait')) {
+      if (r.current === nodeId && (s.status === 'awaiting' || s.status === 'limit_wait') && (s.pause === undefined || s.pause.kind === 'limit_wait')) {
         delete s.pause;
         s.status = 'running';
         r.status = 'running';

@@ -644,7 +644,9 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
     const tasks = run.steps[id]?.tasks;
     if (node?.kind !== 'implement' || node.implement?.mode !== 'parallel' || !tasks) continue;
     out.push(`## 작업: ${node.label}`, '', '| 작업 | 상태 | 합친 커밋 | 남긴 브랜치 |', '|---|---|---|---|');
-    for (const [taskId, t] of Object.entries(tasks)) {
+    const ids = new Set([...planTasksOf(run, id).map((task) => task.id), ...Object.keys(tasks)]);
+    for (const taskId of [...ids].filter((x) => tasks[x])) {
+      const t = tasks[taskId];
       const state = t.status === 'merged' && t.empty ? '합침(변경 없음)' : TASK_STATUS_NAME[t.status];
       out.push(`| ${cell(taskId)} | ${state} | ${t.mergeCommit ? short(t.mergeCommit) : '-'} | ${cell(t.keptBranches.join(', ') || '-')} |`);
     }
