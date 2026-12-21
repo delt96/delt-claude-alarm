@@ -244,7 +244,14 @@
   table { width: 100%; border-collapse: collapse; }
   th, td { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th { font-weight: 500; color: var(--text-dim); }
+  .task-table-wrap { overflow-x: auto; }
   .task-table td:nth-child(2) { white-space: normal; }
+  .task-table td.task-notes { white-space: normal; min-width: 8em; }
+  .loop-table td:last-child { white-space: pre-line; overflow-wrap: anywhere; }
+  .conductor-log summary { cursor: pointer; }
+  .conductor-log .why { white-space: pre-wrap; }
+  .ruling-findings li + li { margin-top: 8px; }
+  .box .ruling-findings select { width: auto; }
   tbody tr { cursor: pointer; }
   tbody tr:hover { background: var(--surface); }
   tbody tr.sel { background: var(--surface-2); }
@@ -331,7 +338,7 @@
   const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
   const AI_NAMES = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
   const KIND_NAMES = { chat: '대화', write: '작성', implement: '구현', review: '리뷰', approve: '사람 확인', report: '보고' };
-  const ROLE_NAMES = { implement: '구현', review: '리뷰', fix: '수정' };
+  const ROLE_NAMES = { implement: '구현', review: '리뷰', fix: '수정', conductor: '지휘', helper: '도움', judge: '판정' };
   const OUTCOME_NAMES = { completed: '완료', failed: '실패', interrupted: '중단됨', timedOut: '시간 초과', stale: '무효' };
   const STEP_STATUS = {
     pending: '대기', running: '진행', awaiting: '대기', done: '완료', failed: '실패', skipped: '건너뜀',
@@ -339,12 +346,15 @@
   };
   const PAUSE_STATUS = {
     chat: '대화 대기', approve: '승인 대기', limit_wait: '한도 대기', repo_changed: '원본 변경 확인',
-    review_exhausted: '되돌림 소진', failure: '실패', recovery: '중단됨',
+    review_exhausted: '되돌림 소진', failure: '실패', recovery: '중단됨', merge_conflict: '합치기 충돌',
+    conductor_ask: '지휘자 질문', loop_max: '바퀴 소진',
   };
   const RUN_STATUS = { running: '진행', awaiting: '대기', done: '완료', failed: '실패', cancelled: '취소됨', aborted: '중단됨' };
   const ACTION_NAMES = {
     approve: '승인', reject: '반려', proceed: '진행', extra_rework: '한 번 더', continue: '계속', release: '해제',
     confirm: '대화 확정', abort: '중단', review_reject: '리뷰 반려', rework_task: 'AI 재작업',
+    rule_findings: '지적 판정', loop_more: '더 돌림', loop_next_model: '다음 모델로', retry: '다시 시도',
+    tier_up: '등급 올려 다시', ask: '사람에게',
   };
   const TASK_STATUS = {
     queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침',
@@ -356,6 +366,11 @@
 
   function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  }
+
+  function actionName(decision) {
+    if (decision.startsWith('tier_up:')) return ACTION_NAMES.tier_up + '(' + decision.slice('tier_up:'.length) + ')';
+    return ACTION_NAMES[decision] || decision;
   }
 
   function isSafeId(value) {
@@ -466,6 +481,18 @@
     const prev = state.runs[run.id];
     if (prev && run.rev < prev.rev) return false;
     state.runs[run.id] = prev && prev.steps && !run.steps && run.rev === prev.rev ? { ...prev, ...run } : run;
+    if (run.steps && state.rulingPicks?.size) {
+      const active = new Set();
+      for (const step of Object.values(run.steps)) {
+        if (step.pause?.kind === 'conductor_ask') active.add(rulingKey(run.id, step.nodeId, step.pause.visit));
+        for (const [taskId, task] of Object.entries(step.tasks || {})) {
+          if (task?.pause?.kind === 'conductor_ask') active.add(rulingKey(run.id, step.nodeId, task.pause.visit, taskId));
+        }
+      }
+      for (const key of state.rulingPicks.keys()) {
+        if (key.startsWith(run.id + ':') && !active.has(key)) state.rulingPicks.delete(key);
+      }
+    }
     return true;
   }
 
@@ -481,7 +508,8 @@
     return selection.runId;
   }
 
-  const isOpenAttempt = (a) => a.termination === 'running' || a.termination === 'unconfirmed';
+  // Live side calls have their own watcher and never hold up a retry or release.
+  const isOpenAttempt = (a) => (a.termination === 'running' && !a.side) || a.termination === 'unconfirmed';
   const attemptsOfRun = (run) => Object.values(run.steps || {}).flatMap((s) => (s.attempts || []).map((a) => ({ step: s, a })));
   const describeHandle = (h) => (h.kind === 'process' ? '프로세스 ' + h.pid : 'Codex 턴 ' + h.turnId);
 
@@ -527,6 +555,27 @@
     return { id: 'release', label: '해제', via: 'decision', blocked: null, handles, reasons, confirm, ...extra };
   }
 
+  function rulingKey(runId, nodeId, visit, taskId) {
+    return runId + ':' + nodeId + ':' + (taskId ?? '') + ':' + visit;
+  }
+
+  function rulingValue(pause, picks, id) {
+    const action = picks && Object.hasOwn(picks, id) ? picks[id] : pause.rulings.find((r) => r.id === id)?.action;
+    return action === 'fix' || action === 'keep' ? action : '';
+  }
+
+  function rulingsReady(pause, picks) {
+    return pause.findings.every((f) => !!rulingValue(pause, picks, f.id));
+  }
+
+  function conductorAskActions(pause) {
+    if (pause.kind !== 'conductor_ask') return [];
+    return [
+      { id: 'rule_findings', label: '판정 보내기', via: 'decision', blocked: null },
+      { id: 'abort', label: ACTION_NAMES.abort, via: 'resolve', blocked: null },
+    ];
+  }
+
   function pauseActions(step, run) {
     const pause = step && step.pause;
     if (!pause || !run) return [];
@@ -538,6 +587,13 @@
         return [act('continue', '계속', 'decision'), act('abort', '중단', 'resolve')];
       case 'review_exhausted':
         return [act('proceed', '진행', 'decision'), act('extra_rework', '한 번 더', 'decision'), act('abort', '중단', 'resolve')];
+      case 'conductor_ask':
+        return conductorAskActions(pause);
+      case 'loop_max': {
+        const next = (step.loop?.rounds.at(-1)?.roleIndex ?? step.loop?.roleIndex ?? 0) + 1;
+        const blocked = next >= rolesOfNode(nodeOf(run.definition, step.nodeId)).length ? '다음 모델이 없음' : null;
+        return [act('loop_more', actionName('loop_more'), 'decision'), act('loop_next_model', actionName('loop_next_model'), 'decision', blocked), act('abort', '중단', 'resolve')];
+      }
       case 'failure':
       case 'recovery': {
         if (pause.kind === 'recovery' && !run.worktree) {
@@ -581,7 +637,7 @@
     return ((step && step.attempts) || []).flatMap((a) => {
       const base = { no: a.no, handles: (a.handles || []).map(describeHandle), error: a.error || '' };
       if (a.termination === 'unconfirmed') return [{ ...base, kind: 'unconfirmed', warn: true }];
-      if (a.termination === 'running' && !current.includes(a.id)) return [{ ...base, kind: 'leftover', warn: true }];
+      if (isOpenAttempt(a) && !current.includes(a.id)) return [{ ...base, kind: 'leftover', warn: true }];
       if (a.termination === 'abandoned') return [{ ...base, kind: 'abandoned', warn: false }];
       return [];
     });
@@ -714,30 +770,63 @@
     return '작업 ' + count('running', 'reviewing') + '개 진행 · ' + count(...TASK_WAITING) + '개 확인 필요 · ' + count('merged') + '/' + total + ' 합침';
   }
 
-  function planTasksOf(run) {
-    const plans = ((run && run.artifacts) || []).filter((a) => a.active && a.kind === 'plan' && Array.isArray(a.tasks));
-    return plans.length ? plans[plans.length - 1].tasks : [];
+  function planTasksOf(run, nodeId) {
+    const order = mainPathOf(run?.definition);
+    const before = order.slice(0, Math.max(0, order.indexOf(nodeId)));
+    const plans = (run?.artifacts || []).filter((a) => a.active && a.kind === 'plan' && before.includes(a.nodeId))
+      .sort((a, b) => before.indexOf(a.nodeId) - before.indexOf(b.nodeId) || a.version - b.version);
+    const tasks = plans.at(-1)?.tasks;
+    return tasks?.length ? tasks : [{ id: 'T1', title: '전체 작업' }];
+  }
+
+  function taskWho(step, taskId) {
+    const calls = (step?.attempts || []).filter((a) => (a.lane ?? a.taskId) === taskId);
+    const writes = calls.filter((a) => a.role === 'implement' || a.role === 'fix');
+    const last = writes.at(-1) ?? calls.filter((a) => a.role === undefined && a.checkpoint?.headBefore !== undefined).at(-1);
+    const notes = writes.flatMap((a) => (a.fellBack || []).map((from) => roleText(from) + ' 한도 초과로 넘김'));
+    const round = writes.filter((a) => a.role === 'fix' && a.round !== undefined).at(-1)?.round;
+    if (round !== undefined) notes.push('수정 ' + round + '회차');
+    for (const note of step?.helperNotes?.[taskId] || []) {
+      const heading = note.match(/^## (.+?) — ([^\r\n]+)/);
+      if (heading) notes.push('+ ' + heading[1] + ' ' + Array.from(heading[2]).slice(0, 10).join('') + '(A)');
+    }
+    const asks = step?.asks?.[taskId];
+    if (asks) notes.push('묻기 ' + asks + '회(B)');
+    return { main: last ? roleText(last) || '' : '', notes };
   }
 
   function taskRows(run, nodeId) {
-    const step = run && run.steps && run.steps[nodeId];
-    const states = (step && step.tasks) || {};
-    return planTasksOf(run).map((t) => {
-      const s = states[t.id];
-      const key = s ? s.status : 'queued';
+    const step = run?.steps?.[nodeId];
+    const tasks = planTasksOf(run, nodeId);
+    const parallel = isParallel(nodeOf(run?.definition, nodeId)) || !!step?.tasks;
+    const done = step?.tasksDone || [];
+    const pause = step?.pause;
+    const pausedTask = pause && (pause.taskId ?? tasks.find((t) => !done.includes(t.id))?.id);
+    const attempts = step?.attempts || [];
+    return tasks.map((t) => {
+      const s = step?.tasks?.[t.id];
+      const key = s?.status || 'queued';
+      const tier = step?.taskTiers?.[t.id];
+      let status;
+      if (parallel) status = key === 'merged' && s.empty ? '합침(변경 없음)' : TASK_STATUS[key] || key;
+      else if (done.includes(t.id)) status = '완료';
+      else if (t.id === pausedTask) status = PAUSE_STATUS[pause.kind] || stepStatusText(step);
+      else status = attempts.some((a) => a.taskId === t.id && isOpenAttempt(a)) ? '진행' : '대기';
       return {
         id: t.id,
         title: t.title,
         deps: t.deps === undefined ? '앞 작업' : t.deps.length ? t.deps.join(', ') : '없음',
-        status: key === 'merged' && s.empty ? '합침(변경 없음)' : TASK_STATUS[key] || key,
-        attempts: ((step && step.attempts) || []).filter((a) => a.lane === t.id).length,
+        tier: tier ? tier.tier + (tier.by === 'conductor' ? '↑' : '') : '',
+        who: taskWho(step, t.id),
+        status,
+        attempts: attempts.filter((a) => (a.lane ?? a.taskId) === t.id).length,
       };
     });
   }
 
   // Same rule as taskRetryBlock in src/flow/parallel.ts.
   function taskRetryBlock(step, taskId) {
-    const open = ((step && step.attempts) || []).filter((a) => a.lane === taskId && (a.termination === 'running' || a.termination === 'unconfirmed' || a.termination === 'abandoned'))
+    const open = ((step && step.attempts) || []).filter((a) => a.lane === taskId && (isOpenAttempt(a) || a.termination === 'abandoned'))
       .map((a) => '호출 ' + a.no);
     const reason = step && step.tasks && step.tasks[taskId] && step.tasks[taskId].retryBlockedReason;
     if (open.length > 0) return '작업 ' + taskId + '의 이전 AI 호출 종료를 확인하지 못함(' + open.join(', ') + ')' + (reason ? ': ' + reason : '');
@@ -750,6 +839,8 @@
     if (!pause) return [];
     const act = (id, label, via, blocked) => ({ id, label, via, taskId, visit: pause.visit, blocked: blocked || null });
     switch (pause.kind) {
+      case 'conductor_ask':
+        return conductorAskActions(pause).map((a) => ({ ...a, taskId, visit: pause.visit }));
       case 'merge_conflict':
         return [act('rework_task', 'AI 재작업', 'decision'), act('abort', '중단', 'resolve')];
       case 'failure': {
@@ -912,6 +1003,20 @@
       + (step ? '<div class="node-status">' + esc(stepStatusText(step)) + '</div>' : '');
   }
 
+  function conductorRows(run, nodeId) {
+    const applied = { opinion: ' (의견만)', failed: ' (실패)', person: ' (사람)' };
+    return (run?.conductor?.log || []).filter((entry) => nodeId === undefined || nodeId === entry.nodeId)
+      .map(({ at, taskId, kind, decision, reason, findingIds, applied: how }) => {
+        const task = taskId ? taskId + ' ' : '';
+        let text;
+        if (kind === 'findings') text = '리뷰 지적 ' + (findingIds?.length ?? 0) + '건: ' + decision;
+        else if (kind === 'brief') text = '브리프 보강: ' + decision;
+        else if (kind === 'ask') text = '구현 AI 질문 → 지휘자가 답함';
+        else text = (PAUSE_STATUS[kind] || kind) + ': ' + actionName(decision);
+        return { at, text: task + text + (applied[how] || ''), detail: [reason, findingIds?.join(', ')].filter(Boolean).join('\n') };
+      }).sort((a, b) => a.at - b.at);
+  }
+
   function runHistory(run) {
     if (!run || !run.steps) return [];
     const label = (id) => {
@@ -931,6 +1036,10 @@
           text: label(s.nodeId) + (what ? ' · ' + what : '') + (who ? ' · ' + who : '') + ' · ' + outcome
             + (a.error ? ': ' + a.error : '') + (end ? ' · ' + end : '') + ' (호출 ' + a.no + ')',
         });
+        if (a.fellBack?.length) {
+          const from = a.fellBack.map((role) => roleText(role) + ' 한도 초과').join(' · ');
+          rows.push({ kind: 'fallback', at: a.startedAt, nodeId: s.nodeId, active: true, text: '호출 ' + a.no + ': ' + from + ' → ' + roleText(a) });
+        }
       }
     }
     for (const s of Object.values(run.steps)) {
@@ -938,6 +1047,9 @@
         const what = e.kind === 'merged' ? '합침' + (e.detail ? ' · ' + e.detail : '') : e.kind === 'merged_empty' ? '합침(변경 없음)'
           : e.kind === 'conflict' ? '합치기 충돌' + (e.detail ? ': ' + e.detail : '') : 'AI 재작업';
         rows.push({ kind: 'task', at: e.at, nodeId: s.nodeId, active: true, text: label(s.nodeId) + ' 작업 ' + e.taskId + ' ' + what });
+      }
+      for (const entry of conductorRows(run, s.nodeId)) {
+        rows.push({ kind: 'conductor', at: entry.at, nodeId: s.nodeId, active: true, text: '지휘자: ' + entry.text });
       }
     }
     for (const a of run.artifacts || []) {
@@ -950,7 +1062,7 @@
       if (d.action === 'rework_task' && d.taskId) continue;
       rows.push({
         kind: 'decision', at: d.at, nodeId: d.nodeId, active: d.active,
-        text: label(d.nodeId) + (d.taskId ? ' 작업 ' + d.taskId : '') + ' ' + (ACTION_NAMES[d.action] || d.action) + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
+        text: label(d.nodeId) + (d.taskId ? ' 작업 ' + d.taskId : '') + ' ' + actionName(d.action) + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
           + (d.comment ? ': ' + d.comment : '') + (d.active ? '' : ' (비활성)'),
       });
     }
@@ -2273,7 +2385,7 @@
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
     flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), graphKey: '', connected: false,
     defs: null, defsError: '', defNotice: null, savedIssues: null, edit: null, editSeq: 0, editBusy: false, editMsg: null, wantFlow: null,
-    implementTab: null,
+    implementTab: null, rulingPicks: new Map(),
   };
   let socket = null;
   let editor = null;
@@ -2432,7 +2544,10 @@
       setFlash(runId, '허브에 연결되어 있지 않아 보내지 못함');
       return;
     }
-    state.decisionBusy = { runId, nodeId };
+    state.decisionBusy = {
+      runId, nodeId,
+      ...(action === 'rule_findings' && { rulingKey: rulingKey(runId, nodeId, visit, extra?.taskId) }),
+    };
     if (action === 'approve' || action === 'reject') state.preview = null;
     socket.send(JSON.stringify({ type: 'flow_decision', runId, nodeId, visit, action, ...(extra || {}) }));
     renderSide();
@@ -2473,8 +2588,12 @@
       case 'flow_run':
         if (mergeRun(state, msg.run)) renderAll();
         break;
-      case 'flow_decision_result':
-        state.decisionBusy = null;
+      case 'flow_decision_result': {
+        const pending = state.decisionBusy;
+        if (pending?.runId === msg.runId && pending.nodeId === msg.nodeId) {
+          state.decisionBusy = null;
+          if (msg.ok && pending.rulingKey) state.rulingPicks.delete(pending.rulingKey);
+        }
         if (msg.ok) {
           state.confirmRelease = null;
           state.rejectComment = '';
@@ -2484,6 +2603,7 @@
           setFlash(msg.runId, '거부됨: ' + (msg.error || '이유 없음'));
         }
         break;
+      }
       case 'usage_limits':
         state.limits = msg.limits || null;
         renderLimits();
@@ -2533,6 +2653,7 @@
       return;
     }
     if (action.via === 'cleanup') return runAction(run, action);
+    if (action.id === 'rule_findings') return sendRulings(run, step, step.pause);
     if (action.via === 'decision') {
       sendDecision(run.id, step.nodeId, step.pause.visit, action.id);
       return;
@@ -2954,8 +3075,10 @@
     const node = run.steps ? nodeOf(run.definition, run.current) : null;
     const order = run.definition ? mainPathOf(run.definition) : [];
     const pos = node ? order.indexOf(node.id) + 1 : 0;
-    const now = node ? '지금: ' + pos + '/' + order.length + ' ' + node.label + ' (' + comboText(node) + ', ' + stepStatusText(run.steps[node.id], !(isParallel(node) && run.steps[node.id])) + ')'
-      + (isParallel(node) && run.steps[node.id] ? ' — ' + taskSummaryText(run.steps[node.id], planTasksOf(run)) : '') : '';
+    const step = node && run.steps[node.id];
+    const now = node ? '지금: ' + pos + '/' + order.length + ' ' + node.label + ' (' + comboText(node) + ', ' + stepStatusText(step, !isParallel(node)) + ')'
+      + (isParallel(node) && step ? ' — ' + taskSummaryText(step, planTasksOf(run, node.id)) : '')
+      + (step?.loop ? ' — 반복 ' + step.loop.rounds.length + '/' + step.loop.budget + '바퀴' : '') : '';
     const actions = runActions(run);
     bar.hidden = false;
     bar.innerHTML = '<span class="grow">실행 <b>' + esc(run.id) + '</b> · ' + esc(run.defName) + ' · ' + esc(run.repoId) + (now ? ' · ' + esc(now) : '') + '</span>'
@@ -3425,9 +3548,42 @@
     return parts.join('');
   }
 
+  function opinionHtml(pause) {
+    return (pause.judging ? '<div class="why">지휘자가 보는 중…</div>' : '')
+      + (pause.opinion ? '<div class="why">지휘자 의견: ' + esc(actionName(pause.opinion.decision)) + ' — ' + esc(pause.opinion.reason) + '</div>' : '');
+  }
+
+  function rulingFindingsHtml(pause, picks, busy) {
+    return '<div>' + esc(pause.summary) + '</div><ul class="tasks ruling-findings">' + pause.findings.map((f) => {
+      const ruling = pause.rulings.find((r) => r.id === f.id);
+      const value = rulingValue(pause, picks, f.id);
+      return '<li><label><b>' + esc(f.id) + ' ' + esc(f.title) + '</b> '
+        + '<select data-ruling-finding="' + esc(f.id) + '"' + (busy ? ' disabled' : '') + '>'
+        + [['', '선택'], ['fix', '고침'], ['keep', '둠']].map(([id, label]) =>
+          '<option value="' + id + '"' + (id === value ? ' selected' : '') + '>' + label + '</option>').join('')
+        + '</select></label>'
+        + (ruling?.reason ? ' <span class="dim">' + esc(ruling.reason) + '</span>' : '')
+        + (ruling?.dupOf ? ' <span class="dim">' + esc(ruling.dupOf) + '와 같음</span>' : '')
+        + (f.file ? '<div class="dim">' + esc(f.file) + '</div>' : '')
+        + '<div class="why">' + esc(f.detail) + '</div></li>';
+    }).join('') + '</ul>';
+  }
+
+  function pauseButtonsHtml(actions, actionAttr, busy, rulingReady) {
+    if (!actions.length) return '';
+    return '<div class="actions">' + actions.map((a, i) => {
+      const ruling = a.id === 'rule_findings';
+      return '<button type="button" ' + actionAttr(i) + (ruling ? ' data-ruling-submit' : '')
+        + (a.blocked || busy || (ruling && !rulingReady) ? ' disabled' : '')
+        + (a.id === 'abort' || a.id === 'release' ? ' class="danger"' : '') + '>' + esc(a.label) + '</button>';
+    }).join('') + '</div>' + actions.filter((a) => a.blocked).map((a) => '<div class="why">' + esc(a.label) + ' 불가: ' + esc(a.blocked) + '</div>').join('');
+  }
+
   function pauseHtml(run, step, node) {
     const p = step.pause;
     const busy = state.decisionBusy && state.decisionBusy.runId === run.id;
+    const ruling = p.kind === 'conductor_ask';
+    const picks = ruling ? state.rulingPicks.get(rulingKey(run.id, step.nodeId, p.visit)) : undefined;
     let body = '';
     switch (p.kind) {
       case 'approve': {
@@ -3452,6 +3608,14 @@
         body = '<h3>되돌림 ' + esc(p.reworkCount) + '/' + esc(p.maxRework) + '회 뒤에도 지적 있음' + (p.taskId ? ' (작업 ' + esc(p.taskId) + ')' : '') + '</h3>'
           + '<ul class="tasks">' + p.findings.map((f) => '<li><b>' + esc(f.severity) + '</b> ' + esc(f.title) + (f.file ? ' <span class="dim">' + esc(f.file) + '</span>' : '') + '<br><span class="dim">' + esc(f.detail) + '</span></li>').join('') + '</ul>';
         break;
+      case 'conductor_ask':
+        body = '<h3>지휘자 질문' + (p.taskId ? ' (작업 ' + esc(p.taskId) + ')' : '') + '</h3>'
+          + rulingFindingsHtml(p, picks, busy);
+        break;
+      case 'loop_max':
+        body = '<h3>바퀴 소진</h3><div>' + esc(p.rounds) + '바퀴 완료</div>'
+          + (p.remaining.length ? '<div class="why">남은 것</div><ul class="tasks">' + p.remaining.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>' : '');
+        break;
       case 'limit_wait':
         body = '<h3>한도 대기</h3><div>' + esc(p.reason) + '</div><div class="why">기준: ' + esc(p.threshold) + (p.resetsAt ? ' · 리셋 ' + esc(new Date(p.resetsAt).toLocaleString()) : ' · 리셋 시각 모름') + '</div>';
         break;
@@ -3468,16 +3632,18 @@
         return '';
     }
     const actions = pauseActions(step, run);
-    const buttons = actions.length ? '<div class="actions">' + actions.map((a, i) => '<button type="button" data-pause-action="' + i + '"' + (a.blocked || busy ? ' disabled' : '') + (a.id === 'abort' || a.id === 'release' ? ' class="danger"' : '') + '>' + esc(a.label) + '</button>').join('') + '</div>'
-      + actions.filter((a) => a.blocked).map((a) => '<div class="why">' + esc(a.label) + ' 불가: ' + esc(a.blocked) + '</div>').join('') : '';
-    return '<div class="box attn">' + body + buttons + '</div>';
+    const ready = ruling && rulingsReady(p, picks);
+    return '<div class="box attn"' + (ruling ? ' data-ruling-task=""' : '') + '>' + body + opinionHtml(p)
+      + pauseButtonsHtml(actions, (i) => 'data-pause-action="' + i + '"', busy, ready) + '</div>';
   }
 
   function taskCardHtml(run, step, taskId, busy) {
     const task = step.tasks[taskId];
     const p = task.pause;
-    const found = planTasksOf(run).find((t) => t.id === taskId);
+    const found = planTasksOf(run, step.nodeId).find((t) => t.id === taskId);
     const name = taskId + (found ? ' ' + found.title : '');
+    const ruling = p.kind === 'conductor_ask';
+    const picks = ruling ? state.rulingPicks.get(rulingKey(run.id, step.nodeId, p.visit, taskId)) : undefined;
     let body;
     switch (p.kind) {
       case 'merge_conflict':
@@ -3492,6 +3658,10 @@
         body = '<h3>' + esc(taskId) + ' 되돌림 ' + esc(p.reworkCount) + '/' + esc(p.maxRework) + '회 뒤에도 지적 있음</h3><div class="dim">' + esc(name) + '</div>'
           + '<ul class="tasks">' + (p.findings || []).map((f) => '<li><b>' + esc(f.severity) + '</b> ' + esc(f.title) + (f.file ? ' <span class="dim">' + esc(f.file) + '</span>' : '') + '<br><span class="dim">' + esc(f.detail) + '</span></li>').join('') + '</ul>';
         break;
+      case 'conductor_ask':
+        body = '<h3>' + esc(taskId) + ' 지휘자 질문</h3>'
+          + rulingFindingsHtml(p, picks, busy);
+        break;
       case 'limit_wait':
         body = '<h3>' + esc(taskId) + ' 한도 대기</h3><div class="dim">' + esc(name) + '</div><div>' + esc(p.reason) + '</div><div class="why">기준: ' + esc(p.threshold) + (p.resetsAt ? ' · 리셋 ' + esc(new Date(p.resetsAt).toLocaleString()) : ' · 리셋 시각 모름') + '</div>';
         break;
@@ -3499,26 +3669,75 @@
         return '';
     }
     const actions = taskPauseActions(run, step, taskId);
-    return '<div class="box attn">' + body + '<div class="actions">' + actions.map((a, i) => '<button type="button" data-task-action="' + esc(taskId) + ':' + i + '"'
-      + (a.blocked || busy ? ' disabled' : '') + (a.id === 'abort' ? ' class="danger"' : '') + '>' + esc(a.label) + '</button>').join('') + '</div>'
-      + actions.filter((a) => a.blocked).map((a) => '<div class="why">' + esc(a.label) + ' 불가: ' + esc(a.blocked) + '</div>').join('') + '</div>';
+    const ready = ruling && rulingsReady(p, picks);
+    return '<div class="box attn"' + (ruling ? ' data-ruling-task="' + esc(taskId) + '"' : '') + '>' + body + opinionHtml(p)
+      + pauseButtonsHtml(actions, (i) => 'data-task-action="' + esc(taskId) + ':' + i + '"', busy, ready) + '</div>';
+  }
+
+  function conductorHtml(run, nodeId) {
+    const rows = conductorRows(run, nodeId);
+    if (!rows.length) return '';
+    return '<div class="box conductor-log"><h3>지휘자 판단</h3>' + rows.map((r) =>
+      '<details><summary><time class="dim">' + esc(clock(r.at)) + '</time> ' + esc(r.text) + '</summary>'
+      + '<div class="why">' + esc(r.detail) + '</div></details>').join('') + '</div>';
+  }
+
+  function loopPanelHtml(loop) {
+    return '<div class="task-table-wrap"><table class="task-table loop-table"><thead><tr><th>바퀴</th><th>커밋</th><th>확인 명령</th><th>판정</th><th>남은 것</th></tr></thead><tbody>'
+      + (loop?.rounds || []).map((r) => {
+        const check = r.check;
+        const result = !check ? '–' : check.ok ? '통과' : check.timedOut ? '시간 초과' : '실패(코드 ' + check.code + ')';
+        const verdict = r.outcome ? (r.outcome === 'achieved' ? '달성' : '남음') : '–';
+        const remaining = [...(r.judge?.remaining || []), ...(check && !check.ok && check.tail.trim() ? [check.tail.trim()] : [])];
+        return '<tr><td>' + esc(r.no) + '</td><td>' + esc(r.commit?.slice(0, 7) || '–') + '</td><td>' + esc(result)
+          + '</td><td>' + esc(verdict) + '</td><td>' + esc(remaining.join('\n') || '–') + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
   }
 
   function taskPanelHtml(run, step, node) {
-    if (!step || node.kind !== 'implement' || (!isParallel(node) && !step.tasks)) return '';
+    if (!step || node.kind !== 'implement') return '';
+    const judgments = conductorHtml(run, node.id);
+    if (node.implement?.mode === 'loop') return loopPanelHtml(step.loop) + judgments;
     const busy = !!state.decisionBusy && state.decisionBusy.runId === run.id;
-    const planIds = planTasksOf(run).map((t) => t.id);
+    const rows = taskRows(run, node.id);
+    const planIds = rows.map((r) => r.id);
     const ordered = [...planIds, ...Object.keys(step.tasks || {}).filter((id) => !planIds.includes(id))];
     const cards = ordered.filter((id) => step.tasks && step.tasks[id] && step.tasks[id].pause).map((id) => taskCardHtml(run, step, id, busy)).join('');
-    const rows = taskRows(run, node.id);
-    const table = rows.length ? '<table class="task-table"><thead><tr><th>작업</th><th>제목</th><th>의존</th><th>상태</th><th>AI 호출</th></tr></thead><tbody>'
-      + rows.map((r) => '<tr><td>' + esc(r.id) + '</td><td>' + esc(r.title) + '</td><td>' + esc(r.deps) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.attempts || '–') + '</td></tr>').join('')
-      + '</tbody></table>' : '';
-    return cards + table;
+    const table = '<div class="task-table-wrap"><table class="task-table"><thead><tr><th>작업</th><th>제목</th><th>등급</th><th>담당</th><th>상태</th><th>AI 호출</th></tr></thead><tbody>'
+      + rows.map((r) => '<tr><td>' + esc(r.id) + '</td><td>' + esc(r.title) + '</td><td>' + esc(r.tier || '–') + '</td>'
+        + '<td class="task-notes">' + (r.who.main ? '<span class="badge">' + esc(r.who.main) + '</span>' : '<span class="dim">–</span>')
+        + r.who.notes.map((note) => '<div class="dim">' + esc(note) + '</div>').join('')
+        + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.attempts || '–') + '</td></tr>').join('')
+      + '</tbody></table></div>';
+    return cards + table + judgments;
+  }
+
+  function sendRulings(run, step, pause, taskId) {
+    const picks = state.rulingPicks.get(rulingKey(run.id, step.nodeId, pause.visit, taskId));
+    if (state.decisionBusy?.runId === run.id || !rulingsReady(pause, picks)) return;
+    const rulings = Object.fromEntries(pause.findings.map((f) => [f.id, rulingValue(pause, picks, f.id)]));
+    sendDecision(run.id, step.nodeId, pause.visit, 'rule_findings', { rulings, ...(taskId !== undefined && { taskId }) });
+  }
+
+  function wireRulingPicks(side, run, step) {
+    side.querySelectorAll('[data-ruling-task]').forEach((card) => {
+      const taskId = card.dataset.rulingTask || undefined;
+      const pause = taskId === undefined ? step.pause : step.tasks[taskId].pause;
+      const key = rulingKey(run.id, step.nodeId, pause.visit, taskId);
+      const submit = card.querySelector('[data-ruling-submit]');
+      card.querySelectorAll('[data-ruling-finding]').forEach((input) => {
+        input.onchange = () => {
+          const picks = { ...state.rulingPicks.get(key), [input.dataset.rulingFinding]: input.value };
+          state.rulingPicks.set(key, picks);
+          submit.disabled = state.decisionBusy?.runId === run.id || !rulingsReady(pause, picks);
+        };
+      });
+    });
   }
 
   async function taskPauseAction(run, step, action) {
     if (action.blocked) return;
+    if (action.id === 'rule_findings') return sendRulings(run, step, step.tasks[action.taskId].pause, action.taskId);
     if (action.via === 'decision') {
       sendDecision(run.id, step.nodeId, action.visit, action.id, { taskId: action.taskId });
       return;
@@ -3894,7 +4113,9 @@
       });
     });
     if (step) {
-      $('#side').querySelectorAll('[data-task-action]').forEach((b) => {
+      const side = $('#side');
+      wireRulingPicks(side, run, step);
+      side.querySelectorAll('[data-task-action]').forEach((b) => {
         const [taskId, index] = b.dataset.taskAction.split(':');
         b.onclick = () => {
           const action = taskPauseActions(run, step, taskId)[Number(index)];

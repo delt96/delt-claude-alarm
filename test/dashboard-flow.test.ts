@@ -22,6 +22,31 @@ function loadHelpers(html: string, expose: string[] = []) {
   return ctx as any;
 }
 
+function loadRunView() {
+  const ctx = loadHelpers(FLOW_HTML);
+  const state = { runs: {}, rulingPicks: new Map(), decisionBusy: null };
+  const sent: unknown[] = [];
+  const bar = { innerHTML: '', querySelectorAll: () => [] };
+  Object.assign(ctx, {
+    state, WebSocket: { OPEN: 1 }, socket: { readyState: 1, send: (data: string) => sent.push(JSON.parse(data)) },
+    renderSide() {}, setFlash() {}, currentRun: () => Object.values(state.runs)[0],
+    $: (sel: string) => sel === '#runBar' ? bar : {},
+  });
+  for (const [start, end] of [
+    ['function sendDecision(', 'function connect('],
+    ['function handleMessage(', '// --- actions ---'],
+    ['async function pauseAction(', 'async function sendChat('],
+    ['function renderRunBar(', 'function renderChat('],
+    ['function opinionHtml(', 'function releaseHtml('],
+  ]) {
+    const from = FLOW_HTML.indexOf(start);
+    const to = FLOW_HTML.indexOf(end, from);
+    assert.ok(from > 0 && to > from, start);
+    vm.runInContext(FLOW_HTML.slice(from, to), ctx);
+  }
+  return { ...ctx, state, sent, bar };
+}
+
 // Values made in the sandbox have the sandbox's prototypes; compare them as plain data.
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
 const ids = (actions: any[]) => plain(actions).map((a: any) => a.id);
@@ -1755,4 +1780,272 @@ test('an attempt in currentAttemptIds is not a leftover', () => {
   assert.equal(plain(openAttempts(step({ currentAttemptIds: ['a1'] }))).length, 1);
   assert.deepEqual(plain(openAttempts(step({ currentAttemptId: 'a1', attempts: [at('a1')] }))), []);
   assert.equal(plain(openAttempts(step({ currentAttemptId: 'a1' }))).length, 1);
+});
+
+function rulingPause(): Extract<NonNullable<StepState['pause']>, { kind: 'conductor_ask' }> {
+  return {
+    kind: 'conductor_ask', visit: 7, summary: '세 지적을 검토함',
+    findings: ['F1', 'F2', 'F3'].map((id) => ({ id, severity: 'minor', title: '지적 ' + id, detail: '<지적 원문>' })),
+    rulings: [
+      { id: 'F1', action: 'fix', reason: '재현됨' },
+      { id: 'F2', action: 'keep', reason: '겹침', dupOf: 'F1' },
+      { id: 'F3', action: 'ask', reason: '사람 판단 필요' },
+    ],
+  };
+}
+
+test('task rows show tier and who ran it with fallbacks, fix rounds and helpers', () => {
+  const { taskRows, taskWho, taskPanelHtml } = loadRunView();
+  const { run, nodeId } = parallelRun();
+  const step = run.steps[nodeId];
+  step.taskTiers = { T1: { tier: '하', by: 'rule' }, T2: { tier: '상', by: 'conductor' } };
+  step.attempts = [
+    { ...attempt('confirmed'), lane: 'T2', role: 'implement', model: 'claude-sonnet', fellBack: [{ ai: 'claude', model: 'claude-opus', effort: 'high', reason: '한도' }] },
+    { ...attempt('confirmed'), lane: 'T2', no: 2, role: 'fix', model: 'gemini-sol-high', ai: 'gemini', round: 2 },
+    { ...attempt('running'), lane: 'T2', no: 3, role: 'review', model: 'claude-haiku' },
+  ];
+  step.helperNotes = { T2: ['## Astra — 디자인안을기존화면에맞추기\n본문'] };
+  step.asks = { T2: 2 };
+  const rows = plain(taskRows(run, nodeId));
+  assert.deepEqual(rows.slice(0, 3).map((r: any) => r.tier), ['하', '상↑', '']);
+  assert.deepEqual(rows[1].who, {
+    main: 'Sol high',
+    notes: ['Opus high 한도 초과로 넘김', '수정 2회차', '+ Astra 디자인안을기존화면에(A)', '묻기 2회(B)'],
+  });
+  assert.deepEqual(plain(taskWho(step, 'T1')), { main: '', notes: [] });
+  const html = taskPanelHtml(run, step, run.definition.nodes.find((n) => n.id === nodeId));
+  assert.match(html, /<th>작업<\/th><th>제목<\/th><th>등급<\/th><th>담당<\/th><th>상태<\/th><th>AI 호출<\/th>/);
+  assert.match(html, /Sol high.*Opus high 한도 초과로 넘김/);
+});
+
+test('sequential implementation shows the task table too', async () => {
+  const { taskRows, taskPanelHtml, pauseHtml, pauseActions, pauseAction, state, sent } = loadRunView();
+  const { run, nodeId } = parallelRun();
+  const node = run.definition.nodes.find((n) => n.id === nodeId)!;
+  node.implement = { mode: 'sequential' };
+  const step = paused(run, nodeId, { ...rulingPause(), taskId: 'T2' }, { tasksDone: ['T1'] });
+  step.attempts = [
+    { ...attempt('confirmed'), taskId: 'T2', role: 'implement' },
+    { ...attempt('confirmed'), taskId: 'T2', role: 'review', no: 2 },
+    { ...attempt('running'), taskId: 'T3', role: 'implement', no: 3 },
+  ];
+  const rows = plain(taskRows(run, nodeId));
+  assert.deepEqual(rows.slice(0, 4).map((r: any) => [r.status, r.attempts]), [['완료', 0], ['지휘자 질문', 2], ['진행', 1], ['대기', 0]]);
+  assert.match(taskPanelHtml(run, step, node), /class="task-table"/);
+  assert.match(pauseHtml(run, step, node), /판정 보내기/);
+  state.rulingPicks.set(`${run.id}:${nodeId}::7`, { F3: 'keep' });
+  await pauseAction(run, step, find(pauseActions(step, run), 'rule_findings'));
+  assert.deepEqual(sent, [{
+    type: 'flow_decision', runId: run.id, nodeId, visit: 7, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep', F3: 'keep' },
+  }]);
+
+  step.pause = { kind: 'failure', visit: 8, error: 'boom' };
+  assert.deepEqual(plain(taskRows(run, nodeId)).slice(0, 4).map((r: any) => r.status), ['완료', '실패', '진행', '대기']);
+});
+
+test('a run without a plan shows one whole task row', () => {
+  const { taskRows } = loadHelpers(FLOW_HTML);
+  const run = sddRun();
+  const rows = plain(taskRows(run, implementNodeId(run)));
+  assert.deepEqual(rows.map((r: any) => [r.id, r.title, r.status]), [['T1', '전체 작업', '대기']]);
+});
+
+test('a running conductor call is not shown as a leftover and does not block retry', () => {
+  const { openAttempts, retryBlock, pauseActions } = loadHelpers(FLOW_HTML);
+  const run = sddRun();
+  const nodeId = implementNodeId(run);
+  const call = { ...attempt('running'), side: true, role: 'conductor' };
+  const step = paused(run, nodeId, { kind: 'failure', error: 'boom' }, { attempts: [call] });
+  assert.deepEqual(plain(openAttempts(step)), []);
+  assert.equal(retryBlock(run, nodeId), null);
+  assert.equal(find(pauseActions(step, run), 'retry').blocked, null);
+  assert.deepEqual(ids(pauseActions(step, run)), ['retry', 'skip', 'abort']);
+  call.termination = 'unconfirmed';
+  assert.match(retryBlock(run, nodeId), /호출 1/);
+  assert.equal(openAttempts(step)[0].kind, 'unconfirmed');
+});
+
+test('a running conductor call neither locks task retry nor offers release', () => {
+  const { taskRetryBlock, taskPauseActions, pauseActions, runActions } = loadHelpers(FLOW_HTML);
+  const { run, nodeId } = parallelRun();
+  const step = paused(run, nodeId, { kind: 'failure', error: 'step failed' }, {
+    tasks: { T2: { status: 'failed', failures: 1, conflictRounds: 0, keptBranches: [], pause: { kind: 'failure', visit: 4, error: 'boom' } } },
+    attempts: [{ ...attempt('running'), side: true, role: 'conductor', lane: 'T2' }],
+  });
+  assert.equal(taskRetryBlock(step, 'T2'), null);
+  assert.deepEqual(ids(taskPauseActions(run, step, 'T2')), ['retry', 'abort']);
+  assert.doesNotMatch(plain(pauseActions(step, run)).map((a: any) => a.label).join(' '), /종료 다시 확인|해제/);
+  run.finishedAt = NOW;
+  assert.deepEqual(ids(runActions(run)), ['cleanup']);
+  assert.equal(find(runActions(run), 'cleanup').blocked, null);
+});
+
+test('conductor rows read the log in time order with how it was applied', () => {
+  const { conductorRows, conductorHtml } = loadRunView();
+  const run = sddRun();
+  const nodeId = implementNodeId(run);
+  const base = { nodeId, taskId: 'T2', by: 'Opus' };
+  run.conductor = { log: [
+    { ...base, at: NOW + 4, kind: 'ask', decision: '답함', reason: '기존 변수를 쓰세요', applied: 'auto' },
+    { ...base, at: NOW + 2, kind: 'findings', decision: '고침 1 · 둠 1', reason: '<겹침>', findingIds: ['F1', 'F2'], applied: 'person' },
+    { ...base, at: NOW + 3, kind: 'merge_conflict', decision: 'rework_task', reason: '재작업 실패', applied: 'failed' },
+    { ...base, at: NOW, kind: 'brief', decision: '메모 더함', reason: '설계 보강', applied: 'auto' },
+    { ...base, nodeId: 'final-review', at: NOW + 1, kind: 'failure', decision: 'tier_up:상', reason: '다른 담당 필요', applied: 'opinion' },
+  ] };
+  const rows = plain(conductorRows(run));
+  assert.deepEqual(rows.map((r: any) => r.at), [NOW, NOW + 1, NOW + 2, NOW + 3, NOW + 4]);
+  assert.deepEqual(rows.map((r: any) => r.text), [
+    'T2 브리프 보강: 메모 더함', 'T2 실패: 등급 올려 다시(상) (의견만)', 'T2 리뷰 지적 2건: 고침 1 · 둠 1 (사람)',
+    'T2 합치기 충돌: AI 재작업 (실패)', 'T2 구현 AI 질문 → 지휘자가 답함',
+  ]);
+  assert.match(rows[2].detail, /<겹침>[\s\S]*F1, F2/);
+  assert.equal(conductorRows(run, nodeId).length, 4);
+  const html = conductorHtml(run, nodeId);
+  assert.match(html, /지휘자 판단[\s\S]*<details>[\s\S]*&lt;겹침&gt;/);
+  assert.doesNotMatch(html, /다른 담당 필요/);
+});
+
+test('conductor_ask card preselects rulings and locks until every finding is picked', async () => {
+  const { conductorAskActions, rulingsReady, taskCardHtml, taskPauseActions, taskPauseAction, wireRulingPicks, state, sent } = loadRunView();
+  const { run, nodeId } = parallelRun();
+  const step = run.steps[nodeId];
+  const p = rulingPause();
+  step.tasks = { T2: { status: 'awaiting', failures: 0, conflictRounds: 0, keptBranches: [], pause: p } };
+  const html = taskCardHtml(run, step, 'T2', false);
+  assert.deepEqual(ids(conductorAskActions(p)), ['rule_findings', 'abort']);
+  assert.match(html, /세 지적을 검토함/);
+  assert.match(html, /value="fix" selected>고침/);
+  assert.match(html, /value="keep" selected>둠/);
+  assert.match(html, /value="" selected/);
+  assert.match(html, /재현됨/);
+  assert.match(html, /F1와 같음/);
+  assert.match(html, /disabled[^>]*>판정 보내기/);
+  assert.match(html, />중단<\/button>/);
+  assert.equal(rulingsReady(p, {}), false);
+  assert.equal(rulingsReady(p, { F3: 'ask' }), false);
+  const action = find(taskPauseActions(run, step, 'T2'), 'rule_findings');
+  await taskPauseAction(run, step, action);
+  assert.deepEqual(sent, []);
+  const submit = { disabled: true };
+  const input = { dataset: { rulingFinding: 'F3' }, value: 'keep', onchange() {} };
+  const card = {
+    dataset: { rulingTask: 'T2' },
+    querySelector: () => submit,
+    querySelectorAll: () => [input],
+  };
+  wireRulingPicks({ querySelectorAll: () => [card] }, run, step);
+  input.onchange();
+  assert.equal(submit.disabled, false);
+  assert.deepEqual(plain(state.rulingPicks.get(`${run.id}:${nodeId}:T2:7`)), { F3: 'keep' });
+  assert.equal(rulingsReady(p, { F3: 'keep' }), true);
+  assert.doesNotMatch(taskCardHtml(run, step, 'T2', false), /disabled[^>]*>판정 보내기/);
+  await taskPauseAction(run, step, action);
+  assert.deepEqual(sent, [{
+    type: 'flow_decision', runId: run.id, nodeId, visit: 7, action: 'rule_findings', taskId: 'T2', rulings: { F1: 'fix', F2: 'keep', F3: 'keep' },
+  }]);
+});
+
+test('ruling picks survive a run update and reset on a new visit', () => {
+  const { mergeRun, pauseHtml, sendDecision, handleMessage, state } = loadRunView();
+  const { run, nodeId } = parallelRun();
+  const node = run.definition.nodes.find((n) => n.id === nodeId);
+  paused(run, nodeId, rulingPause());
+  const key = `${run.id}:${nodeId}::7`;
+  mergeRun(state, run);
+  state.rulingPicks.set(key, { F3: 'fix' });
+  const update = structuredClone(run);
+  update.rev++;
+  mergeRun(state, update);
+  assert.deepEqual(state.rulingPicks.get(key), { F3: 'fix' });
+  assert.doesNotMatch(pauseHtml(update, update.steps[nodeId], node), /disabled[^>]*>판정 보내기/);
+  sendDecision(run.id, nodeId, 7, 'rule_findings', { rulings: { F1: 'fix', F2: 'keep', F3: 'fix' } });
+  const result = { type: 'flow_decision_result', runId: run.id, nodeId };
+  handleMessage({ ...result, ok: false });
+  assert.deepEqual(state.rulingPicks.get(key), { F3: 'fix' });
+  sendDecision(run.id, nodeId, 7, 'rule_findings', { rulings: { F1: 'fix', F2: 'keep', F3: 'fix' } });
+  handleMessage({ ...result, ok: true });
+  assert.equal(state.rulingPicks.has(key), false, 'an accepted decision clears the picks even before the next run event');
+  state.rulingPicks.set(key, { F3: 'fix' });
+  const later = structuredClone(update);
+  later.rev++;
+  later.steps[nodeId].pause!.visit++;
+  mergeRun(state, later);
+  assert.equal(state.rulingPicks.has(key), false);
+  assert.match(pauseHtml(later, later.steps[nodeId], node), /disabled[^>]*>판정 보내기/);
+});
+
+test('opinion and judging lines on pause cards', () => {
+  const { pauseHtml, taskCardHtml } = loadRunView();
+  const { run, nodeId } = parallelRun();
+  const node = run.definition.nodes.find((n) => n.id === nodeId);
+  const opinion = { decision: 'tier_up:상', reason: '<담당을 바꿈>', by: 'Opus' };
+  const step = paused(run, nodeId, { kind: 'failure', error: 'boom', judging: true, opinion });
+  let html = pauseHtml(run, step, node);
+  assert.match(html, /지휘자가 보는 중…/);
+  assert.match(html, /지휘자 의견: 등급 올려 다시\(상\) — &lt;담당을 바꿈&gt;/);
+  assert.doesNotMatch(html, /disabled[^>]*>다시 시도/);
+  step.tasks = {
+    T2: { status: 'awaiting', failures: 0, conflictRounds: 0, keptBranches: [], pause: { visit: 3, kind: 'merge_conflict', files: ['a'], judging: true, opinion: { ...opinion, decision: 'rework_task' } } },
+  };
+  html = taskCardHtml(run, step, 'T2', false);
+  assert.match(html, /지휘자가 보는 중…/);
+  assert.match(html, /지휘자 의견: AI 재작업/);
+  assert.doesNotMatch(html, /disabled[^>]*>AI 재작업/);
+});
+
+test('loop_max actions lock next model at the end of the list', () => {
+  const { pauseActions, pauseHtml, taskPanelHtml, renderRunBar, state, bar, mergeRun } = loadRunView();
+  const run = sddRun();
+  const nodeId = implementNodeId(run);
+  const node = run.definition.nodes.find((n) => n.id === nodeId)!;
+  node.implement = { mode: 'loop', loop: { goal: { text: '통과' }, judge: [{ ai: 'claude' }] } };
+  node.roles = [{ ai: 'codex' }, { ai: 'claude' }];
+  const step = paused(run, nodeId, { kind: 'loop_max', rounds: 1, remaining: ['고칠 것'], opinion: { decision: 'loop_more', reason: '확인 필요', by: 'Codex' } }, {
+    loop: { roleIndex: 0, budget: 1, remaining: ['고칠 것'], rounds: [
+      { no: 1, roleIndex: 1, commit: '0123456', check: { ok: true, code: 0, tail: '', timedOut: false }, judge: { achieved: false, remaining: ['고칠 것'] }, outcome: 'not_yet' },
+    ] },
+  });
+  const actions = pauseActions(step, run);
+  assert.deepEqual(ids(actions), ['loop_more', 'loop_next_model', 'abort']);
+  assert.equal(find(actions, 'loop_next_model').blocked, '다음 모델이 없음');
+  assert.equal(find(actions, 'loop_more').blocked, null);
+  assert.equal(find(actions, 'abort').via, 'resolve');
+  assert.match(pauseHtml(run, step, node), /disabled[^>]*>다음 모델로[\s\S]*다음 모델이 없음/);
+  assert.match(pauseHtml(run, step, node), /지휘자 의견: 더 돌림 — 확인 필요/);
+  const table = taskPanelHtml(run, step, node);
+  assert.match(table, /<th>바퀴<\/th><th>커밋<\/th><th>확인 명령<\/th><th>판정<\/th><th>남은 것<\/th>/);
+  assert.match(table, /0123456.*통과.*남음.*고칠 것/);
+  mergeRun(state, run);
+  renderRunBar();
+  assert.match(bar.innerHTML, /반복 1\/1바퀴/);
+  step.loop!.rounds[0].roleIndex = 0;
+  assert.equal(find(pauseActions(step, run), 'loop_next_model').blocked, null);
+});
+
+test('tier_up decisions read with their tier', () => {
+  const { actionName } = loadHelpers(FLOW_HTML);
+  assert.equal(actionName('tier_up:상'), '등급 올려 다시(상)');
+  assert.equal(actionName('tier_up'), '등급 올려 다시');
+  assert.equal(actionName('ask'), '사람에게');
+  assert.equal(actionName('rule_findings'), '지적 판정');
+  assert.equal(actionName('loop_next_model'), '다음 모델로');
+});
+
+test('run history lists fallbacks and conductor lines', () => {
+  const { runHistory } = loadHelpers(FLOW_HTML);
+  const run = sddRun();
+  const nodeId = implementNodeId(run);
+  run.steps[nodeId].attempts.push(
+    { ...attempt('confirmed'), no: 2, startedAt: NOW, ai: 'gemini', model: 'gemini-sol-high', role: 'helper',
+      fellBack: [{ ai: 'claude', model: 'claude-opus', effort: 'high', reason: '한도' }] },
+    { ...attempt('confirmed'), no: 3, startedAt: NOW + 2, role: 'judge' },
+    { ...attempt('confirmed'), no: 4, startedAt: NOW + 3, role: 'conductor' },
+  );
+  run.conductor = { log: [{ at: NOW + 1, nodeId, taskId: 'T1', kind: 'failure', decision: 'retry', reason: '일시 오류', by: 'Opus', applied: 'opinion' }] };
+  const texts = plain(runHistory(run)).map((row: any) => row.text);
+  assert.match(texts[0], / · 도움 · /);
+  assert.equal(texts[1], '호출 2: Opus high 한도 초과 → Sol high');
+  assert.equal(texts[2], '지휘자: T1 실패: 다시 시도 (의견만)');
+  assert.match(texts[3], / · 판정 · /);
+  assert.match(texts[4], / · 지휘 · /);
 });
