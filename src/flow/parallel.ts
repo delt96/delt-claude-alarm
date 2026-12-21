@@ -202,6 +202,8 @@ async function mergeOne(ctx: StepContext, task: PlanTask): Promise<StepOutcome |
   }
   let merged: Awaited<ReturnType<StepContext['wt']['mergeTask']>>;
   try {
+    // A conflict whose merge --abort failed leaves MERGE_HEAD, which would make this merge fail as a non-conflict.
+    await ctx.wt.abortLeftoverMerge(ctx.worktree);
     merged = await ctx.wt.mergeTask(ctx.worktree, state.branch!, `Merge ${task.id}: ${task.title}`);
   } catch (err) {
     return failed('합치기 실패', err);
@@ -257,8 +259,9 @@ async function recoverActive(ctx: StepContext, task: PlanTask): Promise<StepOutc
   if (state.worktree !== undefined && state.headBefore !== undefined) {
     try {
       head = await ctx.wt.headOf(state.worktree);
-    } catch {
-      head = undefined;
+    } catch (err) {
+      // Removing the worktree deletes its branch, so a HEAD we cannot read could hold commits that would be lost.
+      return failed(`작업 ${task.id}의 worktree HEAD를 읽지 못함: ${messageOf(err)}`);
     }
   }
   if (head !== undefined && head !== state.headBefore) {

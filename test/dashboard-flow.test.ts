@@ -1279,9 +1279,28 @@ test('run history lists merges and conflicts in time order', () => {
   assert.match(rows[5].text, /작업 T6 진행/);
   const label = run.definition.nodes.find((n) => n.id === nodeId)!.label;
   assert.deepEqual(taskRowsText, [
-    label + ' 작업 T3 합침', label + ' 작업 T4 합침(변경 없음)', label + ' 작업 T2 합치기 충돌: same.txt', label + ' 작업 T2 AI 재작업',
+    label + ' 작업 T3 합침 · abc1234', label + ' 작업 T4 합침(변경 없음)', label + ' 작업 T2 합치기 충돌: same.txt', label + ' 작업 T2 AI 재작업',
   ]);
   assert.match(rows[4].text, /작업 T6/);
+});
+
+test('a task call left unconfirmed does not block the step retry on the dashboard', () => {
+  const { pauseActions } = loadHelpers(FLOW_HTML);
+  const { run, nodeId } = parallelRun();
+  const step = paused(run, nodeId, { kind: 'recovery', reason: '허브가 재시작됨' }, { attempts: [{ ...attempt('unconfirmed'), lane: 'T1' }] });
+  assert.equal(find(pauseActions(step, run), 'retry').blocked, null);
+  step.attempts.push({ ...attempt('unconfirmed'), no: 2, id: 'a2' });
+  assert.match(find(pauseActions(step, run), 'retry').blocked, new RegExp(nodeId + ' 시도 2\\)'));
+});
+
+test('a parallel implement step cannot be skipped on the dashboard', () => {
+  const { pauseActions } = loadHelpers(FLOW_HTML);
+  const { run, nodeId } = parallelRun();
+  const node: any = run.definition.nodes.find((n) => n.id === nodeId)!;
+  node.implement = { ...node.implement, mode: 'parallel' };
+  const step = paused(run, nodeId, { kind: 'failure', error: 'x' });
+  assert.equal(find(pauseActions(step, run), 'skip').blocked, '동시에 구현 단계는 건너뛸 수 없음');
+  assert.equal(find(pauseActions(step, run), 'retry').blocked, null);
 });
 
 test('the approval task list shows 의존 and 파일', () => {

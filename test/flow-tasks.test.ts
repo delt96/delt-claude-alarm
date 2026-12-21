@@ -194,6 +194,11 @@ test('rejects an empty value, an unknown, self or later dependency', () => {
   assert.deepEqual(parseErrors('### T1: 가\n완료 조건: 끝\n### T2: 나\n의존: T2\n완료 조건: 끝').map((e) => e.message), ['T2 작업의 의존 T2는 앞에 나온 작업이 아닙니다.']);
   assert.deepEqual(parseErrors('### T1: 가\n의존: T2\n완료 조건: 끝\n### T2: 나\n완료 조건: 끝').map((e) => e.message), ['T1 작업의 의존 T2는 앞에 나온 작업이 아닙니다.']);
 });
+test('a 파일 line holding only empty code spans is an empty list', () => {
+  assert.deepEqual(parseErrors('### T1: 가\n파일: ``\n완료 조건: 끝').map((e) => e.message), ['T1 작업의 파일이 비어 있습니다.']);
+  assert.deepEqual(parseErrors('### T1: 가\n파일: ``, ` `\n완료 조건: 끝').map((e) => e.message), ['T1 작업의 파일이 비어 있습니다.']);
+});
+
 test('filesOverlap treats unknown as overlapping, none as free and folders and globs as prefixes', () => {
   assert.equal(filesOverlap(undefined, []), true);
   assert.equal(filesOverlap([], ['a.ts']), false);

@@ -271,10 +271,16 @@ export async function keepTaskBranch(repoPath: string, runId: string, taskId: st
   if (!Number.isInteger(round) || round < 1) throw new FlowError('bad_request', 'Round is invalid.');
   const { branch } = taskLocation(runId, taskId);
   await removeTaskWorktree(repoPath, runId, taskId, { keepBranch: true });
-  const kept = `${branch}-r${round}`;
-  const heads = (await git(repoPath, 'for-each-ref', '--format=%(refname)', `refs/heads/${branch}`, `refs/heads/${kept}`)).split('\n');
-  // A caller that died after an earlier rename calls again for the same round; the move is already done.
-  if (!heads.includes(`refs/heads/${branch}`) && heads.includes(`refs/heads/${kept}`)) return kept;
+  const heads = (await git(repoPath, 'for-each-ref', '--format=%(refname:short)', `refs/heads/${branch}`, `refs/heads/${branch}-r*`))
+    .split('\n').filter(Boolean);
+  const taken = heads.map((name) => (name.startsWith(`${branch}-r`) ? Number(name.slice(branch.length + 2)) : NaN))
+    .filter((n) => Number.isInteger(n) && n >= round);
+  // A caller that died after an earlier rename calls again; the move is done and the latest one is the highest round.
+  if (!heads.includes(branch) && taken.length > 0) return `${branch}-r${Math.max(...taken)}`;
+  // A re-plan in the same run starts the rounds over while the branches kept by the earlier pass remain.
+  let n = round;
+  while (taken.includes(n)) n += 1;
+  const kept = `${branch}-r${n}`;
   await git(repoPath, 'branch', '-m', '--', branch, kept);
   return kept;
 }

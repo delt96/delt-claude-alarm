@@ -160,7 +160,11 @@ export function parsePlanTasks(markdown: string):
         const items = splitList(content.replace(/^파일\s*[:：]/, ''));
         if (items.length === 0) errors.push({ line, message: `${current.id} 작업의 파일이 비어 있습니다.` });
         else if (items.length === 1 && items[0] === '없음') current.files = [];
-        else current.files = items.map(normalizePlanPath).filter(item => item !== '');
+        else {
+          const files = items.map(normalizePlanPath).filter(item => item !== '');
+          if (files.length === 0) errors.push({ line, message: `${current.id} 작업의 파일이 비어 있습니다.` });
+          else current.files = files;
+        }
         continue;
       }
 

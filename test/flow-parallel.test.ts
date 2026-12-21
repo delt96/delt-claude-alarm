@@ -948,6 +948,60 @@ test('a task that committed before a restart keeps its commits', async (t) => {
   assert.deepEqual(Object.values(done.steps.implement.tasks!).map((s) => s.status), ['merged', 'merged']);
 });
 
+test('a parallel implement step cannot be skipped from a step pause', async (t) => {
+  const fx = setup(t, { defs: [linearDef('parallel', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+    { id: 'implement', kind: 'implement', ai: 'codex', implement: { mode: 'parallel', maxParallel: 3 } },
+    { id: 'report', kind: 'report' },
+  ], [['approve', 'plan']])] });
+  const text = planText(T1_T2);
+  fx.agent.script = (req, role) => (role === 'plan' ? { text } : role === 'implement' ? FakeAgent.untilAborted(req) : undefined);
+  const { id } = await fx.start({ defId: 'parallel' });
+  await fx.approve(id);
+  await fx.until(id, (r) => ['T1', 'T2'].every((taskId) => r.steps.implement.attempts.some((a) => a.lane === taskId)));
+  await fx.engine.stop();
+  const fx2 = restarted(fx);
+  await fx2.engine.recover();
+  const recovering = fx2.get(id);
+  assert.equal(recovering.steps.implement.pause?.kind, 'recovery');
+  await rejectsWith(fx2.engine.resolve(id, 'implement', 'skip'), 'bad_request', /동시에 구현 단계는 건너뛸 수 없음/);
+  assert.equal(fx2.get(id).rev, recovering.rev);
+});
+
+test('a task whose worktree HEAD cannot be read after a restart keeps its worktree and pauses alone', async (t) => {
+  const { fx, id } = await stoppedMidStep(t, T1_T2);
+  const fx2 = restarted(fx);
+  fx2.wt.seedTask(id, 'T1', 'base0', ['s1']);
+  fx2.wt.seedTask(id, 'T2', 'base0');
+  fx2.wt.headErrors.add(fx2.wt.location(id, 'T1').worktree);
+  await fx2.engine.recover();
+  await fx2.engine.resolve(id, 'implement', 'retry');
+  const waiting = await fx2.until(id, (r) => r.steps.implement.status === 'awaiting');
+  const t1 = waiting.steps.implement.tasks!.T1;
+  assert.equal(t1.status, 'failed');
+  assert.ok(t1.pause?.kind === 'failure' && /bad object HEAD/.test(t1.pause.error));
+  assert.equal(t1.worktree, fx2.wt.location(id, 'T1').worktree);
+  assert.equal(fx2.wt.removedTasks.includes('T1'), false);
+  assert.equal(waiting.steps.implement.tasks!.T2.status, 'merged');
+});
+
+test('a merge left by a failed abort is undone before the next merge', async (t) => {
+  let fx!: ReturnType<typeof setup>;
+  const { id } = await startParallel(t, T1_T2, {
+    before: (f) => { fx = f; conflictOnT1(f); f.wt.conflictLeavesMerge = true; },
+    script: async (req, role) => {
+      if (role === 'implement' && taskOf(req) === 'T2') while (!fx.wt.leftoverMerge) await pause(5);
+      return undefined;
+    },
+  });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  assert.equal(taskPause(waiting, 'T1').kind, 'merge_conflict');
+  assert.equal(waiting.steps.implement.tasks!.T2.status, 'merged');
+  assert.equal(fx.wt.abortedMerges, 1);
+  assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T2']);
+});
+
 test('the sdd preset still implements tasks one by one', async (t) => {
   const fx = setup(t);
   const seen = concurrency();

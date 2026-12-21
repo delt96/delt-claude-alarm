@@ -851,7 +851,10 @@ export class FlowEngine extends EventEmitter {
 
   private skipRefusal(run: FlowRun, nodeId: string, pause: Pause | undefined): string | null {
     const def = run.definition;
-    if (nodeOf(def, nodeId)?.kind === 'approve') return '사람 확인 단계는 건너뛸 수 없음';
+    const node = nodeOf(def, nodeId);
+    if (node?.kind === 'approve') return '사람 확인 단계는 건너뛸 수 없음';
+    // Skipping the whole step would leave task-branch commits unmerged, and the run cleanup deletes those branches.
+    if (node?.kind === 'implement' && node.implement?.mode === 'parallel') return '동시에 구현 단계는 건너뛸 수 없음';
     if (run.steps[nodeId]?.attempts.some((a) => a.pendingCommit)) return '완료된 AI 작업의 커밋이 남아 있음';
     if (pause?.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
     if (pause?.kind === 'limit_wait') return '한도 대기는 건너뛸 수 없음';

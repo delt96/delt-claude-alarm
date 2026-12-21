@@ -459,7 +459,7 @@
 
   // Same wording and order as FlowEngine.retryBlock: the engine refuses retry and skip for these.
   function retryBlock(run, nodeId) {
-    const open = attemptsOfRun(run).filter(({ a }) => isOpenAttempt(a) || a.termination === 'abandoned')
+    const open = attemptsOfRun(run).filter(({ a }) => a.lane === undefined && (isOpenAttempt(a) || a.termination === 'abandoned'))
       .map(({ step, a }) => step.nodeId + ' 시도 ' + a.no);
     const reason = run.steps[nodeId] && run.steps[nodeId].retryBlockedReason;
     if (open.length > 0) return '이전 AI 호출의 종료를 확인하지 못함(' + open.join(', ') + ')' + (reason ? ': ' + reason : '');
@@ -472,6 +472,7 @@
     const pause = step.pause;
     const node = nodeOf(def, step.nodeId);
     if (node && node.kind === 'approve') return '사람 확인 단계는 건너뛸 수 없음';
+    if (node && node.kind === 'implement' && node.implement && node.implement.mode === 'parallel') return '동시에 구현 단계는 건너뛸 수 없음';
     if ((step.attempts || []).some((a) => a.pendingCommit)) return '완료된 AI 작업의 커밋이 남아 있음';
     if (pause && pause.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
     if (pause && pause.kind === 'recovery' && !run.worktree) return 'worktree가 없어 건너뛸 수 없음(중단·정리만 가능)';
@@ -725,7 +726,7 @@
     }
     for (const s of Object.values(run.steps)) {
       for (const e of s.taskEvents || []) {
-        const what = e.kind === 'merged' ? '합침' : e.kind === 'merged_empty' ? '합침(변경 없음)'
+        const what = e.kind === 'merged' ? '합침' + (e.detail ? ' · ' + e.detail : '') : e.kind === 'merged_empty' ? '합침(변경 없음)'
           : e.kind === 'conflict' ? '합치기 충돌' + (e.detail ? ': ' + e.detail : '') : 'AI 재작업';
         rows.push({ kind: 'task', at: e.at, nodeId: s.nodeId, active: true, text: label(s.nodeId) + ' 작업 ' + e.taskId + ' ' + what });
       }

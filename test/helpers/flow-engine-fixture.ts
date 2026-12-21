@@ -112,6 +112,8 @@ export class FakeWorktree {
   conflicts = new Map<string, string[]>();
   emptyTasks = new Set<string>();
   leftoverMerge = false;
+  conflictLeavesMerge = false;
+  headErrors = new Set<string>();
   removeGate: Promise<void> | null = null;
   headGate: Promise<void> | null = null;
   commitGate: Promise<void> | null = null;
@@ -173,6 +175,7 @@ export class FakeWorktree {
           this.headWaiting = true;
           await this.headGate;
         }
+        if (this.headErrors.has(wt)) throw new Error('bad object HEAD');
         return this.headAt(wt);
       },
       commitAll: async (wt, message) => {
@@ -219,10 +222,12 @@ export class FakeWorktree {
         return { worktree, branch };
       },
       mergeTask: async (_runWorktree, branch, message) => {
+        if (this.leftoverMerge) throw new Error('fatal: You have not concluded your merge (MERGE_HEAD exists).');
         const taskId = /-(T[0-9]+)$/.exec(branch)?.[1] ?? '';
         const files = this.conflicts.get(taskId);
         if (files) {
           this.conflicts.delete(taskId);
+          if (this.conflictLeavesMerge) this.leftoverMerge = true;
           return { ok: false, files };
         }
         const worktree = path.join(this.root, `wt-${branch.slice('flow/'.length)}`);

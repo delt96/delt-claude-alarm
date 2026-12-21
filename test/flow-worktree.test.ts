@@ -438,6 +438,21 @@ test('keepTaskBranch called again for the same round returns the kept branch', a
   assert.equal(fs.existsSync(task.worktree), false);
 });
 
+test('keepTaskBranch takes the next free round when a branch of that round is left from an earlier pass', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const first = await createTaskWorktree(repo, runId, 'T2', base);
+  const firstTip = commitFile(first.worktree, 'two.txt', 'one\n', 'first pass');
+  assert.equal(await keepTaskBranch(repo, runId, 'T2', 1), `flow/${runId}-T2-r1`);
+  const second = await createTaskWorktree(repo, runId, 'T2', base);
+  const tip = commitFile(second.worktree, 'two.txt', 'two\n', 'second pass');
+  const kept = await keepTaskBranch(repo, runId, 'T2', 1);
+  assert.equal(kept, `flow/${runId}-T2-r2`);
+  assert.equal(git(repo, 'rev-parse', kept).trim(), tip);
+  assert.equal(git(repo, 'rev-parse', `flow/${runId}-T2-r1`).trim(), firstTip);
+  assert.equal(git(repo, 'branch', '--list', second.branch), '');
+  assert.equal(await keepTaskBranch(repo, runId, 'T2', 1), kept, 'a repeated call returns the branch it moved to');
+});
+
 test('abortLeftoverMerge undoes a merge left in progress', async (t) => {
   const { repo, runId, worktree, base } = await taskFixture(t);
   const task = await createTaskWorktree(repo, runId, 'T1', base);
