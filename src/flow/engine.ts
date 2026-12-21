@@ -66,6 +66,7 @@ export type DecisionInput = {
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
 export type ResolveOptions = { taskId?: string; visit?: number };
 type DecisionRecord = Omit<FlowRun['decisions'][number], 'active' | 'at'>;
+type TaskChange = (s: StepState, t: TaskState, r: FlowRun) => void;
 
 type Signal = { promise: Promise<void>; resolve: () => void };
 
@@ -745,31 +746,38 @@ export class FlowEngine extends EventEmitter {
         return;
       }
       if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
-      // The policy may have changed while the task waited.
-      if (this.blockTask(runId, run, nodeId, taskId)) return;
-      this.changeTask(runId, nodeId, taskId, null, (_s, t) => { t.status = 'queued'; });
+      // The policy may have changed while the task waited. The stop goes through changeTask so that a step that waited
+      // only on limits runs again and settles on the status its tasks now give.
+      const stop = this.permissionStop(run, nodeId);
+      this.changeTask(runId, nodeId, taskId, null, stop ?? ((_s, t) => { t.status = 'queued'; }));
       return;
     }
     if (pause.kind !== 'failure') throw bad('실패 정지에서만 다시 시도할 수 있음');
     const blocked = taskRetryBlock(run.steps[nodeId], taskId);
     if (blocked) throw conflict(blocked);
-    if (this.blockTask(runId, run, nodeId, taskId)) return;
+    const stop = this.permissionStop(run, nodeId);
+    if (stop) {
+      // The task was failed already, so the step's waiting status does not change.
+      this.write(runId, (r) => {
+        const s = r.steps[nodeId];
+        stop(s, s.tasks![taskId], r);
+      });
+      return;
+    }
     this.changeTask(runId, nodeId, taskId, null, (_s, t) => {
       t.failures = 0;
       t.status = mergeLeft(t) ? 'merge_wait' : 'queued';
     });
   }
 
-  private blockTask(runId: string, run: FlowRun, nodeId: string, taskId: string): boolean {
+  private permissionStop(run: FlowRun, nodeId: string): TaskChange | null {
     const problems = this.problemsFrom(run, nodeId);
-    if (problems.length === 0) return false;
-    this.write(runId, (r) => {
-      const t = r.steps[nodeId].tasks![taskId];
+    if (problems.length === 0) return null;
+    return (_s, t, r) => {
       r.pauseSeq += 1;
       t.status = 'failed';
       t.pause = { kind: 'failure', error: problems.join('\n'), permission: true, visit: r.pauseSeq };
-    });
-    return true;
+    };
   }
 
   private taskPauseOf(run: FlowRun, nodeId: string, taskId: string, visit: unknown): TaskPause {
@@ -781,15 +789,13 @@ export class FlowEngine extends EventEmitter {
   }
 
   // A task decision leaves a running step running; a step that had nothing left to run (awaiting, limit_wait) runs again.
-  private changeTask(
-    runId: string, nodeId: string, taskId: string, decision: DecisionRecord | null, change: (s: StepState, t: TaskState) => void,
-  ): void {
+  private changeTask(runId: string, nodeId: string, taskId: string, decision: DecisionRecord | null, change: TaskChange): void {
     let resumed = false;
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
       const t = s.tasks![taskId];
       delete t.pause;
-      change(s, t);
+      change(s, t, r);
       if (decision) r.decisions.push({ ...decision, active: true, at: this.deps.now() });
       if (r.current === nodeId && (s.status === 'awaiting' || s.status === 'limit_wait') && (s.pause === undefined || s.pause.kind === 'limit_wait')) {
         delete s.pause;

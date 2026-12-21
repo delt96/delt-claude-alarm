@@ -1033,7 +1033,6 @@ test('a limit recheck after a policy change stops the task on permissions', asyn
   const waiting = await fx.pauseOf(id, 'limit_wait');
   const visit = taskPause(waiting, 'T1').visit;
   fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex').map((c) => ({ ...c })) });
-  fx.limitValues.codex = null;
   await fx.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit });
   const run = fx.get(id);
   const pause = taskPause(run, 'T1');
@@ -1043,6 +1042,22 @@ test('a limit recheck after a policy change stops the task on permissions', asyn
   await settle();
   assert.deepEqual(fx.wt.taskCreated, []);
   assert.equal(fx.agent.calls.filter((c) => roleOf(c) === 'implement').length, 0);
+});
+
+test('a single task stopped on permissions by a limit recheck leaves the step awaiting, not waiting on the limit', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], { before: (fx) => { fx.limitValues.codex = BUSY_CODEX; } });
+  const waiting = await fx.pauseOf(id, 'limit_wait');
+  const visit = taskPause(waiting, 'T1').visit;
+  fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex').map((c) => ({ ...c })) });
+  fx.limitValues.codex = null;
+  await fx.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit });
+  const pause = taskPause(fx.get(id), 'T1');
+  assert.ok(pause.kind === 'failure' && pause.permission === true && pause.visit > visit, JSON.stringify(pause));
+  const run = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  assert.equal(run.steps.implement.pause, undefined);
+  assert.equal(run.status, 'awaiting');
+  assert.equal(run.steps.implement.tasks!.T1.status, 'failed');
+  assert.deepEqual(fx.wt.taskCreated, []);
 });
 
 test('a task whose models are all limited waits alone and the others merge', async (t) => {
