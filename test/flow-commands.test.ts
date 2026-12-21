@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { ChildProcess, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { deferred } from './helpers/flow-engine-fixture.js';
@@ -139,4 +141,76 @@ test('an abort waits for close and reports a process cleanup failure', async () 
   assert.equal(settled, false);
   child.emit('close', 0);
   assert.deepEqual(await pending, { ok: false, code: 0, tail: '\n(프로세스 정리 실패: cleanup refused)', timedOut: false });
+});
+
+test('a timeout returns when both cleanup and close stall', { timeout: 2000 }, async () => {
+  const child = Object.assign(new ChildProcess(), { stdout: new PassThrough(), stderr: new PassThrough() });
+  const spawnFn = new Proxy(spawn, { apply: () => child });
+  let cleanupStarted = false;
+  const killTree = async (target: ChildProcess) => {
+    assert.equal(target, child);
+    cleanupStarted = true;
+    target.emit('exit', 7);
+    return new Promise<void>(() => {});
+  };
+  const result = await runCommand([process.execPath], { spawnFn, killTree, closeGraceMs: 25 }, 10);
+  assert.equal(cleanupStarted, true);
+  assert.equal(child.stdout.destroyed, true);
+  assert.equal(child.stderr.destroyed, true);
+  assert.deepEqual(result, {
+    ok: false, code: 7, tail: '\n(프로세스 정리 실패: 정리 뒤 25ms 안에 끝나지 않음)', timedOut: true,
+  });
+});
+
+test('an abort returns when a grandchild holds stdout open after the command exits', { timeout: 5000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-command-inherited-stdout-'));
+  const pidFile = path.join(dir, 'grandchild.pid');
+  const controller = new AbortController();
+  let command: ChildProcess | undefined;
+  t.after(() => {
+    try {
+      if (command && command.exitCode === null && command.signalCode === null) command.kill();
+      if (fs.existsSync(pidFile)) {
+        const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+        if (Number.isInteger(pid) && pid > 0 && isAlive(pid)) process.kill(pid);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const grandchildScript = `
+    require('node:fs').writeFileSync(process.argv[1], String(process.pid));
+    process.stdout.write('ready');
+    setTimeout(() => {}, 20000);
+  `;
+  // Give the grandchild an independent lifetime on Windows while it inherits stdout.
+  const script = `
+    require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchildScript)}, process.argv[1]],
+      { stdio: ['ignore', 'inherit', 'ignore'], windowsHide: true, detached: true });
+    setInterval(() => {}, 1000);
+  `;
+  const spawnFn = new Proxy(spawn, {
+    apply(target, thisArg, args) {
+      const child: ChildProcess = Reflect.apply(target, thisArg, args);
+      command = child;
+      child.stdout?.once('data', () => controller.abort());
+      return child;
+    },
+  });
+  let stdoutHeldOpen = false;
+  const killTree = async (child: ChildProcess) => {
+    const exited = once(child, 'exit');
+    assert.equal(child.kill(), true);
+    await exited;
+    stdoutHeldOpen = child.stdout?.destroyed === false;
+  };
+  const result = await runCommand([process.execPath, '-e', script, pidFile], {
+    signal: controller.signal, spawnFn, killTree, closeGraceMs: 250,
+  });
+  assert.equal(isAlive(Number(fs.readFileSync(pidFile, 'utf8'))), true, 'grandchild survived the direct-child kill');
+  assert.equal(stdoutHeldOpen, true, JSON.stringify(result));
+  assert.equal(command?.stdout?.destroyed, true);
+  assert.deepEqual(result, {
+    ok: false, code: command?.exitCode, tail: 'ready\n(프로세스 정리 실패: 정리 뒤 250ms 안에 끝나지 않음)', timedOut: false,
+  });
 });
