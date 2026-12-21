@@ -69,6 +69,7 @@ type LiveContext = StepContext & {
   controllers: Map<string, AbortController>;
   inflight: Map<string, Promise<unknown>>;
   changed: Signal;
+  aborting: boolean;
 };
 
 const STOP_WAIT_MS = 8_000;
@@ -942,11 +943,11 @@ export class FlowEngine extends EventEmitter {
   private makeContext(run: FlowRun, node: StepNode, fresh: boolean, repoPath: string, docDir: string): LiveContext {
     const runId = run.id;
     const nodeId = node.id;
-    const liveStep = (r: FlowRun) => !this.stopped && !ctx.dead && r.finishedAt === undefined && r.status === 'running'
+    const liveStep = (r: FlowRun) => !this.stopped && !ctx.dead && !ctx.aborting && r.finishedAt === undefined && r.status === 'running'
       && r.current === nodeId && r.steps[nodeId]?.status === 'running';
     const liveAttempt = (r: FlowRun, attemptId: string) => liveStep(r) && (r.steps[nodeId].currentAttemptIds ?? []).includes(attemptId);
     const ctx: LiveContext = {
-      runId, node, fresh, repoPath, docDir, dead: false, controllers: new Map(), inflight: new Map(), changed: newSignal(),
+      runId, node, fresh, repoPath, docDir, dead: false, aborting: false, controllers: new Map(), inflight: new Map(), changed: newSignal(),
       worktree: run.worktree!,
       baseCommit: run.baseCommit!,
       wt: this.wt,
@@ -991,6 +992,7 @@ export class FlowEngine extends EventEmitter {
         return !!current && liveStep(current);
       },
       abortAll: () => {
+        ctx.aborting = true;
         for (const controller of ctx.controllers.values()) controller.abort();
       },
       checkLimit: async (ai, model, kind) => {
@@ -1007,7 +1009,7 @@ export class FlowEngine extends EventEmitter {
     liveStep: (r: FlowRun) => boolean,
     liveAttempt: (r: FlowRun, attemptId: string) => boolean,
   ): Promise<CallResult> {
-    if (ctx.dead || this.stopped) return STALE;
+    if (ctx.dead || ctx.aborting || this.stopped) return STALE;
     const before = await this.readLimit(call.ai, call.model);
     const run = this.mustGet(ctx.runId);
     if (!liveStep(run)) return STALE;

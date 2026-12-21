@@ -62,7 +62,8 @@ export interface StepContext {
   checkLimit(ai: Ai, model: string, kind: StepKind): Promise<PauseBody | null>;
   // The engine's own test: false once the context is dead or the engine stopped, even if the run file still reads running.
   alive(): boolean;
-  // Cuts every call this context has in flight without ending the context, so the step can still record its outcome.
+  // Cuts every call in flight and makes the context refuse new calls and writes (alive() turns false). Unlike death it
+  // leaves the executor's outcome to the engine, whose write of it does not go through the context.
   abortAll(): void;
 }
 

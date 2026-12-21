@@ -68,6 +68,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
     if (!ctx.alive()) return STALE;
     try {
       head = await ctx.wt.headOf(ctx.worktree);
+      if (!ctx.alive()) return STALE;
       made = await ctx.wt.createTaskWorktree(ctx.repoPath, ctx.runId, task.id, head);
     } catch (err) {
       return fail(`작업 ${task.id}의 worktree를 만들지 못함: ${messageOf(err)}`);

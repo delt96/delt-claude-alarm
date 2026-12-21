@@ -113,6 +113,10 @@ export class FakeWorktree {
   emptyTasks = new Set<string>();
   leftoverMerge = false;
   removeGate: Promise<void> | null = null;
+  headGate: Promise<void> | null = null;
+  commitGate: Promise<void> | null = null;
+  headWaiting = false;
+  commitWaiting = new Set<string>();
   abortedMerges = 0;
   taskCreated: Array<{ taskId: string; worktree: string; from: string }> = [];
   merged: Array<{ taskId: string; branch: string; message: string; tip: string; commit: string }> = [];
@@ -153,9 +157,19 @@ export class FakeWorktree {
         return { worktree, branch: `flow/${runId}`, baseCommit: 'base0' };
       },
       snapshotRepo: async () => this.snapshot(),
-      headOf: async (wt) => this.headAt(wt),
+      headOf: async (wt) => {
+        if (this.headGate && !this.taskHeads.has(wt)) {
+          this.headWaiting = true;
+          await this.headGate;
+        }
+        return this.headAt(wt);
+      },
       commitAll: async (wt, message) => {
         const taskId = this.taskAt.get(wt);
+        if (taskId !== undefined && this.commitGate) {
+          this.commitWaiting.add(taskId);
+          await this.commitGate;
+        }
         if (this.nothingToCommit || (taskId !== undefined && this.emptyTasks.has(taskId))) return null;
         this.n += 1;
         const hash = `c${this.n}`;

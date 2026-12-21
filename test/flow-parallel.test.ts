@@ -309,8 +309,75 @@ test('an error in the parallel loop aborts the running task calls before the ste
   const p = fx.pause(id);
   assert.ok(p.kind === 'failure' && /disk full/.test(p.error));
   assert.equal(run.steps.implement.status, 'failed');
-  assert.equal(run.steps.implement.attempts.find((a) => a.lane === 'T2')?.outcome, 'interrupted');
+  assert.equal(run.steps.implement.attempts.find((a) => a.lane === 'T2')?.outcome, 'stale');
   assert.notEqual(run.steps.implement.tasks?.T2.status, 'failed');
+});
+
+function failStoreOnce(fx: ReturnType<typeof setup>, when: (run: ReturnType<typeof fx.get>) => boolean): { thrown: boolean } {
+  const state = { thrown: false };
+  const update = fx.store.update.bind(fx.store);
+  fx.store.update = (runId, mutate) => {
+    if (!state.thrown) {
+      const probe = fx.store.get(runId)!;
+      mutate(probe);
+      if (when(probe)) {
+        state.thrown = true;
+        throw new Error('disk full');
+      }
+    }
+    return update(runId, mutate);
+  };
+  return state;
+}
+
+test('a task between calls when the loop fails starts no new call and makes no worktree', async (t) => {
+  const commit = deferred();
+  let store: { thrown: boolean } = { thrown: false };
+  const { fx, id } = await startParallel(t, [
+    { id: 'T1', deps: '없음', files: 'a.txt' },
+    { id: 'T2', deps: '없음', files: 'b.txt' },
+  ], {
+    implement: { reviewEach: { ai: 'codex' } },
+    script: async (req, role) => {
+      if (role === 'implement' && taskOf(req) === 'T1') {
+        await fx.waitFor(() => fx.wt.commitWaiting.has('T2'));
+        return { status: 'failed', text: null, error: 'boom' };
+      }
+      return undefined;
+    },
+    before: (fx) => {
+      fx.wt.commitGate = commit.promise;
+      store = failStoreOnce(fx, (r) => r.steps.implement?.tasks?.T1?.status === 'failed');
+    },
+  });
+  await fx.waitFor(() => store.thrown);
+  commit.resolve();
+  const run = await fx.pauseOf(id, 'failure');
+  const p = fx.pause(id);
+  assert.ok(p.kind === 'failure' && /disk full/.test(p.error));
+  assert.equal(run.steps.implement.status, 'failed');
+  await settle();
+  assert.deepEqual(fx.agent.calls.filter((c) => roleOf(c) === 'review'), []);
+  assert.deepEqual(fx.wt.taskCreated.map((c) => c.taskId).toSorted(), ['T1', 'T2']);
+  assert.deepEqual(fx.wt.merged, []);
+});
+
+test('a context that dies while the task start reads HEAD makes no task worktree', async (t) => {
+  const fx = setup(t, { defs: [parallelDef()] });
+  const text = planText([{ id: 'T1', deps: '없음', files: 'a.txt' }]);
+  fx.agent.script = (_req, role) => (role === 'plan' ? { text } : undefined);
+  const { id } = await fx.start({ defId: 'parallel' });
+  await fx.pauseOf(id, 'approve');
+  const gate = deferred();
+  fx.wt.headGate = gate.promise;
+  await fx.approve(id);
+  await fx.waitFor(() => fx.wt.headWaiting);
+  await fx.engine.cancel(id);
+  gate.resolve();
+  await settle();
+  await pause(20);
+  assert.deepEqual(fx.wt.taskCreated, []);
+  assert.equal(fx.agent.calls.filter((c) => roleOf(c) === 'implement').length, 0);
 });
 
 test('a final review rejection after parallel work is fixed once on the run worktree', async (t) => {
