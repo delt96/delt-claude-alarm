@@ -1477,11 +1477,13 @@
   }
 
   function removeFixRound(review, i) {
-    const fixRounds = review.fixRounds.filter((_, index) => index !== i);
-    if (fixRounds.length && i === review.fixRounds.length - 1) {
-      fixRounds[fixRounds.length - 1] = { ...fixRounds.at(-1), upTo: review.maxRework ?? 2 };
+    const { fixRounds: previous, ...settings } = review;
+    const fixRounds = previous.filter((_, index) => index !== i);
+    if (!fixRounds.length) return settings;
+    if (i === previous.length - 1) {
+      fixRounds[fixRounds.length - 1] = { ...fixRounds.at(-1), upTo: settings.maxRework ?? 2 };
     }
-    return { ...review, fixRounds };
+    return { ...settings, fixRounds };
   }
 
   function addImplementHelp(node, key) {
@@ -1837,9 +1839,10 @@
         if (!review || count === null) return node;
         const rounds = review.fixRounds;
         const limit = count ?? 2;
-        if (limit === 0) review.fixRounds = [];
-        else if (rounds?.length) {
-          review.fixRounds = [...rounds.slice(0, -1).filter(({ upTo }) => upTo < limit), { ...rounds.at(-1), upTo: limit }];
+        if (rounds !== undefined) {
+          if (limit === 0) review.fixRounds = [];
+          else if (rounds.length === 0) delete review.fixRounds;
+          else review.fixRounds = [...rounds.slice(0, -1).filter(({ upTo }) => upTo < limit), { ...rounds.at(-1), upTo: limit }];
         }
         if (count === undefined) delete review.maxRework;
         else review.maxRework = count;

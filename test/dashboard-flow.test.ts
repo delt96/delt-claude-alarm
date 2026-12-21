@@ -1467,6 +1467,54 @@ test('first reviewer brings the new defaults and the last range follows maxRewor
   assert.equal(removeFixRound(added, 2).fixRounds.at(-1).upTo, added.maxRework);
 });
 
+test('removing a reviewer preserves the other reviewers and their settings', () => {
+  const { addTaskReviewer, applyRoles, removeTaskReviewer } = loadHelpers(FLOW_HTML);
+  const node = { kind: 'implement', roles: [{ ai: 'codex' }] };
+  const first = addTaskReviewer(node);
+  assert.equal(first.implement.mode, 'sequential');
+  assert.deepEqual(plain(removeTaskReviewer(first, 0)), node);
+
+  const remaining = [{ ai: 'claude' }];
+  const two = applyRoles(addTaskReviewer(first), 'implement.taskReview.reviewers[1]', remaining);
+  const { maxRework, fixRounds } = plain(two.implement.taskReview);
+  const after = removeTaskReviewer(two, 0);
+  assert.deepEqual(plain(after.implement.taskReview), { reviewers: [remaining], maxRework, fixRounds });
+});
+
+test('removing the last fix range deletes the key and keeps the rework limit', () => {
+  const { removeFixRound } = loadHelpers(FLOW_HTML);
+  const review = { reviewers: [[{ ai: 'codex' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] };
+  assert.deepEqual(plain(removeFixRound(review, 0)), { reviewers: review.reviewers, maxRework: 2 });
+});
+
+test('editing maxRework keeps implicit fix ranges absent and clears empty ranges above zero', () => {
+  const { addTaskReviewer, applyFormValue } = loadHelpers(FLOW_HTML);
+  const field = 'implement.taskReview.maxRework';
+  const reviewers = [[{ ai: 'codex' }]];
+  const implicit = { kind: 'implement', implement: { mode: 'sequential', taskReview: { reviewers, maxRework: 2 } } };
+  const zero = applyFormValue(implicit, field, 0);
+  assert.equal(zero.implement.taskReview.maxRework, 0);
+  assert.equal('fixRounds' in zero.implement.taskReview, false);
+  assert.deepEqual(plain(applyFormValue(zero, field, 2)), implicit);
+
+  const explicit = addTaskReviewer({ kind: 'implement' });
+  const cleared = applyFormValue(explicit, field, 0);
+  assert.deepEqual(plain(cleared.implement.taskReview.fixRounds), []);
+  const raised = applyFormValue(cleared, field, 2);
+  assert.equal(raised.implement.taskReview.maxRework, 2);
+  assert.equal('fixRounds' in raised.implement.taskReview, false);
+});
+
+test('rework edits from the focused review preserve ranges across a temporary lower value', () => {
+  const { addTaskReviewer, applyFormValue } = loadHelpers(FLOW_HTML);
+  const focused = addTaskReviewer({ kind: 'implement' });
+  const field = 'implement.taskReview.maxRework';
+  const one = applyFormValue(focused, field, '1');
+  assert.deepEqual(plain(one.implement.taskReview.fixRounds), [{ upTo: 1, by: 'tierUp' }]);
+  const ten = applyFormValue(focused, field, '10');
+  assert.deepEqual(plain(ten.implement.taskReview.fixRounds), [{ upTo: 3, by: 'same' }, { upTo: 10, by: 'tierUp' }]);
+});
+
 test('the default list stays editable when tiers are on', () => {
   const { defaultTiers, tiersTabHtml, roleChipsHtml } = loadHelpers(FLOW_HTML);
   const roles = [{ ai: 'codex' }];
