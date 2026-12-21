@@ -447,6 +447,9 @@ test('fixRounds must end at maxRework', () => {
     { reviewers, maxRework: 2, fixRounds: [{ upTo: 2, by: 'tierUp' }] });
   normalized(review({ reviewers, maxRework: 0, fixRounds: [] }));
   normalized(review({ reviewers, maxRework: 0 }));
+  normalized(review({ reviewers, maxRework: 2 }));
+  expectMessage(review({ reviewers, maxRework: 2, fixRounds: [] }), 'bad_value', 'implement.taskReview.fixRounds must end at maxRework.');
+  expectMessage(review({ reviewers, fixRounds: [] }), 'bad_value', 'implement.taskReview.fixRounds must end at maxRework.');
   normalized(review({ reviewers: [], maxRework: 10 }));
   for (const fixRounds of [[{ upTo: 1, by: 'same' }, { upTo: 2, by: 'same' }], [{ upTo: 3, by: 'same' }, { upTo: 3, by: 'same' }],
     [{ upTo: 0, by: 'same' }, { upTo: 3, by: 'same' }], [{ upTo: 1.5, by: 'same' }, { upTo: 3, by: 'same' }], [{ upTo: 4, by: 'same' }]] as const) {

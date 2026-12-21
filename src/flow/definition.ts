@@ -128,7 +128,8 @@ function normalizeTaskReview(review: TaskReview, nodeId: string, addError: AddEr
   const maxRework = normalizeMaxRework(review.maxRework, 'implement.taskReview.maxRework', nodeId, addError, 10);
   const upTos = (review.fixRounds ?? []).map(({ upTo }) => upTo);
   const rising = upTos.every((upTo, i) => Number.isInteger(upTo) && upTo >= 1 && (i === 0 || upTo > upTos[i - 1]));
-  if (upTos.length > 0 && (!rising || upTos.at(-1) !== maxRework)) {
+  const ends = upTos.length === 0 ? maxRework === 0 : rising && upTos.at(-1) === maxRework;
+  if (review.fixRounds !== undefined && !ends) {
     addError('bad_value', 'implement.taskReview.fixRounds must end at maxRework.', nodeId);
   }
   return { ...review, maxRework };
