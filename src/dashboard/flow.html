@@ -3677,9 +3677,16 @@
   function conductorHtml(run, nodeId) {
     const rows = conductorRows(run, nodeId);
     if (!rows.length) return '';
-    return '<div class="box conductor-log"><h3>지휘자 판단</h3>' + rows.map((r) =>
-      '<details><summary><time class="dim">' + esc(clock(r.at)) + '</time> ' + esc(r.text) + '</summary>'
-      + '<div class="why">' + esc(r.detail) + '</div></details>').join('') + '</div>';
+    const entriesAt = new Map();
+    return '<div class="box conductor-log"><h3>지휘자 판단</h3>' + rows.map((r) => {
+      // Count ties so an entry keeps its key if a later update inserts an older timestamp.
+      const index = entriesAt.get(r.at) ?? 0;
+      entriesAt.set(r.at, index + 1);
+      const key = 'conductor:' + nodeId + ':' + r.at + ':' + index;
+      return '<details data-task-key="' + esc(key) + '"' + (state.openTasks.has(key) ? ' open' : '') + '>'
+        + '<summary><time class="dim">' + esc(clock(r.at)) + '</time> ' + esc(r.text) + '</summary>'
+        + '<div class="why">' + esc(r.detail) + '</div></details>';
+    }).join('') + '</div>';
   }
 
   function loopPanelHtml(loop) {

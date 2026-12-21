@@ -24,27 +24,33 @@ function loadHelpers(html: string, expose: string[] = []) {
 
 function loadRunView() {
   const ctx = loadHelpers(FLOW_HTML);
-  const state = { runs: {}, rulingPicks: new Map(), decisionBusy: null };
+  const state = { runs: {}, rulingPicks: new Map(), openTasks: new Set<string>(), decisionBusy: null };
   const sent: unknown[] = [];
   const bar = { innerHTML: '', querySelectorAll: () => [] };
+  const side = { innerHTML: '', dataset: {}, querySelector: () => null, querySelectorAll: () => [] };
   Object.assign(ctx, {
     state, WebSocket: { OPEN: 1 }, socket: { readyState: 1, send: (data: string) => sent.push(JSON.parse(data)) },
-    renderSide() {}, setFlash() {}, currentRun: () => Object.values(state.runs)[0],
-    $: (sel: string) => sel === '#runBar' ? bar : {},
+    setFlash() {}, wireSide() {}, currentRun: () => Object.values(state.runs)[0],
+    graphSource: () => {
+      const run = ctx.currentRun();
+      return run ? { def: run.definition, run } : null;
+    },
+    renderAll: () => ctx.renderSide(),
+    $: (sel: string) => sel === '#runBar' ? bar : sel === '#side' ? side : {},
   });
   for (const [start, end] of [
     ['function sendDecision(', 'function connect('],
     ['function handleMessage(', '// --- actions ---'],
     ['async function pauseAction(', 'async function sendChat('],
     ['function renderRunBar(', 'function renderChat('],
-    ['function opinionHtml(', 'function releaseHtml('],
+    ['function defaultNode(', 'function rolePickerOptions('],
   ]) {
     const from = FLOW_HTML.indexOf(start);
     const to = FLOW_HTML.indexOf(end, from);
     assert.ok(from > 0 && to > from, start);
     vm.runInContext(FLOW_HTML.slice(from, to), ctx);
   }
-  return { ...ctx, state, sent, bar };
+  return { ...ctx, state, sent, bar, side };
 }
 
 // Values made in the sandbox have the sandbox's prototypes; compare them as plain data.
@@ -1901,8 +1907,37 @@ test('conductor rows read the log in time order with how it was applied', () => 
   assert.match(rows[2].detail, /<겹침>[\s\S]*F1, F2/);
   assert.equal(conductorRows(run, nodeId).length, 4);
   const html = conductorHtml(run, nodeId);
-  assert.match(html, /지휘자 판단[\s\S]*<details>[\s\S]*&lt;겹침&gt;/);
+  assert.match(html, /지휘자 판단[\s\S]*<details\b[\s\S]*&lt;겹침&gt;/);
   assert.doesNotMatch(html, /다른 담당 필요/);
+});
+
+test('an expanded conductor judgment stays open after a run update', () => {
+  const { handleMessage, side, state } = loadRunView();
+  const { run, nodeId } = parallelRun();
+  run.current = nodeId;
+  const entry = {
+    nodeId, taskId: 'T2', by: 'Opus', at: NOW + 1, kind: 'brief', decision: '메모 더함', reason: '첫 판단', applied: 'auto',
+  } as const;
+  run.conductor = { log: [entry, { ...entry, reason: '펼친 판단' }] };
+  const details = () => [...side.innerHTML.matchAll(/<details data-task-key="([^"]+)"( open)?>/g)]
+    .map(([, key, open]) => ({ key, open: !!open }));
+
+  handleMessage({ type: 'flow_run', run });
+  assert.match(side.innerHTML, /지휘자 판단/);
+  const initial = details();
+  assert.equal(initial.length, 2);
+  assert.notEqual(initial[0].key, initial[1].key, 'judgments at the same time have separate keys');
+  assert.ok(initial.every((d) => !d.open));
+  state.openTasks.add(initial[1].key);
+
+  const updated = structuredClone(run);
+  updated.rev++;
+  updated.conductor!.log.push({ ...entry, at: NOW, reason: '이전 시각의 새 판단' });
+  handleMessage({ type: 'flow_run', run: updated });
+  const redrawn = details();
+  assert.equal(redrawn.length, 3);
+  assert.deepEqual(redrawn.slice(1), [initial[0], { key: initial[1].key, open: true }]);
+  assert.equal(redrawn[0].open, false);
 });
 
 test('conductor_ask card preselects rulings and locks until every finding is picked', async () => {
