@@ -107,7 +107,7 @@ const REVIEW_FORMAT = [
   'JSON 객체 하나로만 답한다: {"verdict":"pass"|"reject","findings":[{"severity":"critical"|"important"|"minor","title":"...","detail":"...","file":"경로 또는 null"}]}',
   '고쳐야 할 것이 있으면 verdict를 reject로 하고 findings에 적는다.',
 ].join('\n');
-const REVIEW_DIFF_LIMIT = 32_768;
+export const REVIEW_DIFF_LIMIT = 32_768;
 
 async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: string, worktree = ctx.worktree): Promise<string> {
   if (diff.length <= REVIEW_DIFF_LIMIT) return diff;
@@ -483,6 +483,8 @@ function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]):
   }
   const fixes = step.attempts.filter((a) => a.taskId === undefined).flatMap((a) => a.checkpoint.commits);
   if (fixes.length) lines.push(`- 수정 커밋: ${fixes.map(short).join(', ')}`);
+  const kept = parallel ? Object.values(step.tasks ?? {}).flatMap((t) => t.keptBranches) : [];
+  if (kept.length) lines.push(`- 합치지 않고 남긴 커밋: ${kept.join(', ')}`);
   return lines.join('\n');
 }
 
@@ -634,6 +636,17 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
       out.push(`| ${a.no} | ${cell(a.ai)} | ${cell(a.model)} | ${cell(a.effort)} | ${cell(a.taskId)} | ${cell(a.outcome ?? a.termination)} | ${seconds} | ${cell(denied)} |`);
       const ai = a.ai === 'gemini' ? 'gemini (그룹 한도)' : a.ai;
       limitRows.push(`| ${cell(id)} | ${a.no} | ${cell(ai)} | ${cell(a.model)} | ${usage(a.limitBefore, 'fiveHour')} → ${usage(a.limitAfter, 'fiveHour')} | ${usage(a.limitBefore, 'sevenDay')} → ${usage(a.limitAfter, 'sevenDay')} |`);
+    }
+    out.push('');
+  }
+  for (const id of order) {
+    const node = nodes.get(id);
+    const tasks = run.steps[id]?.tasks;
+    if (node?.kind !== 'implement' || node.implement?.mode !== 'parallel' || !tasks) continue;
+    out.push(`## 작업: ${node.label}`, '', '| 작업 | 상태 | 합친 커밋 | 남긴 브랜치 |', '|---|---|---|---|');
+    for (const [taskId, t] of Object.entries(tasks)) {
+      const state = t.status === 'merged' && t.empty ? '합침(변경 없음)' : TASK_STATUS_NAME[t.status];
+      out.push(`| ${cell(taskId)} | ${state} | ${t.mergeCommit ? short(t.mergeCommit) : '-'} | ${cell(t.keptBranches.join(', ') || '-')} |`);
     }
     out.push('');
   }

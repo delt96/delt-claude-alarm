@@ -13,7 +13,7 @@ import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { PRESETS } from '../src/flow/presets.js';
-import type { StartInput } from '../src/flow/engine.js';
+import { FlowEngine, type StartInput } from '../src/flow/engine.js';
 import type { FlowRun } from '../src/flow/types.js';
 import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
@@ -433,6 +433,35 @@ test('release accepts visit zero for a run cancelled during its first attempt', 
   assert.equal((await detail(run.id)).steps.implement.attempts[0].termination, 'abandoned');
   const next = await startRun();
   assert.equal(next.repoId, run.repoId);
+});
+
+test('flow_decision carries taskId and resolve needs visit with taskId', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: Array<{ runId: string; d: Record<string, unknown> }> = [];
+  const resolves: unknown[][] = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (runId: string, d: Record<string, unknown>) => { decisions.push({ runId, d }); });
+  t.mock.method(FlowEngine.prototype, 'resolve', async (...args: unknown[]) => { resolves.push(args); });
+  await fx.start();
+  const cookie = await socket(t);
+  const decision = { runId: 'run1', nodeId: 'implement', visit: 3, action: 'rework_task', taskId: 'T1' };
+  const result = await decide(cookie, decision);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].runId, 'run1');
+  assert.deepEqual([decisions[0].d.nodeId, decisions[0].d.visit, decisions[0].d.action, decisions[0].d.taskId], ['implement', 3, 'rework_task', 'T1']);
+  assert.equal((await decide(cookie, { ...decision, taskId: '../T1' })).ok, false);
+  assert.equal(decisions.length, 1);
+
+  const url = `${RUNS}/run1/resolve`;
+  const taskOnly = await post(url, { nodeId: 'implement', action: 'retry', taskId: 'T1' });
+  assert.equal(taskOnly.status, 400);
+  const visitOnly = await post(url, { nodeId: 'implement', action: 'retry', visit: 2 });
+  assert.equal(visitOnly.status, 400);
+  assert.match((await visitOnly.json()).error, /visit은 taskId와 함께만 보냄/);
+  assert.deepEqual(resolves, []);
+  assert.equal((await post(url, { nodeId: 'implement', action: 'retry', taskId: 'T1', visit: 2 })).status, 200);
+  assert.equal((await post(url, { nodeId: 'implement', action: 'retry' })).status, 200);
+  assert.deepEqual(resolves, [['run1', 'implement', 'retry', { taskId: 'T1', visit: 2 }], ['run1', 'implement', 'retry']]);
 });
 
 test('cleanup answers 409 while the worktree folder is in use and finishes on a later cleanup', {

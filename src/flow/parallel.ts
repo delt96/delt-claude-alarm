@@ -1,7 +1,7 @@
 import { logger } from '../shared/logger.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
-  BRIEF_HEAD, STALE, commitAttempt, fail, join, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, join, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { PlanTask, StepState, TaskPause, TaskState } from './types.js';
@@ -57,8 +57,57 @@ function folderSection(task: PlanTask): string {
   ].join('\n');
 }
 
+async function reworkSection(ctx: StepContext, rework: NonNullable<TaskState['rework']>, worktree: string): Promise<string> {
+  const { files, keptBranch, keptBase } = rework;
+  if (keptBranch === undefined) return '';
+  let diff = '';
+  if (keptBase !== undefined) {
+    try {
+      diff = await ctx.wt.diffRange(worktree, keptBase, keptBranch, REVIEW_DIFF_LIMIT + 1);
+    } catch (err) {
+      diff = `(앞선 변경을 읽지 못함: ${messageOf(err)})`;
+    }
+  }
+  const cut = diff.length > REVIEW_DIFF_LIMIT ? `${diff.slice(0, REVIEW_DIFF_LIMIT)}\n… (나머지는 위 명령으로 확인)` : diff;
+  return join([
+    [
+      '# 합치기 충돌 뒤 다시 하기',
+      '이 작업의 앞선 결과는 실행 브랜치에 합칠 때 충돌해 합치지 않았다. 이미 합쳐진 다른 작업 위에서 이 작업을 다시 한다.',
+      `충돌 파일: ${files.join(', ')}`,
+      `앞선 결과를 남긴 브랜치: ${keptBranch}`,
+      keptBase !== undefined ? `앞선 변경은 git diff ${keptBase}..${keptBranch} 로 볼 수 있다.` : '',
+    ].filter((line) => line !== '').join('\n'),
+    keptBase !== undefined ? `## 앞선 변경\n${cut || '(변경 없음)'}` : '',
+  ]);
+}
+
+// A task sent back after a merge conflict keeps its old branch and starts over in a new worktree on a new thread.
+async function keepOldBranch(ctx: StepContext, task: PlanTask): Promise<StepOutcome | null> {
+  const state = taskStates(ctx)[task.id];
+  if (state.rework === undefined || state.rework.keptBranch !== undefined || state.worktree === undefined) return null;
+  if (!ctx.alive()) return STALE;
+  let kept: string;
+  try {
+    kept = await ctx.wt.keepTaskBranch(ctx.repoPath, ctx.runId, task.id, state.conflictRounds);
+  } catch (err) {
+    return fail(`작업 ${task.id}의 앞선 브랜치를 남기지 못함: ${messageOf(err)}`);
+  }
+  const keptBase = state.headBefore;
+  return ctx.progress((s) => {
+    const t = s.tasks![task.id];
+    t.keptBranches.push(kept);
+    t.rework = { files: t.rework!.files, keptBranch: kept, ...(keptBase !== undefined && { keptBase }) };
+    delete t.worktree;
+    delete t.branch;
+    delete t.headBefore;
+    delete t.stage;
+  }) ? null : STALE;
+}
+
 async function runTask(ctx: StepContext, task: PlanTask, context: string): Promise<StepOutcome | null> {
   const node = ctx.node;
+  const kept = await keepOldBranch(ctx, task);
+  if (kept) return kept;
   let state = taskStates(ctx)[task.id];
   if (state.worktree === undefined || state.headBefore === undefined) {
     const limited = await ctx.checkLimit(node.ai!, node.model!, 'implement');
@@ -87,9 +136,10 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
 
   if (state.stage !== 'review') {
     const message = `flow: ${task.id} ${task.title}`;
+    const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
     const c = await ctx.callAgent({
       ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement',
-      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task)]), writes: true,
+      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework]), writes: true,
       taskId: task.id, headBefore, cwd: place.worktree, lane: task.id,
       threadRef: sameThread(ctx.run().steps[node.id], node, task.id), keepThread: true, commitMessage: message,
     });

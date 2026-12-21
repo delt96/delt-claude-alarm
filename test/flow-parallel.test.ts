@@ -4,8 +4,8 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import type { AgentRequest } from '../src/flow/agents.js';
-import type { StepNode } from '../src/flow/types.js';
-import { FakeAgent, deferred, linearDef, roleOf, settle, setup, type Script } from './helpers/flow-engine-fixture.js';
+import type { FlowRun, StepNode } from '../src/flow/types.js';
+import { FakeAgent, deferred, linearDef, rejectsWith, roleOf, settle, setup, type Script } from './helpers/flow-engine-fixture.js';
 
 const REJECT = { structured: { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '이 부분을 고쳐라', file: null }] } };
 
@@ -397,6 +397,213 @@ test('a final review rejection after parallel work is fixed once on the run work
   assert.deepEqual(fix.checkpoint.commits, ['c3']);
   assert.equal(fx.wt.commits.at(-1)?.subject, 'fix: review round 1');
   assert.equal(fx.wt.merged.length, 2);
+});
+
+const T1_T2 = [{ id: 'T1', deps: '없음', files: 'a.txt' }, { id: 'T2', deps: '없음', files: 'b.txt' }];
+const conflictOnT1 = (fx: ReturnType<typeof setup>) => { fx.wt.conflicts.set('T1', ['same.txt']); };
+const taskPause = (run: FlowRun, taskId: string) => run.steps.implement.tasks![taskId].pause!;
+
+test('a merge conflict pauses only that task while the others run and merge', async (t) => {
+  const gate = deferred();
+  const { fx, id } = await startParallel(t, T1_T2, {
+    script: async (req, role) => {
+      if (role === 'implement' && taskOf(req) === 'T2') await gate.promise;
+      return undefined;
+    },
+    before: conflictOnT1,
+  });
+  const paused = await fx.until(id, (r) => r.steps.implement.tasks?.T1.status === 'awaiting');
+  assert.equal(paused.status, 'running');
+  assert.equal(paused.steps.implement.status, 'running');
+  assert.equal(paused.steps.implement.tasks!.T2.status, 'running');
+  assert.deepEqual(taskPause(paused, 'T1'), { kind: 'merge_conflict', files: ['same.txt'], visit: paused.pauseSeq });
+  gate.resolve();
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  assert.equal(waiting.status, 'awaiting');
+  assert.equal(waiting.steps.implement.pause, undefined);
+  assert.equal(waiting.steps.implement.tasks!.T2.status, 'merged');
+  assert.equal(taskPause(waiting, 'T1').kind, 'merge_conflict');
+  assert.deepEqual(waiting.steps.implement.taskEvents!.map((e) => [e.taskId, e.kind, e.detail]), [['T1', 'conflict', 'same.txt'], ['T2', 'merged', 'm1']]);
+  assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T2']);
+});
+
+test('rework_task keeps the old branch and redoes the task on a new thread with the conflict context', async (t) => {
+  const gate = deferred();
+  const { fx, id } = await startParallel(t, T1_T2, {
+    implement: { reviewEach: { ai: 'codex' } },
+    script: async (req, role) => {
+      if (role === 'implement' && taskOf(req) === 'T2') await gate.promise;
+      return undefined;
+    },
+    before: conflictOnT1,
+  });
+  await fx.until(id, (r) => r.steps.implement.tasks?.T1.status === 'awaiting');
+  gate.resolve();
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  assert.ok(waiting.steps.implement.tasks!.T1.threadRef);
+  const visit = taskPause(waiting, 'T1').visit;
+  await fx.engine.decide(id, { nodeId: 'implement', visit, action: 'rework_task', taskId: 'T1' });
+
+  const done = await fx.until(id, (r) => r.status === 'done');
+  const kept = `flow/${id}-T1-r1`;
+  assert.deepEqual(fx.wt.keptBranches, [{ taskId: 'T1', round: 1, branch: kept }]);
+  const t1 = fx.agent.calls.filter((c) => roleOf(c) === 'implement' && taskOf(c) === 'T1');
+  assert.equal(t1.length, 2);
+  assert.equal(t1[1].threadRef, undefined);
+  assert.equal(t1[1].cwd, path.join(fx.root, `wt-${id}-T1`));
+  assert.match(t1[1].brief, /# 합치기 충돌 뒤 다시 하기/);
+  assert.match(t1[1].brief, /same\.txt/);
+  assert.ok(t1[1].brief.includes(kept));
+  assert.ok(t1[1].brief.includes(`git diff base0..${kept}`));
+  assert.ok(t1[1].brief.includes(`DIFF base0..${kept}`));
+  assert.match(t1[1].brief, /이미 합쳐진 다른 작업 위에서 이 작업을 다시 한다/);
+  assert.doesNotMatch(t1[0].brief, /# 합치기 충돌 뒤 다시 하기/);
+  assert.deepEqual(fx.wt.taskCreated.filter((c) => c.taskId === 'T1').map((c) => c.from), ['base0', 'm1']);
+  assert.equal(fx.agent.calls.filter((c) => roleOf(c) === 'review' && !isFinal(c) && taskOf(c) === 'T1').length, 2);
+
+  const task = done.steps.implement.tasks!.T1;
+  assert.equal(task.status, 'merged');
+  assert.equal(task.mergeCommit, 'm2');
+  assert.equal(task.conflictRounds, 1);
+  assert.deepEqual(task.keptBranches, [kept]);
+  assert.deepEqual(task.rework, { files: ['same.txt'], keptBranch: kept, keptBase: 'base0' });
+  assert.deepEqual(done.steps.implement.taskEvents!.map((e) => [e.taskId, e.kind]), [['T1', 'conflict'], ['T2', 'merged'], ['T1', 'rework'], ['T1', 'merged']]);
+  const decision = done.decisions.find((d) => d.action === 'rework_task')!;
+  assert.deepEqual([decision.nodeId, decision.visit, decision.taskId], ['implement', visit, 'T1']);
+
+  const summary = done.artifacts.find((a) => a.nodeId === 'implement')!;
+  assert.ok(fx.readDoc(summary.file).includes(`- 합치지 않고 남긴 커밋: ${kept}`));
+  const report = fx.readDoc(done.artifacts.find((a) => a.kind === 'report')!.file);
+  assert.match(report, /## 작업: implement/);
+  assert.match(report, /\| 작업 \| 상태 \| 합친 커밋 \| 남긴 브랜치 \|/);
+  assert.ok(report.includes(`| T1 | 합침 | m2 | ${kept} |`));
+  assert.ok(report.includes('| T2 | 합침 | m1 | - |'));
+});
+
+test('a stale visit or a missing taskId visit is refused', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], { before: conflictOnT1 });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  const visit = taskPause(waiting, 'T1').visit;
+  const rework = { nodeId: 'implement', visit, action: 'rework_task' as const, taskId: 'T1' };
+  await rejectsWith(fx.engine.decide(id, { ...rework, visit: visit - 1 }), 'conflict', /정지가 바뀌었음/);
+  await rejectsWith(fx.engine.decide(id, { ...rework, taskId: 'T9' }), 'conflict');
+  await rejectsWith(fx.engine.decide(id, { ...rework, taskId: undefined }), 'conflict', /기다리는 결정이 없음/);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'abort', { taskId: 'T1' }), 'bad_request', /visit/);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'abort', { visit }), 'bad_request', /visit은 taskId와 함께만 보냄/);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'abort', { taskId: 'T1', visit: visit + 1 }), 'conflict', /정지가 바뀌었음/);
+  assert.equal(fx.get(id).rev, waiting.rev);
+
+  await fx.engine.decide(id, rework);
+  await rejectsWith(fx.engine.decide(id, rework), 'conflict');
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
+});
+
+test('abort on a task pause ends the run and cancels running tasks', async (t) => {
+  const signals = new Map<string, AbortSignal>();
+  const { fx, id } = await startParallel(t, T1_T2, {
+    script: async (req, role) => {
+      if (role !== 'implement') return undefined;
+      signals.set(taskOf(req), req.signal);
+      return taskOf(req) === 'T2' ? FakeAgent.untilAborted(req) : undefined;
+    },
+    before: conflictOnT1,
+  });
+  const paused = await fx.until(id, (r) => r.steps.implement.tasks?.T1.status === 'awaiting' && signals.has('T2'));
+  const visit = taskPause(paused, 'T1').visit;
+  await fx.engine.resolve(id, 'implement', 'abort', { taskId: 'T1', visit });
+  assert.equal(signals.get('T2')?.aborted, true);
+  await fx.until(id, (r) => r.steps.implement.attempts.every((a) => a.endedAt !== undefined));
+  await settle();
+  const run = fx.get(id);
+  assert.equal(run.status, 'aborted');
+  assert.ok(run.finishedAt);
+  assert.equal(run.steps.implement.status, 'aborted');
+  assert.equal(run.steps.implement.tasks!.T1.pause, undefined);
+  assert.equal(run.steps.implement.tasks!.T2.status, 'queued');
+  assert.equal(run.steps.implement.attempts.find((a) => a.lane === 'T2')?.outcome, 'stale');
+  assert.deepEqual(fx.wt.merged, []);
+  const decision = run.decisions.at(-1)!;
+  assert.deepEqual([decision.action, decision.visit, decision.taskId], ['abort', visit, 'T1']);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit }), 'conflict', /이미 끝난 실행/);
+});
+
+test('a failed task pauses alone; retry with its visit runs it again', async (t) => {
+  let failures = 0;
+  const { fx, id } = await startParallel(t, T1_T2, {
+    script: (req, role) => (role === 'implement' && taskOf(req) === 'T1' && ++failures === 1 ? { status: 'failed', text: null, error: 'boom' } : undefined),
+  });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  assert.equal(waiting.status, 'awaiting');
+  assert.equal(waiting.steps.implement.pause, undefined);
+  const task = waiting.steps.implement.tasks!.T1;
+  assert.equal(task.status, 'failed');
+  assert.ok(task.pause?.kind === 'failure' && /boom/.test(task.pause.error));
+  assert.equal(waiting.steps.implement.tasks!.T2.status, 'merged');
+
+  fx.setPolicy({ combos: [] });
+  await fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: task.pause.visit });
+  const denied = fx.get(id);
+  const again = taskPause(denied, 'T1');
+  assert.ok(again.kind === 'failure' && again.permission === true && again.visit > task.pause.visit);
+  assert.equal(denied.steps.implement.tasks!.T1.status, 'failed');
+  assert.equal(denied.steps.implement.status, 'awaiting');
+  fx.setPolicy({});
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: task.pause.visit }), 'conflict', /정지가 바뀌었음/);
+  await fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: again.visit });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
+  assert.equal(done.steps.implement.tasks!.T1.failures, 0);
+  assert.deepEqual(fx.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf).toSorted(), ['T1', 'T1', 'T2']);
+  assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T2', 'T1']);
+});
+
+test('per-task review exhaustion: proceed merges, extra_rework fixes once more', async (t) => {
+  const reviews: Record<string, number> = {};
+  const { fx, id } = await startParallel(t, T1_T2, {
+    implement: { reviewEach: { ai: 'codex', maxRework: 0 } },
+    script: (req, role) => {
+      if (role !== 'review' || isFinal(req)) return undefined;
+      const n = (reviews[taskOf(req)] = (reviews[taskOf(req)] ?? 0) + 1);
+      return taskOf(req) === 'T1' || n === 1 ? REJECT : undefined;
+    },
+  });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  for (const taskId of ['T1', 'T2']) {
+    const p = taskPause(waiting, taskId);
+    assert.equal(waiting.steps.implement.tasks![taskId].status, 'awaiting');
+    assert.ok(p.kind === 'review_exhausted' && p.reworkCount === 0 && p.maxRework === 0 && p.findings.length === 1);
+  }
+
+  await fx.engine.decide(id, { nodeId: 'implement', visit: taskPause(waiting, 'T1').visit, action: 'proceed', taskId: 'T1' });
+  const proceeded = await fx.until(id, (r) => r.steps.implement.tasks?.T1.status === 'merged' && r.steps.implement.status === 'awaiting');
+  assert.equal(reviews.T1, 1);
+  assert.equal(proceeded.steps.implement.taskRework.T1?.pendingFix, undefined);
+
+  await fx.engine.decide(id, { nodeId: 'implement', visit: taskPause(waiting, 'T2').visit, action: 'extra_rework', taskId: 'T2' });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  const fixes = fx.agent.calls.filter((c) => roleOf(c) === 'fix');
+  assert.equal(fixes.length, 1);
+  assert.equal(fixes[0].cwd, path.join(fx.root, `wt-${id}-T2`));
+  assert.match(fixes[0].brief, /고칠 것/);
+  assert.equal(reviews.T2, 2);
+  assert.deepEqual(done.steps.implement.taskRework.T2, { count: 1, extra: 1 });
+  assert.equal(done.steps.implement.tasks!.T2.status, 'merged');
+  assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T1', 'T2']);
+  assert.deepEqual(done.decisions.filter((d) => d.taskId).map((d) => [d.action, d.taskId]), [['proceed', 'T1'], ['extra_rework', 'T2']]);
+});
+
+test('skip and release are refused on a task pause', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], { before: conflictOnT1 });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  const visit = taskPause(waiting, 'T1').visit;
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip', { taskId: 'T1', visit }), 'bad_request', /동시에 구현의 작업은 건너뛸 수 없음/);
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit, action: 'release', taskId: 'T1' }), 'bad_request', /해제는 실행 전체에서만 할 수 있음/);
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit, action: 'proceed', taskId: 'T1' }), 'bad_request', /이 작업 정지에서 할 수 없는 결정/);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit }), 'bad_request');
+  const after = fx.get(id);
+  assert.equal(after.rev, waiting.rev);
+  assert.deepEqual(taskPause(after, 'T1'), taskPause(waiting, 'T1'));
 });
 
 test('the sdd preset still implements tasks one by one', async (t) => {

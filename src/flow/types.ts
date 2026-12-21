@@ -155,7 +155,7 @@ export type FlowRun = {
   steps: Record<string, StepState>;
   artifacts: ArtifactRecord[];
   chat: Array<{ nodeId: string; role: 'user' | 'ai'; text: string; at: number; attemptId: string }>;
-  decisions: Array<{ nodeId: string; visit: number; action: string; artifactVersion?: number; comment?: string; reworkTo?: string; active: boolean; at: number }>;
+  decisions: Array<{ nodeId: string; visit: number; action: string; artifactVersion?: number; comment?: string; reworkTo?: string; taskId?: string; active: boolean; at: number }>;
   pauseSeq: number;
   createdAt: number;
   updatedAt: number;

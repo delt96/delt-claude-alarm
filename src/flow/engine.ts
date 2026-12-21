@@ -20,7 +20,8 @@ import {
 } from './steps.js';
 import { isBlank } from './text.js';
 import type {
-  AgentHandle, Ai, ArtifactRecord, Attempt, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask, StepKind, StepNode, StepState,
+  AgentHandle, Ai, ArtifactRecord, Attempt, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask, StepKind, StepNode, StepState, TaskPause,
+  TaskState,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import type { WorktreeOps } from './worktree.js';
@@ -53,13 +54,16 @@ export type StartInput = {
 export type DecisionInput = {
   nodeId: string;
   visit: number;
-  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release';
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task';
   artifactVersion?: number;
   comment?: string;
   reworkTo?: string;
+  taskId?: string;
 };
 
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
+export type ResolveOptions = { taskId?: string; visit?: number };
+type DecisionRecord = Omit<FlowRun['decisions'][number], 'active' | 'at'>;
 
 type Signal = { promise: Promise<void>; resolve: () => void };
 
@@ -130,6 +134,17 @@ const NEVER: Signal = { promise: new Promise<void>(() => {}), resolve: () => {} 
 export function holdsRepo(run: FlowRun): boolean {
   return run.finishedAt === undefined || attemptsOf(run).some(isOpen);
 }
+
+// A finished run keeps no task running and no task decision open.
+function closeTasks(s: StepState): void {
+  for (const t of Object.values(s.tasks ?? {})) {
+    delete t.pause;
+    if (t.status === 'running' || t.status === 'reviewing') t.status = 'queued';
+  }
+}
+
+// Finished work whose merge failed: retrying it merges again instead of building the task over.
+const mergeLeft = (t: TaskState) => t.worktree !== undefined && t.stage === undefined && (t.rework === undefined || t.rework.keptBranch !== undefined);
 
 function emptyStep(nodeId: string): StepState {
   return { nodeId, status: 'pending', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
@@ -329,10 +344,10 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  async resolve(runId: string, nodeId: string, action: ResolveAction): Promise<void> {
+  async resolve(runId: string, nodeId: string, action: ResolveAction, opts?: ResolveOptions): Promise<void> {
     const release = this.acquire(runId);
     try {
-      await this.resolveNow(runId, nodeId, action);
+      await this.resolveNow(runId, nodeId, action, opts);
     } finally {
       release();
     }
@@ -352,6 +367,7 @@ export class FlowEngine extends EventEmitter {
       for (const s of Object.values(r.steps)) {
         delete s.currentAttemptIds;
         delete s.pause;
+        closeTasks(s);
         if (s.status === 'running' || s.status === 'awaiting' || s.status === 'limit_wait' || s.status === 'aborted') {
           s.status = 'cancelled';
           s.endedAt ??= now;
@@ -464,6 +480,10 @@ export class FlowEngine extends EventEmitter {
   private decideNow(runId: string, d: DecisionInput): void {
     const run = this.getRun(runId);
     if (!isRecord(d) || !isSafeId(d.nodeId) || !Number.isInteger(d.visit)) throw bad('결정 형식이 올바르지 않음');
+    if (d.taskId !== undefined) {
+      this.decideTask(runId, run, d);
+      return;
+    }
     if (run.finishedAt !== undefined) {
       this.releaseFinished(runId, run, d);
       return;
@@ -604,11 +624,15 @@ export class FlowEngine extends EventEmitter {
     });
   }
 
-  private async resolveNow(runId: string, nodeId: string, action: ResolveAction): Promise<void> {
+  private async resolveNow(runId: string, nodeId: string, action: ResolveAction, opts?: ResolveOptions): Promise<void> {
     if (action !== 'retry' && action !== 'skip' && action !== 'abort' && action !== 'recheck') throw bad('알 수 없는 동작');
     const run = this.getRun(runId);
     const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
     if (!step) throw bad(`단계가 없음: ${nodeId}`);
+    if (opts?.taskId !== undefined || opts?.visit !== undefined) {
+      this.resolveTask(runId, run, nodeId, action, opts);
+      return;
+    }
     const pause = step.pause;
 
     if (action === 'recheck' && pause?.kind !== 'limit_wait') {
@@ -628,17 +652,7 @@ export class FlowEngine extends EventEmitter {
 
     if (action === 'abort') {
       if (pause.kind === 'chat' || pause.kind === 'approve') throw bad('대화·승인 대기는 취소로 끝냄');
-      this.write(runId, (r) => {
-        const s = r.steps[nodeId];
-        const now = this.deps.now();
-        delete s.pause;
-        delete s.currentAttemptIds;
-        if (s.status !== 'failed') s.status = 'aborted';
-        s.endedAt ??= now;
-        r.status = 'aborted';
-        r.finishedAt = now;
-        r.decisions.push({ nodeId, visit: pause.visit, action: 'abort', active: true, at: now });
-      });
+      this.abortRun(runId, { nodeId, visit: pause.visit, action: 'abort' });
       return;
     }
     if (action === 'recheck') {
@@ -668,6 +682,136 @@ export class FlowEngine extends EventEmitter {
       r.status = 'running';
     });
     this.wake(runId);
+  }
+
+  private decideTask(runId: string, run: FlowRun, d: DecisionInput): void {
+    const taskId = d.taskId!;
+    if (!isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
+    if (d.action === 'release') throw bad('해제는 실행 전체에서만 할 수 있음');
+    if (run.finishedAt !== undefined) throw conflict('이미 끝난 실행');
+    const pause = this.taskPauseOf(run, d.nodeId, taskId, d.visit);
+    const record: DecisionRecord = { nodeId: d.nodeId, visit: d.visit, action: d.action, taskId };
+    if (d.action === 'rework_task' && pause.kind === 'merge_conflict') {
+      this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
+        t.status = 'queued';
+        t.conflictRounds += 1;
+        t.rework = { files: pause.files };
+        delete t.threadRef;
+        delete t.stage;
+        s.taskRework[taskId] = { count: 0, extra: 0 };
+        (s.taskEvents ??= []).push({ at: this.deps.now(), taskId, kind: 'rework', detail: String(t.conflictRounds) });
+      });
+    } else if (d.action === 'proceed' && pause.kind === 'review_exhausted') {
+      this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
+        t.status = 'merge_wait';
+        delete t.stage;
+        delete s.taskRework[taskId]?.pendingFix;
+      });
+    } else if (d.action === 'extra_rework' && pause.kind === 'review_exhausted') {
+      if (d.reworkTo !== undefined && d.reworkTo !== d.nodeId) throw bad('작업별 리뷰의 한 번 더는 이 구현 단계에서만 함');
+      this.changeTask(runId, d.nodeId, taskId, { ...record, comment: findingsText(pause.findings) }, (s, t) => {
+        const rework = (s.taskRework[taskId] ??= { count: 0, extra: 0 });
+        rework.extra += 1;
+        rework.pendingFix = { findings: pause.findings };
+        t.status = 'queued';
+        t.stage = 'review';
+      });
+    } else {
+      throw bad('이 작업 정지에서 할 수 없는 결정');
+    }
+  }
+
+  private resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, opts: ResolveOptions): void {
+    const { taskId } = opts;
+    if (taskId === undefined) throw bad('visit은 taskId와 함께만 보냄');
+    if (!isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
+    if (action === 'skip') throw bad('동시에 구현의 작업은 건너뛸 수 없음');
+    if (run.finishedAt !== undefined) throw conflict('이미 끝난 실행');
+    const pause = this.taskPauseOf(run, nodeId, taskId, opts.visit);
+    if (action === 'abort') {
+      this.abortRun(runId, { nodeId, visit: pause.visit, action: 'abort', taskId });
+      return;
+    }
+    if (action === 'recheck') {
+      if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
+      this.changeTask(runId, nodeId, taskId, null, (_s, t) => { t.status = 'queued'; });
+      return;
+    }
+    if (pause.kind !== 'failure') throw bad('실패 정지에서만 다시 시도할 수 있음');
+    const blocked = this.taskRetryBlock(run.steps[nodeId], taskId);
+    if (blocked) throw conflict(blocked);
+    const problems = this.problemsFrom(run, nodeId);
+    if (problems.length > 0) {
+      this.write(runId, (r) => {
+        const t = r.steps[nodeId].tasks![taskId];
+        r.pauseSeq += 1;
+        t.status = 'failed';
+        t.pause = { kind: 'failure', error: problems.join('\n'), permission: true, visit: r.pauseSeq };
+      });
+      return;
+    }
+    this.changeTask(runId, nodeId, taskId, null, (_s, t) => {
+      t.failures = 0;
+      t.status = mergeLeft(t) ? 'merge_wait' : 'queued';
+    });
+  }
+
+  private taskPauseOf(run: FlowRun, nodeId: string, taskId: string, visit: unknown): TaskPause {
+    if (!Number.isInteger(visit)) throw bad('visit 값이 올바르지 않음');
+    const pause = run.steps[nodeId]?.tasks?.[taskId]?.pause;
+    if (!pause) throw conflict('이 작업에는 기다리는 결정이 없음');
+    if (pause.visit !== visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
+    return pause;
+  }
+
+  private taskRetryBlock(step: StepState, taskId: string): string | null {
+    const open = step.attempts.filter((a) => a.lane === taskId && (isOpen(a) || a.termination === 'abandoned')).map((a) => `시도 ${a.no}`);
+    const reason = step.tasks?.[taskId]?.retryBlockedReason;
+    if (open.length > 0) return `작업 ${taskId}의 이전 AI 호출 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
+    return reason ?? null;
+  }
+
+  // A task decision leaves a running step running; a step that had nothing left to run (awaiting, limit_wait) runs again.
+  private changeTask(
+    runId: string, nodeId: string, taskId: string, decision: DecisionRecord | null, change: (s: StepState, t: TaskState) => void,
+  ): void {
+    let resumed = false;
+    this.write(runId, (r) => {
+      const s = r.steps[nodeId];
+      const t = s.tasks![taskId];
+      delete t.pause;
+      change(s, t);
+      if (decision) r.decisions.push({ ...decision, active: true, at: this.deps.now() });
+      if (r.current === nodeId && (s.status === 'awaiting' || s.status === 'limit_wait')) {
+        delete s.pause;
+        s.status = 'running';
+        r.status = 'running';
+        resumed = true;
+      }
+    });
+    if (resumed) this.wake(runId);
+    else this.notify(runId);
+  }
+
+  // Ends the whole run: the live context dies first so no task call outlives the abort or writes after it.
+  private abortRun(runId: string, decision: DecisionRecord): void {
+    const ctx = this.active.get(runId);
+    if (ctx) {
+      this.kill(ctx);
+      this.active.delete(runId);
+    }
+    this.write(runId, (r) => {
+      const s = r.steps[decision.nodeId];
+      const now = this.deps.now();
+      delete s.pause;
+      delete s.currentAttemptIds;
+      closeTasks(s);
+      if (s.status !== 'failed') s.status = 'aborted';
+      s.endedAt ??= now;
+      r.status = 'aborted';
+      r.finishedAt = now;
+      r.decisions.push({ ...decision, active: true, at: now });
+    });
   }
 
   private resumeStep(runId: string, nodeId: string): void {

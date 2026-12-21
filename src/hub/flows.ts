@@ -31,7 +31,7 @@ export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits'
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
 const START_KINDS = ['chat', 'write', 'implement'] as const;
-const DECISION_ACTIONS = ['approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release'] as const;
+const DECISION_ACTIONS = ['approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task'] as const;
 const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
 const DEFINITIONS = '/api/flows/definitions';
@@ -210,7 +210,7 @@ export class FlowManager {
       const runId = id(match[1], 'runId');
       const action = match[2];
       const fields = action === 'chat' ? ['nodeId', 'text']
-        : action === 'chat/confirm' ? ['nodeId'] : action === 'resolve' ? ['nodeId', 'action'] : [];
+        : action === 'chat/confirm' ? ['nodeId'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit'] : [];
       const body = await readFlowBody(req, fields);
       this.requireWritable();
       switch (action) {
@@ -220,9 +220,17 @@ export class FlowManager {
         case 'chat/confirm':
           await this.engine.chatConfirm(runId, id(body.nodeId, 'nodeId'));
           break;
-        case 'resolve':
-          await this.engine.resolve(runId, id(body.nodeId, 'nodeId'), oneOf(body.action, RESOLVE_ACTIONS, 'action'));
+        case 'resolve': {
+          const nodeId = id(body.nodeId, 'nodeId');
+          const resolveAction = oneOf(body.action, RESOLVE_ACTIONS, 'action');
+          if (body.taskId === undefined) {
+            if (body.visit !== undefined) throw bad('visit은 taskId와 함께만 보냄');
+            await this.engine.resolve(runId, nodeId, resolveAction);
+          } else {
+            await this.engine.resolve(runId, nodeId, resolveAction, { taskId: id(body.taskId, 'taskId'), visit: integer(body.visit, 'visit', 0) });
+          }
           break;
+        }
         case 'cancel':
           await this.engine.cancel(runId);
           break;
@@ -240,8 +248,8 @@ export class FlowManager {
     const result = decisionResult(value);
     try {
       this.requireWritable();
-      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo']);
-      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo } = value;
+      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId']);
+      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId } = value;
       if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
       await this.engine.decide(id(runId, 'runId'), {
         nodeId: id(nodeId, 'nodeId'), visit: integer(visit, 'visit', 0),
@@ -249,6 +257,7 @@ export class FlowManager {
         artifactVersion: artifactVersion === undefined ? undefined : integer(artifactVersion, 'artifactVersion', 1),
         comment,
         reworkTo: reworkTo === undefined ? undefined : id(reworkTo, 'reworkTo'),
+        ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }),
       });
       return { ...result, ok: true };
     } catch (err) {
