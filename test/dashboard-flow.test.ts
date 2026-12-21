@@ -937,7 +937,7 @@ test('the node form shows the rows each kind takes', () => {
   const fields = (kind: string) => plain(formFieldsFor(kind));
   assert.deepEqual(fields('chat'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail']);
   assert.deepEqual(fields('write'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'write.plan']);
-  assert.deepEqual(fields('implement'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(fields('implement'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'implement.mode', 'reviewEach', 'fullAccess']);
   assert.deepEqual(fields('review'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'review.maxRework', 'reworkTo']);
   assert.deepEqual(fields('approve'), ['label', 'onFail', 'reworkTo'], 'no AI row on a person step');
   assert.deepEqual(fields('report'), ['label', 'onFail'], 'the hub writes the report');
@@ -1118,3 +1118,209 @@ test('sameStoredDef tells a stored entry that changed even when the shown flow l
   assert.equal(sameStoredDef(null, same, 'mine'), false);
 });
 
+
+function implementNodeId(run: FlowRun): string {
+  return run.definition.nodes.find((n) => n.kind === 'implement')!.id;
+}
+
+function parallelRun(): { run: FlowRun; nodeId: string } {
+  const run = sddRun();
+  const nodeId = implementNodeId(run);
+  run.artifacts.push({
+    id: 'plan-v1', nodeId: 'plan', version: 1, file: 'p.md', kind: 'plan', active: true, createdAt: NOW,
+    tasks: [
+      { id: 'T1', title: 'Parse', body: '', done: '', deps: [] },
+      { id: 'T2', title: 'Form', body: '', done: '', deps: [], files: ['a.ts'] },
+      { id: 'T3', title: 'List', body: '', done: '', deps: ['T1'], files: ['b.ts'] },
+      { id: 'T4', title: 'Engine', body: '', done: '' },
+      { id: 'T5', title: 'Queue', body: '', done: '', deps: ['T4'] },
+      { id: 'T6', title: 'Presets', body: '', done: '', deps: [] },
+    ],
+  } as any);
+  return { run, nodeId };
+}
+
+test('the implement form switches mode, keeps reviewEach and drops skip for parallel', () => {
+  const { formFieldsFor, applyFormValue, onFailModes, formNumberValue } = loadHelpers(FLOW_HTML);
+  const base = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex' };
+  assert.deepEqual(plain(formFieldsFor('implement')), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'implement.mode', 'reviewEach', 'fullAccess']);
+  const par = applyFormValue({ ...base, onFail: { mode: 'skip' } }, 'implement.mode', 'parallel');
+  assert.deepEqual(plain(par.implement), { mode: 'parallel' });
+  assert.equal('onFail' in par, false, 'skip is not allowed for parallel');
+  assert.deepEqual(plain(formFieldsFor('implement', par)), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'implement.mode', 'implement.maxParallel', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(plain(onFailModes('implement', par)), ['ask', 'retry']);
+  assert.deepEqual(plain(onFailModes('implement', base)), ['ask', 'retry', 'skip']);
+  const retry = applyFormValue({ ...base, onFail: { mode: 'retry', times: 2 } }, 'implement.mode', 'parallel');
+  assert.deepEqual(plain(retry.onFail), { mode: 'retry', times: 2 });
+  assert.equal(applyFormValue(base, 'implement.maxParallel', '4'), base, 'maxParallel needs parallel');
+  const four = applyFormValue(par, 'implement.maxParallel', '4');
+  assert.equal(four.implement.maxParallel, 4);
+  assert.equal(formNumberValue(four, 'implement.maxParallel'), '4');
+  assert.equal(applyFormValue(par, 'implement.maxParallel', '9').implement.maxParallel, 5);
+  assert.equal(applyFormValue(par, 'implement.maxParallel', '1').implement.maxParallel, 2);
+  assert.equal('maxParallel' in applyFormValue(four, 'implement.maxParallel', '').implement, false);
+  const each = applyFormValue(four, 'reviewEach', true);
+  assert.equal(each.implement.mode, 'parallel', 'turning on the review keeps the mode');
+  assert.equal(each.implement.maxParallel, 4);
+  const noEach = applyFormValue(applyFormValue(par, 'reviewEach', true), 'reviewEach', false);
+  assert.deepEqual(plain(noEach.implement), { mode: 'parallel' }, 'parallel stays when the review goes');
+  const seq = applyFormValue(applyFormValue(four, 'reviewEach', true), 'implement.mode', 'sequential');
+  assert.equal('maxParallel' in seq.implement, false);
+  assert.equal(seq.implement.mode, 'sequential');
+  assert.ok(seq.implement.reviewEach);
+  const plainSeq = applyFormValue(four, 'implement.mode', 'sequential');
+  assert.equal('implement' in plainSeq, false, 'only the mode left, so the block goes');
+  assert.equal(applyFormValue({ ...base, kind: 'review' }, 'implement.mode', 'parallel').implement, undefined);
+});
+
+test('node box and run bar texts for a parallel implementation', () => {
+  const { implementText, taskSummaryText, nodeHtml, stepStatusText } = loadHelpers(FLOW_HTML);
+  assert.equal(implementText({ kind: 'implement', implement: { mode: 'parallel', reviewEach: { ai: 'claude' } } }), '동시에 · 최대 3 · 작업마다 리뷰');
+  assert.equal(implementText({ kind: 'implement', implement: { mode: 'parallel', maxParallel: 5 } }), '동시에 · 최대 5');
+  assert.equal(implementText({ kind: 'implement', implement: { mode: 'sequential', reviewEach: { ai: 'claude' } } }), '순서대로 · 작업마다 리뷰');
+  assert.equal(implementText({ kind: 'implement' }), '');
+  const html = nodeHtml({ id: 'i', kind: 'implement', label: 'Impl', ai: 'codex', implement: { mode: 'parallel', reviewEach: { ai: 'claude' } } }, 3, null);
+  assert.match(html, /동시에 · 최대 3 · 작업마다 리뷰/);
+  const { run, nodeId } = parallelRun();
+  const mk = (status: string) => ({ status, failures: 0, conflictRounds: 0, keptBranches: [] });
+  const step: any = run.steps[nodeId];
+  step.status = 'running';
+  step.tasks = { T1: mk('merged'), T2: mk('merged'), T3: mk('awaiting'), T4: mk('running'), T6: mk('reviewing') };
+  const plan = run.artifacts[0].tasks;
+  assert.equal(taskSummaryText(step, plan), '작업 2개 진행 · 1개 확인 필요 · 2/6 합침');
+  step.tasks.T5 = mk('limit_wait');
+  assert.equal(taskSummaryText(step, []), '작업 2개 진행 · 2개 확인 필요 · 2/6 합침', 'an empty plan falls back to the task states');
+  step.tasks.T3.status = 'failed';
+  assert.equal(taskSummaryText(step, plan), '작업 2개 진행 · 2개 확인 필요 · 2/6 합침');
+  assert.match(stepStatusText(step), /확인 필요 2/);
+  assert.doesNotMatch(stepStatusText(step, false), /확인 필요/);
+});
+
+test('a running step with a paused task draws as awaiting', () => {
+  const { graphStatus } = loadHelpers(FLOW_HTML);
+  const mk = (status: string, pause?: unknown) => ({ status, pause, failures: 0, conflictRounds: 0, keptBranches: [] });
+  const step = (over: any) => ({ nodeId: 'i', status: 'running', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [], ...over });
+  assert.equal(graphStatus(step({ tasks: { T1: mk('running') } })), 'running');
+  assert.equal(graphStatus(step({ tasks: { T1: mk('awaiting', { visit: 1, kind: 'merge_conflict', files: [] }) } })), 'awaiting');
+  assert.equal(graphStatus(step({ status: 'done', tasks: { T1: mk('merged') } })), 'done');
+  assert.equal(graphStatus(step({ pause: { visit: 1, kind: 'failure', error: 'x' } })), 'failed');
+  assert.equal(graphStatus(step({ pause: { visit: 1, kind: 'limit_wait' } })), 'limit_wait');
+  assert.equal(graphStatus(step({ pause: { visit: 1, kind: 'recovery', reason: 'x' } })), 'aborted');
+  assert.equal(graphStatus(step({ pause: { visit: 1, kind: 'repo_changed' } })), 'awaiting');
+  assert.equal(graphStatus(null), 'pending');
+});
+
+test('task rows and task pause actions carry taskId and visit', () => {
+  const { taskRows, taskPauseActions } = loadHelpers(FLOW_HTML);
+  const { run, nodeId } = parallelRun();
+  const mk = (status: string, extra: object = {}) => ({ status, failures: 0, conflictRounds: 0, keptBranches: [], ...extra });
+  const step: any = run.steps[nodeId];
+  step.tasks = {
+    T1: mk('merged'), T2: mk('merged', { empty: true }),
+    T3: mk('awaiting', { pause: { visit: 7, kind: 'merge_conflict', files: ['same.txt'] } }),
+    T4: mk('failed', { pause: { visit: 8, kind: 'failure', error: 'boom' }, retryBlockedReason: 'call not confirmed' }),
+    T5: mk('limit_wait', { pause: { visit: 9, kind: 'limit_wait', ai: 'codex', reason: 'r', threshold: 't', resetsAt: null } }),
+    T6: mk('awaiting', { pause: { visit: 10, kind: 'review_exhausted', findings: [], reworkCount: 2, maxRework: 2 } }),
+  };
+  step.attempts.push({ ...attempt('confirmed'), id: 'x1', lane: 'T3' }, { ...attempt('confirmed'), id: 'x2', lane: 'T3' }, { ...attempt('confirmed'), id: 'x3', lane: 'T1' });
+  const rows = plain(taskRows(run, nodeId));
+  assert.deepEqual(rows.map((r: any) => r.id), ['T1', 'T2', 'T3', 'T4', 'T5', 'T6']);
+  assert.deepEqual(rows.map((r: any) => r.deps), ['없음', '없음', 'T1', '앞 작업', 'T4', '없음']);
+  assert.deepEqual(rows.map((r: any) => r.status), ['합침', '합침(변경 없음)', '확인 대기', '실패', '한도 대기', '확인 대기']);
+  assert.deepEqual(rows.map((r: any) => r.attempts), [1, 0, 2, 0, 0, 0]);
+  assert.equal(rows[2].title, 'List');
+  step.tasks.T7 = undefined;
+  const conflict = plain(taskPauseActions(run, step, 'T3'));
+  assert.deepEqual(conflict.map((a: any) => [a.id, a.label, a.via, a.taskId, a.visit]),
+    [['rework_task', 'AI 재작업', 'decision', 'T3', 7], ['abort', '중단', 'resolve', 'T3', 7]]);
+  const failure = plain(taskPauseActions(run, step, 'T4'));
+  assert.deepEqual(failure.map((a: any) => [a.id, a.label, a.via, a.taskId, a.visit]),
+    [['retry', '다시 시도', 'resolve', 'T4', 8], ['recheck', '종료 다시 확인', 'resolve', 'T4', 8], ['abort', '중단', 'resolve', 'T4', 8]]);
+  assert.equal(failure[0].blocked, 'call not confirmed');
+  assert.equal(failure[1].blocked, null);
+  step.tasks.T4.retryBlockedReason = undefined;
+  assert.deepEqual(plain(taskPauseActions(run, step, 'T4')).map((a: any) => a.id), ['retry', 'abort'], 'nothing blocks, so no recheck');
+  step.attempts.push({ ...attempt('unconfirmed'), id: 'u1', no: 4, lane: 'T4' });
+  const openCall = plain(taskPauseActions(run, step, 'T4'));
+  assert.deepEqual(openCall.map((a: any) => a.id), ['retry', 'recheck', 'abort']);
+  assert.match(openCall[0].blocked, /시도 4/);
+  step.attempts.push({ ...attempt('unconfirmed'), id: 'u2', no: 5, lane: 'T5' });
+  assert.equal(plain(taskPauseActions(run, step, 'T3')).find((a: any) => a.id === 'abort').blocked, null, 'another lane does not matter');
+  step.tasks.T4.retryBlockedReason = 'call not confirmed';
+  step.attempts.pop();
+  step.attempts.pop();
+  const limit = plain(taskPauseActions(run, step, 'T5'));
+  assert.deepEqual(limit.map((a: any) => [a.id, a.label, a.via, a.visit]), [['recheck', '다시 확인', 'resolve', 9], ['abort', '중단', 'resolve', 9]]);
+  const exhausted = plain(taskPauseActions(run, step, 'T6'));
+  assert.deepEqual(exhausted.map((a: any) => [a.id, a.label, a.via, a.taskId, a.visit]),
+    [['proceed', '진행', 'decision', 'T6', 10], ['extra_rework', '한 번 더', 'decision', 'T6', 10], ['abort', '중단', 'resolve', 'T6', 10]]);
+  assert.deepEqual(plain(taskPauseActions(run, step, 'T1')), []);
+  assert.deepEqual(plain(taskPauseActions(run, step, 'nope')), []);
+});
+
+test('run history lists merges and conflicts in time order', () => {
+  const { runHistory } = loadHelpers(FLOW_HTML);
+  const { run, nodeId } = parallelRun();
+  const step: any = run.steps[nodeId];
+  run.decisions.push(
+    { nodeId, visit: 3, action: 'rework_task', taskId: 'T2', active: true, at: NOW + 4 },
+    { nodeId, visit: 4, action: 'proceed', taskId: 'T6', active: true, at: NOW + 6 },
+  );
+  step.taskEvents = [
+    { at: NOW + 3, taskId: 'T2', kind: 'conflict', detail: 'same.txt' },
+    { at: NOW + 1, taskId: 'T3', kind: 'merged', detail: 'abc1234' },
+    { at: NOW + 2, taskId: 'T4', kind: 'merged_empty', detail: 'abc1235' },
+    { at: NOW + 4, taskId: 'T2', kind: 'rework', detail: '' },
+  ];
+  step.attempts.push({ ...attempt('confirmed'), lane: 'T6', outcome: 'completed', startedAt: NOW + 5 });
+  const rows = plain(runHistory(run)).filter((r: any) => r.kind !== 'artifact');
+  const taskRowsText = rows.filter((r: any) => r.kind === 'task').map((r: any) => r.text);
+  assert.deepEqual(rows.map((r: any) => r.kind), ['task', 'task', 'task', 'task', 'attempt', 'decision']);
+  assert.match(rows[5].text, /작업 T6 진행/);
+  const label = run.definition.nodes.find((n) => n.id === nodeId)!.label;
+  assert.deepEqual(taskRowsText, [
+    label + ' 작업 T3 합침 · abc1234', label + ' 작업 T4 합침(변경 없음)', label + ' 작업 T2 합치기 충돌: same.txt', label + ' 작업 T2 AI 재작업',
+  ]);
+  assert.match(rows[4].text, /작업 T6/);
+});
+
+test('a task call left unconfirmed does not block the step retry on the dashboard', () => {
+  const { pauseActions } = loadHelpers(FLOW_HTML);
+  const { run, nodeId } = parallelRun();
+  const step = paused(run, nodeId, { kind: 'recovery', reason: '허브가 재시작됨' }, { attempts: [{ ...attempt('unconfirmed'), lane: 'T1' }] });
+  assert.equal(find(pauseActions(step, run), 'retry').blocked, null);
+  step.attempts.push({ ...attempt('unconfirmed'), no: 2, id: 'a2' });
+  assert.match(find(pauseActions(step, run), 'retry').blocked, new RegExp(nodeId + ' 시도 2\\)'));
+});
+
+test('a parallel implement step cannot be skipped on the dashboard', () => {
+  const { pauseActions } = loadHelpers(FLOW_HTML);
+  const { run, nodeId } = parallelRun();
+  const node: any = run.definition.nodes.find((n) => n.id === nodeId)!;
+  node.implement = { ...node.implement, mode: 'parallel' };
+  const step = paused(run, nodeId, { kind: 'failure', error: 'x' });
+  assert.equal(find(pauseActions(step, run), 'skip').blocked, '동시에 구현 단계는 건너뛸 수 없음');
+  assert.equal(find(pauseActions(step, run), 'retry').blocked, null);
+});
+
+test('the approval task list shows 의존 and 파일', () => {
+  const { tasksHtml } = loadHelpers(FLOW_HTML);
+  const html = tasksHtml('plan-v1', [
+    { id: 'T1', title: 'A', body: '', done: '', deps: ['T0', 'T9'], files: ['a.ts', 'b.ts'] },
+    { id: 'T2', title: 'B', body: '', done: '', deps: [], files: [] },
+    { id: 'T3', title: 'C', body: '', done: '' },
+  ], new Set());
+  assert.match(html, /<div class="why">의존: T0, T9 · 파일: a.ts, b.ts<\/div>/);
+  assert.match(html, /<div class="why">의존: 없음 · 파일: 없음<\/div>/);
+  assert.equal((html.match(/의존:/g) || []).length, 2, 'a task with neither keeps the old look');
+});
+
+test('an attempt in currentAttemptIds is not a leftover', () => {
+  const { openAttempts } = loadHelpers(FLOW_HTML);
+  const at = (id: string) => ({ ...attempt('running', [{ kind: 'process', pid: 7, parentPid: 1, creationTime: null }]), id });
+  const step = (over: object) => ({ nodeId: 'implement', status: 'running', attempts: [at('a1'), at('a2')], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [], ...over });
+  assert.deepEqual(plain(openAttempts(step({ currentAttemptIds: ['a1', 'a2'] }))), []);
+  assert.equal(plain(openAttempts(step({ currentAttemptIds: ['a1'] }))).length, 1);
+  assert.deepEqual(plain(openAttempts(step({ currentAttemptId: 'a1', attempts: [at('a1')] }))), []);
+  assert.equal(plain(openAttempts(step({ currentAttemptId: 'a1' }))).length, 1);
+});

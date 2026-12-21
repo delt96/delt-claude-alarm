@@ -151,6 +151,41 @@ for (const maxRework of [6, -1, 1.5]) {
   });
 }
 
+function parallelImplement(extra: Partial<StepNode> = {}, implement: NonNullable<StepNode['implement']> = { mode: 'parallel' }): StepNode {
+  return { ...step('implement', 'implement'), implement, ...extra };
+}
+
+function expectMessage(def: FlowDefinition, code: DefErrorCode, message: string) {
+  const result = validateDefinition(def, template);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((error) => error.code === code && error.message === message), JSON.stringify(result.errors));
+}
+
+test('a parallel implementation gets maxParallel 3 and refuses values outside 2 to 5', () => {
+  const result = normalized(definition([parallelImplement()]));
+  assert.equal(result.nodes[0].implement?.maxParallel, 3);
+  assert.equal(normalized(definition([parallelImplement({}, { mode: 'parallel', maxParallel: 5 })])).nodes[0].implement?.maxParallel, 5);
+  for (const maxParallel of [1, 6, 2.5]) {
+    expectMessage(definition([parallelImplement({}, { mode: 'parallel', maxParallel })]), 'bad_value',
+      'implement.maxParallel must be an integer from 2 to 5.');
+  }
+});
+
+test('maxParallel on a sequential implementation is refused', () => {
+  expectMessage(definition([parallelImplement({}, { mode: 'sequential', maxParallel: 3 })]), 'bad_value',
+    'implement.maxParallel is only for parallel mode.');
+});
+
+test('an unknown implement mode is refused', () => {
+  const bad = { mode: 'both' } as unknown as NonNullable<StepNode['implement']>;
+  expectMessage(definition([parallelImplement({}, bad)]), 'bad_value', 'implement.mode is invalid.');
+});
+
+test('a parallel implementation cannot skip on failure', () => {
+  expectMessage(definition([parallelImplement({ onFail: { mode: 'skip' } })]), 'skip_not_allowed',
+    'A parallel implementation cannot be skipped on failure.');
+});
+
 for (const times of [0, 6, 1.5]) {
   test(`rejects retry.times ${times}`, () => {
     expectError(definition([{ ...step('chat', 'chat'), onFail: { mode: 'retry', times } }]), 'bad_value');
@@ -260,7 +295,7 @@ test('mainPath follows only next edges regardless of node or edge order', () => 
 });
 
 test('both presets validate as templates and supply only AI choices', () => {
-  assert.deepEqual(PRESETS.map((preset) => preset.id), ['design-then-implement', 'sdd']);
+  assert.deepEqual(PRESETS.map((preset) => preset.id), ['design-then-implement', 'sdd', 'flow']);
   const [design, sdd] = PRESETS;
   assert.deepEqual(mainPath(normalized(design)), ['chat', 'implement', 'review', 'report']);
   assert.deepEqual(mainPath(normalized(sdd)), ['chat', 'plan', 'approve', 'implement', 'final-review', 'report']);

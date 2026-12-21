@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parsePlanTasks, PLAN_TASK_FORMAT, wholeAsOneTask } from '../src/flow/tasks.js';
+import { effectiveDeps, filesOverlap, parsePlanTasks, PLAN_TASK_FORMAT, wholeAsOneTask } from '../src/flow/tasks.js';
 
 const simplePlan = '### T1: 준비\n설정 파일을 작성한다.\n완료 조건: 설정을 읽을 수 있다.';
 
@@ -173,4 +173,42 @@ test('an unclosed fence reports its opening line before it can hide later tasks'
   const parsed = parsePlanTasks(plan);
   assert.equal(parsed.ok, false);
   if (!parsed.ok) assert.deepEqual(parsed.errors.map((e) => e.line), [3]);
+});
+
+test('parses 의존 and 파일 lines and leaves them out of the body', () => {
+  const r = parsePlanTasks('### T1: 가\n본문\n파일: `./src/a.ts`, src\\b.ts\n의존: 없음\n완료 조건: 끝\n### T2: 나\n의존: T1\n파일: 없음\n완료 조건: 끝');
+  assert.ok(r.ok);
+  assert.deepEqual(r.tasks.map((t) => [t.deps, t.files, t.body]), [[[], ['src/a.ts', 'src/b.ts'], '본문'], [['T1'], [], '']]);
+});
+test('a task without 의존 or 파일 lines has no deps or files key', () => {
+  const r = parsePlanTasks('### T1: 가\n완료 조건: 끝');
+  assert.ok(r.ok);
+  assert.equal('deps' in r.tasks[0], false);
+  assert.equal('files' in r.tasks[0], false);
+});
+test('rejects an empty value, an unknown, self or later dependency', () => {
+  assert.deepEqual(parseErrors('### T1: 가\n의존:\n완료 조건: 끝').map((e) => e.message), ['T1 작업의 의존이 비어 있습니다.']);
+  assert.deepEqual(parseErrors('### T1: 가\n파일: ,\n완료 조건: 끝').map((e) => e.message), ['T1 작업의 파일이 비어 있습니다.']);
+  const msg = ['T2 작업의 의존 T9는 앞에 나온 작업이 아닙니다.'];
+  assert.deepEqual(parseErrors('### T1: 가\n완료 조건: 끝\n### T2: 나\n의존: T9\n완료 조건: 끝').map((e) => e.message), msg);
+  assert.deepEqual(parseErrors('### T1: 가\n완료 조건: 끝\n### T2: 나\n의존: T2\n완료 조건: 끝').map((e) => e.message), ['T2 작업의 의존 T2는 앞에 나온 작업이 아닙니다.']);
+  assert.deepEqual(parseErrors('### T1: 가\n의존: T2\n완료 조건: 끝\n### T2: 나\n완료 조건: 끝').map((e) => e.message), ['T1 작업의 의존 T2는 앞에 나온 작업이 아닙니다.']);
+});
+test('a 파일 line holding only empty code spans is an empty list', () => {
+  assert.deepEqual(parseErrors('### T1: 가\n파일: ``\n완료 조건: 끝').map((e) => e.message), ['T1 작업의 파일이 비어 있습니다.']);
+  assert.deepEqual(parseErrors('### T1: 가\n파일: ``, ` `\n완료 조건: 끝').map((e) => e.message), ['T1 작업의 파일이 비어 있습니다.']);
+});
+
+test('filesOverlap treats unknown as overlapping, none as free and folders and globs as prefixes', () => {
+  assert.equal(filesOverlap(undefined, []), true);
+  assert.equal(filesOverlap([], ['a.ts']), false);
+  assert.equal(filesOverlap(['src/flow/'], ['src/flow/engine.ts']), true);
+  assert.equal(filesOverlap(['test/flow-*.ts'], ['test/flow-engine.test.ts']), true);
+  assert.equal(filesOverlap(['src/A.ts'], ['src/a.ts']), true);
+  assert.equal(filesOverlap(['src/a.ts'], ['src/ab.ts']), false);
+});
+test('effectiveDeps makes a task without 의존 depend on the one before it', () => {
+  const task = (id: string, deps?: string[]) => ({ id, title: id, body: '', done: 'x', ...(deps ? { deps } : {}) });
+  const m = effectiveDeps([task('T1'), task('T2', []), task('T3')]);
+  assert.deepEqual([...m], [['T1', []], ['T2', []], ['T3', ['T2']]]);
 });

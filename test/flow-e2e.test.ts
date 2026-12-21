@@ -29,7 +29,7 @@ const git = (cwd: string, ...args: string[]) =>
 const changedFile = (taskId: string) => `${taskId.toLowerCase()}-change.txt`;
 const taskOf = (brief: string) => /^# 작업 (T\d+):/m.exec(brief)?.[1];
 
-function makeRepo(root: string): string {
+function makeRepo(root: string, files: Record<string, string> = {}): string {
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo);
   git(repo, 'init', '-q');
@@ -38,6 +38,7 @@ function makeRepo(root: string): string {
   git(repo, 'config', 'commit.gpgsign', 'false');
   git(repo, 'config', 'core.autocrlf', 'false');
   fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(repo, name), text);
   git(repo, 'add', '-A');
   git(repo, 'commit', '-qm', 'base');
   // Local edits the run must leave alone.
@@ -209,4 +210,181 @@ test('sdd preset runs end to end over HTTP with a cookie-only approval, per-task
     const [hash, ...subject] = line.split(' ');
     assert.ok(report.includes(`- ${hash.slice(0, 12)} ${subject.join(' ')}`), `report lists ${line}`);
   }
+});
+
+const PARALLEL_PLAN = [
+  '# 계획',
+  '### T1: 첫 작업',
+  '첫 작업 본문',
+  '완료 조건: 첫 작업이 끝남',
+  '의존: 없음',
+  '파일: t1.txt',
+  '### T2: 둘째 작업',
+  '둘째 작업 본문',
+  '완료 조건: 둘째 작업이 끝남',
+  '의존: 없음',
+  '파일: t2.txt',
+  '### T3: 셋째 작업',
+  '셋째 작업 본문',
+  '완료 조건: 셋째 작업이 끝남',
+  '의존: T1, T2',
+  '파일: t3.txt',
+].join('\n');
+
+const flowBranches = (repo: string) =>
+  git(repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/flow/').split('\n').filter(Boolean).sort();
+
+test('flow preset runs tasks at once on real git, merges them and reworks a conflict after a cookie-only decision', async (t) => {
+  assert.equal(os.homedir(), process.env.USERPROFILE);
+  const root = fs.mkdtempSync(path.join(os.homedir(), 'flow-e2e-'));
+  const repo = makeRepo(root, { 'shared.txt': 'shared base\n' });
+  const docs = path.join(root, 'docs');
+  fs.mkdirSync(docs);
+  const flowDir = path.join(root, 'flows');
+  const flow: FlowConfigInput = {
+    enabled: true,
+    combos: COMBOS.map((combo) => ({ ...combo })),
+    repos: [{ id: 'repo', path: repo }],
+    docDirs: [{ id: 'docs', path: docs }],
+  };
+  const hubConfig = { host: '127.0.0.1', port: PORT, token: TOKEN };
+  fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify({ hub: hubConfig, flow }));
+
+  let runId: string | undefined;
+  const implementing = new Set<string>();
+  let together = false;
+  let release!: () => void;
+  const bothStarted = new Promise<void>((resolve) => { release = resolve; });
+  const giveUp = setTimeout(() => release(), 10_000);
+  t.after(() => clearTimeout(giveUp));
+  const implementCalls: Record<string, number> = {};
+  const taskReviews: Record<string, number> = {};
+  let finalReviews = 0;
+  const reworkBriefs: string[] = [];
+
+  const agent = new FakeAgent();
+  agent.script = async (req, role) => {
+    if (role === 'plan') return { text: PARALLEL_PLAN };
+    if (role === 'review') {
+      const own = req.brief.includes('# 작업별 리뷰') ? taskOf(req.brief) : undefined;
+      if (own) taskReviews[own] = (taskReviews[own] ?? 0) + 1;
+      else finalReviews += 1;
+      return undefined;
+    }
+    if (role !== 'implement') return undefined;
+    const taskId = taskOf(req.brief);
+    assert.ok(taskId, 'implementation brief names its task');
+    implementCalls[taskId] = (implementCalls[taskId] ?? 0) + 1;
+    const write = (name: string, text: string) => fs.writeFileSync(path.join(req.cwd, name), text);
+    if (req.brief.includes('# 합치기 충돌 뒤 다시 하기')) {
+      reworkBriefs.push(req.brief);
+      write(`${taskId.toLowerCase()}.txt`, `${taskId} redone\n`);
+      write('shared.txt', `${fs.readFileSync(path.join(req.cwd, 'shared.txt'), 'utf8')}${taskId} line\n`);
+      return undefined;
+    }
+    if (taskId === 'T3') {
+      write('t3.txt', 'T3 change\n');
+      return undefined;
+    }
+    implementing.add(taskId);
+    if (implementing.has('T1') && implementing.has('T2')) {
+      together = true;
+      release();
+    }
+    await bothStarted;
+    // T2 finishes after T1 is merged, so T2 is the merge that conflicts.
+    if (taskId === 'T2') await until(() => detail(runId!), (r) => r.steps.implement?.tasks?.T1?.status === 'merged', 'T1 merged');
+    write(`${taskId.toLowerCase()}.txt`, `${taskId} change\n`);
+    write('shared.txt', `${taskId} line\n`);
+    implementing.delete(taskId);
+    return undefined;
+  };
+  const hub = new HubServer({ hub: hubConfig, flow, notifications: { desktop: false, sound: false } }, {
+    flow: {
+      dir: flowDir, caps: ALL_CAPS, agent: agent.run,
+      termination: { confirmEnded: async () => 'ended', endHandle: async () => {} },
+      limits: async (ai, model) => ({ ai, model, limits: null, readAt: Date.now() }),
+    },
+    readGeminiLimits: async () => null,
+  });
+  t.after(async () => {
+    await hub.stop();
+    if (runId) {
+      for (const name of [runId, `${runId}-T1`, `${runId}-T2`, `${runId}-T3`]) {
+        fs.rmSync(path.join(FLOW_DIR, 'worktrees', name), { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+  });
+  await hub.start();
+  const original = await snapshotRepo(repo);
+  const bearer = await socket(t, AUTH);
+  const cookie = await socket(t, COOKIE);
+
+  const started = await post(RUNS, { defId: 'flow', instruction: '세 작업을 동시에 만든다', repoId: 'repo', docDirId: 'docs' });
+  assert.equal(started.status, 201, await started.clone().text());
+  const { id } = ((await started.json()) as { run: FlowRun }).run;
+  runId = id;
+  await until(() => detail(id), (r) => r.steps.chat?.pause?.kind === 'chat', 'chat pause');
+  assert.equal((await post(`${RUNS}/${id}/chat/confirm`, { nodeId: 'chat' })).status, 200);
+
+  const awaiting = await until(() => detail(id), (r) => r.steps.approve?.pause?.kind === 'approve', 'approval pause');
+  const approval = awaiting.steps.approve.pause!;
+  if (approval.kind !== 'approve') return assert.fail('not an approval');
+  assert.deepEqual(approval.tasks?.map((task) => [task.id, task.deps, task.files]),
+    [['T1', [], ['t1.txt']], ['T2', [], ['t2.txt']], ['T3', ['T1', 'T2'], ['t3.txt']]]);
+  const approved = await cookie.decide({ runId: id, nodeId: 'approve', visit: approval.visit, action: 'approve', artifactVersion: approval.artifactVersion });
+  assert.equal(approved.ok, true, approved.error);
+
+  const conflicted = await until(() => detail(id),
+    (r) => r.steps.implement?.tasks?.T2?.pause?.kind === 'merge_conflict' || ['done', 'failed', 'aborted'].includes(r.status),
+    'T2 merge conflict');
+  const tasks = conflicted.steps.implement.tasks!;
+  const conflict = tasks.T2.pause;
+  if (conflict?.kind !== 'merge_conflict') return assert.fail(JSON.stringify(tasks));
+  assert.equal(together, true, 'T1 and T2 were implemented at the same time');
+  assert.deepEqual(conflict.files, ['shared.txt']);
+  assert.equal(tasks.T1.status, 'merged');
+  assert.equal(tasks.T3.status, 'queued');
+  assert.equal(implementCalls.T3, undefined);
+  assert.ok(conflicted.worktree);
+  assert.equal(git(conflicted.worktree, 'status', '--porcelain', '--untracked-files=all'), '');
+  assert.equal(fs.readFileSync(path.join(conflicted.worktree, 'shared.txt'), 'utf8'), 'T1 line\n');
+
+  const rework = { runId: id, nodeId: 'implement', visit: conflict.visit, action: 'rework_task', taskId: 'T2' };
+  const denied = await bearer.decide(rework);
+  assert.equal(denied.ok, false);
+  assert.equal((await detail(id)).steps.implement.tasks!.T2.pause?.kind, 'merge_conflict');
+  const reworked = await cookie.decide(rework);
+  assert.equal(reworked.ok, true, reworked.error);
+
+  const done = await until(() => detail(id), (r) => !['running', 'awaiting'].includes(r.status), 'run end');
+  assert.equal(done.status, 'done', JSON.stringify(Object.values(done.steps).map((s) => [s.nodeId, s.status, s.pause, s.tasks])));
+
+  assert.equal(reworkBriefs.length, 1);
+  assert.match(reworkBriefs[0], /shared\.txt/);
+  assert.ok(reworkBriefs[0].includes(`flow/${id}-T2-r1`), reworkBriefs[0]);
+  assert.deepEqual(implementCalls, { T1: 1, T2: 2, T3: 1 });
+  assert.deepEqual(taskReviews, { T1: 1, T2: 2, T3: 1 });
+  assert.equal(finalReviews, 1);
+  assert.equal(agent.roles().at(-1), 'review');
+  assert.deepEqual(done.steps.implement.tasks!.T2.keptBranches, [`flow/${id}-T2-r1`]);
+
+  assert.ok(done.baseCommit);
+  assert.deepEqual(git(repo, 'log', '--merges', '--reverse', '--format=%s', `${done.baseCommit}..flow/${id}`).trim().split('\n'),
+    ['Merge T1: 첫 작업', 'Merge T2: 둘째 작업', 'Merge T3: 셋째 작업']);
+  assert.equal(git(repo, 'show', `flow/${id}:shared.txt`), 'T1 line\nT2 line\n');
+  assert.deepEqual(flowBranches(repo), [`flow/${id}`, `flow/${id}-T2-r1`]);
+  for (const taskId of ['T1', 'T2', 'T3']) {
+    assert.equal(fs.existsSync(path.join(FLOW_DIR, 'worktrees', `${id}-${taskId}`)), false, `${taskId} worktree folder`);
+  }
+  assert.doesNotMatch(git(repo, 'worktree', 'list', '--porcelain'), new RegExp(`${id}-T`));
+  assert.equal(await snapshotRepo(repo), original);
+  assert.ok(fs.readdirSync(docs).includes(`${id}-report-v1.md`));
+
+  assert.equal((await post(`${RUNS}/${id}/cleanup`)).status, 200);
+  assert.deepEqual(flowBranches(repo), []);
+  assert.equal(fs.existsSync(path.join(FLOW_DIR, 'worktrees', id)), false);
+  assert.equal(await snapshotRepo(repo), original);
 });

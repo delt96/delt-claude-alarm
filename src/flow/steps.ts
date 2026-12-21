@@ -1,14 +1,15 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, type AgentResult } from './agents.js';
 import { mainPath } from './definition.js';
+import { runParallel } from './parallel.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import type {
-  Ai, ArtifactRecord, Attempt, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, StepKind, StepNode, StepState,
+  Ai, ArtifactRecord, Attempt, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, StepKind, StepNode, StepState, TaskStatus,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
 
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 export type PauseBody = DistributiveOmit<Pause, 'visit'>;
 
 export type StepOutcome =
@@ -16,7 +17,8 @@ export type StepOutcome =
   | { type: 'pause'; pause: PauseBody }
   | { type: 'fail'; error: string }
   | { type: 'rework'; to: string; findings: ReviewFinding[] }
-  | { type: 'stale' };
+  | { type: 'stale' }
+  | { type: 'idle' };
 
 export type AgentCall = {
   ai: Ai;
@@ -27,12 +29,16 @@ export type AgentCall = {
   writes: boolean;
   taskId?: string;
   headBefore?: string;
+  cwd?: string;
+  lane?: string;
   threadRef?: { ai: Ai; id: string };
   outputSchema?: object;
   keepThread: boolean;
   commitMessage?: string;
   taskFix?: boolean;
 };
+
+export type Place = { worktree: string; lane?: string };
 
 export type CallResult = { type: 'ok'; attemptId: string; result: AgentResult } | { type: 'pause'; pause: PauseBody } | { type: 'stale' };
 
@@ -51,6 +57,14 @@ export interface StepContext {
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
   writeArtifact(attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[] }): ArtifactRecord | null;
   readArtifact(record: ArtifactRecord): string;
+  // Settles on the next notify or when this context dies. Called after the death it never settles: race it with the work being waited on.
+  waitChange(): Promise<void>;
+  checkLimit(ai: Ai, model: string, kind: StepKind): Promise<PauseBody | null>;
+  // The engine's own test: false once the context is dead or the engine stopped, even if the run file still reads running.
+  alive(): boolean;
+  // Cuts every call in flight and makes the context refuse new calls and writes (alive() turns false). Unlike death it
+  // leaves the executor's outcome to the engine, whose write of it does not go through the context.
+  abortAll(): void;
 }
 
 export const BRIEF_HEAD = {
@@ -93,11 +107,11 @@ const REVIEW_FORMAT = [
   'JSON 객체 하나로만 답한다: {"verdict":"pass"|"reject","findings":[{"severity":"critical"|"important"|"minor","title":"...","detail":"...","file":"경로 또는 null"}]}',
   '고쳐야 할 것이 있으면 verdict를 reject로 하고 findings에 적는다.',
 ].join('\n');
-const REVIEW_DIFF_LIMIT = 32_768;
+export const REVIEW_DIFF_LIMIT = 32_768;
 
-async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: string): Promise<string> {
+async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: string, worktree = ctx.worktree): Promise<string> {
   if (diff.length <= REVIEW_DIFF_LIMIT) return diff;
-  const { stat, files } = await ctx.wt.diffSummary(ctx.worktree, from, to);
+  const { stat, files } = await ctx.wt.diffSummary(worktree, from, to);
   const range = to ? `${from} ${to}` : from;
   return join([
     '## 변경 통계', stat, '## 변경 파일', files,
@@ -111,10 +125,10 @@ async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: str
 const REVIEW_SHAPE_ERROR = '리뷰 응답이 {verdict, findings} 형식이 아님';
 
 const DONE: StepOutcome = { type: 'done' };
-const STALE: StepOutcome = { type: 'stale' };
-const fail = (error: string): StepOutcome => ({ type: 'fail', error });
-const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
-const short = (hash: string) => hash.slice(0, 12);
+export const STALE: StepOutcome = { type: 'stale' };
+export const fail = (error: string): StepOutcome => ({ type: 'fail', error });
+export const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+export const short = (hash: string) => hash.slice(0, 12);
 
 export function parseReview(value: unknown): { verdict: 'pass' | 'reject'; findings: ReviewFinding[] } | null {
   if (!isRecord(value) || (value.verdict !== 'pass' && value.verdict !== 'reject') || !Array.isArray(value.findings)) return null;
@@ -182,11 +196,14 @@ function transcript(messages: FlowRun['chat']): string {
   return `# 지금까지의 대화\n${messages.map((m) => `## ${m.role === 'user' ? '사용자' : 'AI'}\n${m.text}`).join('\n\n')}`;
 }
 
-const taskSection = (task: PlanTask) => `# 작업 ${task.id}: ${task.title}\n${task.body}${task.done ? `\n완료 조건: ${task.done}` : ''}`;
-const sameThread = (step: StepState, node: StepNode) => (step.threadRef && step.threadRef.ai === node.ai ? step.threadRef : undefined);
-const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
+export const taskSection = (task: PlanTask) => `# 작업 ${task.id}: ${task.title}\n${task.body}${task.done ? `\n완료 조건: ${task.done}` : ''}`;
+export const sameThread = (step: StepState, node: StepNode, lane?: string) => {
+  const ref = lane === undefined ? step.threadRef : step.tasks?.[lane]?.threadRef;
+  return ref && ref.ai === node.ai ? ref : undefined;
+};
+export const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
 
-function notCompleted(c: CallResult): StepOutcome | null {
+export function notCompleted(c: CallResult): StepOutcome | null {
   if (c.type === 'stale') return STALE;
   if (c.type === 'pause') return { type: 'pause', pause: c.pause };
   if (c.result.status === 'completed') return null;
@@ -290,17 +307,25 @@ function implementationAttempts(step: StepState, taskId: string): Attempt[] {
     && a.startedAt >= (step.startedAt ?? 0));
 }
 
-async function commitAttempt(ctx: StepContext, attemptId: string, message: string): Promise<StepOutcome | null> {
+// Sequential runs keep the last checkpoint as the base so a retry also records commits a failed attempt's AI made itself.
+// A parallel run cannot: its last checkpoint may sit on another task's branch, so each attempt commits from the HEAD it started at.
+export function commitBase(run: FlowRun, attempt: Attempt | undefined): string | undefined {
+  const parallel = attempt?.lane !== undefined
+    || Object.values(run.steps).some((s) => s.tasks !== undefined || s.attempts.some((a) => a.lane !== undefined));
+  return (parallel ? attempt?.checkpoint.base : undefined) ?? lastCheckpoint(run) ?? run.baseCommit;
+}
+
+export async function commitAttempt(ctx: StepContext, attemptId: string, message: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
   const run = ctx.run();
   const attempt = run.steps[ctx.node.id].attempts.find((a) => a.id === attemptId);
-  const base = lastCheckpoint(run) ?? run.baseCommit;
+  const base = commitBase(run, attempt);
   let commits: string[];
   try {
-    const head = attempt?.checkpoint.headBefore && base ? await ctx.wt.headOf(ctx.worktree) : base;
-    const commit = await ctx.wt.commitAll(ctx.worktree, message);
-    // A retry can find commits created before the previous process persisted its checkpoint.
+    const head = attempt?.checkpoint.headBefore && base ? await ctx.wt.headOf(place.worktree) : base;
+    const commit = await ctx.wt.commitAll(place.worktree, message);
+    // A retry can find commits no checkpoint recorded: made by the AI of a failed attempt, or before a crashed process persisted its checkpoint.
     if (base && head !== base) {
-      commits = (await ctx.wt.commitsSince(ctx.worktree, base)).map((c) => c.hash);
+      commits = (await ctx.wt.commitsSince(place.worktree, base)).map((c) => c.hash);
       const recorded = new Set(Object.values(run.steps).flatMap((s) => s.attempts.flatMap((a) => a.checkpoint.commits)));
       commits = commits.filter((hash) => !recorded.has(hash));
       if (commit && !commits.includes(commit)) commits.push(commit);
@@ -313,22 +338,25 @@ async function commitAttempt(ctx: StepContext, attemptId: string, message: strin
   return ctx.settle(attemptId, { outcome: 'completed', commits }) ? null : STALE;
 }
 
-async function fixCall(ctx: StepContext, brief: string, message: string, taskId?: string): Promise<StepOutcome | null> {
+export async function fixCall(
+  ctx: StepContext, brief: string, message: string, taskId?: string, place: Place = { worktree: ctx.worktree },
+): Promise<StepOutcome | null> {
   const node = ctx.node;
   const c = await ctx.callAgent({
     ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement', brief, writes: true,
-    ...(taskId && { taskId, taskFix: true }), threadRef: sameThread(ctx.run().steps[node.id], node), keepThread: true, commitMessage: message,
+    ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
+    threadRef: sameThread(ctx.run().steps[node.id], node, place.lane), keepThread: true, commitMessage: message,
   });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
-  return commitAttempt(ctx, c.attemptId, message);
+  return commitAttempt(ctx, c.attemptId, message, place);
 }
 
 function readVerdict(result: AgentResult) {
   return parseReview(result.structured ?? (result.text ? jsonFromText(result.text) : null));
 }
 
-async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string): Promise<StepOutcome | null> {
+export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
   const reviewEach = ctx.node.implement!.reviewEach!;
   const max = reviewEach.maxRework ?? 2;
   for (;;) {
@@ -336,14 +364,14 @@ async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string):
     const pending = rework?.pendingFix;
     if (pending) {
       const round = rework.count + (pending.charged ? 0 : 1);
-      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending.findings)}`]), `fix: review round ${round}`, task.id);
+      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending.findings)}`]), `fix: review round ${round}`, task.id, place);
       if (fixed) return fixed;
     }
     let head: string;
     let diff: string;
     try {
-      head = await ctx.wt.headOf(ctx.worktree);
-      diff = await reviewDiff(ctx, await ctx.wt.diffRange(ctx.worktree, headBefore, head, REVIEW_DIFF_LIMIT + 1), headBefore, head);
+      head = await ctx.wt.headOf(place.worktree);
+      diff = await reviewDiff(ctx, await ctx.wt.diffRange(place.worktree, headBefore, head, REVIEW_DIFF_LIMIT + 1), headBefore, head, place.worktree);
     } catch (err) {
       return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
     }
@@ -356,7 +384,7 @@ async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string):
     ]);
     const c = await ctx.callAgent({
       ai: reviewEach.ai, model: reviewEach.model!, effort: reviewEach.effort!, limitKind: 'review', brief, writes: false,
-      taskId: task.id, outputSchema: REVIEW_SCHEMA, keepThread: false,
+      taskId: task.id, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), outputSchema: REVIEW_SCHEMA, keepThread: false,
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -418,32 +446,59 @@ async function leftoverNote(ctx: StepContext, run: FlowRun): Promise<string> {
   }
 }
 
+// Without a plan the whole input is one task; its body needs the artifact text, which only a reader can give.
+export function planTasksOf(run: FlowRun, nodeId: string, read: (record: ArtifactRecord) => string = () => ''): PlanTask[] {
+  const earlier = activeBefore(run, nodeId);
+  const plan = [...earlier].reverse().find((a) => a.kind === 'plan');
+  const latest = earlier[earlier.length - 1];
+  return plan?.tasks ?? wholeAsOneTask(latest ? read(latest) : run.instruction);
+}
+
 function fixMessage(run: FlowRun, nodeId: string, notes: ReturnType<typeof reworkNotes>): string {
   const review = notes.find((d) => d.action === 'review_reject' || d.action === 'extra_rework');
   if (review) return `fix: review round ${run.steps[review.nodeId]?.reworkCount ?? 1}`;
   return `fix: rework round ${run.decisions.filter((d) => d.action === 'reject' && d.reworkTo === nodeId).length}`;
 }
 
+const TASK_STATUS_NAME: Record<TaskStatus, string> = {
+  queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침', awaiting: '확인 대기', failed: '실패', limit_wait: '한도 대기',
+};
+
 function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]): string {
   const step = run.steps[node.id];
   const lines = [`# 구현 결과: ${node.label}`, ''];
+  const parallel = node.implement?.mode === 'parallel';
   for (const task of tasks) {
     const commits = step.attempts.filter((a) => a.taskId === task.id).flatMap((a) => a.checkpoint.commits);
+    if (parallel) {
+      const t = step.tasks?.[task.id];
+      const parts = [commits.length ? `커밋 ${commits.map(short).join(', ')}` : '', t?.mergeCommit ? `합친 커밋 ${short(t.mergeCommit)}` : ''];
+      const state = t?.status !== 'merged' ? TASK_STATUS_NAME[t?.status ?? 'queued']
+        : t.empty ? '합침(변경 없음)' : `합침(${parts.filter((p) => p !== '').join(', ')})`;
+      lines.push(`- ${task.id} ${task.title}: ${state}`);
+      continue;
+    }
     const state = step.tasksDone.includes(task.id) ? '완료' : '미완료';
     lines.push(`- ${task.id} ${task.title}: ${state}${commits.length ? `, 커밋 ${commits.map(short).join(', ')}` : ''}`);
   }
   const fixes = step.attempts.filter((a) => a.taskId === undefined).flatMap((a) => a.checkpoint.commits);
   if (fixes.length) lines.push(`- 수정 커밋: ${fixes.map(short).join(', ')}`);
+  const kept = parallel ? Object.values(step.tasks ?? {}).flatMap((t) => t.keptBranches) : [];
+  if (kept.length) lines.push(`- 합치지 않고 남긴 커밋: ${kept.join(', ')}`);
   return lines.join('\n');
 }
 
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
   const initial = ctx.run().steps[node.id];
-  const pending = initial.attempts.find((a) => a.pendingCommit);
+  const pending = initial.attempts.find((a) => a.pendingCommit && a.lane === undefined);
   if (pending) {
     if (pending.termination !== 'confirmed') return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
-    if (!ctx.progress((s) => { s.currentAttemptId = pending.id; })) return STALE;
+    if (!ctx.progress((s) => {
+      // Lane-less only: the task lanes' calls and their pending commits are parallel recovery's (runParallel).
+      const lanes = (s.currentAttemptIds ?? []).filter((id) => s.attempts.find((a) => a.id === id)?.lane !== undefined);
+      s.currentAttemptIds = [...lanes, pending.id];
+    })) return STALE;
     const committed = await commitAttempt(ctx, pending.id, pending.pendingCommit!);
     if (committed) return committed;
   }
@@ -459,10 +514,7 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
     before = taken;
   }
   const run = ctx.run();
-  const earlier = activeBefore(run, node.id);
-  const plan = [...earlier].reverse().find((a) => a.kind === 'plan');
-  const latest = earlier[earlier.length - 1];
-  const tasks = plan?.tasks ?? wholeAsOneTask(latest ? ctx.readArtifact(latest) : run.instruction);
+  const tasks = planTasksOf(run, node.id, ctx.readArtifact);
   const context = inputText(ctx, run, true);
   const leftover = ctx.fresh ? '' : await leftoverNote(ctx, run);
   const notes = reworkNotes(run, node.id);
@@ -475,6 +527,9 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
       const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, context, leftover]), fixMessage(run, node.id, notes));
       if (fixed) return fixed;
     }
+  } else if (node.implement?.mode === 'parallel') {
+    const out = await runParallel(ctx, tasks, context);
+    if (out) return out;
   } else {
     for (const task of tasks) {
       if (ctx.run().steps[node.id].tasksDone.includes(task.id)) continue;
@@ -585,6 +640,19 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
       out.push(`| ${a.no} | ${cell(a.ai)} | ${cell(a.model)} | ${cell(a.effort)} | ${cell(a.taskId)} | ${cell(a.outcome ?? a.termination)} | ${seconds} | ${cell(denied)} |`);
       const ai = a.ai === 'gemini' ? 'gemini (그룹 한도)' : a.ai;
       limitRows.push(`| ${cell(id)} | ${a.no} | ${cell(ai)} | ${cell(a.model)} | ${usage(a.limitBefore, 'fiveHour')} → ${usage(a.limitAfter, 'fiveHour')} | ${usage(a.limitBefore, 'sevenDay')} → ${usage(a.limitAfter, 'sevenDay')} |`);
+    }
+    out.push('');
+  }
+  for (const id of order) {
+    const node = nodes.get(id);
+    const tasks = run.steps[id]?.tasks;
+    if (node?.kind !== 'implement' || node.implement?.mode !== 'parallel' || !tasks) continue;
+    out.push(`## 작업: ${node.label}`, '', '| 작업 | 상태 | 합친 커밋 | 남긴 브랜치 |', '|---|---|---|---|');
+    const ids = new Set([...planTasksOf(run, id).map((task) => task.id), ...Object.keys(tasks)]);
+    for (const taskId of [...ids].filter((x) => tasks[x])) {
+      const t = tasks[taskId];
+      const state = t.status === 'merged' && t.empty ? '합침(변경 없음)' : TASK_STATUS_NAME[t.status];
+      out.push(`| ${cell(taskId)} | ${state} | ${t.mergeCommit ? short(t.mergeCommit) : '-'} | ${cell(t.keptBranches.join(', ') || '-')} |`);
     }
     out.push('');
   }

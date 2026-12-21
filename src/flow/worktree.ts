@@ -55,6 +55,18 @@ function runLocation(runId: string): { worktree: string; branch: string } {
   return { worktree: path.join(FLOW_DIR, 'worktrees', runId), branch: `flow/${runId}` };
 }
 
+function taskLocationOf(runId: string, taskId: string): { worktree: string; branch: string; name: string } {
+  runLocation(runId);
+  if (!/^T[0-9]+$/.test(taskId)) throw new FlowError('bad_request', 'Task id is invalid.');
+  const name = `${runId}-${taskId}`;
+  return { worktree: path.join(FLOW_DIR, 'worktrees', name), branch: `flow/${name}`, name };
+}
+
+export function taskLocation(runId: string, taskId: string): { worktree: string; branch: string } {
+  const { worktree, branch } = taskLocationOf(runId, taskId);
+  return { worktree, branch };
+}
+
 export function repositoryKey(repoPath: string): string {
   const common = execFileSync('git', ['rev-parse', '--git-common-dir'], {
     cwd: repoPath, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -175,18 +187,20 @@ function folderInUse(error: unknown): boolean {
   return typeof stderr === 'string' && /failed to delete|Permission denied/.test(stderr);
 }
 
-export async function removeRunWorktree(repoPath: string, runId: string): Promise<void> {
-  const { worktree, branch } = runLocation(runId);
+async function removeWorktreeAt(
+  repoPath: string, worktree: string, branch: string | null, opts: { mainCheck?: boolean } = {},
+): Promise<void> {
+  const name = path.basename(worktree);
   const list = await git(repoPath, 'worktree', 'list', '--porcelain', '-z');
   const [main, ...linked] = list.split('\0')
     .filter((field) => field.startsWith('worktree '))
     .map((field) => field.slice('worktree '.length));
   const parent = path.dirname(worktree);
   // Git can report a canonical path when the worktrees directory is itself a link.
-  const canonical = fs.existsSync(parent) ? path.join(fs.realpathSync.native(parent), runId) : worktree;
+  const canonical = fs.existsSync(parent) ? path.join(fs.realpathSync.native(parent), name) : worktree;
   const matches = (candidate: string) =>
     path.relative(worktree, candidate) === '' || path.relative(canonical, candidate) === '';
-  if (matches(main)) throw new FlowError('bad_request', 'The run path is the main worktree.');
+  if (matches(main)) throw new FlowError('bad_request', opts.mainCheck === false ? 'The task path is the main worktree.' : 'The run path is the main worktree.');
   const registered = linked.find(matches);
 
   try {
@@ -205,9 +219,116 @@ export async function removeRunWorktree(repoPath: string, runId: string): Promis
   }
   if (registered) await git(repoPath, 'worktree', 'prune');
 
+  if (branch !== null) await deleteBranch(repoPath, branch);
+}
+
+async function deleteBranch(repoPath: string, branch: string): Promise<void> {
   const ref = `refs/heads/${branch}`;
   const refs = await git(repoPath, 'for-each-ref', '--format=%(refname)', ref);
   if (refs.split('\n').includes(ref)) await git(repoPath, 'branch', '-D', '--', branch);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export async function removeRunWorktree(repoPath: string, runId: string): Promise<void> {
+  const { worktree, branch } = runLocation(runId);
+  await removeWorktreeAt(repoPath, worktree, branch);
+
+  const taskName = new RegExp(`^${escapeRegExp(runId)}-T[0-9]+$`);
+  const taskBranch = new RegExp(`^flow/${escapeRegExp(runId)}-T[0-9]+(-r[0-9]+)?$`);
+  const parent = path.dirname(worktree);
+  const folders = fs.existsSync(parent) ? fs.readdirSync(parent).filter((entry) => taskName.test(entry)) : [];
+  const registered = (await git(repoPath, 'worktree', 'list', '--porcelain', '-z')).split('\0')
+    .filter((field) => field.startsWith('worktree '))
+    .map((field) => path.basename(field.slice('worktree '.length)))
+    .filter((entry) => taskName.test(entry));
+  for (const entry of new Set([...folders, ...registered])) {
+    await removeWorktreeAt(repoPath, path.join(parent, entry), null, { mainCheck: false });
+  }
+  const heads = await git(repoPath, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/flow/');
+  for (const head of heads.split('\n').filter((name) => taskBranch.test(name))) await deleteBranch(repoPath, head);
+}
+
+export async function createTaskWorktree(
+  repoPath: string, runId: string, taskId: string, from: string,
+): Promise<{ worktree: string; branch: string }> {
+  const { worktree, branch } = taskLocation(runId, taskId);
+  fs.mkdirSync(path.dirname(worktree), { recursive: true });
+  await git(repoPath, 'worktree', 'add', '-b', branch, '--', worktree, from);
+  return { worktree, branch };
+}
+
+export async function removeTaskWorktree(
+  repoPath: string, runId: string, taskId: string, opts: { keepBranch?: boolean } = {},
+): Promise<void> {
+  const { worktree, branch } = taskLocation(runId, taskId);
+  await removeWorktreeAt(repoPath, worktree, opts.keepBranch ? null : branch, { mainCheck: false });
+}
+
+export async function keepTaskBranch(repoPath: string, runId: string, taskId: string, round: number): Promise<string> {
+  if (!Number.isInteger(round) || round < 1) throw new FlowError('bad_request', 'Round is invalid.');
+  const { branch } = taskLocation(runId, taskId);
+  await removeTaskWorktree(repoPath, runId, taskId, { keepBranch: true });
+  const heads = (await git(repoPath, 'for-each-ref', '--format=%(refname:short)', `refs/heads/${branch}`, `refs/heads/${branch}-r*`))
+    .split('\n').filter(Boolean);
+  const taken = heads.map((name) => (name.startsWith(`${branch}-r`) ? Number(name.slice(branch.length + 2)) : NaN))
+    .filter((n) => Number.isInteger(n) && n >= round);
+  // A caller that died after an earlier rename calls again; the move is done and the latest one is the highest round.
+  if (!heads.includes(branch) && taken.length > 0) return `${branch}-r${Math.max(...taken)}`;
+  // A re-plan in the same run starts the rounds over while the branches kept by the earlier pass remain.
+  let n = round;
+  while (taken.includes(n)) n += 1;
+  const kept = `${branch}-r${n}`;
+  await git(repoPath, 'branch', '-m', '--', branch, kept);
+  return kept;
+}
+
+export async function mergeTask(
+  runWorktree: string, branch: string, message: string,
+): Promise<{ ok: true; commit: string } | { ok: false; files: string[] }> {
+  try {
+    await git(runWorktree, '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', '-m', message, '--', branch);
+  } catch (error) {
+    const files = (await git(runWorktree, 'diff', '--name-only', '--diff-filter=U', '-z')).split('\0').filter(Boolean);
+    if (!files.length) throw error;
+    await git(runWorktree, 'merge', '--abort');
+    return { ok: false, files };
+  }
+  return { ok: true, commit: await headOf(runWorktree) };
+}
+
+export async function abortLeftoverMerge(worktree: string): Promise<boolean> {
+  try {
+    await git(worktree, 'rev-parse', '-q', '--verify', 'MERGE_HEAD');
+  } catch (error) {
+    // Exit 1 is the only answer meaning "no MERGE_HEAD"; anything else leaves the question open.
+    if ((error as { code?: unknown }).code === 1) return false;
+    throw error;
+  }
+  await git(worktree, 'merge', '--abort');
+  return true;
+}
+
+export async function isAncestor(worktree: string, commit: string, of: string): Promise<boolean> {
+  try {
+    await git(worktree, 'merge-base', '--is-ancestor', commit, of);
+    return true;
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return false;
+    throw error;
+  }
+}
+
+export async function mergeCommitOf(runWorktree: string, tip: string, since: string): Promise<string | null> {
+  const full = (await git(runWorktree, 'rev-parse', '--verify', `${tip}^{commit}`)).trim();
+  const log = await git(runWorktree, 'log', '--merges', '--format=%H %P', `${since}..HEAD`, '--');
+  for (const line of log.split('\n').filter(Boolean)) {
+    const [hash, ...parents] = line.split(' ');
+    if (parents[1] === full) return hash;
+  }
+  return null;
 }
 
 export type WorktreeOps = {
@@ -222,4 +343,12 @@ export type WorktreeOps = {
   diffStatSince: typeof diffStatSince;
   diffSummary: typeof diffSummary;
   removeRunWorktree: typeof removeRunWorktree;
+  taskLocation: typeof taskLocation;
+  createTaskWorktree: typeof createTaskWorktree;
+  mergeTask: typeof mergeTask;
+  removeTaskWorktree: typeof removeTaskWorktree;
+  keepTaskBranch: typeof keepTaskBranch;
+  abortLeftoverMerge: typeof abortLeftoverMerge;
+  isAncestor: typeof isAncestor;
+  mergeCommitOf: typeof mergeCommitOf;
 };

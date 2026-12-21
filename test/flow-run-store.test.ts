@@ -255,3 +255,12 @@ test('markInterrupted closes the run after the last main-path step finished', (t
   assert.equal(run.steps.build.pause, undefined);
   assert.ok(run.finishedAt);
 });
+
+test('an old run file with currentAttemptId loads as currentAttemptIds', (t) => {
+  const dir = runsDir(t);
+  const old = makeRun('old', { steps: { design: { ...step('design', 'running'), currentAttemptId: 'a1' } as StepState } });
+  fs.writeFileSync(path.join(dir, 'old.json'), JSON.stringify(old));
+  const loaded = new RunStore(dir).get('old')!.steps.design;
+  assert.deepEqual(loaded.currentAttemptIds, ['a1']);
+  assert.equal('currentAttemptId' in loaded, false);
+});

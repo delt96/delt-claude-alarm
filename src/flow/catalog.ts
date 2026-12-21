@@ -26,7 +26,9 @@ export function isStoredNode(value: unknown): value is StepNode {
   if (review !== undefined && (!isRecord(review) || typeof review.reworkTo !== 'string' || !optionalNumber(review.maxRework))) return false;
   if (approve !== undefined && (!isRecord(approve) || !optionalString(approve.reworkTo))) return false;
   if (implement === undefined) return true;
-  if (!isRecord(implement) || implement.mode !== 'sequential') return false;
+  if (!isRecord(implement)) return false;
+  if (implement.mode !== 'sequential' && implement.mode !== 'parallel') return false;
+  if (!optionalNumber(implement.maxParallel)) return false;
   const { reviewEach } = implement;
   return reviewEach === undefined || (isRecord(reviewEach) && typeof reviewEach.ai === 'string'
     && optionalString(reviewEach.model) && optionalString(reviewEach.effort) && optionalNumber(reviewEach.maxRework));

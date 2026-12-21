@@ -107,9 +107,53 @@ export class FakeWorktree {
   removedFrom: string[] = [];
   diffRange = async (_wt: string, from: string, to: string) => `DIFF ${from}..${to}`;
   created: string[] = [];
+  taskHeads = new Map<string, string>();
+  taskCommits = new Map<string, Array<{ hash: string; subject: string }>>();
+  conflicts = new Map<string, string[]>();
+  emptyTasks = new Set<string>();
+  leftoverMerge = false;
+  conflictLeavesMerge = false;
+  headErrors = new Set<string>();
+  removeGate: Promise<void> | null = null;
+  headGate: Promise<void> | null = null;
+  commitGate: Promise<void> | null = null;
+  keepGate: Promise<void> | null = null;
+  keepWaiting = false;
+  headWaiting = false;
+  commitWaiting = new Set<string>();
+  abortedMerges = 0;
+  taskCreated: Array<{ taskId: string; worktree: string; from: string }> = [];
+  merged: Array<{ taskId: string; branch: string; message: string; tip: string; commit: string }> = [];
+  removedTasks: string[] = [];
+  keptBranches: Array<{ taskId: string; round: number; branch: string }> = [];
   private n = 0;
+  private merges = 0;
+  private readonly taskAt = new Map<string, string>();
 
   constructor(private readonly root: string) {}
+
+  // A task worktree left on disk by an earlier engine, as this fake would know it had it made the worktree itself.
+  seedTask(runId: string, taskId: string, from: string, commits: string[] = []): void {
+    const { worktree } = this.location(runId, taskId);
+    fs.mkdirSync(worktree, { recursive: true });
+    this.taskHeads.set(worktree, commits.at(-1) ?? from);
+    this.taskCommits.set(worktree, commits.map((hash) => ({ hash, subject: `flow: ${taskId}` })));
+    this.taskAt.set(worktree, taskId);
+  }
+
+  location(runId: string, taskId: string): { worktree: string; branch: string } {
+    return { worktree: path.join(this.root, `wt-${runId}-${taskId}`), branch: `flow/${runId}-${taskId}` };
+  }
+
+  private headAt(worktree: string): string {
+    return this.taskHeads.get(worktree) ?? this.head;
+  }
+
+  private forget(runId: string, taskId: string): void {
+    const { worktree } = this.location(runId, taskId);
+    this.taskHeads.delete(worktree);
+    this.taskAt.delete(worktree);
+  }
 
   ops(): Partial<WorktreeOps> {
     return {
@@ -126,21 +170,97 @@ export class FakeWorktree {
         return { worktree, branch: `flow/${runId}`, baseCommit: 'base0' };
       },
       snapshotRepo: async () => this.snapshot(),
-      headOf: async () => this.head,
-      commitAll: async (_wt, message) => {
-        if (this.nothingToCommit) return null;
+      headOf: async (wt) => {
+        if (this.headGate && !this.taskHeads.has(wt)) {
+          this.headWaiting = true;
+          await this.headGate;
+        }
+        if (this.headErrors.has(wt)) throw new Error('bad object HEAD');
+        return this.headAt(wt);
+      },
+      commitAll: async (wt, message) => {
+        const taskId = this.taskAt.get(wt);
+        if (taskId !== undefined && this.commitGate) {
+          this.commitWaiting.add(taskId);
+          await this.commitGate;
+        }
+        if (this.nothingToCommit || (taskId !== undefined && this.emptyTasks.has(taskId))) return null;
         this.n += 1;
-        this.head = `c${this.n}`;
+        const hash = `c${this.n}`;
+        if (taskId !== undefined) {
+          this.taskHeads.set(wt, hash);
+          this.taskCommits.get(wt)!.push({ hash, subject: message });
+          return hash;
+        }
+        this.head = hash;
         this.commits.push({ hash: this.head, subject: message });
         this.dirty = false;
         return this.head;
       },
       diffRange: (...args) => this.diffRange(...args),
       diffSummary: async () => ({ stat: "git stat", files: "file-one.txt\nfile-two.txt" }),
-      diffSince: async (_wt, base) => `${base === this.head ? '' : `DIFF ${base}..${this.head}`}${this.dirty ? '\nUNCOMMITTED' : ''}`,
-      commitsSince: async () => this.commits.map((c) => ({ ...c })),
+      diffSince: async (wt, base) => {
+        const head = this.headAt(wt);
+        return `${base === head ? '' : `DIFF ${base}..${head}`}${this.dirty ? '\nUNCOMMITTED' : ''}`;
+      },
+      commitsSince: async (wt, base) => {
+        const own = this.taskCommits.get(wt);
+        if (!own) return this.commits.map((c) => ({ ...c }));
+        return own.slice(own.findIndex((c) => c.hash === base) + 1).map((c) => ({ ...c }));
+      },
       diffStatSince: async () => ` ${this.commits.length} files changed`,
       removeRunWorktree: async (repo, runId) => { this.removedFrom.push(repo); this.removed.push(runId); },
+      taskLocation: (runId, taskId) => this.location(runId, taskId),
+      createTaskWorktree: async (_repo, runId, taskId, from) => {
+        const { worktree, branch } = this.location(runId, taskId);
+        if (this.taskHeads.has(worktree)) throw new Error(`task worktree already exists: ${worktree}`);
+        fs.mkdirSync(worktree, { recursive: true });
+        this.taskHeads.set(worktree, from);
+        this.taskCommits.set(worktree, []);
+        this.taskAt.set(worktree, taskId);
+        this.taskCreated.push({ taskId, worktree, from });
+        return { worktree, branch };
+      },
+      mergeTask: async (_runWorktree, branch, message) => {
+        if (this.leftoverMerge) throw new Error('fatal: You have not concluded your merge (MERGE_HEAD exists).');
+        const taskId = /-(T[0-9]+)$/.exec(branch)?.[1] ?? '';
+        const files = this.conflicts.get(taskId);
+        if (files) {
+          this.conflicts.delete(taskId);
+          if (this.conflictLeavesMerge) this.leftoverMerge = true;
+          return { ok: false, files };
+        }
+        const worktree = path.join(this.root, `wt-${branch.slice('flow/'.length)}`);
+        this.merges += 1;
+        const commit = `m${this.merges}`;
+        this.commits.push(...(this.taskCommits.get(worktree) ?? []).map((c) => ({ ...c })), { hash: commit, subject: message });
+        this.head = commit;
+        this.merged.push({ taskId, branch, message, tip: this.taskHeads.get(worktree) ?? '', commit });
+        return { ok: true, commit };
+      },
+      removeTaskWorktree: async (_repo, runId, taskId) => {
+        if (this.removeGate) await this.removeGate;
+        this.removedTasks.push(taskId);
+        this.forget(runId, taskId);
+      },
+      keepTaskBranch: async (_repo, runId, taskId, round) => {
+        const branch = `${this.location(runId, taskId).branch}-r${round}`;
+        this.keptBranches.push({ taskId, round, branch });
+        this.forget(runId, taskId);
+        if (this.keepGate) {
+          this.keepWaiting = true;
+          await this.keepGate;
+        }
+        return branch;
+      },
+      abortLeftoverMerge: async () => {
+        const was = this.leftoverMerge;
+        this.leftoverMerge = false;
+        if (was) this.abortedMerges += 1;
+        return was;
+      },
+      isAncestor: async (_wt, commit) => this.merged.some((m) => m.tip === commit),
+      mergeCommitOf: async (_wt, tip) => this.merged.find((m) => m.tip === tip)?.commit ?? null,
     };
   }
 }
@@ -191,6 +311,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   if (opts.realRepositoryKey) delete ops.repositoryKey;
   const limitCalls: Array<[Ai, string]> = [];
   const limitValues: Partial<Record<Ai, AgentLimits | null>> = {};
+  const limitGate: { current: Promise<void> | null } = { current: null };
   // Shared by a restarted engine so times keep increasing across the restart, as Date.now() does.
   const clock = opts.clock ?? { value: 1_000 };
   const now = () => ++clock.value;
@@ -209,6 +330,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     agent: agent.run,
     limits: async (ai, model): Promise<LimitSnapshot> => {
       limitCalls.push([ai, model]);
+      if (limitGate.current) await limitGate.current;
       return { ai, model, readAt: now(), limits: limitValues[ai] ?? null };
     },
     termination: {
@@ -233,7 +355,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   }
 
   const fx = {
-    root, repo, docs, defsFile, runsDir, store, catalog, agent, wt, engine, limitCalls, limitValues, termination,
+    root, repo, docs, defsFile, runsDir, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
     confirmCalls, endCalls, policyBox, config,
     setPolicy(next: Record<string, unknown>) {
       policyBox.current = new FlowPolicy({ ...config, ...next } as ConstructorParameters<typeof FlowPolicy>[0]);
