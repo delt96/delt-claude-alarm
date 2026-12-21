@@ -1,5 +1,6 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, type AgentResult } from './agents.js';
+import { CONDUCTOR_SCHEMAS, parseBriefAnswer, type ConsultResult } from './conductor.js';
 import { mainPath } from './definition.js';
 import { runParallel } from './parallel.js';
 import { fixAssignee, nodeRoles, roleLabel, taskReviewOf } from './roles.js';
@@ -7,8 +8,8 @@ import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, taskFacts, tierFor } from './tiers.js';
 import type {
-  ArtifactRecord, Assignee, Attempt, AttemptRole, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, ReviewRound, RoleList, StepKind, StepNode,
-  StepState, TaskReview, TaskStatus, ThreadRef,
+  ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding,
+  ReviewRound, RoleList, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
 
@@ -57,7 +58,7 @@ export type Place = { worktree: string; lane?: string };
 export type CallResult =
   | { type: 'ok'; attemptId: string; result: AgentResult; used: Assignee; index: number }
   | { type: 'pause'; pause: PauseBody }
-  | { type: 'stale' };
+  | { type: 'stale'; attemptId?: string };
 
 export interface StepContext {
   readonly runId: string;
@@ -70,6 +71,8 @@ export interface StepContext {
   now(): number;
   run(): FlowRun;
   callAgent(call: AgentCall): Promise<CallResult>;
+  consult(kind: ConductorKind, question: string, schema?: object, lane?: string): Promise<ConsultResult>;
+  logConductor(entry: Omit<ConductorEntry, 'at' | 'nodeId'>, progress?: (step: StepState) => void): boolean;
   settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[] }): boolean;
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
   writeArtifact(attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[] }): ArtifactRecord | null;
@@ -92,6 +95,7 @@ export const BRIEF_HEAD = {
   implement: '구현 단계다. 지금 폴더(이 실행의 worktree)에서 아래 작업 하나를 구현한다. 커밋은 하지 않는다(허브가 작업마다 커밋한다).',
   fix: '수정 단계다. 지금 폴더(이 실행의 worktree)에서 아래 지적을 고친다. 커밋은 하지 않는다(허브가 커밋한다).',
   review: '리뷰 단계다. 아래 변경을 검토한다. 파일을 만들거나 고치지 않는다.',
+  conductor: '지휘 단계다. 이 흐름 실행의 판단을 맡는다. 파일을 만들거나 고치지 않는다. 묻는 것에 정해진 형식으로만 답한다.',
 };
 
 const SEVERITIES = new Set(['critical', 'important', 'minor']);
@@ -557,6 +561,31 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
   }
 }
 
+export async function taskBriefNote(ctx: StepContext, tasks: PlanTask[], task: PlanTask, lane?: string): Promise<string> {
+  const run = ctx.run();
+  if (!run.definition.conductor || ctx.node.implement?.mode === 'loop') return '';
+  const step = run.steps[ctx.node.id];
+  const saved = step.briefNotes?.[task.id];
+  if (saved !== undefined) return saved === '' ? '' : `# 지휘자 메모\n${saved}`;
+  const done = tasks.filter(({ id }) => step.tasksDone.includes(id));
+  const question = join([
+    '# 물음: 작업 브리프 보강',
+    `# 계획의 작업 목록\n${tasks.map(({ id, title }) => `- ${id} ${title}`).join('\n')}`,
+    taskSection(task),
+    ['# 끝난 작업의 결과', ...done.map((t) => taskResultLine(step, t, lane !== undefined))].join('\n'),
+    '이 작업을 맡은 AI가 알아야 할 앞 작업 결과나 계획의 모호한 점이 있으면 addition에 적는다. 없으면 빈 문자열로 둔다.',
+  ]);
+  const answer = await ctx.consult('brief', question, CONDUCTOR_SCHEMAS.brief, lane);
+  const addition = answer.ok ? parseBriefAnswer(answer.value) : null;
+  const note = addition ?? '';
+  if (!ctx.logConductor({
+    kind: 'brief', taskId: task.id, decision: addition === null ? '실패' : note === '' ? '더할 것 없음' : '메모 더함',
+    reason: answer.ok ? addition ?? '지휘자 응답 형식 오류' : answer.reason,
+    by: answer.ok ? answer.by : '지휘자', applied: addition === null ? 'failed' : 'auto',
+  }, (s) => { (s.briefNotes ??= {})[task.id] = note; })) return '';
+  return note === '' ? '' : `# 지휘자 메모\n${note}`;
+}
+
 async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, context: string, leftover: string): Promise<StepOutcome | null> {
   const node = ctx.node;
   const tier = await taskTier(ctx, tasks, task);
@@ -571,9 +600,10 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
   }
   if (!attempts.some((a) => a.outcome === 'completed')) {
     const message = `flow: ${task.id} ${task.title}`;
+    const note = await taskBriefNote(ctx, tasks, task);
     const c = await ctx.callAgent({
       roles: implementRoles(node, tier), limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task)]), writes: true,
+      brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task), note]), writes: true,
       taskId: task.id, headBefore, keepThread: true, commitMessage: message, role: 'implement',
     });
     const bad = notCompleted(c);
@@ -623,23 +653,24 @@ const TASK_STATUS_NAME: Record<TaskStatus, string> = {
   queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침', awaiting: '확인 대기', failed: '실패', limit_wait: '한도 대기',
 };
 
+function taskResultLine(step: StepState, task: PlanTask, parallel: boolean): string {
+  const commits = step.attempts.filter((a) => a.taskId === task.id).flatMap((a) => a.checkpoint.commits);
+  const prefix = `- ${task.id} ${task.title}: `;
+  if (parallel) {
+    const t = step.tasks?.[task.id];
+    const parts = [commits.length ? `커밋 ${commits.map(short).join(', ')}` : '', t?.mergeCommit ? `합친 커밋 ${short(t.mergeCommit)}` : ''];
+    const state = t?.status !== 'merged' ? TASK_STATUS_NAME[t?.status ?? 'queued']
+      : t.empty ? '합침(변경 없음)' : `합침(${parts.filter((p) => p !== '').join(', ')})`;
+    return prefix + state;
+  }
+  const state = step.tasksDone.includes(task.id) ? '완료' : '미완료';
+  return `${prefix}${state}${commits.length ? `, 커밋 ${commits.map(short).join(', ')}` : ''}`;
+}
+
 function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]): string {
   const step = run.steps[node.id];
-  const lines = [`# 구현 결과: ${node.label}`, ''];
   const parallel = node.implement?.mode === 'parallel';
-  for (const task of tasks) {
-    const commits = step.attempts.filter((a) => a.taskId === task.id).flatMap((a) => a.checkpoint.commits);
-    if (parallel) {
-      const t = step.tasks?.[task.id];
-      const parts = [commits.length ? `커밋 ${commits.map(short).join(', ')}` : '', t?.mergeCommit ? `합친 커밋 ${short(t.mergeCommit)}` : ''];
-      const state = t?.status !== 'merged' ? TASK_STATUS_NAME[t?.status ?? 'queued']
-        : t.empty ? '합침(변경 없음)' : `합침(${parts.filter((p) => p !== '').join(', ')})`;
-      lines.push(`- ${task.id} ${task.title}: ${state}`);
-      continue;
-    }
-    const state = step.tasksDone.includes(task.id) ? '완료' : '미완료';
-    lines.push(`- ${task.id} ${task.title}: ${state}${commits.length ? `, 커밋 ${commits.map(short).join(', ')}` : ''}`);
-  }
+  const lines = [`# 구현 결과: ${node.label}`, '', ...tasks.map((task) => taskResultLine(step, task, parallel))];
   const fixes = step.attempts.filter((a) => a.taskId === undefined).flatMap((a) => a.checkpoint.commits);
   if (fixes.length) lines.push(`- 수정 커밋: ${fixes.map(short).join(', ')}`);
   const kept = parallel ? Object.values(step.tasks ?? {}).flatMap((t) => t.keptBranches) : [];
@@ -680,7 +711,7 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
 
   if (notes.length > 0 && tasks.every((t) => run.steps[node.id].tasksDone.includes(t.id))) {
     // Everything was built already: a rejection comes back as one fix on top of the committed work, never a reset.
-    const fixedThisPass = run.steps[node.id].attempts.some((a) => a.taskId === undefined
+    const fixedThisPass = run.steps[node.id].attempts.some((a) => !a.side && a.taskId === undefined
       && a.outcome === 'completed' && a.startedAt >= (run.steps[node.id].startedAt ?? 0));
     if (!fixedThisPass) {
       const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, context, leftover]), fixMessage(run, node.id, notes));

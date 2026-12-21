@@ -2,7 +2,7 @@ import { logger } from '../shared/logger.js';
 import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
-  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, implementRoles, join, messageOf, notCompleted, reviewTask, sameThread, short,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, implementRoles, join, messageOf, notCompleted, reviewTask, sameThread, short, taskBriefNote,
   taskSection, taskTier,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
@@ -151,9 +151,10 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
   if (state.stage !== 'review') {
     const message = `flow: ${task.id} ${task.title}`;
     const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
+    const note = await taskBriefNote(ctx, tasks, task, task.id);
     const c = await ctx.callAgent({
       roles, limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework]), writes: true,
+      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework, note]), writes: true,
       taskId: task.id, headBefore, cwd: place.worktree, lane: task.id,
       threadRef: sameThread(ctx.run().steps[node.id], task.id), keepThread: true, commitMessage: message, role: 'implement',
     });

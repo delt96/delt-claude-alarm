@@ -92,16 +92,24 @@ export class FakeAgent {
 
 function defaultResult(req: AgentRequest, role: Role, index: number): AgentResult {
   const text = role === 'plan' ? PLAN_TEXT : role === 'summary' ? '# 설계\n대화 요약' : `${role} answer ${index}`;
+  const json = role === 'review' ? { verdict: 'pass', findings: [] } : role === 'conductor' ? conductorAnswer(req.brief) : null;
   return {
     status: 'completed',
-    text: role === 'review' ? '{"verdict":"pass","findings":[]}' : text,
-    structured: role === 'review' ? { verdict: 'pass', findings: [] } : null,
+    text: json ? JSON.stringify(json) : text,
+    structured: role === 'review' || (role === 'conductor' && req.ai === 'codex' && req.outputSchema) ? json : null,
     error: null,
     threadRef: { ai: req.ai, id: `thread-${index}` },
     durationMs: 1,
     terminationConfirmed: true,
     denied: [],
   };
+}
+
+function conductorAnswer(brief: string) {
+  const question = /^# 물음: (.*)$/m.exec(brief)?.[1];
+  if (question === '작업 브리프 보강') return { addition: '' };
+  if (question?.includes('지적')) return { rulings: [], summary: '' };
+  return { decision: 'person', reason: '' };
 }
 
 export class FakeWorktree {

@@ -5,8 +5,9 @@ import path from 'node:path';
 import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { AGENT_CAPS, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
+import { AGENT_CAPS, jsonFromText, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
 import type { FlowCatalog } from './catalog.js';
+import { conductorBrief, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
 import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
@@ -17,13 +18,13 @@ import { roleLabel, roleLists } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  EXECUTORS, activeBefore, findingsText, lastCheckpoint, planTasksOf,
+  EXECUTORS, activeBefore, findingsText, lastCheckpoint, notCompleted, planTasksOf,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
 import type {
-  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask, StepKind, StepNode, StepState,
-  TaskPause, TaskState, ThreadRef,
+  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask,
+  StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import type { WorktreeOps } from './worktree.js';
@@ -192,6 +193,7 @@ export class FlowEngine extends EventEmitter {
   private readonly busy = new Set<string>();
   private readonly active = new Map<string, LiveContext>();
   private readonly loops = new Map<string, Promise<void>>();
+  private readonly conductorQueue = new Map<string, Promise<void>>();
   private readonly again = new Set<string>();
   private readonly creating = new Set<string>();
   private stopped = false;
@@ -913,6 +915,7 @@ export class FlowEngine extends EventEmitter {
         s.tasksDone = [];
         delete s.tasks;
         delete s.taskTiers;
+        delete s.briefNotes;
         delete s.reviewRounds;
         for (const rework of Object.values(s.taskRework)) delete rework.recheckOf;
       }
@@ -1122,6 +1125,13 @@ export class FlowEngine extends EventEmitter {
       now: () => this.deps.now(),
       run: () => this.mustGet(runId),
       callAgent: (call) => this.startCall(runId, nodeId, call, { step: liveStep, attempt: liveAttempt }, ctx, docDir),
+      consult: (kind, question, schema, lane) => this.consult(runId, nodeId, { kind, question, schema, lane, guard: liveStep, registry: ctx }),
+      logConductor: (entry, progress) => {
+        const current = this.deps.store.get(runId);
+        if (!current || !liveStep(current)) return false;
+        this.logConductor(runId, { ...entry, nodeId }, progress);
+        return true;
+      },
       settle: (attemptId, patch) => !!this.tryWrite(runId, (r) => liveAttempt(r, attemptId), (r) => {
         const a = r.steps[nodeId].attempts.find((x) => x.id === attemptId);
         if (!a) return;
@@ -1176,6 +1186,54 @@ export class FlowEngine extends EventEmitter {
     return ctx;
   }
 
+  private consult(runId: string, nodeId: string, req: {
+    kind: ConductorKind; question: string; schema?: object; lane?: string; guard: (r: FlowRun) => boolean; registry: CallRegistry;
+    timeoutMs?: number; signal?: AbortSignal; parent?: string;
+  }): Promise<ConsultResult> {
+    const live = (r: FlowRun) => !this.stopped && !req.signal?.aborted && req.guard(r);
+    const stale = (called: boolean): ConsultResult => ({ ok: false, reason: '실행이나 부른 호출이 끝남', called });
+    const call = (this.conductorQueue.get(runId) ?? Promise.resolve()).then(async (): Promise<ConsultResult> => {
+      const run = this.deps.store.get(runId);
+      if (!run || !live(run)) return stale(false);
+      const setup = run.definition.conductor;
+      if (!setup) return { ok: false, reason: '지휘자 없음', called: false };
+      const ref = run.conductor?.threadRef;
+      const c = await this.startCall(runId, nodeId, {
+        roles: setup.roles, limitKind: 'review', role: 'conductor', writes: false, keepThread: true, side: { parent: req.parent },
+        brief: ({ resumed }) => conductorBrief(this.mustGet(runId), req.kind, req.question, { fresh: !resumed }),
+        threadRef: ref?.model !== undefined && ref.effort !== undefined ? ref : undefined,
+        lane: req.lane, outputSchema: req.schema, timeoutMs: req.timeoutMs, signal: req.signal,
+      }, { step: live, attempt: live }, req.registry);
+      if (c.type === 'stale') return stale(c.attemptId !== undefined);
+      if (c.type === 'pause') {
+        const reason = c.pause.kind === 'failure' ? c.pause.error : c.pause.kind === 'limit_wait' ? c.pause.reason : '지휘자 호출 실패';
+        return { ok: false, reason, called: false };
+      }
+      const { result, used } = c;
+      const current = this.deps.store.get(runId);
+      if (!current || !live(current)) return stale(true);
+      const bad = notCompleted(c);
+      if (bad?.type === 'fail') return { ok: false, reason: bad.error, called: true };
+      const text = result.text ?? '';
+      const value = result.structured ?? jsonFromText(text);
+      if (!validConductorAnswer(req.kind, value, text, req.schema)) return { ok: false, reason: '지휘자 응답 형식 오류', called: true };
+      return { ok: true, value, text, by: roleLabel(used) };
+    });
+    const clear = () => {
+      if (this.conductorQueue.get(runId) === tail) this.conductorQueue.delete(runId);
+    };
+    const tail = call.then(clear, clear);
+    this.conductorQueue.set(runId, tail);
+    return call;
+  }
+
+  private logConductor(runId: string, entry: Omit<ConductorEntry, 'at'>, progress?: (step: StepState) => void): void {
+    this.write(runId, (r) => {
+      (r.conductor ??= { log: [] }).log.push({ ...entry, at: this.deps.now() });
+      progress?.(r.steps[entry.nodeId]);
+    });
+  }
+
   private async pickRole(roles: Assignee[], kind: StepKind): Promise<RolePick> {
     const blocked: Array<{ role: Assignee; check: Extract<LimitCheck, { ok: false }> }> = [];
     for (const [index, role] of roles.entries()) {
@@ -1204,7 +1262,7 @@ export class FlowEngine extends EventEmitter {
     call: AgentCall,
     guard: CallGuard,
     registry: CallRegistry,
-    docDir: string,
+    docDir?: string,
   ): Promise<CallResult> {
     const live = (r: FlowRun | null): r is FlowRun => !this.stopped && !!r && guard.step(r);
     if (!live(this.deps.store.get(runId))) return STALE;
@@ -1213,7 +1271,8 @@ export class FlowEngine extends EventEmitter {
     if (!live(run)) return STALE;
     const policy = this.deps.policy();
     const label = `노드 "${nodeId}"`;
-    const problems = [...this.runPaths(run, policy).problems,
+    const paths = this.runPaths(run, policy);
+    const problems = [...paths.problems,
       ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy)))];
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
     if (!pick.ok) return { type: 'pause', pause: pick.pause };
@@ -1276,7 +1335,7 @@ export class FlowEngine extends EventEmitter {
     registry.controllers.set(attemptId, controller);
     // A side call is not in the open set, so only the step has to be alive for its result to count.
     const current = (r: FlowRun) => (call.side ? guard.step(r) : guard.attempt(r, attemptId));
-    const work = this.runAttempt(runId, nodeId, call, { attemptId, used, index, brief, cwd, docDir, threadRef: resumed ? ref : undefined },
+    const work = this.runAttempt(runId, nodeId, call, { attemptId, used, index, brief, cwd, docDir: docDir ?? paths.docDir!, threadRef: resumed ? ref : undefined },
       controller.signal, current, policy.allowFullAccess());
     registry.inflight.set(attemptId, work);
     try {
@@ -1339,13 +1398,14 @@ export class FlowEngine extends EventEmitter {
         a.outcome = result.status;
         if (result.error) a.error = result.error;
       }
-      if (call.keepThread && result.threadRef && !call.side) {
+      if (call.keepThread && result.threadRef && (!call.side || call.role === 'conductor')) {
         const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort };
-        if (call.lane === undefined) s.threadRef = kept;
+        if (call.side) (r.conductor ??= { log: [] }).threadRef = kept;
+        else if (call.lane === undefined) s.threadRef = kept;
         else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = kept;
       }
     });
-    if (!counted) return STALE;
+    if (!counted) return { type: 'stale', attemptId };
     if (call.writes && !result.terminationConfirmed) {
       return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
     }

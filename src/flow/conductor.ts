@@ -1,0 +1,105 @@
+import { isRecord } from '../shared/usage-limits.js';
+import { BRIEF_HEAD, join } from './steps.js';
+import type { ConductorKind, FlowRun, Ruling } from './types.js';
+
+export type ConsultResult =
+  | { ok: true; value: unknown; text: string; by: string }
+  | { ok: false; reason: string; called: boolean };
+
+function strictObject<P extends Record<string, object>>(properties: P) {
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+const string = { type: 'string' };
+export const CONDUCTOR_SCHEMAS = {
+  brief: strictObject({ addition: string }),
+  findings: strictObject({
+    rulings: {
+      type: 'array',
+      items: strictObject({ id: string, action: { type: 'string', enum: ['fix', 'keep', 'ask'] }, reason: string, dupOf: string }),
+    },
+    summary: string,
+  }),
+  next: strictObject({ decision: string, reason: string }),
+};
+
+const NEXT_FORMAT = 'JSON 객체 하나로만 답한다: {"decision":"물음에서 허용한 결정", "reason":"이유"}';
+const FORMAT: Record<ConductorKind, string> = {
+  brief: 'JSON 객체 하나로만 답한다: {"addition":"추가할 메모 또는 빈 문자열"}',
+  findings: 'JSON 객체 하나로만 답한다: {"rulings":[{"id":"지적 ID","action":"fix"|"keep"|"ask","reason":"이유","dupOf":"대표 지적 ID 또는 빈 문자열"}],"summary":"판정 요약"}\n모든 지적 ID를 한 번씩 적는다. 겹치는 지적은 keep으로 두고 dupOf에 대표 지적 ID를 적는다.',
+  failure: NEXT_FORMAT,
+  review_exhausted: NEXT_FORMAT,
+  merge_conflict: NEXT_FORMAT,
+  loop_max: NEXT_FORMAT,
+  ask: '질문에 필요한 답만 간결하게 적는다.',
+};
+
+export function conductorBrief(run: FlowRun, kind: ConductorKind, question: string, { fresh }: { fresh: boolean }): string {
+  const log = fresh ? (run.conductor?.log ?? []).slice(-20) : [];
+  return join([
+    BRIEF_HEAD.conductor,
+    fresh ? `# 흐름 실행\n흐름 이름: ${run.defName}\n작업 지시: ${run.instruction}\n지금 노드: ${run.current ?? ''}` : '',
+    fresh ? ['# 지금까지의 판단', ...log.map((e) => `- [${e.kind}] ${e.decision} — ${e.reason}`)].join('\n') : '',
+    question,
+    `# 답 형식\n${FORMAT[kind]}`,
+  ]);
+}
+
+export function parseBriefAnswer(value: unknown): string | null {
+  return isRecord(value) && typeof value.addition === 'string' ? value.addition : null;
+}
+
+function readRulings(value: unknown): { rulings: Ruling[]; summary: string } | null {
+  if (!isRecord(value) || !Array.isArray(value.rulings) || typeof value.summary !== 'string') return null;
+  const byId = new Map<string, Ruling>();
+  for (const item of value.rulings) {
+    if (!isRecord(item)) return null;
+    const { id, action, reason, dupOf } = item;
+    if (typeof id !== 'string' || byId.has(id) || (action !== 'fix' && action !== 'keep' && action !== 'ask')
+      || typeof reason !== 'string' || typeof dupOf !== 'string') return null;
+    byId.set(id, { id, action, reason, ...(dupOf !== '' && { dupOf }) });
+  }
+  for (const { id, action, dupOf } of byId.values()) {
+    if (dupOf === undefined) continue;
+    const representative = byId.get(dupOf);
+    if (action !== 'keep' || id === dupOf || !representative || representative.dupOf !== undefined) return null;
+  }
+  return { rulings: [...byId.values()], summary: value.summary };
+}
+
+export function parseRulings(value: unknown, ids: string[]): { rulings: Ruling[]; summary: string } | null {
+  const answer = readRulings(value);
+  const expected = new Set(ids);
+  return answer && answer.rulings.length === expected.size && answer.rulings.every(({ id }) => expected.has(id)) ? answer : null;
+}
+
+function readNext(value: unknown): { decision: string; reason: string } | null {
+  if (!isRecord(value) || typeof value.decision !== 'string' || typeof value.reason !== 'string') return null;
+  return { decision: value.decision, reason: value.reason };
+}
+
+export function parseNext(value: unknown, allowed: string[]): { decision: string; reason: string } | null {
+  const answer = readNext(value);
+  return answer && allowed.includes(answer.decision) ? answer : null;
+}
+
+export function validConductorAnswer(kind: ConductorKind, value: unknown, text: string, schema?: object): boolean {
+  switch (kind) {
+    case 'brief': return parseBriefAnswer(value) !== null;
+    case 'findings': return readRulings(value) !== null;
+    case 'ask': return schema === undefined ? text.trim() !== '' : isRecord(value);
+    default: return readNext(value) !== null;
+  }
+}
+
+export const STREAK_MAX = 3;
+
+export function streakCount(run: FlowRun, spot: { nodeId: string; taskId?: string; kind: ConductorKind }): number {
+  let count = 0;
+  for (const entry of run.conductor?.log ?? []) {
+    if (entry.nodeId !== spot.nodeId || entry.taskId !== spot.taskId || entry.kind !== spot.kind) continue;
+    if (entry.applied === 'person') count = 0;
+    else if (entry.applied === 'auto') count++;
+  }
+  return count;
+}

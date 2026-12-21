@@ -17,7 +17,7 @@ import { markFormatLine } from '../src/flow/tiers.js';
 import type { FlowRun, ImplementSetup, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
 import {
-  ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup,
+  ALL_CAPS, COMBOS, PLAN_TEXT, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup,
 } from './helpers/flow-engine-fixture.js';
 
 const FAIL = (error: string, over: Partial<AgentResult> = {}): Partial<AgentResult> => ({ status: 'failed', text: null, error, ...over });
@@ -1520,6 +1520,135 @@ function reviewedDef(id: string, implement: Partial<ImplementSetup>, node: Parti
 }
 
 const callsOfRole = (fx: { agent: FakeAgent }, role: string) => fx.agent.calls.filter((req) => roleOf(req) === role);
+
+const THREE_TASK_PLAN = `${PLAN_TEXT}\n### T3: 셋째 작업\n셋째 작업 본문\n완료 조건: 셋째 작업이 끝남`;
+const INDEPENDENT_TASK_PLAN = PLAN_TEXT
+  .replace('완료 조건: 첫 작업이 끝남', '완료 조건: 첫 작업이 끝남\n의존: 없음\n파일: a.txt')
+  .replace('완료 조건: 둘째 작업이 끝남', '완료 조건: 둘째 작업이 끝남\n의존: 없음\n파일: b.txt');
+
+function conductorDef(id: string, mode: 'sequential' | 'parallel' = 'sequential', roles: RoleList = [{ ...CLAUDE_M }]) {
+  return {
+    ...linearDef(id, [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode } },
+    ]),
+    conductor: { roles, autoProceed: false },
+  };
+}
+
+test('the conductor adds a note to each task brief once and keeps one thread', async (t) => {
+  const def = conductorDef('conductor-brief');
+  const fx = setup(t, { defs: [def] });
+  let failT2 = true;
+  fx.agent.script = (req, role) => {
+    if (role === 'conductor') return { text: '{"addition":"앞 작업 확인"}', threadRef: req.threadRef ?? { ai: 'claude', id: 'conductor-thread' } };
+    if (role === 'implement' && failT2 && req.brief.includes('# 작업 T2:')) return FAIL('retry T2');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'failure');
+  failT2 = false;
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const calls = callsOfRole(fx, 'conductor');
+  assert.deepEqual(fx.agent.roles(), ['plan', 'conductor', 'implement', 'conductor', 'implement', 'implement']);
+  assert.deepEqual(calls.map((c) => [c.ai, c.model, c.effort, c.cwd, c.writes, c.threadRef?.id]), [
+    ['claude', 'claude-m', 'low', run.worktree, false, undefined],
+    ['claude', 'claude-m', 'low', run.worktree, false, 'conductor-thread'],
+  ]);
+  assert.match(calls[0].brief, /# 물음: 작업 브리프 보강[\s\S]+T1 첫 작업[\s\S]+T2 둘째 작업[\s\S]+# 작업 T1: 첫 작업/);
+  assert.match(calls[1].brief, /# 작업 T2: 둘째 작업[\s\S]+T1 첫 작업: 완료, 커밋 c1/);
+  for (const c of callsOfRole(fx, 'implement')) assert.match(c.brief, /# 지휘자 메모\n앞 작업 확인/);
+  assert.deepEqual(run.steps.implement.briefNotes, { T1: '앞 작업 확인', T2: '앞 작업 확인' });
+  assert.deepEqual(run.conductor?.log.map(({ nodeId, taskId, kind, decision, reason, by, applied }) => [nodeId, taskId, kind, decision, reason, by, applied]), [
+    ['implement', 'T1', 'brief', '메모 더함', '앞 작업 확인', 'claude-m low', 'auto'],
+    ['implement', 'T2', 'brief', '메모 더함', '앞 작업 확인', 'claude-m low', 'auto'],
+  ]);
+});
+
+test('conductor calls of one run never overlap', async (t) => {
+  const def = conductorDef('conductor-queue', 'parallel');
+  const fx = setup(t, { defs: [def] });
+  const gate = deferred();
+  let active = 0;
+  let peak = 0;
+  fx.agent.script = async (req, role) => {
+    if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN };
+    if (role !== 'conductor') return;
+    peak = Math.max(peak, ++active);
+    await gate.promise;
+    active--;
+    return echoThread(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  try {
+    await fx.until(id, (r) => r.status === 'done' || (callsOfRole(fx, 'conductor').length >= 1 && fx.wt.taskCreated.length === 2));
+    await settle();
+    assert.equal(callsOfRole(fx, 'conductor').length, 1);
+    assert.equal(callsOfRole(fx, 'implement').length, 0);
+  } finally {
+    gate.resolve();
+  }
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const calls = callsOfRole(fx, 'conductor');
+  assert.equal(peak, 1);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((c) => c.cwd === run.worktree));
+  assert.equal(calls[1].threadRef?.id, `thread-${fx.agent.calls.indexOf(calls[0])}`);
+  assert.deepEqual(run.steps.implement.attempts.filter((a) => a.role === 'conductor').map((a) => [a.side, a.lane]).sort(), [[true, 'T1'], [true, 'T2']]);
+  assert.deepEqual(run.conductor?.log.map((e) => e.decision), ['더할 것 없음', '더할 것 없음']);
+});
+
+test('a failed or limited brief note lets the task go on and is logged', async (t) => {
+  const def = conductorDef('conductor-optional');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: THREE_TASK_PLAN };
+    if (role === 'conductor' && req.brief.includes('# 작업 T1:')) return FAIL('지휘자 호출 실패');
+    if (role === 'conductor') return { text: '{"addition":123}' };
+    if (role === 'implement' && req.brief.includes('# 작업 T2:')) fx.limitValues.claude = busy(95);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(callsOfRole(fx, 'conductor').length, 2);
+  assert.equal(callsOfRole(fx, 'implement').length, 3);
+  assert.ok(callsOfRole(fx, 'implement').every((c) => !c.brief.includes('# 지휘자 메모')));
+  assert.deepEqual(run.steps.implement.briefNotes, { T1: '', T2: '', T3: '' });
+  const log = run.conductor?.log ?? [];
+  assert.deepEqual(log.map((e) => [e.taskId, e.decision, e.applied]), [['T1', '실패', 'failed'], ['T2', '실패', 'failed'], ['T3', '실패', 'failed']]);
+  assert.match(log[0].reason, /지휘자 호출 실패/);
+  assert.match(log[1].reason, /형식/);
+  assert.match(log[2].reason, /claude-m low: Claude 5시간 95% 사용/);
+});
+
+test('a conductor over its limit falls back on a new thread and keeps it while the first model is limited', async (t) => {
+  const def = conductorDef('conductor-fallback', 'sequential', [{ ...CLAUDE_M }, { ...CODEX_M }]);
+  const fx = setup(t, { defs: [def] });
+  fx.limitValues.claude = busy(95);
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: THREE_TASK_PLAN };
+    if (role === 'implement' && req.brief.includes('# 작업 T2:')) fx.limitValues.claude = null;
+    if (role === 'conductor') return echoThread(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const calls = callsOfRole(fx, 'conductor');
+  assert.deepEqual(calls.map((c) => [c.model, c.threadRef?.id]), [['codex-m', undefined], ['codex-m', 'thread-1'], ['claude-m', undefined]]);
+  assert.match(calls[0].brief, /# 지금까지의 판단/);
+  assert.doesNotMatch(calls[1].brief, /# 지금까지의 판단/);
+  assert.match(calls[2].brief, /# 지금까지의 판단\n- \[brief\] 더할 것 없음 — /);
+  assert.deepEqual(run.conductor?.threadRef, { ai: 'claude', model: 'claude-m', effort: 'low', id: 'thread-5' });
+});
+
+test('without a conductor nothing calls one', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['summary', 'plan', 'implement', 'review', 'implement', 'review', 'review']);
+  assert.equal(run.conductor, undefined);
+  assert.equal(run.steps.implement.briefNotes, undefined);
+});
 
 test('two reviewers run at once and any rejection sends both findings to the fix', async (t) => {
   const def = reviewedDef('two-reviewers', { taskReview: { reviewers: [[{ ai: 'claude' }], [{ ai: 'codex' }]] } });
