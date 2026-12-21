@@ -60,7 +60,16 @@ test('a nonzero exit fails and keeps the output tail', async () => {
   assert.deepEqual(result, { ok: false, code: 7, tail: 'a'.repeat(3997) + 'end', timedOut: false });
 });
 
-test('a timeout ends the process tree and reports timedOut', { skip: process.platform !== 'win32', timeout: 15_000 }, async (t) => {
+async function waitUntil(pred: () => boolean, ms: number): Promise<boolean> {
+  const started = Date.now();
+  while (!pred()) {
+    if (Date.now() - started > ms) return false;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return true;
+}
+
+test('a timeout ends the process tree and reports timedOut', { skip: process.platform !== 'win32', timeout: 30_000 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-command-tree-'));
   const pidFile = path.join(dir, 'pids.json');
   t.after(() => {
@@ -79,11 +88,17 @@ test('a timeout ends the process tree and reports timedOut', { skip: process.pla
     require('node:fs').writeFileSync(process.argv[1], JSON.stringify([child.pid, process.pid]));
     setInterval(() => {}, 1000);
   `;
-  const result = await runCommand([process.execPath, '-e', script, pidFile], {}, 1000);
+  // Cold node starts under a loaded full suite can take seconds; the limit only has to outlast writing the PID file.
+  const limitMs = 5000;
+  const running = runCommand([process.execPath, '-e', script, pidFile], {}, limitMs);
+  assert.ok(await waitUntil(() => fs.existsSync(pidFile), limitMs), 'the command never wrote its PID file');
+  const result = await running;
   assert.equal(result.ok, false);
   assert.equal(result.timedOut, true);
   const pids: number[] = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
   assert.ok(pids.every((pid) => Number.isInteger(pid) && pid > 0));
+  // Windows reports a killed process gone a little after taskkill returns.
+  await waitUntil(() => !pids.some(isAlive), 3000);
   assert.deepEqual(pids.filter(isAlive), []);
   fs.unlinkSync(pidFile);
 });
