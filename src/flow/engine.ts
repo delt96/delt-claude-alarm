@@ -1707,11 +1707,24 @@ export class FlowEngine extends EventEmitter {
   }
 
   private async askConductor(entry: AskTicket, question: string, how: AskSetup): Promise<AskReply> {
-    const answer = await this.consult(entry.runId, entry.nodeId, {
+    // consult reads the guard first when the queue reaches this ask; until then a cut only waits there.
+    let turnCame = false;
+    const answering = this.consult(entry.runId, entry.nodeId, {
       kind: 'ask', question: ['# 물음: 구현 AI의 질문', ...(entry.taskId === undefined ? [] : [`작업: ${entry.taskId}`]), question].join('\n'),
-      lane: entry.lane, taskId: entry.taskId, guard: how.live, registry: entry.registry,
-      timeoutMs: how.timeoutMs, signal: how.signal, parent: entry.attemptId,
+      lane: entry.lane, taskId: entry.taskId, registry: entry.registry, timeoutMs: how.timeoutMs, signal: how.signal, parent: entry.attemptId,
+      guard: (r) => {
+        turnCame = true;
+        return how.live(r);
+      },
     });
+    const cut = new Promise<null>((resolve) => {
+      if (how.signal.aborted) resolve(null);
+      else how.signal.addEventListener('abort', () => resolve(null), { once: true });
+    });
+    // A cut before the turn answers at once; the queued consult then finds the signal aborted and calls nothing.
+    const first = await Promise.race([answering, cut]);
+    if (first === null && !turnCame) return { ok: false, error: how.droppedText(), called: false };
+    const answer = first ?? await answering;
     let reply: AskReply;
     if (answer.ok) reply = { ok: true, answer: answer.text };
     else if ('refused' in answer) {

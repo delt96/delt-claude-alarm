@@ -2867,3 +2867,68 @@ test('a plan redone after a rejection asks the helpers again and resets the ask 
   assert.deepEqual(redone.steps.implement.asks, { T1: 1 });
   assert.deepEqual(redone.steps.implement.helperNotes, { T1: ['## codex-m high — 살펴보기\n도움 3'] });
 });
+
+
+// A parallel run whose second brief note holds the conductor queue while the first task's implementation runs.
+async function queuedBehindNote(t: Parameters<typeof setup>[0], opts: SetupOptions = {}) {
+  const def = {
+    ...linearDef('ask-queue-cut', [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'parallel' } },
+    ]),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+  const fx = setup(t, { defs: [def], ...opts });
+  const judging = deferred();
+  const building = deferred<Partial<AgentResult>>();
+  let notes = 0;
+  let held: AgentRequest | undefined;
+  fx.agent.script = async (req, role) => {
+    if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN };
+    if (role === 'conductor' && ++notes === 2) await judging.promise;
+    if (role === 'implement' && !held) {
+      held = req;
+      return building.promise;
+    }
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => held !== undefined && notes === 2);
+  const taskId = /^# 작업 (T[0-9]+):/m.exec(held!.brief)![1];
+  const parentId = fx.get(id).steps.implement.attempts.find((a) => a.role === 'implement' && a.taskId === taskId)!.id;
+  const ask = (signal: AbortSignal) => fx.engine.ask({ ticket: ticketOf(held!)!, helper: 'conductor', brief: '이 방향이 맞나?' }, signal);
+  const release = async () => {
+    judging.resolve();
+    building.resolve({});
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.equal(fx.agent.calls.filter((req) => req.brief.includes(ASKED_CONDUCTOR)).length, 0);
+    assert.deepEqual(run.steps.implement.attempts.filter((a) => a.parent === parentId), []);
+    assert.deepEqual(run.conductor?.log.filter((e) => e.kind === 'ask'), []);
+  };
+  return { fx, id, taskId, ask, release };
+}
+
+const stillWaiting = (ms: number) => new Promise<'still waiting'>((resolve) => setTimeout(() => resolve('still waiting'), ms));
+
+test('a queued conductor ask gives up at its deadline and gives the count back', async (t) => {
+  const { fx, id, taskId, ask, release } = await queuedBehindNote(t, { helperTimeoutMs: 40 });
+  const answer = await Promise.race([ask(anySignal()), stillWaiting(2_000)]);
+  assert.deepEqual(answer, { ok: false, error: '도움 호출 시간 초과' });
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
+  await release();
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
+});
+
+test('a queued conductor ask whose request ends answers at once and gives the count back', async (t) => {
+  const { fx, id, taskId, ask, release } = await queuedBehindNote(t);
+  const request = new AbortController();
+  const asking = ask(request.signal);
+  await settle();
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], 1);
+  request.abort();
+  const answer = await Promise.race([asking, stillWaiting(2_000)]);
+  assert.deepEqual(answer, { ok: false, error: '묻기 요청이 끊김' });
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
+  await release();
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
+});
