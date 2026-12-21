@@ -360,6 +360,12 @@ test('a conflicting merge reports the files and leaves the run worktree clean', 
   assert.equal(await abortLeftoverMerge(worktree), false);
 });
 
+test('abortLeftoverMerge throws when Git cannot tell whether a merge is in progress', async (t) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'not-a-repo-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  await assert.rejects(abortLeftoverMerge(folder));
+});
+
 test('a merge failing without conflicts is thrown', async (t) => {
   const { repo, runId, worktree } = await taskFixture(t);
   await assert.rejects(mergeTask(worktree, `flow/${runId}-T9`, 'Merge T9: none'));

@@ -296,8 +296,10 @@ export async function mergeTask(
 export async function abortLeftoverMerge(worktree: string): Promise<boolean> {
   try {
     await git(worktree, 'rev-parse', '-q', '--verify', 'MERGE_HEAD');
-  } catch {
-    return false;
+  } catch (error) {
+    // Exit 1 is the only answer meaning "no MERGE_HEAD"; anything else leaves the question open.
+    if ((error as { code?: unknown }).code === 1) return false;
+    throw error;
   }
   await git(worktree, 'merge', '--abort');
   return true;

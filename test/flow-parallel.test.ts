@@ -2,6 +2,7 @@
 import './isolate-home.js';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentRequest } from '../src/flow/agents.js';
 import type { FlowRun, StepNode } from '../src/flow/types.js';
@@ -643,6 +644,267 @@ test('skip and release are refused on a task pause', async (t) => {
   const after = fx.get(id);
   assert.equal(after.rev, waiting.rev);
   assert.deepEqual(taskPause(after, 'T1'), taskPause(waiting, 'T1'));
+});
+
+const BUSY_CODEX = { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 };
+
+test('a limit hit in one task review pauses that task while the others go on', async (t) => {
+  const t2Reviewing = deferred();
+  const t2Review = deferred();
+  let fx!: ReturnType<typeof setup>;
+  const { id } = await startParallel(t, T1_T2, {
+    implement: { reviewEach: { ai: 'codex' } },
+    before: (f) => { fx = f; },
+    script: async (req, role) => {
+      if (role === 'review' && !isFinal(req) && taskOf(req) === 'T2') {
+        t2Reviewing.resolve();
+        await t2Review.promise;
+      }
+      if (role === 'implement' && taskOf(req) === 'T1') {
+        await t2Reviewing.promise;
+        fx.limitValues.codex = BUSY_CODEX;
+      }
+      return undefined;
+    },
+  });
+  await fx.until(id, (r) => r.steps.implement.tasks?.T1.status === 'limit_wait');
+  t2Review.resolve();
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'limit_wait');
+  const step = waiting.steps.implement;
+  assert.equal(step.tasks!.T2.status, 'merged');
+  const t1 = step.tasks!.T1;
+  assert.equal(t1.status, 'limit_wait');
+  assert.equal(t1.stage, 'review');
+  assert.ok(t1.worktree);
+  assert.ok(t1.pause?.kind === 'limit_wait' && /Codex/.test(t1.pause.reason));
+  assert.equal(step.pause?.kind, 'limit_wait');
+  assert.equal(waiting.status, 'awaiting');
+  const reviewsOf = (taskId: string) => fx.agent.calls.filter((c) => roleOf(c) === 'review' && !isFinal(c) && taskOf(c) === taskId).length;
+  assert.equal(reviewsOf('T1'), 0);
+
+  fx.limitValues.codex = null;
+  await fx.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit: t1.pause.visit });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
+  assert.deepEqual(fx.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf).toSorted(), ['T1', 'T2']);
+  assert.equal(reviewsOf('T1'), 1);
+  assert.deepEqual(fx.wt.taskCreated.map((c) => c.taskId).toSorted(), ['T1', 'T2']);
+  assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T2', 'T1']);
+});
+
+test('when only limited tasks remain the step waits as limit_wait and a step recheck restarts them', async (t) => {
+  const { fx, id } = await startParallel(t, T1_T2, { before: (fx) => { fx.limitValues.codex = BUSY_CODEX; } });
+  const first = await fx.pauseOf(id, 'limit_wait');
+  assert.equal(first.status, 'awaiting');
+  assert.equal(first.steps.implement.status, 'limit_wait');
+  for (const taskId of ['T1', 'T2']) {
+    assert.equal(first.steps.implement.tasks![taskId].status, 'limit_wait');
+    assert.equal(taskPause(first, taskId).kind, 'limit_wait');
+  }
+  const visit = fx.pause(id).visit;
+
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  const again = await fx.until(id, (r) => r.steps.implement.pause?.kind === 'limit_wait' && r.steps.implement.pause.visit > visit);
+  assert.ok(['T1', 'T2'].every((taskId) => taskPause(again, taskId).visit > visit));
+  assert.equal(fx.agent.calls.filter((c) => roleOf(c) === 'implement').length, 0);
+
+  fx.limitValues.codex = null;
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(Object.values(done.steps.implement.tasks!).map((s) => [s.status, s.pause]), [['merged', undefined], ['merged', undefined]]);
+  assert.deepEqual(fx.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf).toSorted(), ['T1', 'T2']);
+});
+
+test('a task blocked by the limit at start gets no worktree', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], { before: (fx) => { fx.limitValues.codex = BUSY_CODEX; } });
+  const run = await fx.pauseOf(id, 'limit_wait');
+  const task = run.steps.implement.tasks!.T1;
+  assert.equal(task.status, 'limit_wait');
+  assert.equal(task.worktree, undefined);
+  assert.equal(task.branch, undefined);
+  assert.equal(task.stage, undefined);
+  assert.deepEqual(fx.wt.taskCreated, []);
+  assert.equal(fx.agent.calls.filter((c) => roleOf(c) === 'implement').length, 0);
+});
+
+// Every task's implement call hangs until the engine stops, as when the hub goes down mid-step.
+async function stoppedMidStep(t: TestContext, tasks: TaskSpec[], opts: { implement?: Partial<NonNullable<StepNode['implement']>>; script?: Script } = {}) {
+  const { fx, id } = await startParallel(t, tasks, {
+    implement: { maxParallel: 5, ...opts.implement },
+    script: (req, role, index) => opts.script?.(req, role, index) ?? (role === 'implement' ? FakeAgent.untilAborted(req) : undefined),
+  });
+  await fx.until(id, (r) => tasks.every((task) => r.steps.implement.attempts.some((a) => a.lane === task.id)));
+  await fx.engine.stop();
+  return { fx, id };
+}
+
+function restarted(fx: ReturnType<typeof setup>, over: Parameters<ReturnType<typeof setup>['restart']>[0] = {}) {
+  const fx2 = fx.restart(over);
+  fx2.agent.script = () => undefined;
+  return fx2;
+}
+
+test('after a restart each task resumes by its state', async (t) => {
+  const tasks = ['T1', 'T2', 'T3', 'T4', 'T5'].map((taskId, i) => ({ id: taskId, deps: '없음', files: `${'abcde'[i]}.txt` }));
+  const { fx, id } = await stoppedMidStep(t, tasks, { implement: { reviewEach: { ai: 'codex' } } });
+  fx.store.update(id, (r) => {
+    const s = r.steps.implement;
+    const ts = s.tasks!;
+    ts.T2.status = 'reviewing';
+    ts.T2.stage = 'review';
+    ts.T3.status = 'merge_wait';
+    delete ts.T3.stage;
+    r.pauseSeq += 1;
+    ts.T4.status = 'awaiting';
+    delete ts.T4.stage;
+    ts.T4.pause = { kind: 'merge_conflict', files: ['d.txt'], visit: r.pauseSeq };
+    const t5 = s.attempts.find((a) => a.lane === 'T5')!;
+    t5.pendingCommit = 'flow: T5 작업 T5';
+    delete t5.outcome;
+  });
+  const fx2 = restarted(fx);
+  fx2.wt.seedTask(id, 'T1', 'base0');
+  fx2.wt.seedTask(id, 'T2', 'base0', ['s2']);
+  fx2.wt.seedTask(id, 'T3', 'base0', ['s3']);
+  fx2.wt.seedTask(id, 'T4', 'base0', ['s4']);
+  fx2.wt.seedTask(id, 'T5', 'base0');
+  await fx2.engine.recover();
+  const recovering = fx2.get(id);
+  assert.equal(recovering.steps.implement.pause?.kind, 'recovery');
+  const t4Pause = taskPause(recovering, 'T4');
+
+  await fx2.engine.resolve(id, 'implement', 'retry');
+  const waiting = await fx2.until(id, (r) => r.steps.implement.status === 'awaiting');
+  const step = waiting.steps.implement;
+  assert.deepEqual(Object.entries(step.tasks!).map(([taskId, s]) => [taskId, s.status]),
+    [['T1', 'merged'], ['T2', 'merged'], ['T3', 'merged'], ['T4', 'awaiting'], ['T5', 'merged']]);
+  assert.deepEqual(taskPause(waiting, 'T4'), t4Pause);
+  assert.equal(fx2.wt.removedTasks[0], 'T1');
+  assert.deepEqual(fx2.wt.taskCreated.map((c) => c.taskId), ['T1']);
+  assert.deepEqual(fx2.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf), ['T1']);
+  assert.deepEqual(fx2.agent.calls.filter((c) => roleOf(c) === 'review' && !isFinal(c)).map(taskOf).toSorted(), ['T1', 'T2', 'T5']);
+  assert.deepEqual(fx2.wt.merged.map((m) => m.taskId).toSorted(), ['T1', 'T2', 'T3', 'T5']);
+  const t5 = step.attempts.find((a) => a.lane === 'T5' && a.checkpoint.headBefore !== undefined)!;
+  assert.equal(t5.pendingCommit, undefined);
+  assert.equal(t5.outcome, 'completed');
+  assert.equal(t5.checkpoint.commits.length, 1);
+  assert.equal(fx2.wt.merged.find((m) => m.taskId === 'T5')?.tip, t5.checkpoint.commits[0]);
+});
+
+test('a task worktree made but not recorded before a restart is removed and made again', async (t) => {
+  const { fx, id } = await stoppedMidStep(t, T1_T2);
+  fx.store.update(id, (r) => {
+    const t1 = r.steps.implement.tasks!.T1;
+    delete t1.worktree;
+    delete t1.branch;
+    delete t1.headBefore;
+    delete t1.stage;
+  });
+  const fx2 = restarted(fx);
+  fx2.wt.seedTask(id, 'T1', 'base0');
+  await fx2.engine.recover();
+  await fx2.engine.resolve(id, 'implement', 'retry');
+  const done = await fx2.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
+  assert.ok(fx2.wt.removedTasks.indexOf('T1') < fx2.wt.removedTasks.lastIndexOf('T1'));
+  assert.deepEqual(fx2.wt.taskCreated.map((c) => c.taskId).toSorted(), ['T1', 'T2']);
+});
+
+test('an unconfirmed task attempt blocks only that task', async (t) => {
+  const pids: Record<string, number> = { T1: 11, T2: 12 };
+  const { fx, id } = await stoppedMidStep(t, T1_T2, {
+    script: (req, role) => {
+      if (role !== 'implement') return undefined;
+      req.onHandle({ kind: 'process', pid: pids[taskOf(req)], parentPid: 1, creationTime: 'x' });
+      return FakeAgent.untilAborted(req, taskOf(req) === 'T1' ? { terminationConfirmed: false } : {});
+    },
+  });
+  const fx2 = restarted(fx, { confirmEnded: async (h) => (h.kind === 'process' && h.pid === 11 ? 'unknown' : 'ended') });
+  await fx2.engine.recover();
+  const recovering = fx2.get(id);
+  assert.equal(recovering.steps.implement.pause?.kind, 'recovery');
+  assert.equal(recovering.steps.implement.retryBlockedReason, undefined);
+  assert.match(recovering.steps.implement.tasks!.T1.retryBlockedReason ?? '', /확인할 수 없음/);
+  assert.equal(recovering.steps.implement.tasks!.T2.retryBlockedReason, undefined);
+
+  await fx2.engine.resolve(id, 'implement', 'retry');
+  const waiting = await fx2.until(id, (r) => r.steps.implement.status === 'awaiting');
+  const t1 = waiting.steps.implement.tasks!.T1;
+  assert.equal(t1.status, 'failed');
+  assert.ok(t1.pause?.kind === 'failure' && /종료를 확인하지 못함/.test(t1.pause.error));
+  assert.equal(waiting.steps.implement.tasks!.T2.status, 'merged');
+  assert.deepEqual(fx2.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf), ['T2']);
+  await rejectsWith(fx2.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: t1.pause.visit }), 'conflict', /종료/);
+
+  fx2.termination.confirmEnded = async () => 'ended';
+  await fx2.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit: t1.pause.visit });
+  const checked = fx2.get(id);
+  assert.equal(checked.steps.implement.tasks!.T1.retryBlockedReason, undefined);
+  assert.equal(checked.steps.implement.attempts.find((a) => a.lane === 'T1')?.termination, 'confirmed');
+  assert.deepEqual(taskPause(checked, 'T1'), t1.pause);
+
+  fx2.wt.seedTask(id, 'T1', 'base0');
+  await fx2.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: t1.pause.visit });
+  const done = await fx2.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
+});
+
+test('an index.lock left in a task worktree blocks only that task until a recheck finds it gone', async (t) => {
+  const { fx, id } = await stoppedMidStep(t, T1_T2);
+  const fx2 = restarted(fx);
+  fx2.wt.seedTask(id, 'T1', 'base0');
+  const gitDir = path.join(fx2.root, 'gitdir-T1');
+  fs.mkdirSync(gitDir);
+  fs.writeFileSync(path.join(fx2.root, `wt-${id}-T1`, '.git'), `gitdir: ${gitDir}\n`);
+  fs.writeFileSync(path.join(gitDir, 'index.lock'), '');
+  await fx2.engine.recover();
+  const recovering = fx2.get(id);
+  assert.match(recovering.steps.implement.tasks!.T1.retryBlockedReason ?? '', /index\.lock/);
+  assert.equal(recovering.steps.implement.tasks!.T2.retryBlockedReason, undefined);
+  assert.equal(recovering.steps.implement.retryBlockedReason, undefined);
+
+  await fx2.engine.resolve(id, 'implement', 'retry');
+  const waiting = await fx2.until(id, (r) => r.steps.implement.status === 'awaiting');
+  const t1 = waiting.steps.implement.tasks!.T1;
+  assert.ok(t1.status === 'failed' && t1.pause?.kind === 'failure' && /index\.lock/.test(t1.pause.error));
+  assert.equal(waiting.steps.implement.tasks!.T2.status, 'merged');
+  await rejectsWith(fx2.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: t1.pause.visit }), 'conflict', /index\.lock/);
+
+  fs.rmSync(path.join(gitDir, 'index.lock'));
+  await fx2.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit: t1.pause.visit });
+  assert.equal(fx2.get(id).steps.implement.tasks!.T1.retryBlockedReason, undefined);
+  await fx2.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: t1.pause.visit });
+  const done = await fx2.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
+});
+
+test('a merge left by a restart is aborted and an already merged task is recorded', async (t) => {
+  const { fx, id } = await stoppedMidStep(t, T1_T2);
+  fx.store.update(id, (r) => {
+    for (const taskId of ['T1', 'T2']) {
+      const task = r.steps.implement.tasks![taskId];
+      task.status = 'merge_wait';
+      delete task.stage;
+    }
+  });
+  const fx2 = restarted(fx);
+  fx2.wt.leftoverMerge = true;
+  fx2.wt.seedTask(id, 'T1', 'base0', ['s1']);
+  fx2.wt.seedTask(id, 'T2', 'base0', ['s2']);
+  fx2.wt.merged.push({ taskId: 'T1', branch: `flow/${id}-T1`, message: 'Merge T1: 작업 T1', tip: 's1', commit: 'm7' });
+  await fx2.engine.recover();
+  await fx2.engine.resolve(id, 'implement', 'retry');
+  const done = await fx2.until(id, (r) => r.status === 'done');
+  assert.equal(fx2.wt.abortedMerges, 1);
+  const step = done.steps.implement;
+  assert.equal(step.tasks!.T1.status, 'merged');
+  assert.equal(step.tasks!.T1.mergeCommit, 'm7');
+  assert.equal(step.tasks!.T1.worktree, undefined);
+  assert.equal(step.tasks!.T2.status, 'merged');
+  assert.deepEqual(fx2.wt.merged.map((m) => m.taskId), ['T1', 'T2']);
+  assert.ok(fx2.wt.removedTasks.includes('T1'));
+  assert.deepEqual(step.taskEvents!.map((e) => [e.taskId, e.kind, e.detail]), [['T1', 'merged', 'm7'], ['T2', 'merged', 'm1']]);
+  assert.equal(fx2.agent.calls.filter((c) => roleOf(c) === 'implement').length, 0);
 });
 
 test('the sdd preset still implements tasks one by one', async (t) => {

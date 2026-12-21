@@ -494,7 +494,11 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const pending = initial.attempts.find((a) => a.pendingCommit && a.lane === undefined);
   if (pending) {
     if (pending.termination !== 'confirmed') return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
-    if (!ctx.progress((s) => { s.currentAttemptIds = [pending.id]; })) return STALE;
+    if (!ctx.progress((s) => {
+      // Lane-less only: the task lanes' calls and their pending commits are parallel recovery's (runParallel).
+      const lanes = (s.currentAttemptIds ?? []).filter((id) => s.attempts.find((a) => a.id === id)?.lane !== undefined);
+      s.currentAttemptIds = [...lanes, pending.id];
+    })) return STALE;
     const committed = await commitAttempt(ctx, pending.id, pending.pendingCommit!);
     if (committed) return committed;
   }

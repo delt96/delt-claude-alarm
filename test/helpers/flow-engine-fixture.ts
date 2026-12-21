@@ -130,6 +130,15 @@ export class FakeWorktree {
 
   constructor(private readonly root: string) {}
 
+  // A task worktree left on disk by an earlier engine, as this fake would know it had it made the worktree itself.
+  seedTask(runId: string, taskId: string, from: string, commits: string[] = []): void {
+    const { worktree } = this.location(runId, taskId);
+    fs.mkdirSync(worktree, { recursive: true });
+    this.taskHeads.set(worktree, commits.at(-1) ?? from);
+    this.taskCommits.set(worktree, commits.map((hash) => ({ hash, subject: `flow: ${taskId}` })));
+    this.taskAt.set(worktree, taskId);
+  }
+
   location(runId: string, taskId: string): { worktree: string; branch: string } {
     return { worktree: path.join(this.root, `wt-${runId}-${taskId}`), branch: `flow/${runId}-${taskId}` };
   }

@@ -10,6 +10,7 @@ import type { FlowCatalog } from './catalog.js';
 import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
 import { checkLimit, type LimitReader } from './limits.js';
+import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import type { FlowPolicy } from './policy.js';
 import type { RunStore } from './run-store.js';
@@ -630,7 +631,7 @@ export class FlowEngine extends EventEmitter {
     const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
     if (!step) throw bad(`단계가 없음: ${nodeId}`);
     if (opts?.taskId !== undefined || opts?.visit !== undefined) {
-      this.resolveTask(runId, run, nodeId, action, opts);
+      await this.resolveTask(runId, run, nodeId, action, opts);
       return;
     }
     const pause = step.pause;
@@ -721,7 +722,7 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, opts: ResolveOptions): void {
+  private async resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, opts: ResolveOptions): Promise<void> {
     const { taskId } = opts;
     if (taskId === undefined) throw bad('visit은 taskId와 함께만 보냄');
     if (!isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
@@ -733,12 +734,17 @@ export class FlowEngine extends EventEmitter {
       return;
     }
     if (action === 'recheck') {
+      if (pause.kind === 'failure') {
+        if (!taskRetryBlock(run.steps[nodeId], taskId)) throw bad('다시 확인할 것이 없음');
+        await this.inspect(runId, { nodeId, taskId });
+        return;
+      }
       if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
       this.changeTask(runId, nodeId, taskId, null, (_s, t) => { t.status = 'queued'; });
       return;
     }
     if (pause.kind !== 'failure') throw bad('실패 정지에서만 다시 시도할 수 있음');
-    const blocked = this.taskRetryBlock(run.steps[nodeId], taskId);
+    const blocked = taskRetryBlock(run.steps[nodeId], taskId);
     if (blocked) throw conflict(blocked);
     const problems = this.problemsFrom(run, nodeId);
     if (problems.length > 0) {
@@ -762,13 +768,6 @@ export class FlowEngine extends EventEmitter {
     if (!pause) throw conflict('이 작업에는 기다리는 결정이 없음');
     if (pause.visit !== visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
     return pause;
-  }
-
-  private taskRetryBlock(step: StepState, taskId: string): string | null {
-    const open = step.attempts.filter((a) => a.lane === taskId && (isOpen(a) || a.termination === 'abandoned')).map((a) => `시도 ${a.no}`);
-    const reason = step.tasks?.[taskId]?.retryBlockedReason;
-    if (open.length > 0) return `작업 ${taskId}의 이전 AI 호출 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
-    return reason ?? null;
   }
 
   // A task decision leaves a running step running; a step that had nothing left to run (awaiting, limit_wait) runs again.
@@ -841,8 +840,10 @@ export class FlowEngine extends EventEmitter {
     return true;
   }
 
+  // A task's calls (lane set) hold back only that task: see taskRetryBlock.
   private retryBlock(run: FlowRun, nodeId: string): string | null {
-    const open = Object.values(run.steps).flatMap((s) => s.attempts.filter((a) => isOpen(a) || a.termination === 'abandoned').map((a) => `${s.nodeId} 시도 ${a.no}`));
+    const open = Object.values(run.steps).flatMap((s) => s.attempts
+      .filter((a) => a.lane === undefined && (isOpen(a) || a.termination === 'abandoned')).map((a) => `${s.nodeId} 시도 ${a.no}`));
     const reason = run.steps[nodeId]?.retryBlockedReason;
     if (open.length > 0) return `이전 AI 호출의 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
     return reason ?? null;
@@ -1243,7 +1244,10 @@ export class FlowEngine extends EventEmitter {
       if (a.termination === 'running') a.termination = result.terminationConfirmed ? 'confirmed' : 'unconfirmed';
       if (result.denied.length > 0) a.denied = result.denied;
       if (after) a.limitAfter = after;
-      if (!result.terminationConfirmed) s.retryBlockedReason = `시도 ${a.no}의 AI 호출 종료를 확인하지 못함`;
+      if (!result.terminationConfirmed) {
+        const task = call.lane === undefined ? undefined : s.tasks?.[call.lane];
+        (task ?? s).retryBlockedReason = `시도 ${a.no}의 AI 호출 종료를 확인하지 못함`;
+      }
       current = liveAttempt(r, attemptId);
       if (!current) {
         a.outcome = 'stale';
@@ -1280,7 +1284,8 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private async inspect(runId: string): Promise<void> {
+  // focus: a task whose block is being rechecked on its own, so its worktree is looked at even outside a recovery.
+  private async inspect(runId: string, focus?: { nodeId: string; taskId: string }): Promise<void> {
     const run = this.mustGet(runId);
     const live = this.active.get(runId);
     const verdicts = new Map<string, { termination: 'confirmed' | 'unconfirmed'; reason?: string }>();
@@ -1293,27 +1298,53 @@ export class FlowEngine extends EventEmitter {
     const recoveryStep = run.finishedAt === undefined ? Object.values(run.steps).find((s) => s.pause?.kind === 'recovery') : undefined;
     let lock: string | null = null;
     let notes: string[] = [];
-    if (run.worktree && (recoveryStep || attemptsOf(run).some((a) => a.pendingCommit))) {
+    if (run.worktree && (recoveryStep || attemptsOf(run).some((a) => a.pendingCommit && a.lane === undefined))) {
       lock = indexLockOf(run.worktree);
       if (recoveryStep) notes = await this.worktreeNotes(run);
+    }
+    // A task running in the live context can hold its index.lock for a moment, so only stopped tasks are looked at.
+    const stopped = (t: TaskState) => t.status === 'failed' || (!live && (t.status === 'running' || t.status === 'reviewing'));
+    const taskLocks = new Map<string, string | null>();
+    for (const s of Object.values(run.steps)) {
+      for (const [taskId, t] of Object.entries(s.tasks ?? {})) {
+        if (t.worktree !== undefined && stopped(t)) taskLocks.set(`${s.nodeId}/${taskId}`, indexLockOf(t.worktree));
+      }
     }
     this.write(runId, (r) => {
       for (const s of Object.values(r.steps)) {
         const reasons: string[] = [];
         let checked = false;
+        const laneReasons = new Map<string, string[]>();
         for (const a of s.attempts) {
           const v = verdicts.get(a.id);
           if (!v) continue;
-          checked = true;
           if (isOpen(a)) a.termination = v.termination;
-          if (v.reason) reasons.push(`시도 ${a.no}: ${v.reason}`);
+          if (a.lane === undefined) {
+            checked = true;
+            if (v.reason) reasons.push(`시도 ${a.no}: ${v.reason}`);
+          } else {
+            const lane = laneReasons.get(a.lane) ?? [];
+            if (v.reason) lane.push(`시도 ${a.no}: ${v.reason}`);
+            laneReasons.set(a.lane, lane);
+          }
         }
         const recovering = s.nodeId === recoveryStep?.nodeId && s.pause?.kind === 'recovery';
-        const pendingCommit = s.attempts.some((a) => a.pendingCommit);
+        const pendingCommit = s.attempts.some((a) => a.pendingCommit && a.lane === undefined);
         if ((recovering || pendingCommit) && lock) reasons.push(`worktree에 index.lock이 남아 있음: ${lock}`);
         if (recovering && s.pause?.kind === 'recovery') s.pause.reason = [firstLine(s.pause.reason), ...notes].join('\n');
         if (reasons.length > 0) s.retryBlockedReason = reasons.join('\n');
         else if (checked || recovering || pendingCommit) delete s.retryBlockedReason;
+        for (const [taskId, t] of Object.entries(s.tasks ?? {})) {
+          const key = `${s.nodeId}/${taskId}`;
+          const focused = focus?.nodeId === s.nodeId && focus.taskId === taskId;
+          const lanePending = s.attempts.some((a) => a.lane === taskId && a.pendingCommit);
+          if (!recovering && !focused && !lanePending && !laneReasons.has(taskId)) continue;
+          const taskReasons = [...(laneReasons.get(taskId) ?? [])];
+          const taskLock = taskLocks.get(key);
+          if (taskLock) taskReasons.push(`작업 worktree에 index.lock이 남아 있음: ${taskLock}`);
+          if (taskReasons.length > 0) t.retryBlockedReason = taskReasons.join('\n');
+          else if (laneReasons.has(taskId) || taskLocks.has(key)) delete t.retryBlockedReason;
+        }
       }
     });
   }

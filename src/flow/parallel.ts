@@ -4,9 +4,19 @@ import {
   BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, join, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
-import type { PlanTask, StepState, TaskPause, TaskState } from './types.js';
+import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
 
 type TaskPauseBody = DistributiveOmit<TaskPause, 'visit'>;
+
+const unended = (a: Attempt) => a.termination === 'running' || a.termination === 'unconfirmed' || a.termination === 'abandoned';
+
+// A task's own unconfirmed calls and recorded reason hold back that task only, never the step or the other tasks.
+export function taskRetryBlock(step: StepState, taskId: string): string | null {
+  const open = step.attempts.filter((a) => a.lane === taskId && unended(a)).map((a) => `시도 ${a.no}`);
+  const reason = step.tasks?.[taskId]?.retryBlockedReason;
+  if (open.length > 0) return `작업 ${taskId}의 이전 AI 호출 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
+  return reason ?? null;
+}
 
 function taskStates(ctx: StepContext): Record<string, TaskState> {
   return ctx.run().steps[ctx.node.id].tasks ?? {};
@@ -212,6 +222,87 @@ async function mergeOne(ctx: StepContext, task: PlanTask): Promise<StepOutcome |
   return null;
 }
 
+async function recoverActive(ctx: StepContext, task: PlanTask): Promise<StepOutcome | null> {
+  const step = ctx.run().steps[ctx.node.id];
+  const state = step.tasks![task.id];
+  const failed = (error: string) => (pauseTask(ctx, task.id, 'failed', { kind: 'failure', error }) ? null : STALE);
+  const blocked = taskRetryBlock(step, task.id);
+  if (blocked) return failed(blocked);
+  const pending = step.attempts.find((a) => a.lane === task.id && a.pendingCommit !== undefined);
+  if (pending && state.worktree !== undefined) {
+    if (!ctx.progress((s) => {
+      s.currentAttemptIds = [...(s.currentAttemptIds ?? []).filter((id) => id !== pending.id), pending.id];
+    })) return STALE;
+    const committed = await commitAttempt(ctx, pending.id, pending.pendingCommit!, { worktree: state.worktree, lane: task.id });
+    if (committed) return committed.type === 'fail' ? failed(committed.error) : STALE;
+    return ctx.progress((s) => {
+      const t = s.tasks![task.id];
+      t.status = 'queued';
+      t.stage = 'review';
+      s.currentAttemptIds = (s.currentAttemptIds ?? []).filter((id) => id !== pending.id);
+    }) ? null : STALE;
+  }
+  // keepOldBranch still has to move the old branch away (again, if a death cut it short), so its worktree stays.
+  const keepPending = state.rework !== undefined && state.rework.keptBranch === undefined && state.worktree !== undefined;
+  if (state.status === 'reviewing' || keepPending) {
+    return ctx.progress((s) => {
+      const t = s.tasks![task.id];
+      t.status = 'queued';
+      if (state.status === 'reviewing') t.stage = 'review';
+    }) ? null : STALE;
+  }
+  // Removed by location, not by the recorded path: a death between making the worktree and recording it leaves one unrecorded.
+  try {
+    await ctx.wt.removeTaskWorktree(ctx.repoPath, ctx.runId, task.id);
+  } catch (err) {
+    return failed(`작업 ${task.id}의 남은 worktree를 지우지 못함: ${messageOf(err)}`);
+  }
+  return ctx.progress((s) => {
+    const t = s.tasks![task.id];
+    t.status = 'queued';
+    delete t.worktree;
+    delete t.branch;
+    delete t.headBefore;
+    delete t.stage;
+    for (const a of s.attempts) if (a.lane === task.id) delete a.pendingCommit;
+  }) ? null : STALE;
+}
+
+async function recoverMerge(ctx: StepContext, task: PlanTask): Promise<StepOutcome | null> {
+  const state = taskStates(ctx)[task.id];
+  if (state.worktree === undefined || state.headBefore === undefined) return null;
+  let commit: string | null;
+  try {
+    const tip = await ctx.wt.headOf(state.worktree);
+    if (!(await ctx.wt.isAncestor(ctx.worktree, tip, 'HEAD'))) return null;
+    commit = await ctx.wt.mergeCommitOf(ctx.worktree, tip, state.headBefore);
+  } catch (err) {
+    // Merging again without knowing could record an "already up to date" HEAD as this task's merge commit.
+    return pauseTask(ctx, task.id, 'failed', { kind: 'failure', error: `작업 ${task.id}이 이미 합쳐졌는지 확인하지 못함: ${messageOf(err)}` }) ? null : STALE;
+  }
+  if (!ctx.progress((s) => recordMerged(s, task.id, ctx.now(), commit))) return STALE;
+  await removeTaskWorktree(ctx, task.id);
+  return null;
+}
+
+// Runs on re-entry before any task starts. No task of this step runs then, so each one is put back by its recorded state.
+async function recoverTasks(ctx: StepContext, tasks: PlanTask[]): Promise<StepOutcome | null> {
+  if (!ctx.alive()) return STALE;
+  try {
+    await ctx.wt.abortLeftoverMerge(ctx.worktree);
+  } catch (err) {
+    return fail(`실행 worktree에 남은 합치기를 되돌리지 못함: ${messageOf(err)}`);
+  }
+  for (const task of tasks) {
+    if (!ctx.alive()) return STALE;
+    const status = taskStates(ctx)[task.id].status;
+    const out = status === 'running' || status === 'reviewing' ? await recoverActive(ctx, task)
+      : status === 'merge_wait' ? await recoverMerge(ctx, task) : null;
+    if (out) return out;
+  }
+  return null;
+}
+
 // Runs the plan's tasks in their own worktrees, at most maxParallel at once, and merges each finished task
 // into the run worktree one at a time. null: every task is merged.
 export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: string): Promise<StepOutcome | null> {
@@ -219,14 +310,14 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
   const retries = ctx.node.onFail?.mode === 'retry' ? ctx.node.onFail.times : 0;
   const byId = new Map(tasks.map((task) => [task.id, task]));
 
-  // No task of this step runs when the step is entered, so one left running or reviewing starts over from its stage.
   if (!ctx.progress((s) => {
     const all = (s.tasks ??= {});
-    for (const task of tasks) {
-      const t = (all[task.id] ??= { status: 'queued', failures: 0, conflictRounds: 0, keptBranches: [] });
-      if (t.status === 'running' || t.status === 'reviewing') t.status = 'queued';
-    }
+    for (const task of tasks) all[task.id] ??= { status: 'queued', failures: 0, conflictRounds: 0, keptBranches: [] };
   })) return STALE;
+  if (!ctx.fresh) {
+    const recovered = await recoverTasks(ctx, tasks);
+    if (recovered) return recovered;
+  }
 
   const running = new Map<string, Promise<void>>();
   const queue: string[] = [];
