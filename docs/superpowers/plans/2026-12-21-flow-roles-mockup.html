@@ -1,0 +1,194 @@
+<style>
+.mk{font:13px/1.45 system-ui,'Segoe UI',sans-serif;color:#ddd}
+.mk h2{font-size:15px;margin:22px 0 6px;color:#fff}
+.mk h3{font-size:13px;margin:10px 0 4px;color:#ccc}
+.scr{background:#1b1d22;border:1px solid #3a3d45;border-radius:8px;padding:10px;margin-bottom:8px}
+.row{display:flex;gap:10px}
+.col{flex:1;min-width:0}
+.pn{background:#23262d;border:1px solid #3a3d45;border-radius:6px;padding:8px}
+.new{outline:2px dashed #e0a030;outline-offset:2px;position:relative;margin:12px 0 8px;padding:6px}
+.chg{outline:2px dashed #4aa3ff;outline-offset:2px;position:relative;margin:12px 0 8px;padding:6px}
+.no{position:absolute;top:-11px;left:-11px;background:#e0a030;color:#111;border-radius:50%;width:20px;height:20px;font-weight:700;text-align:center;line-height:20px;font-size:12px}
+.chg>.no{background:#4aa3ff}
+.node{display:inline-block;width:150px;border:1px solid #555;border-left:4px solid #2f80ed;border-radius:6px;padding:6px 8px;margin:4px;background:#2a2d34;font-size:12px;vertical-align:top}
+.node.ylw{border-left-color:#e0a030}.node.grn{border-left-color:#27ae60}.node.gry{border-left-color:#777}
+.dim{color:#999;font-size:11px}
+.btn{display:inline-block;border:1px solid #666;border-radius:5px;padding:1px 8px;margin:2px;font-size:12px}
+table.t{border-collapse:collapse;width:100%;font-size:12px}
+table.t td,table.t th{border-bottom:1px solid #3a3d45;padding:3px 6px;text-align:left;vertical-align:top}
+.b{display:inline-block;border-radius:9px;padding:0 7px;font-size:11px;border:1px solid #666}
+.b.run{border-color:#2f80ed;color:#6aa8ff}.b.ok{border-color:#27ae60;color:#5fd38d}.b.w{border-color:#e0a030;color:#e0a030}.b.q{color:#aaa}
+.chip{display:inline-block;border:1px solid #555;border-radius:12px;padding:1px 8px;margin:1px;font-size:12px;background:#2a2d34}
+.chip.c{border-color:#d97757}.chip.x{border-color:#10a37f}.chip.g{border-color:#4285f4}
+.arrow{color:#777;margin:0 2px}
+.legend span{margin-right:14px}
+ol.notes{margin:4px 0 0 18px;padding:0}
+ol.notes li{margin:3px 0}
+select,.inp{background:#2a2d34;border:1px solid #555;border-radius:4px;color:#ddd;padding:1px 6px;font-size:12px}
+.bundle{display:inline-block;font-size:11px;border-radius:4px;padding:0 6px;margin-left:6px;background:#3a3d45;color:#ccc}
+.tabs span{display:inline-block;padding:2px 10px;border:1px solid #555;border-bottom:none;border-radius:5px 5px 0 0;margin-right:2px;font-size:12px}
+.tabs span.on{background:#2f80ed33;border-color:#2f80ed}
+</style>
+<div class="mk">
+<p class="legend"><span><b style="color:#e0a030">주황 점선</b> = 새로 생김</span><span><b style="color:#4aa3ff">파란 점선</b> = 바뀜</span><span>나머지는 지금 화면 그대로</span><span>칩 테두리: <span class="chip c">Claude</span><span class="chip x">Codex</span><span class="chip g">Gemini</span></span></p>
+
+<h2>A. 흐름 편집 — 아무 노드도 고르지 않은 상태 (흐름 설정)<span class="bundle">묶음 1·2·3</span></h2>
+<div class="scr"><div class="row">
+ <div class="col" style="flex:2">
+  <div class="chg" style="margin-top:14px"><span class="no">1</span>
+   <span class="dim">노드 팔레트</span><br>
+   <span class="btn">대화</span><span class="btn">작성</span><span class="btn">구현</span><span class="btn">리뷰</span><span class="btn">사람 확인</span><span class="btn">보고</span>
+   <span class="btn" style="border-color:#e0a030">검토</span><span class="btn" style="border-color:#e0a030">명령</span><span class="btn" style="border-color:#e0a030">도구 작업</span>
+  </div>
+  <span class="node">1-1 설계 계획<br><span class="dim">대화 · Neon xhigh</span></span>
+  <span class="node">1-2 설계 검토<br><span class="dim">검토 · Astra high</span></span>
+  <span class="node">1-3 설계 확정<br><span class="dim">대화 · Neon high</span></span>
+  <span class="node">2-1 구현 계획<br><span class="dim">작성 · Opus xhigh</span></span>
+  <span class="node">2-2 계획 검토<br><span class="dim">검토 · Sol xhigh</span></span>
+  <span class="node">3 구현<br><span class="dim">동시에 · 등급 3 · 리뷰 2명</span></span>
+  <span class="node">3-7 최종 검토<br><span class="dim">검토 · 4명 동시</span></span>
+  <span class="node">4-1 병합·푸시<br><span class="dim">명령 · 앞에 사람 확인</span></span>
+  <span class="node">5-2 화면 시험<br><span class="dim">도구 작업 · tester-mcp</span></span>
+ </div>
+ <div class="col pn">
+  <div class="dim">흐름 설정</div>
+  <div>이름 <input class="inp" value="내 SDD 흐름" style="width:140px"></div>
+  <div class="new"><span class="no">2</span>
+   <b>지휘자</b> <span class="dim">— 판단할 자리마다 부르는 AI. 실행 내내 같은 대화</span><br>
+   <span class="chip g">Neon medium</span><span class="arrow">→</span><span class="chip c">Opus medium</span> <span class="btn">+ 모델</span><br>
+   <span class="dim">맡는 일: 작업 브리프 보강 · 리뷰 지적 판정 · 실패·소진 때 다음 수 · 합치기 충돌 · 구현 AI의 질문</span><br>
+   <label>☑ 결정하고 바로 진행</label> <span class="dim">(확신 없을 때만 사람에게)</span>
+  </div>
+ </div>
+</div></div>
+<ol class="notes">
+ <li>팔레트에 노드 종류 셋이 늘어납니다. <b>검토</b>(묶음 2) = 앞 단계 산출물을 여러 검토자가 보고 지휘자가 판정해 되돌림. <b>명령</b>·<b>도구 작업</b>(묶음 3) = 허용 명령 실행 / 볼트·ego-browser·스킬을 켠 Claude.</li>
+ <li>흐름마다 지휘자 하나. 담당 칸은 어디서나 같은 "모델 목록" 모양: 맨 앞이 주 모델, 뒤는 한도 초과 때 대체.</li>
+</ol>
+
+<h2>B. 흐름 편집 — 구현 노드를 고른 상태<span class="bundle">묶음 1</span></h2>
+<div class="scr"><div class="row">
+ <div class="col pn" style="flex:1">
+  <div class="dim">선택한 단계 — 구현</div>
+  <div class="chg"><span class="no">3</span>
+   방식 <select><option>동시에 (flow)</option><option>하나씩 (sdd)</option><option>반복 (loop)</option></select>
+   최대 동시 수 <input class="inp" value="3" style="width:34px">
+  </div>
+  <div class="tabs"><span class="on">등급과 구현 담당</span><span>리뷰·수정</span><span>도움</span></div>
+  <div class="new" style="margin-top:0"><span class="no">4</span>
+   <h3>등급 규칙 <span class="dim">— 위에서부터 처음 맞는 줄</span></h3>
+   <table class="t">
+    <tr><th>등급</th><th>조건</th><th></th></tr>
+    <tr><td>상</td><td>파일 <select><option>≥</option></select> <input class="inp" value="3" style="width:28px"> <b>또는</b> 의존 ≥ <input class="inp" value="2" style="width:28px"> <b>또는</b> 표시 <input class="inp" value="종류: 화면" style="width:80px"></td><td class="dim">↑↓ ✕</td></tr>
+    <tr><td>하</td><td>파일 = 1 <b>그리고</b> 의존 = 0</td><td class="dim">↑↓ ✕</td></tr>
+    <tr><td>중</td><td class="dim">나머지 전부</td><td></td></tr>
+   </table>
+   <span class="btn">+ 규칙</span> <span class="dim">계획의 '파일:'·'의존:' 줄 수와, 계획 작성 AI가 적는 표시 줄로 판정</span>
+  </div>
+  <div class="new"><span class="no">5</span>
+   <h3>등급별 구현 담당</h3>
+   상 <span class="chip c">Opus high</span><span class="arrow">→</span><span class="chip x">Sol high</span><span class="arrow">→</span><span class="chip g">Neon high</span> <span class="btn">+</span><br>
+   중 <span class="chip c">Sonnet high</span><span class="arrow">→</span><span class="chip c">Opus medium</span><span class="arrow">→</span><span class="chip x">Sol medium</span><span class="arrow">→</span><span class="chip g">Helium high</span> <span class="btn">+</span><br>
+   하 <span class="chip c">Haiku</span><span class="arrow">→</span><span class="chip x">Terra</span><span class="arrow">→</span><span class="chip g">Helium</span> <span class="btn">+</span><br>
+   <span class="dim">칩은 끌어서 순서 바꿈. 고를 수 있는 모델은 허브 설정의 허용 조합 전체. Gemini 칩은 "구현 전체 권한"이 켜져 있을 때만 쓸 수 있음</span>
+  </div>
+ </div>
+ <div class="col pn" style="flex:1">
+  <div class="dim">같은 노드 — "리뷰·수정" 탭</div>
+  <div class="new"><span class="no">6</span>
+   <h3>작업 리뷰</h3>
+   검토자 <span class="chip c">Opus high</span> <span class="dim">와 동시에</span> <span class="chip x">Sol high</span> <span class="btn">+ 검토자</span><br>
+   <span class="dim">검토자가 둘 이상이면 지적은 지휘자가 모아 판정</span>
+   <h3>수정 <span class="dim">— 회차별</span></h3>
+   1~3회 <select><option>구현 담당이 같은 대화로</option></select><br>
+   4~5회 <span class="chip c">Haiku</span><span class="arrow">→</span><span class="chip x">Terra</span> <span class="dim">(새 대화)</span><br>
+   <h3>재검토</h3>
+   <span class="chip c">Opus medium</span><span class="arrow">→</span><span class="chip c">Sonnet high</span><br>
+   5회 뒤에도 남으면 → <b>지휘자 판정</b>
+  </div>
+  <div class="dim">같은 노드 — "도움" 탭</div>
+  <div class="new"><span class="no">7</span>
+   <h3>미리 정한 도움 <span class="dim">(A)</span></h3>
+   표시 <input class="inp" value="종류: 화면" style="width:80px"> 이면 구현 전에 <span class="chip x">Astra high</span> 가 <input class="inp" value="디자인 안을 쓴다" style="width:110px"><br>
+   <h3>구현 AI가 부를 수 있는 모델 <span class="dim">(B · claude-alarm flow ask)</span></h3>
+   <span class="chip x">Astra high</span> <span class="dim">디자인</span> &nbsp; <span class="chip g">Neon high</span> <span class="dim">조사</span> <span class="btn">+</span> &nbsp; 작업당 최대 <input class="inp" value="3" style="width:28px">회
+  </div>
+ </div>
+</div></div>
+<ol class="notes" start="3">
+ <li>방식에 <b>반복 (loop)</b>이 늘어납니다. loop를 고르면 아래 C처럼 탭 내용이 바뀝니다.</li>
+ <li>등급 규칙. 숫자는 허브가 세고, 표시 줄은 계획 작성 AI가 사용자 규칙을 보고 적습니다. 마지막 줄은 늘 "나머지".</li>
+ <li>등급별 모델 목록. 보통은 맨 앞 하나로 돌고, 한도 초과 때 다음으로.</li>
+ <li>작업 리뷰(여러 명 동시 가능) · 회차별 수정 담당 · 재검토 담당. 지금 CLI의 수정 반복(1~3 같은 대화, 4~5 새 대화, 그 뒤 판정)과 같은 구조.</li>
+ <li>다른 모델 부르기 두 가지. A = 조건에 맞으면 허브가 먼저 부름, B = 구현 AI가 작업 중 명령으로 부름(허브가 기록·한도 검사).</li>
+</ol>
+
+<h2>C. 구현 노드 — 방식을 "반복 (loop)"으로 바꾼 상태<span class="bundle">묶음 1</span></h2>
+<div class="scr"><div class="pn" style="max-width:560px">
+ <div class="new"><span class="no">8</span>
+  <b>성공 목표</b> <select><option>앞 단계 산출물의 '성공 목표' 절</option><option>직접 입력</option></select><br>
+  <b>구현 담당</b> <span class="chip c">Opus high</span><span class="arrow">→</span><span class="chip x">Sol high</span> <span class="dim">(바퀴마다 새 대화)</span><br>
+  <b>성공 확인</b> ☑ 확인 명령 <input class="inp" value="npm test" style="width:90px"> &nbsp; ☑ 판정 AI <span class="chip x">Sol high</span><br>
+  <b>최대 바퀴</b> <input class="inp" value="5" style="width:28px"> <span class="dim">넘으면 지휘자가 더 돌릴지·다른 모델로 돌릴지·사람에게 넘길지 판단</span>
+ </div>
+</div></div>
+<ol class="notes" start="8"><li>loop는 실행 전체 목표 하나로 통째로 반복(작업 쪼개기 없음, 계획 단계 없어도 됨). 바퀴 사이의 이월은 커밋·진행 기록 파일·판정 AI의 "남은 것".</li></ol>
+
+<h2>D. 실행 화면 — 구현 단계가 도는 중<span class="bundle">묶음 1</span></h2>
+<div class="scr"><div class="row">
+ <div class="col" style="flex:1.2">
+  <span class="node grn">2-2 계획 검토<br><span class="dim">완료</span></span>
+  <span class="node ylw">3 구현<br><span class="dim">진행 · 작업 2 진행</span></span>
+  <span class="node gry">3-7 최종 검토<br><span class="dim">대기</span></span>
+ </div>
+ <div class="col pn" style="flex:2">
+  <div class="dim">선택한 단계 — 3 구현</div>
+  <div class="chg"><span class="no">9</span>
+  <table class="t">
+   <tr><th>작업</th><th>제목</th><th>등급</th><th>담당</th><th>상태</th><th>AI 호출</th></tr>
+   <tr><td>T1</td><td>카드 타입</td><td>하</td><td><span class="chip c">Haiku</span></td><td><span class="b ok">합침</span></td><td>3</td></tr>
+   <tr><td>T2</td><td>FlowManager 추적</td><td>상</td><td><span class="chip x">Sol high</span> <span class="dim">Opus high 한도 초과로 넘김</span></td><td><span class="b run">수정 2회차</span></td><td>4</td></tr>
+   <tr><td>T5</td><td>대시보드 카드</td><td>중</td><td><span class="chip c">Sonnet high</span> <span class="dim">+ Astra 디자인(A)</span></td><td><span class="b run">구현 중</span></td><td>2</td></tr>
+   <tr><td>T4</td><td>허브 연결</td><td>상</td><td class="dim">–</td><td><span class="b q">대기 (T2)</span></td><td>–</td></tr>
+  </table></div>
+  <div class="new"><span class="no">10</span>
+   <div class="dim">지휘자 판단</div>
+   오후 3:12 <b>T2 리뷰 지적 5건</b> (Opus 3 · Sol 2, 겹침 1): 고침 3 · 둠 1(범위 밖) · 사람에게 0 — <span class="dim">이유 펼치기</span><br>
+   오후 3:20 <b>T1 수정 5회 뒤 남은 1건</b>: 둠 — 테스트로 재현 안 됨 <span class="dim">이유 펼치기</span><br>
+   오후 3:25 <b>T5 구현 AI 질문</b> "카드 색을 기존 변수로?" → 지휘자가 답함 <span class="dim">펼치기</span>
+  </div>
+ </div>
+</div></div>
+<ol class="notes" start="9">
+ <li>작업 표에 <b>등급</b>·<b>담당</b> 칸이 늘어납니다. 담당에는 실제로 돈 모델과, 한도로 넘겼거나 도움 모델이 붙은 사실을 적습니다.</li>
+ <li>지휘자 판단 목록(새 칸). 결정마다 한 줄, 펼치면 이유와 지적 원문. 아래 기록 줄에도 같은 줄이 섞여 나옵니다.</li>
+</ol>
+
+<h2>E. 새 노드 종류의 설정 패널<span class="bundle">묶음 2·3</span></h2>
+<div class="scr"><div class="row">
+ <div class="col pn"><div class="dim">선택한 단계 — 검토 (묶음 2)</div>
+  <div class="new"><span class="no">11</span>
+   검토자 <span class="chip x">Astra high</span> <span class="btn">+ 검토자</span> <span class="dim">(여럿이면 동시에)</span><br>
+   볼 것 <select><option>직전 산출물 (설계 v1)</option></select><br>
+   반려 시 되돌릴 단계 <select><option>1-1 설계 계획</option></select><br>
+   되돌림 최대 <input class="inp" value="2" style="width:28px">회 <span class="dim">— 판정은 지휘자</span>
+  </div></div>
+ <div class="col pn"><div class="dim">선택한 단계 — 명령 (묶음 3)</div>
+  <div class="new"><span class="no">12</span>
+   명령 <select><option>실행 브랜치를 main에 병합 + push</option><option>deploy-hub submit &lt;서비스&gt;</option></select><br>
+   <span class="dim">허브 설정에 허용한 명령만 고를 수 있음</span><br>
+   <span style="color:#e0a030">⚠ 바로 앞에 사람 확인이 있어야 저장됨</span>
+  </div></div>
+ <div class="col pn"><div class="dim">선택한 단계 — 도구 작업 (묶음 3)</div>
+  <div class="new"><span class="no">13</span>
+   담당 <span class="chip c">Opus medium</span><span class="arrow">→</span><span class="chip c">Sonnet high</span> <span class="dim">(Claude만)</span><br>
+   켤 도구 ☑ 볼트(로컬) ☑ ego-browser ☑ tester-mcp ☐ docmcp ☐ deploy-hub<br>
+   지시문 <input class="inp" value="테스트 문서대로 tester-mcp 시나리오를 쓰고 돌려 PASS/FAIL 보고" style="width:95%">
+  </div></div>
+</div></div>
+<ol class="notes" start="11">
+ <li>검토 노드: 대화·작성 뒤에도 놓을 수 있음. 여러 검토자의 지적을 지휘자가 모아 판정하고, 고칠 것이 있으면 정한 단계로 되돌림.</li>
+ <li>명령 노드: 허용 목록의 명령만. 되돌릴 수 없는 일이라 앞에 사람 확인이 없으면 저장 거부. 배포 실행(deploy-hub deploy)은 목록에 없음.</li>
+ <li>도구 작업 노드: 허브가 사용자 설정·MCP·스킬을 켠 Claude를 띄움. 켤 도구만 고름(로컬 볼트 MCP는 허브가 설정을 넘김).</li>
+</ol>
+</div>
