@@ -625,6 +625,7 @@ test('per-task review exhaustion: proceed merges, extra_rework fixes once more',
   const fixes = fx.agent.calls.filter((c) => roleOf(c) === 'fix');
   assert.equal(fixes.length, 1);
   assert.equal(fixes[0].cwd, path.join(fx.root, `wt-${id}-T2`));
+  assert.deepEqual(done.steps.implement.attempts.filter((a) => a.lane === 'T2').map((a) => a.role), ['implement', 'review', 'fix', 'review']);
   assert.match(fixes[0].brief, /고칠 것/);
   assert.equal(reviews.T2, 2);
   assert.deepEqual(done.steps.implement.taskRework.T2, { count: 1, extra: 1 });

@@ -593,7 +593,7 @@ export class FlowEngine extends EventEmitter {
       }
       case 'release': {
         if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
-        if (!attemptsOf(run).some(isOpen)) throw bad('종료 미확인 시도가 없어 해제할 것이 없음');
+        if (!attemptsOf(run).some(isOpen)) throw bad('종료 미확인 AI 호출이 없어 해제할 것이 없음');
         this.write(runId, (r) => {
           consume(r);
           for (const a of attemptsOf(r)) if (isOpen(a)) a.termination = 'abandoned';
@@ -617,7 +617,7 @@ export class FlowEngine extends EventEmitter {
     if (d.action !== 'release') throw conflict('이미 끝난 실행');
     if (!run.steps[d.nodeId]) throw bad(`단계가 없음: ${d.nodeId}`);
     if (d.visit !== run.pauseSeq) throw conflict('실행이 바뀌었음(오래된 화면)');
-    if (!attemptsOf(run).some(isOpen)) throw bad('종료 미확인 시도가 없어 해제할 것이 없음');
+    if (!attemptsOf(run).some(isOpen)) throw bad('종료 미확인 AI 호출이 없어 해제할 것이 없음');
     this.write(runId, (r) => {
       for (const a of attemptsOf(r)) if (isOpen(a)) a.termination = 'abandoned';
       r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
@@ -843,7 +843,7 @@ export class FlowEngine extends EventEmitter {
   // A task's calls (lane set) hold back only that task: see taskRetryBlock.
   private retryBlock(run: FlowRun, nodeId: string): string | null {
     const open = Object.values(run.steps).flatMap((s) => s.attempts
-      .filter((a) => a.lane === undefined && (isOpen(a) || a.termination === 'abandoned')).map((a) => `${s.nodeId} 시도 ${a.no}`));
+      .filter((a) => a.lane === undefined && (isOpen(a) || a.termination === 'abandoned')).map((a) => `${s.nodeId} 호출 ${a.no}`));
     const reason = run.steps[nodeId]?.retryBlockedReason;
     if (open.length > 0) return `이전 AI 호출의 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
     return reason ?? null;
@@ -1186,6 +1186,7 @@ export class FlowEngine extends EventEmitter {
       };
       if (call.taskId !== undefined) attempt.taskId = call.taskId;
       if (call.lane !== undefined) attempt.lane = call.lane;
+      if (call.role !== undefined) attempt.role = call.role;
       if (call.headBefore !== undefined) attempt.checkpoint.headBefore = call.headBefore;
       if (base !== undefined) attempt.checkpoint.base = base;
       const rework = call.taskFix && call.taskId ? s.taskRework[call.taskId] : undefined;
@@ -1249,7 +1250,7 @@ export class FlowEngine extends EventEmitter {
       if (after) a.limitAfter = after;
       if (!result.terminationConfirmed) {
         const task = call.lane === undefined ? undefined : s.tasks?.[call.lane];
-        (task ?? s).retryBlockedReason = `시도 ${a.no}의 AI 호출 종료를 확인하지 못함`;
+        (task ?? s).retryBlockedReason = `AI 호출 ${a.no}의 종료를 확인하지 못함`;
       }
       current = liveAttempt(r, attemptId);
       if (!current) {
@@ -1324,10 +1325,10 @@ export class FlowEngine extends EventEmitter {
           if (isOpen(a)) a.termination = v.termination;
           if (a.lane === undefined) {
             checked = true;
-            if (v.reason) reasons.push(`시도 ${a.no}: ${v.reason}`);
+            if (v.reason) reasons.push(`호출 ${a.no}: ${v.reason}`);
           } else {
             const lane = laneReasons.get(a.lane) ?? [];
-            if (v.reason) lane.push(`시도 ${a.no}: ${v.reason}`);
+            if (v.reason) lane.push(`호출 ${a.no}: ${v.reason}`);
             laneReasons.set(a.lane, lane);
           }
         }

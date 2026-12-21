@@ -12,7 +12,7 @@ const unended = (a: Attempt) => a.termination === 'running' || a.termination ===
 
 // A task's own unconfirmed calls and recorded reason hold back that task only, never the step or the other tasks.
 export function taskRetryBlock(step: StepState, taskId: string): string | null {
-  const open = step.attempts.filter((a) => a.lane === taskId && unended(a)).map((a) => `시도 ${a.no}`);
+  const open = step.attempts.filter((a) => a.lane === taskId && unended(a)).map((a) => `호출 ${a.no}`);
   const reason = step.tasks?.[taskId]?.retryBlockedReason;
   if (open.length > 0) return `작업 ${taskId}의 이전 AI 호출 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
   return reason ?? null;
@@ -151,7 +151,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
       ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement',
       brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework]), writes: true,
       taskId: task.id, headBefore, cwd: place.worktree, lane: task.id,
-      threadRef: sameThread(ctx.run().steps[node.id], node, task.id), keepThread: true, commitMessage: message,
+      threadRef: sameThread(ctx.run().steps[node.id], node, task.id), keepThread: true, commitMessage: message, role: 'implement',
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;

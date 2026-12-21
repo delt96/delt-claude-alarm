@@ -5,7 +5,7 @@ import { runParallel } from './parallel.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import type {
-  Ai, ArtifactRecord, Attempt, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, StepKind, StepNode, StepState, TaskStatus,
+  Ai, ArtifactRecord, Attempt, AttemptRole, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, StepKind, StepNode, StepState, TaskStatus,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
 
@@ -36,6 +36,7 @@ export type AgentCall = {
   keepThread: boolean;
   commitMessage?: string;
   taskFix?: boolean;
+  role?: AttemptRole;
 };
 
 export type Place = { worktree: string; lane?: string };
@@ -345,7 +346,7 @@ export async function fixCall(
   const c = await ctx.callAgent({
     ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement', brief, writes: true,
     ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
-    threadRef: sameThread(ctx.run().steps[node.id], node, place.lane), keepThread: true, commitMessage: message,
+    threadRef: sameThread(ctx.run().steps[node.id], node, place.lane), keepThread: true, commitMessage: message, role: 'fix',
   });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -384,7 +385,7 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
     ]);
     const c = await ctx.callAgent({
       ai: reviewEach.ai, model: reviewEach.model!, effort: reviewEach.effort!, limitKind: 'review', brief, writes: false,
-      taskId: task.id, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), outputSchema: REVIEW_SCHEMA, keepThread: false,
+      taskId: task.id, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), outputSchema: REVIEW_SCHEMA, keepThread: false, role: 'review',
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -417,7 +418,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string, leftov
     const c = await ctx.callAgent({
       ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement',
       brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task)]), writes: true,
-      taskId: task.id, headBefore, keepThread: true, commitMessage: message,
+      taskId: task.id, headBefore, keepThread: true, commitMessage: message, role: 'implement',
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -459,6 +460,8 @@ function fixMessage(run: FlowRun, nodeId: string, notes: ReturnType<typeof rewor
   if (review) return `fix: review round ${run.steps[review.nodeId]?.reworkCount ?? 1}`;
   return `fix: rework round ${run.decisions.filter((d) => d.action === 'reject' && d.reworkTo === nodeId).length}`;
 }
+
+const ROLE_NAME: Record<AttemptRole, string> = { implement: '구현', review: '리뷰', fix: '수정' };
 
 const TASK_STATUS_NAME: Record<TaskStatus, string> = {
   queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침', awaiting: '확인 대기', failed: '실패', limit_wait: '한도 대기',
@@ -622,7 +625,7 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
     out.push('| 단계 | 버전 | 종류 | 상태 | 파일 |', '|---|---|---|---|---|');
     for (const a of run.artifacts) out.push(`| ${cell(labelOf(a))} | v${a.version} | ${a.kind} | ${a.active ? '활성' : '이력'} | ${cell(a.file)} |`);
   }
-  out.push('', '## 단계별 시도', '');
+  out.push('', '## 단계별 AI 호출', '');
   const limitRows: string[] = [];
   for (const id of order) {
     const step = run.steps[id];
@@ -633,11 +636,11 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
       out.push('(AI 호출 없음)', '');
       continue;
     }
-    out.push('| 번호 | AI | 모델 | effort | 작업 | 결과 | 시간 | 거부된 도구 |', '|---|---|---|---|---|---|---|---|');
+    out.push('| 번호 | AI | 모델 | effort | 작업 | 종류 | 결과 | 시간 | 거부된 도구 |', '|---|---|---|---|---|---|---|---|---|');
     for (const a of step.attempts) {
       const seconds = a.endedAt !== undefined ? `${((a.endedAt - a.startedAt) / 1000).toFixed(1)}초` : '-';
       const denied = (a.denied ?? []).map((d) => `${d.tool ?? '?'} ${d.detail}`).join('; ') || '-';
-      out.push(`| ${a.no} | ${cell(a.ai)} | ${cell(a.model)} | ${cell(a.effort)} | ${cell(a.taskId)} | ${cell(a.outcome ?? a.termination)} | ${seconds} | ${cell(denied)} |`);
+      out.push(`| ${a.no} | ${cell(a.ai)} | ${cell(a.model)} | ${cell(a.effort)} | ${cell(a.taskId)} | ${a.role ? ROLE_NAME[a.role] : '-'} | ${cell(a.outcome ?? a.termination)} | ${seconds} | ${cell(denied)} |`);
       const ai = a.ai === 'gemini' ? 'gemini (그룹 한도)' : a.ai;
       limitRows.push(`| ${cell(id)} | ${a.no} | ${cell(ai)} | ${cell(a.model)} | ${usage(a.limitBefore, 'fiveHour')} → ${usage(a.limitAfter, 'fiveHour')} | ${usage(a.limitBefore, 'sevenDay')} → ${usage(a.limitAfter, 'sevenDay')} |`);
     }
@@ -659,11 +662,11 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
   out.push(
     '## 한도 (계정 값)',
     '',
-    '> 시도 직전과 직후에 읽은 계정 전체의 사용률이다. 이 실행이 쓴 양이 아니다(같은 계정의 다른 사용도 들어 있다). Gemini는 모델 그룹(Neon·Carbon·Hydrogen 등)이 함께 쓰는 그룹 한도다.',
+    '> 호출 직전과 직후에 읽은 계정 전체의 사용률이다. 이 실행이 쓴 양이 아니다(같은 계정의 다른 사용도 들어 있다). Gemini는 모델 그룹(Neon·Carbon·Hydrogen 등)이 함께 쓰는 그룹 한도다.',
     '',
   );
   if (limitRows.length === 0) out.push('(기록 없음)');
-  else out.push('| 단계 | 시도 | AI | 모델 | 5시간 전 → 후 | 주간 전 → 후 |', '|---|---|---|---|---|---|', ...limitRows);
+  else out.push('| 단계 | 호출 | AI | 모델 | 5시간 전 → 후 | 주간 전 → 후 |', '|---|---|---|---|---|---|', ...limitRows);
   out.push('', `## 커밋 (${commits.length})`, '');
   out.push(...(commits.length ? commits.map((c) => `- ${short(c.hash)} ${c.subject}`) : ['(없음)']));
   out.push('', '## 변경 요약', '', '```', stat.trimEnd() || '(변경 없음)', '```', '');

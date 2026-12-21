@@ -37,6 +37,8 @@ export type AgentHandle =
 
 export type LimitSnapshot = { ai: Ai; model: string; readAt: number; limits: AgentLimits | null; error?: string };
 
+export type AttemptRole = 'implement' | 'review' | 'fix';
+
 export type Attempt = {
   no: number;
   id: string;
@@ -44,6 +46,8 @@ export type Attempt = {
   model?: string;
   effort?: string;
   taskId?: string;
+  // Set only on implement-step calls; absent on runs saved before it was recorded.
+  role?: AttemptRole;
   startedAt: number;
   endedAt?: number;
   outcome?: 'completed' | 'failed' | 'interrupted' | 'timedOut' | 'stale';

@@ -1243,7 +1243,7 @@ test('task rows and task pause actions carry taskId and visit', () => {
   step.attempts.push({ ...attempt('unconfirmed'), id: 'u1', no: 4, lane: 'T4' });
   const openCall = plain(taskPauseActions(run, step, 'T4'));
   assert.deepEqual(openCall.map((a: any) => a.id), ['retry', 'recheck', 'abort']);
-  assert.match(openCall[0].blocked, /시도 4/);
+  assert.match(openCall[0].blocked, /호출 4/);
   step.attempts.push({ ...attempt('unconfirmed'), id: 'u2', no: 5, lane: 'T5' });
   assert.equal(plain(taskPauseActions(run, step, 'T3')).find((a: any) => a.id === 'abort').blocked, null, 'another lane does not matter');
   step.tasks.T4.retryBlockedReason = 'call not confirmed';
@@ -1281,7 +1281,30 @@ test('run history lists merges and conflicts in time order', () => {
   assert.deepEqual(taskRowsText, [
     label + ' 작업 T3 합침 · abc1234', label + ' 작업 T4 합침(변경 없음)', label + ' 작업 T2 합치기 충돌: same.txt', label + ' 작업 T2 AI 재작업',
   ]);
-  assert.match(rows[4].text, /작업 T6/);
+  assert.match(rows[4].text, / · T6 · /);
+});
+
+test('the run history names each AI call by its task and kind, with the call number last', () => {
+  const { runHistory } = loadHelpers(FLOW_HTML);
+  const { run, nodeId } = parallelRun();
+  const step: any = run.steps[nodeId];
+  const base = { ...attempt('confirmed'), model: 'codex-m', effort: 'high' };
+  step.attempts.push(
+    { ...base, no: 1, id: 'c1', lane: 'T2', taskId: 'T2', role: 'implement', outcome: 'completed', startedAt: NOW + 1 },
+    { ...base, no: 2, id: 'c2', lane: 'T2', taskId: 'T2', role: 'review', outcome: 'failed', error: 'bad json', startedAt: NOW + 2 },
+    { ...base, no: 3, id: 'c3', role: 'fix', outcome: 'timedOut', termination: 'unconfirmed', startedAt: NOW + 3 },
+    { ...base, no: 4, id: 'c4', taskId: 'T5', startedAt: NOW + 4, termination: 'running' },
+    { ...base, no: 5, id: 'c5', outcome: 'interrupted', termination: 'abandoned', startedAt: NOW + 5 },
+  );
+  const label = run.definition.nodes.find((n) => n.id === nodeId)!.label;
+  const rows = plain(runHistory(run)).filter((r: any) => r.kind === 'attempt');
+  assert.deepEqual(rows.map((r: any) => r.text), [
+    label + ' · T2 구현 · Codex codex-m high · 완료 (호출 1)',
+    label + ' · T2 리뷰 · Codex codex-m high · 실패: bad json (호출 2)',
+    label + ' · 수정 · Codex codex-m high · 시간 초과 · 종료 미확인 (호출 3)',
+    label + ' · T5 · Codex codex-m high · 진행 중 (호출 4)',
+    label + ' · Codex codex-m high · 중단됨 · 해제함 (호출 5)',
+  ]);
 });
 
 test('a task call left unconfirmed does not block the step retry on the dashboard', () => {
@@ -1290,7 +1313,7 @@ test('a task call left unconfirmed does not block the step retry on the dashboar
   const step = paused(run, nodeId, { kind: 'recovery', reason: '허브가 재시작됨' }, { attempts: [{ ...attempt('unconfirmed'), lane: 'T1' }] });
   assert.equal(find(pauseActions(step, run), 'retry').blocked, null);
   step.attempts.push({ ...attempt('unconfirmed'), no: 2, id: 'a2' });
-  assert.match(find(pauseActions(step, run), 'retry').blocked, new RegExp(nodeId + ' 시도 2\\)'));
+  assert.match(find(pauseActions(step, run), 'retry').blocked, new RegExp(nodeId + ' 호출 2\\)'));
 });
 
 test('a parallel implement step cannot be skipped on the dashboard', () => {

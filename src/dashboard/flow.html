@@ -305,6 +305,8 @@
   const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
   const AI_NAMES = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
   const KIND_NAMES = { chat: '대화', write: '작성', implement: '구현', review: '리뷰', approve: '사람 확인', report: '보고' };
+  const ROLE_NAMES = { implement: '구현', review: '리뷰', fix: '수정' };
+  const OUTCOME_NAMES = { completed: '완료', failed: '실패', interrupted: '중단됨', timedOut: '시간 초과', stale: '무효' };
   const STEP_STATUS = {
     pending: '대기', running: '진행', awaiting: '대기', done: '완료', failed: '실패', skipped: '건너뜀',
     cancelled: '취소됨', aborted: '중단됨', limit_wait: '한도 대기',
@@ -460,7 +462,7 @@
   // Same wording and order as FlowEngine.retryBlock: the engine refuses retry and skip for these.
   function retryBlock(run, nodeId) {
     const open = attemptsOfRun(run).filter(({ a }) => a.lane === undefined && (isOpenAttempt(a) || a.termination === 'abandoned'))
-      .map(({ step, a }) => step.nodeId + ' 시도 ' + a.no);
+      .map(({ step, a }) => step.nodeId + ' 호출 ' + a.no);
     const reason = run.steps[nodeId] && run.steps[nodeId].retryBlockedReason;
     if (open.length > 0) return '이전 AI 호출의 종료를 확인하지 못함(' + open.join(', ') + ')' + (reason ? ': ' + reason : '');
     return reason || null;
@@ -492,7 +494,7 @@
 
   function releaseAction(open, extra) {
     const handles = open.flatMap(({ a }) => (a.handles || []).map(describeHandle));
-    const reasons = open.map(({ step, a }) => step.nodeId + ' 시도 ' + a.no + (a.error ? ': ' + a.error : ''));
+    const reasons = open.map(({ step, a }) => step.nodeId + ' 호출 ' + a.no + (a.error ? ': ' + a.error : ''));
     const confirm = '종료를 확인하지 못한 AI 호출 ' + open.length + '개를 해제합니다. 남은 핸들: '
       + (handles.length ? handles.join(', ') : '핸들 없음(끝났는지 확인할 방법이 없음)')
       + '. 해제하면 저장소 예약이 풀리고 이 실행은 다시 시도할 수 없습니다. 그 호출이 아직 돌고 있다면 직접 끝내야 합니다.';
@@ -653,7 +655,7 @@
   // Same rule as taskRetryBlock in src/flow/parallel.ts.
   function taskRetryBlock(step, taskId) {
     const open = ((step && step.attempts) || []).filter((a) => a.lane === taskId && (a.termination === 'running' || a.termination === 'unconfirmed' || a.termination === 'abandoned'))
-      .map((a) => '시도 ' + a.no);
+      .map((a) => '호출 ' + a.no);
     const reason = step && step.tasks && step.tasks[taskId] && step.tasks[taskId].retryBlockedReason;
     if (open.length > 0) return '작업 ' + taskId + '의 이전 AI 호출 종료를 확인하지 못함(' + open.join(', ') + ')' + (reason ? ': ' + reason : '');
     return reason || null;
@@ -716,11 +718,14 @@
     for (const s of Object.values(run.steps)) {
       for (const a of s.attempts || []) {
         const who = [AI_NAMES[a.ai] || a.ai, a.model, a.effort].filter(Boolean).join(' ');
-        const outcome = a.outcome ? a.outcome : '진행 중';
+        const what = [a.taskId || a.lane, ROLE_NAMES[a.role]].filter(Boolean).join(' ');
+        const outcome = a.outcome ? OUTCOME_NAMES[a.outcome] || a.outcome : '진행 중';
+        const end = a.termination === 'unconfirmed' ? '종료 미확인' : a.termination === 'abandoned' ? '해제함'
+          : a.termination === 'running' && a.outcome ? '종료 확인 중' : '';
         rows.push({
           kind: 'attempt', at: a.startedAt, nodeId: s.nodeId, active: true,
-          text: label(s.nodeId) + ' 시도 ' + a.no + (a.taskId || a.lane ? ' (작업 ' + (a.taskId || a.lane) + ')' : '') + (who ? ' · ' + who : '') + ' · ' + outcome
-            + (a.error ? ': ' + a.error : '') + (a.termination === 'n/a' || a.termination === 'confirmed' ? '' : ' · 종료 ' + a.termination),
+          text: label(s.nodeId) + (what ? ' · ' + what : '') + (who ? ' · ' + who : '') + ' · ' + outcome
+            + (a.error ? ': ' + a.error : '') + (end ? ' · ' + end : '') + ' (호출 ' + a.no + ')',
         });
       }
     }
@@ -1569,6 +1574,7 @@
   // --- end flow helpers ---
 
   const $ = (sel) => document.querySelector(sel);
+  const FLASH_OK_MS = 3000;
   const CONFIG_EXAMPLE = '"flow": { "enabled": true, "combos": [{ "ai": "codex", "model": "…", "effort": "high" }], "repos": [{ "id": "alarm", "path": "C:/workspace/claude-alarm" }], "docDirs": [{ "id": "vault-alarm", "path": "…" }], "allowFullAccessImplement": true }';
   const state = {
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
@@ -1606,8 +1612,15 @@
   }
 
   function setFlash(runId, text, ok) {
-    state.flash = { runId, text, ok: !!ok };
+    const flash = { runId, text, ok: !!ok };
+    state.flash = flash;
     renderSide();
+    if (!flash.ok) return;
+    setTimeout(() => {
+      if (state.flash !== flash) return;
+      state.flash = null;
+      renderSide();
+    }, FLASH_OK_MS);
   }
 
   function currentRun() {
@@ -2705,7 +2718,7 @@
 
   function attemptsHtml(step) {
     const notes = openAttempts(step);
-    const item = (a, what) => '<li>시도 ' + a.no + ' · ' + esc(what) + (a.handles.length ? ' · ' + esc(a.handles.join(', ')) : ' · 핸들 없음')
+    const item = (a, what) => '<li>호출 ' + a.no + ' · ' + esc(what) + (a.handles.length ? ' · ' + esc(a.handles.join(', ')) : ' · 핸들 없음')
       + (a.error ? '<br><span class="dim">' + esc(a.error) + '</span>' : '') + '</li>';
     const warn = notes.filter((a) => a.warn);
     const released = notes.filter((a) => a.kind === 'abandoned');
@@ -2805,7 +2818,7 @@
     const ordered = [...planIds, ...Object.keys(step.tasks || {}).filter((id) => !planIds.includes(id))];
     const cards = ordered.filter((id) => step.tasks && step.tasks[id] && step.tasks[id].pause).map((id) => taskCardHtml(run, step, id, busy)).join('');
     const rows = taskRows(run, node.id);
-    const table = rows.length ? '<table class="task-table"><thead><tr><th>작업</th><th>제목</th><th>의존</th><th>상태</th><th>시도</th></tr></thead><tbody>'
+    const table = rows.length ? '<table class="task-table"><thead><tr><th>작업</th><th>제목</th><th>의존</th><th>상태</th><th>AI 호출</th></tr></thead><tbody>'
       + rows.map((r) => '<tr><td>' + esc(r.id) + '</td><td>' + esc(r.title) + '</td><td>' + esc(r.deps) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.attempts || '–') + '</td></tr>').join('')
       + '</tbody></table>' : '';
     return cards + table;
