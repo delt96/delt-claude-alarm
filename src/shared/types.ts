@@ -213,6 +213,7 @@ export interface FlowConfigInput {
   combos?: unknown;
   repos?: unknown;
   docDirs?: unknown;
+  commands?: unknown;
   allowFullAccessImplement?: unknown;
 }
 

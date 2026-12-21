@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { FlowPolicy } from '../src/flow/policy.js';
 
@@ -118,4 +120,70 @@ test('skips malformed entries and keeps the first valid entry for a duplicate ID
   ] as const) {
     assert.ok(problems.some((problem) => problem.startsWith(entry) && reason.test(problem)), problems.join('\n'));
   }
+});
+
+test('commands are read with defaults and bad entries are reported', () => {
+  const valid = {
+    id: 'test', label: 'Run tests', run: [process.execPath, '-e', '({ a: 1 })', '{runId}/{branch}/{baseCommit}'],
+    cwd: 'worktree', needsApprove: false,
+  };
+  const explicit = { ...valid, id: 'lint', cwd: 'repo', needsApprove: true, timeoutMs: 1000 };
+  const policy = new FlowPolicy({ commands: [
+    valid,
+    explicit,
+    { ...valid, id: '../test' },
+    { ...valid, label: ' ' },
+    { ...valid, run: [] },
+    { ...valid, run: [process.execPath, 123] },
+    { ...valid, cwd: 'other' },
+    { ...valid, needsApprove: 'false' },
+    { ...valid, timeoutMs: 999 },
+    { ...valid, timeoutMs: 1000.5 },
+    { ...valid, timeoutMs: 3600001 },
+    valid,
+    { ...valid, id: 'npm', run: ['npm.cmd'] },
+    { ...valid, id: 'bat', run: ['x.BAT'] },
+    { ...valid, id: 'unknown', run: [process.execPath, '{unknown_value}'] },
+  ] });
+
+  const defaulted = { ...valid, timeoutMs: 600000 };
+  assert.deepEqual(policy.command('test'), defaulted);
+  assert.equal(policy.command('missing'), null);
+  assert.deepEqual(policy.commandList(), [defaulted, explicit]);
+  assert.equal(policy.isEmpty(), true);
+  assert.deepEqual(policy.problems(), [
+    'commands[2] must have a safe id, a label and a nonempty run array of strings.',
+    'commands[3] must have a safe id, a label and a nonempty run array of strings.',
+    'commands[4] must have a safe id, a label and a nonempty run array of strings.',
+    'commands[5] must have a safe id, a label and a nonempty run array of strings.',
+    'commands[6] must have cwd worktree or repo.',
+    'commands[7].needsApprove must be a boolean.',
+    'commands[8].timeoutMs must be an integer from 1000 to 3600000.',
+    'commands[9].timeoutMs must be an integer from 1000 to 3600000.',
+    'commands[10].timeoutMs must be an integer from 1000 to 3600000.',
+    'commands[11] has duplicate id "test".',
+    'commands[12].run[0] needs a shell (.cmd or .bat); give an executable.',
+    'commands[13].run[0] needs a shell (.cmd or .bat); give an executable.',
+    'commands[14].run uses an unknown placeholder {unknown_value}.',
+  ]);
+  assert.deepEqual(new FlowPolicy({ commands: null }).problems(), ['commands must be an array.']);
+});
+
+test('a bare command found only as a .cmd on PATH needs a shell', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-command-path-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const opts = { platform: 'win32', env: { PATH: dir } } as const;
+  const command = { id: 'test', label: 'Run tests', run: ['x', 'test'], cwd: 'repo', needsApprove: true };
+  const missing = { ...command, id: 'missing', run: ['not-on-path'] };
+  const config = { commands: [command, missing] };
+
+  fs.writeFileSync(path.join(dir, 'x.cmd'), '');
+  const shim = new FlowPolicy(config, opts);
+  assert.deepEqual(shim.problems(), ['commands[0].run[0] needs a shell (.cmd or .bat); give an executable.']);
+  assert.deepEqual(shim.commandList().map(({ id }) => id), ['missing']);
+
+  fs.writeFileSync(path.join(dir, 'x.exe'), '');
+  const executable = new FlowPolicy(config, opts);
+  assert.deepEqual(executable.problems(), []);
+  assert.deepEqual(executable.commandList().map(({ id }) => id), ['test', 'missing']);
 });

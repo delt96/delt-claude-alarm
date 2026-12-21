@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { findOnPath } from '../codex/transport.js';
 import { isSafeId } from '../shared/control-protocol.js';
 import type { FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
@@ -7,14 +8,45 @@ import type { Ai } from './types.js';
 
 type ModelEffort = { model: string; effort: string };
 
+export type AllowedCommand = {
+  id: string;
+  label: string;
+  run: string[];
+  cwd: 'worktree' | 'repo';
+  needsApprove: boolean;
+  timeoutMs: number;
+};
+
+export const COMMAND_PLACEHOLDER = /\{([A-Za-z][A-Za-z0-9_]*)\}/g;
+const COMMAND_VARS = new Set(['runId', 'branch', 'baseCommit']);
+const SCRIPT_EXTENSION = /\.(cmd|bat)$/i;
+
+function needsShell(file: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): boolean {
+  if (SCRIPT_EXTENSION.test(file)) return true;
+  if (platform !== 'win32' || /[\\/]/.test(file) || path.win32.extname(file)) return false;
+  return SCRIPT_EXTENSION.test(findOnPath(file, platform, env) ?? '');
+}
+
+function unknownPlaceholder(run: string[]): string | undefined {
+  for (const arg of run) {
+    for (const [, name] of arg.matchAll(COMMAND_PLACEHOLDER)) {
+      if (!COMMAND_VARS.has(name)) return name;
+    }
+  }
+}
+
 export class FlowPolicy {
   private readonly combos: Array<ModelEffort & { ai: Ai }> = [];
   private readonly repos: Map<string, string>;
   private readonly docDirs: Map<string, string>;
+  private readonly commands: Map<string, AllowedCommand>;
   private readonly fullAccess: boolean;
   private readonly configProblems: string[] = [];
 
-  constructor(cfg: FlowConfigInput | undefined) {
+  constructor(
+    cfg: FlowConfigInput | undefined,
+    { platform = process.platform, env = process.env }: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
+  ) {
     for (const [index, raw] of this.readList('combos', cfg?.combos).entries()) {
       if (!isRecord(raw)) {
         this.configProblems.push(`combos[${index}] must be an object.`);
@@ -31,6 +63,7 @@ export class FlowPolicy {
     }
     this.repos = this.readPaths('repos', cfg?.repos);
     this.docDirs = this.readPaths('docDirs', cfg?.docDirs);
+    this.commands = this.readCommands(cfg?.commands, platform, env);
     const fullAccess = cfg?.allowFullAccessImplement;
     this.fullAccess = fullAccess === undefined || fullAccess === true;
     if (fullAccess !== undefined && typeof fullAccess !== 'boolean') {
@@ -62,6 +95,33 @@ export class FlowPolicy {
     return paths;
   }
 
+  private readCommands(value: unknown, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Map<string, AllowedCommand> {
+    const commands = new Map<string, AllowedCommand>();
+    for (const [index, raw] of this.readList('commands', value).entries()) {
+      const field = `commands[${index}]`;
+      const { id, label, run, cwd, needsApprove, timeoutMs = 600000 } = isRecord(raw) ? raw : {};
+      if (!isSafeId(id) || typeof label !== 'string' || isBlank(label)
+        || !Array.isArray(run) || run.length === 0 || !Array.from(run).every((arg) => typeof arg === 'string')) {
+        this.configProblems.push(`${field} must have a safe id, a label and a nonempty run array of strings.`);
+      } else if (cwd !== 'worktree' && cwd !== 'repo') {
+        this.configProblems.push(`${field} must have cwd worktree or repo.`);
+      } else if (typeof needsApprove !== 'boolean') {
+        this.configProblems.push(`${field}.needsApprove must be a boolean.`);
+      } else if (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 3600000) {
+        this.configProblems.push(`${field}.timeoutMs must be an integer from 1000 to 3600000.`);
+      } else if (commands.has(id)) {
+        this.configProblems.push(`${field} has duplicate id "${id}".`);
+      } else if (needsShell(run[0], platform, env)) {
+        this.configProblems.push(`${field}.run[0] needs a shell (.cmd or .bat); give an executable.`);
+      } else {
+        const unknown = unknownPlaceholder(run);
+        if (unknown) this.configProblems.push(`${field}.run uses an unknown placeholder {${unknown}}.`);
+        else commands.set(id, { id, label, run: [...run], cwd, needsApprove, timeoutMs });
+      }
+    }
+    return commands;
+  }
+
   comboAllowed(ai: Ai, model: string, effort: string): boolean {
     return this.combos.some((combo) => combo.ai === ai && combo.model === model && combo.effort === effort);
   }
@@ -83,6 +143,8 @@ export class FlowPolicy {
   docDirPath(id: string): string | null { return this.docDirs.get(id) ?? null; }
   repoIds(): string[] { return [...this.repos.keys()]; }
   docDirIds(): string[] { return [...this.docDirs.keys()]; }
+  command(id: string): AllowedCommand | null { return this.commands.get(id) ?? null; }
+  commandList(): AllowedCommand[] { return [...this.commands.values()]; }
 
   isEmpty(): boolean {
     return this.combos.length === 0 && this.repos.size === 0 && this.docDirs.size === 0;

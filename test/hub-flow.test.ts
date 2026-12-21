@@ -383,6 +383,23 @@ test('meta resolves preset nodes, reports preflight and includes catalog problem
   }
 });
 
+test('meta lists the allowed commands without their run arrays', async (t) => {
+  const fx = fixture(t);
+  await fx.start({ ...fx.flow, commands: [
+    { id: 'test', label: 'Run tests', cwd: 'worktree', needsApprove: true, run: [process.execPath, '--test'] },
+    { id: 'lint', label: 'Lint', cwd: 'repo', needsApprove: false, run: [process.execPath, 'lint.js'], timeoutMs: 1000 },
+    { id: 'shim', label: 'Shim', cwd: 'repo', needsApprove: true, run: ['npm.cmd'] },
+  ] });
+  const res = await get(META);
+  assert.equal(res.status, 200);
+  const meta = await res.json();
+  assert.deepEqual(meta.commands, [
+    { id: 'test', label: 'Run tests', cwd: 'worktree', needsApprove: true },
+    { id: 'lint', label: 'Lint', cwd: 'repo', needsApprove: false },
+  ]);
+  assert.ok(meta.problems.includes('commands[2].run[0] needs a shell (.cmd or .bat); give an executable.'));
+});
+
 test('release only accepts a cookie-only decision and persists the abandoned attempt', async (t) => {
   const fx = fixture(t);
   const run = seedInterrupted(fx.dir);

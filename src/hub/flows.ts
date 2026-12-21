@@ -307,6 +307,7 @@ export class FlowManager {
         flows, empty, problems,
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         repos: policy.repoIds(), docDirs: policy.docDirIds(),
+        commands: policy.commandList().map(({ id, label, cwd, needsApprove }) => ({ id, label, cwd, needsApprove })),
       });
       return;
     }
