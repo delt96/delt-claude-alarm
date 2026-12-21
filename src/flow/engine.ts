@@ -12,9 +12,10 @@ import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
 import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { taskRetryBlock } from './parallel.js';
+import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { containedRealPath } from './paths.js';
 import type { FlowPolicy } from './policy.js';
-import { roleLabel, roleLists, taskReviewOf } from './roles.js';
+import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
@@ -46,6 +47,8 @@ export interface FlowEngineDeps {
   newId?: () => string;
   askCommand?: string[];
   helperTimeoutMs?: number;
+  // Files kept beside a run, outside its worktree, such as a loop's progress file.
+  runDir: string;
 }
 
 export type AskInput = { ticket: string; helper: string; brief: string };
@@ -63,7 +66,7 @@ export type StartInput = {
 export type DecisionInput = {
   nodeId: string;
   visit: number;
-  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings';
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model';
   artifactVersion?: number;
   comment?: string;
   reworkTo?: string;
@@ -80,7 +83,7 @@ type Signal = { promise: Promise<void>; resolve: () => void };
 
 type CallGuard = { step: (r: FlowRun) => boolean; attempt: (r: FlowRun, attemptId: string) => boolean };
 type CallRegistry = { controllers: Map<string, AbortController>; inflight: Map<string, Promise<unknown>> };
-type NextPause = Extract<Pause | TaskPause, { kind: 'failure' | 'review_exhausted' | 'merge_conflict' }>;
+type NextPause = Extract<Pause | TaskPause, { kind: 'failure' | 'review_exhausted' | 'merge_conflict' | 'loop_max' }>;
 type NextSpot = { nodeId: string; taskId?: string; kind: NextPause['kind'] };
 type RolePick =
   | { ok: true; used: Assignee; index: number; before: LimitSnapshot; fellBack: NonNullable<Attempt['fellBack']> }
@@ -110,6 +113,7 @@ type LiveContext = StepContext & CallRegistry & {
   docDir: string;
   changed: Signal;
   aborting: boolean;
+  stopper: AbortController;
 };
 
 const STOP_WAIT_MS = 8_000;
@@ -156,7 +160,7 @@ const isOpen = (a: Attempt) => a.termination === 'running' || a.termination === 
 const pauseAt = (s: StepState, lane?: string) => lane === undefined ? s.pause : s.tasks?.[lane]?.pause;
 
 function isNextPause(pause: Pause | TaskPause | undefined): pause is NextPause {
-  return pause?.kind === 'failure' || pause?.kind === 'review_exhausted' || pause?.kind === 'merge_conflict';
+  return pause?.kind === 'failure' || pause?.kind === 'review_exhausted' || pause?.kind === 'merge_conflict' || pause?.kind === 'loop_max';
 }
 
 function askOpinion(reason: string): Opinion {
@@ -168,6 +172,8 @@ const NEXT_CHOICES = {
   proceed: '남은 지적을 두고 진행',
   extra_rework: '한 번 더 고침',
   rework_task: '이미 합쳐진 작업 위에서 AI가 다시 함',
+  loop_more: '처음 최대 바퀴만큼 더 돌림',
+  loop_next_model: '구현 담당 목록의 다음 모델로 더 돌림',
   ask: '사람에게 넘김',
 };
 type NextChoice = keyof typeof NEXT_CHOICES | `tier_up:${string}`;
@@ -797,6 +803,24 @@ export class FlowEngine extends EventEmitter {
         }
         break;
       }
+      case 'loop_more':
+      case 'loop_next_model': {
+        if (pause.kind !== 'loop_max') throw bad('반복 최대 바퀴 정지가 아님');
+        const next = nextLoopRole(step.loop);
+        const moving = d.action === 'loop_next_model';
+        if (moving && next >= nodeRoles(node).length) throw bad('다음 모델이 없음');
+        if (resumeBlocked()) return;
+        const more = node.implement?.loop?.maxRounds ?? DEFAULT_MAX_ROUNDS;
+        this.write(runId, (r) => {
+          consume(r);
+          const s = r.steps[d.nodeId];
+          s.loop!.budget += more;
+          if (moving) s.loop!.roleIndex = next;
+          s.status = 'running';
+          r.status = 'running';
+        });
+        break;
+      }
       case 'continue': {
         if (pause.kind !== 'repo_changed') throw bad('원본 변경 정지가 아님');
         if (resumeBlocked()) return;
@@ -1175,6 +1199,7 @@ export class FlowEngine extends EventEmitter {
         delete s.helperNotes;
         delete s.asks;
         delete s.reviewRounds;
+        delete s.loop;
         for (const rework of Object.values(s.taskRework)) delete rework.recheckOf;
       }
     }
@@ -1351,7 +1376,7 @@ export class FlowEngine extends EventEmitter {
     if (lane !== undefined) return lane;
     if (pause.kind === 'review_exhausted' && 'taskId' in pause) return pause.taskId;
     const node = nodeOf(run.definition, nodeId);
-    if (pause.kind === 'failure' && node?.kind === 'implement' && node.implement?.mode !== 'parallel') {
+    if (pause.kind === 'failure' && node?.kind === 'implement' && node.implement?.mode !== 'parallel' && node.implement?.mode !== 'loop') {
       return planTasksOf(run, nodeId).find((task) => !run.steps[nodeId].tasksDone.includes(task.id))?.id;
     }
     return undefined;
@@ -1377,6 +1402,19 @@ export class FlowEngine extends EventEmitter {
     const choices: NextChoice[] = [];
     for (let up = higherTier(setup, tier); up !== null; up = higherTier(setup, up)) choices.push(`tier_up:${up}`);
     return choices;
+  }
+
+  private nextChoices(run: FlowRun, nodeId: string, pause: NextPause, taskId: string | undefined, lane?: string): NextChoice[] {
+    switch (pause.kind) {
+      case 'failure': return ['retry', ...this.higherTierChoices(run, nodeId, taskId, lane), 'ask'];
+      case 'review_exhausted': return ['proceed', 'extra_rework', 'ask'];
+      case 'merge_conflict': return ['rework_task', 'ask'];
+      case 'loop_max': {
+        const node = nodeOf(run.definition, nodeId);
+        const another = node !== undefined && nextLoopRole(run.steps[nodeId].loop) < nodeRoles(node).length;
+        return ['loop_more', ...(another ? ['loop_next_model' as const] : []), 'ask'];
+      }
+    }
   }
 
   private async judgePause(runId: string, nodeId: string, lane?: string): Promise<void> {
@@ -1412,10 +1450,11 @@ export class FlowEngine extends EventEmitter {
         sameVisit(r.steps[nodeId])!.judging = true;
       })) return;
 
-      const choices: NextChoice[] = pause.kind === 'failure' ? ['retry', ...this.higherTierChoices(run, nodeId, taskId, lane), 'ask']
-        : pause.kind === 'review_exhausted' ? ['proceed', 'extra_rework', 'ask'] : ['rework_task', 'ask'];
+      const choices = this.nextChoices(run, nodeId, pause, taskId, lane);
       const detail = pause.kind === 'failure' ? pause.error
-        : pause.kind === 'review_exhausted' ? findingsText(pause.findings) : pause.files.join('\n');
+        : pause.kind === 'review_exhausted' ? findingsText(pause.findings)
+          : pause.kind === 'loop_max' ? [`${pause.rounds}바퀴를 돌았음`, '남은 것:', ...pause.remaining.map((r) => `- ${r}`)].join('\n')
+            : pause.files.join('\n');
       const question = [
         '# 물음: 다음 수',
         `일시정지 종류: ${pause.kind}`,
@@ -1488,7 +1527,7 @@ export class FlowEngine extends EventEmitter {
         resolving = lane === undefined
           ? this.resolveNow(run.id, nodeId, 'retry', undefined, 'conductor')
           : this.resolveTask(run.id, this.mustGet(run.id), nodeId, 'retry', { taskId: lane, visit }, 'conductor');
-      } else if (decision === 'proceed' || decision === 'extra_rework' || decision === 'rework_task') {
+      } else if (decision === 'proceed' || decision === 'extra_rework' || decision === 'rework_task' || decision === 'loop_more' || decision === 'loop_next_model') {
         this.decideNow(run.id, { nodeId, visit, action: decision, ...(lane !== undefined && { taskId: lane }) }, 'conductor');
       }
 
@@ -1499,7 +1538,7 @@ export class FlowEngine extends EventEmitter {
       if (lane !== undefined) {
         const task = step.tasks?.[lane];
         applied = !task?.pause && (task?.status === 'queued' || task?.status === 'merge_wait');
-      } else if (retry || taskId !== undefined) {
+      } else if (retry || taskId !== undefined || decision === 'loop_more' || decision === 'loop_next_model') {
         applied = step.status === 'running' && !step.pause;
       } else if (decision === 'proceed') {
         applied = step.status === 'done';
@@ -1536,6 +1575,7 @@ export class FlowEngine extends EventEmitter {
   private kill(ctx: LiveContext): void {
     ctx.dead = true;
     for (const controller of ctx.controllers.values()) controller.abort();
+    ctx.stopper.abort();
     this.signal(ctx);
   }
 
@@ -1568,8 +1608,10 @@ export class FlowEngine extends EventEmitter {
     const liveStep = (r: FlowRun) => !this.stopped && !ctx.dead && !ctx.aborting && r.finishedAt === undefined && r.status === 'running'
       && r.current === nodeId && r.steps[nodeId]?.status === 'running';
     const liveAttempt = (r: FlowRun, attemptId: string) => liveStep(r) && (r.steps[nodeId].currentAttemptIds ?? []).includes(attemptId);
+    const stopper = new AbortController();
     const ctx: LiveContext = {
       runId, node, fresh, repoPath, docDir, dead: false, aborting: false, controllers: new Map(), inflight: new Map(), changed: newSignal(),
+      stopper, signal: stopper.signal,
       worktree: run.worktree!,
       baseCommit: run.baseCommit!,
       wt: this.wt,
@@ -1621,6 +1663,8 @@ export class FlowEngine extends EventEmitter {
         if (!real) throw new Error(`산출물을 문서 폴더 안에서 찾을 수 없음: ${record.id}`);
         return fs.readFileSync(real, 'utf8');
       },
+      runFile: (name) => path.join(this.deps.runDir, `${runId}-${name}`),
+      command: (id) => this.deps.policy().command(id),
       waitChange: () => ctx.changed.promise,
       alive: () => {
         const current = this.deps.store.get(runId);
@@ -1629,6 +1673,7 @@ export class FlowEngine extends EventEmitter {
       abortAll: () => {
         ctx.aborting = true;
         for (const controller of ctx.controllers.values()) controller.abort();
+        stopper.abort();
       },
       checkLimit: async (roles, kind) => {
         if (roles.length === 0) return null;
@@ -2153,10 +2198,8 @@ export class FlowEngine extends EventEmitter {
       const implement = nodeOf(def, id)?.implement;
       const command = implement?.mode === 'loop' ? implement.loop?.command : undefined;
       if (command === undefined) continue;
-      const allowed = policy.command(command);
-      if (!allowed || allowed.cwd !== 'worktree' || allowed.needsApprove) {
-        problems.push(`노드 "${id}": 반복의 확인 명령 ${command}를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)`);
-      }
+      const problem = loopCommandProblem(id, command, policy.command(command));
+      if (problem) problems.push(problem);
     }
     return problems;
   }

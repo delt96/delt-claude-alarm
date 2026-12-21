@@ -33,7 +33,9 @@ export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits'
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
 const START_KINDS = ['chat', 'write', 'implement'] as const;
-const DECISION_ACTIONS = ['approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task', 'rule_findings'] as const;
+const DECISION_ACTIONS = [
+  'approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task', 'rule_findings', 'loop_more', 'loop_next_model',
+] as const;
 const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
 const DEFINITIONS = '/api/flows/definitions';
@@ -168,6 +170,7 @@ export class FlowManager {
       docsWriter: writeContainedDoc,
       now: Date.now,
       askCommand: options.askCommand ?? (script ? [process.execPath, script] : ['claude-alarm']),
+      runDir: path.join(dir, 'loop'),
     });
     this.engine.on('run', this.queueRun);
   }

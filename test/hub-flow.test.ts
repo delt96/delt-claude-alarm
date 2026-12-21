@@ -633,6 +633,21 @@ test('flow_decision carries rulings and refuses bad values', async (t) => {
   assert.equal('rulings' in decisions[1], false);
 });
 
+test('loop decisions pass through flow_decision', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: Array<Record<string, unknown>> = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (_runId: string, d: Record<string, unknown>) => { decisions.push(d); });
+  await fx.start();
+  const cookie = await socket(t);
+  for (const action of ['loop_more', 'loop_next_model']) {
+    const result = await decide(cookie, { runId: 'run1', nodeId: 'loop', visit: 4, action });
+    assert.equal(result.ok, true, result.error);
+  }
+  assert.deepEqual(decisions.map((d) => [d.nodeId, d.visit, d.action]), [['loop', 4, 'loop_more'], ['loop', 4, 'loop_next_model']]);
+  assert.equal((await decide(cookie, { runId: 'run1', nodeId: 'loop', visit: 4, action: 'loop_forever' })).ok, false);
+  assert.equal(decisions.length, 2);
+});
+
 test('cleanup answers 409 while the worktree folder is in use and finishes on a later cleanup', {
   skip: process.platform !== 'win32' && 'only Windows refuses to delete a process working directory',
 }, async (t) => {

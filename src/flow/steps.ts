@@ -2,7 +2,9 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath } from './definition.js';
+import { loopStep, roundSummaryLine } from './loop.js';
 import { runParallel } from './parallel.js';
+import type { AllowedCommand } from './policy.js';
 import { fixAssignee, nodeRoles, roleLabel, taskReviewOf } from './roles.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
@@ -68,6 +70,8 @@ export interface StepContext {
   readonly repoPath: string;
   readonly baseCommit: string;
   readonly wt: WorktreeOps;
+  // Aborted once the context dies or abortAll cuts it; for work that is not an agent call, such as a check command.
+  readonly signal: AbortSignal;
   now(): number;
   run(): FlowRun;
   callAgent(call: AgentCall): Promise<CallResult>;
@@ -79,6 +83,10 @@ export interface StepContext {
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
   writeArtifact(attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[] }): ArtifactRecord | null;
   readArtifact(record: ArtifactRecord): string;
+  // A file of this run kept beside the run files, outside the worktree; its folder is made by the first write.
+  runFile(name: string): string;
+  // The allowed command as the config reads now.
+  command(id: string): AllowedCommand | null;
   // Settles on the next notify or when this context dies. Called after the death it never settles: race it with the work being waited on.
   waitChange(): Promise<void>;
   // A limit_wait body only when every entry of the list is over its limit.
@@ -99,6 +107,8 @@ export const BRIEF_HEAD = {
   review: '리뷰 단계다. 아래 변경을 검토한다. 파일을 만들거나 고치지 않는다.',
   conductor: '지휘 단계다. 이 흐름 실행의 판단을 맡는다. 파일을 만들거나 고치지 않는다. 묻는 것에 정해진 형식으로만 답한다.',
   helper: '도움 요청이다. 다른 AI가 작업 중에 의견을 묻는다. 파일을 만들거나 고치지 않고 답만 한다.',
+  loop: '반복 구현 단계다. 지금 폴더(이 실행의 worktree)에서 아래 성공 목표를 향해 한 바퀴 작업한다. 커밋은 하지 않는다(허브가 바퀴마다 커밋한다).',
+  judge: '판정 단계다. 아래 성공 목표가 지금 worktree에서 이뤄졌는지 본다. 파일을 만들거나 고치지 않는다.',
 };
 
 const SEVERITIES = new Set(['critical', 'important', 'minor']);
@@ -225,7 +235,7 @@ export function latestActiveBefore(run: FlowRun, nodeId: string): ArtifactRecord
   return activeBefore(run, nodeId).at(-1) ?? null;
 }
 
-function reworkNotes(run: FlowRun, nodeId: string) {
+export function reworkNotes(run: FlowRun, nodeId: string) {
   return run.decisions.filter((d) => d.active && d.reworkTo === nodeId && typeof d.comment === 'string' && !isBlank(d.comment));
 }
 
@@ -276,7 +286,7 @@ export function notCompleted(c: CallResult): StepOutcome | null {
   return fail(c.result.error ? `${why}: ${c.result.error}` : why);
 }
 
-function failAttempt(ctx: StepContext, attemptId: string, error: string): StepOutcome {
+export function failAttempt(ctx: StepContext, attemptId: string, error: string): StepOutcome {
   ctx.settle(attemptId, { outcome: 'failed', error });
   return fail(error);
 }
@@ -744,6 +754,7 @@ function taskResultLine(step: StepState, task: PlanTask, parallel: boolean): str
 
 function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]): string {
   const step = run.steps[node.id];
+  if (node.implement?.mode === 'loop') return [`# 구현 결과: ${node.label}`, '', ...(step.loop?.rounds ?? []).map(roundSummaryLine)].join('\n');
   const parallel = node.implement?.mode === 'parallel';
   const lines = [`# 구현 결과: ${node.label}`, '', ...tasks.map((task) => taskResultLine(step, task, parallel))];
   const fixes = step.attempts.filter((a) => a.taskId === undefined).flatMap((a) => a.checkpoint.commits);
@@ -779,12 +790,16 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
     before = taken;
   }
   const run = ctx.run();
-  const tasks = planTasksOf(run, node.id, ctx.readArtifact);
+  const loop = node.implement?.mode === 'loop';
+  const tasks = loop ? [] : planTasksOf(run, node.id, ctx.readArtifact);
   const context = inputText(ctx, run, true);
-  const leftover = ctx.fresh ? '' : await leftoverNote(ctx, run);
+  const leftover = ctx.fresh || loop ? '' : await leftoverNote(ctx, run);
   const notes = reworkNotes(run, node.id);
 
-  if (notes.length > 0 && tasks.every((t) => run.steps[node.id].tasksDone.includes(t.id))) {
+  if (loop) {
+    const out = await loopStep(ctx, context);
+    if (out) return out;
+  } else if (notes.length > 0 && tasks.every((t) => run.steps[node.id].tasksDone.includes(t.id))) {
     // Everything was built already: a rejection comes back as one fix on top of the committed work, never a reset.
     const fixedThisPass = run.steps[node.id].attempts.some((a) => !a.side && a.taskId === undefined
       && a.outcome === 'completed' && a.startedAt >= (run.steps[node.id].startedAt ?? 0));

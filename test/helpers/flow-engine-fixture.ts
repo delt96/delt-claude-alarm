@@ -94,11 +94,12 @@ export class FakeAgent {
 
 function defaultResult(req: AgentRequest, role: Role, index: number): AgentResult {
   const text = role === 'plan' ? PLAN_TEXT : role === 'summary' ? '# 설계\n대화 요약' : `${role} answer ${index}`;
-  const json = role === 'review' ? { verdict: 'pass', findings: [] } : role === 'conductor' ? conductorAnswer(req.brief) : null;
+  const json = role === 'review' ? { verdict: 'pass', findings: [] } : role === 'judge' ? { achieved: true, remaining: [] }
+    : role === 'conductor' ? conductorAnswer(req.brief) : null;
   return {
     status: 'completed',
     text: json ? JSON.stringify(json) : text,
-    structured: role === 'review' || (role === 'conductor' && req.ai === 'codex' && req.outputSchema) ? json : null,
+    structured: role === 'review' || role === 'judge' || (role === 'conductor' && req.ai === 'codex' && req.outputSchema) ? json : null,
     error: null,
     threadRef: { ai: req.ai, id: `thread-${index}` },
     durationMs: 1,
@@ -324,6 +325,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   };
   const policyBox = { current: new FlowPolicy(config) };
   const runsDir = opts.runsDir ?? path.join(root, 'runs');
+  const runDir = path.join(root, 'loop');
   const store = new RunStore(runsDir);
   const catalog = new FlowCatalog({ policy: () => policyBox.current, file: defsFile });
   const agent = new FakeAgent();
@@ -364,6 +366,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     docsWriter: opts.docsWriter ?? writeContainedDoc,
     now,
     newId,
+    runDir,
     ...(opts.askCommand && { askCommand: opts.askCommand }),
     ...(opts.helperTimeoutMs !== undefined && { helperTimeoutMs: opts.helperTimeoutMs }),
   });
@@ -379,7 +382,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   }
 
   const fx = {
-    root, repo, docs, defsFile, runsDir, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
+    root, repo, docs, defsFile, runsDir, runDir, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
     confirmCalls, endCalls, policyBox, config,
     setPolicy(next: Record<string, unknown>) {
       policyBox.current = new FlowPolicy({ ...config, ...next } as ConstructorParameters<typeof FlowPolicy>[0]);
