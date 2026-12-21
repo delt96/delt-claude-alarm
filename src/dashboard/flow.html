@@ -67,8 +67,6 @@
   .flow-tools button[hidden] { display: none; }
   .editbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
   .editbar[hidden], .editbar [hidden] { display: none; }
-  .editbar label { display: flex; align-items: center; gap: 6px; color: var(--text-dim); }
-  .editbar input { width: 240px; color: var(--text); }
   .editbar .grow { flex: 1; min-width: 0; }
   .issues { max-height: 132px; overflow-y: auto; padding: 6px 12px; border-top: 1px solid var(--border); background: var(--surface-2); font-size: 12px; }
   .issues[hidden] { display: none; }
@@ -175,6 +173,22 @@
   .node-form .ro { display: flex; flex-direction: column; gap: 2px; }
   .node-form .ro span:first-child { color: var(--text-dim); }
   .node-form .why { font-size: 12px; color: var(--text-dim); }
+  .role-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+  .role-chips .chip { display: inline-flex; align-items: center; gap: 3px; padding: 0 3px 0 8px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); cursor: grab; }
+  .role-chips .chip.c { border-color: #d97757; }
+  .role-chips .chip.x { border-color: #10a37f; }
+  .role-chips .chip.g { border-color: #4285f4; }
+  .role-chips .chip button { min-height: 24px; min-width: 24px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-dim); }
+  .role-chips .chip button:hover { color: var(--text); background: var(--surface); }
+  .role-chips .arrow { color: var(--text-dim); }
+  .role-picker[open] { flex-basis: 100%; }
+  .role-add { display: inline-block; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); cursor: pointer; }
+  .role-add::-webkit-details-marker { display: none; }
+  .role-add:hover, .role-picker[open] .role-add { border-color: var(--accent); }
+  .role-choices { display: grid; gap: 4px; max-height: 200px; overflow-y: auto; padding: 4px; margin-top: 4px; border: 1px solid var(--border); border-radius: 6px; }
+  .role-choices button { text-align: left; }
+  .role-choices button:disabled { opacity: 1; color: var(--text-dim); }
+  .role-choices button .why { display: block; }
   .box { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
   .box.attn { border-color: var(--yellow); }
   .box.bad { border-color: var(--red); }
@@ -258,7 +272,6 @@
   <div class="notice" id="notice" hidden></div>
   <div class="runbar" id="runBar" hidden></div>
   <div class="editbar" id="editBar" hidden>
-    <label>이름 <input id="editName" type="text" aria-label="흐름 이름"></label>
     <button id="editSave" type="button" class="primary">저장</button>
     <button id="editCancel" type="button">취소</button>
     <span id="editDirty" class="warn" hidden>저장 안 됨 ●</span>
@@ -566,6 +579,29 @@
     return [...(metaFlow.reasons || []), ...(metaFlow.preflight || [])];
   }
 
+  function rolesOfNode(node) {
+    if (!node) return [];
+    if (node.roles !== undefined) return node.roles;
+    const { ai, model, effort } = node;
+    return ai ? [{ ai, ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) }] : [];
+  }
+
+  function nodeAiOf(node) {
+    return (rolesOfNode(node)[0] || {}).ai;
+  }
+
+  function limitKindFor(node, ai) {
+    return rolesOfNode(node).some((role) => role.ai === ai) ? node.kind : undefined;
+  }
+
+  function taskReviewOf(implement) {
+    if (!implement) return undefined;
+    if (implement.taskReview) return implement.taskReview;
+    if (!implement.reviewEach) return undefined;
+    const { ai, model, effort, ...fields } = implement.reviewEach;
+    return { ...fields, reviewers: [rolesOfNode({ ai, model, effort })] };
+  }
+
   function chatComposer(run, pending) {
     const closed = { nodeId: null, canSend: false, canConfirm: false, note: '' };
     if (!run || !run.steps || run.finishedAt !== undefined) return closed;
@@ -574,7 +610,7 @@
     if (!node || node.kind !== 'chat' || !step) return closed;
     const locked = (note) => ({ nodeId: node.id, canSend: false, canConfirm: false, note });
     if (pending && pending.runId === run.id && run.rev <= pending.rev) return locked('보내는 중…');
-    if (step.status === 'running') return locked((AI_NAMES[node.ai] || 'AI') + '가 답하는 중… (보내기 잠김)');
+    if (step.status === 'running') return locked((AI_NAMES[nodeAiOf(node)] || 'AI') + '가 답하는 중… (보내기 잠김)');
     if (step.pause && step.pause.kind === 'chat') return { nodeId: node.id, canSend: true, canConfirm: true, note: '' };
     return locked('대화를 기다리는 중이 아님');
   }
@@ -619,8 +655,39 @@
   function implementText(node) {
     const impl = node && node.implement;
     if (!impl) return '';
-    if (impl.mode === 'parallel') return '동시에 · 최대 ' + (impl.maxParallel ?? 3) + (impl.reviewEach ? ' · 작업마다 리뷰' : '');
-    return impl.reviewEach ? '순서대로 · 작업마다 리뷰' : '';
+    const reviews = taskReviewOf(impl)?.reviewers.length;
+    if (impl.mode === 'parallel') return '동시에 · 최대 ' + (impl.maxParallel ?? 3) + (reviews ? ' · 작업마다 리뷰' : '');
+    return reviews ? '순서대로 · 작업마다 리뷰' : '';
+  }
+
+  function onFailText(onFail) {
+    if (!onFail || onFail.mode === 'ask') return '멈추고 묻기';
+    if (onFail.mode === 'retry') return onFail.times + '회 다시 시도 뒤 묻기';
+    return '건너뛰기';
+  }
+
+  function settingsRows(def, n) {
+    const rows = [['종류', KIND_NAMES[n.kind] || n.kind]];
+    const roles = rolesOfNode(n);
+    rows.push(['담당', roles.length ? roleListText(roles) : n.kind === 'report' ? '없음 — 허브가 정해진 틀로 작성' : '없음']);
+    const label = (id) => (nodeOf(def, id) || { label: id }).label;
+    if (n.write && n.write.plan) rows.push(['산출물', '구현계획(작업 목록)']);
+    const impl = n.implement;
+    if (impl) {
+      const mode = impl.mode === 'parallel' ? '동시에 · 최대 ' + (impl.maxParallel ?? 3)
+        : impl.mode === 'loop' ? '반복' : '작업 하나씩 순서대로';
+      rows.push(['방식', mode]);
+      const r = taskReviewOf(impl);
+      if (r?.reviewers.length) rows.push(['작업마다 리뷰', '검토자 ' + r.reviewers.length + '명 · 되돌림 ' + (r.maxRework ?? 2) + '회']);
+      if (impl.tiers) rows.push(['등급', impl.tiers.order.length + '개']);
+      if (impl.loop) rows.push(['반복', '최대 ' + (impl.loop.maxRounds ?? 5) + '바퀴']);
+    }
+    if (def.conductor) rows.push(['지휘자', roleListText(def.conductor.roles)]);
+    if (n.review) rows.push(['반려 시 되돌림', n.review.reworkTo ? label(n.review.reworkTo) : '없음 — 반려 선을 그으세요'], ['최대 되돌림', (n.review.maxRework ?? 2) + '회']);
+    if (n.approve && n.approve.reworkTo) rows.push(['반려 시 기본 되돌림', label(n.approve.reworkTo)]);
+    if (n.kind !== 'approve' && n.kind !== 'report') rows.push(['실패 시', onFailText(n.onFail)]);
+    rows.push(['지시문', n.instruction || '기본 지시문']);
+    return rows;
   }
 
   function taskSummaryText(step, tasks) {
@@ -682,9 +749,125 @@
     }
   }
 
+  const ROLE_EFFORT = /^(minimal|low|medium|high|xhigh|max)$/;
+  const MAX_ROLES = 5;
+
+  function shortModel(model) {
+    const name = model.split('-').filter((part) => part && !/^(gemini|gpt|claude|[0-9.]+)$/.test(part) && !ROLE_EFFORT.test(part)).at(-1);
+    return name ? name[0].toUpperCase() + name.slice(1) : model;
+  }
+
+  function roleText(a) {
+    if (!a.model) return AI_NAMES[a.ai] || a.ai;
+    const embedded = a.ai === 'gemini' && a.model.split('-').find((part) => ROLE_EFFORT.test(part));
+    return [shortModel(a.model), embedded || a.effort].filter(Boolean).join(' ');
+  }
+
+  function roleListText(list) {
+    return list.map(roleText).join(' → ');
+  }
+
+  function sameRole(a, b) {
+    return a.ai === b.ai && (a.model || '') === (b.model || '') && (a.effort || '') === (b.effort || '');
+  }
+
+  function addRole(list, combo) {
+    if (list.length >= MAX_ROLES || list.some((a) => sameRole(a, combo))) return [...list];
+    const { ai, model, effort } = combo;
+    return [...list, { ai, ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) }];
+  }
+
+  function removeRole(list, index) {
+    return list.filter((_, i) => i !== index);
+  }
+
+  function moveRole(list, from, to) {
+    const copy = [...list];
+    if (Number.isInteger(from) && Number.isInteger(to) && from >= 0 && to >= 0 && from < copy.length && to < copy.length) {
+      const [role] = copy.splice(from, 1);
+      copy.splice(to, 0, role);
+    }
+    return copy;
+  }
+
+  function comboChoices(combos, opts) {
+    return Object.entries(combos || {}).flatMap(([ai, list]) => {
+      if (!isAiName(ai) || !Array.isArray(list)) return [];
+      let why = '';
+      if (opts.writes && !opts.allowFullAccess) why = '구현 전체 권한이 꺼져 있음';
+      else if (opts.writes && ai === 'gemini' && !opts.geminiWrite) why = 'Gemini 구현 쓰기를 실측으로 확인하지 못함';
+      return list.map(({ model, effort }) => ({ ai, model, effort, text: roleText({ ai, model, effort }), disabled: !!why, why }));
+    });
+  }
+
+  function roleChipsHtml(list, field, opts) {
+    const borders = { claude: 'c', codex: 'x', gemini: 'g' };
+    const chips = list.map((a, i) => '<span class="chip ' + (borders[a.ai] || '') + '" draggable="true" data-role-index="' + i + '">'
+      + esc(roleText(a)) + '<button type="button" data-role-remove="' + i + '" aria-label="' + esc(roleText(a) + ' 제거') + '">✕</button></span>');
+    const choices = comboChoices(opts.combos, opts).map(({ ai, model, effort, text, disabled, why }) => {
+      const role = { ai, model, effort };
+      const unavailable = disabled || list.some((a) => sameRole(a, role)) || list.length >= MAX_ROLES;
+      return '<button type="button" data-role-add="' + esc(JSON.stringify(role)) + '"' + (unavailable ? ' disabled' : '') + '>'
+        + esc(text) + ' <span class="dim">' + esc(AI_NAMES[ai]) + '</span>'
+        + (why ? ' <span class="why">' + esc(why) + '</span>' : '') + '</button>';
+    });
+    return '<div class="role-chips" data-role-field="' + esc(field) + '">' + chips.join('<span class="arrow" aria-hidden="true">→</span>')
+      + '<details class="role-picker"><summary class="role-add">+ 모델</summary><div class="role-choices">'
+      + (list.length >= MAX_ROLES ? '<span class="why">모델은 최대 5개까지 고를 수 있습니다.</span>' : '')
+      + (choices.join('') || '<span class="why">허용된 모델 조합이 없습니다.</span>') + '</div></details></div>';
+  }
+
+  function setOptionalRoles(target, key, list) {
+    if (list.length) target[key] = list;
+    else delete target[key];
+  }
+
+  function applyRoles(node, path, list) {
+    if (path === 'roles') return { ...node, roles: list };
+    if (!node.implement) {
+      if (node.kind === 'implement' && path === 'implement.fixAll' && list.length) {
+        return { ...node, implement: { mode: 'sequential', fixAll: list } };
+      }
+      return node;
+    }
+    const implement = JSON.parse(JSON.stringify(node.implement));
+    const review = implement.taskReview;
+    const tierPrefix = 'implement.tiers.roles.';
+    if (path.startsWith(tierPrefix) && implement.tiers) {
+      implement.tiers.roles = { ...implement.tiers.roles, [path.slice(tierPrefix.length)]: list };
+    } else if (path === 'implement.fixAll') {
+      setOptionalRoles(implement, 'fixAll', list);
+    } else if (path === 'implement.taskReview.recheck' && review) {
+      setOptionalRoles(review, 'recheck', list);
+    } else if (path === 'implement.loop.judge' && implement.loop) {
+      setOptionalRoles(implement.loop, 'judge', list);
+    } else {
+      const indexed = /^(implement\.[\w.]+)\[(\d+)\](\.roles)?$/.exec(path);
+      if (!indexed) return node;
+      const [, prefix, position, suffix = ''] = indexed;
+      const targets = {
+        'implement.taskReview.reviewers[]': review?.reviewers,
+        'implement.taskReview.fixRounds[]': review?.fixRounds,
+        'implement.helpers[].roles': implement.helpers,
+        'implement.askable[].roles': implement.askable,
+      };
+      const rows = targets[prefix + '[]' + suffix];
+      const index = Number(position);
+      if (!rows || index >= rows.length) return node;
+      if (prefix === 'implement.taskReview.reviewers') rows[index] = list;
+      else rows[index][prefix === 'implement.taskReview.fixRounds' ? 'by' : 'roles'] = list;
+    }
+    return { ...node, implement };
+  }
+
+  function nodeRoleText(n) {
+    const roles = rolesOfNode(n);
+    if (!roles.length) return n.kind === 'report' ? '허브가 작성' : 'AI 없음';
+    return roleText(roles[0]) + (roles.length > 1 ? ' 외 ' + (roles.length - 1) : '');
+  }
+
   function comboText(n) {
-    if (!n.ai) return n.kind === 'report' ? '허브가 작성' : 'AI 없음';
-    return [AI_NAMES[n.ai] || n.ai, n.model, n.effort].filter(Boolean).join(' · ');
+    return (KIND_NAMES[n.kind] || n.kind) + ' · ' + nodeRoleText(n);
   }
 
   // Main-path steps first, then the rest in list order, so every node gets its own number even mid-edit.
@@ -703,7 +886,7 @@
     const extra = node.kind === 'implement' ? implementText(node)
       : node.kind === 'write' && node.write && node.write.plan ? '구현계획' : '';
     return '<div class="node-title">' + esc((index + 1) + ' ' + node.label) + '</div>'
-      + '<div class="node-line">' + esc(KIND_NAMES[node.kind] || node.kind) + ' · ' + esc(comboText(node)) + '</div>'
+      + '<div class="node-line">' + esc(comboText(node)) + '</div>'
       + (extra ? '<div class="node-line">' + esc(extra) + '</div>' : '')
       + (step ? '<div class="node-status">' + esc(stepStatusText(step)) + '</div>' : '');
   }
@@ -788,7 +971,8 @@
   function newNode(kind, nodes, combos, x) {
     const node = { id: nextNodeId(kind, nodes), kind, label: KIND_NAMES[kind] || kind, x: Number.isFinite(x) ? x : 0, y: 0 };
     if (!NO_AI_KINDS.includes(kind)) {
-      node.ai = Object.keys(combos || {}).find((ai) => Object.prototype.hasOwnProperty.call(AI_NAMES, ai) && Array.isArray(combos[ai]) && combos[ai].length > 0) || 'claude';
+      const ai = Object.keys(combos || {}).find((ai) => isAiName(ai) && Array.isArray(combos[ai]) && combos[ai].length > 0) || 'claude';
+      node.roles = [{ ai }];
     }
     return node;
   }
@@ -911,7 +1095,7 @@
   }
 
   function editSnapshot(edit) {
-    return stableJson({ name: edit.name, nodes: (edit.nodes || []).map(snapshotNode), edges: edit.edges });
+    return stableJson({ name: edit.name, nodes: (edit.nodes || []).map(snapshotNode), edges: edit.edges, conductor: edit.conductor });
   }
 
   function isDirty(edit) {
@@ -942,10 +1126,11 @@
       const id = typeof issue.nodeId === 'string' ? issue.nodeId : fallbackId;
       const node = id === null ? null : (nodes || []).find((n) => n.id === id) || null;
       const code = typeof issue.code === 'string' ? issue.code : '';
+      const text = (Object.prototype.hasOwnProperty.call(DEF_ERROR_TEXT, code) && DEF_ERROR_TEXT[code]) || issue.message || code || '알 수 없는 문제';
       rows.push({
         level, code, nodeId: node ? node.id : null,
         where: id === null ? '흐름 전체' : node ? node.label || node.id : id + ' (지운 노드)',
-        text: (Object.prototype.hasOwnProperty.call(DEF_ERROR_TEXT, code) && DEF_ERROR_TEXT[code]) || issue.message || code || '알 수 없는 문제',
+        text: code === 'bad_value' && issue.message ? text + ' — ' + issue.message : text,
       });
     };
     for (const e of errors || []) add('error', e, null);
@@ -985,15 +1170,45 @@
     return ' — 경고 ' + rows.length + '건(실행 전에 확인하세요): ' + shown.join(' / ') + (rest > 0 ? ' 외 ' + rest + '건' : '');
   }
 
-  // A deep copy, so canvas and form edits never reach the loaded definitions list.
+  // A deep copy in the stored shape, so canvas and form edits never reach the loaded definitions list.
+  function toEditShape(def) {
+    const copy = JSON.parse(JSON.stringify(def || {}));
+    copy.nodes = (copy.nodes || []).map((node) => {
+      const { ai, model, effort, ...stored } = node;
+      if (stored.roles === undefined && ai !== undefined) stored.roles = rolesOfNode({ ai, model, effort });
+      if (stored.implement?.reviewEach) {
+        stored.implement.taskReview = taskReviewOf(stored.implement);
+        delete stored.implement.reviewEach;
+      }
+      return stored;
+    });
+    copy.edges = copy.edges || [];
+    return copy;
+  }
+
   function startEdit(source, opts) {
-    const copy = JSON.parse(JSON.stringify({ nodes: (source && source.nodes) || [], edges: (source && source.edges) || [] }));
+    const copy = toEditShape(source);
     const edit = {
-      sourceId: source && source.id, id: opts.id || null, name: String(opts.name ?? ''), nodes: copy.nodes, edges: copy.edges,
+      sourceId: copy.id, id: opts.id || null, name: String(opts.name ?? ''), nodes: copy.nodes, edges: copy.edges,
+      ...(copy.conductor !== undefined && { conductor: copy.conductor }),
       hash: opts.hash, base: '', errors: [], warnings: {},
     };
     edit.base = editSnapshot(edit);
     return edit;
+  }
+
+  function editSaveBody(edit) {
+    const { name, nodes, edges, conductor, hash: baseHash } = edit;
+    return JSON.parse(JSON.stringify({ name, nodes, edges, conductor, baseHash }));
+  }
+
+  function applyConductor(edit, list, autoProceed) {
+    if (list.length) edit.conductor = { roles: list, ...(autoProceed !== undefined && { autoProceed }) };
+    else delete edit.conductor;
+  }
+
+  function editSelection(edit, selectedNode) {
+    return edit && edit.nodes.some((n) => n.id === selectedNode) ? selectedNode : null;
   }
 
   function rawDefOf(defs, id) {
@@ -1069,10 +1284,10 @@
     return typeof value === 'string' && Object.prototype.hasOwnProperty.call(AI_NAMES, value);
   }
 
-  // Which form rows a node kind shows. Approve and report run no AI, so they have no AI, model or instruction.
+  // Which form rows a node kind shows. Approve and report run no AI, so they need no roles or instruction.
   function formFieldsFor(kind, node) {
     const fields = ['label'];
-    if (!NO_AI_KINDS.includes(kind)) fields.push('ai', 'model', 'effort', 'instruction');
+    if (!NO_AI_KINDS.includes(kind)) fields.push('roles', 'instruction');
     fields.push('onFail');
     if (kind === 'write') fields.push('write.plan');
     if (kind === 'implement') {
@@ -1103,7 +1318,7 @@
     return items;
   }
 
-  const FORM_RANGES = { 'onFail.times': [1, 5], 'review.maxRework': [0, 5], 'reviewEach.maxRework': [0, 5], 'implement.maxParallel': [2, 5] };
+  const FORM_RANGES = { 'onFail.times': [1, 5], 'review.maxRework': [0, 5], 'reviewEach.maxRework': [0, 5], 'taskReview.maxRework': [0, 10], 'implement.maxParallel': [2, 5] };
 
   // undefined: left empty; null: not a number, so the input is ignored.
   function formNumber(value, field) {
@@ -1182,6 +1397,25 @@
           if (Object.keys(n.implement).every((k) => k === 'mode') && n.implement.mode !== 'parallel') delete n.implement;
         }
         return n;
+      case 'taskReview': {
+        if (n.kind !== 'implement' || typeof value !== 'boolean' || n.implement?.mode === 'loop') return node;
+        if (value) {
+          n.implement ??= { mode: 'sequential' };
+          n.implement.taskReview ??= { reviewers: [[{ ai: nodeAiOf(n) || 'claude' }]] };
+        } else if (n.implement) {
+          delete n.implement.taskReview;
+          if (Object.keys(n.implement).length === 1 && n.implement.mode === 'sequential') delete n.implement;
+        }
+        return n;
+      }
+      case 'taskReview.maxRework': {
+        const review = n.implement?.taskReview;
+        const count = formNumber(value, field);
+        if (!review || review.fixRounds?.length || count === null) return node;
+        if (count === undefined) delete review.maxRework;
+        else review.maxRework = count;
+        return n;
+      }
       case 'implement.mode':
         if (n.kind !== 'implement') return node;
         if (value === 'parallel') {
@@ -1256,6 +1490,7 @@
     if (field === 'onFail.times') value = node.onFail && node.onFail.mode === 'retry' ? node.onFail.times : undefined;
     else if (field === 'review.maxRework') value = node.review && node.review.maxRework;
     else if (field === 'reviewEach.maxRework') value = node.implement && node.implement.reviewEach && node.implement.reviewEach.maxRework;
+    else if (field === 'taskReview.maxRework') value = node.implement?.taskReview?.maxRework;
     else if (field === 'implement.maxParallel') value = node.implement && node.implement.maxParallel;
     return value === undefined || value === null ? '' : String(value);
   }
@@ -1895,13 +2130,13 @@
     return true;
   }
 
-  function openEdit(edit, focus) {
+  function openEdit(edit) {
     state.edit = edit;
     state.editSeq++;
     state.editMsg = null;
     state.editBusy = false;
     state.defNotice = null;
-    state.selectedNode = focus && edit.nodes.some((n) => n.id === focus) ? focus : null;
+    state.selectedNode = null;
     state.preview = null;
     renderAll();
     renderSide(true);
@@ -1933,7 +2168,11 @@
     const edit = startEdit(raw, { id: raw.id, name: raw.name, hash: defs.hash });
     const warnings = viewWarnings(state.savedIssues, { flowId: raw.id, defsHash: defs.hash, editing: false, runSelected: false });
     if (warnings) edit.warnings = warnings;
-    openEdit(edit, typeof focus === 'string' ? focus : null);
+    openEdit(edit);
+    if (typeof focus === 'string' && editSelection(edit, focus)) {
+      selectIssueNode(focus);
+      fitGraph();
+    }
   }
 
   async function copyFlow() {
@@ -1996,7 +2235,7 @@
     renderEditBar();
     // Send a copy: canvas edits made while the request is out must not change what the hub is told was saved.
     const sent = editSnapshot(edit);
-    const body = JSON.parse(JSON.stringify({ name: edit.name, nodes: edit.nodes, edges: edit.edges, baseHash: edit.hash }));
+    const body = editSaveBody(edit);
     edit.pendingIds = body.nodes.map((n) => n.id);
     try {
       const saved = await api('POST', '/api/flows/definitions' + (edit.id ? '/' + encodeURIComponent(edit.id) : ''), body);
@@ -2161,8 +2400,7 @@
     renderIssues();
     if (!edit) return;
     const name = $('#editName');
-    if (name.value !== edit.name) name.value = edit.name;
-    name.disabled = state.editBusy;
+    if (name) name.disabled = state.editBusy;
     $('#editSave').disabled = state.editBusy || !edit.name.trim();
     $('#editCancel').disabled = state.editBusy;
     $('#editSave').title = edit.name.trim() ? '' : '이름을 적으세요';
@@ -2243,7 +2481,7 @@
     const now = Date.now();
     const limits = state.limits || {};
     $('#limits').innerHTML = ['claude', 'codex', 'gemini'].map((ai) => {
-      const v = limitView(ai, limits[ai] || null, node && node.ai === ai ? node.kind : undefined, now);
+      const v = limitView(ai, limits[ai] || null, limitKindFor(node, ai), now);
       const cls = v.unknown ? ' unknown' : v.blocked ? ' blocked' : v.stale ? ' stale' : '';
       const tip = [v.blocked ? '차단: ' + v.reason : '', '기준: ' + v.threshold, v.resetsAt ? '리셋 ' + new Date(v.resetsAt).toLocaleString() : '', v.updatedAt ? '읽은 시각 ' + new Date(v.updatedAt).toLocaleString() : ''].filter(Boolean).join('\n');
       return '<span class="limit' + cls + '" title="' + esc(tip) + '">' + esc(limitCellText(v)) + '</span>';
@@ -2304,13 +2542,13 @@
     }
     const c = chatComposer(run, state.chatPending);
     const chatNode = nodeOf(run.definition, c.nodeId);
-    $('#chatTitle').textContent = '대화' + (chatNode ? ' — ' + chatNode.label + ' (' + comboText(chatNode) + ')' : '');
+    $('#chatTitle').textContent = '대화' + (chatNode ? ' — ' + chatNode.label + ' (' + nodeRoleText(chatNode) + ')' : '');
     const label = (id) => (nodeOf(run.definition, id) || { label: id }).label;
     const nodes = new Set(run.chat.map((m) => m.nodeId));
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     list.innerHTML = '<div class="msg user"><span class="who">작업 지시</span>' + esc(run.instruction) + '</div>'
       + run.chat.map((m) => {
-        const who = m.role === 'user' ? '나' : (AI_NAMES[(nodeOf(run.definition, m.nodeId) || {}).ai] || 'AI');
+        const who = m.role === 'user' ? '나' : (AI_NAMES[nodeAiOf(nodeOf(run.definition, m.nodeId))] || 'AI');
         return '<div class="msg ' + (m.role === 'user' ? 'user' : 'ai') + '"><span class="who">' + esc(who + (nodes.size > 1 ? ' · ' + label(m.nodeId) : '')) + '</span>' + esc(m.text) + '</div>';
       }).join('');
     if (atBottom) list.scrollTop = list.scrollHeight;
@@ -2355,8 +2593,9 @@
     editor.on('connectionSelected', focusCanvasForKeys);
     $('#drawflow').addEventListener('click', (e) => {
       const el = e.target.closest('.drawflow-node');
-      if (!el || !drawIds.has(el.id)) return;
-      state.selectedNode = drawIds.get(el.id);
+      if (el && drawIds.has(el.id)) state.selectedNode = drawIds.get(el.id);
+      else if (state.edit && (e.target === e.currentTarget || e.target === editor.precanvas)) state.selectedNode = null;
+      else return;
       state.preview = null;
       markSelected();
       renderSide(true);
@@ -2639,9 +2878,7 @@
 
   // The delete button and the Delete key both act on this node.
   function selectedEditNode() {
-    const edit = state.edit;
-    const id = edit ? state.selectedNode || defaultNode() : null;
-    return id && edit.nodes.some((n) => n.id === id) ? id : null;
+    return editSelection(state.edit, state.selectedNode);
   }
 
   function renderGraphTools() {
@@ -2655,7 +2892,7 @@
   }
 
   function markSelected() {
-    const selected = state.selectedNode || defaultNode();
+    const selected = state.edit ? selectedEditNode() : state.selectedNode || defaultNode();
     $('#drawflow').querySelectorAll('.drawflow-node').forEach((el) => el.classList.toggle('sel', drawIds.get(el.id) === selected));
     markIssues();
     renderGraphTools();
@@ -2692,28 +2929,8 @@
     return mainPathOf(src.def)[0] || (src.def.nodes[0] && src.def.nodes[0].id) || null;
   }
 
-  function onFailText(onFail) {
-    if (!onFail || onFail.mode === 'ask') return '멈추고 묻기';
-    if (onFail.mode === 'retry') return onFail.times + '회 다시 시도 뒤 묻기';
-    return '건너뛰기';
-  }
-
   function settingsHtml(def, n) {
-    const rows = [['종류', KIND_NAMES[n.kind] || n.kind]];
-    if (n.ai) rows.push(['담당 AI', AI_NAMES[n.ai] || n.ai], ['모델', n.model || '고르지 않음'], ['effort', n.effort || '고르지 않음']);
-    else rows.push(['담당 AI', n.kind === 'report' ? '없음 — 허브가 정해진 틀로 작성' : '없음']);
-    const label = (id) => (nodeOf(def, id) || { label: id }).label;
-    if (n.write && n.write.plan) rows.push(['산출물', '구현계획(작업 목록)']);
-    if (n.implement) {
-      rows.push(['방식', n.implement.mode === 'parallel' ? '동시에 · 최대 ' + (n.implement.maxParallel ?? 3) : '작업 하나씩 순서대로']);
-      const r = n.implement.reviewEach;
-      if (r) rows.push(['작업마다 리뷰', [AI_NAMES[r.ai] || r.ai, r.model, r.effort].filter(Boolean).join(' · ') + ', 되돌림 ' + (r.maxRework ?? 2) + '회']);
-    }
-    if (n.review) rows.push(['반려 시 되돌림', n.review.reworkTo ? label(n.review.reworkTo) : '없음 — 반려 선을 그으세요'], ['최대 되돌림', (n.review.maxRework ?? 2) + '회']);
-    if (n.approve && n.approve.reworkTo) rows.push(['반려 시 기본 되돌림', label(n.approve.reworkTo)]);
-    if (n.kind !== 'approve' && n.kind !== 'report') rows.push(['실패 시', onFailText(n.onFail)]);
-    rows.push(['지시문', n.instruction || '기본 지시문']);
-    return '<dl>' + rows.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>';
+    return '<dl>' + settingsRows(def, n).map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>';
   }
 
   function attemptsHtml(step) {
@@ -2914,20 +3131,47 @@
     return items.map((it) => '<option value="' + esc(it.value) + '"' + (it.value === selected ? ' selected' : '') + '>' + esc(it.text) + '</option>').join('');
   }
 
-  function aiOptions(selected) {
-    const items = Object.keys(AI_NAMES).map((ai) => ({ value: ai, text: AI_NAMES[ai] }));
-    if (!selected) items.unshift({ value: '', text: '고르세요' });
-    else if (!isAiName(selected)) items.push({ value: selected, text: selected + ' (알 수 없음)' });
-    return optionsHtml(items, selected);
+  function rolePickerOptions(writes) {
+    return { combos: state.meta?.combos, writes, allowFullAccess: state.defs?.allowFullAccess, geminiWrite: state.meta?.geminiWrite };
   }
 
-  // Model and effort for the node itself (prefix '') or its per-task review (prefix 'reviewEach.').
-  function comboFieldsHtml(target, prefix) {
-    const combos = state.meta && state.meta.combos;
-    const select = (field, title) => '<label>' + title + '<select data-field="' + prefix + field + '">'
-      + optionsHtml(comboOptions(combos, target, field), target[field] || '') + '</select></label>';
-    return '<label>담당 AI<select data-field="' + prefix + 'ai">' + aiOptions(target.ai) + '</select></label>'
-      + '<div class="pair">' + select('model', '모델') + select('effort', 'effort') + '</div>';
+  function wireRoleChips(box, list, update) {
+    const field = box.dataset.roleField;
+    const change = (next, focusPicker) => {
+      update(next);
+      renderSide(true);
+      if (focusPicker) {
+        const chips = [...$('#side').querySelectorAll('[data-role-field]')].find((el) => el.dataset.roleField === field);
+        chips?.querySelector('summary').focus();
+      }
+    };
+    box.querySelectorAll('[data-role-add]:not([disabled])').forEach((button) => {
+      button.onclick = () => change(addRole(list, JSON.parse(button.dataset.roleAdd)), true);
+    });
+    box.querySelectorAll('[data-role-remove]').forEach((button) => {
+      button.onclick = () => change(removeRole(list, Number(button.dataset.roleRemove)), true);
+    });
+    let from = null;
+    box.querySelectorAll('[data-role-index]').forEach((chip) => {
+      const to = Number(chip.dataset.roleIndex);
+      chip.ondragstart = (e) => {
+        from = to;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(to));
+      };
+      chip.ondragover = (e) => {
+        if (from === null) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+      };
+      chip.ondrop = (e) => {
+        if (from === null) return;
+        e.preventDefault();
+        if (from !== to) change(moveRole(list, from, to), false);
+        from = null;
+      };
+      chip.ondragend = () => { from = null; };
+    });
   }
 
   function numberHtml(field, value, title, placeholder) {
@@ -2941,7 +3185,11 @@
     const has = (f) => fields.includes(f);
     const labelOf = (id) => (edit.nodes.find((n) => n.id === id) || { label: id }).label;
     const parts = ['<label>이름<input type="text" data-field="label" data-live value="' + esc(node.label) + '"></label>'];
-    if (has('ai')) parts.push(comboFieldsHtml(node, ''), '<div class="why">비워 두면 실행할 때 허용 조합의 기본값을 씁니다.</div>');
+    if (has('roles')) {
+      const writes = node.kind === 'implement';
+      parts.push('<fieldset><span>' + (writes ? '기본 담당' : '담당') + '</span>'
+        + roleChipsHtml(rolesOfNode(node), 'roles', rolePickerOptions(writes)) + '</fieldset>');
+    }
     if (has('instruction')) {
       parts.push('<label>지시문<textarea data-field="instruction" data-live placeholder="비우면 기본 지시문">' + esc(node.instruction || '') + '</textarea></label>');
     }
@@ -2960,12 +3208,14 @@
         + (has('implement.maxParallel') ? numberHtml('implement.maxParallel', node.implement.maxParallel, '최대 동시 수(2~5)', '기본 3')
           + '<div class="why">계획의 \'의존:\'·\'파일:\' 줄로 함께 돌 작업을 고릅니다. 파일 줄이 없는 작업은 혼자 돕니다.</div>' : '') + '</fieldset>');
     }
-    if (has('reviewEach')) {
-      const each = node.implement && node.implement.reviewEach;
-      parts.push('<label class="check"><input type="checkbox" data-field="reviewEach"' + (each ? ' checked' : '') + '>작업마다 리뷰</label>');
-      if (each) {
-        parts.push('<fieldset>' + comboFieldsHtml(each, 'reviewEach.')
-          + numberHtml('reviewEach.maxRework', each.maxRework, '되돌림 횟수(0~5)', '기본 2') + '</fieldset>');
+    if (has('reviewEach') && node.implement?.mode !== 'loop') {
+      const review = node.implement?.taskReview;
+      parts.push('<label class="check"><input type="checkbox" data-field="taskReview"' + (review ? ' checked' : '') + '>작업마다 리뷰</label>');
+      if (review) {
+        const lists = review.reviewers.map((list, i) => roleChipsHtml(list, 'implement.taskReview.reviewers[' + i + ']', rolePickerOptions(false)));
+        const maxRework = review.fixRounds?.length ? '<span class="dim">되돌림 ' + esc(review.maxRework ?? 2) + '회</span>'
+          : numberHtml('taskReview.maxRework', review.maxRework, '되돌림 횟수(0~10)', '기본 2');
+        parts.push('<fieldset><span>검토자</span>' + lists.join('<span class="dim">와 동시에</span>') + maxRework + '</fieldset>');
       }
     }
     if (has('review.maxRework')) parts.push(numberHtml('review.maxRework', node.review && node.review.maxRework, '되돌림 횟수(0~5)', '기본 2'));
@@ -2981,16 +3231,46 @@
     return '<div class="node-form">' + parts.join('') + '</div>';
   }
 
+  function renderFlowSettings(side, edit) {
+    const list = edit.conductor?.roles || [];
+    const autoProceed = edit.conductor?.autoProceed;
+    side.innerHTML = '<h2>흐름 설정</h2><div class="node-form">'
+      + '<label>이름<input id="editName" type="text" value="' + esc(edit.name) + '"' + (state.editBusy ? ' disabled' : '') + '></label>'
+      + '<fieldset><div><b>지휘자</b> <span class="why">— 판단할 자리마다 부르는 AI. 실행 내내 같은 대화</span></div>'
+      + roleChipsHtml(list, 'conductor.roles', rolePickerOptions(false))
+      + '<div class="why">맡는 일: 작업 브리프 보강 · 리뷰 지적 판정 · 실패·소진 때 다음 수 · 합치기 충돌 · 구현 AI의 질문</div>'
+      + '<label class="check"><input id="conductorAutoProceed" type="checkbox"' + (autoProceed !== false ? ' checked' : '')
+      + (list.length ? '' : ' disabled') + '>결정하고 바로 진행 <span class="why">(확신 없을 때만 사람에게)</span></label></fieldset></div>';
+    $('#editName').oninput = (e) => {
+      edit.name = e.currentTarget.value;
+      renderEditBar();
+    };
+    $('#conductorAutoProceed').onchange = (e) => {
+      applyConductor(edit, list, e.currentTarget.checked);
+      renderEditBar();
+    };
+    wireRoleChips(side.querySelector('[data-role-field]'), list, (next) => {
+      applyConductor(edit, next, edit.conductor?.autoProceed);
+      renderEditBar();
+    });
+  }
+
   function renderEditSide() {
     const side = $('#side');
     const edit = state.edit;
     const id = selectedEditNode();
     const raw = id ? edit.nodes.find((n) => n.id === id) : null;
-    if (!raw) { side.innerHTML = '<h2>선택한 단계</h2><div class="dim">노드를 고르세요.</div>'; return; }
+    if (!raw) { renderFlowSettings(side, edit); return; }
     const node = withLineRework(raw, edit.edges);
     side.innerHTML = '<h2>선택한 단계</h2><div><b>' + esc(KIND_NAMES[node.kind] || node.kind) + '</b> <span class="dim">' + esc(node.id) + '</span></div>'
       + '<div id="nodeIssues"></div>' + nodeFormHtml(node, edit);
     renderNodeIssues();
+    const roleLists = { roles: rolesOfNode(node) };
+    node.implement?.taskReview?.reviewers.forEach((list, i) => { roleLists['implement.taskReview.reviewers[' + i + ']'] = list; });
+    side.querySelectorAll('[data-role-field]').forEach((box) => {
+      const path = box.dataset.roleField;
+      wireRoleChips(box, roleLists[path], (list) => updateEditNode(raw.id, (n) => applyRoles(n, path, list)));
+    });
     side.querySelectorAll('[data-field]').forEach((el) => {
       const field = el.dataset.field;
       const read = () => (el.type === 'checkbox' ? el.checked : el.value);
@@ -3006,7 +3286,7 @@
       } else {
         el.onchange = () => {
           updateEditNode(raw.id, (n) => applyFormValue(n, field, read(), state.meta && state.meta.combos));
-          // Other rows depend on these (effort list, retry count, per-task review); the click that changed it is over.
+          // Other rows depend on these (retry count, per-task review); the click that changed it is over.
           renderSide(true);
         };
       }
@@ -3143,11 +3423,6 @@
   $('#flowEdit').onclick = () => editFlow();
   $('#flowCopy').onclick = copyFlow;
   $('#flowDelete').onclick = deleteFlow;
-  $('#editName').oninput = () => {
-    if (!state.edit) return;
-    state.edit.name = $('#editName').value;
-    renderEditBar();
-  };
   $('#editSave').onclick = saveEdit;
   $('#editCancel').onclick = cancelEdit;
   // The dashboard asks this before it hides the Flow tab; hiding fires no beforeunload.

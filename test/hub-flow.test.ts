@@ -514,6 +514,14 @@ test('meta resolves preset nodes, reports preflight and includes catalog problem
   }
 });
 
+test('meta carries geminiWrite from the caps', async (t) => {
+  const fx = fixture(t);
+  await fx.start(fx.flow, { caps: { ...ALL_CAPS, gemini: { ...ALL_CAPS.gemini, fullWrite: false } } });
+  const res = await get(META);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).geminiWrite, false);
+});
+
 test('meta lists the allowed commands without their run arrays', async (t) => {
   const fx = fixture(t);
   await fx.start({ ...fx.flow, commands: [

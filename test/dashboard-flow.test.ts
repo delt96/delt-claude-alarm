@@ -422,18 +422,211 @@ test('a new node takes the first AI that has a combo, falls back to claude, and 
   const { newNode } = loadHelpers(FLOW_HTML);
   const combos = { claude: [], codex: [{ model: 'gpt', effort: 'high' }], gemini: [{ model: 'g', effort: 'low' }] };
   const node = plain(newNode('implement', [{ id: 'implement' }], combos, 960));
-  assert.deepEqual(node, { id: 'implement-2', kind: 'implement', label: '구현', x: 960, y: 0, ai: 'codex' });
+  assert.deepEqual(node, { id: 'implement-2', kind: 'implement', label: '구현', x: 960, y: 0, roles: [{ ai: 'codex' }] });
   const geminiFirst = { gemini: [{ model: 'g', effort: 'low' }], codex: [{ model: 'gpt', effort: 'high' }], claude: [] };
-  assert.equal(newNode('review', [], geminiFirst, 0).ai, 'gemini', 'follows the order the combos come in');
-  assert.equal(newNode('chat', [], { other: [{ model: 'x', effort: 'y' }], constructor: [{ model: 'x', effort: 'y' }], codex: [{ model: 'gpt', effort: 'high' }] }, 0).ai, 'codex', 'unknown AI names are skipped');
-  assert.equal(newNode('chat', [], { claude: [], codex: [], gemini: [] }, 0).ai, 'claude');
-  assert.equal(newNode('write', [], undefined, 0).ai, 'claude');
+  assert.equal(newNode('review', [], geminiFirst, 0).roles[0].ai, 'gemini', 'follows the order the combos come in');
+  assert.equal(newNode('chat', [], { other: [{ model: 'x', effort: 'y' }], constructor: [{ model: 'x', effort: 'y' }], codex: [{ model: 'gpt', effort: 'high' }] }, 0).roles[0].ai, 'codex', 'unknown AI names are skipped');
+  assert.equal(newNode('chat', [], { claude: [], codex: [], gemini: [] }, 0).roles[0].ai, 'claude');
+  assert.equal(newNode('write', [], undefined, 0).roles[0].ai, 'claude');
   for (const kind of ['approve', 'report']) {
     const n = plain(newNode(kind, [], combos, 10));
-    assert.equal('ai' in n, false, kind);
+    assert.equal('roles' in n || 'ai' in n, false, kind);
     assert.equal('model' in n || 'effort' in n, false, kind);
   }
   assert.equal(newNode('review', [], combos, Number.NaN).x, 0);
+});
+
+test('short model names and role texts', () => {
+  const { shortModel, roleText, roleListText, comboText, nodeHtml } = loadHelpers(FLOW_HTML);
+  const neon = { ai: 'gemini', model: 'gemini-4-neon-medium' };
+  const opus = { ai: 'claude', model: 'claude-opus-5-5', effort: 'medium' };
+  const sol = { ai: 'codex', model: 'gpt-6.2-sol' };
+  assert.equal(shortModel('gemini-4-neon-high'), 'Neon');
+  assert.equal(shortModel(sol.model), 'Sol');
+  assert.equal(shortModel(opus.model), 'Opus');
+  assert.equal(shortModel('gpt-6.2'), 'gpt-6.2');
+  assert.equal(roleListText([neon, opus]), 'Neon medium → Opus medium');
+  assert.equal(roleText(sol), 'Sol');
+  assert.equal(roleText({ ...sol, effort: 'high' }), 'Sol high');
+  assert.equal(roleText({ ai: 'claude' }), 'Claude');
+  const node = { id: 'chat', kind: 'chat', label: '대화', roles: [neon, opus, sol] };
+  assert.equal(comboText(node), '대화 · Neon medium 외 2');
+  assert.match(nodeHtml(node, 0, null), /대화 · Neon medium 외 2/);
+});
+
+test('role list edits keep order, skip duplicates and stop at five', () => {
+  const { addRole, removeRole, moveRole, roleChipsHtml } = loadHelpers(FLOW_HTML);
+  const roles = Array.from({ length: 5 }, (_, i) => ({ ai: 'codex', model: `model-${i}`, effort: 'high' }));
+  const four = roles.slice(0, 4);
+  assert.deepEqual(plain(addRole(four, { ...roles[0] })), four);
+  assert.deepEqual(plain(addRole(four, roles[4])), roles);
+  assert.deepEqual(plain(addRole(roles, { ai: 'claude' })), roles);
+  assert.deepEqual(plain(removeRole(four, 1)), [roles[0], roles[2], roles[3]]);
+  assert.deepEqual(plain(moveRole(four, 0, 2)), [roles[1], roles[2], roles[0], roles[3]]);
+  assert.deepEqual(plain(moveRole(four, 3, 0)), [roles[3], roles[0], roles[1], roles[2]]);
+  assert.deepEqual(four, roles.slice(0, 4), 'the original stays in order');
+  const html = roleChipsHtml([{ ai: 'claude' }, roles[0], { ai: 'gemini' }], 'roles', { combos: {}, writes: false });
+  assert.match(html, /class="chip c" draggable="true"/);
+  assert.match(html, /class="chip x" draggable="true"/);
+  assert.match(html, /class="chip g" draggable="true"/);
+  assert.match(html, /✕.*→.*\+ 모델/);
+});
+
+test('gemini is not offered for writing lists without full access or a measured write', () => {
+  const { comboChoices, roleChipsHtml } = loadHelpers(FLOW_HTML);
+  const combos = {
+    claude: [{ model: 'claude-opus-5-5', effort: 'medium' }],
+    codex: [{ model: 'gpt-6.2-sol', effort: 'high' }],
+    gemini: [{ model: 'gemini-4-neon-high', effort: 'high' }],
+  };
+  const opts = { writes: true, allowFullAccess: true, geminiWrite: false };
+  const choices = plain(comboChoices(combos, opts));
+  assert.deepEqual(choices.map(({ ai, text, disabled, why }: any) => ({ ai, text, disabled, why })), [
+    { ai: 'claude', text: 'Opus medium', disabled: false, why: '' },
+    { ai: 'codex', text: 'Sol high', disabled: false, why: '' },
+    { ai: 'gemini', text: 'Neon high', disabled: true, why: 'Gemini 구현 쓰기를 실측으로 확인하지 못함' },
+  ]);
+  assert.ok(comboChoices(combos, { ...opts, allowFullAccess: false, geminiWrite: true })
+    .every((c: any) => c.disabled && c.why === '구현 전체 권한이 꺼져 있음'));
+  assert.ok(comboChoices(combos, { ...opts, writes: false, allowFullAccess: false }).every((c: any) => !c.disabled));
+  assert.ok(comboChoices(combos, { ...opts, geminiWrite: true }).every((c: any) => !c.disabled));
+  assert.match(roleChipsHtml([], 'roles', { ...opts, combos }), /disabled[^>]*>.*Gemini 구현 쓰기를 실측으로 확인하지 못함/);
+});
+
+test('applyRoles writes each path and drops empty optional lists', () => {
+  const { applyRoles } = loadHelpers(FLOW_HTML);
+  const roles = [{ ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' }];
+  const node = {
+    kind: 'implement', roles: [], implement: {
+      tiers: { roles: {} }, taskReview: { reviewers: [[]], fixRounds: [{ upTo: 1, by: 'same' }, { upTo: 3, by: 'tierUp' }] },
+      helpers: [{ roles: [] }], askable: [{ roles: [] }], loop: {},
+    },
+  };
+  const paths = [
+    'roles', 'implement.tiers.roles.상', 'implement.fixAll', 'implement.taskReview.reviewers[0]',
+    'implement.taskReview.recheck', 'implement.taskReview.fixRounds[1]', 'implement.helpers[0].roles',
+    'implement.askable[0].roles', 'implement.loop.judge',
+  ];
+  const edited = paths.reduce((n, field) => applyRoles(n, field, roles), node);
+  assert.deepEqual(plain(edited), {
+    kind: 'implement', roles, implement: {
+      tiers: { roles: { 상: roles } }, fixAll: roles,
+      taskReview: { reviewers: [roles], recheck: roles, fixRounds: [{ upTo: 1, by: 'same' }, { upTo: 3, by: roles }] },
+      helpers: [{ roles }], askable: [{ roles }], loop: { judge: roles },
+    },
+  });
+  const cleared = ['roles', 'implement.fixAll', 'implement.taskReview.recheck', 'implement.taskReview.fixRounds[1]', 'implement.loop.judge']
+    .reduce((n, field) => applyRoles(n, field, []), edited);
+  assert.deepEqual(plain(cleared.roles), []);
+  assert.deepEqual(plain(cleared.implement.taskReview.fixRounds[1]), { upTo: 3, by: [] });
+  assert.equal('fixAll' in cleared.implement, false);
+  assert.equal('recheck' in cleared.implement.taskReview, false);
+  assert.equal('judge' in cleared.implement.loop, false);
+  assert.equal(node.implement.taskReview.fixRounds[1].by, 'tierUp');
+  assert.deepEqual(plain(applyRoles({ kind: 'implement', roles }, 'implement.fixAll', roles).implement), { mode: 'sequential', fixAll: roles });
+});
+
+test('an old definition opened for editing is not dirty', () => {
+  const { startEdit, isDirty, editSaveBody } = loadHelpers(FLOW_HTML);
+  const node = { id: 'impl', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex', model: 'gpt-6.2-sol', effort: 'high',
+    implement: { mode: 'sequential', reviewEach: { ai: 'claude', model: 'claude-opus-5-5', maxRework: 3 } } };
+  const def = { id: 'flow-a', name: 'A', nodes: [node], edges: [] };
+  const edit = startEdit(def, { ...def, hash: 'h1' });
+  assert.equal(isDirty(edit), false);
+  const [sent] = editSaveBody(edit).nodes;
+  assert.deepEqual(plain(sent.roles), [{ ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' }]);
+  assert.deepEqual(plain(sent.implement.taskReview), { reviewers: [[{ ai: 'claude', model: 'claude-opus-5-5' }]], maxRework: 3 });
+  assert.equal('ai' in sent || 'model' in sent || 'effort' in sent, false);
+  assert.equal('reviewEach' in sent.implement, false);
+  assert.equal(node.implement.reviewEach.maxRework, 3, 'the source stays in its original shape');
+});
+
+test('the conductor field saves and clears', () => {
+  const { startEdit, isDirty, applyConductor, editSaveBody } = loadHelpers(FLOW_HTML);
+  const conductor = { roles: [{ ai: 'claude' }], autoProceed: true };
+  const def = { id: 'flow-a', name: 'A', nodes: [], edges: [], conductor };
+  const edit = startEdit(def, { ...def, hash: 'h1' });
+  assert.deepEqual(plain(edit.conductor), conductor);
+  assert.notEqual(edit.conductor.roles, conductor.roles);
+  assert.equal(isDirty(edit), false);
+  applyConductor(edit, edit.conductor.roles, false);
+  assert.equal(isDirty(edit), true);
+  assert.deepEqual(plain(editSaveBody(edit).conductor), { ...conductor, autoProceed: false });
+  applyConductor(edit, [], true);
+  assert.equal('conductor' in edit, false);
+  assert.equal('conductor' in editSaveBody(edit), false);
+});
+
+test('node forms show a role list instead of ai, model and effort', () => {
+  const { formFieldsFor, newNode, applyFormValue } = loadHelpers(FLOW_HTML);
+  for (const kind of ['chat', 'write', 'implement', 'review']) {
+    const fields = formFieldsFor(kind);
+    assert.ok(fields.includes('roles'), kind);
+    assert.ok(!fields.some((field: string) => ['ai', 'model', 'effort'].includes(field)), kind);
+  }
+  for (const kind of ['approve', 'report']) assert.ok(!formFieldsFor(kind).includes('roles'), kind);
+  const node = newNode('implement', [], { codex: [{ model: 'gpt-6.2-sol', effort: 'high' }] }, 0);
+  const withReview = applyFormValue(node, 'taskReview', true);
+  const withRework = applyFormValue(withReview, 'taskReview.maxRework', '3');
+  assert.deepEqual(plain(withRework.implement), { mode: 'sequential', taskReview: { reviewers: [[{ ai: 'codex' }]], maxRework: 3 } });
+  assert.deepEqual(plain(applyFormValue(withRework, 'taskReview', false)), plain(node));
+});
+
+test('old and new node shapes read the same in settings rows, chat and limits', () => {
+  const { settingsRows, nodeAiOf, chatComposer, limitKindFor } = loadHelpers(FLOW_HTML);
+  const first = { ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
+  const reviewer = { ai: 'claude', model: 'claude-opus-5-5', effort: 'medium' };
+  const legacy = { id: 'impl', kind: 'implement', ...first, implement: { mode: 'parallel', reviewEach: { ...reviewer, maxRework: 3 } } };
+  const stored = { id: 'impl', kind: 'implement', roles: [first], implement: { mode: 'parallel', taskReview: { reviewers: [[reviewer]], maxRework: 3 } } };
+  const conductor = { roles: [reviewer] };
+  const rows = plain(settingsRows({ conductor }, stored));
+  assert.deepEqual(rows, plain(settingsRows({ conductor }, legacy)));
+  assert.deepEqual(Object.fromEntries(rows), {
+    종류: '구현', 담당: 'Sol high', 방식: '동시에 · 최대 3', '작업마다 리뷰': '검토자 1명 · 되돌림 3회', 지휘자: 'Opus medium', '실패 시': '멈추고 묻기', 지시문: '기본 지시문',
+  });
+  const loop = { ...stored, roles: [first, reviewer], implement: { mode: 'loop', loop: { maxRounds: 5 } } };
+  assert.deepEqual(plain(settingsRows({}, loop)).find(([k]: string[]) => k === '반복'), ['반복', '최대 5바퀴']);
+  const tiered = { ...stored, implement: { ...stored.implement, tiers: { order: ['하', '중', '상'] } } };
+  assert.deepEqual(plain(settingsRows({}, tiered)).find(([k]: string[]) => k === '등급'), ['등급', '3개']);
+  for (const node of [legacy, stored, loop]) {
+    assert.equal(nodeAiOf(node), 'codex');
+    assert.equal(limitKindFor(node, 'codex'), 'implement');
+    const chat = { ...node, id: 'chat', kind: 'chat' };
+    const run = { id: 'run', current: 'chat', definition: { nodes: [chat] }, steps: { chat: { status: 'running' } } };
+    assert.match(chatComposer(run, null).note, /^Codex가 답하는 중/);
+  }
+  assert.equal(limitKindFor(loop, 'claude'), 'implement', 'fallback AI uses the current node kind too');
+  assert.equal(limitKindFor(loop, 'gemini'), undefined);
+});
+
+test('an edit with no node selected shows the flow settings', () => {
+  const { editSelection } = loadHelpers(FLOW_HTML);
+  const edit = { nodes: [{ id: 'chat' }] };
+  assert.equal(editSelection(edit, null), null);
+  assert.equal(editSelection(edit, 'deleted'), null);
+  assert.equal(editSelection(edit, 'chat'), 'chat');
+});
+
+test('a saved node reopens as it was', () => {
+  const { addRole, applyRoles, applyConductor, editSaveBody, newNode, startEdit, isDirty } = loadHelpers(FLOW_HTML);
+  const claude = { ai: 'claude', model: 'claude-opus-5-5', effort: 'medium' };
+  const roles = addRole(addRole([], { ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' }), claude);
+  const node = applyRoles(newNode('chat', [], {}, 0), 'roles', roles);
+  const edit = startEdit({ nodes: [node], edges: [] }, { name: 'A', hash: 'none' });
+  applyConductor(edit, addRole([], claude), false);
+  const saved = prepareEntry({ id: 'flow-a', ...plain(editSaveBody(edit)) });
+  assert.ok(saved.ok, JSON.stringify(saved));
+  const reopened = startEdit(saved.entry, { ...saved.entry, hash: 'h1' });
+  assert.equal(isDirty(reopened), false);
+  assert.deepEqual(plain(reopened.nodes[0]), plain(node));
+  assert.deepEqual(plain(reopened.conductor), plain(edit.conductor));
+});
+
+test('a bad_value row carries the message', () => {
+  const { issueRows, DEF_ERROR_TEXT } = loadHelpers(FLOW_HTML, ['DEF_ERROR_TEXT']);
+  const message = 'implement.taskReview.fixRounds must end at maxRework.';
+  const [row] = issueRows([{ code: 'bad_value', nodeId: 'impl', message }], {}, [{ id: 'impl', label: '구현' }]);
+  assert.equal(row.text, `${DEF_ERROR_TEXT.bad_value} — ${message}`);
 });
 
 test('connecting: a new reject replaces the old one, a repeated line is a no-op, next lines add', () => {
@@ -782,7 +975,7 @@ test('issue rows fall back to the hub message, name removed nodes, and keep erro
   ));
   assert.deepEqual(rows.map((r: any) => [r.level, r.nodeId, r.where, r.text]), [
     ['error', 'a', 'a', 'Something new.'],
-    ['error', null, 'gone (지운 노드)', '값이 허용 범위를 벗어났습니다'],
+    ['error', null, 'gone (지운 노드)', '값이 허용 범위를 벗어났습니다 — x'],
     ['error', null, '흐름 전체', 'Hub text.'],
     ['warning', null, '흐름 전체', '허용된 모델·effort 조합이 아닙니다(경고)'],
     ['warning', '__proto__', 'Proto', '허용된 모델·effort 조합이 아닙니다(경고)'],
@@ -825,7 +1018,7 @@ test('warnings of a save that went back to view mode show only for that flow, fi
 });
 
 test('an edit starts from a deep copy that is not dirty and keeps the target id and hash', () => {
-  const { startEdit, isDirty } = loadHelpers(FLOW_HTML);
+  const { startEdit, isDirty, toEditShape } = loadHelpers(FLOW_HTML);
   const preset = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
   const edit = startEdit(preset, { id: null, name: 'SDD 복사본', hash: 'h1' });
   assert.equal(edit.sourceId, 'sdd');
@@ -835,7 +1028,7 @@ test('an edit starts from a deep copy that is not dirty and keeps the target id 
   assert.deepEqual(plain(edit.errors), []);
   assert.deepEqual(plain(edit.warnings), {});
   assert.equal(isDirty(edit), false);
-  assert.deepEqual(plain(edit.nodes), plain(preset.nodes));
+  assert.deepEqual(plain(edit.nodes), plain(toEditShape(preset).nodes));
   assert.ok(!('preset' in edit), 'the preset flag is not carried over');
   edit.nodes[0].label = 'changed';
   edit.edges.pop();
@@ -935,10 +1128,10 @@ test('leaving is refused while a save or reload is out, asks with changes, and i
 test('the node form shows the rows each kind takes', () => {
   const { formFieldsFor, onFailModes } = loadHelpers(FLOW_HTML);
   const fields = (kind: string) => plain(formFieldsFor(kind));
-  assert.deepEqual(fields('chat'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail']);
-  assert.deepEqual(fields('write'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'write.plan']);
-  assert.deepEqual(fields('implement'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'implement.mode', 'reviewEach', 'fullAccess']);
-  assert.deepEqual(fields('review'), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'review.maxRework', 'reworkTo']);
+  assert.deepEqual(fields('chat'), ['label', 'roles', 'instruction', 'onFail']);
+  assert.deepEqual(fields('write'), ['label', 'roles', 'instruction', 'onFail', 'write.plan']);
+  assert.deepEqual(fields('implement'), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(fields('review'), ['label', 'roles', 'instruction', 'onFail', 'review.maxRework', 'reworkTo']);
   assert.deepEqual(fields('approve'), ['label', 'onFail', 'reworkTo'], 'no AI row on a person step');
   assert.deepEqual(fields('report'), ['label', 'onFail'], 'the hub writes the report');
   assert.deepEqual(plain(onFailModes('approve')), ['ask', 'retry'], 'approval cannot be skipped');
@@ -1143,11 +1336,11 @@ function parallelRun(): { run: FlowRun; nodeId: string } {
 test('the implement form switches mode, keeps reviewEach and drops skip for parallel', () => {
   const { formFieldsFor, applyFormValue, onFailModes, formNumberValue } = loadHelpers(FLOW_HTML);
   const base = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex' };
-  assert.deepEqual(plain(formFieldsFor('implement')), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'implement.mode', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(plain(formFieldsFor('implement')), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'reviewEach', 'fullAccess']);
   const par = applyFormValue({ ...base, onFail: { mode: 'skip' } }, 'implement.mode', 'parallel');
   assert.deepEqual(plain(par.implement), { mode: 'parallel' });
   assert.equal('onFail' in par, false, 'skip is not allowed for parallel');
-  assert.deepEqual(plain(formFieldsFor('implement', par)), ['label', 'ai', 'model', 'effort', 'instruction', 'onFail', 'implement.mode', 'implement.maxParallel', 'reviewEach', 'fullAccess']);
+  assert.deepEqual(plain(formFieldsFor('implement', par)), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'implement.maxParallel', 'reviewEach', 'fullAccess']);
   assert.deepEqual(plain(onFailModes('implement', par)), ['ask', 'retry']);
   assert.deepEqual(plain(onFailModes('implement', base)), ['ask', 'retry', 'skip']);
   const retry = applyFormValue({ ...base, onFail: { mode: 'retry', times: 2 } }, 'implement.mode', 'parallel');

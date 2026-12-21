@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
+import { AGENT_CAPS, confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
 import { FlowCatalog } from '../flow/catalog.js';
 import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition } from '../flow/def-store.js';
 import { mainPath } from '../flow/definition.js';
@@ -140,6 +140,7 @@ export class FlowManager {
   private readonly store: RunStore;
   private readonly catalog: FlowCatalog;
   private readonly engine: FlowEngine;
+  private readonly caps: typeof AGENT_CAPS;
   private readonly defFile: string;
   private readonly askKeepaliveMs: number;
   private readonly pending = new Map<string, { run: FlowRun; timer: ReturnType<typeof setTimeout> }>();
@@ -160,11 +161,12 @@ export class FlowManager {
     this.defFile = path.join(dir, 'definitions.json');
     this.catalog = new FlowCatalog({ file: this.defFile, policy });
     this.askKeepaliveMs = options.askKeepaliveMs ?? 20_000;
+    this.caps = options.caps ?? AGENT_CAPS;
     const script = resolveCliScript(path.dirname(fileURLToPath(import.meta.url)));
     this.engine = new FlowEngine({
       store: this.store, policy, catalog: this.catalog,
       agent: options.agent ?? makeAgentRunner(),
-      caps: options.caps,
+      caps: this.caps,
       limits: options.limits,
       termination: options.termination ?? { confirmEnded, endHandle },
       docsWriter: writeContainedDoc,
@@ -357,6 +359,7 @@ export class FlowManager {
       if (this.policyProblem) problems.push(this.policyProblem);
       json(res, 200, {
         flows, empty, problems,
+        geminiWrite: this.caps.gemini.fullWrite,
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         repos: policy.repoIds(), docDirs: policy.docDirIds(),
         commands: policy.commandList().map(({ id, label, cwd, needsApprove }) => ({ id, label, cwd, needsApprove })),
