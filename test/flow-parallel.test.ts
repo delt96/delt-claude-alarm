@@ -1121,3 +1121,50 @@ test('a task whose models are all limited waits alone and the others merge', asy
   assert.deepEqual(fx.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf), ['T2']);
   assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T2']);
 });
+
+
+test('a limited reviewer waits and a recheck reruns only that reviewer', async (t) => {
+  let started = false;
+  let geminiBusy = true;
+  let rejected = false;
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    implement: {
+      taskReview: {
+        reviewers: [
+          [{ ai: 'claude', model: 'claude-m', effort: 'low' }, { ai: 'codex', model: 'codex-m', effort: 'high' }],
+          [{ ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' }],
+        ],
+      },
+    },
+    // The plan runs on claude, so the first reviewer falls back only once the implementation has started.
+    limitsFor: (ai) => ((ai === 'claude' && started) || (ai === 'gemini' && geminiBusy) ? BUSY_CODEX : null),
+    script: (req, role) => {
+      if (role === 'implement') started = true;
+      if (role !== 'review' || isFinal(req) || rejected) return undefined;
+      rejected = true;
+      return REJECT;
+    },
+  });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'limit_wait');
+  const step = waiting.steps.implement;
+  const t1 = step.tasks!.T1;
+  assert.equal(t1.status, 'limit_wait');
+  assert.ok(t1.pause?.kind === 'limit_wait');
+  const taskReviews = () => fx.agent.calls.filter((c) => roleOf(c) === 'review' && !isFinal(c) && taskOf(c) === 'T1');
+  assert.deepEqual(taskReviews().map((c) => c.model), ['codex-m']);
+  assert.deepEqual(step.reviewRounds?.T1.results, [
+    { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '이 부분을 고쳐라' }], by: 'codex-m high' },
+    null,
+  ]);
+
+  geminiBusy = false;
+  await fx.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit: t1.pause.visit });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  const attempts = done.steps.implement.attempts.filter((a) => a.lane === 'T1');
+  assert.deepEqual(attempts.slice(0, 4).map((a) => [a.role, a.reviewer, a.model]), [
+    ['implement', undefined, 'codex-m'], ['review', 0, 'codex-m'], ['review', 1, 'gemini-4-neon-low'], ['fix', undefined, 'codex-m'],
+  ]);
+  const fix = fx.agent.calls.find((c) => roleOf(c) === 'fix')!;
+  assert.match(fix.brief, /- F1 \[important\] 고칠 것 — codex-m high: 이 부분을 고쳐라/);
+  assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
+});

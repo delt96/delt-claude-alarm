@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { confirmEnded, endHandle, type AgentResult } from '../src/flow/agents.js';
+import { confirmEnded, endHandle, type AgentRequest, type AgentResult } from '../src/flow/agents.js';
 import { resolveDefinition } from '../src/flow/catalog.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
@@ -14,7 +14,7 @@ import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, EXECUTORS, commitBase } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import { markFormatLine } from '../src/flow/tiers.js';
-import type { FlowRun, RoleList, TierSetup } from '../src/flow/types.js';
+import type { FlowRun, ImplementSetup, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
 import {
   ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup,
@@ -1506,4 +1506,208 @@ test('a loop check command must be an allowed worktree command without a person 
   assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), [refusal]);
   fx.setPolicy(command({}));
   assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), []);
+});
+
+
+const findingOf = (title: string) => ({ structured: { verdict: 'reject', findings: [{ severity: 'important', title, detail: `${title} 내용`, file: null }] } });
+// A resumed call answers on the thread it was given, as a real agent does.
+const echoThread = (req: AgentRequest) => (req.threadRef ? { threadRef: req.threadRef } : undefined);
+const RECHECK_HEAD = '# 재검토\n아래 직전 지적이 고쳐졌는지만 본다. 고쳐지지 않은 지적만 findings에 다시 적는다.';
+const UP_TIERS: TierSetup = { order: ['하', '상'], rules: [], rest: '하', roles: { 하: [{ ai: 'claude' }], 상: [{ ai: 'codex' }] } };
+
+function reviewedDef(id: string, implement: Partial<ImplementSetup>, node: Partial<StepNode> = {}) {
+  return linearDef(id, [{ id: 'implement', kind: 'implement', ai: 'claude', ...node, implement: { mode: 'sequential', ...implement } }]);
+}
+
+const callsOfRole = (fx: { agent: FakeAgent }, role: string) => fx.agent.calls.filter((req) => roleOf(req) === role);
+
+test('two reviewers run at once and any rejection sends both findings to the fix', async (t) => {
+  const def = reviewedDef('two-reviewers', { taskReview: { reviewers: [[{ ai: 'claude' }], [{ ai: 'codex' }]] } });
+  const fx = setup(t, { defs: [def] });
+  const gate = deferred();
+  fx.agent.script = async (req, role) => {
+    if (role !== 'review' || callsOfRole(fx, 'fix').length > 0) return undefined;
+    await gate.promise;
+    return req.ai === 'claude' ? findingOf('첫째 지적') : findingOf('둘째 지적');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  try {
+    await fx.waitFor(() => callsOfRole(fx, 'review').length === 2);
+  } finally {
+    gate.resolve();
+  }
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const fixes = callsOfRole(fx, 'fix');
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].brief, /- F1 \[important\] 첫째 지적 — claude-m low: 첫째 지적 내용\n- F2 \[important\] 둘째 지적 — codex-m high: 둘째 지적 내용/);
+  const reviews = run.steps.implement.attempts.filter((a) => a.role === 'review');
+  assert.deepEqual(reviews.map((a) => `${a.slot}:${a.reviewer}:${a.model}`).toSorted(), [
+    'r0:0:claude-m', 'r0:0:claude-m', 'r1:1:codex-m', 'r1:1:codex-m',
+  ]);
+  assert.equal(run.steps.implement.reviewRounds?.T1, undefined);
+  assert.deepEqual(run.steps.implement.taskRework.T1, { count: 1, extra: 0 });
+});
+
+test('fix rounds 1 to 3 continue the implementation thread and round 4 starts a new one on the tier above', async (t) => {
+  const def = reviewedDef('fix-rounds', {
+    tiers: UP_TIERS,
+    taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 5, fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: 'tierUp' }] },
+  });
+  const fx = setup(t, { defs: [def] });
+  let rejects = 4;
+  fx.agent.script = (req, role) => (role === 'review' ? (rejects-- > 0 ? REJECT : undefined) : echoThread(req));
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [implement] = callsOfRole(fx, 'implement');
+  assert.equal(implement.model, 'claude-m');
+  assert.deepEqual(callsOfRole(fx, 'fix').map((req) => [req.model, req.threadRef?.id]), [
+    ['claude-m', 'thread-0'], ['claude-m', 'thread-0'], ['claude-m', 'thread-0'], ['codex-m', undefined],
+  ]);
+  assert.deepEqual(run.steps.implement.attempts.filter((a) => a.role === 'fix').map((a) => a.round), [1, 2, 3, 4]);
+  assert.deepEqual(fx.wt.commits.map((c) => c.subject).slice(1), [
+    'fix: review round 1', 'fix: review round 2', 'fix: review round 3', 'fix: review round 4',
+  ]);
+});
+
+test('a same-thread fix whose implementer is limited moves to the next model of the tier on a new thread', async (t) => {
+  let claudeBusy = false;
+  const def = reviewedDef('fix-limited', { taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] } }, {
+    roles: [{ ...CLAUDE_M }, { ...CODEX_M }],
+  });
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' && claudeBusy ? busy(85) : null) });
+  fx.agent.script = (req, role) => {
+    if (role !== 'review' || claudeBusy) return echoThread(req);
+    claudeBusy = true;
+    return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [fix] = callsOfRole(fx, 'fix');
+  assert.deepEqual([callsOfRole(fx, 'implement')[0].model, fix.model, fix.threadRef], ['claude-m', 'codex-m', undefined]);
+  const attempt = run.steps.implement.attempts.find((a) => a.role === 'fix')!;
+  assert.deepEqual([attempt.roleIndex, attempt.fellBack?.length, attempt.round], [1, 1, 1]);
+});
+
+test('with a recheck list only that list rereads the last findings', async (t) => {
+  const def = reviewedDef('recheck-list', { taskReview: { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]], recheck: [{ ai: 'claude' }] } });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => (role === 'review' && req.ai === 'codex' && callsOfRole(fx, 'fix').length === 0 ? REJECT : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const fixAt = fx.agent.calls.findIndex((req) => roleOf(req) === 'fix');
+  const before = fx.agent.calls.slice(0, fixAt).filter((req) => roleOf(req) === 'review');
+  const after = fx.agent.calls.slice(fixAt + 1).filter((req) => roleOf(req) === 'review');
+  assert.deepEqual(before.map((req) => req.model).toSorted(), ['codex-m', 'gemini-4-neon-low']);
+  for (const req of before) assert.ok(!req.brief.includes('# 재검토'));
+  assert.deepEqual(after.map((req) => req.model), ['claude-m']);
+  assert.ok(after[0].brief.includes(RECHECK_HEAD));
+  assert.match(after[0].brief, /- F1 \[important\] 고칠 것 — codex-m high: 이 부분을 고쳐라/);
+  assert.match(after[0].brief, /DIFF c1\.\.c2/);
+  const step = run.steps.implement;
+  assert.equal(step.taskRework.T1.recheckOf, undefined);
+  assert.equal(step.taskRework.T1.pendingFix, undefined);
+});
+
+test('without a recheck list the original reviewers recheck only the last findings', async (t) => {
+  const def = reviewedDef('recheck-same', {
+    taskReview: { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] },
+  });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => (role === 'review' && req.ai === 'gemini' && callsOfRole(fx, 'fix').length === 0 ? REJECT : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const fixAt = fx.agent.calls.findIndex((req) => roleOf(req) === 'fix');
+  const after = fx.agent.calls.slice(fixAt + 1).filter((req) => roleOf(req) === 'review');
+  assert.deepEqual(after.map((req) => req.model).toSorted(), ['codex-m', 'gemini-4-neon-low']);
+  for (const req of after) {
+    assert.ok(req.brief.includes(RECHECK_HEAD));
+    assert.match(req.brief, /- F1 \[important\] 고칠 것 — gemini-4-neon-low: 이 부분을 고쳐라/);
+  }
+});
+
+test('a legacy reviewEach keeps two rounds on the same thread', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (req, role) => (role === 'review' && req.brief.includes('# 작업 T1:') ? REJECT : echoThread(req));
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted' && pause.taskId === 'T1' && pause.reworkCount === 2 && pause.maxRework === 2);
+  const implementAt = fx.agent.calls.findIndex((req) => roleOf(req) === 'implement' && req.brief.includes('# 작업 T1:'));
+  const fixes = callsOfRole(fx, 'fix');
+  assert.deepEqual(fixes.map((req) => req.threadRef?.id), [`thread-${implementAt}`, `thread-${implementAt}`]);
+  const reviews = callsOfRole(fx, 'review').filter((req) => req.brief.includes('# 작업 T1:'));
+  assert.equal(reviews.length, 3);
+  for (const req of reviews) {
+    assert.ok(!req.brief.includes('# 재검토'));
+    assert.match(req.brief, /# 작업별 리뷰/);
+  }
+});
+
+test('a same-thread fix after a fallback implementation stays with the fallback model', async (t) => {
+  let claudeBusy = true;
+  const def = reviewedDef('fix-after-fallback', { taskReview: { reviewers: [[{ ai: 'gemini' }]] } }, { roles: [{ ...CLAUDE_M }, { ...CODEX_M }] });
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' && claudeBusy ? busy(85) : null) });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') claudeBusy = false;
+    if (role !== 'review' || rejected) return echoThread(req);
+    rejected = true;
+    return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const [implement] = callsOfRole(fx, 'implement');
+  const [fix] = callsOfRole(fx, 'fix');
+  assert.deepEqual([implement.model, fix.model, fix.threadRef?.id], ['codex-m', 'codex-m', 'thread-0']);
+});
+
+test('a fix that commits nothing still gets a new review round', async (t) => {
+  const cases: Array<{ review: TaskReview; person: boolean }> = [
+    { review: { reviewers: [[{ ai: 'codex' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] }, person: false },
+    { review: { reviewers: [[{ ai: 'codex' }]], maxRework: 0, fixRounds: [] }, person: true },
+  ];
+  for (const { review, person } of cases) {
+    const def = reviewedDef('empty-fix', { taskReview: review });
+    const fx = setup(t, { defs: [def] });
+    let rejected = false;
+    fx.agent.script = (_req, role) => {
+      if (role === 'fix') fx.wt.nothingToCommit = true;
+      if (role !== 'review' || rejected) return undefined;
+      rejected = true;
+      return REJECT;
+    };
+    const { id } = await fx.start({ defId: def.id });
+    if (person) {
+      await fx.pauseOf(id, 'review_exhausted');
+      await fx.engine.decide(id, { nodeId: 'implement', visit: fx.pause(id).visit, action: 'extra_rework' });
+    }
+    const run = await fx.until(id, (r) => r.status === 'done');
+    const reviews = callsOfRole(fx, 'review');
+    assert.equal(reviews.length, 2);
+    assert.ok(reviews[1].brief.includes(RECHECK_HEAD));
+    const fix = run.steps.implement.attempts.find((a) => a.role === 'fix')!;
+    assert.deepEqual([fix.outcome, fix.checkpoint.commits], ['completed', []]);
+  }
+});
+
+test('maxRework 0 with an empty fixRounds fixes on the same thread after a person allows one more', async (t) => {
+  const def = reviewedDef('zero-rework', { taskReview: { reviewers: [[{ ai: 'codex' }]], maxRework: 0, fixRounds: [] } });
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (role !== 'review' || rejected) return echoThread(req);
+    rejected = true;
+    return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted' && pause.reworkCount === 0 && pause.maxRework === 0);
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'extra_rework' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [fix] = callsOfRole(fx, 'fix');
+  assert.deepEqual([fix.model, fix.threadRef?.id], ['claude-m', 'thread-0']);
+  assert.deepEqual(run.steps.implement.taskRework.T1, { count: 1, extra: 1 });
 });

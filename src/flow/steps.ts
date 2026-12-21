@@ -2,13 +2,13 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, type AgentResult } from './agents.js';
 import { mainPath } from './definition.js';
 import { runParallel } from './parallel.js';
-import { nodeRoles, taskReviewOf } from './roles.js';
+import { fixAssignee, nodeRoles, roleLabel, taskReviewOf } from './roles.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
-import { markFormatLine, markWords, taskFacts, tierFor } from './tiers.js';
+import { higherTier, markFormatLine, markWords, taskFacts, tierFor } from './tiers.js';
 import type {
-  ArtifactRecord, Assignee, Attempt, AttemptRole, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, RoleList, StepKind, StepNode, StepState,
-  TaskStatus, ThreadRef,
+  ArtifactRecord, Assignee, Attempt, AttemptRole, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding, ReviewRound, RoleList, StepKind, StepNode,
+  StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
 
@@ -161,7 +161,20 @@ export function parseReview(value: unknown): { verdict: 'pass' | 'reject'; findi
 
 export function findingsText(findings: ReviewFinding[]): string {
   if (findings.length === 0) return '(지적 목록 없음)';
-  return findings.map((f) => `- [${f.severity}] ${f.title}${f.file ? ` (${f.file})` : ''}: ${f.detail}`).join('\n');
+  return findings.map((f) => {
+    const file = f.file ? ` (${f.file})` : '';
+    return f.id && f.by ? `- ${f.id} [${f.severity}] ${f.title}${file} — ${f.by}: ${f.detail}` : `- [${f.severity}] ${f.title}${file}: ${f.detail}`;
+  }).join('\n');
+}
+
+type ReviewResult = NonNullable<ReviewRound['results'][number]>;
+
+export function mergeVerdicts(results: ReviewResult[]): { verdict: 'pass' | 'reject'; findings: ReviewFinding[] } {
+  const findings = results.flatMap(({ findings, by }) => findings.map((f) => ({ ...f, by })));
+  return {
+    verdict: results.some((r) => r.verdict === 'reject') ? 'reject' : 'pass',
+    findings: findings.map((f, i) => ({ ...f, id: `F${i + 1}` })),
+  };
 }
 
 const positionIn = (order: string[], a: ArtifactRecord) => (a.kind === 'prior' ? -1 : order.indexOf(a.nodeId));
@@ -389,14 +402,17 @@ export async function commitAttempt(ctx: StepContext, attemptId: string, message
   return ctx.settle(attemptId, { outcome: 'completed', commits }) ? null : STALE;
 }
 
+export type FixAssignee = { roles: RoleList; threadRef?: ThreadRef; keepThread: boolean; round?: number };
+
 export async function fixCall(
-  ctx: StepContext, brief: string, message: string, taskId?: string, place: Place = { worktree: ctx.worktree },
+  ctx: StepContext, brief: string, message: string, taskId?: string, place: Place = { worktree: ctx.worktree }, who?: FixAssignee,
 ): Promise<StepOutcome | null> {
   const node = ctx.node;
   const c = await ctx.callAgent({
-    roles: taskId === undefined ? wholeFixRoles(node) : nodeRoles(node), limitKind: 'implement', brief, writes: true,
+    roles: who?.roles ?? (taskId === undefined ? wholeFixRoles(node) : nodeRoles(node)), limitKind: 'implement', brief, writes: true,
     ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
-    threadRef: sameThread(ctx.run().steps[node.id], place.lane), keepThread: true, commitMessage: message, role: 'fix',
+    threadRef: who ? who.threadRef : sameThread(ctx.run().steps[node.id], place.lane), keepThread: who?.keepThread ?? true,
+    ...(who?.round !== undefined && { round: who.round }), commitMessage: message, role: 'fix',
   });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -407,48 +423,137 @@ function readVerdict(result: AgentResult) {
   return parseReview(result.structured ?? (result.text ? jsonFromText(result.text) : null));
 }
 
-export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
-  const review = taskReviewOf(ctx.node.implement)!;
-  const max = review.maxRework ?? 2;
-  for (;;) {
-    const rework = ctx.run().steps[ctx.node.id].taskRework[task.id];
-    const pending = rework?.pendingFix;
-    if (pending) {
-      const round = rework.count + (pending.charged ? 0 : 1);
-      const fixed = await fixCall(ctx, join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending.findings)}`]), `fix: review round ${round}`, task.id, place);
-      if (fixed) return fixed;
-    }
-    let head: string;
-    let diff: string;
-    try {
-      head = await ctx.wt.headOf(place.worktree);
-      diff = await reviewDiff(ctx, await ctx.wt.diffRange(place.worktree, headBefore, head, REVIEW_DIFF_LIMIT + 1), headBefore, head, place.worktree);
-    } catch (err) {
-      return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
-    }
-    const brief = join([
-      BRIEF_HEAD.review,
-      '# 작업별 리뷰\n이 작업 하나의 변경만 본다.',
-      taskSection(task),
-      `# 변경 (${short(headBefore)}..${short(head)})\n${diff || '(변경 없음)'}`,
-      REVIEW_FORMAT,
-    ]);
+function taskFixAssignee(ctx: StepContext, review: TaskReview, task: PlanTask, round: number, lane?: string): FixAssignee {
+  const { node } = ctx;
+  const step = ctx.run().steps[node.id];
+  const tier = step.taskTiers?.[task.id]?.tier ?? null;
+  const by = fixAssignee(review, round);
+  if (by === 'same') {
+    // The model that built the task fixes it: after a fallback that is the fallback model, not the head of the list.
+    const built = step.attempts.filter((a) => a.taskId === task.id && a.role === 'implement' && a.outcome === 'completed').at(-1);
+    const roles = implementRoles(node, tier);
+    const from = built?.roleIndex ?? 0;
+    return { roles: from < roles.length ? roles.slice(from) : roles, threadRef: sameThread(step, lane), keepThread: true, round };
+  }
+  if (by === 'tierUp') {
+    const setup = node.implement?.tiers;
+    const up = setup && tier !== null ? higherTier(setup, tier) : null;
+    return { roles: implementRoles(node, up ?? tier), keepThread: false, round };
+  }
+  return { roles: by, keepThread: false, round };
+}
+
+const RECHECK_HEAD = '# 재검토\n아래 직전 지적이 고쳐졌는지만 본다. 고쳐지지 않은 지적만 findings에 다시 적는다.';
+
+async function taskReviewBrief(ctx: StepContext, task: PlanTask, headBefore: string, head: string, place: Place): Promise<string> {
+  const diff = await reviewDiff(ctx, await ctx.wt.diffRange(place.worktree, headBefore, head, REVIEW_DIFF_LIMIT + 1), headBefore, head, place.worktree);
+  return join([
+    BRIEF_HEAD.review,
+    '# 작업별 리뷰\n이 작업 하나의 변경만 본다.',
+    taskSection(task),
+    `# 변경 (${short(headBefore)}..${short(head)})\n${diff || '(변경 없음)'}`,
+    REVIEW_FORMAT,
+  ]);
+}
+
+async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFinding[], headBefore: string, head: string, place: Place): Promise<string> {
+  const fix = ctx.run().steps[ctx.node.id].attempts.filter((a) => a.taskId === task.id && a.role === 'fix' && a.outcome === 'completed').at(-1);
+  const from = fix?.checkpoint.base ?? headBefore;
+  const diff = await reviewDiff(ctx, await ctx.wt.diffRange(place.worktree, from, head, REVIEW_DIFF_LIMIT + 1), from, head, place.worktree);
+  return join([
+    BRIEF_HEAD.review,
+    `${RECHECK_HEAD}\n${findingsText(findings)}`,
+    taskSection(task),
+    `# 수정 변경 (${short(from)}..${short(head)})\n${diff || '(변경 없음)'}`,
+    REVIEW_FORMAT,
+  ]);
+}
+
+const STOP_ORDER: Array<StepOutcome['type']> = ['stale', 'pause', 'fail'];
+
+// Results already in the round for this HEAD are kept, so a retry or a limit recheck calls only the reviewers without one.
+async function reviewRound(
+  ctx: StepContext, task: PlanTask, reviewers: RoleList[], head: string, brief: string, place: Place,
+): Promise<{ results: ReviewResult[] } | { outcome: StepOutcome }> {
+  const nodeId = ctx.node.id;
+  const saved = ctx.run().steps[nodeId].reviewRounds?.[task.id];
+  if (!saved || saved.head !== head || saved.results.length !== reviewers.length) {
+    if (!ctx.progress((s) => { (s.reviewRounds ??= {})[task.id] = { head, results: reviewers.map(() => null) }; })) return { outcome: STALE };
+  }
+  const missing = ctx.run().steps[nodeId].reviewRounds![task.id].results.flatMap((r, i) => (r === null ? [i] : []));
+  const outcomes = await Promise.all(missing.map(async (i): Promise<StepOutcome | null> => {
     const c = await ctx.callAgent({
-      roles: review.reviewers[0], limitKind: 'review', brief, writes: false,
-      taskId: task.id, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), outputSchema: REVIEW_SCHEMA, keepThread: false, role: 'review',
+      roles: reviewers[i], limitKind: 'review', brief, writes: false,
+      taskId: task.id, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), slot: `r${i}`, reviewer: i,
+      outputSchema: REVIEW_SCHEMA, keepThread: false, role: 'review',
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
     const verdict = readVerdict(c.result);
     if (!verdict) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
-    if (verdict.verdict === 'pass') return null;
-    const tr = ctx.run().steps[ctx.node.id].taskRework[task.id] ?? { count: 0, extra: 0 };
+    const result: ReviewResult = { ...verdict, by: roleLabel(c.used) };
+    return ctx.progress((s) => {
+      const round = s.reviewRounds?.[task.id];
+      if (round?.head === head) round.results[i] = result;
+    }, c.attemptId) ? null : STALE;
+  }));
+  const stopped = outcomes.filter((o): o is StepOutcome => o !== null);
+  const first = STOP_ORDER.map((type) => stopped.find((o) => o.type === type)).find((o) => o !== undefined) ?? stopped[0];
+  if (first) return { outcome: first };
+  const results = ctx.run().steps[nodeId].reviewRounds?.[task.id]?.results;
+  if (!results || results.some((r) => r === null)) return { outcome: STALE };
+  return { results: results as ReviewResult[] };
+}
+
+export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
+  const review = taskReviewOf(ctx.node.implement)!;
+  const max = review.maxRework ?? 2;
+  const nodeId = ctx.node.id;
+  for (;;) {
+    const rework = ctx.run().steps[nodeId].taskRework[task.id];
+    const pending = rework?.pendingFix;
+    if (pending) {
+      const round = rework.count + (pending.charged ? 0 : 1);
+      const who = taskFixAssignee(ctx, review, task, round, place.lane);
+      // A fix that commits nothing leaves HEAD as it was; without this the last round's results would be merged again.
+      if (!ctx.progress((s) => { delete s.reviewRounds?.[task.id]; })) return STALE;
+      const brief = join([BRIEF_HEAD.fix, taskSection(task), `# 리뷰 지적\n${findingsText(pending.findings)}`]);
+      const fixed = await fixCall(ctx, brief, `fix: review round ${round}`, task.id, place, who);
+      if (fixed) return fixed;
+    }
+    const recheckOf = ctx.run().steps[nodeId].taskRework[task.id]?.recheckOf;
+    const reviewers = recheckOf !== undefined && review.recheck ? [review.recheck] : review.reviewers;
+    // Old reviewEach, presets and task reviews without fix rounds keep the full review after a fix.
+    const scoped = recheckOf !== undefined && (review.recheck !== undefined || review.fixRounds !== undefined);
+    let head: string;
+    let brief: string;
+    try {
+      head = await ctx.wt.headOf(place.worktree);
+      brief = scoped
+        ? await recheckBrief(ctx, task, recheckOf, headBefore, head, place)
+        : await taskReviewBrief(ctx, task, headBefore, head, place);
+    } catch (err) {
+      return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
+    }
+    const round = await reviewRound(ctx, task, reviewers, head, brief, place);
+    if ('outcome' in round) return round.outcome;
+    const verdict = mergeVerdicts(round.results);
+    if (verdict.verdict === 'pass') {
+      return ctx.progress((s) => {
+        delete s.reviewRounds?.[task.id];
+        delete s.taskRework[task.id]?.recheckOf;
+      }) ? null : STALE;
+    }
+    const tr = ctx.run().steps[nodeId].taskRework[task.id] ?? { count: 0, extra: 0 };
     if (tr.count >= max + tr.extra) {
+      if (!ctx.progress((s) => { delete s.taskRework[task.id]?.recheckOf; })) return STALE;
       return { type: 'pause', pause: { kind: 'review_exhausted', findings: verdict.findings, reworkCount: tr.count, maxRework: max + tr.extra, taskId: task.id } };
     }
     if (!ctx.progress((s) => {
-      (s.taskRework[task.id] ??= { count: 0, extra: 0 }).pendingFix = { findings: verdict.findings };
-    }, c.attemptId)) return STALE;
+      const next = (s.taskRework[task.id] ??= { count: 0, extra: 0 });
+      next.pendingFix = { findings: verdict.findings };
+      delete next.recheckOf;
+    })) return STALE;
   }
 }
 

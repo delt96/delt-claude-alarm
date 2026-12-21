@@ -706,6 +706,7 @@ export class FlowEngine extends EventEmitter {
         delete t.threadRef;
         delete t.stage;
         s.taskRework[taskId] = { count: 0, extra: 0 };
+        delete s.reviewRounds?.[taskId];
         (s.taskEvents ??= []).push({ at: this.deps.now(), taskId, kind: 'rework', detail: String(t.conflictRounds) });
       });
     } else if (d.action === 'proceed' && pause.kind === 'review_exhausted') {
@@ -912,6 +913,8 @@ export class FlowEngine extends EventEmitter {
         s.tasksDone = [];
         delete s.tasks;
         delete s.taskTiers;
+        delete s.reviewRounds;
+        for (const rework of Object.values(s.taskRework)) delete rework.recheckOf;
       }
     }
     for (const a of r.artifacts) if (a.kind !== 'prior' && range.has(a.nodeId)) a.active = false;
@@ -1127,7 +1130,11 @@ export class FlowEngine extends EventEmitter {
         if (patch.commits) {
           a.checkpoint.commits.push(...patch.commits);
           delete a.pendingCommit;
-          if (a.taskId && a.checkpoint.headBefore === undefined) delete r.steps[nodeId].taskRework[a.taskId]?.pendingFix;
+          const rework = a.taskId && a.checkpoint.headBefore === undefined ? r.steps[nodeId].taskRework[a.taskId] : undefined;
+          if (rework?.pendingFix) {
+            rework.recheckOf = rework.pendingFix.findings;
+            delete rework.pendingFix;
+          }
         }
       }),
       progress: (mutate, attemptId) => !!this.tryWrite(
