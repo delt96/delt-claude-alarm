@@ -180,6 +180,31 @@ test('parses 의존 and 파일 lines and leaves them out of the body', () => {
   assert.ok(r.ok);
   assert.deepEqual(r.tasks.map((t) => [t.deps, t.files, t.body]), [[[], ['src/a.ts', 'src/b.ts'], '본문'], [['T1'], [], '']]);
 });
+
+test('parses a 표시 line into marks and leaves it out of the body', () => {
+  for (const line of ['표시: 화면, 보안', '표시:\u3000화면，\u00A0보안', '표시 ： 종류: 화면, 분야：\u2060보안, \u200B']) {
+    const r = parsePlanTasks(`${simplePlan}\n${line}`);
+    assert.ok(r.ok);
+    assert.deepEqual(r.tasks[0].marks, ['화면', '보안']);
+    assert.equal(r.tasks[0].body, '설정 파일을 작성한다.');
+  }
+
+  const sample = '```md\n표시: 예제\n```';
+  const r = parsePlanTasks(`${simplePlan}\n${sample}\n표시: 화면\n표시: 보안`);
+  assert.ok(r.ok);
+  assert.deepEqual(r.tasks[0].marks, ['화면']);
+  assert.equal(r.tasks[0].body, `설정 파일을 작성한다.\n${sample}\n표시: 보안`);
+});
+
+test('an empty 표시 line is not an error', () => {
+  for (const line of ['표시:', '표시: \u200B']) {
+    const r = parsePlanTasks(`${simplePlan}\n${line}`);
+    assert.ok(r.ok);
+    assert.equal('marks' in r.tasks[0], false);
+    assert.equal(r.tasks[0].body, '설정 파일을 작성한다.');
+  }
+});
+
 test('a task without 의존 or 파일 lines has no deps or files key', () => {
   const r = parsePlanTasks('### T1: 가\n완료 조건: 끝');
   assert.ok(r.ok);
