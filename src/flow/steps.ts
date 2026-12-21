@@ -1,6 +1,6 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, type AgentResult } from './agents.js';
-import { CONDUCTOR_SCHEMAS, parseBriefAnswer, type ConsultResult } from './conductor.js';
+import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath } from './definition.js';
 import { runParallel } from './parallel.js';
 import { fixAssignee, nodeRoles, roleLabel, taskReviewOf } from './roles.js';
@@ -9,7 +9,7 @@ import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, taskFacts, tierFor } from './tiers.js';
 import type {
   ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding,
-  ReviewRound, RoleList, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
+  ReviewRound, RoleList, Ruling, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
 
@@ -179,6 +179,32 @@ export function mergeVerdicts(results: ReviewResult[]): { verdict: 'pass' | 'rej
     verdict: results.some((r) => r.verdict === 'reject') ? 'reject' : 'pass',
     findings: findings.map((f, i) => ({ ...f, id: `F${i + 1}` })),
   };
+}
+
+type Judgment = { ask: boolean; rulings: Ruling[]; summary: string; fix: ReviewFinding[] };
+
+// null: the step is no longer live. ask: the person rules (an ask, an unreadable answer, or autoProceed off).
+async function judgeFindings(ctx: StepContext, findings: ReviewFinding[], where: string, taskId?: string, lane?: string): Promise<Judgment | null> {
+  const ids = findings.map((f) => f.id!);
+  const question = join([
+    '# 물음: 리뷰 지적 판정',
+    where,
+    `# 지적\n${findingsText(findings)}`,
+    '같은 문제를 다른 검토자가 적었으면 하나를 대표로 판정하고 나머지는 dupOf에 대표 id를 적고 keep으로 둔다.',
+  ]);
+  const answer = await ctx.consult('findings', question, CONDUCTOR_SCHEMAS.findings, lane);
+  const read = answer.ok ? parseRulings(answer.value, ids) : null;
+  const failure = read ? null : answer.ok ? '지휘자 응답 형식 오류' : answer.reason;
+  const rulings = read?.rulings ?? ids.map((id): Ruling => ({ id, action: 'ask', reason: '' }));
+  const summary = read?.summary ?? `지휘자 판정 실패: ${failure}`;
+  const opinion = ctx.run().definition.conductor?.autoProceed === false;
+  const count = (action: Ruling['action']) => rulings.filter((r) => r.action === action).length;
+  if (!ctx.logConductor({
+    kind: 'findings', ...(taskId !== undefined && { taskId }), decision: `고침 ${count('fix')} · 둠 ${count('keep')} · 사람에게 ${count('ask')}`,
+    reason: summary, findingIds: ids, by: answer.ok ? answer.by : '지휘자', applied: failure !== null ? 'failed' : opinion ? 'opinion' : 'auto',
+  })) return null;
+  const fixIds = new Set(rulings.filter((r) => r.action === 'fix').map((r) => r.id));
+  return { ask: opinion || failure !== null || count('ask') > 0, rulings, summary, fix: findings.filter((f) => fixIds.has(f.id!)) };
 }
 
 const positionIn = (order: string[], a: ArtifactRecord) => (a.kind === 'prior' ? -1 : order.indexOf(a.nodeId));
@@ -542,7 +568,17 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
     const round = await reviewRound(ctx, task, reviewers, head, brief, place);
     if ('outcome' in round) return round.outcome;
     const verdict = mergeVerdicts(round.results);
-    if (verdict.verdict === 'pass') {
+    let fix = verdict.verdict === 'pass' ? null : verdict.findings;
+    // A conductor_ask keeps the round; a fix the person rules clears it when the fix starts (step 1 above).
+    if (ctx.run().definition.conductor && verdict.findings.length > 0) {
+      const judged = await judgeFindings(ctx, verdict.findings, `# 작업 ${task.id}: ${task.title}`, task.id, place.lane);
+      if (!judged) return STALE;
+      if (judged.ask) {
+        return { type: 'pause', pause: { kind: 'conductor_ask', findings: verdict.findings, rulings: judged.rulings, summary: judged.summary, taskId: task.id } };
+      }
+      fix = judged.fix.length > 0 ? judged.fix : null;
+    }
+    if (fix === null) {
       return ctx.progress((s) => {
         delete s.reviewRounds?.[task.id];
         delete s.taskRework[task.id]?.recheckOf;
@@ -551,11 +587,11 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
     const tr = ctx.run().steps[nodeId].taskRework[task.id] ?? { count: 0, extra: 0 };
     if (tr.count >= max + tr.extra) {
       if (!ctx.progress((s) => { delete s.taskRework[task.id]?.recheckOf; })) return STALE;
-      return { type: 'pause', pause: { kind: 'review_exhausted', findings: verdict.findings, reworkCount: tr.count, maxRework: max + tr.extra, taskId: task.id } };
+      return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: tr.count, maxRework: max + tr.extra, taskId: task.id } };
     }
     if (!ctx.progress((s) => {
       const next = (s.taskRework[task.id] ??= { count: 0, extra: 0 });
-      next.pendingFix = { findings: verdict.findings };
+      next.pendingFix = { findings: fix };
       delete next.recheckOf;
     })) return STALE;
   }
@@ -642,7 +678,7 @@ export function planTasksOf(run: FlowRun, nodeId: string, read: (record: Artifac
 }
 
 function fixMessage(run: FlowRun, nodeId: string, notes: ReturnType<typeof reworkNotes>): string {
-  const review = notes.find((d) => d.action === 'review_reject' || d.action === 'extra_rework');
+  const review = notes.find((d) => d.action === 'review_reject' || d.action === 'extra_rework' || d.action === 'rule_findings');
   if (review) return `fix: review round ${run.steps[review.nodeId]?.reworkCount ?? 1}`;
   return `fix: rework round ${run.decisions.filter((d) => d.action === 'reject' && d.reworkTo === nodeId).length}`;
 }
@@ -768,17 +804,26 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
-  const verdict = readVerdict(c.result);
-  if (!verdict) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
+  const read = readVerdict(c.result);
+  if (!read) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
+  const conducted = run.definition.conductor !== undefined;
+  const verdict = conducted ? mergeVerdicts([{ ...read, by: roleLabel(c.used) }]) : read;
   const saved = save(ctx, c.attemptId, { kind: 'doc', text: reviewDoc(node, verdict) });
   if (saved) return saved;
-  if (verdict.verdict === 'pass') return DONE;
+  let fix = verdict.verdict === 'pass' ? null : verdict.findings;
+  if (conducted && verdict.findings.length > 0) {
+    const judged = await judgeFindings(ctx, verdict.findings, `# 단계: ${node.label}`);
+    if (!judged) return STALE;
+    if (judged.ask) return { type: 'pause', pause: { kind: 'conductor_ask', findings: verdict.findings, rulings: judged.rulings, summary: judged.summary } };
+    fix = judged.fix.length > 0 ? judged.fix : null;
+  }
+  if (fix === null) return DONE;
   const step = ctx.run().steps[node.id];
   const max = node.review?.maxRework ?? 2;
   if (step.reworkCount >= max + step.reworkExtra) {
-    return { type: 'pause', pause: { kind: 'review_exhausted', findings: verdict.findings, reworkCount: step.reworkCount, maxRework: max + step.reworkExtra } };
+    return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: step.reworkCount, maxRework: max + step.reworkExtra } };
   }
-  return { type: 'rework', to: node.review!.reworkTo, findings: verdict.findings };
+  return { type: 'rework', to: node.review!.reworkTo, findings: fix };
 }
 
 const cell = (value: unknown) => String(value ?? '-').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');

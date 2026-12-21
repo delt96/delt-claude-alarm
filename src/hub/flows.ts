@@ -31,7 +31,7 @@ export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits'
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
 const START_KINDS = ['chat', 'write', 'implement'] as const;
-const DECISION_ACTIONS = ['approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task'] as const;
+const DECISION_ACTIONS = ['approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task', 'rule_findings'] as const;
 const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
 const DEFINITIONS = '/api/flows/definitions';
@@ -97,6 +97,10 @@ function integer(value: unknown, field: string, minimum: number): number {
     throw bad(`${field} 값이 올바르지 않음`);
   }
   return value;
+}
+
+function isRulings(value: unknown): value is Record<string, 'fix' | 'keep'> {
+  return isRecord(value) && Object.values(value).every((v) => v === 'fix' || v === 'keep');
 }
 
 const FLOW_STATUS = { bad_request: 400, not_found: 404, conflict: 409, forbidden: 403 } as const;
@@ -248,9 +252,10 @@ export class FlowManager {
     const result = decisionResult(value);
     try {
       this.requireWritable();
-      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId']);
-      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId } = value;
+      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings']);
+      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings } = value;
       if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
+      if (rulings !== undefined && !isRulings(rulings)) throw bad('rulings 값이 올바르지 않음');
       await this.engine.decide(id(runId, 'runId'), {
         nodeId: id(nodeId, 'nodeId'), visit: integer(visit, 'visit', 0),
         action: oneOf(action, DECISION_ACTIONS, 'action'),
@@ -258,6 +263,7 @@ export class FlowManager {
         comment,
         reworkTo: reworkTo === undefined ? undefined : id(reworkTo, 'reworkTo'),
         ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }),
+        ...(rulings !== undefined && { rulings }),
       });
       return { ...result, ok: true };
     } catch (err) {

@@ -482,6 +482,26 @@ test('flow_decision carries taskId and resolve needs visit with taskId', async (
   assert.deepEqual(resolves, [['run1', 'implement', 'retry', { taskId: 'T1', visit: 2 }], ['run1', 'implement', 'retry']]);
 });
 
+test('flow_decision carries rulings and refuses bad values', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: Array<Record<string, unknown>> = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (_runId: string, d: Record<string, unknown>) => { decisions.push(d); });
+  await fx.start();
+  const cookie = await socket(t);
+  const decision = { runId: 'run1', nodeId: 'implement', visit: 3, action: 'rule_findings' };
+  const result = await decide(cookie, { ...decision, rulings: { F1: 'fix', F2: 'keep' } });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(decisions.map((d) => [d.action, d.rulings]), [['rule_findings', { F1: 'fix', F2: 'keep' }]]);
+  for (const rulings of [{ F1: 'maybe' }, { F1: null }, ['fix'], 'fix', null]) {
+    const refused = await decide(cookie, { ...decision, rulings });
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /rulings 값이 올바르지 않음/);
+  }
+  assert.equal(decisions.length, 1);
+  assert.equal((await decide(cookie, decision)).ok, true);
+  assert.equal('rulings' in decisions[1], false);
+});
+
 test('cleanup answers 409 while the worktree folder is in use and finishes on a later cleanup', {
   skip: process.platform !== 'win32' && 'only Windows refuses to delete a process working directory',
 }, async (t) => {

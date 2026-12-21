@@ -14,7 +14,7 @@ import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import type { FlowPolicy } from './policy.js';
-import { roleLabel, roleLists } from './roles.js';
+import { roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
@@ -24,7 +24,7 @@ import {
 import { isBlank } from './text.js';
 import type {
   AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask,
-  StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
+  ReviewFinding, StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import type { WorktreeOps } from './worktree.js';
@@ -57,11 +57,12 @@ export type StartInput = {
 export type DecisionInput = {
   nodeId: string;
   visit: number;
-  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task';
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings';
   artifactVersion?: number;
   comment?: string;
   reworkTo?: string;
   taskId?: string;
+  rulings?: Record<string, 'fix' | 'keep'>;
 };
 
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
@@ -118,6 +119,34 @@ const conflict = (message: string) => new FlowError('conflict', message);
 const nodeOf = (def: FlowDefinition, id: string) => def.nodes.find((n) => n.id === id);
 const attemptsOf = (run: FlowRun) => Object.values(run.steps).flatMap((s) => s.attempts);
 const isOpen = (a: Attempt) => a.termination === 'running' || a.termination === 'unconfirmed';
+
+type Rulings = Record<string, 'fix' | 'keep'>;
+
+function rulingsOf(value: unknown, findings: ReviewFinding[]): Rulings {
+  const ids = findings.map((f) => f.id!);
+  if (!isRecord(value) || Object.keys(value).length !== ids.length
+    || !ids.every((id) => Object.hasOwn(value, id) && (value[id] === 'fix' || value[id] === 'keep'))) {
+    throw bad('모든 지적에 고침·둠을 골라야 함');
+  }
+  return Object.fromEntries(ids.map((id) => [id, value[id] as 'fix' | 'keep']));
+}
+
+function logPersonRuling(r: FlowRun, nodeId: string, taskId: string | undefined, rulings: Rulings, at: number): void {
+  const count = (action: 'fix' | 'keep') => Object.values(rulings).filter((v) => v === action).length;
+  (r.conductor ??= { log: [] }).log.push({
+    at, nodeId, ...(taskId !== undefined && { taskId }), kind: 'findings', decision: `고침 ${count('fix')} · 둠 ${count('keep')}`,
+    reason: '사람이 고름', findingIds: Object.keys(rulings), by: '사람', applied: 'person',
+  });
+}
+
+// A fix past the review limit is the person's choice, so it counts as one more allowed round.
+function queueTaskFix(s: StepState, taskId: string, findings: ReviewFinding[], maxRework: number): void {
+  const rework = (s.taskRework[taskId] ??= { count: 0, extra: 0 });
+  if (rework.count >= maxRework + rework.extra) rework.extra += 1;
+  rework.pendingFix = { findings };
+  delete rework.recheckOf;
+}
+
 const keyOf = (real: string) => (process.platform === 'win32' ? real.toLowerCase() : real);
 function canonicalPath(target: string | undefined | null): string | undefined {
   try {
@@ -587,6 +616,54 @@ export class FlowEngine extends EventEmitter {
         }
         break;
       }
+      case 'rule_findings': {
+        if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
+        const rulings = rulingsOf(d.rulings, pause.findings);
+        const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
+        const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, this.deps.now());
+        if (pause.taskId !== undefined) {
+          if (fixes.length > 0 && resumeBlocked()) return;
+          const taskId = pause.taskId;
+          const max = taskReviewOf(node.implement)?.maxRework ?? 2;
+          this.write(runId, (r) => {
+            consume(r, { rulings });
+            const s = r.steps[d.nodeId];
+            if (fixes.length > 0) {
+              queueTaskFix(s, taskId, fixes, max);
+            } else {
+              if (!s.tasksDone.includes(taskId)) s.tasksDone.push(taskId);
+              delete s.reviewRounds?.[taskId];
+              delete s.taskRework[taskId]?.recheckOf;
+            }
+            s.status = 'running';
+            r.status = 'running';
+            logPerson(r);
+          });
+        } else if (fixes.length > 0) {
+          const target = node.review?.reworkTo;
+          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['implement']);
+          if (problem) throw bad(problem);
+          if (resumeBlocked()) return;
+          const exhausted = step.reworkCount >= (node.review?.maxRework ?? 2) + step.reworkExtra;
+          this.write(runId, (r) => {
+            this.reworkInPlace(r, d.nodeId, target!, { ...record, comment: findingsText(fixes), reworkTo: target, rulings });
+            const s = r.steps[d.nodeId];
+            s.reworkCount += 1;
+            if (exhausted) s.reworkExtra += 1;
+            logPerson(r);
+          });
+        } else {
+          this.write(runId, (r) => {
+            consume(r, { rulings });
+            const s = r.steps[d.nodeId];
+            s.status = 'done';
+            s.endedAt = this.deps.now();
+            r.status = 'running';
+            logPerson(r);
+          });
+        }
+        break;
+      }
       case 'continue': {
         if (pause.kind !== 'repo_changed') throw bad('원본 변경 정지가 아님');
         if (resumeBlocked()) return;
@@ -725,6 +802,34 @@ export class FlowEngine extends EventEmitter {
         rework.pendingFix = { findings: pause.findings };
         t.status = 'queued';
         t.stage = 'review';
+      });
+    } else if (d.action === 'rule_findings') {
+      if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
+      const rulings = rulingsOf(d.rulings, pause.findings);
+      const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
+      if (fixes.length > 0) {
+        const stop = this.permissionStop(run, d.nodeId);
+        if (stop) {
+          this.write(runId, (r) => {
+            const s = r.steps[d.nodeId];
+            stop(s, s.tasks![taskId], r);
+          });
+          return;
+        }
+      }
+      const max = taskReviewOf(nodeOf(run.definition, d.nodeId)?.implement)?.maxRework ?? 2;
+      this.changeTask(runId, d.nodeId, taskId, { ...record, rulings }, (s, t, r) => {
+        if (fixes.length > 0) {
+          queueTaskFix(s, taskId, fixes, max);
+          t.status = 'queued';
+          t.stage = 'review';
+        } else {
+          t.status = 'merge_wait';
+          delete t.stage;
+          delete s.reviewRounds?.[taskId];
+          delete s.taskRework[taskId]?.recheckOf;
+        }
+        logPersonRuling(r, d.nodeId, taskId, rulings, this.deps.now());
       });
     } else {
       throw bad('이 작업 정지에서 할 수 없는 결정');

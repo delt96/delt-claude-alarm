@@ -1840,3 +1840,299 @@ test('maxRework 0 with an empty fixRounds fixes on the same thread after a perso
   assert.deepEqual([fix.model, fix.threadRef?.id], ['claude-m', 'thread-0']);
   assert.deepEqual(run.steps.implement.taskRework.T1, { count: 1, extra: 1 });
 });
+
+
+const JUDGE = '# 물음: 리뷰 지적 판정';
+const reviewWith = (verdict: 'pass' | 'reject', ...titles: string[]) => ({
+  structured: { verdict, findings: titles.map((title) => ({ severity: 'important', title, detail: `${title} 내용`, file: null })) },
+});
+type RulingSpec = [id: string, action: 'fix' | 'keep' | 'ask', dupOf?: string];
+const rulingsAnswer = (...rulings: RulingSpec[]) => ({
+  text: JSON.stringify({ rulings: rulings.map(([id, action, dupOf = '']) => ({ id, action, reason: `${id} 이유`, dupOf })), summary: '판정 요약' }),
+});
+const isJudge = (req: AgentRequest, role: string) => role === 'conductor' && req.brief.includes(JUDGE);
+
+function judgedDef(id: string, review: Partial<TaskReview> = {}, autoProceed?: boolean) {
+  return {
+    ...reviewedDef(id, { taskReview: { reviewers: [[{ ai: 'codex' }]], ...review } }),
+    conductor: { roles: [{ ...CLAUDE_M }], ...(autoProceed !== undefined && { autoProceed }) },
+  };
+}
+
+function finalReviewDef(id: string, maxRework?: number) {
+  return {
+    ...linearDef(id, [
+      { id: 'implement', kind: 'implement', ai: 'claude', implement: { mode: 'sequential' } },
+      { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'implement', ...(maxRework !== undefined && { maxRework }) } },
+    ], [['review', 'implement']]),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+}
+
+const judgeLog = (run: FlowRun) => (run.conductor?.log ?? []).filter((e) => e.kind === 'findings')
+  .map(({ nodeId, taskId, decision, findingIds, by, applied }) => [nodeId, taskId, decision, findingIds, by, applied]);
+
+test('the conductor fixes only the findings it rules fix', async (t) => {
+  const def = judgedDef('judge-fix');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'keep'], ['F3', 'keep']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째', '둘째', '셋째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [question] = fx.agent.calls.filter((req) => isJudge(req, roleOf(req)));
+  assert.match(question.brief, /# 물음: 리뷰 지적 판정\n\n# 작업 T1: 전체 작업/);
+  assert.match(question.brief, /- F1 \[important\] 첫째 — codex-m high: 첫째 내용\n- F2 \[important\] 둘째 — codex-m high: 둘째 내용\n- F3 /);
+  assert.ok(question.brief.includes('같은 문제를 다른 검토자가 적었으면 하나를 대표로 판정하고 나머지는 dupOf에 대표 id를 적고 keep으로 둔다.'));
+  const fixes = callsOfRole(fx, 'fix');
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].brief, /- F1 \[important\] 첫째/);
+  assert.doesNotMatch(fixes[0].brief, /둘째|셋째/);
+  assert.deepEqual(judgeLog(run), [['implement', 'T1', '고침 1 · 둠 2 · 사람에게 0', ['F1', 'F2', 'F3'], 'claude-m low', 'auto']]);
+  assert.equal(run.conductor?.log.at(-1)?.reason, '판정 요약');
+});
+
+test('all pass with findings still goes to the conductor and keep-all passes', async (t) => {
+  const def = judgedDef('judge-pass', { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]] });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'keep']);
+    if (role === 'review' && req.ai === 'gemini') return reviewWith('pass', '참고할 점');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(fx.agent.calls.filter((req) => isJudge(req, roleOf(req))).length, 1);
+  assert.equal(callsOfRole(fx, 'fix').length, 0);
+  assert.deepEqual(run.steps.implement.tasksDone, ['T1']);
+  assert.equal(run.steps.implement.reviewRounds?.T1, undefined);
+  assert.deepEqual(judgeLog(run), [['implement', 'T1', '고침 0 · 둠 1 · 사람에게 0', ['F1'], 'claude-m low', 'auto']]);
+});
+
+test('any ask pauses as conductor_ask and the person rulings drive the fix', async (t) => {
+  const def = judgedDef('judge-ask');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'ask']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const paused = await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'conductor_ask');
+  assert.equal(pause.taskId, 'T1');
+  assert.equal(pause.summary, '판정 요약');
+  assert.deepEqual(pause.findings.map((f) => [f.id, f.title, f.by]), [['F1', '첫째', 'codex-m high'], ['F2', '둘째', 'codex-m high']]);
+  assert.deepEqual(pause.rulings, [{ id: 'F1', action: 'fix', reason: 'F1 이유' }, { id: 'F2', action: 'ask', reason: 'F2 이유' }]);
+  assert.equal(paused.steps.implement.status, 'awaiting');
+  assert.equal(paused.steps.implement.reviewRounds?.T1.results.length, 1);
+  assert.equal(callsOfRole(fx, 'fix').length, 0);
+
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' } });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const fixes = callsOfRole(fx, 'fix');
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].brief, /- F1 \[important\] 첫째/);
+  assert.doesNotMatch(fixes[0].brief, /둘째/);
+  const decision = run.decisions.find((d) => d.action === 'rule_findings');
+  assert.deepEqual(decision?.rulings, { F1: 'fix', F2: 'keep' });
+  assert.deepEqual(judgeLog(run), [
+    ['implement', 'T1', '고침 1 · 둠 0 · 사람에게 1', ['F1', 'F2'], 'claude-m low', 'auto'],
+    ['implement', 'T1', '고침 1 · 둠 1', ['F1', 'F2'], '사람', 'person'],
+  ]);
+  assert.deepEqual(run.steps.implement.taskRework.T1, { count: 1, extra: 0 });
+});
+
+test('an unreadable conductor answer asks the person about every finding', async (t) => {
+  const def = judgedDef('judge-unreadable');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return { text: '{"rulings":[{"id":"F9","action":"fix","reason":"","dupOf":""}],"summary":""}' };
+    if (role === 'review') return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'conductor_ask');
+  assert.deepEqual(pause.rulings.map((r) => [r.id, r.action]), [['F1', 'ask'], ['F2', 'ask']]);
+  assert.match(pause.summary, /^지휘자 판정 실패: /);
+  assert.equal(judgeLog(fx.get(id)).at(-1)?.[5], 'failed');
+});
+
+test('with autoProceed off every judged review stops for the person', async (t) => {
+  const def = judgedDef('judge-opinion', {}, false);
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'keep']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'conductor_ask');
+  assert.deepEqual(pause.rulings.map((r) => [r.id, r.action]), [['F1', 'keep']]);
+  assert.equal(judgeLog(fx.get(id)).at(-1)?.[5], 'opinion');
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'keep' } });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(callsOfRole(fx, 'fix').length, 0);
+  assert.deepEqual(run.steps.implement.tasksDone, ['T1']);
+  assert.equal(run.steps.implement.reviewRounds?.T1, undefined);
+});
+
+test('a final review judged by the conductor reworks with the fix findings only', async (t) => {
+  const def = finalReviewDef('judge-final');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'keep']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const rework = run.decisions.find((d) => d.action === 'review_reject')!;
+  assert.equal(rework.reworkTo, 'implement');
+  assert.match(rework.comment!, /^- F1 \[important\] 첫째 — codex-m high: 첫째 내용$/);
+  const fixes = callsOfRole(fx, 'fix');
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].brief, /# 반려 의견\n- F1 \[important\] 첫째/);
+  assert.doesNotMatch(fixes[0].brief, /둘째/);
+  assert.deepEqual(judgeLog(run), [['review', undefined, '고침 1 · 둠 1 · 사람에게 0', ['F1', 'F2'], 'claude-m low', 'auto']]);
+  assert.equal(run.steps.review.reworkCount, 1);
+});
+
+test('repeated conductor rejections of a final review reach review_exhausted', async (t) => {
+  const def = finalReviewDef('judge-final-exhausted', 1);
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'keep']);
+    if (role === 'review') return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted');
+  assert.deepEqual([pause.reworkCount, pause.maxRework, pause.taskId], [1, 1, undefined]);
+  assert.deepEqual(pause.findings.map((f) => [f.id, f.title]), [['F1', '첫째']]);
+  assert.equal(callsOfRole(fx, 'fix').length, 1);
+  assert.equal(fx.agent.calls.filter((req) => isJudge(req, roleOf(req))).length, 2);
+});
+
+test('two reviewers reporting the same issue send it to the fix once', async (t) => {
+  for (const autoProceed of [true, false]) {
+    const def = judgedDef('judge-duplicate', { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]] }, autoProceed);
+    const fx = setup(t, { defs: [def] });
+    let reviews = 0;
+    fx.agent.script = (req, role) => {
+      if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'keep', 'F1']);
+      if (role === 'review' && ++reviews <= 2) return reviewWith('reject', '같은 문제');
+    };
+    const { id } = await fx.start({ defId: def.id });
+    if (!autoProceed) {
+      await fx.pauseOf(id, 'conductor_ask');
+      const pause = fx.pause(id);
+      assert.ok(pause.kind === 'conductor_ask');
+      assert.deepEqual(pause.rulings.map((r) => [r.id, r.action, r.dupOf]), [['F1', 'fix', undefined], ['F2', 'keep', 'F1']]);
+      await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' } });
+    }
+    await fx.until(id, (r) => r.status === 'done');
+    const fixes = callsOfRole(fx, 'fix');
+    assert.equal(fixes.length, 1);
+    assert.match(fixes[0].brief, /- F1 \[important\] 같은 문제 — codex-m high/);
+    assert.doesNotMatch(fixes[0].brief, /- F2 /);
+  }
+});
+
+test('rulings are bounded by maxRework, not by the same-spot limit', async (t) => {
+  const def = judgedDef('judge-bounded', { maxRework: 5 });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (role === 'review') return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted');
+  assert.deepEqual([pause.reworkCount, pause.maxRework, pause.taskId], [5, 5, 'T1']);
+  assert.equal(callsOfRole(fx, 'fix').length, 5);
+  const run = fx.get(id);
+  assert.equal(judgeLog(run).length, 6);
+  assert.ok(judgeLog(run).every((line) => line[5] === 'auto'));
+});
+
+test('a fix after rule_findings that commits nothing is reviewed again', async (t) => {
+  const def = judgedDef('judge-empty-fix');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (role === 'fix') fx.wt.nothingToCommit = true;
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'ask']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  await fx.engine.decide(id, { nodeId: 'implement', visit: fx.pause(id).visit, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' } });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(callsOfRole(fx, 'review').length, 2);
+  assert.equal(fx.agent.calls.filter((req) => isJudge(req, roleOf(req))).length, 1);
+  const fix = run.steps.implement.attempts.find((a) => a.role === 'fix')!;
+  assert.deepEqual([fix.outcome, fix.checkpoint.commits], ['completed', []]);
+});
+
+test('a person ruling on a final review names the whole fix commit as a review round', async (t) => {
+  const def = finalReviewDef('judge-final-person');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'ask']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'conductor_ask' && pause.taskId === undefined);
+  await fx.engine.decide(id, { nodeId: 'review', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'fix' } });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.wt.commits.map((c) => c.subject), ['flow: T1 전체 작업', 'fix: review round 1']);
+  const decision = run.decisions.find((d) => d.action === 'rule_findings')!;
+  assert.deepEqual([decision.reworkTo, decision.rulings], ['implement', { F1: 'fix' }]);
+  assert.match(decision.comment!, /^- F1 \[important\] 첫째/);
+  assert.deepEqual([run.steps.review.reworkCount, run.steps.review.reworkExtra], [1, 0]);
+  assert.deepEqual(judgeLog(run).at(-1), ['review', undefined, '고침 1 · 둠 0', ['F1'], '사람', 'person']);
+});
+
+test('rule_findings refuses missing, null and extra rulings', async (t) => {
+  const def = judgedDef('judge-refuse');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'ask'], ['F2', 'keep']);
+    if (role === 'review') return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const before = JSON.stringify(fx.get(id));
+  const { visit } = fx.pause(id);
+  const tries: unknown[] = [undefined, null, { F1: 'fix' }, { F1: 'fix', F2: 'keep', F9: 'fix' }, { F1: 'fix', F2: undefined }, { F1: 'fix', F2: 'maybe' }];
+  for (const rulings of tries) {
+    await rejectsWith(fx.engine.decide(id, {
+      nodeId: 'implement', visit, action: 'rule_findings', ...(rulings !== undefined && { rulings: rulings as Record<string, 'fix' | 'keep'> }),
+    }), 'bad_request', /모든 지적에 고침·둠을 골라야 함/);
+  }
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit, action: 'proceed' }), 'bad_request');
+  assert.equal(JSON.stringify(fx.get(id)), before);
+});

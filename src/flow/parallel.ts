@@ -30,6 +30,8 @@ function asTaskPause(body: PauseBody): { status: TaskState['status']; pause: Tas
       return { status: 'limit_wait', pause: body };
     case 'review_exhausted':
       return { status: 'awaiting', pause: { kind: 'review_exhausted', findings: body.findings, reworkCount: body.reworkCount, maxRework: body.maxRework } };
+    case 'conductor_ask':
+      return { status: 'awaiting', pause: { kind: 'conductor_ask', findings: body.findings, rulings: body.rulings, summary: body.summary } };
     case 'failure':
       return { status: 'failed', pause: body };
     default:
