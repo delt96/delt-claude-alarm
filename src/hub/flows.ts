@@ -306,7 +306,8 @@ export class FlowManager {
       const reply = await this.engine.ask(input, controller.signal);
       const line = reply.ok ? { answer: reply.answer } : { error: reply.error };
       if (canWrite()) res.end(`${JSON.stringify(line)}\n`);
-    } catch {
+    } catch (err) {
+      logger.error('Flow ask failed:', err);
       if (canWrite()) res.end('{"error":"Internal server error"}\n');
     } finally {
       clearInterval(keepalive);

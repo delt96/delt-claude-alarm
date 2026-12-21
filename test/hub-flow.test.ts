@@ -18,6 +18,7 @@ import { toStoredShape } from '../src/flow/roles.js';
 import type { FlowRun, StepNode } from '../src/flow/types.js';
 import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
+import { logger } from '../src/shared/logger.js';
 import type { FlowConfigInput } from '../src/shared/types.js';
 import { ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, seedRun } from './helpers/flow-engine-fixture.js';
 
@@ -246,13 +247,17 @@ test('a normal ask is not aborted when its body has been read', async (t) => {
 });
 
 test('an engine error after the headers ends with an error line', async (t) => {
-  t.mock.method(FlowEngine.prototype, 'ask', async () => { throw new Error('private engine error'); });
+  const engineError = new Error('private engine error');
+  const logError = t.mock.method(logger, 'error', () => {});
+  t.mock.method(FlowEngine.prototype, 'ask', async () => { throw engineError; });
   await fixture(t).start();
 
   const res = await post(ASK, ASK_INPUT);
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
   assert.equal(await res.text(), '{"error":"Internal server error"}\n');
+  assert.ok(logError.mock.calls.some(({ arguments: args }) => args[0] === 'Flow ask failed:' && args[1] === engineError),
+    'expected the original engine error to be logged');
 });
 
 test('resolveCliScript finds cli.js beside the hub bundle and the cli bundle', async (t) => {
