@@ -228,3 +228,18 @@ test('every role list gets defaults and its own AI in the issue prefix', () => {
   assert.deepEqual(result.def?.nodes[0].implement?.tiers?.roles.상[0], claude);
   assert.deepEqual(result.def?.conductor?.roles[0], claude);
 });
+
+test('a saved entry whose reviewEach extras make a bad taskReview is skipped and the others still load', (t) => {
+  const file = definitionsFile(t);
+  const saved = savedDefinition();
+  const broken = ([{ recheck: 'x' }, { fixRounds: 5 }, { fixRounds: [{ upTo: 2, by: 'nope' }] }] as const).map((extra, i) => ({
+    ...saved, id: `broken-${i}`,
+    nodes: [{ ...saved.nodes[0], kind: 'implement', ai: 'codex', implement: { mode: 'sequential', reviewEach: { ai: 'codex', ...extra } } }],
+  }));
+  fs.writeFileSync(file, JSON.stringify([...broken, saved]));
+  const { defs, errors } = loadDefinitions(file);
+  assert.deepEqual(defs.map(({ id }) => id), [saved.id]);
+  assert.deepEqual(errors, broken.map(({ id }) => `Definition "${id}" has invalid fields.`));
+  const catalog = new FlowCatalog({ policy: () => policy, file });
+  assert.deepEqual(catalog.list().map(({ id }) => id), [...presetIds, saved.id]);
+});

@@ -417,3 +417,18 @@ test('a malformed conductor or mixed review keys are refused before writing', (t
     assert.equal(hashBytes(fs.readFileSync(file)), hash);
   }
 });
+
+test('extra reviewEach keys that would make a bad taskReview are refused before writing', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([userEntry('mine')]));
+  for (const extra of [{ recheck: 'x' }, { fixRounds: 5 }, { fixRounds: [{ upTo: 2, by: 'nope' }] }]) {
+    const input = flow();
+    (input.nodes as Array<Record<string, unknown>>)[0].implement = { mode: 'sequential', reviewEach: { ai: 'codex', ...extra } };
+    assert.throws(() => saveDefinition(file, { ...input, id: 'mine', baseHash: hash }, { policy }), (thrown: unknown) => {
+      assert.ok(thrown instanceof InvalidDefinitionError, String(thrown));
+      assert.deepEqual(thrown.errors.map(({ code, nodeId }) => [code, nodeId]), [['bad_value', 'implement']], JSON.stringify(extra));
+      return true;
+    });
+    assert.equal(hashBytes(fs.readFileSync(file)), hash);
+  }
+});

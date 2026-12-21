@@ -62,7 +62,11 @@ function isStoredImplement(implement: unknown): boolean {
     && optionalString(reviewEach.model) && optionalString(reviewEach.effort) && optionalNumber(reviewEach.maxRework))) return false;
   const helper = (item: unknown) => isRecord(item) && isStoredWhen(item.when) && isStoredRoleList(item.roles) && typeof item.task === 'string';
   const ask = (item: unknown) => isRecord(item) && typeof item.name === 'string' && isStoredRoleList(item.roles) && typeof item.about === 'string';
-  return (taskReview === undefined || isStoredTaskReview(taskReview))
+  // toStoredShape carries unknown reviewEach keys into taskReview, so the converted value must pass the same check.
+  const review = taskReview !== undefined || reviewEach === undefined
+    ? taskReview
+    : toStoredShape({ implement } as unknown as StepNode).implement?.taskReview;
+  return (review === undefined || isStoredTaskReview(review))
     && (tiers === undefined || isStoredTiers(tiers))
     && (fixAll === undefined || isStoredRoleList(fixAll))
     && optionalArray(helpers, helper)
