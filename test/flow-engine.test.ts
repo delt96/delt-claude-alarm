@@ -11,7 +11,7 @@ import { resolveDefinition } from '../src/flow/catalog.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { RunStore } from '../src/flow/run-store.js';
-import { BRIEF_HEAD, EXECUTORS, commitBase } from '../src/flow/steps.js';
+import { BRIEF_HEAD, EXECUTORS, commitBase, reworkNotes } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import { markFormatLine } from '../src/flow/tiers.js';
 import type { ConductorSetup, FlowRun, HelperRule, ImplementSetup, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
@@ -1991,6 +1991,29 @@ test('with autoProceed off every judged review stops for the person', async (t) 
   assert.equal(callsOfRole(fx, 'fix').length, 0);
   assert.deepEqual(run.steps.implement.tasksDone, ['T1']);
   assert.equal(run.steps.implement.reviewRounds?.T1, undefined);
+});
+
+test('a keep-all task ruling ignores a sent comment and reworkTo, so no whole fix starts', async (t) => {
+  const def = judgedDef('judge-keep-comment', {}, false);
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'keep']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  await fx.engine.decide(id, {
+    nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'keep' }, comment: '전부 다시 고쳐라', reworkTo: 'implement',
+  });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(callsOfRole(fx, 'fix').length, 0);
+  const decision = run.decisions.find((d) => d.action === 'rule_findings')!;
+  assert.deepEqual([decision.comment, decision.reworkTo], [undefined, undefined]);
+  assert.deepEqual(reworkNotes(run, 'implement'), []);
 });
 
 test('a final review judged by the conductor reworks with the fix findings only', async (t) => {
