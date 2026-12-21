@@ -1,7 +1,8 @@
 import { logger } from '../shared/logger.js';
+import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
-  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, join, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, join, leadRole, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
@@ -120,7 +121,8 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
   if (kept) return kept;
   let state = taskStates(ctx)[task.id];
   if (state.worktree === undefined || state.headBefore === undefined) {
-    const limited = await ctx.checkLimit(node.ai!, node.model!, 'implement');
+    const lead = leadRole(node);
+    const limited = await ctx.checkLimit(lead.ai, lead.model, 'implement');
     if (limited) return { type: 'pause', pause: limited };
     let head: string;
     let made: { worktree: string; branch: string };
@@ -148,7 +150,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
     const message = `flow: ${task.id} ${task.title}`;
     const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
     const c = await ctx.callAgent({
-      ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement',
+      ...leadRole(node), limitKind: 'implement',
       brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework]), writes: true,
       taskId: task.id, headBefore, cwd: place.worktree, lane: task.id,
       threadRef: sameThread(ctx.run().steps[node.id], node, task.id), keepThread: true, commitMessage: message, role: 'implement',
@@ -158,7 +160,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
     const committed = await commitAttempt(ctx, c.attemptId, message, place);
     if (committed) return committed;
   }
-  if (node.implement?.reviewEach) {
+  if (taskReviewOf(node.implement)) {
     if (!ctx.progress((s) => {
       const t = s.tasks![task.id];
       t.status = 'reviewing';

@@ -36,7 +36,7 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
 const DEFINITIONS = '/api/flows/definitions';
 const DEFINITION_ROUTE = /^\/api\/flows\/definitions\/([^/]+?)(\/delete)?$/;
-const SAVE_FIELDS = ['name', 'nodes', 'edges', 'baseHash'] as const;
+const SAVE_FIELDS = ['name', 'nodes', 'edges', 'conductor', 'baseHash'] as const;
 
 const bad = (error: string) => new FlowError('bad_request', error);
 const notFound = () => new FlowError('not_found', 'Not found');
@@ -276,9 +276,9 @@ export class FlowManager {
         json(res, 200, { hash });
         return;
       }
-      const { name, nodes, edges, baseHash } = await readFlowBody(req, SAVE_FIELDS);
+      const { name, nodes, edges, conductor, baseHash } = await readFlowBody(req, SAVE_FIELDS);
       const saved = saveDefinition(this.defFile, {
-        id: defId, name: nonblank(name, 'name'), nodes, edges, baseHash: text(baseHash, 'baseHash'),
+        id: defId, name: nonblank(name, 'name'), nodes, edges, conductor, baseHash: text(baseHash, 'baseHash'),
       }, { policy: this.readPolicy() });
       json(res, defId === undefined ? 201 : 200, saved);
     } catch (err) {

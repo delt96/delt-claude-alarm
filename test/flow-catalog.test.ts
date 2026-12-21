@@ -6,6 +6,7 @@ import path from 'node:path';
 import { FlowCatalog, isStoredNode, loadDefinitions, resolveDefinition } from '../src/flow/catalog.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
+import { toStoredShape } from '../src/flow/roles.js';
 import type { FlowDefinition } from '../src/flow/types.js';
 
 const claude = { ai: 'claude', model: 'claude-opus-4-6', effort: 'high' };
@@ -38,12 +39,12 @@ test('lists available presets with defaults on each AI node and on SDD reviewEac
     assert.deepEqual(reasons, []);
     assert.equal(def.name, name);
     assert.deepEqual(catalog.resolve(id), { ok: true, def });
-    for (const { ai, model, effort } of def.nodes.filter((node) => node.ai)) {
+    for (const { ai, model, effort } of def.nodes.flatMap((node) => node.roles ?? [])) {
       assert.deepEqual({ ai, model, effort }, ai === 'claude' ? claude : codex);
     }
   }
-  const reviewEach = flows[1].def.nodes.find(({ kind }) => kind === 'implement')?.implement?.reviewEach;
-  assert.deepEqual(reviewEach, { ...codex, maxRework: 2 });
+  const taskReview = flows[1].def.nodes.find(({ kind }) => kind === 'implement')?.implement?.taskReview;
+  assert.deepEqual(taskReview, { reviewers: [[codex]], maxRework: 2 });
   assert.deepEqual(PRESETS, before);
 });
 
@@ -58,7 +59,7 @@ test('stored parallel nodes are accepted and the flow preset resolves', (t) => {
   assert.equal(resolved.ok, true);
   if (!resolved.ok) return;
   const implement = resolved.def.nodes.find(({ kind }) => kind === 'implement')?.implement;
-  assert.deepEqual(implement, { mode: 'parallel', maxParallel: 3, reviewEach: { ...codex, maxRework: 2 } });
+  assert.deepEqual(implement, { mode: 'parallel', maxParallel: 3, taskReview: { reviewers: [[codex]], maxRework: 2 } });
 });
 
 test('reports missing Codex combinations and resolves against the current policy on every call', (t) => {
@@ -75,9 +76,9 @@ test('reports missing Codex combinations and resolves against the current policy
     assert.deepEqual(resolved.ok ? [] : resolved.reasons, reasons);
   }
   const sdd = flows.find(({ id }) => id === 'sdd')!;
-  const claudeNodes = sdd.def.nodes.filter((node) => node.ai === 'claude');
-  assert.ok(claudeNodes.length > 0);
-  assert.ok(claudeNodes.every((node) => node.model && node.effort), 'a node the policy can fill keeps its defaults when another node cannot be filled');
+  const claudeRoles = sdd.def.nodes.flatMap((node) => node.roles ?? []).filter((role) => role.ai === 'claude');
+  assert.ok(claudeRoles.length > 0);
+  assert.ok(claudeRoles.every((role) => role.model && role.effort), 'a node the policy can fill keeps its defaults when another node cannot be filled');
   current = policy;
   assert.equal(catalog.resolve('sdd').ok, true);
   assert.ok(catalog.list().every(({ available }) => available));
@@ -92,8 +93,7 @@ test('fills a blank effort from the first allowed combination matching the model
   def.nodes[0].effort = ' \u200B';
   const result = resolveDefinition(def, claudeModels);
   assert.equal(result.ok, true);
-  assert.equal(result.def.nodes[0].model, sonnet.model);
-  assert.equal(result.def.nodes[0].effort, sonnet.effort);
+  assert.deepEqual(result.def.nodes[0].roles, [sonnet]);
   assert.equal(def.nodes[0].effort, ' \u200B');
 });
 
@@ -102,8 +102,7 @@ test('fills a blank model from the first allowed combination matching the effort
   def.nodes[0].effort = sonnet.effort;
   const result = resolveDefinition(def, claudeModels);
   assert.equal(result.ok, true);
-  assert.equal(result.def.nodes[0].model, sonnet.model);
-  assert.equal(result.def.nodes[0].effort, sonnet.effort);
+  assert.deepEqual(result.def.nodes[0].roles, [sonnet]);
 });
 
 test('fills reviewEach defaults from the combination matching the reviewer model', () => {
@@ -114,7 +113,7 @@ test('fills reviewEach defaults from the combination matching the reviewer model
   };
   const result = resolveDefinition(def, claudeModels);
   assert.equal(result.ok, true);
-  assert.deepEqual(result.def.nodes[0].implement?.reviewEach, { ...sonnet, maxRework: 2 });
+  assert.deepEqual(result.def.nodes[0].implement?.taskReview, { reviewers: [[sonnet]], maxRework: 2 });
 });
 
 test('preserves an explicit unlisted model and rejects its combination', () => {
@@ -134,7 +133,7 @@ test('loads and resolves saved definitions while skipping malformed entries with
   fs.writeFileSync(file, input);
 
   const { defs, errors } = loadDefinitions(file);
-  assert.deepEqual(defs, [saved]);
+  assert.deepEqual(defs, [{ ...saved, nodes: saved.nodes.map(toStoredShape) }]);
   assert.equal(errors.length, 3);
   assert.ok(errors.some((error) => error.includes('broken-graph')));
   assert.ok(errors.some((error) => error.includes('broken-node')));
@@ -157,7 +156,7 @@ test('reports both a broken saved flow and a preset ID collision', (t) => {
   fs.writeFileSync(file, JSON.stringify([saved, broken, collision]));
 
   const { defs, errors } = loadDefinitions(file);
-  assert.deepEqual(defs, [saved]);
+  assert.deepEqual(defs, [{ ...saved, nodes: saved.nodes.map(toStoredShape) }]);
   assert.equal(errors.length, 2);
   assert.ok(errors.some((error) => error.includes('broken-flow')));
   assert.ok(errors.some((error) => error.includes('sdd') && error.includes('preset id')));
@@ -183,4 +182,49 @@ test('uses only presets when the saved file is missing, malformed or not an arra
     assert.deepEqual(catalog.problems(), errors);
     assert.equal(fs.readFileSync(file, 'utf8'), input);
   }
+});
+
+test('the sdd and flow presets resolve to roles and a one-reviewer taskReview', () => {
+  const codexHigh = { ai: 'codex', model: 'codex-m', effort: 'high' };
+  const presetPolicy = new FlowPolicy({ combos: [claude, codexHigh] });
+  for (const [id, mode] of [['sdd', { mode: 'sequential' }], ['flow', { mode: 'parallel', maxParallel: 3 }]] as const) {
+    const resolved = resolveDefinition(PRESETS.find((preset) => preset.id === id)!, presetPolicy);
+    assert.ok(resolved.ok, JSON.stringify(!resolved.ok && resolved.reasons));
+    const implement = resolved.def.nodes.find(({ kind }) => kind === 'implement')!;
+    assert.deepEqual(implement.roles, [codexHigh]);
+    assert.deepEqual(implement.implement, { ...mode, taskReview: { reviewers: [[codexHigh]], maxRework: 2 } });
+    for (const node of resolved.def.nodes) {
+      assert.equal(Object.hasOwn(node, 'ai'), false);
+      assert.equal(Object.hasOwn(node.implement ?? {}, 'reviewEach'), false);
+    }
+  }
+});
+
+test('defaults are filled on every list of a legacy node', () => {
+  const def = savedDefinition();
+  def.nodes[0] = { ...def.nodes[0], kind: 'implement', ai: 'claude', implement: { mode: 'sequential', reviewEach: { ai: 'codex' } } };
+  const result = resolveDefinition(def, policy);
+  assert.ok(result.ok, JSON.stringify(!result.ok && result.reasons));
+  assert.deepEqual(result.def.nodes[0].roles?.[0], claude);
+  assert.deepEqual(result.def.nodes[0].implement?.taskReview?.reviewers[0][0], codex);
+  assert.equal(def.nodes[0].model, undefined);
+  assert.deepEqual(def.nodes[0].implement?.reviewEach, { ai: 'codex' });
+});
+
+test('every role list gets defaults and its own AI in the issue prefix', () => {
+  const def = savedDefinition();
+  def.nodes[0] = {
+    ...def.nodes[0], kind: 'implement', ai: undefined,
+    roles: [{ ai: 'claude' }],
+    implement: { mode: 'sequential', tiers: { order: ['상'], rules: [], rest: '상', roles: { 상: [{ ai: 'claude' }, { ai: 'codex', model: 'off-list' }] } } },
+  };
+  def.conductor = { roles: [{ ai: 'claude' }, { ai: 'codex', effort: 'nope' }] };
+  const result = resolveDefinition(def, policy);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.ok ? [] : result.reasons, [
+    'Node "design" (codex). implement.tiers.roles.상[1].combination is not allowed (codex, off-list, medium).',
+    'Conductor (codex). conductor.roles[1].combination is not allowed (codex, gpt-5.4, nope).',
+  ]);
+  assert.deepEqual(result.def?.nodes[0].implement?.tiers?.roles.상[0], claude);
+  assert.deepEqual(result.def?.conductor?.roles[0], claude);
 });

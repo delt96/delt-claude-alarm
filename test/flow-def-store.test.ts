@@ -132,7 +132,7 @@ test('a parallel implementation node is saved as given', (t) => {
   assert.ok(saved);
   const back = readEditable(file).defs[0] as { nodes: { id: string; implement?: unknown }[] };
   assert.deepEqual(back.nodes[1].implement, { mode: 'parallel' });
-  assert.deepEqual(back.nodes[2].implement, { mode: 'parallel', maxParallel: 4, reviewEach: { ai: 'codex' } });
+  assert.deepEqual(back.nodes[2].implement, { mode: 'parallel', maxParallel: 4, taskReview: { reviewers: [[{ ai: 'codex' }]] } });
 });
 
 test('readEditable matches loadDefinitions for missing, non-array, unreadable and mixed files', (t) => {

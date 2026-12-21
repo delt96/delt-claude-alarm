@@ -4,20 +4,80 @@ import { isRecord } from '../shared/usage-limits.js';
 import { validateDefinition, type DefinitionError } from './definition.js';
 import type { FlowPolicy } from './policy.js';
 import { PRESETS } from './presets.js';
+import { roleLists, toStoredShape } from './roles.js';
 import { isBlank } from './text.js';
-import type { Edge, FlowDefinition, StepKind, StepNode } from './types.js';
+import type { Ai, Assignee, ConductorSetup, Edge, FlowDefinition, StepKind, StepNode } from './types.js';
 
 const stepKinds: ReadonlySet<string> = new Set<StepKind>(['chat', 'write', 'implement', 'review', 'approve', 'report']);
 const optionalString = (value: unknown): boolean => value === undefined || typeof value === 'string';
 const optionalNumber = (value: unknown): boolean => value === undefined || typeof value === 'number';
 
+const optionalBoolean = (value: unknown): boolean => value === undefined || typeof value === 'boolean';
+const optionalArray = (value: unknown, item: (value: unknown) => boolean): boolean =>
+  value === undefined || (Array.isArray(value) && value.every(item));
+
+function isStoredRoleList(value: unknown): boolean {
+  return Array.isArray(value) && value.every((role) => isRecord(role) && typeof role.ai === 'string'
+    && optionalString(role.model) && optionalString(role.effort));
+}
+
+function isStoredCondition(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (value.kind === 'mark') return typeof value.word === 'string';
+  return typeof value.kind === 'string' && typeof value.op === 'string' && typeof value.value === 'number';
+}
+
+const isStoredWhen = (value: unknown): boolean =>
+  Array.isArray(value) && value.every((group) => Array.isArray(group) && group.every(isStoredCondition));
+
+function isStoredTaskReview(value: unknown): boolean {
+  if (!isRecord(value) || !Array.isArray(value.reviewers) || !value.reviewers.every(isStoredRoleList)) return false;
+  const fixRound = (round: unknown) => isRecord(round) && typeof round.upTo === 'number'
+    && (round.by === 'same' || round.by === 'tierUp' || isStoredRoleList(round.by));
+  return optionalNumber(value.maxRework) && optionalArray(value.fixRounds, fixRound)
+    && (value.recheck === undefined || isStoredRoleList(value.recheck));
+}
+
+function isStoredTiers(value: unknown): boolean {
+  if (!isRecord(value) || !Array.isArray(value.order) || !value.order.every((name) => typeof name === 'string')) return false;
+  const rule = (item: unknown) => isRecord(item) && typeof item.tier === 'string' && isStoredWhen(item.when);
+  return Array.isArray(value.rules) && value.rules.every(rule) && typeof value.rest === 'string'
+    && isRecord(value.roles) && Object.values(value.roles).every(isStoredRoleList);
+}
+
+function isStoredLoop(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.goal)) return false;
+  const { goal } = value;
+  const goodGoal = goal.from === 'artifact' || (goal.from === undefined && typeof goal.text === 'string');
+  return goodGoal && optionalString(value.command) && (value.judge === undefined || isStoredRoleList(value.judge))
+    && optionalNumber(value.maxRounds);
+}
+
+function isStoredImplement(implement: unknown): boolean {
+  if (!isRecord(implement)) return false;
+  if (implement.mode !== 'sequential' && implement.mode !== 'parallel' && implement.mode !== 'loop') return false;
+  if (!optionalNumber(implement.maxParallel) || !optionalNumber(implement.askLimit)) return false;
+  const { reviewEach, taskReview, tiers, fixAll, helpers, askable, loop } = implement;
+  if (reviewEach !== undefined && !(isRecord(reviewEach) && typeof reviewEach.ai === 'string'
+    && optionalString(reviewEach.model) && optionalString(reviewEach.effort) && optionalNumber(reviewEach.maxRework))) return false;
+  const helper = (item: unknown) => isRecord(item) && isStoredWhen(item.when) && isStoredRoleList(item.roles) && typeof item.task === 'string';
+  const ask = (item: unknown) => isRecord(item) && typeof item.name === 'string' && isStoredRoleList(item.roles) && typeof item.about === 'string';
+  return (taskReview === undefined || isStoredTaskReview(taskReview))
+    && (tiers === undefined || isStoredTiers(tiers))
+    && (fixAll === undefined || isStoredRoleList(fixAll))
+    && optionalArray(helpers, helper)
+    && optionalArray(askable, ask)
+    && (loop === undefined || isStoredLoop(loop));
+}
+
 // Check the JSON shape before passing it to the graph validator, which expects typed nodes and edges.
 export function isStoredNode(value: unknown): value is StepNode {
   if (!isRecord(value)) return false;
-  const { id, kind, label, x, y, ai, model, effort, instruction, onFail, write, implement, review, approve } = value;
+  const { id, kind, label, x, y, ai, model, effort, roles, instruction, onFail, write, implement, review, approve } = value;
   if (!isSafeId(id) || typeof kind !== 'string' || !stepKinds.has(kind) || typeof label !== 'string'
     || !Number.isFinite(x) || !Number.isFinite(y)) return false;
   if (!optionalString(ai) || !optionalString(model) || !optionalString(effort) || !optionalString(instruction)) return false;
+  if (roles !== undefined && !isStoredRoleList(roles)) return false;
   if (onFail !== undefined) {
     if (!isRecord(onFail)) return false;
     if (onFail.mode !== 'ask' && onFail.mode !== 'skip' && (onFail.mode !== 'retry' || typeof onFail.times !== 'number')) return false;
@@ -25,13 +85,11 @@ export function isStoredNode(value: unknown): value is StepNode {
   if (write !== undefined && (!isRecord(write) || typeof write.plan !== 'boolean')) return false;
   if (review !== undefined && (!isRecord(review) || typeof review.reworkTo !== 'string' || !optionalNumber(review.maxRework))) return false;
   if (approve !== undefined && (!isRecord(approve) || !optionalString(approve.reworkTo))) return false;
-  if (implement === undefined) return true;
-  if (!isRecord(implement)) return false;
-  if (implement.mode !== 'sequential' && implement.mode !== 'parallel') return false;
-  if (!optionalNumber(implement.maxParallel)) return false;
-  const { reviewEach } = implement;
-  return reviewEach === undefined || (isRecord(reviewEach) && typeof reviewEach.ai === 'string'
-    && optionalString(reviewEach.model) && optionalString(reviewEach.effort) && optionalNumber(reviewEach.maxRework));
+  return implement === undefined || isStoredImplement(implement);
+}
+
+export function isStoredConductor(value: unknown): value is ConductorSetup {
+  return isRecord(value) && isStoredRoleList(value.roles) && optionalBoolean(value.autoProceed);
 }
 
 export function isStoredEdge(value: unknown): value is Edge {
@@ -47,10 +105,14 @@ export function checkStoredEntry(entry: unknown, index: number): StoredEntryChec
   if (PRESETS.some((preset) => preset.id === id)) return { ok: false, error: `${label} uses a preset id.` };
   if (!isRecord(entry) || id === undefined || typeof entry.name !== 'string' || isBlank(entry.name)
     || !Array.isArray(entry.nodes) || !entry.nodes.every(isStoredNode)
-    || !Array.isArray(entry.edges) || !entry.edges.every(isStoredEdge)) {
+    || !Array.isArray(entry.edges) || !entry.edges.every(isStoredEdge)
+    || (entry.conductor !== undefined && !isStoredConductor(entry.conductor))) {
     return { ok: false, error: `${label} has invalid fields.` };
   }
-  const def: FlowDefinition = { ...entry, id, name: entry.name, nodes: entry.nodes, edges: entry.edges, preset: false };
+  const { conductor } = entry;
+  const def: FlowDefinition = {
+    ...entry, id, name: entry.name, nodes: entry.nodes, edges: entry.edges, preset: false, ...(conductor !== undefined && { conductor }),
+  };
   const result = validateDefinition(def, { mode: 'template' });
   if (!result.ok) return { ok: false, error: `${label} is invalid. ${result.errors.map(({ message }) => message).join(' ')}` };
   return { ok: true, def: result.def };
@@ -93,7 +155,7 @@ export function acceptEntries(entries: unknown[]): { defs: FlowDefinition[]; ind
   return { defs, indexes, errors };
 }
 
-function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy: FlowPolicy): void {
+function fillDefaults(target: Assignee, policy: FlowPolicy): void {
   const { ai, model, effort } = target;
   if (ai === undefined) return;
   const missingModel = model === undefined || isBlank(model);
@@ -111,23 +173,39 @@ function fillDefaults(target: Pick<StepNode, 'ai' | 'model' | 'effort'>, policy:
 
 export type RunnableIssue = DefinitionError;
 
+function issueAi(lists: ReturnType<typeof roleLists>, message: string): Ai | undefined {
+  let best: { path: string; ai?: Ai } | undefined;
+  for (const { path, roles } of lists) {
+    if (!message.startsWith(`${path}[`) || (best && best.path.length >= path.length)) continue;
+    const index = /^(\d+)\]\./.exec(message.slice(path.length + 1));
+    if (index) best = { path, ai: roles[Number(index[1])]?.ai };
+  }
+  return best ? best.ai : lists.find(({ path }) => path === 'roles' || path === 'conductor.roles')?.roles[0]?.ai;
+}
+
 export function checkRunnable(def: FlowDefinition, policy: FlowPolicy):
   { ok: true; def: FlowDefinition } | { ok: false; issues: RunnableIssue[]; def: FlowDefinition } {
   const candidate = structuredClone(def);
-  for (const node of candidate.nodes) {
-    if (node.kind !== 'approve' && node.kind !== 'report') fillDefaults(node, policy);
-    if (node.kind === 'implement' && node.implement?.reviewEach) fillDefaults(node.implement.reviewEach, policy);
+  // Fill only after conversion: for a legacy node nodeRoles builds a fresh list that would not reach the result.
+  candidate.nodes = candidate.nodes.map(toStoredShape);
+  const skipped = new Set(candidate.nodes.filter(({ kind }) => kind === 'approve' || kind === 'report').map(({ id }) => id));
+  for (const { nodeId, roles } of roleLists(candidate)) {
+    if (nodeId === undefined || !skipped.has(nodeId)) for (const role of roles) fillDefaults(role, policy);
   }
   const result = validateDefinition(candidate, {
     mode: 'runnable', comboAllowed: (ai, model, effort) => policy.comboAllowed(ai, model, effort),
   });
   if (result.ok) return result;
 
+  const lists = roleLists(candidate);
   const issues = result.errors.map((error) => {
     const { nodeId, message } = error;
-    if (nodeId === undefined) return error;
-    const node = candidate.nodes.find(({ id }) => id === nodeId);
-    const ai = message.startsWith('reviewEach.') ? node?.implement?.reviewEach?.ai : node?.ai;
+    if (nodeId === undefined) {
+      if (!message.startsWith('conductor.')) return error;
+      const ai = issueAi(lists.filter((list) => list.nodeId === undefined), message);
+      return { ...error, message: `Conductor${ai ? ` (${ai})` : ''}. ${message}` };
+    }
+    const ai = issueAi(lists.filter((list) => list.nodeId === nodeId), message);
     return { ...error, message: `Node "${nodeId}"${ai ? ` (${ai})` : ''}. ${message}` };
   });
   return { ok: false, issues, def: candidate };

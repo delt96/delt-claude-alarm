@@ -2,6 +2,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, type AgentResult } from './agents.js';
 import { mainPath } from './definition.js';
 import { runParallel } from './parallel.js';
+import { nodeRoles, taskReviewOf } from './roles.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import type {
@@ -200,8 +201,12 @@ function transcript(messages: FlowRun['chat']): string {
 export const taskSection = (task: PlanTask) => `# 작업 ${task.id}: ${task.title}\n${task.body}${task.done ? `\n완료 조건: ${task.done}` : ''}`;
 export const sameThread = (step: StepState, node: StepNode, lane?: string) => {
   const ref = lane === undefined ? step.threadRef : step.tasks?.[lane]?.threadRef;
-  return ref && ref.ai === node.ai ? ref : undefined;
+  return ref && ref.ai === nodeRoles(node)[0]?.ai ? ref : undefined;
 };
+export function leadRole(node: StepNode): { ai: Ai; model: string; effort: string } {
+  const { ai, model, effort } = nodeRoles(node)[0];
+  return { ai, model: model!, effort: effort! };
+}
 export const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
 
 export function notCompleted(c: CallResult): StepOutcome | null {
@@ -249,7 +254,7 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
       !resume && mine.length > 1 ? transcript(mine.slice(0, -1)) : '',
       withContext ? `# 사용자 메시지\n${last.text}` : last.text,
     ]);
-    const c = await ctx.callAgent({ ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'chat', brief, writes: false, threadRef: resume, keepThread: true });
+    const c = await ctx.callAgent({ ...leadRole(node), limitKind: 'chat', brief, writes: false, threadRef: resume, keepThread: true });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
     const text = answerText(ctx, c);
@@ -263,7 +268,7 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
 
   const resume = sameThread(step, node);
   const brief = join([BRIEF_HEAD.summary, resume ? '' : inputText(ctx, run, false), !resume && mine.length > 0 ? transcript(mine) : '']);
-  const c = await ctx.callAgent({ ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'chat', brief, writes: false, threadRef: resume, keepThread: true });
+  const c = await ctx.callAgent({ ...leadRole(node), limitKind: 'chat', brief, writes: false, threadRef: resume, keepThread: true });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
   const text = answerText(ctx, c);
@@ -277,7 +282,7 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
   const plan = node.write?.plan === true;
   const brief = join([BRIEF_HEAD.write, inputText(ctx, run, false), plan ? `# 계획 형식\n${PLAN_TASK_FORMAT}` : '']);
   const c = await ctx.callAgent({
-    ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'write', brief, writes: false,
+    ...leadRole(node), limitKind: 'write', brief, writes: false,
     threadRef: sameThread(run.steps[node.id], node), keepThread: true,
   });
   const bad = notCompleted(c);
@@ -344,7 +349,7 @@ export async function fixCall(
 ): Promise<StepOutcome | null> {
   const node = ctx.node;
   const c = await ctx.callAgent({
-    ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement', brief, writes: true,
+    ...leadRole(node), limitKind: 'implement', brief, writes: true,
     ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
     threadRef: sameThread(ctx.run().steps[node.id], node, place.lane), keepThread: true, commitMessage: message, role: 'fix',
   });
@@ -358,8 +363,9 @@ function readVerdict(result: AgentResult) {
 }
 
 export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
-  const reviewEach = ctx.node.implement!.reviewEach!;
-  const max = reviewEach.maxRework ?? 2;
+  const review = taskReviewOf(ctx.node.implement)!;
+  const reviewer = review.reviewers[0][0];
+  const max = review.maxRework ?? 2;
   for (;;) {
     const rework = ctx.run().steps[ctx.node.id].taskRework[task.id];
     const pending = rework?.pendingFix;
@@ -384,7 +390,7 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
       REVIEW_FORMAT,
     ]);
     const c = await ctx.callAgent({
-      ai: reviewEach.ai, model: reviewEach.model!, effort: reviewEach.effort!, limitKind: 'review', brief, writes: false,
+      ai: reviewer.ai, model: reviewer.model!, effort: reviewer.effort!, limitKind: 'review', brief, writes: false,
       taskId: task.id, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), outputSchema: REVIEW_SCHEMA, keepThread: false, role: 'review',
     });
     const bad = notCompleted(c);
@@ -416,7 +422,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string, leftov
   if (!attempts.some((a) => a.outcome === 'completed')) {
     const message = `flow: ${task.id} ${task.title}`;
     const c = await ctx.callAgent({
-      ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement',
+      ...leadRole(node), limitKind: 'implement',
       brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task)]), writes: true,
       taskId: task.id, headBefore, keepThread: true, commitMessage: message, role: 'implement',
     });
@@ -425,7 +431,7 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string, leftov
     const committed = await commitAttempt(ctx, c.attemptId, message);
     if (committed) return committed;
   }
-  if (node.implement?.reviewEach) {
+  if (taskReviewOf(node.implement)) {
     const reviewed = await reviewTask(ctx, task, headBefore);
     if (reviewed) return reviewed;
   }
@@ -576,7 +582,7 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
     REVIEW_FORMAT,
   ]);
   const c = await ctx.callAgent({
-    ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'review', brief, writes: false,
+    ...leadRole(node), limitKind: 'review', brief, writes: false,
     outputSchema: REVIEW_SCHEMA, keepThread: false,
   });
   const bad = notCompleted(c);

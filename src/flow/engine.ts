@@ -13,6 +13,7 @@ import { checkLimit, type LimitReader } from './limits.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import type { FlowPolicy } from './policy.js';
+import { nodeRoles, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
@@ -1434,8 +1435,8 @@ export class FlowEngine extends EventEmitter {
 
   private nodeCallProblems(node: StepNode, policy: FlowPolicy): string[] {
     if (node.kind === 'approve' || node.kind === 'report') return [];
-    const problems = this.callProblems(`노드 "${node.id}"`, node, node.kind === 'implement', policy);
-    const each = node.kind === 'implement' ? node.implement?.reviewEach : undefined;
+    const problems = this.callProblems(`노드 "${node.id}"`, nodeRoles(node)[0] ?? {}, node.kind === 'implement', policy);
+    const each = node.kind === 'implement' ? taskReviewOf(node.implement)?.reviewers[0]?.[0] : undefined;
     if (each) problems.push(...this.callProblems(`노드 "${node.id}" 작업별 리뷰`, each, false, policy));
     return problems;
   }

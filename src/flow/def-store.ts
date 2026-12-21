@@ -3,13 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { acceptEntries, checkRunnable, checkStoredEntry, isStoredEdge, isStoredNode } from './catalog.js';
+import { acceptEntries, checkRunnable, checkStoredEntry, isStoredConductor, isStoredEdge, isStoredNode } from './catalog.js';
 import { validateDefinition, type DefinitionError } from './definition.js';
 import { FlowError } from './errors.js';
 import type { FlowPolicy } from './policy.js';
 import { PRESETS } from './presets.js';
+import { roleLists, toStoredShape } from './roles.js';
 import { isBlank } from './text.js';
-import type { Edge, StepNode } from './types.js';
+import type { ConductorSetup, Edge, StepNode } from './types.js';
 
 export const NO_FILE_HASH = 'none';
 
@@ -79,8 +80,8 @@ export function readEditable(file: string): EditableDefinitions {
 const lossyProblem = (id: string) =>
   `Definition "${id}" has a number JSON cannot hold (such as 1e400); it cannot be edited here until the file is fixed by hand.`;
 
-export type StoredEntry = { id: string; name: string; nodes: StepNode[]; edges: Edge[] };
-export type EntryInput = { id: string; name: unknown; nodes: unknown; edges: unknown };
+export type StoredEntry = { id: string; name: string; nodes: StepNode[]; edges: Edge[]; conductor?: ConductorSetup };
+export type EntryInput = { id: string; name: unknown; nodes: unknown; edges: unknown; conductor?: unknown };
 export type FlowWarnings = Record<string, DefinitionError[]>;
 export const FLOW_WARNING_KEY = '_flow';
 
@@ -110,7 +111,7 @@ function isPresetId(id: string): boolean {
   return PRESETS.some((preset) => preset.id === id);
 }
 
-function shapeErrors({ id, name, nodes, edges }: EntryInput): DefinitionError[] {
+function shapeErrors({ id, name, nodes, edges, conductor }: EntryInput): DefinitionError[] {
   const errors: DefinitionError[] = [];
   if (!isSafeId(id)) errors.push({ code: 'bad_value', message: 'Flow id is invalid.' });
   else if (isPresetId(id)) errors.push({ code: 'bad_value', message: 'Flow id is a preset id.' });
@@ -130,6 +131,9 @@ function shapeErrors({ id, name, nodes, edges }: EntryInput): DefinitionError[] 
     for (const [index, edge] of edges.entries()) {
       if (!isStoredEdge(edge)) errors.push({ code: 'bad_value', message: `Edge at index ${index} is invalid.` });
     }
+  }
+  if (conductor !== undefined && (!isStoredConductor(conductor) || hasNonFiniteNumber(conductor))) {
+    errors.push({ code: 'bad_value', message: 'conductor has invalid fields.' });
   }
   return errors;
 }
@@ -168,16 +172,20 @@ export function prepareEntry(input: EntryInput):
 
   const nodes = structuredClone(input.nodes as StepNode[]);
   const edges = structuredClone(input.edges as Edge[]);
-  for (const node of nodes) {
-    dropEmpty(node, ['model', 'effort', 'instruction']);
-    if (node.implement?.reviewEach) dropEmpty(node.implement.reviewEach, ['model', 'effort']);
-  }
+  const conductor = structuredClone(input.conductor as ConductorSetup | undefined);
   applyRejectTargets(nodes, edges);
+  const sent: StoredEntry = { id: input.id, name: input.name as string, nodes, edges, ...(conductor !== undefined && { conductor }) };
+  // The sent shape is validated, not the converted one, so mixed legacy and new keys are refused.
+  const result = validateDefinition({ ...structuredClone(sent), preset: false }, { mode: 'template' });
+  if (!result.ok) return { ok: false, errors: result.errors };
 
-  const entry: StoredEntry = { id: input.id, name: input.name as string, nodes, edges };
-  // validateDefinition fills defaults (maxRework, approve targets) into its result; only the input is stored.
-  const result = validateDefinition({ ...structuredClone(entry), preset: false }, { mode: 'template' });
-  return result.ok ? { ok: true, entry } : { ok: false, errors: result.errors };
+  // validateDefinition fills defaults (maxRework, approve targets) into its result; only the converted input is stored.
+  const entry: StoredEntry = { ...sent, nodes: nodes.map(toStoredShape) };
+  for (const node of entry.nodes) dropEmpty(node, ['instruction']);
+  for (const { roles } of roleLists({ ...entry, preset: false })) {
+    for (const role of roles) dropEmpty(role, ['model', 'effort']);
+  }
+  return { ok: true, entry };
 }
 
 const ID_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -213,7 +221,7 @@ export class InvalidDefinitionError extends Error {
   }
 }
 
-export type SaveInput = { id?: string; name: unknown; nodes: unknown; edges: unknown; baseHash: string };
+export type SaveInput = { id?: string; name: unknown; nodes: unknown; edges: unknown; conductor?: unknown; baseHash: string };
 export type SaveResult = { id: string; hash: string; warnings: FlowWarnings };
 // Without a policy there is nothing to check combos against, so warnings come back empty; the hub passes its policy.
 export type StoreDeps = {
@@ -360,7 +368,7 @@ function saveLocked(file: string, input: SaveInput, deps: StoreDeps): SaveResult
   if (index >= 0 && hasNonFiniteNumber(loaded.entries[index])) throw new FlowError('conflict', LOSSY_MESSAGE);
   const id = input.id ?? newFlowId(loaded.entries.flatMap((entry) => entryId(entry) ?? []));
 
-  const prepared = prepareEntry({ id, name: input.name, nodes: input.nodes, edges: input.edges });
+  const prepared = prepareEntry({ id, name: input.name, nodes: input.nodes, edges: input.edges, conductor: input.conductor });
   if (!prepared.ok) throw new InvalidDefinitionError(prepared.errors);
 
   const layout = scanArray(loaded.text);

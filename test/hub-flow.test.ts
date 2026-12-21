@@ -14,7 +14,8 @@ import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { FlowEngine, type StartInput } from '../src/flow/engine.js';
-import type { FlowRun } from '../src/flow/types.js';
+import { toStoredShape } from '../src/flow/roles.js';
+import type { FlowRun, StepNode } from '../src/flow/types.js';
 import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
 import type { FlowConfigInput } from '../src/shared/types.js';
@@ -376,8 +377,8 @@ test('meta resolves preset nodes, reports preflight and includes catalog problem
   assert.deepEqual(meta.flows.map((f: { id: string }) => f.id), ['design-then-implement', 'sdd', 'flow']);
   for (const flow of meta.flows) {
     assert.equal(flow.available, true);
-    assert.equal(flow.def.nodes[0].model, COMBOS[0].model);
-    assert.equal(flow.def.nodes[0].effort, COMBOS[0].effort);
+    assert.equal(flow.def.nodes[0].roles[0].model, COMBOS[0].model);
+    assert.equal(flow.def.nodes[0].roles[0].effort, COMBOS[0].effort);
     assert.ok(flow.preflight.some((p: string) => /claude.*읽기 전용/.test(p)));
   }
 });
@@ -593,6 +594,7 @@ test('an authenticated request to the same machine on its bound interface can sh
 const DEFS = '/api/flows/definitions';
 const SDD = PRESETS.find((preset) => preset.id === 'sdd')!;
 const editable = () => ({ nodes: structuredClone(SDD.nodes), edges: structuredClone(SDD.edges) });
+const storedShape = <T extends { nodes: StepNode[] }>(entry: T) => ({ ...entry, nodes: entry.nodes.map(toStoredShape) });
 
 async function readDefs() {
   const res = await get(DEFS);
@@ -619,7 +621,7 @@ test('definition routes create, overwrite and delete user flows with the file ha
   assert.match(created.id, /^flow-[a-z0-9]{8}$/);
   assert.deepEqual(created.warnings, {});
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.deepEqual(saved, [{ id: created.id, name: '내 SDD', ...editable() }]);
+  assert.deepEqual(saved, [storedShape({ id: created.id, name: '내 SDD', ...editable() })]);
   assert.equal(JSON.stringify(saved).includes(COMBOS[0].model), false, 'policy defaults are not stored');
   const listed = await readDefs();
   assert.equal(listed.hash, created.hash);
@@ -632,7 +634,7 @@ test('definition routes create, overwrite and delete user flows with the file ha
   const updated = await saveDef(url, { name: '고친 SDD', ...changed, baseHash: created.hash }, 200);
   assert.equal(updated.id, created.id);
   assert.notEqual(updated.hash, created.hash);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), [{ id: created.id, name: '고친 SDD', ...changed }]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), [storedShape({ id: created.id, name: '고친 SDD', ...changed })]);
 
   const before = fs.readFileSync(file);
   const stale = await saveDef(url, { name: '옛 해시', ...editable(), baseHash: created.hash }, 409);
@@ -697,7 +699,7 @@ test('definition routes reject bad ids and bodies with plain 400s and invalid gr
   offCombo.nodes[0].model = 'not-allowed';
   const warned = await saveDef(DEFS, { ...body, ...offCombo }, 201);
   assert.ok(warned.warnings.chat?.length, JSON.stringify(warned.warnings));
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].model, 'not-allowed');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].roles[0].model, 'not-allowed');
 });
 
 test('definition routes keep broken entries and refuse a file that is not a JSON array', async (t) => {

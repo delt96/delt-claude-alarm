@@ -69,11 +69,11 @@ test('(a) design-then-implement runs chat, implement, review and report with the
   assert.deepEqual(run.definition, resolved.def);
   const node = (id: string) => resolved.def.nodes.find((n) => n.id === id)!;
   assert.deepEqual(fx.agent.calls.map((c) => [roleOf(c), c.ai, c.model, c.effort, c.writes]), [
-    ['summary', 'claude', node('chat').model, node('chat').effort, false],
-    ['implement', 'codex', node('implement').model, node('implement').effort, true],
-    ['review', 'codex', node('review').model, node('review').effort, false],
+    ['summary', 'claude', node('chat').roles![0].model, node('chat').roles![0].effort, false],
+    ['implement', 'codex', node('implement').roles![0].model, node('implement').roles![0].effort, true],
+    ['review', 'codex', node('review').roles![0].model, node('review').roles![0].effort, false],
   ]);
-  assert.equal(node('chat').model, 'claude-m');
+  assert.equal(node('chat').roles![0].model, 'claude-m');
   assert.equal(worktreeAtFirstCall, true);
   for (const call of fx.agent.calls) assert.equal(call.cwd, run.worktree);
   assert.deepEqual(Object.values(run.steps).map((s) => [s.nodeId, s.status]), [
@@ -224,7 +224,7 @@ test('(d) limits are read for each attempt, retry and per-task review with that 
   assert.deepEqual(attempts.map((a) => roleOfAttempt(run, a.id)), ['summary', 'plan', 'implement', 'implement', 'review', 'implement', 'review', 'review']);
   assert.deepEqual(attempts.map((a) => a.role ?? '-'), ['-', '-', 'implement', 'implement', 'review', 'implement', 'review', '-']);
   assert.deepEqual(fx.limitCalls, attempts.flatMap((a) => [[a.ai, a.model], [a.ai, a.model]]));
-  const reviewEach = run.definition.nodes.find((n) => n.id === 'implement')!.implement!.reviewEach!;
+  const reviewEach = run.definition.nodes.find((n) => n.id === 'implement')!.implement!.taskReview!.reviewers[0][0];
   const taskReview = run.steps.implement.attempts.find((a) => a.ai === reviewEach.ai && a.taskId === 'T1' && !a.checkpoint.headBefore)!;
   assert.equal(taskReview.limitBefore?.model, reviewEach.model);
   for (const a of attempts) {
@@ -353,10 +353,8 @@ test('preflight allows a Claude implementation only with full access and still r
   const withAi = (ai: 'claude' | 'gemini') => {
     const def = structuredClone(resolved.def);
     const node = def.nodes.find((n) => n.kind === 'implement')!;
-    node.ai = ai;
     const combo = COMBOS.find((c) => c.ai === ai)!;
-    node.model = combo.model;
-    node.effort = combo.effort;
+    node.roles = [{ ai, model: combo.model, effort: combo.effort }];
     return def;
   };
   const claudeProblems = fx.engine.preflight(withAi('claude'), 'implement').filter((r) => r.includes('(claude)') && r.includes('"implement"'));

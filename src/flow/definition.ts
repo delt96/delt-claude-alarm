@@ -1,6 +1,11 @@
 import { isSafeId } from '../shared/control-protocol.js';
+import { roleLists, toStoredShape } from './roles.js';
 import { isBlank } from './text.js';
-import type { Ai, FlowDefinition, StepNode } from './types.js';
+import { markWord } from './tiers.js';
+import type {
+  Ai, Askable, Assignee, Condition, ConductorSetup, FlowDefinition, HelperRule, ImplementSetup, LoopSetup, RoleList, StepNode, TaskReview,
+  TierSetup, When,
+} from './types.js';
 
 export type DefErrorCode =
   | 'duplicate_id' | 'unknown_endpoint' | 'no_start' | 'multiple_start' | 'no_end' | 'multiple_end'
@@ -65,8 +70,8 @@ function hasNextCycle(links: NextLinks, starts: string[]): boolean {
 }
 
 function validateCombo(
-  { ai, model, effort }: Pick<StepNode, 'ai' | 'model' | 'effort'>,
-  nodeId: string,
+  { ai, model, effort }: Assignee,
+  nodeId: string | undefined,
   opts: ValidationOptions,
   addError: AddError,
   prefix = '',
@@ -85,29 +90,150 @@ function validateCombo(
   }
 }
 
-function normalizeMaxRework(value: number | undefined, field: string, nodeId: string, addError: AddError): number {
+function normalizeMaxRework(value: number | undefined, field: string, nodeId: string, addError: AddError, max = 5): number {
   if (value === undefined) return 2;
-  if (!Number.isInteger(value) || value < 0 || value > 5) {
-    addError('bad_value', `${field} must be an integer from 0 to 5.`, nodeId);
-  }
+  if (!isIntegerIn(value, 0, max)) addError('bad_value', `${field} must be an integer from 0 to ${max}.`, nodeId);
   return value;
 }
 
-function normalizeNode(node: StepNode, opts: ValidationOptions, addError: AddError): StepNode {
+const isIntegerIn = (value: unknown, min: number, max: number): boolean =>
+  Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
+const isTierName = (name: unknown): boolean => typeof name === 'string' && !isBlank(name) && !/[,，]/.test(name);
+const LOOP_REFUSED_KEYS = ['maxParallel', 'taskReview', 'reviewEach', 'tiers', 'fixAll', 'helpers'] as const;
+const ASKABLE_NAME = /^[a-z0-9-]{1,32}$/;
+
+function isGoodCondition(condition: Condition): boolean {
+  if (condition.kind === 'mark') return typeof condition.word === 'string' && isTierName(markWord(condition.word));
+  return (condition.kind === 'files' || condition.kind === 'deps')
+    && (condition.op === 'gte' || condition.op === 'lte' || condition.op === 'eq')
+    && isIntegerIn(condition.value, 0, 999);
+}
+
+function checkWhen(when: When, field: string, nodeId: string, addError: AddError): void {
+  if (when.length === 0 || when.some((group) => group.length === 0)) addError('bad_value', `${field}.when is empty.`, nodeId);
+  else if (!when.every((group) => group.every(isGoodCondition))) addError('bad_value', `${field} has a bad condition.`, nodeId);
+}
+
+function checkTiers({ order, rules, rest, roles }: TierSetup, nodeId: string, addError: AddError): void {
+  if (order.length < 1 || order.length > 5 || !order.every(isTierName) || new Set(order).size !== order.length) {
+    addError('bad_value', 'implement.tiers.order must have 1 to 5 distinct names.', nodeId);
+  }
+  const unknown = new Set([...rules.map(({ tier }) => tier), rest, ...Object.keys(roles)].filter((tier) => !order.includes(tier)));
+  for (const tier of unknown) addError('bad_value', `implement.tiers names an unknown tier: ${tier}.`, nodeId);
+  rules.forEach(({ when }, i) => checkWhen(when, `implement.tiers.rules[${i}]`, nodeId, addError));
+}
+
+function normalizeTaskReview(review: TaskReview, nodeId: string, addError: AddError): TaskReview {
+  if (review.reviewers.length > 4) addError('bad_value', 'implement.taskReview.reviewers must have at most 4 reviewers.', nodeId);
+  const maxRework = normalizeMaxRework(review.maxRework, 'implement.taskReview.maxRework', nodeId, addError, 10);
+  const upTos = (review.fixRounds ?? []).map(({ upTo }) => upTo);
+  const rising = upTos.every((upTo, i) => Number.isInteger(upTo) && upTo >= 1 && (i === 0 || upTo > upTos[i - 1]));
+  if (upTos.length > 0 && (!rising || upTos.at(-1) !== maxRework)) {
+    addError('bad_value', 'implement.taskReview.fixRounds must end at maxRework.', nodeId);
+  }
+  return { ...review, maxRework };
+}
+
+function checkHelpers(helpers: HelperRule[], nodeId: string, addError: AddError): void {
+  if (helpers.length > 10) addError('bad_value', 'implement.helpers must have at most 10 rules.', nodeId);
+  helpers.forEach(({ when, task }, i) => {
+    if (typeof task !== 'string' || isBlank(task)) addError('bad_value', `implement.helpers[${i}].task is empty.`, nodeId);
+    checkWhen(when, `implement.helpers[${i}]`, nodeId, addError);
+  });
+}
+
+function checkAskable(askable: Askable[], nodeId: string, addError: AddError): void {
+  if (askable.length > 10) addError('bad_value', 'implement.askable must have at most 10 entries.', nodeId);
+  const seen = new Set<string>();
+  askable.forEach(({ name, about }, i) => {
+    if (!ASKABLE_NAME.test(name) || name === 'conductor' || seen.has(name)) {
+      addError('bad_value', `implement.askable has a bad or duplicate name: ${name}.`, nodeId);
+    }
+    seen.add(name);
+    if (typeof about !== 'string' || isBlank(about)) addError('bad_value', `implement.askable[${i}].about is empty.`, nodeId);
+  });
+}
+
+function normalizeLoop(loop: LoopSetup, nodeId: string, addError: AddError): LoopSetup {
+  const hasCommand = typeof loop.command === 'string' && !isBlank(loop.command);
+  if (!hasCommand && loop.judge === undefined) addError('bad_value', 'implement.loop needs a command or a judge.', nodeId);
+  if (loop.maxRounds !== undefined && !isIntegerIn(loop.maxRounds, 1, 20)) {
+    addError('bad_value', 'implement.loop.maxRounds must be an integer from 1 to 20.', nodeId);
+  }
+  if ('text' in loop.goal && isBlank(loop.goal.text)) addError('bad_value', 'implement.loop.goal.text is empty.', nodeId);
+  return { ...loop, maxRounds: loop.maxRounds ?? 5 };
+}
+
+// Mixed legacy and new keys only show before conversion: toStoredShape turns reviewEach into taskReview.
+function checkSentShape(implement: ImplementSetup, nodeId: string, addError: AddError): void {
+  if (implement.taskReview && implement.reviewEach) {
+    addError('bad_value', 'implement.reviewEach cannot be used with taskReview.', nodeId);
+  }
+  if (implement.mode !== 'loop') return;
+  for (const key of LOOP_REFUSED_KEYS) {
+    if (implement[key] !== undefined) addError('bad_value', `implement.${key} is not for loop mode.`, nodeId);
+  }
+}
+
+function normalizeImplement(node: StepNode, implement: ImplementSetup, addError: AddError): ImplementSetup {
+  const { id } = node;
+  const { reviewEach: _dropped, ...result } = implement;
+  const { mode, maxParallel } = implement;
+  if (mode !== 'sequential' && mode !== 'parallel' && mode !== 'loop') {
+    addError('bad_value', 'implement.mode is invalid.', id);
+  } else if (mode === 'sequential') {
+    if (maxParallel !== undefined) addError('bad_value', 'implement.maxParallel is only for parallel mode.', id);
+  } else if (mode === 'parallel') {
+    if (maxParallel !== undefined && !isIntegerIn(maxParallel, 2, 5)) {
+      addError('bad_value', 'implement.maxParallel must be an integer from 2 to 5.', id);
+    }
+    if (node.onFail?.mode === 'skip') {
+      addError('skip_not_allowed', 'A parallel implementation cannot be skipped on failure.', id);
+    }
+    result.maxParallel = maxParallel ?? 3;
+  }
+
+  if (mode === 'loop') {
+    if (implement.loop === undefined) addError('missing_field', 'implement.loop is required for loop mode.', id);
+    else result.loop = normalizeLoop(implement.loop, id, addError);
+  } else {
+    if (implement.loop !== undefined) addError('bad_value', 'implement.loop is only for loop mode.', id);
+    if (implement.tiers) checkTiers(implement.tiers, id, addError);
+    if (implement.taskReview) result.taskReview = normalizeTaskReview(implement.taskReview, id, addError);
+    if (implement.helpers) checkHelpers(implement.helpers, id, addError);
+  }
+  if (implement.askable) {
+    checkAskable(implement.askable, id, addError);
+    if (implement.askLimit === undefined) result.askLimit = 3;
+  }
+  if (implement.askLimit !== undefined && !isIntegerIn(implement.askLimit, 1, 10)) {
+    addError('bad_value', 'implement.askLimit must be an integer from 1 to 10.', id);
+  }
+  return result;
+}
+
+function checkRoleList(
+  { nodeId, path, roles }: { nodeId?: string; path: string; roles: RoleList },
+  opts: ValidationOptions,
+  addError: AddError,
+): void {
+  if (roles.length < 1 || roles.length > 5) addError('bad_value', `${path} must have 1 to 5 entries.`, nodeId);
+  roles.forEach((role, j) => validateCombo(role, nodeId, opts, addError, `${path}[${j}].`));
+}
+
+function normalizeNode(sent: StepNode, opts: ValidationOptions, addError: AddError): StepNode {
+  if (sent.kind === 'implement' && sent.implement) checkSentShape(sent.implement, sent.id, addError);
+  const node = toStoredShape(sent);
   const result = { ...node };
   if (node.kind === 'approve' || node.kind === 'report') {
-    delete result.ai;
-    delete result.model;
-    delete result.effort;
-  } else {
-    validateCombo(node, node.id, opts, addError);
+    delete result.roles;
+  } else if (node.roles === undefined) {
+    addError('missing_field', 'roles is required.', node.id);
   }
 
   if (node.onFail?.mode === 'retry') {
     const { times } = node.onFail;
-    if (!Number.isInteger(times) || times < 1 || times > 5) {
-      addError('bad_value', 'onFail.times must be an integer from 1 to 5.', node.id);
-    }
+    if (!isIntegerIn(times, 1, 5)) addError('bad_value', 'onFail.times must be an integer from 1 to 5.', node.id);
   }
   if (node.kind === 'approve' && node.onFail?.mode === 'skip') {
     addError('skip_not_allowed', 'Approval cannot be skipped on failure.', node.id);
@@ -119,34 +245,18 @@ function normalizeNode(node: StepNode, opts: ValidationOptions, addError: AddErr
       maxRework: normalizeMaxRework(node.review.maxRework, 'review.maxRework', node.id, addError),
     };
   }
-  if (node.kind === 'implement' && node.implement) {
-    const { mode, maxParallel } = node.implement;
-    if (mode !== 'sequential' && mode !== 'parallel') {
-      addError('bad_value', 'implement.mode is invalid.', node.id);
-    } else if (mode === 'sequential') {
-      if (maxParallel !== undefined) addError('bad_value', 'implement.maxParallel is only for parallel mode.', node.id);
-    } else {
-      if (maxParallel !== undefined && (!Number.isInteger(maxParallel) || maxParallel < 2 || maxParallel > 5)) {
-        addError('bad_value', 'implement.maxParallel must be an integer from 2 to 5.', node.id);
-      }
-      if (node.onFail?.mode === 'skip') {
-        addError('skip_not_allowed', 'A parallel implementation cannot be skipped on failure.', node.id);
-      }
-      result.implement = { ...node.implement, maxParallel: maxParallel ?? 3 };
-    }
-    const { reviewEach } = node.implement;
-    if (reviewEach) {
-      validateCombo(reviewEach, node.id, opts, addError, 'reviewEach.');
-      result.implement = {
-        ...result.implement!,
-        reviewEach: {
-          ...reviewEach,
-          maxRework: normalizeMaxRework(reviewEach.maxRework, 'reviewEach.maxRework', node.id, addError),
-        },
-      };
-    }
-  }
+  if (node.kind === 'implement' && node.implement) result.implement = normalizeImplement(node, node.implement, addError);
+
+  for (const list of roleLists({ id: '', name: '', preset: false, nodes: [result], edges: [] })) checkRoleList(list, opts, addError);
   return result;
+}
+
+function normalizeConductor(conductor: ConductorSetup, opts: ValidationOptions, addError: AddError): ConductorSetup {
+  if (conductor.autoProceed !== undefined && typeof conductor.autoProceed !== 'boolean') {
+    addError('bad_value', 'conductor.autoProceed must be true or false.');
+  }
+  checkRoleList({ path: 'conductor.roles', roles: conductor.roles }, opts, addError);
+  return { ...conductor, autoProceed: conductor.autoProceed ?? true };
 }
 
 export function validateDefinition(
@@ -206,6 +316,7 @@ export function validateDefinition(
   if (errors.length) return { ok: false, errors };
 
   const nodes = def.nodes.map((node) => normalizeNode(node, opts, addError));
+  const conductor = def.conductor && normalizeConductor(def.conductor, opts, addError);
   const edges = [...def.edges];
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const rejects = new Map<string, string[]>();
@@ -267,5 +378,5 @@ export function validateDefinition(
     if (reworkTo !== target) addError('reject_mismatch', 'reworkTo must match the reject edge.', id);
   }
 
-  return errors.length ? { ok: false, errors } : { ok: true, def: { ...def, nodes, edges } };
+  return errors.length ? { ok: false, errors } : { ok: true, def: { ...def, nodes, edges, ...(conductor && { conductor }) } };
 }
