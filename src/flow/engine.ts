@@ -13,8 +13,9 @@ import { checkLimit, type LimitReader } from './limits.js';
 import { containedRealPath } from './paths.js';
 import type { FlowPolicy } from './policy.js';
 import type { RunStore } from './run-store.js';
+import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  EXECUTORS, activeBefore, findingsText, lastCheckpoint,
+  EXECUTORS, activeBefore, findingsText, lastCheckpoint, planTasksOf,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
@@ -60,11 +61,14 @@ export type DecisionInput = {
 
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
 
+type Signal = { promise: Promise<void>; resolve: () => void };
+
 type LiveContext = StepContext & {
   dead: boolean;
   docDir: string;
   controllers: Map<string, AbortController>;
   inflight: Map<string, Promise<unknown>>;
+  changed: Signal;
 };
 
 const STOP_WAIT_MS = 8_000;
@@ -112,6 +116,14 @@ function canonicalPath(target: string | undefined | null): string | undefined {
 const stemOf = (kind: ArtifactRecord['kind'], nodeId: string) => (kind === 'report' ? 'report' : kind === 'prior' ? 'prior' : nodeId);
 const describeHandle = (h: AgentHandle) => (h.kind === 'process' ? `프로세스 ${h.pid}` : `Codex 턴 ${h.turnId}`);
 const firstLine = (text: string) => text.split('\n')[0];
+
+function newSignal(): Signal {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => { resolve = res; });
+  return { promise, resolve };
+}
+// A dead context's waiters would otherwise wake at once on every call and spin a loop that races them.
+const NEVER: Signal = { promise: new Promise<void>(() => {}), resolve: () => {} };
 
 // Held until the run is finished and no call it made may still be running (abandoned counts as let go).
 export function holdsRepo(run: FlowRun): boolean {
@@ -329,8 +341,7 @@ export class FlowEngine extends EventEmitter {
     this.openRun(runId);
     const ctx = this.active.get(runId);
     if (ctx) {
-      ctx.dead = true;
-      for (const controller of ctx.controllers.values()) controller.abort();
+      this.kill(ctx);
       this.active.delete(runId);
     }
     this.write(runId, (r) => {
@@ -408,8 +419,7 @@ export class FlowEngine extends EventEmitter {
     this.stopped = true;
     const waits: Promise<unknown>[] = [];
     for (const [runId, ctx] of [...this.active]) {
-      ctx.dead = true;
-      for (const controller of ctx.controllers.values()) controller.abort();
+      this.kill(ctx);
       for (const work of ctx.inflight.values()) waits.push(work.catch(() => {}));
       try {
         this.write(runId, (r) => {
@@ -733,7 +743,10 @@ export class FlowEngine extends EventEmitter {
       delete s.startedAt;
       delete s.endedAt;
       // Redoing an earlier step changes what this implementation was built from, so it starts over.
-      if (id !== target && nodeOf(r.definition, id)?.kind === 'implement') s.tasksDone = [];
+      if (id !== target && nodeOf(r.definition, id)?.kind === 'implement') {
+        s.tasksDone = [];
+        delete s.tasks;
+      }
     }
     for (const a of r.artifacts) if (a.kind !== 'prior' && range.has(a.nodeId)) a.active = false;
     for (const d of r.decisions) if (range.has(d.nodeId)) d.active = false;
@@ -746,6 +759,7 @@ export class FlowEngine extends EventEmitter {
     if (this.stopped) return;
     if (this.loops.has(runId)) {
       this.again.add(runId);
+      this.notify(runId);
       return;
     }
     const loop = (async () => {
@@ -835,6 +849,21 @@ export class FlowEngine extends EventEmitter {
       case 'pause':
         this.pauseStep(runId, nodeId, outcome.pause, live);
         return false;
+      case 'idle': {
+        // Read and written in one synchronous stretch: a decision that made a task startable meanwhile runs the step again.
+        const run = this.deps.store.get(runId);
+        if (!run || !live(run)) return false;
+        const node = nodeOf(run.definition, nodeId)!;
+        const tasks = planTasksOf(run, nodeId, (record) => this.readArtifact(runId, record.id) ?? '');
+        if (idleStatus(tasks, run.steps[nodeId].tasks ?? {}, node.implement?.maxParallel ?? DEFAULT_MAX_PARALLEL) !== 'awaiting') return true;
+        this.write(runId, (r) => {
+          const s = r.steps[nodeId];
+          s.status = 'awaiting';
+          r.status = 'awaiting';
+          delete s.currentAttemptIds;
+        });
+        return false;
+      }
       case 'rework':
         return !!this.tryWrite(runId, live, (r) => {
           this.reworkInPlace(r, nodeId, outcome.to, {
@@ -876,8 +905,26 @@ export class FlowEngine extends EventEmitter {
       delete s.currentAttemptIds;
       if (body.kind === 'failure') s.endedAt = this.deps.now();
     };
-    if (guard) this.tryWrite(runId, guard, mutate);
-    else this.write(runId, mutate);
+    const paused = guard ? this.tryWrite(runId, guard, mutate) : this.write(runId, mutate);
+    const ctx = this.active.get(runId);
+    if (paused && ctx) this.kill(ctx);
+  }
+
+  private kill(ctx: LiveContext): void {
+    ctx.dead = true;
+    for (const controller of ctx.controllers.values()) controller.abort();
+    this.signal(ctx);
+  }
+
+  private notify(runId: string): void {
+    const ctx = this.active.get(runId);
+    if (ctx) this.signal(ctx);
+  }
+
+  private signal(ctx: LiveContext): void {
+    const fired = ctx.changed;
+    ctx.changed = ctx.dead ? NEVER : newSignal();
+    fired.resolve();
   }
 
   private loopCrashed(runId: string, err: unknown): void {
@@ -899,7 +946,7 @@ export class FlowEngine extends EventEmitter {
       && r.current === nodeId && r.steps[nodeId]?.status === 'running';
     const liveAttempt = (r: FlowRun, attemptId: string) => liveStep(r) && (r.steps[nodeId].currentAttemptIds ?? []).includes(attemptId);
     const ctx: LiveContext = {
-      runId, node, fresh, repoPath, docDir, dead: false, controllers: new Map(), inflight: new Map(),
+      runId, node, fresh, repoPath, docDir, dead: false, controllers: new Map(), inflight: new Map(), changed: newSignal(),
       worktree: run.worktree!,
       baseCommit: run.baseCommit!,
       wt: this.wt,
@@ -937,6 +984,11 @@ export class FlowEngine extends EventEmitter {
         const real = containedRealPath(docDir, record.file, { mustExist: true });
         if (!real) throw new Error(`산출물을 문서 폴더 안에서 찾을 수 없음: ${record.id}`);
         return fs.readFileSync(real, 'utf8');
+      },
+      waitChange: () => ctx.changed.promise,
+      checkLimit: async (ai, model, kind) => {
+        const check = checkLimit(await this.readLimit(ai, model), kind, this.deps.now());
+        return check.ok ? null : { kind: 'limit_wait', ai, reason: check.reason, threshold: check.threshold, resetsAt: check.resetsAt };
       },
     };
     return ctx;
