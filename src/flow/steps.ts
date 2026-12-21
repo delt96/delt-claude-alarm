@@ -73,6 +73,8 @@ export interface StepContext {
   callAgent(call: AgentCall): Promise<CallResult>;
   consult(kind: ConductorKind, question: string, schema?: object, lane?: string): Promise<ConsultResult>;
   logConductor(entry: Omit<ConductorEntry, 'at' | 'nodeId'>, progress?: (step: StepState) => void): boolean;
+  pausedTask(taskId: string): void;
+  liveSideIds(): ReadonlySet<string>;
   settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[] }): boolean;
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
   writeArtifact(attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[] }): ArtifactRecord | null;
@@ -396,7 +398,7 @@ export function wholeFixRoles(node: StepNode): RoleList {
 }
 
 // The implementation attempt of this pass; a reworked step starts a new pass, so a task id reused by a new plan is not mistaken for done work.
-function implementationAttempts(step: StepState, taskId: string): Attempt[] {
+export function implementationAttempts(step: StepState, taskId: string): Attempt[] {
   return step.attempts.filter((a) => a.taskId === taskId && a.checkpoint.headBefore !== undefined
     && a.startedAt >= (step.startedAt ?? 0));
 }

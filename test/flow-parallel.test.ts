@@ -1176,6 +1176,47 @@ const isJudge = (req: AgentRequest, role: string) => role === 'conductor' && req
 const askAll = { text: JSON.stringify({ rulings: [{ id: 'F1', action: 'ask', reason: '사람이 볼 것', dupOf: '' }], summary: '판정 요약' }) };
 const CONDUCTOR = { roles: [{ ai: 'claude' as const, model: 'claude-m', effort: 'low' }] };
 
+const isNext = (req: AgentRequest, role: string) => role === 'conductor' && req.brief.includes('# 물음: 다음 수');
+const nextAnswer = (decision: string) => ({ text: JSON.stringify({ decision, reason: '다음 수의 이유' }) });
+
+test('the conductor sends a conflicting task back for rework', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    before: conflictOnT1,
+    conductor: CONDUCTOR,
+    script: (req, role) => isNext(req, role) ? nextAnswer('rework_task') : undefined,
+  });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  const branch = `flow/${id}-T1-r1`;
+  assert.deepEqual(fx.wt.keptBranches, [{ taskId: 'T1', round: 1, branch }]);
+  assert.equal(done.steps.implement.tasks?.T1.status, 'merged');
+  assert.deepEqual(done.decisions.filter((d) => d.taskId).map((d) => [d.taskId, d.action, d.by]), [['T1', 'rework_task', 'conductor']]);
+  assert.deepEqual(done.conductor?.log.filter((e) => e.kind === 'merge_conflict').map((e) => [e.taskId, e.decision, e.applied]), [['T1', 'rework_task', 'auto']]);
+  const question = fx.agent.calls.find((req) => isNext(req, roleOf(req)))!.brief;
+  assert.match(question, /merge_conflict/);
+  assert.ok(question.includes('same.txt'));
+  assert.match(question, /rework_task: 이미 합쳐진 작업 위에서 AI가 다시 함/);
+});
+
+test('review exhaustion of a task: the conductor proceeds', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    implement: { taskReview: { reviewers: [[{ ai: 'codex' }]], maxRework: 0 } },
+    conductor: CONDUCTOR,
+    script: (req, role) => {
+      if (isNext(req, role)) return nextAnswer('proceed');
+      if (isJudge(req, role)) return { text: JSON.stringify({ rulings: [{ id: 'F1', action: 'fix', reason: '', dupOf: '' }], summary: '' }) };
+      if (role === 'review' && !isFinal(req)) return REJECT;
+    },
+  });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T1']);
+  assert.equal(fx.agent.calls.filter((req) => roleOf(req) === 'fix').length, 0);
+  assert.deepEqual(done.decisions.filter((d) => d.taskId).map((d) => [d.taskId, d.action, d.by]), [['T1', 'proceed', 'conductor']]);
+  assert.deepEqual(done.conductor?.log.filter((e) => e.kind === 'review_exhausted').map((e) => [e.taskId, e.decision, e.applied]), [['T1', 'proceed', 'auto']]);
+  const question = fx.agent.calls.find((req) => isNext(req, roleOf(req)))!.brief;
+  assert.match(question, /review_exhausted/);
+  assert.match(question, /고칠 것/);
+});
+
 test('a conductor_ask pauses only its task', async (t) => {
   const gate = deferred();
   let rejected = false;

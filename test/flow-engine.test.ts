@@ -1539,8 +1539,10 @@ function conductorDef(id: string, mode: 'sequential' | 'parallel' = 'sequential'
 test('the conductor adds a note to each task brief once and keeps one thread', async (t) => {
   const def = conductorDef('conductor-brief');
   const fx = setup(t, { defs: [def] });
+  const isBrief = (req: AgentRequest) => req.brief.includes('# 물음: 작업 브리프 보강');
   let failT2 = true;
   fx.agent.script = (req, role) => {
+    if (role === 'conductor' && !isBrief(req)) return { text: '{"decision":"ask","reason":"작업 실패 확인"}', threadRef: req.threadRef };
     if (role === 'conductor') return { text: '{"addition":"앞 작업 확인"}', threadRef: req.threadRef ?? { ai: 'claude', id: 'conductor-thread' } };
     if (role === 'implement' && failT2 && req.brief.includes('# 작업 T2:')) return FAIL('retry T2');
   };
@@ -1549,8 +1551,9 @@ test('the conductor adds a note to each task brief once and keeps one thread', a
   failT2 = false;
   await fx.engine.resolve(id, 'implement', 'retry');
   const run = await fx.until(id, (r) => r.status === 'done');
-  const calls = callsOfRole(fx, 'conductor');
-  assert.deepEqual(fx.agent.roles(), ['plan', 'conductor', 'implement', 'conductor', 'implement', 'implement']);
+  const calls = callsOfRole(fx, 'conductor').filter(isBrief);
+  assert.deepEqual(fx.agent.calls.filter((req) => roleOf(req) !== 'conductor' || isBrief(req)).map(roleOf),
+    ['plan', 'conductor', 'implement', 'conductor', 'implement', 'implement']);
   assert.deepEqual(calls.map((c) => [c.ai, c.model, c.effort, c.cwd, c.writes, c.threadRef?.id]), [
     ['claude', 'claude-m', 'low', run.worktree, false, undefined],
     ['claude', 'claude-m', 'low', run.worktree, false, 'conductor-thread'],
@@ -1559,7 +1562,8 @@ test('the conductor adds a note to each task brief once and keeps one thread', a
   assert.match(calls[1].brief, /# 작업 T2: 둘째 작업[\s\S]+T1 첫 작업: 완료, 커밋 c1/);
   for (const c of callsOfRole(fx, 'implement')) assert.match(c.brief, /# 지휘자 메모\n앞 작업 확인/);
   assert.deepEqual(run.steps.implement.briefNotes, { T1: '앞 작업 확인', T2: '앞 작업 확인' });
-  assert.deepEqual(run.conductor?.log.map(({ nodeId, taskId, kind, decision, reason, by, applied }) => [nodeId, taskId, kind, decision, reason, by, applied]), [
+  assert.deepEqual(run.conductor?.log.filter((e) => e.kind === 'brief')
+    .map(({ nodeId, taskId, kind, decision, reason, by, applied }) => [nodeId, taskId, kind, decision, reason, by, applied]), [
     ['implement', 'T1', 'brief', '메모 더함', '앞 작업 확인', 'claude-m low', 'auto'],
     ['implement', 'T2', 'brief', '메모 더함', '앞 작업 확인', 'claude-m low', 'auto'],
   ]);
@@ -2026,6 +2030,344 @@ test('repeated conductor rejections of a final review reach review_exhausted', a
   assert.deepEqual(pause.findings.map((f) => [f.id, f.title]), [['F1', '첫째']]);
   assert.equal(callsOfRole(fx, 'fix').length, 1);
   assert.equal(fx.agent.calls.filter((req) => isJudge(req, roleOf(req))).length, 2);
+});
+
+const isNext = (req: AgentRequest, role: string) => role === 'conductor' && req.brief.includes('# 물음: 다음 수');
+const nextAnswer = (decision: string) => ({ text: JSON.stringify({ decision, reason: '다음 수의 이유' }) });
+const nextLog = (run: FlowRun) => (run.conductor?.log ?? []).filter((e) => ['failure', 'review_exhausted', 'merge_conflict'].includes(e.kind));
+
+const NEXT_TIERS: TierSetup = {
+  order: ['하', '중', '상'], rules: [], rest: '하',
+  roles: { 하: [{ ...CLAUDE_M }], 중: [{ ...COMBOS[2] }], 상: [{ ...CODEX_M }] },
+};
+
+function nextDef(id: string, { autoProceed = true, mode = 'sequential', tiers, onFail, taskReview }: {
+  autoProceed?: boolean;
+  mode?: 'sequential' | 'parallel';
+  tiers?: TierSetup;
+  onFail?: StepNode['onFail'];
+  taskReview?: TaskReview;
+} = {}) {
+  return {
+    ...linearDef(id, [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], onFail, implement: { mode, tiers, taskReview } },
+    ]),
+    conductor: { roles: [{ ...CLAUDE_M }], autoProceed },
+  };
+}
+
+test('after a failure the conductor retries once and the step goes on', async (t) => {
+  const def = nextDef('next-retry');
+  const fx = setup(t, { defs: [def] });
+  let implementations = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement' && ++implementations === 1) return FAIL('첫 구현 실패');
+    if (isNext(req, role)) return nextAnswer('retry');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(implementations, 2);
+  assert.equal(done.steps.implement.status, 'done');
+  assert.deepEqual(done.decisions, []);
+  assert.deepEqual(nextLog(done).map((e) => [e.kind, e.taskId, e.decision, e.applied]), [['failure', 'T1', 'retry', 'auto']]);
+  const judge = done.steps.implement.attempts.filter((a) => a.role === 'conductor').at(-1);
+  assert.deepEqual([judge?.taskId, judge?.lane, judge?.side], ['T1', undefined, true]);
+  const question = fx.agent.calls.find((req) => isNext(req, roleOf(req)))!.brief;
+  assert.match(question, /failure/);
+  assert.match(question, /첫 구현 실패/);
+  assert.match(question, /retry: 같은 담당으로 다시 시도/);
+});
+
+test('tier_up moves the task to the chosen higher tier and retries', async (t) => {
+  const def = nextDef('next-tier-up', { tiers: NEXT_TIERS });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement' && req.model === 'claude-m') return FAIL('하 실패');
+    if (isNext(req, role)) return nextAnswer('tier_up:상');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(done.steps.implement.taskTiers?.T1, { tier: '상', by: 'conductor' });
+  assert.deepEqual(callsOfRole(fx, 'implement').map((req) => req.model), ['claude-m', 'codex-m']);
+  const question = fx.agent.calls.find((req) => isNext(req, roleOf(req)))!.brief;
+  assert.match(question, /^- tier_up:중: 그 등급 담당으로 다시$/m);
+  assert.match(question, /^- tier_up:상: 그 등급 담당으로 다시$/m);
+  assert.deepEqual(nextLog(done).map((e) => [e.decision, e.applied]), [['tier_up:상', 'auto']]);
+});
+
+test('tier_up is not offered at the top tier or for a failure during review and such an answer is treated as unreadable', async (t) => {
+  for (const where of ['top', 'review']) {
+    await t.test(where, async (t) => {
+      const def = nextDef('next-no-tier-up', {
+        tiers: { ...NEXT_TIERS, rest: where === 'top' ? '상' : '하' },
+        ...(where === 'review' && { taskReview: { reviewers: [[{ ai: 'codex' }]] } }),
+      });
+      const fx = setup(t, { defs: [def] });
+      fx.agent.script = (req, role) => {
+        if (role === 'plan') return { text: ONE_FILE_REPLAN };
+        if (role === (where === 'top' ? 'implement' : 'review')) return FAIL('진행 실패');
+        if (isNext(req, role)) return nextAnswer('tier_up:상');
+      };
+      const { id } = await fx.start({ defId: def.id });
+      const stopped = await fx.until(id, (r) => r.steps.implement.pause?.opinion !== undefined);
+      const question = fx.agent.calls.find((req) => isNext(req, roleOf(req)))!.brief;
+      assert.doesNotMatch(question, /tier_up:/);
+      assert.deepEqual(stopped.steps.implement.pause?.opinion, { decision: 'ask', reason: '지휘자 응답 형식 오류', by: '지휘자' });
+      assert.equal(callsOfRole(fx, 'implement').length, 1);
+    });
+  }
+});
+
+test('onFail retry runs before the conductor is asked', async (t) => {
+  const def = nextDef('next-on-fail', { onFail: { mode: 'retry', times: 1 } });
+  const fx = setup(t, { defs: [def] });
+  let implementations = 0;
+  const askedAfter: number[] = [];
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement' && ++implementations <= 2) return FAIL('구현 실패');
+    if (isNext(req, role)) {
+      askedAfter.push(implementations);
+      return nextAnswer('retry');
+    }
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(implementations, 3);
+  assert.deepEqual(askedAfter, [2]);
+  assert.equal(nextLog(done).length, 1);
+});
+
+test('a permission failure and an unconfirmed call never go to the conductor', async (t) => {
+  const def = nextDef('next-ineligible');
+  const fx = setup(t, { defs: [def], confirmEnded: async () => 'ended' });
+  let implementations = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement') {
+      if (++implementations === 1) {
+        req.onHandle({ kind: 'process', pid: 4242, parentPid: 1, creationTime: 'ct' });
+        return FAIL('종료 미확인', { terminationConfirmed: false });
+      }
+      if (implementations === 2) return FAIL('다시 시도 가능한 실패');
+    }
+    if (isNext(req, role)) return nextAnswer('retry');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'failure');
+  await settle();
+  assert.equal(fx.get(id).steps.implement.attempts.find((a) => a.role === 'implement')?.termination, 'unconfirmed');
+  assert.equal(fx.agent.calls.filter((req) => isNext(req, roleOf(req))).length, 0);
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex') });
+  await fx.engine.resolve(id, 'implement', 'retry');
+  await settle();
+  const permission = fx.pause(id);
+  assert.ok(permission.kind === 'failure' && permission.permission);
+  assert.equal(fx.agent.calls.filter((req) => isNext(req, roleOf(req))).length, 0);
+  fx.setPolicy({});
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(nextLog(done).filter((e) => e.applied !== 'person').map((e) => [e.decision, e.applied]), [['retry', 'auto']]);
+});
+
+test('three decisions at the same spot hand the fourth to the person', async (t) => {
+  const def = nextDef('next-streak');
+  const fx = setup(t, { defs: [def] });
+  let implementations = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement' && ++implementations <= 5) return FAIL('구현 실패');
+    if (isNext(req, role)) return nextAnswer('retry');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const handedOff = await fx.until(id, (r) => r.steps.implement.pause?.opinion?.decision === 'ask');
+  assert.equal(implementations, 4);
+  assert.deepEqual(handedOff.steps.implement.pause?.opinion, { decision: 'ask', reason: '같은 자리에서 3번 결정해 사람에게 넘김', by: '지휘자' });
+  assert.deepEqual(nextLog(handedOff).map((e) => e.applied), ['auto', 'auto', 'auto']);
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(implementations, 6);
+  assert.deepEqual(nextLog(done).map((e) => e.applied), ['auto', 'auto', 'auto', 'person', 'auto']);
+});
+
+test('a conductor cannot extend a final review forever', async (t) => {
+  const def = finalReviewDef('next-review-streak', 0);
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (isNext(req, role)) return nextAnswer('extra_rework');
+    if (role === 'review') return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const waiting = await fx.until(id, (r) => r.steps.review.pause?.opinion?.decision === 'ask');
+  const pause = waiting.steps.review.pause!;
+  assert.equal(pause.kind, 'review_exhausted');
+  assert.equal(pause.opinion?.reason, '같은 자리에서 3번 결정해 사람에게 넘김');
+  assert.equal(fx.agent.calls.filter((req) => isNext(req, roleOf(req))).length, 3);
+  assert.equal(callsOfRole(fx, 'review').length, 4);
+  assert.deepEqual(nextLog(waiting).map((e) => [e.kind, e.decision, e.applied]), Array.from({ length: 3 }, () => ['review_exhausted', 'extra_rework', 'auto']));
+  assert.deepEqual(waiting.decisions.map((d) => [d.action, d.by]), Array.from({ length: 3 }, () => ['extra_rework', 'conductor']));
+});
+
+test('final review exhaustion: the conductor proceeds and the log says auto', async (t) => {
+  const def = finalReviewDef('next-review-proceed', 0);
+  def.nodes.push({ id: 'report', kind: 'report', label: 'report', x: 200, y: 0 });
+  def.edges.push({ from: 'review', to: 'report', kind: 'next' });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (isNext(req, role)) return nextAnswer('proceed');
+    if (role === 'review') return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.review.status, 'done');
+  assert.equal(done.steps.report.status, 'done');
+  assert.deepEqual(nextLog(done).map((e) => [e.kind, e.decision, e.applied]), [['review_exhausted', 'proceed', 'auto']]);
+  assert.deepEqual(done.decisions.map((d) => [d.action, d.by]), [['proceed', 'conductor']]);
+});
+
+test('release ignores a running conductor call', async (t) => {
+  const def = nextDef('next-release');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') return FAIL('작업 실패');
+    if (isNext(req, role)) return FakeAgent.untilAborted(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => fx.agent.calls.some((req) => isNext(req, roleOf(req))));
+  const paused = fx.pause(id);
+  assert.equal(paused.judging, true);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'recheck'), 'bad_request', /다시 확인할 것이 없음/);
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: paused.visit, action: 'release' }), 'bad_request', /종료 미확인 AI 호출이 없어 해제할 것이 없음/);
+  assert.equal(fx.get(id).steps.implement.attempts.at(-1)?.termination, 'running');
+});
+
+test('a person deciding first wins over a conductor still judging', async (t) => {
+  for (const mode of ['sequential', 'parallel'] as const) {
+    await t.test(mode, async (t) => {
+      const def = nextDef('next-person', { mode });
+      const late = deferred<Partial<AgentResult>>();
+      const answer = deferred<Partial<AgentResult>>();
+      t.after(() => { late.resolve(nextAnswer('retry')); answer.resolve(nextAnswer('ask')); });
+      const fx = setup(t, { defs: [def] });
+      let implementations = 0;
+      let judgments = 0;
+      fx.agent.script = (req, role) => {
+        if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN.split('### T2:')[0] };
+        if (role === 'implement') return FAIL(++implementations === 1 ? '첫 실패' : '새 실패');
+        if (isNext(req, role)) return ++judgments === 1 ? late.promise : answer.promise;
+      };
+      const { id } = await fx.start({ defId: def.id });
+      const pauseOf = (r: FlowRun) => mode === 'parallel' ? r.steps.implement.tasks?.T1.pause : r.steps.implement.pause;
+      const waiting = await fx.until(id, (r) => pauseOf(r)?.judging === true && judgments === 1);
+      const visit = pauseOf(waiting)!.visit;
+      await fx.engine.resolve(id, 'implement', 'retry', mode === 'parallel' ? { taskId: 'T1', visit } : undefined);
+      const retried = await fx.until(id, (r) => (pauseOf(r)?.visit ?? 0) > visit && pauseOf(r)?.judging === true);
+      const newPause = pauseOf(retried);
+      late.resolve(nextAnswer('retry'));
+      const logged = await fx.until(id, (r) => nextLog(r).some((e) => e.applied === 'opinion'));
+      assert.equal(implementations, 2);
+      assert.deepEqual(pauseOf(logged), newPause);
+      assert.deepEqual(nextLog(logged).map((e) => [e.decision, e.applied]), [['retry', 'person'], ['retry', 'opinion']]);
+      const attempt = logged.steps.implement.attempts.find((a) => a.role === 'conductor' && a.taskId === 'T1' && a.endedAt !== undefined);
+      assert.equal(attempt?.lane, mode === 'parallel' ? 'T1' : undefined);
+      answer.resolve(nextAnswer('ask'));
+      await fx.until(id, (r) => pauseOf(r)?.opinion?.decision === 'ask');
+    });
+  }
+});
+
+test('an applied decision refused by a policy check is logged as failed', async (t) => {
+  for (const decision of ['retry', 'tier_up:상']) {
+    await t.test(decision, async (t) => {
+      const def = nextDef('next-permission', { tiers: NEXT_TIERS });
+      const late = deferred<Partial<AgentResult>>();
+      t.after(() => late.resolve(nextAnswer(decision)));
+      const fx = setup(t, { defs: [def] });
+      fx.agent.script = (req, role) => {
+        if (role === 'implement') return FAIL('첫 실패');
+        if (isNext(req, role)) return late.promise;
+      };
+      const { id } = await fx.start({ defId: def.id });
+      await fx.waitFor(() => fx.agent.calls.some((req) => isNext(req, roleOf(req))));
+      fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex') });
+      late.resolve(nextAnswer(decision));
+      const stopped = await fx.until(id, (r) => nextLog(r).some((e) => e.applied === 'failed'));
+      const pause = stopped.steps.implement.pause;
+      assert.ok(pause?.kind === 'failure' && pause.permission && !pause.judging);
+      assert.deepEqual(stopped.steps.implement.taskTiers?.T1, { tier: '하', by: 'rule' });
+      assert.deepEqual(nextLog(stopped).map((e) => [e.decision, e.applied]), [[decision, 'failed']]);
+      assert.match(nextLog(stopped)[0].reason, /failure/);
+      assert.equal(callsOfRole(fx, 'implement').length, 1);
+    });
+  }
+});
+
+test('cancel during a conductor call aborts it and drops a queued one', async (t) => {
+  const def = nextDef('next-cancel', { mode: 'parallel' });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN };
+    if (role === 'implement') return FAIL('작업 실패');
+    if (isNext(req, role)) return FakeAgent.untilAborted(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => ['T1', 'T2'].every((taskId) => r.steps.implement.tasks?.[taskId].pause?.judging));
+  const calls = () => fx.agent.calls.filter((req) => isNext(req, roleOf(req)));
+  await fx.waitFor(() => calls().length === 1);
+  const [judging] = calls();
+  await fx.engine.cancel(id);
+  assert.equal(judging.signal.aborted, true);
+  const cancelled = await fx.until(id, (r) => r.steps.implement.attempts.some((a) => a.side && a.outcome === 'stale'));
+  await settle();
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(calls().length, 1);
+});
+
+test('with autoProceed off the opinion is shown and nothing is applied', async (t) => {
+  const def = nextDef('next-opinion', { autoProceed: false });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') return FAIL('구현 실패');
+    if (isNext(req, role)) return nextAnswer('retry');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const waiting = await fx.until(id, (r) => r.steps.implement.pause?.opinion !== undefined);
+  assert.ok(!waiting.steps.implement.pause?.judging);
+  assert.deepEqual(waiting.steps.implement.pause?.opinion, { decision: 'retry', reason: '다음 수의 이유', by: 'claude-m low' });
+  assert.deepEqual(nextLog(waiting).map((e) => [e.decision, e.applied]), [['retry', 'opinion']]);
+  assert.equal(callsOfRole(fx, 'implement').length, 1);
+  assert.deepEqual(waiting.decisions, []);
+});
+
+test('a judging mark left by a restart becomes an ask opinion', async (t) => {
+  const fx = setup(t);
+  const run = await seededRun('next-restart', 'design-then-implement', {
+    status: 'failed', current: 'implement', pauseSeq: 2,
+    steps: {
+      implement: emptyStep('implement', {
+        status: 'failed', pause: { kind: 'failure', error: '단계 실패', visit: 2, judging: true },
+        tasks: { T1: { status: 'failed', failures: 0, conflictRounds: 0, keptBranches: [], pause: {
+          kind: 'failure', error: '작업 실패', visit: 1, judging: true,
+        } } },
+      }),
+    },
+  });
+  fx.store.create(run);
+  await fx.engine.stop();
+  const restarted = fx.restart();
+  await restarted.engine.recover();
+  const step = restarted.get(run.id).steps.implement;
+  for (const pause of [step.pause, step.tasks?.T1.pause]) {
+    assert.ok(pause && !pause.judging);
+    assert.deepEqual(pause.opinion, { decision: 'ask', reason: '허브 재시작으로 지휘자 판단이 끊김', by: '지휘자' });
+  }
+  assert.equal(step.attempts.length, 0);
 });
 
 test('two reviewers reporting the same issue send it to the fix once', async (t) => {
