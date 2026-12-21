@@ -461,7 +461,7 @@ function fixMessage(run: FlowRun, nodeId: string, notes: ReturnType<typeof rewor
   return `fix: rework round ${run.decisions.filter((d) => d.action === 'reject' && d.reworkTo === nodeId).length}`;
 }
 
-const ROLE_NAME: Record<AttemptRole, string> = { implement: '구현', review: '리뷰', fix: '수정' };
+const ROLE_NAME: Record<AttemptRole, string> = { implement: '구현', review: '리뷰', fix: '수정', conductor: '지휘', helper: '도움', judge: '판정' };
 
 const TASK_STATUS_NAME: Record<TaskStatus, string> = {
   queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침', awaiting: '확인 대기', failed: '실패', limit_wait: '한도 대기',
