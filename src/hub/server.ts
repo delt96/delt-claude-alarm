@@ -18,7 +18,7 @@ import {
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
 import { containedRealPath, resolveVendorPath } from '../flow/paths.js';
-import { AgyConversations, agyHookEffect, readAgyHookReport } from './agy-hooks.js';
+import { AgyConversations, agyHookEffect, readAgyHookReport, type AgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
 import { TelegramBot } from './telegram.js';
@@ -28,7 +28,7 @@ import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
 import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
-import { readGeminiLimitsNow, readOpenAgyLimits } from '../agy/usage.js';
+import { readAgyLimits } from '../agy/usage.js';
 import { decisionResult, FlowManager, readFlowBody, sendFlowError, type FlowManagerOptions } from './flows.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
@@ -60,9 +60,9 @@ function validChoices(choices: unknown): PermissionChoice[] | undefined {
 }
 
 type CodexCallOutcome = { status: number; body: unknown };
-// 'poll' must never start agy: each `agy usage` run flashes a console window and leaves a log file behind.
-// 'now' (on-demand reads such as workflow limit checks) may fall back to it, since agy is started right after anyway.
-type GeminiRead = 'poll' | 'now';
+// An open agy answers quota from a cache it refreshes only at start, and headless `agy -p` publishes no
+// port at all, so Gemini usage is read with `agy usage` when agy hooks say work started, goes on or ended.
+const GEMINI_MIN_GAP_MS = 5 * 60_000;
 
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
 
@@ -138,11 +138,12 @@ export class HubServer {
   private codexCallTimeoutMs: number;
   private codexCalls = new Map<string, { adapterId: string; settle: (outcome: CodexCallOutcome) => void }>();
   private readUsageLimits: () => Omit<UsageLimits, 'gemini'>;
-  private readGeminiLimits: (mode: GeminiRead) => Promise<AgentLimits | null>;
-  private geminiIntervalMs: number;
-  private geminiTimer?: ReturnType<typeof setInterval>;
+  private readGeminiLimits: () => Promise<AgentLimits | null>;
+  private geminiMinGapMs: number;
+  private geminiLastReadAt = 0;
   private geminiLimits: AgentLimits | null = null;
   private geminiReading = false;
+  private geminiPending = false;
   private usageLimitsIntervalMs: number;
   private usageLimitsTimer?: ReturnType<typeof setInterval>;
   private usageLimits: UsageLimits = { claude: null, codex: null, gemini: null };
@@ -154,8 +155,8 @@ export class HubServer {
       codexCallTimeoutMs?: number;
       readUsageLimits?: () => Omit<UsageLimits, 'gemini'>;
       usageLimitsIntervalMs?: number;
-      readGeminiLimits?: (mode: GeminiRead) => Promise<AgentLimits | null>;
-      geminiIntervalMs?: number;
+      readGeminiLimits?: () => Promise<AgentLimits | null>;
+      geminiMinGapMs?: number;
       flow?: HubFlowOptions;
       onShutdown?: () => void | Promise<void>;
     } = {},
@@ -163,8 +164,8 @@ export class HubServer {
     this.codexCallTimeoutMs = options.codexCallTimeoutMs ?? 60_000;
     this.readUsageLimits = options.readUsageLimits ?? readUsageLimits;
     this.usageLimitsIntervalMs = options.usageLimitsIntervalMs ?? 30_000;
-    this.readGeminiLimits = options.readGeminiLimits ?? ((mode) => (mode === 'poll' ? readOpenAgyLimits() : readGeminiLimitsNow()));
-    this.geminiIntervalMs = options.geminiIntervalMs ?? 5 * 60_000;
+    this.readGeminiLimits = options.readGeminiLimits ?? (() => readAgyLimits());
+    this.geminiMinGapMs = options.geminiMinGapMs ?? GEMINI_MIN_GAP_MS;
     this.host = config?.hub?.host ?? DEFAULT_HUB_HOST;
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
@@ -178,7 +179,7 @@ export class HubServer {
         limits: this.flowOptions.limits ?? (async (ai, model) => {
           const readAt = Date.now();
           try {
-            const limits = ai === 'gemini' ? await this.readGeminiLimits('now') : this.readUsageLimits()[ai];
+            const limits = ai === 'gemini' ? await this.readGeminiLimits() : this.readUsageLimits()[ai];
             return { ai, model, readAt, limits };
           } catch (err) {
             return { ai, model, readAt, limits: null, error: err instanceof Error ? err.message : String(err) };
@@ -293,7 +294,6 @@ export class HubServer {
       const serverStopped = new Promise<void>((resolve) => {
         if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
         if (this.usageLimitsTimer) clearInterval(this.usageLimitsTimer);
-        if (this.geminiTimer) clearInterval(this.geminiTimer);
         this.telegramBot?.stopPolling();
 
         for (const ws of this.channelSockets.values()) ws.terminate();
@@ -550,6 +550,7 @@ export class HubServer {
   private async handleAgyHook(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const report = readAgyHookReport(await this.readBody(req));
     if (!report) { this.jsonResponse(res, 400, { error: 'Invalid agy hook report' }); return; }
+    this.readGeminiOnHook(report);
 
     const route = this.agyConversations.route(report, this.sessions.getAll());
     if ('needPid' in route) { this.jsonResponse(res, 200, { needPid: true }); return; }
@@ -1474,23 +1475,44 @@ export class HubServer {
     this.usageLimitsTimer = setInterval(() => {
       if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     }, this.usageLimitsIntervalMs);
-    void this.pollGemini();
-    this.geminiTimer = setInterval(() => void this.pollGemini(), this.geminiIntervalMs);
+    this.requestGeminiRead();
   }
 
-  private async pollGemini(): Promise<void> {
-    if (this.geminiReading) return;
+  private requestGeminiRead(): void {
+    if (this.geminiReading) {
+      this.geminiPending = true;
+      return;
+    }
+    void this.readGemini();
+  }
+
+  private async readGemini(): Promise<void> {
     this.geminiReading = true;
     try {
-      const limits = await this.readGeminiLimits('poll');
-      if (this.stopping) return;
-      if (limits) this.geminiLimits = limits;
-      if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
-    } catch (err) {
-      logger.debug(`Gemini limits read failed: ${(err as Error).message}`);
+      do {
+        this.geminiPending = false;
+        this.geminiLastReadAt = Date.now();
+        try {
+          const limits = await this.readGeminiLimits();
+          if (this.stopping) return;
+          if (limits) this.geminiLimits = limits;
+          if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
+        } catch (err) {
+          logger.debug(`Gemini limits read failed: ${(err as Error).message}`);
+        }
+      } while (this.geminiPending && !this.stopping);
     } finally {
       this.geminiReading = false;
     }
+  }
+
+  private readGeminiOnHook(report: AgyHookReport): void {
+    // A hook that matched no session yet reports twice, the second time with agyPid; read on the first only.
+    if (report.agyPid !== undefined) return;
+    const due = report.event === 'SessionStart'
+      || (report.event === 'Stop' && report.fullyIdle === true)
+      || (report.event === 'PreInvocation' && Date.now() - this.geminiLastReadAt >= this.geminiMinGapMs);
+    if (due) this.requestGeminiRead();
   }
 
   private startHeartbeat(): void {

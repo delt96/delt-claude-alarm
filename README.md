@@ -75,7 +75,7 @@ A Usage card above the notifications shows how much of the 5-hour and weekly lim
 
 - **Claude**: run `claude-alarm statusline install` once (needs a global install). Claude Code passes its limits to the status line, which saves them for the hub; the status line itself shows `5h 42% · 7d 18%`. Values refresh when a session on this PC gets a response, and appear only for subscription accounts. An existing status line is left alone unless you pass `--replace`.
 - **Codex**: read from the newest session files in `~/.codex/sessions` (or `CODEX_HOME`); nothing to install.
-- **Gemini**: read from `agy usage --json` at hub start and every 5 minutes; needs `agy` installed and logged in.
+- **Gemini**: read from `agy usage --json` at hub start, when an agy conversation starts or finishes its answer, and at most every 5 minutes while agy keeps calling the model (needs the hooks from `claude-alarm agy install`); needs `agy` installed and logged in.
 - Values come from files on the PC running the hub. The card's last line says how old each reading is; hover a reset time for the full date.
 
 ### Workflows

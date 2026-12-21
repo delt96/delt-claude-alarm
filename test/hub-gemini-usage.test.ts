@@ -8,11 +8,11 @@ import type { AgentLimits } from '../src/shared/types.js';
 const PORT = 7976;
 const settle = (ms = 150) => new Promise((r) => setTimeout(r, ms));
 const base = () => ({ claude: null, codex: null });
-const newHub = (readGeminiLimits: () => Promise<AgentLimits | null>) =>
+const newHub = (readGeminiLimits: () => Promise<AgentLimits | null>, geminiMinGapMs = 60_000) =>
   new HubServer({ hub: { host: '127.0.0.1', port: PORT, token: 't' } } as any, {
     readUsageLimits: base,
     readGeminiLimits,
-    geminiIntervalMs: 50,
+    geminiMinGapMs,
   });
 
 function connect(inbox: any[]): Promise<WebSocket> {
@@ -24,70 +24,148 @@ function connect(inbox: any[]): Promise<WebSocket> {
   });
 }
 
+async function hook(event: string, extra: Record<string, unknown> = {}): Promise<void> {
+  const res = await fetch(`http://127.0.0.1:${PORT}/api/agy/hook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer t' },
+    body: JSON.stringify({ event, conversationId: 'c1', ...extra }),
+  });
+  assert.equal(res.status, 200);
+}
+
 const limitsMsgs = (inbox: any[]) => inbox.filter((m) => m.type === 'usage_limits');
 const A: AgentLimits = { fiveHour: { usedPercent: 10, resetsAt: null }, updatedAt: 1 };
 const B: AgentLimits = { fiveHour: { usedPercent: 20, resetsAt: null }, updatedAt: 2 };
 
-test('gemini limits reach dashboards and change only when the reader\'s answer changes', async () => {
+test('the hub reads gemini once at start and not again on its own', async () => {
+  let calls = 0;
+  const hub = newHub(async () => { calls++; return A; });
+  await hub.start();
+  try {
+    const inbox: any[] = [];
+    const d = await connect(inbox);
+    await settle(300);
+    assert.equal(calls, 1);
+    assert.deepEqual(limitsMsgs(inbox).at(-1).limits.gemini, A);
+    d.close();
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('SessionStart and a fully idle Stop read gemini and reach dashboards', async () => {
   let answer = A;
   let calls = 0;
   const hub = newHub(async () => { calls++; return answer; });
   await hub.start();
   try {
-    await settle(20);
-    assert.ok(calls >= 1, 'reader called at start');
+    await settle(50);
     const inbox: any[] = [];
     const d = await connect(inbox);
-    await settle();
-    assert.deepEqual(limitsMsgs(inbox)[0].limits.gemini, A);
-    const before = limitsMsgs(inbox).length;
-    await settle(200);
-    assert.equal(limitsMsgs(inbox).length, before);
     answer = B;
-    await settle(200);
-    const last = limitsMsgs(inbox).at(-1);
-    assert.deepEqual(last.limits.gemini, B);
-    assert.equal(limitsMsgs(inbox).length, before + 1);
+    await hook('SessionStart');
+    await settle();
+    assert.equal(calls, 2);
+    assert.deepEqual(limitsMsgs(inbox).at(-1).limits.gemini, B);
+    await hook('Stop', { fullyIdle: true });
+    await settle();
+    assert.equal(calls, 3);
     d.close();
   } finally {
     await hub.stop();
   }
 });
 
-test('the timer asks for a poll and a later null keeps the last gemini value', async () => {
-  const modes: unknown[] = [];
-  let answer: AgentLimits | null = A;
-  const hub = newHub(async (mode?: unknown) => { modes.push(mode); return answer; });
+test('a Stop that is not fully idle does not read', async () => {
+  let calls = 0;
+  const hub = newHub(async () => { calls++; return A; });
   await hub.start();
   try {
-    await settle(20);
-    answer = null;
-    await settle(200);
-    const inbox: any[] = [];
-    const d = await connect(inbox);
+    await settle(50);
+    await hook('Stop', { fullyIdle: false });
+    await hook('Stop');
     await settle();
-    assert.deepEqual(limitsMsgs(inbox).at(-1).limits.gemini, A);
-    assert.ok(modes.length >= 2);
-    assert.ok(modes.every((m) => m === 'poll'));
-    d.close();
+    assert.equal(calls, 1);
   } finally {
     await hub.stop();
   }
 });
 
-test('a slow reader is not started twice', async () => {
+test('PreInvocation reads only when the gap since the last read has passed', async () => {
+  let calls = 0;
+  const hub = newHub(async () => { calls++; return A; }, 300);
+  await hub.start();
+  try {
+    await settle(50);
+    await hook('PreInvocation');
+    await settle(50);
+    assert.equal(calls, 1, 'too soon after the start read');
+    await settle(300);
+    await hook('PreInvocation');
+    await settle(50);
+    assert.equal(calls, 2);
+    await hook('PreInvocation');
+    await settle(50);
+    assert.equal(calls, 2, 'too soon after the previous read');
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('the second report of a hook, carrying agyPid, does not read again', async () => {
+  let calls = 0;
+  const hub = newHub(async () => { calls++; return A; });
+  await hub.start();
+  try {
+    await settle(50);
+    await hook('SessionStart', { agyPid: 4242 });
+    await hook('Stop', { fullyIdle: true, agyPid: 4242 });
+    await settle();
+    assert.equal(calls, 1);
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('requests during a read run one at a time and fold into one more read', async () => {
   let running = 0;
   let max = 0;
+  let calls = 0;
   const hub = newHub(async () => {
+    calls++;
     max = Math.max(max, ++running);
-    await settle(300);
+    await settle(200);
     running--;
     return A;
   });
   await hub.start();
   try {
-    await settle(500);
+    await settle(20);
+    await hook('SessionStart');
+    await hook('Stop', { fullyIdle: true });
+    await hook('SessionStart');
+    await settle(600);
     assert.equal(max, 1);
+    assert.equal(calls, 2);
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('a later null keeps the last gemini value', async () => {
+  let answer: AgentLimits | null = A;
+  const hub = newHub(async () => answer);
+  await hub.start();
+  try {
+    await settle(50);
+    answer = null;
+    await hook('SessionStart');
+    await settle();
+    const inbox: any[] = [];
+    const d = await connect(inbox);
+    await settle();
+    assert.deepEqual(limitsMsgs(inbox).at(-1).limits.gemini, A);
+    d.close();
   } finally {
     await hub.stop();
   }
@@ -99,6 +177,7 @@ test('a failing reader leaves gemini null', async () => {
   try {
     const inbox: any[] = [];
     const d = await connect(inbox);
+    await hook('SessionStart');
     await settle(200);
     assert.equal(limitsMsgs(inbox).at(-1).limits.gemini, null);
     const res = await fetch(`http://127.0.0.1:${PORT}/api/status`, { headers: { Authorization: 'Bearer t' } });
