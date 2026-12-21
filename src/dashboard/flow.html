@@ -834,7 +834,12 @@
     const review = implement.taskReview;
     const tierPrefix = 'implement.tiers.roles.';
     if (path.startsWith(tierPrefix) && implement.tiers) {
-      implement.tiers.roles = { ...implement.tiers.roles, [path.slice(tierPrefix.length)]: list };
+      if (implement.tiers.roles || list.length) {
+        // Tier names are user-defined keys, including "__proto__".
+        const roles = Object.assign(Object.create(null), implement.tiers.roles);
+        setOptionalRoles(roles, path.slice(tierPrefix.length), list);
+        implement.tiers.roles = roles;
+      }
     } else if (path === 'implement.fixAll') {
       setOptionalRoles(implement, 'fixAll', list);
     } else if (path === 'implement.taskReview.recheck' && review) {
@@ -1054,6 +1059,10 @@
     if (!list.length) return { x: 0, y: 0 };
     const right = list.reduce((a, b) => (b.x > a.x ? b : a));
     return { x: right.x + NODE_GAP_X, y: right.y };
+  }
+
+  function isCanvasClick(down, up) {
+    return !!down && Math.hypot(up.x - down.x, up.y - down.y) <= 4;
   }
 
   // What the Delete key does on the edit canvas. A held key repeats, and after the first delete the selection falls
@@ -2585,16 +2594,17 @@
       return false;
     };
     editor.start();
-    watchDragEnd();
+    const takeCanvasClick = watchDragEnd();
     editor.on('connectionCreated', onConnectionCreated);
     editor.on('connectionRemoved', onConnectionRemoved);
     editor.on('nodeRemoved', onNodeRemoved);
     editor.on('nodeMoved', onNodeMoved);
     editor.on('connectionSelected', focusCanvasForKeys);
     $('#drawflow').addEventListener('click', (e) => {
+      const clicked = takeCanvasClick(e);
       const el = e.target.closest('.drawflow-node');
       if (el && drawIds.has(el.id)) state.selectedNode = drawIds.get(el.id);
-      else if (state.edit && (e.target === e.currentTarget || e.target === editor.precanvas)) state.selectedNode = null;
+      else if (state.edit && clicked && (e.target === e.currentTarget || e.target === editor.precanvas)) state.selectedNode = null;
       else return;
       state.preview = null;
       markSelected();
@@ -2719,20 +2729,36 @@
   function watchDragEnd() {
     const box = $('#drawflow');
     let last = { x: 0, y: 0 };
+    let down = null;
     const keep = (e) => { last = { x: e.clientX, y: e.clientY }; };
     const dragging = () => editor.drag || editor.connection || editor.editor_selected || editor.drag_point;
     const finish = () => {
       if (!dragging()) return;
       editor.dragEnd({ type: 'mouseup', clientX: last.x, clientY: last.y, target: document.body });
     };
-    box.addEventListener('mousedown', keep, true);
+    box.addEventListener('mousedown', (e) => {
+      keep(e);
+      down = last;
+    }, true);
     // Capture runs before Drawflow's own move handler, so a pointer that comes back with no button held moves nothing.
     box.addEventListener('mousemove', (e) => {
       if (e.buttons === 0) finish();
-      else keep(e);
+      else {
+        keep(e);
+        if (!isCanvasClick(down, last)) down = null;
+      }
     }, true);
-    window.addEventListener('mouseup', (e) => { if (!box.contains(e.target)) finish(); });
-    window.addEventListener('blur', finish);
+    const cancel = () => {
+      down = null;
+      finish();
+    };
+    window.addEventListener('mouseup', (e) => { if (!box.contains(e.target)) cancel(); });
+    window.addEventListener('blur', cancel);
+    return (e) => {
+      const clicked = isCanvasClick(down, { x: e.clientX, y: e.clientY });
+      down = null;
+      return clicked;
+    };
   }
 
   function editCanvasLive() {

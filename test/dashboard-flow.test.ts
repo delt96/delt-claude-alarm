@@ -496,9 +496,10 @@ test('gemini is not offered for writing lists without full access or a measured 
 test('applyRoles writes each path and drops empty optional lists', () => {
   const { applyRoles } = loadHelpers(FLOW_HTML);
   const roles = [{ ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' }];
+  const lowerTierRoles = [{ ai: 'claude' }];
   const node = {
     kind: 'implement', roles: [], implement: {
-      tiers: { roles: {} }, taskReview: { reviewers: [[]], fixRounds: [{ upTo: 1, by: 'same' }, { upTo: 3, by: 'tierUp' }] },
+      tiers: { roles: { 하: lowerTierRoles } }, taskReview: { reviewers: [[]], fixRounds: [{ upTo: 1, by: 'same' }, { upTo: 3, by: 'tierUp' }] },
       helpers: [{ roles: [] }], askable: [{ roles: [] }], loop: {},
     },
   };
@@ -510,14 +511,22 @@ test('applyRoles writes each path and drops empty optional lists', () => {
   const edited = paths.reduce((n, field) => applyRoles(n, field, roles), node);
   assert.deepEqual(plain(edited), {
     kind: 'implement', roles, implement: {
-      tiers: { roles: { 상: roles } }, fixAll: roles,
+      tiers: { roles: { 하: lowerTierRoles, 상: roles } }, fixAll: roles,
       taskReview: { reviewers: [roles], recheck: roles, fixRounds: [{ upTo: 1, by: 'same' }, { upTo: 3, by: roles }] },
       helpers: [{ roles }], askable: [{ roles }], loop: { judge: roles },
     },
   });
-  const cleared = ['roles', 'implement.fixAll', 'implement.taskReview.recheck', 'implement.taskReview.fixRounds[1]', 'implement.loop.judge']
+  const cleared = ['roles', 'implement.tiers.roles.상', 'implement.fixAll', 'implement.taskReview.recheck', 'implement.taskReview.fixRounds[1]', 'implement.loop.judge']
     .reduce((n, field) => applyRoles(n, field, []), edited);
   assert.deepEqual(plain(cleared.roles), []);
+  assert.deepEqual(plain(cleared.implement.tiers.roles), { 하: lowerTierRoles });
+  assert.deepEqual(plain(edited.implement.tiers.roles), { 하: lowerTierRoles, 상: roles });
+  const withoutTierRoles = { ...node, implement: { ...node.implement, tiers: {} } };
+  assert.equal('roles' in applyRoles(withoutTierRoles, 'implement.tiers.roles.상', []).implement.tiers, false);
+  assert.deepEqual(plain(applyRoles(withoutTierRoles, 'implement.tiers.roles.상', roles).implement.tiers.roles), { 상: roles });
+  const namedTier = applyRoles(withoutTierRoles, 'implement.tiers.roles.__proto__', roles).implement.tiers.roles;
+  assert.equal(Object.hasOwn(namedTier, '__proto__'), true);
+  assert.deepEqual(plain(namedTier.__proto__), roles);
   assert.deepEqual(plain(cleared.implement.taskReview.fixRounds[1]), { upTo: 3, by: [] });
   assert.equal('fixAll' in cleared.implement, false);
   assert.equal('recheck' in cleared.implement.taskReview, false);
@@ -605,6 +614,15 @@ test('an edit with no node selected shows the flow settings', () => {
   assert.equal(editSelection(edit, null), null);
   assert.equal(editSelection(edit, 'deleted'), null);
   assert.equal(editSelection(edit, 'chat'), 'chat');
+});
+
+test('a canvas click allows small pointer movement and ignores a pan', () => {
+  const { isCanvasClick } = loadHelpers(FLOW_HTML);
+  const down = { x: 100, y: 100 };
+  assert.equal(isCanvasClick(down, { x: 100, y: 100 }), true);
+  assert.equal(isCanvasClick(down, { x: 102, y: 100 }), true);
+  assert.equal(isCanvasClick(down, { x: 100, y: 120 }), false);
+  assert.equal(isCanvasClick(null, down), false);
 });
 
 test('a saved node reopens as it was', () => {
