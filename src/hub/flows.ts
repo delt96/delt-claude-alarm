@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
 import { FlowCatalog } from '../flow/catalog.js';
 import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition } from '../flow/def-store.js';
@@ -25,8 +26,9 @@ type FlowRuns = Extract<ChannelMessage, { type: 'flow_runs' }>;
 type FlowDecisionResult = Extract<ChannelMessage, { type: 'flow_decision_result' }>;
 type Body = Record<string, unknown>;
 
-export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'termination'>> & {
+export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'termination' | 'askCommand'>> & {
   dir?: string;
+  askKeepaliveMs?: number;
 };
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
@@ -127,11 +129,17 @@ function summarize({ id, rev, defName, repoId, status, current, createdAt, updat
   return { id, rev, defName, repoId, status, current, createdAt, updatedAt };
 }
 
+export function resolveCliScript(baseDir: string): string | undefined {
+  return [path.join(baseDir, '..', 'cli.js'), path.join(baseDir, 'cli.js')]
+    .find((file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile());
+}
+
 export class FlowManager {
   private readonly store: RunStore;
   private readonly catalog: FlowCatalog;
   private readonly engine: FlowEngine;
   private readonly defFile: string;
+  private readonly askKeepaliveMs: number;
   private readonly pending = new Map<string, { run: FlowRun; timer: ReturnType<typeof setTimeout> }>();
   private policy: FlowPolicy;
   private policyMtime?: number;
@@ -149,6 +157,8 @@ export class FlowManager {
     const policy = () => this.readPolicy();
     this.defFile = path.join(dir, 'definitions.json');
     this.catalog = new FlowCatalog({ file: this.defFile, policy });
+    this.askKeepaliveMs = options.askKeepaliveMs ?? 20_000;
+    const script = resolveCliScript(path.dirname(fileURLToPath(import.meta.url)));
     this.engine = new FlowEngine({
       store: this.store, policy, catalog: this.catalog,
       agent: options.agent ?? makeAgentRunner(),
@@ -157,6 +167,7 @@ export class FlowManager {
       termination: options.termination ?? { confirmEnded, endHandle },
       docsWriter: writeContainedDoc,
       now: Date.now,
+      askCommand: options.askCommand ?? (script ? [process.execPath, script] : ['claude-alarm']),
     });
     this.engine.on('run', this.queueRun);
   }
@@ -196,6 +207,10 @@ export class FlowManager {
         return;
       }
       this.requireWritable();
+      if (pathname === '/api/flows/ask') {
+        await this.handleAsk(req, res);
+        return;
+      }
       if (pathname === '/api/flows/runs') {
         const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = await readFlowBody(req,
           ['defId', 'instruction', 'repoId', 'docDirId', 'startKind', 'priorArtifact']);
@@ -268,6 +283,33 @@ export class FlowManager {
       return { ...result, ok: true };
     } catch (err) {
       return { ...result, error: publicError(err).error };
+    }
+  }
+
+  private async handleAsk(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const { ticket, helper, brief } = await readFlowBody(req, ['ticket', 'helper', 'brief']);
+    this.requireWritable();
+    const input = { ticket: text(ticket, 'ticket'), helper: text(helper, 'helper'), brief: text(brief, 'brief') };
+    if (res.destroyed) return;
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    const canWrite = () => !res.destroyed && !res.writableEnded;
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+    const keepalive = setInterval(() => {
+      if (canWrite()) res.write('\n');
+    }, this.askKeepaliveMs);
+    try {
+      res.flushHeaders();
+      const reply = await this.engine.ask(input, controller.signal);
+      const line = reply.ok ? { answer: reply.answer } : { error: reply.error };
+      if (canWrite()) res.end(`${JSON.stringify(line)}\n`);
+    } catch {
+      if (canWrite()) res.end('{"error":"Internal server error"}\n');
+    } finally {
+      clearInterval(keepalive);
     }
   }
 

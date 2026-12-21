@@ -13,7 +13,7 @@ import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { PRESETS } from '../src/flow/presets.js';
-import { FlowEngine, type StartInput } from '../src/flow/engine.js';
+import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../src/flow/engine.js';
 import { toStoredShape } from '../src/flow/roles.js';
 import type { FlowRun, StepNode } from '../src/flow/types.js';
 import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
@@ -30,6 +30,8 @@ const COOKIE = { Cookie: `ca_session=${dashboardCookieValue(TOKEN)}` };
 const REMOTE = { ...COOKIE, 'X-Test-Remote': '1' };
 const RUNS = '/api/flows/runs';
 const META = '/api/flows/meta';
+const ASK = '/api/flows/ask';
+const ASK_INPUT = { ticket: 'ticket', helper: 'reviewer', brief: '질문\n본문' };
 const INPUT = { defId: 'sdd', instruction: '작업 지시', repoId: 'repo', docDirId: 'docs' };
 const TERMINATION = { confirmEnded: async () => 'ended' as const, endHandle: async () => {} };
 
@@ -144,6 +146,130 @@ function seedInterrupted(dir: string) {
   seedRun(path.join(dir, 'runs'), run);
   return run;
 }
+
+test('ask streams keepalive lines and ends with the answer', async (t) => {
+  const reply = { answer: '답변\n본문' };
+  const ask = t.mock.method(FlowEngine.prototype, 'ask', async (): Promise<AskResult> => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    return { ok: true, ...reply };
+  });
+  await fixture(t).start(undefined, { askKeepaliveMs: 5 });
+
+  const res = await post(ASK, ASK_INPUT);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+  const lines = (await res.text()).split('\n');
+  assert.equal(lines.pop(), '');
+  assert.equal(lines.pop(), JSON.stringify(reply));
+  assert.ok(lines.length > 0, 'expected a keepalive before the answer');
+  assert.ok(lines.every((line) => line === ''));
+  assert.equal(ask.mock.callCount(), 1);
+  assert.deepEqual(ask.mock.calls[0].arguments[0], ASK_INPUT);
+});
+
+test('ask reports a refusal as an error line', async (t) => {
+  const error = '허락 목록에 없는 이름';
+  t.mock.method(FlowEngine.prototype, 'ask', async (): Promise<AskResult> => ({ ok: false, error }));
+  await fixture(t).start();
+
+  const res = await post(ASK, ASK_INPUT);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+  assert.equal(await res.text(), `${JSON.stringify({ error })}\n`);
+});
+
+test('ask rejects unknown fields', async (t) => {
+  const ask = t.mock.method(FlowEngine.prototype, 'ask');
+  await fixture(t).start();
+
+  const res = await post(ASK, { ...ASK_INPUT, extra: true });
+  assert.equal(res.status, 400);
+  assert.equal(res.headers.get('content-type'), 'application/json');
+  assert.deepEqual(await res.json(), { error: '알 수 없는 필드: extra' });
+  assert.equal(ask.mock.callCount(), 0);
+});
+
+test('ask requires all body fields to be strings', async (t) => {
+  const ask = t.mock.method(FlowEngine.prototype, 'ask');
+  await fixture(t).start();
+
+  for (const field of ['ticket', 'helper', 'brief']) {
+    const res = await post(ASK, { ...ASK_INPUT, [field]: 42 });
+    assert.equal(res.status, 400);
+    assert.equal(res.headers.get('content-type'), 'application/json');
+    assert.deepEqual(await res.json(), { error: `${field} 값이 문자열이 아님` });
+  }
+  assert.equal(ask.mock.callCount(), 0);
+});
+
+test('a client that disconnects during the wait aborts the ask', async (t) => {
+  const finish = deferred();
+  let askSignal: AbortSignal | undefined;
+  t.mock.method(FlowEngine.prototype, 'ask', async (_input: AskInput, signal: AbortSignal): Promise<AskResult> => {
+    askSignal = signal;
+    await finish.promise;
+    return { ok: true, answer: '답변' };
+  });
+  await fixture(t).start(undefined, { askKeepaliveMs: 5 });
+
+  const req = http.request(BASE + ASK, {
+    method: 'POST', headers: { ...AUTH, 'Content-Type': 'application/json' },
+  });
+  req.setTimeout(2_000, () => req.destroy(new Error('timed out waiting for response headers')));
+  try {
+    const received = once(req, 'response');
+    req.end(JSON.stringify(ASK_INPUT));
+    const [res] = await received;
+    assert.equal(res.statusCode, 200);
+    assert.equal(askSignal?.aborted, false);
+    req.destroy();
+    await until(() => askSignal?.aborted, Boolean);
+  } finally {
+    req.destroy();
+    finish.resolve();
+  }
+});
+
+test('a normal ask is not aborted when its body has been read', async (t) => {
+  let aborted: boolean | undefined;
+  t.mock.method(FlowEngine.prototype, 'ask', async (_input: AskInput, signal: AbortSignal): Promise<AskResult> => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    aborted = signal.aborted;
+    return { ok: true, answer: '답변' };
+  });
+  await fixture(t).start();
+
+  const res = await post(ASK, ASK_INPUT);
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), '{"answer":"답변"}\n');
+  assert.equal(aborted, false);
+});
+
+test('an engine error after the headers ends with an error line', async (t) => {
+  t.mock.method(FlowEngine.prototype, 'ask', async () => { throw new Error('private engine error'); });
+  await fixture(t).start();
+
+  const res = await post(ASK, ASK_INPUT);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+  assert.equal(await res.text(), '{"error":"Internal server error"}\n');
+});
+
+test('resolveCliScript finds cli.js beside the hub bundle and the cli bundle', async (t) => {
+  const { resolveCliScript } = await import('../src/hub/flows.js');
+  const dir = fs.mkdtempSync(path.join(os.homedir(), 'flow-cli-script-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dist = path.join(dir, 'x');
+  const hub = path.join(dist, 'hub');
+  const cli = path.join(dist, 'cli.js');
+  fs.mkdirSync(hub, { recursive: true });
+  assert.equal(resolveCliScript(hub), undefined);
+  assert.equal(resolveCliScript(dist), undefined);
+
+  fs.writeFileSync(cli, '');
+  assert.equal(resolveCliScript(hub), cli);
+  assert.equal(resolveCliScript(dist), cli);
+});
 
 test('start, list and detail round-trip with increasing revisions and local-only flow events', async (t) => {
   const fx = fixture(t, { clone: true });
