@@ -8,6 +8,8 @@ import { FLOW_WARNING_KEY, newFlowId, prepareEntry, warningsFor, type EntryInput
 import { validateDefinition } from '../src/flow/definition.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
+import { roleLists, toStoredShape } from '../src/flow/roles.js';
+import type { StepNode } from '../src/flow/types.js';
 import { isSafeId } from '../src/shared/control-protocol.js';
 
 const policy = new FlowPolicy({
@@ -70,13 +72,10 @@ test('a cloned preset keeps only the entered fields and no policy default model 
     const entry = prepared(input);
     assert.deepEqual(Object.keys(entry), ['id', 'name', 'nodes', 'edges']);
     assert.equal('preset' in entry, false);
-    for (const node of entry.nodes) {
-      assert.equal(node.model, undefined);
-      assert.equal(node.effort, undefined);
-      assert.equal(node.implement?.reviewEach?.model, undefined);
-      assert.equal(node.implement?.reviewEach?.effort, undefined);
+    for (const { roles } of roleLists({ ...entry, preset: false })) {
+      for (const role of roles) assert.deepEqual(Object.keys(role), ['ai']);
     }
-    assert.deepEqual(entry.nodes, input.nodes);
+    assert.deepEqual(entry.nodes, (input.nodes as StepNode[]).map(toStoredShape));
     assert.deepEqual(entry.edges, input.edges);
     assert.deepEqual(warningsFor(entry, policy), {});
 
@@ -92,7 +91,7 @@ test('the entered maxRework is stored, not the normalized default', (t) => {
   const input = presetInput('sdd');
   const entry = prepared(input);
   assert.equal(entry.nodes.find(({ id }) => id === 'final-review')!.review!.maxRework, undefined);
-  assert.equal(entry.nodes.find(({ id }) => id === 'implement')!.implement!.reviewEach!.maxRework, undefined);
+  assert.equal(entry.nodes.find(({ id }) => id === 'implement')!.implement!.taskReview!.maxRework, undefined);
 
   const loaded = roundTrip(t, entry);
   assert.equal(loaded.defs[0].nodes.find(({ id }) => id === 'final-review')!.review!.maxRework, 2);
@@ -109,10 +108,11 @@ test('empty model, effort and instruction keys are removed, including on reviewE
   const entry = prepared(input);
   const chat = entry.nodes.find(({ id }) => id === 'chat')!;
   assert.equal('model' in chat || 'effort' in chat || 'instruction' in chat, false);
+  assert.deepEqual(chat.roles, [{ ai: 'claude' }]);
   const plan = entry.nodes.find(({ id }) => id === 'plan')!;
-  assert.equal(plan.model, 'claude-opus-4-6');
+  assert.deepEqual(plan.roles, [{ ai: 'claude', model: 'claude-opus-4-6' }]);
   assert.equal(plan.instruction, 'Write it down.');
-  assert.deepEqual(entry.nodes.find(({ id }) => id === 'implement')!.implement!.reviewEach, { ai: 'codex' });
+  assert.deepEqual(entry.nodes.find(({ id }) => id === 'implement')!.implement!.taskReview, { reviewers: [[{ ai: 'codex' }]] });
 });
 
 test('the review rework target comes from the reject edge, not from the sent reworkTo', () => {
@@ -191,7 +191,7 @@ test('keys the editor does not know are kept as they are, so an older hand-writt
   assert.equal(result.ok, true);
   const node = result.ok ? nodeOf(result.entry, 'implement') as unknown as Record<string, unknown> : {};
   assert.equal(node.note, 'kept');
-  assert.deepEqual((node.implement as { reviewEach: unknown }).reviewEach, { ai: 'codex', times: 1 });
+  assert.deepEqual((node.implement as { taskReview: unknown }).taskReview, { times: 1, reviewers: [[{ ai: 'codex' }]] });
 });
 
 test('malformed nodes, edges, lists and names are rejected before graph checks', () => {
@@ -219,7 +219,7 @@ test('a combination outside the policy is only a warning and the entry is still 
   const input = implementReview();
   Object.assign(nodeOf(input, 'implement'), { model: 'gpt-unknown', effort: 'low' });
   const entry = prepared(input);
-  assert.equal(entry.nodes.find(({ id }) => id === 'implement')!.model, 'gpt-unknown');
+  assert.equal(entry.nodes.find(({ id }) => id === 'implement')!.roles![0].model, 'gpt-unknown');
   assert.deepEqual(roundTrip(t, entry).errors, []);
 
   const warnings = warningsFor(entry, policy);
@@ -276,7 +276,7 @@ test('whitespace-only model, effort and instruction are kept as entered', () => 
   const input = implementReview();
   Object.assign(nodeOf(input, 'implement'), { model: ' ', effort: ' ', instruction: '  ' });
   const implement = prepared(input).nodes.find(({ id }) => id === 'implement')!;
-  assert.deepEqual([implement.model, implement.effort, implement.instruction], [' ', ' ', '  ']);
+  assert.deepEqual([implement.roles![0].model, implement.roles![0].effort, implement.instruction], [' ', ' ', '  ']);
 });
 
 test('a flow id the loader would reject fails as bad_value without a node id', () => {

@@ -5,24 +5,29 @@ import path from 'node:path';
 import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { AGENT_CAPS, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
+import { AGENT_CAPS, jsonFromText, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
 import type { FlowCatalog } from './catalog.js';
+import { runAllowedCommand } from './commands.js';
+import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
-import { checkLimit, type LimitReader } from './limits.js';
+import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
+import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import type { FlowPolicy } from './policy.js';
+import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  EXECUTORS, activeBefore, findingsText, lastCheckpoint, planTasksOf,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
+import { higherTier } from './tiers.js';
 import type {
-  AgentHandle, Ai, ArtifactRecord, Attempt, FlowDefinition, FlowRun, LimitSnapshot, Pause, PlanTask, StepKind, StepNode, StepState, TaskPause,
-  TaskState,
+  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitSnapshot, Opinion, Pause, PlanTask,
+  ReviewFinding, StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import type { WorktreeOps } from './worktree.js';
@@ -41,7 +46,14 @@ export interface FlowEngineDeps {
   docsWriter: DocsWriter;
   now: () => number;
   newId?: () => string;
+  askCommand?: string[];
+  helperTimeoutMs?: number;
+  // Files kept beside a run, outside its worktree, such as a loop's progress file.
+  runDir: string;
 }
+
+export type AskInput = { ticket: string; helper: string; brief: string };
+export type AskResult = { ok: true; answer: string } | { ok: false; error: string };
 
 export type StartInput = {
   defId: string;
@@ -55,26 +67,54 @@ export type StartInput = {
 export type DecisionInput = {
   nodeId: string;
   visit: number;
-  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task';
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model';
   artifactVersion?: number;
   comment?: string;
   reworkTo?: string;
   taskId?: string;
+  rulings?: Record<string, 'fix' | 'keep'>;
 };
 
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
 export type ResolveOptions = { taskId?: string; visit?: number };
 type DecisionRecord = Omit<FlowRun['decisions'][number], 'active' | 'at'>;
+type TaskChange = (s: StepState, t: TaskState, r: FlowRun) => void;
 
 type Signal = { promise: Promise<void>; resolve: () => void };
 
-type LiveContext = StepContext & {
+type CallGuard = { step: (r: FlowRun) => boolean; attempt: (r: FlowRun, attemptId: string) => boolean };
+type CallRegistry = { controllers: Map<string, AbortController>; inflight: Map<string, Promise<unknown>> };
+type NextPause = Extract<Pause | TaskPause, { kind: 'failure' | 'review_exhausted' | 'merge_conflict' | 'loop_max' }>;
+type NextSpot = { nodeId: string; taskId?: string; kind: NextPause['kind'] };
+type RolePick =
+  | { ok: true; used: Assignee; index: number; before: LimitSnapshot; fellBack: NonNullable<Attempt['fellBack']> }
+  | { ok: false; pause: PauseBody };
+
+type ConsultAnswer = ConsultResult | { ok: false; reason: string; called: false; refused: 'limit' | 'permission' };
+
+type AskTicket = {
+  runId: string;
+  nodeId: string;
+  lane?: string;
+  taskId?: string;
+  attemptId: string;
+  askKey: string;
+  cwd: string;
+  controllers: Set<AbortController>;
+  guard: CallGuard;
+  registry: CallRegistry;
+};
+type AskCut = 'parent' | 'timeout' | 'request';
+// called: the side call was made, so the ask keeps its count.
+type AskReply = { ok: true; answer: string } | { ok: false; error: string; called: boolean };
+type AskSetup = { live: (r: FlowRun) => boolean; timeoutMs: number; signal: AbortSignal; cutText: () => string | null; droppedText: () => string };
+
+type LiveContext = StepContext & CallRegistry & {
   dead: boolean;
   docDir: string;
-  controllers: Map<string, AbortController>;
-  inflight: Map<string, Promise<unknown>>;
   changed: Signal;
   aborting: boolean;
+  stopper: AbortController;
 };
 
 const STOP_WAIT_MS = 8_000;
@@ -82,6 +122,17 @@ const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
 };
 const STALE: CallResult = { type: 'stale' };
+const ASK_DRAIN_MS = 5_000;
+// Ends before the 600000 ms command limit the brief asks the AI to set, so the answer or refusal still reaches the command output.
+const HELPER_TIMEOUT_MS = 9 * 60_000;
+// Definitions fill askLimit only next to askable; a node asked through the conductor alone gets the same default.
+const DEFAULT_ASK_LIMIT = 3;
+const ASK_GONE = '이 표가 없거나 끝난 호출의 것임';
+const ASK_CUT: Record<AskCut, string> = { parent: '묻던 호출이 끝나 끊김', timeout: '도움 호출 시간 초과', request: '묻기 요청이 끊김' };
+const cutOf = (signal: AbortSignal) => new Promise<null>((resolve) => {
+  if (signal.aborted) resolve(null);
+  else signal.addEventListener('abort', () => resolve(null), { once: true });
+});
 
 const DEFAULT_WORKTREE: WorktreeOps = {
   repositoryKey: worktreeOps.repositoryKey,
@@ -111,6 +162,54 @@ const conflict = (message: string) => new FlowError('conflict', message);
 const nodeOf = (def: FlowDefinition, id: string) => def.nodes.find((n) => n.id === id);
 const attemptsOf = (run: FlowRun) => Object.values(run.steps).flatMap((s) => s.attempts);
 const isOpen = (a: Attempt) => a.termination === 'running' || a.termination === 'unconfirmed';
+const pauseAt = (s: StepState, lane?: string) => lane === undefined ? s.pause : s.tasks?.[lane]?.pause;
+
+function isNextPause(pause: Pause | TaskPause | undefined): pause is NextPause {
+  return pause?.kind === 'failure' || pause?.kind === 'review_exhausted' || pause?.kind === 'merge_conflict' || pause?.kind === 'loop_max';
+}
+
+function askOpinion(reason: string): Opinion {
+  return { decision: 'ask', reason, by: '지휘자' };
+}
+
+const NEXT_CHOICES = {
+  retry: '같은 담당으로 다시 시도',
+  proceed: '남은 지적을 두고 진행',
+  extra_rework: '한 번 더 고침',
+  rework_task: '이미 합쳐진 작업 위에서 AI가 다시 함',
+  loop_more: '처음 최대 바퀴만큼 더 돌림',
+  loop_next_model: '구현 담당 목록의 다음 모델로 더 돌림',
+  ask: '사람에게 넘김',
+};
+type NextChoice = keyof typeof NEXT_CHOICES | `tier_up:${string}`;
+
+type Rulings = Record<string, 'fix' | 'keep'>;
+
+function rulingsOf(value: unknown, findings: ReviewFinding[]): Rulings {
+  const ids = findings.map((f) => f.id!);
+  if (!isRecord(value) || Object.keys(value).length !== ids.length
+    || !ids.every((id) => Object.hasOwn(value, id) && (value[id] === 'fix' || value[id] === 'keep'))) {
+    throw bad('모든 지적에 고침·둠을 골라야 함');
+  }
+  return Object.fromEntries(ids.map((id) => [id, value[id] as 'fix' | 'keep']));
+}
+
+function logPersonRuling(r: FlowRun, nodeId: string, taskId: string | undefined, rulings: Rulings, at: number): void {
+  const count = (action: 'fix' | 'keep') => Object.values(rulings).filter((v) => v === action).length;
+  (r.conductor ??= { log: [] }).log.push({
+    at, nodeId, ...(taskId !== undefined && { taskId }), kind: 'findings', decision: `고침 ${count('fix')} · 둠 ${count('keep')}`,
+    reason: '사람이 고름', findingIds: Object.keys(rulings), by: '사람', applied: 'person',
+  });
+}
+
+// A fix past the review limit is the person's choice, so it counts as one more allowed round.
+function queueTaskFix(s: StepState, taskId: string, findings: ReviewFinding[], maxRework: number): void {
+  const rework = (s.taskRework[taskId] ??= { count: 0, extra: 0 });
+  if (rework.count >= maxRework + rework.extra) rework.extra += 1;
+  rework.pendingFix = { findings };
+  delete rework.recheckOf;
+}
+
 const keyOf = (real: string) => (process.platform === 'win32' ? real.toLowerCase() : real);
 function canonicalPath(target: string | undefined | null): string | undefined {
   try {
@@ -185,7 +284,10 @@ export class FlowEngine extends EventEmitter {
   private readonly reservations = new Map<string, Set<string>>();
   private readonly busy = new Set<string>();
   private readonly active = new Map<string, LiveContext>();
+  private readonly sideCalls = new Map<string, CallRegistry>();
   private readonly loops = new Map<string, Promise<void>>();
+  private readonly conductorQueue = new Map<string, Promise<void>>();
+  private readonly tickets = new Map<string, AskTicket>();
   private readonly again = new Set<string>();
   private readonly creating = new Set<string>();
   private stopped = false;
@@ -356,11 +458,7 @@ export class FlowEngine extends EventEmitter {
 
   async cancel(runId: string): Promise<void> {
     this.openRun(runId);
-    const ctx = this.active.get(runId);
-    if (ctx) {
-      this.kill(ctx);
-      this.active.delete(runId);
-    }
+    this.cutRunCalls(runId);
     this.write(runId, (r) => {
       const now = this.deps.now();
       r.status = 'cancelled';
@@ -422,9 +520,19 @@ export class FlowEngine extends EventEmitter {
     const problems: string[] = [];
     for (const run of runs) {
       const recovering = run.finishedAt === undefined && Object.values(run.steps).some((s) => s.pause?.kind === 'recovery');
-      if (!recovering && !attemptsOf(run).some(isOpen)) continue;
       try {
-        await this.inspect(run.id);
+        const marked = (r: FlowRun) => Object.values(r.steps)
+          .flatMap((s) => [s.pause, ...Object.values(s.tasks ?? {}).map((t) => t.pause)])
+          .filter((p): p is Pause | TaskPause => p?.judging === true);
+        if (run.finishedAt === undefined && marked(run).length > 0) {
+          this.write(run.id, (r) => {
+            for (const pause of marked(r)) {
+              delete pause.judging;
+              pause.opinion = askOpinion('허브 재시작으로 지휘자 판단이 끊김');
+            }
+          });
+        }
+        if (recovering || attemptsOf(run).some(isOpen)) await this.inspect(run.id);
       } catch (err) {
         problems.push(`${run.id}: ${messageOf(err)}`);
       }
@@ -448,6 +556,10 @@ export class FlowEngine extends EventEmitter {
       }
     }
     this.active.clear();
+    for (const registry of this.sideCalls.values()) {
+      for (const controller of registry.controllers.values()) controller.abort();
+      for (const work of registry.inflight.values()) waits.push(work.catch(() => {}));
+    }
     // Saved before waiting: if the hub dies during the wait, the files already read as a restart would mark them.
     try {
       for (const run of this.deps.store.markInterrupted()) this.afterWrite(run);
@@ -478,11 +590,78 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private decideNow(runId: string, d: DecisionInput): void {
+  async ask(input: AskInput, signal: AbortSignal): Promise<AskResult> {
+    const refuse = (error: string): AskResult => ({ ok: false, error });
+    const { ticket, helper, brief } = isRecord(input) ? input : ({} as Partial<AskInput>);
+    const id = typeof ticket === 'string' ? ticket : '';
+    const entry = this.tickets.get(id);
+    const run = entry && !this.stopped ? this.deps.store.get(entry.runId) : null;
+    if (!entry || !run) return refuse(ASK_GONE);
+    const implement = nodeOf(run.definition, entry.nodeId)?.implement;
+    const askable = implement?.askable ?? [];
+    const conducted = run.definition.conductor !== undefined;
+    let roles: Assignee[] | undefined;
+    if (helper === 'conductor') {
+      if (!conducted) return refuse('이 흐름에는 지휘자가 없음');
+    } else {
+      roles = askable.find(({ name }) => name === helper)?.roles;
+      const names = [...askable.map(({ name }) => name), ...(conducted ? ['conductor'] : [])];
+      if (!roles) return refuse(`허락 목록에 없는 이름: ${String(helper)} (쓸 수 있는 이름: ${names.join(', ')})`);
+    }
+    if (typeof brief !== 'string' || isBlank(brief)) return refuse('질문이 비어 있음');
+
+    // Checked and counted in one synchronous stretch, so two asks at once cannot both take the last allowed one.
+    const limit = implement?.askLimit ?? DEFAULT_ASK_LIMIT;
+    let spent = false;
+    const counted = this.tryWrite(entry.runId, (r) => {
+      if (this.tickets.get(id) !== entry || !entry.guard.attempt(r, entry.attemptId)
+        || r.steps[entry.nodeId].attempts.find((a) => a.id === entry.attemptId)?.endedAt !== undefined) return false;
+      spent = (r.steps[entry.nodeId].asks?.[entry.askKey] ?? 0) >= limit;
+      return !spent;
+    }, (r) => {
+      const asks = (r.steps[entry.nodeId].asks ??= {});
+      asks[entry.askKey] = (asks[entry.askKey] ?? 0) + 1;
+    });
+    if (!counted) return refuse(spent ? `이 작업에서 물을 수 있는 ${limit}번을 다 씀` : ASK_GONE);
+
+    const cut = new AbortController();
+    let cause: AskCut | undefined;
+    const end = (why: AskCut) => {
+      cause ??= why;
+      cut.abort();
+    };
+    // The end of the asking attempt aborts this through the ticket without naming a cause.
+    cut.signal.addEventListener('abort', () => { cause ??= 'parent'; }, { once: true });
+    const onRequestEnd = () => end('request');
+    if (signal.aborted) onRequestEnd();
+    else signal.addEventListener('abort', onRequestEnd, { once: true });
+    const timeoutMs = this.deps.helperTimeoutMs ?? HELPER_TIMEOUT_MS;
+    const timer = setTimeout(() => end('timeout'), timeoutMs);
+    entry.controllers.add(cut);
+    const how: AskSetup = {
+      live: (r) => this.tickets.get(id) === entry && entry.guard.step(r),
+      timeoutMs,
+      signal: cut.signal,
+      cutText: () => (cause === undefined ? null : ASK_CUT[cause]),
+      droppedText: () => (cause === 'timeout' || cause === 'request' ? ASK_CUT[cause] : ASK_GONE),
+    };
+    try {
+      const reply = roles ? await this.askHelper(entry, roles, brief, how) : await this.askConductor(entry, brief, how);
+      if (reply.ok) return reply;
+      if (!reply.called) this.giveBackAsk(entry);
+      return refuse(reply.error);
+    } finally {
+      clearTimeout(timer);
+      entry.controllers.delete(cut);
+      signal.removeEventListener('abort', onRequestEnd);
+    }
+  }
+
+  private decideNow(runId: string, d: DecisionInput, by?: 'conductor'): void {
     const run = this.getRun(runId);
     if (!isRecord(d) || !isSafeId(d.nodeId) || !Number.isInteger(d.visit)) throw bad('결정 형식이 올바르지 않음');
     if (d.taskId !== undefined) {
-      this.decideTask(runId, run, d);
+      this.decideTask(runId, run, d, by);
       return;
     }
     if (run.finishedAt !== undefined) {
@@ -494,10 +673,14 @@ export class FlowEngine extends EventEmitter {
     const pause = step?.pause;
     if (!step || !node || !pause) throw conflict('이 단계에는 기다리는 결정이 없음');
     if (pause.visit !== d.visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
+    // rule_findings writes its own comment and target in the fix branch below; a client's would read as a rework note.
+    const ruling = d.action === 'rule_findings';
     const record = withoutUndefined({
-      nodeId: d.nodeId, visit: d.visit, action: d.action, artifactVersion: d.artifactVersion, comment: d.comment, reworkTo: d.reworkTo,
+      nodeId: d.nodeId, visit: d.visit, action: d.action, artifactVersion: d.artifactVersion,
+      comment: ruling ? undefined : d.comment, reworkTo: ruling ? undefined : d.reworkTo, by,
     });
     const consume = (r: FlowRun, extra: Partial<FlowRun['decisions'][number]> = {}) => {
+      if (!by) this.logPersonNext(r, d.nodeId, pause, d.action);
       delete r.steps[d.nodeId].pause;
       r.decisions.push({ ...record, ...extra, active: true, at: this.deps.now() });
     };
@@ -540,6 +723,7 @@ export class FlowEngine extends EventEmitter {
           if (pause.taskId !== undefined) {
             if (!s.tasksDone.includes(pause.taskId)) s.tasksDone.push(pause.taskId);
             delete s.taskRework[pause.taskId]?.pendingFix;
+            delete s.taskRework[pause.taskId]?.recheckOf;
             s.status = 'running';
           } else {
             s.status = 'done';
@@ -562,6 +746,7 @@ export class FlowEngine extends EventEmitter {
             const rework = (s.taskRework[taskId] ??= { count: 0, extra: 0 });
             rework.extra += 1;
             rework.pendingFix = { findings: pause.findings };
+            delete rework.recheckOf;
             s.status = 'running';
             r.status = 'running';
           });
@@ -571,12 +756,79 @@ export class FlowEngine extends EventEmitter {
           if (problem) throw bad(problem);
           if (resumeBlocked()) return;
           this.write(runId, (r) => {
+            if (!by) this.logPersonNext(r, d.nodeId, pause, d.action);
             this.reworkInPlace(r, d.nodeId, target!, { ...record, comment, reworkTo: target });
             const s = r.steps[d.nodeId];
             s.reworkExtra += 1;
             s.reworkCount += 1;
           });
         }
+        break;
+      }
+      case 'rule_findings': {
+        if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
+        const rulings = rulingsOf(d.rulings, pause.findings);
+        const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
+        const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, this.deps.now());
+        if (pause.taskId !== undefined) {
+          if (fixes.length > 0 && resumeBlocked()) return;
+          const taskId = pause.taskId;
+          const max = taskReviewOf(node.implement)?.maxRework ?? 2;
+          this.write(runId, (r) => {
+            consume(r, { rulings });
+            const s = r.steps[d.nodeId];
+            if (fixes.length > 0) {
+              queueTaskFix(s, taskId, fixes, max);
+            } else {
+              if (!s.tasksDone.includes(taskId)) s.tasksDone.push(taskId);
+              delete s.reviewRounds?.[taskId];
+              delete s.taskRework[taskId]?.recheckOf;
+            }
+            s.status = 'running';
+            r.status = 'running';
+            logPerson(r);
+          });
+        } else if (fixes.length > 0) {
+          const target = node.review?.reworkTo;
+          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['implement']);
+          if (problem) throw bad(problem);
+          if (resumeBlocked()) return;
+          const exhausted = step.reworkCount >= (node.review?.maxRework ?? 2) + step.reworkExtra;
+          this.write(runId, (r) => {
+            this.reworkInPlace(r, d.nodeId, target!, { ...record, comment: findingsText(fixes), reworkTo: target, rulings });
+            const s = r.steps[d.nodeId];
+            s.reworkCount += 1;
+            if (exhausted) s.reworkExtra += 1;
+            logPerson(r);
+          });
+        } else {
+          this.write(runId, (r) => {
+            consume(r, { rulings });
+            const s = r.steps[d.nodeId];
+            s.status = 'done';
+            s.endedAt = this.deps.now();
+            r.status = 'running';
+            logPerson(r);
+          });
+        }
+        break;
+      }
+      case 'loop_more':
+      case 'loop_next_model': {
+        if (pause.kind !== 'loop_max') throw bad('반복 최대 바퀴 정지가 아님');
+        const next = nextLoopRole(step.loop);
+        const moving = d.action === 'loop_next_model';
+        if (moving && next >= nodeRoles(node).length) throw bad('다음 모델이 없음');
+        if (resumeBlocked()) return;
+        const more = node.implement?.loop?.maxRounds ?? DEFAULT_MAX_ROUNDS;
+        this.write(runId, (r) => {
+          consume(r);
+          const s = r.steps[d.nodeId];
+          s.loop!.budget += more;
+          if (moving) s.loop!.roleIndex = next;
+          s.status = 'running';
+          r.status = 'running';
+        });
         break;
       }
       case 'continue': {
@@ -593,10 +845,9 @@ export class FlowEngine extends EventEmitter {
       }
       case 'release': {
         if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
-        if (!attemptsOf(run).some(isOpen)) throw bad('종료 미확인 AI 호출이 없어 해제할 것이 없음');
         this.write(runId, (r) => {
+          this.abandonCalls(r);
           consume(r);
-          for (const a of attemptsOf(r)) if (isOpen(a)) a.termination = 'abandoned';
           for (const s of Object.values(r.steps)) delete s.currentAttemptIds;
           r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
           r.status = 'aborted';
@@ -617,28 +868,37 @@ export class FlowEngine extends EventEmitter {
     if (d.action !== 'release') throw conflict('이미 끝난 실행');
     if (!run.steps[d.nodeId]) throw bad(`단계가 없음: ${d.nodeId}`);
     if (d.visit !== run.pauseSeq) throw conflict('실행이 바뀌었음(오래된 화면)');
-    if (!attemptsOf(run).some(isOpen)) throw bad('종료 미확인 AI 호출이 없어 해제할 것이 없음');
     this.write(runId, (r) => {
-      for (const a of attemptsOf(r)) if (isOpen(a)) a.termination = 'abandoned';
+      this.abandonCalls(r);
       r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
       r.decisions.push({ nodeId: d.nodeId, visit: d.visit, action: 'release', active: true, at: this.deps.now() });
     });
   }
 
-  private async resolveNow(runId: string, nodeId: string, action: ResolveAction, opts?: ResolveOptions): Promise<void> {
+  private abandonCalls(run: FlowRun): void {
+    const liveSide = this.liveSideIds(run.id);
+    const calls = attemptsOf(run).filter((a) => isOpen(a) && !liveSide.has(a.id));
+    if (calls.length === 0) throw bad('종료 미확인 AI 호출이 없어 해제할 것이 없음');
+    for (const a of calls) a.termination = 'abandoned';
+  }
+
+  private async resolveNow(runId: string, nodeId: string, action: ResolveAction, opts?: ResolveOptions, by?: 'conductor'): Promise<void> {
     if (action !== 'retry' && action !== 'skip' && action !== 'abort' && action !== 'recheck') throw bad('알 수 없는 동작');
     const run = this.getRun(runId);
     const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
     if (!step) throw bad(`단계가 없음: ${nodeId}`);
     if (opts?.taskId !== undefined || opts?.visit !== undefined) {
-      await this.resolveTask(runId, run, nodeId, action, opts);
+      await this.resolveTask(runId, run, nodeId, action, opts, by);
       return;
     }
     const pause = step.pause;
 
     if (action === 'recheck' && pause?.kind !== 'limit_wait') {
       if (run.finishedAt === undefined && !pause) throw conflict('기다리는 정지가 없음');
-      if (pause?.kind !== 'recovery' && !attemptsOf(run).some((a) => isOpen(a) || a.pendingCommit)) throw bad('다시 확인할 것이 없음');
+      const liveSide = this.liveSideIds(runId);
+      if (pause?.kind !== 'recovery' && !attemptsOf(run).some((a) => a.pendingCommit || (isOpen(a) && !liveSide.has(a.id)))) {
+        throw bad('다시 확인할 것이 없음');
+      }
       await this.inspect(runId);
       const checked = this.mustGet(runId);
       if (checked.finishedAt === undefined && checked.current === nodeId
@@ -669,7 +929,7 @@ export class FlowEngine extends EventEmitter {
 
     if (action === 'retry') {
       if (this.blockResume(runId, run, nodeId)) return;
-      this.resumeStep(runId, nodeId);
+      this.resumeStep(runId, nodeId, by ? undefined : pause);
       return;
     }
     const refusal = this.skipRefusal(run, nodeId, pause);
@@ -677,6 +937,7 @@ export class FlowEngine extends EventEmitter {
     if (this.blockPaths(runId, run, nodeId)) return;
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
+      if (!by) this.logPersonNext(r, nodeId, pause, action);
       delete s.pause;
       s.status = 'skipped';
       s.endedAt = this.deps.now();
@@ -685,21 +946,23 @@ export class FlowEngine extends EventEmitter {
     this.wake(runId);
   }
 
-  private decideTask(runId: string, run: FlowRun, d: DecisionInput): void {
+  private decideTask(runId: string, run: FlowRun, d: DecisionInput, by?: 'conductor'): void {
     const taskId = d.taskId!;
     if (!isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
     if (d.action === 'release') throw bad('해제는 실행 전체에서만 할 수 있음');
     if (run.finishedAt !== undefined) throw conflict('이미 끝난 실행');
     const pause = this.taskPauseOf(run, d.nodeId, taskId, d.visit);
-    const record: DecisionRecord = { nodeId: d.nodeId, visit: d.visit, action: d.action, taskId };
+    const record: DecisionRecord = { nodeId: d.nodeId, visit: d.visit, action: d.action, taskId, ...(by && { by }) };
     if (d.action === 'rework_task' && pause.kind === 'merge_conflict') {
       this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
         t.status = 'queued';
         t.conflictRounds += 1;
         t.rework = { files: pause.files };
         delete t.threadRef;
+        delete s.taskThreads?.[taskId];
         delete t.stage;
         s.taskRework[taskId] = { count: 0, extra: 0 };
+        delete s.reviewRounds?.[taskId];
         (s.taskEvents ??= []).push({ at: this.deps.now(), taskId, kind: 'rework', detail: String(t.conflictRounds) });
       });
     } else if (d.action === 'proceed' && pause.kind === 'review_exhausted') {
@@ -707,6 +970,7 @@ export class FlowEngine extends EventEmitter {
         t.status = 'merge_wait';
         delete t.stage;
         delete s.taskRework[taskId]?.pendingFix;
+        delete s.taskRework[taskId]?.recheckOf;
       });
     } else if (d.action === 'extra_rework' && pause.kind === 'review_exhausted') {
       if (d.reworkTo !== undefined && d.reworkTo !== d.nodeId) throw bad('작업별 리뷰의 한 번 더는 이 구현 단계에서만 함');
@@ -714,15 +978,44 @@ export class FlowEngine extends EventEmitter {
         const rework = (s.taskRework[taskId] ??= { count: 0, extra: 0 });
         rework.extra += 1;
         rework.pendingFix = { findings: pause.findings };
+        delete rework.recheckOf;
         t.status = 'queued';
         t.stage = 'review';
+      });
+    } else if (d.action === 'rule_findings') {
+      if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
+      const rulings = rulingsOf(d.rulings, pause.findings);
+      const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
+      if (fixes.length > 0) {
+        const stop = this.permissionStop(run, d.nodeId);
+        if (stop) {
+          this.write(runId, (r) => {
+            const s = r.steps[d.nodeId];
+            stop(s, s.tasks![taskId], r);
+          });
+          return;
+        }
+      }
+      const max = taskReviewOf(nodeOf(run.definition, d.nodeId)?.implement)?.maxRework ?? 2;
+      this.changeTask(runId, d.nodeId, taskId, { ...record, rulings }, (s, t, r) => {
+        if (fixes.length > 0) {
+          queueTaskFix(s, taskId, fixes, max);
+          t.status = 'queued';
+          t.stage = 'review';
+        } else {
+          t.status = 'merge_wait';
+          delete t.stage;
+          delete s.reviewRounds?.[taskId];
+          delete s.taskRework[taskId]?.recheckOf;
+        }
+        logPersonRuling(r, d.nodeId, taskId, rulings, this.deps.now());
       });
     } else {
       throw bad('이 작업 정지에서 할 수 없는 결정');
     }
   }
 
-  private async resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, opts: ResolveOptions): Promise<void> {
+  private async resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, opts: ResolveOptions, by?: 'conductor'): Promise<void> {
     const { taskId } = opts;
     if (taskId === undefined) throw bad('visit은 taskId와 함께만 보냄');
     if (!isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
@@ -735,31 +1028,44 @@ export class FlowEngine extends EventEmitter {
     }
     if (action === 'recheck') {
       if (pause.kind === 'failure') {
-        if (!taskRetryBlock(run.steps[nodeId], taskId)) throw bad('다시 확인할 것이 없음');
+        if (!taskRetryBlock(run.steps[nodeId], taskId, this.liveSideIds(runId))) throw bad('다시 확인할 것이 없음');
         await this.inspect(runId, { nodeId, taskId });
         return;
       }
       if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
-      this.changeTask(runId, nodeId, taskId, null, (_s, t) => { t.status = 'queued'; });
+      // The policy may have changed while the task waited. The stop goes through changeTask so that a step that waited
+      // only on limits runs again and settles on the status its tasks now give.
+      const stop = this.permissionStop(run, nodeId);
+      this.changeTask(runId, nodeId, taskId, null, stop ?? ((_s, t) => { t.status = 'queued'; }));
       return;
     }
     if (pause.kind !== 'failure') throw bad('실패 정지에서만 다시 시도할 수 있음');
-    const blocked = taskRetryBlock(run.steps[nodeId], taskId);
+    const blocked = taskRetryBlock(run.steps[nodeId], taskId, this.liveSideIds(runId));
     if (blocked) throw conflict(blocked);
-    const problems = this.problemsFrom(run, nodeId);
-    if (problems.length > 0) {
+    const stop = this.permissionStop(run, nodeId);
+    if (stop) {
+      // The task was failed already, so the step's waiting status does not change.
       this.write(runId, (r) => {
-        const t = r.steps[nodeId].tasks![taskId];
-        r.pauseSeq += 1;
-        t.status = 'failed';
-        t.pause = { kind: 'failure', error: problems.join('\n'), permission: true, visit: r.pauseSeq };
+        const s = r.steps[nodeId];
+        stop(s, s.tasks![taskId], r);
       });
       return;
     }
-    this.changeTask(runId, nodeId, taskId, null, (_s, t) => {
+    this.changeTask(runId, nodeId, taskId, null, (_s, t, r) => {
+      if (!by) this.logPersonNext(r, nodeId, pause, action, taskId);
       t.failures = 0;
       t.status = mergeLeft(t) ? 'merge_wait' : 'queued';
     });
+  }
+
+  private permissionStop(run: FlowRun, nodeId: string): TaskChange | null {
+    const problems = this.problemsFrom(run, nodeId);
+    if (problems.length === 0) return null;
+    return (_s, t, r) => {
+      r.pauseSeq += 1;
+      t.status = 'failed';
+      t.pause = { kind: 'failure', error: problems.join('\n'), permission: true, visit: r.pauseSeq };
+    };
   }
 
   private taskPauseOf(run: FlowRun, nodeId: string, taskId: string, visit: unknown): TaskPause {
@@ -771,15 +1077,14 @@ export class FlowEngine extends EventEmitter {
   }
 
   // A task decision leaves a running step running; a step that had nothing left to run (awaiting, limit_wait) runs again.
-  private changeTask(
-    runId: string, nodeId: string, taskId: string, decision: DecisionRecord | null, change: (s: StepState, t: TaskState) => void,
-  ): void {
+  private changeTask(runId: string, nodeId: string, taskId: string, decision: DecisionRecord | null, change: TaskChange): void {
     let resumed = false;
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
       const t = s.tasks![taskId];
+      if (decision && !decision.by) this.logPersonNext(r, nodeId, t.pause, decision.action, taskId);
       delete t.pause;
-      change(s, t);
+      change(s, t, r);
       if (decision) r.decisions.push({ ...decision, active: true, at: this.deps.now() });
       if (r.current === nodeId && (s.status === 'awaiting' || s.status === 'limit_wait') && (s.pause === undefined || s.pause.kind === 'limit_wait')) {
         delete s.pause;
@@ -794,11 +1099,7 @@ export class FlowEngine extends EventEmitter {
 
   // Ends the whole run: the live context dies first so no task call outlives the abort or writes after it.
   private abortRun(runId: string, decision: DecisionRecord): void {
-    const ctx = this.active.get(runId);
-    if (ctx) {
-      this.kill(ctx);
-      this.active.delete(runId);
-    }
+    this.cutRunCalls(runId);
     this.write(runId, (r) => {
       const s = r.steps[decision.nodeId];
       const now = this.deps.now();
@@ -813,9 +1114,19 @@ export class FlowEngine extends EventEmitter {
     });
   }
 
-  private resumeStep(runId: string, nodeId: string): void {
+  private cutRunCalls(runId: string): void {
+    const ctx = this.active.get(runId);
+    if (ctx) {
+      this.kill(ctx);
+      this.active.delete(runId);
+    }
+    for (const controller of this.sideCalls.get(runId)?.controllers.values() ?? []) controller.abort();
+  }
+
+  private resumeStep(runId: string, nodeId: string, personRetry?: Pause): void {
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
+      if (personRetry) this.logPersonNext(r, nodeId, personRetry, 'retry');
       delete s.pause;
       delete s.endedAt;
       s.status = 'running';
@@ -842,8 +1153,9 @@ export class FlowEngine extends EventEmitter {
 
   // A task's calls (lane set) hold back only that task: see taskRetryBlock.
   private retryBlock(run: FlowRun, nodeId: string): string | null {
+    const liveSide = this.liveSideIds(run.id);
     const open = Object.values(run.steps).flatMap((s) => s.attempts
-      .filter((a) => a.lane === undefined && (isOpen(a) || a.termination === 'abandoned')).map((a) => `${s.nodeId} 호출 ${a.no}`));
+      .filter((a) => a.lane === undefined && !liveSide.has(a.id) && (isOpen(a) || a.termination === 'abandoned')).map((a) => `${s.nodeId} 호출 ${a.no}`));
     const reason = run.steps[nodeId]?.retryBlockedReason;
     if (open.length > 0) return `이전 AI 호출의 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
     return reason ?? null;
@@ -895,6 +1207,14 @@ export class FlowEngine extends EventEmitter {
       if (id !== target && nodeOf(r.definition, id)?.kind === 'implement') {
         s.tasksDone = [];
         delete s.tasks;
+        delete s.taskTiers;
+        delete s.briefNotes;
+        delete s.helperNotes;
+        delete s.asks;
+        delete s.reviewRounds;
+        delete s.taskThreads;
+        delete s.loop;
+        for (const rework of Object.values(s.taskRework)) delete rework.recheckOf;
       }
     }
     for (const a of r.artifacts) if (a.kind !== 'prior' && range.has(a.nodeId)) a.active = false;
@@ -1057,11 +1377,219 @@ export class FlowEngine extends EventEmitter {
     const paused = guard ? this.tryWrite(runId, guard, mutate) : this.write(runId, mutate);
     const ctx = this.active.get(runId);
     if (paused && ctx) this.kill(ctx);
+    if (paused) this.afterPause(runId, nodeId);
+  }
+
+  private afterPause(runId: string, nodeId: string, taskId?: string): void {
+    this.judgePause(runId, nodeId, taskId).catch((err) => {
+      logger.warn(`flow conductor judgment of ${runId}/${nodeId} failed: ${messageOf(err)}`);
+    });
+  }
+
+  private nextTaskId(run: FlowRun, nodeId: string, pause: NextPause, lane?: string): string | undefined {
+    if (lane !== undefined) return lane;
+    if (pause.kind === 'review_exhausted' && 'taskId' in pause) return pause.taskId;
+    const node = nodeOf(run.definition, nodeId);
+    if (pause.kind === 'failure' && node?.kind === 'implement' && node.implement?.mode !== 'parallel' && node.implement?.mode !== 'loop') {
+      return planTasksOf(run, nodeId).find((task) => !run.steps[nodeId].tasksDone.includes(task.id))?.id;
+    }
+    return undefined;
+  }
+
+  private logPersonNext(run: FlowRun, nodeId: string, pause: Pause | TaskPause | undefined, action: string, lane?: string): void {
+    if (!run.definition.conductor || !isNextPause(pause)) return;
+    const taskId = this.nextTaskId(run, nodeId, pause, lane);
+    (run.conductor ??= { log: [] }).log.push({
+      nodeId, ...(taskId !== undefined && { taskId }), kind: pause.kind, decision: action,
+      reason: '사람이 고름', by: '사람', applied: 'person', at: this.deps.now(),
+    });
+  }
+
+  private higherTierChoices(run: FlowRun, nodeId: string, taskId: string | undefined, lane?: string): NextChoice[] {
+    if (taskId === undefined) return [];
+    const step = run.steps[nodeId];
+    const setup = nodeOf(run.definition, nodeId)?.implement?.tiers;
+    const tier = step.taskTiers?.[taskId]?.tier;
+    const task = lane === undefined ? undefined : step.tasks?.[lane];
+    if (!setup || tier === undefined || (task && (task.stage === 'review' || mergeLeft(task)))
+      || implementationAttempts(step, taskId).some((a) => a.outcome === 'completed')) return [];
+    const choices: NextChoice[] = [];
+    for (let up = higherTier(setup, tier); up !== null; up = higherTier(setup, up)) choices.push(`tier_up:${up}`);
+    return choices;
+  }
+
+  private nextChoices(run: FlowRun, nodeId: string, pause: NextPause, taskId: string | undefined, lane?: string): NextChoice[] {
+    switch (pause.kind) {
+      case 'failure': return ['retry', ...this.higherTierChoices(run, nodeId, taskId, lane), 'ask'];
+      case 'review_exhausted': return ['proceed', 'extra_rework', 'ask'];
+      case 'merge_conflict': return ['rework_task', 'ask'];
+      case 'loop_max': {
+        const node = nodeOf(run.definition, nodeId);
+        const another = node !== undefined && nextLoopRole(run.steps[nodeId].loop) < nodeRoles(node).length;
+        return ['loop_more', ...(another ? ['loop_next_model' as const] : []), 'ask'];
+      }
+    }
+  }
+
+  private async judgePause(runId: string, nodeId: string, lane?: string): Promise<void> {
+    const run = this.mustGet(runId);
+    const setup = run.definition.conductor;
+    const pause = pauseAt(run.steps[nodeId], lane);
+    if (!setup || this.stopped || run.finishedAt !== undefined || !isNextPause(pause)) return;
+    const step = run.steps[nodeId];
+    if (pause.kind === 'failure' && (pause.permission || (lane === undefined
+      ? this.retryBlock(run, nodeId) : taskRetryBlock(step, lane, this.liveSideIds(runId))))) return;
+
+    const taskId = this.nextTaskId(run, nodeId, pause, lane);
+    const spot: NextSpot = { nodeId, ...(taskId !== undefined && { taskId }), kind: pause.kind };
+    const sameVisit = (s: StepState) => {
+      const current = pauseAt(s, lane);
+      return current?.visit === pause.visit ? current : undefined;
+    };
+    const showOpinion = (s: StepState, opinion: Opinion) => {
+      const current = sameVisit(s);
+      if (!current) return;
+      delete current.judging;
+      current.opinion = opinion;
+    };
+    let failure: Opinion | undefined;
+    try {
+      if (streakCount(run, spot) >= STREAK_MAX) {
+        this.tryWrite(runId, (r) => !!sameVisit(r.steps[nodeId]), (r) => {
+          showOpinion(r.steps[nodeId], askOpinion('같은 자리에서 3번 결정해 사람에게 넘김'));
+        });
+        return;
+      }
+      if (!this.tryWrite(runId, (r) => !!sameVisit(r.steps[nodeId]), (r) => {
+        sameVisit(r.steps[nodeId])!.judging = true;
+      })) return;
+
+      const choices = this.nextChoices(run, nodeId, pause, taskId, lane);
+      const detail = pause.kind === 'failure' ? pause.error
+        : pause.kind === 'review_exhausted' ? findingsText(pause.findings)
+          : pause.kind === 'loop_max' ? [`${pause.rounds}바퀴를 돌았음`, '남은 것:', ...pause.remaining.map((r) => `- ${r}`)].join('\n')
+            : pause.files.join('\n');
+      const question = [
+        '# 물음: 다음 수',
+        `일시정지 종류: ${pause.kind}`,
+        ...(taskId === undefined ? [] : [`작업: ${taskId}`]),
+        detail,
+        ...choices.map((choice) => `- ${choice}: ${choice in NEXT_CHOICES ? NEXT_CHOICES[choice as keyof typeof NEXT_CHOICES] : '그 등급 담당으로 다시'}`),
+      ].join('\n');
+      const answer = await this.consult(runId, nodeId, {
+        kind: pause.kind, question, schema: CONDUCTOR_SCHEMAS.next, lane, taskId, guard: (r) => r.finishedAt === undefined,
+      });
+      if (this.stopped || (!answer.ok && !answer.called && this.mustGet(runId).finishedAt !== undefined)) return;
+      const read = answer.ok ? parseNext(answer.value, choices) : null;
+      const opinion = read && answer.ok ? { ...read, by: answer.by } : askOpinion(answer.ok ? '지휘자 응답 형식 오류' : answer.reason);
+      const choice = choices.find((option) => option === opinion.decision);
+      const entry = { ...spot, ...opinion };
+      const tryAcquire = () => this.stopped || this.busy.has(runId) ? undefined : this.acquire(runId);
+      let release = tryAcquire();
+      if (!release) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (this.stopped) return;
+        release = tryAcquire();
+      }
+      if (!release) {
+        this.logConductor(runId, { ...entry, applied: 'opinion' }, (s) => showOpinion(s, opinion));
+        return;
+      }
+      try {
+        const current = this.mustGet(runId);
+        if (current.finishedAt !== undefined || !sameVisit(current.steps[nodeId])) {
+          this.logConductor(runId, { ...entry, applied: 'opinion' });
+        } else if (setup.autoProceed === false || choice === undefined || choice === 'ask') {
+          this.logConductor(runId, { ...entry, applied: 'opinion' }, (s) => showOpinion(s, opinion));
+        } else {
+          this.write(runId, (r) => showOpinion(r.steps[nodeId], opinion));
+          const reason = await this.applyNext(current, spot, lane, pause.visit, choice);
+          this.logConductor(runId, reason === null
+            ? { ...entry, applied: 'auto' }
+            : { ...entry, reason, applied: 'failed' });
+        }
+      } finally {
+        release();
+      }
+    } catch (err) {
+      failure = askOpinion(`지휘자 판단 중 오류: ${messageOf(err)}`);
+      throw err;
+    } finally {
+      if (failure) {
+        const opinion = failure;
+        this.logConductor(runId, { ...spot, ...opinion, applied: 'failed' }, (s) => showOpinion(s, opinion));
+      }
+    }
+  }
+
+  private async applyNext(run: FlowRun, spot: NextSpot, lane: string | undefined, visit: number, decision: Exclude<NextChoice, 'ask'>): Promise<string | null> {
+    const { nodeId, taskId } = spot;
+    const tier = decision.startsWith('tier_up:') ? decision.slice('tier_up:'.length) : undefined;
+    const retry = tier !== undefined || decision === 'retry';
+    const previousTier = taskId === undefined ? undefined : run.steps[nodeId].taskTiers?.[taskId];
+    let changedTier = false;
+    let applied = false;
+    try {
+      if (tier !== undefined && taskId !== undefined) {
+        this.write(run.id, (r) => {
+          (r.steps[nodeId].taskTiers ??= {})[taskId] = { tier, by: 'conductor' };
+        });
+        changedTier = true;
+      }
+      let resolving: Promise<void> | undefined;
+      if (retry) {
+        resolving = lane === undefined
+          ? this.resolveNow(run.id, nodeId, 'retry', undefined, 'conductor')
+          : this.resolveTask(run.id, this.mustGet(run.id), nodeId, 'retry', { taskId: lane, visit }, 'conductor');
+      } else if (decision === 'proceed' || decision === 'extra_rework' || decision === 'rework_task' || decision === 'loop_more' || decision === 'loop_next_model') {
+        this.decideNow(run.id, { nodeId, visit, action: decision, ...(lane !== undefined && { taskId: lane }) }, 'conductor');
+      }
+
+      // Retry writes synchronously. Capture its state before the scheduler can start the resumed work.
+      const updated = this.mustGet(run.id);
+      await resolving;
+      const step = updated.steps[nodeId];
+      if (lane !== undefined) {
+        const task = step.tasks?.[lane];
+        applied = !task?.pause && (task?.status === 'queued' || task?.status === 'merge_wait');
+      } else if (retry || taskId !== undefined || decision === 'loop_more' || decision === 'loop_next_model') {
+        applied = step.status === 'running' && !step.pause;
+      } else if (decision === 'proceed') {
+        applied = step.status === 'done';
+      } else if (decision === 'extra_rework') {
+        const target = nodeOf(run.definition, nodeId)?.review?.reworkTo;
+        applied = target !== undefined && updated.current === target && !step.pause && !updated.steps[target]?.pause;
+      }
+      return applied ? null : pauseAt(step, lane)?.kind ?? '결정 적용 뒤 예상한 상태가 아님';
+    } catch (err) {
+      if (!(err instanceof FlowError)) throw err;
+      return err.message;
+    } finally {
+      if (!applied && changedTier && taskId !== undefined) {
+        this.write(run.id, (r) => {
+          const tiers = r.steps[nodeId].taskTiers!;
+          if (previousTier) tiers[taskId] = previousTier;
+          else delete tiers[taskId];
+        });
+      }
+    }
+  }
+
+  private liveSideIds(runId: string): Set<string> {
+    const ids = new Set(this.sideCalls.get(runId)?.controllers.keys());
+    const ctx = this.active.get(runId);
+    if (ctx) {
+      for (const a of attemptsOf(this.mustGet(runId))) {
+        if (a.side && ctx.controllers.has(a.id)) ids.add(a.id);
+      }
+    }
+    return ids;
   }
 
   private kill(ctx: LiveContext): void {
     ctx.dead = true;
     for (const controller of ctx.controllers.values()) controller.abort();
+    ctx.stopper.abort();
     this.signal(ctx);
   }
 
@@ -1094,14 +1622,26 @@ export class FlowEngine extends EventEmitter {
     const liveStep = (r: FlowRun) => !this.stopped && !ctx.dead && !ctx.aborting && r.finishedAt === undefined && r.status === 'running'
       && r.current === nodeId && r.steps[nodeId]?.status === 'running';
     const liveAttempt = (r: FlowRun, attemptId: string) => liveStep(r) && (r.steps[nodeId].currentAttemptIds ?? []).includes(attemptId);
+    const stopper = new AbortController();
+    let commands = 0;
     const ctx: LiveContext = {
       runId, node, fresh, repoPath, docDir, dead: false, aborting: false, controllers: new Map(), inflight: new Map(), changed: newSignal(),
+      stopper, signal: stopper.signal,
       worktree: run.worktree!,
       baseCommit: run.baseCommit!,
       wt: this.wt,
       now: () => this.deps.now(),
       run: () => this.mustGet(runId),
-      callAgent: (call) => this.callAgent(ctx, call, liveStep, liveAttempt),
+      callAgent: (call) => this.startCall(runId, nodeId, call, { step: liveStep, attempt: liveAttempt }, ctx, docDir),
+      consult: (kind, question, schema, lane) => this.consult(runId, nodeId, { kind, question, schema, lane, guard: liveStep, registry: ctx }),
+      pausedTask: (taskId) => this.afterPause(runId, nodeId, taskId),
+      liveSideIds: () => this.liveSideIds(runId),
+      logConductor: (entry, progress) => {
+        const current = this.deps.store.get(runId);
+        if (!current || !liveStep(current)) return false;
+        this.logConductor(runId, { ...entry, nodeId }, progress);
+        return true;
+      },
       settle: (attemptId, patch) => !!this.tryWrite(runId, (r) => liveAttempt(r, attemptId), (r) => {
         const a = r.steps[nodeId].attempts.find((x) => x.id === attemptId);
         if (!a) return;
@@ -1110,7 +1650,11 @@ export class FlowEngine extends EventEmitter {
         if (patch.commits) {
           a.checkpoint.commits.push(...patch.commits);
           delete a.pendingCommit;
-          if (a.taskId && a.checkpoint.headBefore === undefined) delete r.steps[nodeId].taskRework[a.taskId]?.pendingFix;
+          const rework = a.taskId && a.checkpoint.headBefore === undefined ? r.steps[nodeId].taskRework[a.taskId] : undefined;
+          if (rework?.pendingFix) {
+            rework.recheckOf = rework.pendingFix.findings;
+            delete rework.pendingFix;
+          }
         }
       }),
       progress: (mutate, attemptId) => !!this.tryWrite(
@@ -1134,6 +1678,15 @@ export class FlowEngine extends EventEmitter {
         if (!real) throw new Error(`산출물을 문서 폴더 안에서 찾을 수 없음: ${record.id}`);
         return fs.readFileSync(real, 'utf8');
       },
+      runFile: (name) => path.join(this.deps.runDir, runId, name),
+      command: (id) => this.deps.policy().command(id),
+      runCommand: (cmd, vars) => {
+        // Not an attempt id, so inspect() and the open-attempt checks never read it as a live call.
+        const key = `command:${nodeId}:${++commands}`;
+        const work = runAllowedCommand(cmd, { cwd: ctx.worktree, vars, signal: stopper.signal });
+        ctx.inflight.set(key, work);
+        return work.finally(() => ctx.inflight.delete(key));
+      },
       waitChange: () => ctx.changed.promise,
       alive: () => {
         const current = this.deps.store.get(runId);
@@ -1142,51 +1695,259 @@ export class FlowEngine extends EventEmitter {
       abortAll: () => {
         ctx.aborting = true;
         for (const controller of ctx.controllers.values()) controller.abort();
+        stopper.abort();
       },
-      checkLimit: async (ai, model, kind) => {
-        const check = checkLimit(await this.readLimit(ai, model), kind, this.deps.now());
-        return check.ok ? null : { kind: 'limit_wait', ai, reason: check.reason, threshold: check.threshold, resetsAt: check.resetsAt };
+      checkLimit: async (roles, kind) => {
+        if (roles.length === 0) return null;
+        const pick = await this.pickRole(roles, kind);
+        return pick.ok ? null : pick.pause;
       },
     };
     return ctx;
   }
 
-  private async callAgent(
-    ctx: LiveContext,
+  private consult(runId: string, nodeId: string, req: {
+    kind: ConductorKind; question: string; schema?: object; lane?: string; taskId?: string; guard: (r: FlowRun) => boolean; registry?: CallRegistry;
+    timeoutMs?: number; signal?: AbortSignal; parent?: string; onLaunch?: () => void;
+  }): Promise<ConsultAnswer> {
+    const live = (r: FlowRun) => !this.stopped && !req.signal?.aborted && req.guard(r);
+    const stale = (called: boolean): ConsultResult => ({ ok: false, reason: '실행이나 부른 호출이 끝남', called });
+    const call = (this.conductorQueue.get(runId) ?? Promise.resolve()).then(async (): Promise<ConsultAnswer> => {
+      const run = this.deps.store.get(runId);
+      if (!run || !live(run)) return stale(false);
+      const setup = run.definition.conductor;
+      if (!setup) return { ok: false, reason: '지휘자 없음', called: false };
+      const ref = run.conductor?.threadRef;
+      // Judging a pause can outlive the step context, and the conductor queue serializes this registry's use.
+      const registry = req.registry ?? { controllers: new Map(), inflight: new Map() };
+      if (!req.registry) this.sideCalls.set(runId, registry);
+      const c = await this.startCall(runId, nodeId, {
+        roles: setup.roles, limitKind: 'review', role: 'conductor', writes: false, keepThread: true, side: { parent: req.parent },
+        brief: ({ resumed }) => conductorBrief(this.mustGet(runId), req.kind, req.question, { fresh: !resumed }),
+        threadRef: ref?.model !== undefined && ref.effort !== undefined ? ref : undefined,
+        lane: req.lane, taskId: req.taskId, outputSchema: req.schema, timeoutMs: req.timeoutMs, signal: req.signal, onLaunch: req.onLaunch,
+      }, { step: live, attempt: live }, registry).finally(() => {
+        if (!req.registry) this.sideCalls.delete(runId);
+      });
+      if (c.type === 'stale') return stale(c.attemptId !== undefined);
+      if (c.type === 'pause') {
+        const reason = c.pause.kind === 'failure' ? c.pause.error : c.pause.kind === 'limit_wait' ? c.pause.reason : '지휘자 호출 실패';
+        return { ok: false, reason, called: false, refused: c.pause.kind === 'limit_wait' ? 'limit' : 'permission' };
+      }
+      const { result, used } = c;
+      const current = this.deps.store.get(runId);
+      if (!current || !live(current)) return stale(true);
+      const bad = notCompleted(c);
+      if (bad?.type === 'fail') return { ok: false, reason: bad.error, called: true };
+      const text = result.text ?? '';
+      const value = result.structured ?? jsonFromText(text);
+      if (!validConductorAnswer(req.kind, value, text, req.schema)) return { ok: false, reason: '지휘자 응답 형식 오류', called: true };
+      return { ok: true, value, text, by: roleLabel(used) };
+    });
+    const clear = () => {
+      if (this.conductorQueue.get(runId) === tail) this.conductorQueue.delete(runId);
+    };
+    const tail = call.then(clear, clear);
+    this.conductorQueue.set(runId, tail);
+    return call;
+  }
+
+  private async askHelper(entry: AskTicket, roles: Assignee[], question: string, how: AskSetup): Promise<AskReply> {
+    let launched = false;
+    const calling = this.startCall(entry.runId, entry.nodeId, {
+      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, `# 질문\n${question}`]), writes: false,
+      taskId: entry.taskId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
+      timeoutMs: how.timeoutMs, signal: how.signal, onLaunch: () => { launched = true; },
+    }, { step: how.live, attempt: how.live }, entry.registry);
+    // The limit lookup and a launched call's own end can outlast the deadline; the reply does not wait for them.
+    const c = await Promise.race([calling, cutOf(how.signal)]);
+    if (c === null) {
+      calling.catch((err) => logger.warn(`flow helper call of ${entry.runId} failed after its ask was cut: ${messageOf(err)}`));
+      return launched ? { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true } : { ok: false, error: how.droppedText(), called: false };
+    }
+    if (c.type === 'pause') {
+      const error = c.pause.kind === 'limit_wait' ? `모든 모델이 한도에 막힘: ${c.pause.reason}`
+        : `권한 문제로 부를 수 없음: ${c.pause.kind === 'failure' ? c.pause.error : c.pause.kind}`;
+      return { ok: false, error, called: false };
+    }
+    if (c.type === 'stale') {
+      return c.attemptId === undefined ? { ok: false, error: how.droppedText(), called: false } : { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true };
+    }
+    const { result } = c;
+    if (result.status === 'completed' && result.text && !isBlank(result.text)) return { ok: true, answer: result.text };
+    const why = result.status === 'completed' ? 'AI 답이 비어 있음' : CALL_FAILURE[result.status];
+    const error = how.cutText() ?? (result.status === 'timedOut' ? ASK_CUT.timeout : `도움 호출 실패: ${result.error ?? why}`);
+    return { ok: false, error, called: true };
+  }
+
+  private async askConductor(entry: AskTicket, question: string, how: AskSetup): Promise<AskReply> {
+    // A cut before the launch answers at once; the consult then finds the signal aborted and calls nothing.
+    let launched = false;
+    const answering = this.consult(entry.runId, entry.nodeId, {
+      kind: 'ask', question: ['# 물음: 구현 AI의 질문', ...(entry.taskId === undefined ? [] : [`작업: ${entry.taskId}`]), question].join('\n'),
+      lane: entry.lane, taskId: entry.taskId, registry: entry.registry, timeoutMs: how.timeoutMs, signal: how.signal, parent: entry.attemptId,
+      guard: how.live, onLaunch: () => { launched = true; },
+    });
+    const answer = await Promise.race([answering, cutOf(how.signal)]);
+    if (answer === null) answering.catch((err) => logger.warn(`flow conductor ask of ${entry.runId} failed after it was cut: ${messageOf(err)}`));
+    if (answer === null && !launched) return { ok: false, error: how.droppedText(), called: false };
+    let reply: AskReply;
+    if (answer === null) reply = { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true };
+    else if (answer.ok) reply = { ok: true, answer: answer.text };
+    else if ('refused' in answer) {
+      const error = answer.refused === 'limit' ? `모든 모델이 한도에 막힘: ${answer.reason}` : `권한 문제로 부를 수 없음: ${answer.reason}`;
+      reply = { ok: false, error, called: false };
+    } else if (!answer.called) return { ok: false, error: how.droppedText(), called: false };
+    else reply = { ok: false, error: how.cutText() ?? `지휘자 답을 받지 못함: ${answer.reason}`, called: true };
+    this.logConductor(entry.runId, {
+      nodeId: entry.nodeId, ...(entry.taskId !== undefined && { taskId: entry.taskId }), kind: 'ask', decision: '답함',
+      reason: reply.ok ? firstLine(question.trim()) : reply.error, by: answer?.ok ? answer.by : '지휘자', applied: reply.ok ? 'auto' : 'failed',
+    });
+    return reply;
+  }
+
+  private giveBackAsk(entry: AskTicket): void {
+    this.write(entry.runId, (r) => {
+      const s = r.steps[entry.nodeId];
+      const count = s.asks?.[entry.askKey];
+      if (count === undefined) return;
+      if (count > 1) s.asks![entry.askKey] = count - 1;
+      else delete s.asks![entry.askKey];
+      if (Object.keys(s.asks!).length === 0) delete s.asks;
+    });
+  }
+
+  private openTicket(run: FlowRun, nodeId: string, call: AgentCall, attemptId: string, cwd: string, guard: CallGuard, registry: CallRegistry):
+    { id: string; section: string } | null {
+    const implement = nodeOf(run.definition, nodeId)?.implement;
+    const askable = implement?.askable ?? [];
+    const conducted = run.definition.conductor !== undefined;
+    if (askable.length === 0 && !conducted) return null;
+    const id = randomBytes(24).toString('hex');
+    const askKey = implement?.mode === 'loop' && call.round !== undefined ? `loop-${call.round}` : call.taskId ?? 'fix';
+    this.tickets.set(id, { runId: run.id, nodeId, lane: call.lane, taskId: call.taskId, attemptId, askKey, cwd, controllers: new Set(), guard, registry });
+    const command = (this.deps.askCommand ?? ['claude-alarm']).map((part) => `"${part}"`).join(' ');
+    const args = `flow ask --ticket ${id} --helper <이름> --brief <질문 파일>`;
+    const section = [
+      '# 다른 모델에게 묻기',
+      '작업 중 다른 모델의 의견이 필요하면 질문을 UTF-8 파일로 써서 아래 명령으로 묻는다. 답은 명령 출력으로 온다. 몇 분 걸릴 수 있으니 명령 실행 시간 제한을 600000ms로 둔다.',
+      // PowerShell reads a line that starts with a quote as an expression, so its line needs the call operator.
+      `PowerShell: & ${command} ${args}`,
+      `bash·cmd: ${command} ${args}`,
+      '쓸 수 있는 이름:',
+      ...askable.map(({ name, about, roles }) => `- ${name}: ${about} (${roleLabel(roles[0])})`),
+      ...(conducted ? ['- conductor: 이 실행의 지휘자'] : []),
+      `이 작업에서 최대 ${implement?.askLimit ?? DEFAULT_ASK_LIMIT}번 물을 수 있다.`,
+    ].join('\n');
+    return { id, section };
+  }
+
+  // Waits for the cut asks to record their end: the failure of the asking call must not find them still open and hold back its retry.
+  private async closeTicket(id: string): Promise<void> {
+    const entry = this.tickets.get(id);
+    if (!entry) return;
+    this.tickets.delete(id);
+    for (const controller of entry.controllers) controller.abort();
+    const step = this.deps.store.get(entry.runId)?.steps[entry.nodeId];
+    const children = (step?.attempts ?? [])
+      .filter((a) => a.parent === entry.attemptId && a.termination === 'running')
+      .flatMap((a) => {
+        const work = entry.registry.inflight.get(a.id);
+        return work ? [work.catch(() => {})] : [];
+      });
+    if (children.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all(children), new Promise<void>((resolve) => { timer = setTimeout(resolve, ASK_DRAIN_MS); })]);
+    clearTimeout(timer);
+  }
+
+  private logConductor(runId: string, entry: Omit<ConductorEntry, 'at'>, progress?: (step: StepState) => void): void {
+    this.write(runId, (r) => {
+      (r.conductor ??= { log: [] }).log.push({ ...entry, at: this.deps.now() });
+      progress?.(r.steps[entry.nodeId]);
+    });
+  }
+
+  private async pickRole(roles: Assignee[], kind: StepKind): Promise<RolePick> {
+    const blocked: Array<{ role: Assignee; check: Extract<LimitCheck, { ok: false }> }> = [];
+    for (const [index, role] of roles.entries()) {
+      const before = await this.readLimit(role.ai, role.model!);
+      const check = checkLimit(before, kind, this.deps.now());
+      if (check.ok) {
+        const fellBack = blocked.map(({ role: r, check: c }) => ({ ai: r.ai, model: r.model!, effort: r.effort!, reason: c.reason }));
+        return { ok: true, used: role, index, before, fellBack };
+      }
+      blocked.push({ role, check });
+    }
+    const resets = blocked.flatMap(({ check }) => (check.resetsAt === null ? [] : [check.resetsAt]));
+    return {
+      ok: false,
+      pause: {
+        kind: 'limit_wait', ai: roles[0].ai, threshold: blocked[0].check.threshold,
+        reason: blocked.map(({ role, check }) => `${roleLabel(role)}: ${check.reason}`).join(' / '),
+        resetsAt: resets.length > 0 ? Math.min(...resets) : null,
+      },
+    };
+  }
+
+  private async startCall(
+    runId: string,
+    nodeId: string,
     call: AgentCall,
-    liveStep: (r: FlowRun) => boolean,
-    liveAttempt: (r: FlowRun, attemptId: string) => boolean,
+    guard: CallGuard,
+    registry: CallRegistry,
+    docDir?: string,
   ): Promise<CallResult> {
-    if (ctx.dead || ctx.aborting || this.stopped) return STALE;
-    const before = await this.readLimit(call.ai, call.model);
-    const run = this.mustGet(ctx.runId);
-    if (!liveStep(run)) return STALE;
+    const live = (r: FlowRun | null): r is FlowRun => !this.stopped && !!r && guard.step(r);
+    if (!live(this.deps.store.get(runId)) || call.signal?.aborted) return STALE;
+    const pick = call.roles.length > 0 ? await this.pickRole(call.roles, call.limitKind) : null;
+    const run = this.deps.store.get(runId);
+    if (!live(run)) return STALE;
     const policy = this.deps.policy();
-    const problems = [...this.runPaths(run, policy).problems,
-      ...this.callProblems(`노드 "${ctx.node.id}"`, call, call.writes, policy)];
-    if (problems.length) return { type: 'pause', pause: this.permissionPause(problems) };
-    const check = checkLimit(before, call.limitKind, this.deps.now());
-    if (!check.ok) return { type: 'pause', pause: { kind: 'limit_wait', ai: call.ai, reason: check.reason, threshold: check.threshold, resetsAt: check.resetsAt } };
+    const label = `노드 "${nodeId}"`;
+    const paths = this.runPaths(run, policy);
+    const problems = [...paths.problems,
+      ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy)))];
+    if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
+    if (!pick.ok) return { type: 'pause', pause: pick.pause };
+    const { used, index, before, fellBack } = pick;
+    const startedBy = (r: ThreadRef) => r.ai === used.ai && (r.model === undefined || (r.model === used.model && r.effort === used.effort));
+    const ref = [...(call.threads ?? []), ...(call.threadRef ? [call.threadRef] : [])].find(startedBy);
+    const resumed = ref !== undefined;
+    let brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
+    const cwd = call.cwd ?? run.worktree;
+    if (cwd === undefined) throw new Error('worktree 정보가 없어 AI를 부를 수 없음');
     let base: string | undefined;
     if (call.writes) {
       try {
-        base = await this.wt.headOf(call.cwd ?? ctx.worktree);
+        base = await this.wt.headOf(cwd);
       } catch (err) {
         throw new Error(`작업 폴더 HEAD를 읽지 못함: ${messageOf(err)}`);
       }
     }
+    // A cut that came during the limit lookup launches nothing, so an ask can give its count back.
+    if (call.signal?.aborted) return STALE;
     const attemptId = this.newId();
-    const nodeId = ctx.node.id;
     const lane = call.lane ?? '';
-    const created = this.tryWrite(ctx.runId, liveStep, (r) => {
+    const slot = call.slot ?? '';
+    const created = this.tryWrite(runId, guard.step, (r) => {
       const s = r.steps[nodeId];
       const attempt: Attempt = {
-        no: s.attempts.length + 1, id: attemptId, ai: call.ai, model: call.model, effort: call.effort,
+        no: s.attempts.length + 1, id: attemptId, ai: used.ai, model: used.model, effort: used.effort, roleIndex: index,
         startedAt: this.deps.now(), handles: [], termination: 'running', checkpoint: { commits: [], artifactIds: [] }, limitBefore: before,
       };
+      if (fellBack.length > 0) attempt.fellBack = fellBack;
       if (call.taskId !== undefined) attempt.taskId = call.taskId;
       if (call.lane !== undefined) attempt.lane = call.lane;
+      if (call.slot !== undefined) attempt.slot = call.slot;
       if (call.role !== undefined) attempt.role = call.role;
+      if (call.side) {
+        attempt.side = true;
+        if (call.side.parent !== undefined) attempt.parent = call.side.parent;
+      }
+      if (call.tier !== undefined) attempt.tier = call.tier;
+      if (call.reviewer !== undefined) attempt.reviewer = call.reviewer;
+      if (call.round !== undefined) attempt.round = call.round;
       if (call.headBefore !== undefined) attempt.checkpoint.headBefore = call.headBefore;
       if (base !== undefined) attempt.checkpoint.base = base;
       const rework = call.taskFix && call.taskId ? s.taskRework[call.taskId] : undefined;
@@ -1194,39 +1955,54 @@ export class FlowEngine extends EventEmitter {
         rework.pendingFix.charged = true;
         rework.count += 1;
       }
-      const others = (s.currentAttemptIds ?? []).filter((id) => (s.attempts.find((a) => a.id === id)?.lane ?? '') !== lane);
       s.attempts.push(attempt);
+      if (call.side) return;
+      const others = (s.currentAttemptIds ?? []).filter((id) => {
+        const a = s.attempts.find((x) => x.id === id);
+        return (a?.lane ?? '') !== lane || (a?.slot ?? '') !== slot;
+      });
       s.currentAttemptIds = [...others, attemptId];
     });
     if (!created) return STALE;
+    call.onLaunch?.();
+    const ticket = call.withAsk ? this.openTicket(run, nodeId, call, attemptId, cwd, guard, registry) : null;
+    if (ticket) brief = join([brief, ticket.section]);
     const controller = new AbortController();
-    ctx.controllers.set(attemptId, controller);
-    const work = this.runAttempt(ctx, call, attemptId, controller.signal, liveAttempt, policy.allowFullAccess());
-    ctx.inflight.set(attemptId, work);
+    const cut = () => controller.abort();
+    if (call.signal?.aborted) cut();
+    else call.signal?.addEventListener('abort', cut, { once: true });
+    registry.controllers.set(attemptId, controller);
+    // A side call is not in the open set, so only the step has to be alive for its result to count.
+    const current = (r: FlowRun) => (call.side ? guard.step(r) : guard.attempt(r, attemptId));
+    const work = this.runAttempt(runId, nodeId, call, { attemptId, used, index, brief, cwd, docDir: docDir ?? paths.docDir!, threadRef: resumed ? ref : undefined },
+      controller.signal, current, policy.allowFullAccess());
+    registry.inflight.set(attemptId, work);
     try {
       return await work;
     } finally {
-      ctx.inflight.delete(attemptId);
-      ctx.controllers.delete(attemptId);
+      registry.inflight.delete(attemptId);
+      registry.controllers.delete(attemptId);
+      call.signal?.removeEventListener('abort', cut);
+      if (ticket) await this.closeTicket(ticket.id);
     }
   }
 
   private async runAttempt(
-    ctx: LiveContext,
+    runId: string,
+    nodeId: string,
     call: AgentCall,
-    attemptId: string,
+    sent: { attemptId: string; used: Assignee; index: number; brief: string; cwd: string; docDir: string; threadRef?: ThreadRef },
     signal: AbortSignal,
-    liveAttempt: (r: FlowRun, attemptId: string) => boolean,
+    current: (r: FlowRun) => boolean,
     allowFullAccess: boolean,
   ): Promise<CallResult> {
-    const { runId } = ctx;
-    const nodeId = ctx.node.id;
+    const { attemptId, used } = sent;
     let result: AgentResult;
     try {
       result = await this.deps.agent({
-        ai: call.ai, model: call.model, effort: call.effort, brief: call.brief, cwd: call.cwd ?? ctx.worktree, readDirs: [ctx.docDir],
-        writes: call.writes, fullAccess: call.writes && allowFullAccess, threadRef: call.threadRef,
-        outputSchema: call.outputSchema, timeoutMs: TIMEOUT_MS[call.limitKind], signal,
+        ai: used.ai, model: used.model!, effort: used.effort!, brief: sent.brief, cwd: sent.cwd, readDirs: [sent.docDir, ...(call.readDirs ?? [])],
+        writes: call.writes, fullAccess: call.writes && allowFullAccess, threadRef: sent.threadRef,
+        outputSchema: call.outputSchema, timeoutMs: call.timeoutMs ?? TIMEOUT_MS[call.limitKind], signal,
         onProgress: () => {},
         onHandle: (h) => this.recordHandle(runId, nodeId, attemptId, h),
       });
@@ -1235,10 +2011,10 @@ export class FlowEngine extends EventEmitter {
     }
     const stillLive = () => {
       const r = this.deps.store.get(runId);
-      return !!r && liveAttempt(r, attemptId);
+      return !!r && current(r);
     };
-    const after = stillLive() ? await this.readLimit(call.ai, call.model) : undefined;
-    let current = false;
+    const after = stillLive() ? await this.readLimit(used.ai, used.model!) : undefined;
+    let counted = false;
     // Always written, even for a cancelled or stopped attempt: whether the call ended decides the reservation.
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
@@ -1252,26 +2028,32 @@ export class FlowEngine extends EventEmitter {
         const task = call.lane === undefined ? undefined : s.tasks?.[call.lane];
         (task ?? s).retryBlockedReason = `AI 호출 ${a.no}의 종료를 확인하지 못함`;
       }
-      current = liveAttempt(r, attemptId);
-      if (!current) {
+      counted = current(r);
+      if (!counted) {
         a.outcome = 'stale';
         return;
       }
-      if (call.commitMessage && result.status === 'completed') a.pendingCommit = call.commitMessage;
+      if (call.commitMessage && result.status === 'completed' && !call.side) a.pendingCommit = call.commitMessage;
       else {
         a.outcome = result.status;
         if (result.error) a.error = result.error;
       }
-      if (call.keepThread && result.threadRef) {
-        if (call.lane === undefined) s.threadRef = result.threadRef;
-        else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = result.threadRef;
+      if (call.keepThread && result.threadRef && (!call.side || call.role === 'conductor')) {
+        const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort };
+        if (call.side) (r.conductor ??= { log: [] }).threadRef = kept;
+        else if (call.lane === undefined) s.threadRef = kept;
+        else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = kept;
+        if (!call.side && call.taskId !== undefined) {
+          const others = (s.taskThreads?.[call.taskId] ?? []).filter((t) => t.ai !== kept.ai || t.model !== kept.model || t.effort !== kept.effort);
+          (s.taskThreads ??= {})[call.taskId] = [...others, kept];
+        }
       }
     });
-    if (!current) return STALE;
+    if (!counted) return { type: 'stale', attemptId };
     if (call.writes && !result.terminationConfirmed) {
       return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
     }
-    return { type: 'ok', attemptId, result };
+    return { type: 'ok', attemptId, result, used, index: sent.index };
   }
 
   private recordHandle(runId: string, nodeId: string, attemptId: string, h: AgentHandle): void {
@@ -1292,10 +2074,11 @@ export class FlowEngine extends EventEmitter {
   private async inspect(runId: string, focus?: { nodeId: string; taskId: string }): Promise<void> {
     const run = this.mustGet(runId);
     const live = this.active.get(runId);
+    const liveSide = this.liveSideIds(runId);
     const verdicts = new Map<string, { termination: 'confirmed' | 'unconfirmed'; reason?: string }>();
     for (const s of Object.values(run.steps)) {
       for (const a of s.attempts) {
-        if (!isOpen(a) || live?.inflight.has(a.id)) continue;
+        if (!isOpen(a) || liveSide.has(a.id) || live?.inflight.has(a.id)) continue;
         verdicts.set(a.id, await this.confirmAttempt(a));
       }
     }
@@ -1424,19 +2207,29 @@ export class FlowEngine extends EventEmitter {
     const order = mainPath(def);
     const at = order.indexOf(fromNodeId);
     if (at < 0) return [`시작 노드가 경로에 없음: ${fromNodeId}`];
-    const problems: string[] = [];
-    for (const id of order.slice(at)) {
-      const node = nodeOf(def, id)!;
-      problems.push(...this.nodeCallProblems(node, policy));
-    }
-    return problems;
+    return this.nodeCallProblems(def, order.slice(at), policy);
   }
 
-  private nodeCallProblems(node: StepNode, policy: FlowPolicy): string[] {
-    if (node.kind === 'approve' || node.kind === 'report') return [];
-    const problems = this.callProblems(`노드 "${node.id}"`, node, node.kind === 'implement', policy);
-    const each = node.kind === 'implement' ? node.implement?.reviewEach : undefined;
-    if (each) problems.push(...this.callProblems(`노드 "${node.id}" 작업별 리뷰`, each, false, policy));
+  // Any entry of a list may be called after a fallback, and the conductor (a list without a node) from any step.
+  private nodeCallProblems(def: FlowDefinition, nodeIds: string[], policy: FlowPolicy): string[] {
+    const on = new Set(nodeIds.filter((id) => {
+      const kind = nodeOf(def, id)?.kind;
+      return kind !== 'approve' && kind !== 'report';
+    }));
+    const problems: string[] = [];
+    for (const { nodeId, path, roles, writes } of roleLists(def)) {
+      if (nodeId !== undefined && !on.has(nodeId)) continue;
+      const head = nodeId === undefined ? '지휘자' : `노드 "${nodeId}" ${path}`;
+      if (roles.length === 0) problems.push(`${head}: 담당 목록이 비어 있음`);
+      for (const role of roles) problems.push(...this.callProblems(head, role, writes, policy));
+    }
+    for (const id of on) {
+      const implement = nodeOf(def, id)?.implement;
+      const command = implement?.mode === 'loop' ? implement.loop?.command : undefined;
+      if (command === undefined) continue;
+      const problem = loopCommandProblem(id, command, policy.command(command));
+      if (problem) problems.push(problem);
+    }
     return problems;
   }
 
@@ -1445,8 +2238,9 @@ export class FlowEngine extends EventEmitter {
     const where = `${label}(${c.ai})`;
     if (!policy.comboAllowed(c.ai, c.model, c.effort)) return [`${where}: 허용 목록에 없는 조합 (${c.ai}, ${c.model}, ${c.effort})`];
     if (!writes) return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
-    if (c.ai === 'codex' || c.ai === 'claude') return policy.allowFullAccess() ? [] : [`${where}: 구현 단계 전체 권한이 꺼져 있음`];
-    return this.caps[c.ai].containedWrite ? [] : [`${where}: ${c.ai} 구현의 쓰기를 worktree 안으로 막을 수 없음`];
+    if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음`];
+    if (c.ai === 'gemini' && !this.caps.gemini.fullWrite) return [`${where}: gemini 구현 쓰기를 실측으로 확인하지 못함`];
+    return [];
   }
 
   private idProblems(policy: FlowPolicy, repoId: string, docDirId: string): string[] {
@@ -1479,7 +2273,7 @@ export class FlowEngine extends EventEmitter {
 
   private nodeProblems(run: FlowRun, nodeId: string): string[] {
     const policy = this.deps.policy();
-    return [...this.runPaths(run, policy).problems, ...this.nodeCallProblems(nodeOf(run.definition, nodeId)!, policy)];
+    return [...this.runPaths(run, policy).problems, ...this.nodeCallProblems(run.definition, [nodeId], policy)];
   }
 
   private chatStepOf(run: FlowRun, nodeId: string): StepState {

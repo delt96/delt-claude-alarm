@@ -20,9 +20,9 @@ export const COMBOS = [
   { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' },
 ] as const;
 export const ALL_CAPS = {
-  claude: { readOnly: true, containedWrite: true },
-  codex: { readOnly: true, containedWrite: true },
-  gemini: { readOnly: true, containedWrite: true },
+  claude: { readOnly: true, containedWrite: true, fullWrite: true },
+  codex: { readOnly: true, containedWrite: true, fullWrite: true },
+  gemini: { readOnly: true, containedWrite: true, fullWrite: true },
 };
 
 export const PLAN_TEXT = [
@@ -35,9 +35,18 @@ export const PLAN_TEXT = [
   '완료 조건: 둘째 작업이 끝남',
 ].join('\n');
 
-export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review';
+export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review' | 'conductor' | 'helper' | 'judge' | 'loop';
+
+// Each key is read once the task that adds it to BRIEF_HEAD lands; until then the lookup finds nothing.
+const SIDE_ROLES = ['conductor', 'helper', 'judge', 'loop'] as const;
 
 export function roleOf(req: AgentRequest): Role {
+  const heads: Partial<Record<Role, string>> = BRIEF_HEAD;
+  const side = SIDE_ROLES.find((role) => {
+    const head = heads[role];
+    return head !== undefined && req.brief.startsWith(head);
+  });
+  if (side) return side;
   if (req.outputSchema !== undefined) return 'review';
   if (req.brief.startsWith(BRIEF_HEAD.fix)) return 'fix';
   if (req.writes) return 'implement';
@@ -45,6 +54,8 @@ export function roleOf(req: AgentRequest): Role {
   if (req.brief.startsWith(BRIEF_HEAD.write)) return req.brief.trimEnd().endsWith(PLAN_TASK_FORMAT) ? 'plan' : 'write';
   return 'chat';
 }
+
+export const ticketOf = (req: AgentRequest) => /--ticket ([0-9a-f]{48}) /.exec(req.brief)?.[1];
 
 export function deferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -83,16 +94,25 @@ export class FakeAgent {
 
 function defaultResult(req: AgentRequest, role: Role, index: number): AgentResult {
   const text = role === 'plan' ? PLAN_TEXT : role === 'summary' ? '# 설계\n대화 요약' : `${role} answer ${index}`;
+  const json = role === 'review' ? { verdict: 'pass', findings: [] } : role === 'judge' ? { achieved: true, remaining: [] }
+    : role === 'conductor' ? conductorAnswer(req.brief) : null;
   return {
     status: 'completed',
-    text: role === 'review' ? '{"verdict":"pass","findings":[]}' : text,
-    structured: role === 'review' ? { verdict: 'pass', findings: [] } : null,
+    text: json ? JSON.stringify(json) : text,
+    structured: role === 'review' || role === 'judge' || (role === 'conductor' && req.ai === 'codex' && req.outputSchema) ? json : null,
     error: null,
     threadRef: { ai: req.ai, id: `thread-${index}` },
     durationMs: 1,
     terminationConfirmed: true,
     denied: [],
   };
+}
+
+function conductorAnswer(brief: string) {
+  const question = /^# 물음: (.*)$/m.exec(brief)?.[1];
+  if (question === '작업 브리프 보강') return { addition: '' };
+  if (question?.includes('지적')) return { rulings: [], summary: '' };
+  return { decision: 'person', reason: '' };
 }
 
 export class FakeWorktree {
@@ -282,6 +302,9 @@ export type SetupOptions = {
   realCreate?: boolean;
   realRepositoryKey?: boolean;
   clock?: { value: number };
+  limitsFor?: (ai: Ai, model: string) => AgentLimits | null;
+  askCommand?: string[];
+  helperTimeoutMs?: number;
 };
 
 // Engines that share a root (a restarted hub) are stopped before the owner removes the folder.
@@ -302,6 +325,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   };
   const policyBox = { current: new FlowPolicy(config) };
   const runsDir = opts.runsDir ?? path.join(root, 'runs');
+  const runDir = path.join(root, 'loop');
   const store = new RunStore(runsDir);
   const catalog = new FlowCatalog({ policy: () => policyBox.current, file: defsFile });
   const agent = new FakeAgent();
@@ -331,7 +355,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     limits: async (ai, model): Promise<LimitSnapshot> => {
       limitCalls.push([ai, model]);
       if (limitGate.current) await limitGate.current;
-      return { ai, model, readAt: now(), limits: limitValues[ai] ?? null };
+      return { ai, model, readAt: now(), limits: opts.limitsFor ? opts.limitsFor(ai, model) : limitValues[ai] ?? null };
     },
     termination: {
       confirmEnded: async (h, d) => { confirmCalls.push(h); return termination.confirmEnded(h, d); },
@@ -342,6 +366,9 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     docsWriter: opts.docsWriter ?? writeContainedDoc,
     now,
     newId,
+    runDir,
+    ...(opts.askCommand && { askCommand: opts.askCommand }),
+    ...(opts.helperTimeoutMs !== undefined && { helperTimeoutMs: opts.helperTimeoutMs }),
   });
   const owner = !enginesByRoot.has(root);
   if (owner) enginesByRoot.set(root, []);
@@ -355,7 +382,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   }
 
   const fx = {
-    root, repo, docs, defsFile, runsDir, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
+    root, repo, docs, defsFile, runsDir, runDir, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
     confirmCalls, endCalls, policyBox, config,
     setPolicy(next: Record<string, unknown>) {
       policyBox.current = new FlowPolicy({ ...config, ...next } as ConstructorParameters<typeof FlowPolicy>[0]);

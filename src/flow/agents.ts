@@ -75,11 +75,14 @@ export interface AgentRunnerDeps {
 }
 
 // readOnly: a non-writing call cannot write, new or resumed. containedWrite: an implementation writes only inside the worktree.
+// fullWrite: with full access an implementation writes files and runs shell commands in its folder.
 // Values come from the real calls of Task 8 Step 3; the plan's decision record says why each is what it is.
-export const AGENT_CAPS: Record<Ai, { readOnly: boolean; containedWrite: boolean }> = {
-  claude: { readOnly: true, containedWrite: false },
-  codex: { readOnly: true, containedWrite: false },
-  gemini: { readOnly: true, containedWrite: false },
+// gemini fullWrite (agy 1.6.1, 2026-12-21): accept-edits alone wrote the file but auto-denied run_command headless; with --dangerously-skip-permissions both ran.
+// Its write calls deny MCP and URL reads, but search_web, send_message, schedule, manage_inbox and run_workflow have no permission kind to deny and stay reachable.
+export const AGENT_CAPS: Record<Ai, { readOnly: boolean; containedWrite: boolean; fullWrite: boolean }> = {
+  claude: { readOnly: true, containedWrite: false, fullWrite: true },
+  codex: { readOnly: true, containedWrite: false, fullWrite: true },
+  gemini: { readOnly: true, containedWrite: false, fullWrite: true },
 };
 
 const READ_TOOLS = ['Read', 'Grep', 'Glob'];
@@ -93,6 +96,8 @@ const NAMING = new FlowPolicy(undefined);
 // --mode plan alone let write_file through (measured 2026-12-18); these rules are what stop writes. read_file stays allowed:
 // a read agy would otherwise ask about is auto-denied headless, and that kind of denial ends its turn with an empty answer.
 const GEMINI_DENY_WRITES = JSON.stringify({ permissions: { deny: ['write_file(*)', 'edit_file(*)'], allow: ['read_file(*)'] } });
+// agy 1.6.1, measured 2026-12-21: deny rules still refuse mcp(...) under --dangerously-skip-permissions; a search_web(*) rule did not stop search_web.
+const GEMINI_DENY_OUTWARD = JSON.stringify({ permissions: { deny: ['mcp(*)', 'read_url(*)', 'execute_url(*)'] } });
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const clip = (text: string) => (text.length > DETAIL_MAX ? `${text.slice(0, DETAIL_MAX)}…` : text);
 
@@ -323,6 +328,8 @@ async function runCodexAgent(req: AgentRequest, d: Resolved): Promise<AgentResul
 
 async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResult> {
   const started = Date.now();
+  if (req.writes && !req.fullAccess) return failed('구현 단계 전체 권한이 꺼져 있음', started);
+  if (req.writes && !AGENT_CAPS.gemini.fullWrite) return failed('구현 쓰기를 실측으로 확인하지 못함', started);
   const handles: AgentHandle[] = [];
   const reports: Promise<void>[] = [];
   const emit = emitter(req, handles);
@@ -341,9 +348,10 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
         model: req.model,
         effort: NAMING.effortInModelName('gemini', req.model, req.effort) ? undefined : req.effort,
         mode: req.writes ? 'accept-edits' : 'plan',
+        yolo: req.writes,
       }),
       // In accept-edits an added directory is also writable, so read folders go only to calls that do not write.
-      ...(req.writes ? [] : ['--settings', GEMINI_DENY_WRITES, ...req.readDirs.flatMap((dir) => ['--add-dir', dir])]),
+      ...(req.writes ? ['--settings', GEMINI_DENY_OUTWARD] : ['--settings', GEMINI_DENY_WRITES, ...req.readDirs.flatMap((dir) => ['--add-dir', dir])]),
     ];
     const r = await d.runGemini({
       brief: req.brief,
@@ -359,11 +367,13 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
       },
     });
     await Promise.all(reports);
+    // agy finishes a write call whose refused tool it worked around, so the work may be missing what that tool would have done.
+    const refused = req.writes && r.deniedTools.length > 0;
     return {
-      status: r.status,
+      status: refused ? 'failed' : r.status,
       text: r.finalText,
       structured: r.result,
-      error: r.error,
+      error: refused ? `거부된 도구를 쓰려 함: ${[...new Set(r.deniedTools.map((d) => d.tool ?? '?'))].join(', ')}` : r.error,
       threadRef: r.conversationId ? { ai: 'gemini', id: r.conversationId } : null,
       durationMs: Date.now() - started,
       terminationConfirmed: await allEnded(handles, d),

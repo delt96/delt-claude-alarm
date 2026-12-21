@@ -15,6 +15,8 @@ import type { AppConfig } from '../src/shared/types.js';
 const START = ['start', '--flow', 'sdd', '--task', '작업 지시', '--repo', 'repo', '--docs', 'docs'];
 const INPUT = { defId: 'sdd', instruction: '작업 지시', repoId: 'repo', docDirId: 'docs' };
 const RUNS_URL = 'http://127.0.0.1:7987/api/flows/runs';
+const ASK = ['ask', '--ticket', 'ticket', '--helper', 'reviewer', '--brief'];
+const ASK_INPUT = { ticket: 'ticket', helper: 'reviewer' };
 const REFUSED = new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
 
 const definition = PRESETS.find(({ id }) => id === 'sdd')!;
@@ -61,6 +63,104 @@ function fixture(t: TestContext, reply: Response | Error) {
     run: (argv: string[]) => runFlowCli(argv, deps),
   };
 }
+
+function askReply(body: { answer: string } | { error: string }) {
+  return new Response(`\n\n${JSON.stringify(body)}\n\n`, { headers: { 'Content-Type': 'application/x-ndjson' } });
+}
+
+test('flow ask prints the answer and exits 0', async (t) => {
+  const answer = '답변\n본문';
+  const fx = fixture(t, askReply({ answer }));
+  const brief = '질문\n내용\n';
+  const file = path.join(fx.dir, 'brief.md');
+  const relative = path.relative(process.cwd(), file);
+  fs.writeFileSync(file, brief, 'utf8');
+
+  assert.equal(await fx.run([...ASK, relative]), 0);
+  assert.deepEqual(fx.out, [answer]);
+  assert.deepEqual(fx.err, []);
+  assert.equal(fx.readFile.mock.calls[0].arguments[0], relative);
+  assert.equal(fx.store.mock.callCount(), 0);
+  assert.equal(fx.fetch.mock.callCount(), 1);
+  const [url, init] = fx.fetch.mock.calls[0].arguments;
+  assert.equal(url, 'http://127.0.0.1:7987/api/flows/ask');
+  assert.equal(init?.method, 'POST');
+  assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer config-token');
+  assert.equal(new Headers(init?.headers).get('Content-Type'), 'application/json');
+  assert.deepEqual(JSON.parse(String(init?.body)), { ...ASK_INPUT, brief });
+});
+
+test('flow ask exits 1 with the hub reason', async (t) => {
+  const error = '허락 목록에 없는 이름';
+  for (const reply of [askReply({ error }), Response.json({ error }, { status: 400 })]) {
+    const fx = fixture(t, reply);
+    assert.equal(await fx.run([...ASK, '-']), 1);
+    assert.deepEqual(fx.err, [error]);
+    assert.deepEqual(fx.out, []);
+  }
+});
+
+test('flow ask reads the brief from stdin', async (t) => {
+  const fx = fixture(t, askReply({ answer: '답변' }));
+  const brief = '표준 입력 질문\n';
+  fx.readStdin.mock.mockImplementation(async () => `\uFEFF${brief}`);
+
+  assert.equal(await fx.run([...ASK, '-']), 0);
+  assert.equal(fx.readStdin.mock.callCount(), 1);
+  assert.equal(fx.readFile.mock.callCount(), 0);
+  assert.deepEqual(JSON.parse(String(fx.fetch.mock.calls[0].arguments[1]?.body)), { ...ASK_INPUT, brief });
+});
+
+test('flow ask needs all three options', async (t) => {
+  const fx = fixture(t, REFUSED);
+  const options = ASK.slice(1).concat('-');
+  for (const index of [0, 2, 4]) {
+    assert.equal(await fx.run(['ask', ...options.slice(0, index), ...options.slice(index + 2)]), 1);
+  }
+
+  assert.equal(fx.err.length, 3);
+  for (const message of fx.err) {
+    assert.match(message, /claude-alarm flow ask --ticket <ticket> --helper <name> --brief <file\|->/);
+  }
+  assert.equal(fx.readStdin.mock.callCount(), 0);
+  assert.equal(fx.readFile.mock.callCount(), 0);
+  assert.equal(fx.fetch.mock.callCount(), 0);
+});
+
+test('flow ask exits 1 when the brief file cannot be read', async (t) => {
+  const fx = fixture(t, REFUSED);
+  const file = path.join(fx.dir, 'missing.md');
+  assert.equal(await fx.run([...ASK, file]), 1);
+  assert.equal(fx.err.length, 1);
+  assert.match(fx.err[0], /^질문 파일을 읽지 못함: .*ENOENT/);
+  assert.deepEqual(fx.out, []);
+  assert.equal(fx.fetch.mock.callCount(), 0);
+});
+
+test('flow ask strips a BOM from a UTF-8 brief file', async (t) => {
+  const fx = fixture(t, askReply({ answer: '답변' }));
+  const brief = '한글 질문\n';
+  const file = path.join(fx.dir, 'bom.md');
+  fs.writeFileSync(file, `\uFEFF${brief}`, 'utf8');
+
+  assert.equal(await fx.run([...ASK, file]), 0);
+  assert.deepEqual(JSON.parse(String(fx.fetch.mock.calls[0].arguments[1]?.body)), { ...ASK_INPUT, brief });
+});
+
+test('flow ask reports a refused connection', async (t) => {
+  const fx = fixture(t, REFUSED);
+  assert.equal(await fx.run([...ASK, '-']), 1);
+  assert.deepEqual(fx.err, ['허브가 꺼져 있다']);
+  assert.deepEqual(fx.out, []);
+  assert.equal(fx.store.mock.callCount(), 0);
+});
+
+test('flow ask reports a malformed last nonempty line', async (t) => {
+  const fx = fixture(t, new Response('\n{"answer":"답변"}\n<html>\n\n', { status: 502 }));
+  assert.equal(await fx.run([...ASK, '-']), 1);
+  assert.deepEqual(fx.err, ['허브 응답 502의 본문 형식이 올바르지 않음']);
+  assert.deepEqual(fx.out, []);
+});
 
 test('start posts the start kind and file contents, then prints the id from the running response', async (t) => {
   const fx = fixture(t, Response.json({ run: { ...hubRun, status: 'running' } }, { status: 201 }));

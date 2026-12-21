@@ -6,7 +6,7 @@ import path from 'node:path';
 import { loadDefinitions } from '../src/flow/catalog.js';
 import {
   deleteDefinition, DUPLICATE_ID_MESSAGE, FILE_BUSY_MESSAGE, hashBytes, InvalidDefinitionError, NO_FILE_HASH, NOT_ARRAY_MESSAGE, readRaw,
-  saveDefinition, type SaveInput,
+  prepareEntry, saveDefinition, type SaveInput,
 } from '../src/flow/def-store.js';
 import { FlowError } from '../src/flow/errors.js';
 import { FlowPolicy } from '../src/flow/policy.js';
@@ -83,8 +83,7 @@ test('the first save creates the folder and file and stores only the input value
   assert.equal(stored[0].id, result.id);
   assert.equal(stored[0].preset, undefined);
   for (const node of stored[0].nodes) {
-    assert.equal(node.model, undefined);
-    assert.equal(node.effort, undefined);
+    for (const role of node.roles ?? []) assert.deepEqual(Object.keys(role), ['ai']);
   }
   assert.deepEqual(stored[0].nodes[1].review, { reworkTo: 'implement' });
   const { defs, errors } = loadDefinitions(file);
@@ -275,7 +274,7 @@ test('a combo outside the policy is saved and comes back as a node warning', (t)
   (input.nodes as Array<Record<string, unknown>>)[0].model = 'not-allowed';
   const result = saveDefinition(file, { ...input, baseHash: NO_FILE_HASH }, { policy });
   assert.ok(result.warnings.implement?.some(({ code }) => code === 'combo_not_allowed'));
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].model, 'not-allowed');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].roles[0].model, 'not-allowed');
 });
 
 test('save and delete work with only the file and input, and without a policy warnings stay empty', (t) => {
@@ -358,4 +357,78 @@ test('deleting an id that a later valid entry also uses is a conflict and leaves
   assert.throws(() => deleteDefinition(file, 'mine', hash), assertFlowError('conflict', DUPLICATE_ID_MESSAGE));
   assert.equal(fs.readFileSync(file, 'utf8'), text);
   assert.deepEqual(leftovers(file), []);
+});
+
+test('a legacy node is saved in the new shape and a conductor is kept', (t) => {
+  const file = tempFile(t);
+  const input = flow();
+  (input.nodes as Array<Record<string, unknown>>)[0].implement = { mode: 'sequential', reviewEach: { ai: 'claude', model: '', maxRework: 1 } };
+  const conductor = { roles: [{ ai: 'claude', model: '', effort: '' }] };
+  saveDefinition(file, { ...input, conductor, baseHash: NO_FILE_HASH }, { policy });
+  const [entry] = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(Object.keys(entry), ['id', 'name', 'nodes', 'edges', 'conductor']);
+  assert.deepEqual(entry.conductor, { roles: [{ ai: 'claude' }] });
+  assert.deepEqual(entry.nodes[0], {
+    id: 'implement', kind: 'implement', label: 'Implement', x: 0, y: 0, roles: [{ ai: 'codex' }],
+    implement: { mode: 'sequential', taskReview: { reviewers: [[{ ai: 'claude' }]], maxRework: 1 } },
+  });
+  for (const node of entry.nodes) {
+    assert.equal(Object.hasOwn(node, 'ai'), false);
+    assert.equal(Object.hasOwn(node.implement ?? {}, 'reviewEach'), false);
+  }
+  const { defs, errors } = loadDefinitions(file);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(defs[0].conductor, { roles: [{ ai: 'claude' }], autoProceed: true });
+  saveDefinition(file, { ...flow(), baseHash: hashBytes(fs.readFileSync(file)) });
+  assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(file, 'utf8'))[1], 'conductor'), false);
+});
+
+test('saving the saved shape again gives the same entry', (t) => {
+  const file = tempFile(t);
+  const input = flow();
+  (input.nodes as Array<Record<string, unknown>>)[0].implement = { mode: 'parallel', reviewEach: { ai: 'claude' } };
+  saveDefinition(file, { ...input, conductor: { roles: [{ ai: 'claude' }], autoProceed: false }, baseHash: NO_FILE_HASH });
+  const [entry] = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const again = prepareEntry(entry);
+  assert.ok(again.ok, JSON.stringify(!again.ok && again.errors));
+  assert.deepEqual(again.entry, entry);
+});
+
+test('a malformed conductor or mixed review keys are refused before writing', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([userEntry('mine')]));
+  const mixed = flow();
+  (mixed.nodes as Array<Record<string, unknown>>)[0].implement = {
+    mode: 'sequential', reviewEach: { ai: 'codex' }, taskReview: { reviewers: [[{ ai: 'claude' }]] },
+  };
+  const cases: Array<[Omit<SaveInput, 'baseHash'>, { code: string; message: string; nodeId?: string }]> = [
+    [{ ...flow(), conductor: { roles: 'x' } }, { code: 'bad_value', message: 'conductor has invalid fields.' }],
+    [{ ...flow(), conductor: null }, { code: 'bad_value', message: 'conductor has invalid fields.' }],
+    [{ ...flow(), conductor: { roles: [{ ai: 'claude' }], autoProceed: 'yes' } }, { code: 'bad_value', message: 'conductor has invalid fields.' }],
+    [{ ...flow(), conductor: { roles: [] } }, { code: 'bad_value', message: 'conductor.roles must have 1 to 5 entries.' }],
+    [mixed, { code: 'bad_value', nodeId: 'implement', message: 'implement.reviewEach cannot be used with taskReview.' }],
+  ];
+  for (const [input, error] of cases) {
+    assert.throws(() => saveDefinition(file, { ...input, id: 'mine', baseHash: hash }, { policy }), (thrown: unknown) => {
+      assert.ok(thrown instanceof InvalidDefinitionError, String(thrown));
+      assert.deepEqual(thrown.errors, [error]);
+      return true;
+    });
+    assert.equal(hashBytes(fs.readFileSync(file)), hash);
+  }
+});
+
+test('extra reviewEach keys that would make a bad taskReview are refused before writing', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([userEntry('mine')]));
+  for (const extra of [{ recheck: 'x' }, { fixRounds: 5 }, { fixRounds: [{ upTo: 2, by: 'nope' }] }]) {
+    const input = flow();
+    (input.nodes as Array<Record<string, unknown>>)[0].implement = { mode: 'sequential', reviewEach: { ai: 'codex', ...extra } };
+    assert.throws(() => saveDefinition(file, { ...input, id: 'mine', baseHash: hash }, { policy }), (thrown: unknown) => {
+      assert.ok(thrown instanceof InvalidDefinitionError, String(thrown));
+      assert.deepEqual(thrown.errors.map(({ code, nodeId }) => [code, nodeId]), [['bad_value', 'implement']], JSON.stringify(extra));
+      return true;
+    });
+    assert.equal(hashBytes(fs.readFileSync(file)), hash);
+  }
 });

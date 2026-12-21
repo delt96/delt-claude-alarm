@@ -13,10 +13,12 @@ import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { PRESETS } from '../src/flow/presets.js';
-import { FlowEngine, type StartInput } from '../src/flow/engine.js';
-import type { FlowRun } from '../src/flow/types.js';
+import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../src/flow/engine.js';
+import { toStoredShape } from '../src/flow/roles.js';
+import type { FlowRun, StepNode } from '../src/flow/types.js';
 import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
+import { logger } from '../src/shared/logger.js';
 import type { FlowConfigInput } from '../src/shared/types.js';
 import { ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, seedRun } from './helpers/flow-engine-fixture.js';
 
@@ -29,6 +31,8 @@ const COOKIE = { Cookie: `ca_session=${dashboardCookieValue(TOKEN)}` };
 const REMOTE = { ...COOKIE, 'X-Test-Remote': '1' };
 const RUNS = '/api/flows/runs';
 const META = '/api/flows/meta';
+const ASK = '/api/flows/ask';
+const ASK_INPUT = { ticket: 'ticket', helper: 'reviewer', brief: '질문\n본문' };
 const INPUT = { defId: 'sdd', instruction: '작업 지시', repoId: 'repo', docDirId: 'docs' };
 const TERMINATION = { confirmEnded: async () => 'ended' as const, endHandle: async () => {} };
 
@@ -143,6 +147,134 @@ function seedInterrupted(dir: string) {
   seedRun(path.join(dir, 'runs'), run);
   return run;
 }
+
+test('ask streams keepalive lines and ends with the answer', async (t) => {
+  const reply = { answer: '답변\n본문' };
+  const ask = t.mock.method(FlowEngine.prototype, 'ask', async (): Promise<AskResult> => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    return { ok: true, ...reply };
+  });
+  await fixture(t).start(undefined, { askKeepaliveMs: 5 });
+
+  const res = await post(ASK, ASK_INPUT);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+  const lines = (await res.text()).split('\n');
+  assert.equal(lines.pop(), '');
+  assert.equal(lines.pop(), JSON.stringify(reply));
+  assert.ok(lines.length > 0, 'expected a keepalive before the answer');
+  assert.ok(lines.every((line) => line === ''));
+  assert.equal(ask.mock.callCount(), 1);
+  assert.deepEqual(ask.mock.calls[0].arguments[0], ASK_INPUT);
+});
+
+test('ask reports a refusal as an error line', async (t) => {
+  const error = '허락 목록에 없는 이름';
+  t.mock.method(FlowEngine.prototype, 'ask', async (): Promise<AskResult> => ({ ok: false, error }));
+  await fixture(t).start();
+
+  const res = await post(ASK, ASK_INPUT);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+  assert.equal(await res.text(), `${JSON.stringify({ error })}\n`);
+});
+
+test('ask rejects unknown fields', async (t) => {
+  const ask = t.mock.method(FlowEngine.prototype, 'ask');
+  await fixture(t).start();
+
+  const res = await post(ASK, { ...ASK_INPUT, extra: true });
+  assert.equal(res.status, 400);
+  assert.equal(res.headers.get('content-type'), 'application/json');
+  assert.deepEqual(await res.json(), { error: '알 수 없는 필드: extra' });
+  assert.equal(ask.mock.callCount(), 0);
+});
+
+test('ask requires all body fields to be strings', async (t) => {
+  const ask = t.mock.method(FlowEngine.prototype, 'ask');
+  await fixture(t).start();
+
+  for (const field of ['ticket', 'helper', 'brief']) {
+    const res = await post(ASK, { ...ASK_INPUT, [field]: 42 });
+    assert.equal(res.status, 400);
+    assert.equal(res.headers.get('content-type'), 'application/json');
+    assert.deepEqual(await res.json(), { error: `${field} 값이 문자열이 아님` });
+  }
+  assert.equal(ask.mock.callCount(), 0);
+});
+
+test('a client that disconnects during the wait aborts the ask', async (t) => {
+  const finish = deferred();
+  let askSignal: AbortSignal | undefined;
+  t.mock.method(FlowEngine.prototype, 'ask', async (_input: AskInput, signal: AbortSignal): Promise<AskResult> => {
+    askSignal = signal;
+    await finish.promise;
+    return { ok: true, answer: '답변' };
+  });
+  await fixture(t).start(undefined, { askKeepaliveMs: 5 });
+
+  const req = http.request(BASE + ASK, {
+    method: 'POST', headers: { ...AUTH, 'Content-Type': 'application/json' },
+  });
+  req.setTimeout(2_000, () => req.destroy(new Error('timed out waiting for response headers')));
+  try {
+    const received = once(req, 'response');
+    req.end(JSON.stringify(ASK_INPUT));
+    const [res] = await received;
+    assert.equal(res.statusCode, 200);
+    assert.equal(askSignal?.aborted, false);
+    req.destroy();
+    await until(() => askSignal?.aborted, Boolean);
+  } finally {
+    req.destroy();
+    finish.resolve();
+  }
+});
+
+test('a normal ask is not aborted when its body has been read', async (t) => {
+  let aborted: boolean | undefined;
+  t.mock.method(FlowEngine.prototype, 'ask', async (_input: AskInput, signal: AbortSignal): Promise<AskResult> => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    aborted = signal.aborted;
+    return { ok: true, answer: '답변' };
+  });
+  await fixture(t).start();
+
+  const res = await post(ASK, ASK_INPUT);
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), '{"answer":"답변"}\n');
+  assert.equal(aborted, false);
+});
+
+test('an engine error after the headers ends with an error line', async (t) => {
+  const engineError = new Error('private engine error');
+  const logError = t.mock.method(logger, 'error', () => {});
+  t.mock.method(FlowEngine.prototype, 'ask', async () => { throw engineError; });
+  await fixture(t).start();
+
+  const res = await post(ASK, ASK_INPUT);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+  assert.equal(await res.text(), '{"error":"Internal server error"}\n');
+  assert.ok(logError.mock.calls.some(({ arguments: args }) => args[0] === 'Flow ask failed:' && args[1] === engineError),
+    'expected the original engine error to be logged');
+});
+
+test('resolveCliScript finds cli.js beside the hub bundle and the cli bundle', async (t) => {
+  const { resolveCliScript } = await import('../src/hub/flows.js');
+  const dir = fs.mkdtempSync(path.join(os.homedir(), 'flow-cli-script-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dist = path.join(dir, 'x');
+  const hub = path.join(dist, 'hub');
+  const cli = path.join(dist, 'cli.js');
+  fs.mkdirSync(hub, { recursive: true });
+  assert.equal(resolveCliScript(hub), undefined);
+  assert.equal(resolveCliScript(dist), undefined);
+
+  fs.writeFileSync(cli, '');
+  assert.equal(resolveCliScript(hub), cli);
+  assert.equal(resolveCliScript(dist), cli);
+});
 
 test('start, list and detail round-trip with increasing revisions and local-only flow events', async (t) => {
   const fx = fixture(t, { clone: true });
@@ -376,10 +508,35 @@ test('meta resolves preset nodes, reports preflight and includes catalog problem
   assert.deepEqual(meta.flows.map((f: { id: string }) => f.id), ['design-then-implement', 'sdd', 'flow']);
   for (const flow of meta.flows) {
     assert.equal(flow.available, true);
-    assert.equal(flow.def.nodes[0].model, COMBOS[0].model);
-    assert.equal(flow.def.nodes[0].effort, COMBOS[0].effort);
+    assert.equal(flow.def.nodes[0].roles[0].model, COMBOS[0].model);
+    assert.equal(flow.def.nodes[0].roles[0].effort, COMBOS[0].effort);
     assert.ok(flow.preflight.some((p: string) => /claude.*읽기 전용/.test(p)));
   }
+});
+
+test('meta carries geminiWrite from the caps', async (t) => {
+  const fx = fixture(t);
+  await fx.start(fx.flow, { caps: { ...ALL_CAPS, gemini: { ...ALL_CAPS.gemini, fullWrite: false } } });
+  const res = await get(META);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).geminiWrite, false);
+});
+
+test('meta lists the allowed commands without their run arrays', async (t) => {
+  const fx = fixture(t);
+  await fx.start({ ...fx.flow, commands: [
+    { id: 'test', label: 'Run tests', cwd: 'worktree', needsApprove: true, run: [process.execPath, '--test'] },
+    { id: 'lint', label: 'Lint', cwd: 'repo', needsApprove: false, run: [process.execPath, 'lint.js'], timeoutMs: 1000 },
+    { id: 'shim', label: 'Shim', cwd: 'repo', needsApprove: true, run: ['npm.cmd'] },
+  ] });
+  const res = await get(META);
+  assert.equal(res.status, 200);
+  const meta = await res.json();
+  assert.deepEqual(meta.commands, [
+    { id: 'test', label: 'Run tests', cwd: 'worktree', needsApprove: true },
+    { id: 'lint', label: 'Lint', cwd: 'repo', needsApprove: false },
+  ]);
+  assert.ok(meta.problems.includes('commands[2].run[0] needs a shell (.cmd or .bat); give an executable.'));
 });
 
 test('release only accepts a cookie-only decision and persists the abandoned attempt', async (t) => {
@@ -462,6 +619,41 @@ test('flow_decision carries taskId and resolve needs visit with taskId', async (
   assert.equal((await post(url, { nodeId: 'implement', action: 'retry', taskId: 'T1', visit: 2 })).status, 200);
   assert.equal((await post(url, { nodeId: 'implement', action: 'retry' })).status, 200);
   assert.deepEqual(resolves, [['run1', 'implement', 'retry', { taskId: 'T1', visit: 2 }], ['run1', 'implement', 'retry']]);
+});
+
+test('flow_decision carries rulings and refuses bad values', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: Array<Record<string, unknown>> = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (_runId: string, d: Record<string, unknown>) => { decisions.push(d); });
+  await fx.start();
+  const cookie = await socket(t);
+  const decision = { runId: 'run1', nodeId: 'implement', visit: 3, action: 'rule_findings' };
+  const result = await decide(cookie, { ...decision, rulings: { F1: 'fix', F2: 'keep' } });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(decisions.map((d) => [d.action, d.rulings]), [['rule_findings', { F1: 'fix', F2: 'keep' }]]);
+  for (const rulings of [{ F1: 'maybe' }, { F1: null }, ['fix'], 'fix', null]) {
+    const refused = await decide(cookie, { ...decision, rulings });
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /rulings 값이 올바르지 않음/);
+  }
+  assert.equal(decisions.length, 1);
+  assert.equal((await decide(cookie, decision)).ok, true);
+  assert.equal('rulings' in decisions[1], false);
+});
+
+test('loop decisions pass through flow_decision', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: Array<Record<string, unknown>> = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (_runId: string, d: Record<string, unknown>) => { decisions.push(d); });
+  await fx.start();
+  const cookie = await socket(t);
+  for (const action of ['loop_more', 'loop_next_model']) {
+    const result = await decide(cookie, { runId: 'run1', nodeId: 'loop', visit: 4, action });
+    assert.equal(result.ok, true, result.error);
+  }
+  assert.deepEqual(decisions.map((d) => [d.nodeId, d.visit, d.action]), [['loop', 4, 'loop_more'], ['loop', 4, 'loop_next_model']]);
+  assert.equal((await decide(cookie, { runId: 'run1', nodeId: 'loop', visit: 4, action: 'loop_forever' })).ok, false);
+  assert.equal(decisions.length, 2);
 });
 
 test('cleanup answers 409 while the worktree folder is in use and finishes on a later cleanup', {
@@ -593,6 +785,7 @@ test('an authenticated request to the same machine on its bound interface can sh
 const DEFS = '/api/flows/definitions';
 const SDD = PRESETS.find((preset) => preset.id === 'sdd')!;
 const editable = () => ({ nodes: structuredClone(SDD.nodes), edges: structuredClone(SDD.edges) });
+const storedShape = <T extends { nodes: StepNode[] }>(entry: T) => ({ ...entry, nodes: entry.nodes.map(toStoredShape) });
 
 async function readDefs() {
   const res = await get(DEFS);
@@ -619,7 +812,7 @@ test('definition routes create, overwrite and delete user flows with the file ha
   assert.match(created.id, /^flow-[a-z0-9]{8}$/);
   assert.deepEqual(created.warnings, {});
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.deepEqual(saved, [{ id: created.id, name: '내 SDD', ...editable() }]);
+  assert.deepEqual(saved, [storedShape({ id: created.id, name: '내 SDD', ...editable() })]);
   assert.equal(JSON.stringify(saved).includes(COMBOS[0].model), false, 'policy defaults are not stored');
   const listed = await readDefs();
   assert.equal(listed.hash, created.hash);
@@ -632,7 +825,7 @@ test('definition routes create, overwrite and delete user flows with the file ha
   const updated = await saveDef(url, { name: '고친 SDD', ...changed, baseHash: created.hash }, 200);
   assert.equal(updated.id, created.id);
   assert.notEqual(updated.hash, created.hash);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), [{ id: created.id, name: '고친 SDD', ...changed }]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), [storedShape({ id: created.id, name: '고친 SDD', ...changed })]);
 
   const before = fs.readFileSync(file);
   const stale = await saveDef(url, { name: '옛 해시', ...editable(), baseHash: created.hash }, 409);
@@ -697,7 +890,7 @@ test('definition routes reject bad ids and bodies with plain 400s and invalid gr
   offCombo.nodes[0].model = 'not-allowed';
   const warned = await saveDef(DEFS, { ...body, ...offCombo }, 201);
   assert.ok(warned.warnings.chat?.length, JSON.stringify(warned.warnings));
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].model, 'not-allowed');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].nodes[0].roles[0].model, 'not-allowed');
 });
 
 test('definition routes keep broken entries and refuse a file that is not a JSON array', async (t) => {

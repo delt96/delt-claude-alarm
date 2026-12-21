@@ -8,13 +8,16 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import WebSocket from 'ws';
 import type { AgentRequest } from '../src/flow/agents.js';
-import type { FlowRun } from '../src/flow/types.js';
+import { runFlowCli } from '../src/flow-cli.js';
+import { FlowPolicy } from '../src/flow/policy.js';
+import { RunStore } from '../src/flow/run-store.js';
+import type { FlowRun, StepNode } from '../src/flow/types.js';
 import { snapshotRepo } from '../src/flow/worktree.js';
 import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer } from '../src/hub/server.js';
 import { CONFIG_FILE, FLOW_DIR } from '../src/shared/constants.js';
-import type { FlowConfigInput } from '../src/shared/types.js';
-import { ALL_CAPS, COMBOS, FakeAgent } from './helpers/flow-engine-fixture.js';
+import type { AppConfig, FlowConfigInput } from '../src/shared/types.js';
+import { ALL_CAPS, COMBOS, FakeAgent, ticketOf } from './helpers/flow-engine-fixture.js';
 
 // 7980-7988 and 7960-7964 are taken by hub tests that run in parallel with this file.
 const PORT = 7965;
@@ -387,4 +390,299 @@ test('flow preset runs tasks at once on real git, merges them and reworks a conf
   assert.deepEqual(flowBranches(repo), []);
   assert.equal(fs.existsSync(path.join(FLOW_DIR, 'worktrees', id)), false);
   assert.equal(await snapshotRepo(repo), original);
+});
+
+type HubFixture = { root: string; repo: string; docs: string; flowDir: string; flow: FlowConfigInput; hub: HubServer; runIds: string[] };
+
+// One hub on real git with a fake agent; every worktree the runs made is removed afterwards.
+async function startHub(t: TestContext, agent: FakeAgent, flowExtra: FlowConfigInput = {}): Promise<HubFixture> {
+  assert.equal(os.homedir(), process.env.USERPROFILE);
+  const root = fs.mkdtempSync(path.join(os.homedir(), 'flow-e2e-'));
+  const repo = makeRepo(root);
+  const docs = path.join(root, 'docs');
+  fs.mkdirSync(docs);
+  const flowDir = path.join(root, 'flows');
+  const flow: FlowConfigInput = {
+    enabled: true,
+    combos: COMBOS.map((combo) => ({ ...combo })),
+    repos: [{ id: 'repo', path: repo }],
+    docDirs: [{ id: 'docs', path: docs }],
+    ...flowExtra,
+  };
+  const hubConfig = { host: '127.0.0.1', port: PORT, token: TOKEN };
+  fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify({ hub: hubConfig, flow }));
+  const hub = new HubServer({ hub: hubConfig, flow, notifications: { desktop: false, sound: false } }, {
+    flow: {
+      dir: flowDir, caps: ALL_CAPS, agent: agent.run,
+      termination: { confirmEnded: async () => 'ended', endHandle: async () => {} },
+      limits: async (ai, model) => ({ ai, model, limits: null, readAt: Date.now() }),
+    },
+    readGeminiLimits: async () => null,
+  });
+  const fx: HubFixture = { root, repo, docs, flowDir, flow, hub, runIds: [] };
+  t.after(async () => {
+    await hub.stop();
+    const prefixes = fx.runIds;
+    const worktrees = path.join(FLOW_DIR, 'worktrees');
+    for (const name of fs.existsSync(worktrees) ? fs.readdirSync(worktrees) : []) {
+      if (prefixes.some((id) => name === id || name.startsWith(`${id}-`))) {
+        fs.rmSync(path.join(worktrees, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+  });
+  await hub.start();
+  return fx;
+}
+
+async function saveDefinition(definition: { name: string; nodes: StepNode[]; edges: FlowRun['definition']['edges']; conductor?: object }): Promise<string> {
+  const listed = await fetch(`${BASE}/api/flows/definitions`, { headers: { ...AUTH, Connection: 'close' } });
+  assert.equal(listed.status, 200);
+  const { hash } = (await listed.json()) as { hash: string };
+  const saved = await post('/api/flows/definitions', { ...definition, baseHash: hash });
+  assert.equal(saved.status, 201, await saved.clone().text());
+  return ((await saved.json()) as { id: string }).id;
+}
+
+async function startRun(fx: HubFixture, defId: string, instruction: string): Promise<string> {
+  const started = await post(RUNS, { defId, instruction, repoId: 'repo', docDirId: 'docs' });
+  assert.equal(started.status, 201, await started.clone().text());
+  const { id } = ((await started.json()) as { run: FlowRun }).run;
+  fx.runIds.push(id);
+  return id;
+}
+
+const TIERED_PLAN = [
+  '# 계획',
+  '### T1: 첫 작업',
+  '첫 작업 본문',
+  '완료 조건: 첫 작업이 끝남',
+  '의존: 없음',
+  '파일: t1.txt, t1-extra.txt',
+  '### T2: 둘째 작업',
+  '둘째 작업 본문',
+  '완료 조건: 둘째 작업이 끝남',
+  '의존: 없음',
+  '파일: t2.txt',
+].join('\n');
+
+const node = (id: string, kind: StepNode['kind'], x: number, over: Partial<StepNode> = {}): StepNode => ({ id, kind, label: id, x, y: 0, ...over });
+
+test('a flow with a conductor, tiers, two reviewers and a helper question runs on real git', async (t) => {
+  const question = '버튼 색은 무엇으로 하나요?\n표 머리글도 알려 주세요.';
+  const answer = '버튼은 파란색, 머리글은 굵게';
+  const helperCalls: AgentRequest[] = [];
+  const asked: Array<{ code: number; out: string[]; err: string[] }> = [];
+  const fixBriefs: AgentRequest[] = [];
+  let rejected = false;
+  let fx!: HubFixture;
+
+  const agent = new FakeAgent();
+  agent.script = async (req, role) => {
+    if (role === 'plan') return { text: TIERED_PLAN };
+    if (role === 'helper') {
+      helperCalls.push(req);
+      return { text: answer };
+    }
+    if (role === 'conductor' && req.brief.includes('# 물음: 리뷰 지적 판정')) {
+      return { text: JSON.stringify({ rulings: [
+        { id: 'F1', action: 'fix', reason: '고칠 만함', dupOf: '' },
+        { id: 'F2', action: 'ask', reason: '사람이 볼 것', dupOf: '' },
+      ], summary: '하나는 고치고 하나는 묻는다' }) };
+    }
+    if (role === 'review') {
+      if (rejected || req.ai !== 'gemini' || !req.brief.includes('# 작업별 리뷰') || taskOf(req.brief) !== 'T2') return undefined;
+      rejected = true;
+      return { structured: { verdict: 'reject', findings: [
+        { severity: 'important', title: '이름이 어긋남', detail: '함수 이름을 고쳐라', file: 't2.txt' },
+        { severity: 'minor', title: '말투', detail: '문구를 다듬을지 정할 것', file: null },
+      ] } };
+    }
+    if (role === 'fix') {
+      fixBriefs.push(req);
+      fs.writeFileSync(path.join(req.cwd, 't2.txt'), 'T2 fixed\n');
+      return undefined;
+    }
+    if (role !== 'implement') return undefined;
+    const taskId = taskOf(req.brief);
+    assert.ok(taskId, 'implementation brief names its task');
+    fs.writeFileSync(path.join(req.cwd, `${taskId.toLowerCase()}.txt`), `${taskId} change\n`);
+    if (taskId !== 'T1') return undefined;
+    fs.writeFileSync(path.join(req.cwd, 't1-extra.txt'), 'T1 extra\n');
+    const ticket = ticketOf(req);
+    assert.ok(ticket, 'implementation brief carries an ask ticket');
+    const file = path.join(fx.root, 'question.md');
+    fs.writeFileSync(file, `\uFEFF${question}`, 'utf8');
+    const out: string[] = [];
+    const err: string[] = [];
+    const config: AppConfig = {
+      hub: { host: '127.0.0.1', port: PORT, token: TOKEN },
+      notifications: { desktop: false, sound: false }, webhooks: [], flow: fx.flow,
+    };
+    const code = await runFlowCli(['ask', '--ticket', ticket, '--helper', 'design', '--brief', file], {
+      config, env: {}, hubFetch: fetch,
+      store: new RunStore(path.join(fx.flowDir, 'runs')),
+      policy: new FlowPolicy(fx.flow),
+      readFile: (name: string) => fs.readFileSync(name, 'utf8'),
+      readStdin: async () => '',
+      out: (s: string) => { out.push(s); },
+      err: (s: string) => { err.push(s); },
+    });
+    asked.push({ code, out, err });
+    return undefined;
+  };
+  fx = await startHub(t, agent);
+  const original = await snapshotRepo(fx.repo);
+  const cookie = await socket(t, COOKIE);
+
+  const defId = await saveDefinition({
+    name: '지휘자 흐름',
+    nodes: [
+      node('chat', 'chat', 0, { roles: [{ ai: 'claude' }] }),
+      node('plan', 'write', 100, { roles: [{ ai: 'claude' }], write: { plan: true } }),
+      node('approve', 'approve', 200, { approve: { reworkTo: 'plan' } }),
+      node('implement', 'implement', 300, {
+        roles: [{ ai: 'claude' }],
+        implement: {
+          mode: 'parallel', maxParallel: 2,
+          tiers: {
+            order: ['상', '하'], rules: [{ tier: '상', when: [[{ kind: 'files', op: 'gte', value: 2 }]] }], rest: '하',
+            roles: { 상: [{ ai: 'codex' }], 하: [{ ai: 'claude' }] },
+          },
+          taskReview: { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]] },
+          askable: [{ name: 'design', roles: [{ ai: 'gemini' }], about: '화면 디자인' }],
+        },
+      }),
+      node('final-review', 'review', 400, { roles: [{ ai: 'codex' }], review: { reworkTo: 'implement' } }),
+      node('report', 'report', 500),
+    ],
+    edges: [
+      { from: 'chat', to: 'plan', kind: 'next' },
+      { from: 'plan', to: 'approve', kind: 'next' },
+      { from: 'approve', to: 'implement', kind: 'next' },
+      { from: 'implement', to: 'final-review', kind: 'next' },
+      { from: 'final-review', to: 'report', kind: 'next' },
+      { from: 'approve', to: 'plan', kind: 'reject' },
+      { from: 'final-review', to: 'implement', kind: 'reject' },
+    ],
+    conductor: { roles: [{ ai: 'claude' }] },
+  });
+
+  const id = await startRun(fx, defId, '두 작업을 등급별로 만든다');
+  await until(() => detail(id), (r) => r.steps.chat?.pause?.kind === 'chat', 'chat pause');
+  assert.equal((await post(`${RUNS}/${id}/chat/confirm`, { nodeId: 'chat' })).status, 200);
+  const awaiting = await until(() => detail(id), (r) => r.steps.approve?.pause?.kind === 'approve', 'approval pause');
+  const approval = awaiting.steps.approve.pause!;
+  if (approval.kind !== 'approve') return assert.fail('not an approval');
+  const approved = await cookie.decide({ runId: id, nodeId: 'approve', visit: approval.visit, action: 'approve', artifactVersion: approval.artifactVersion });
+  assert.equal(approved.ok, true, approved.error);
+
+  const asking = await until(() => detail(id),
+    (r) => r.steps.implement?.tasks?.T2?.pause?.kind === 'conductor_ask' || ['done', 'failed', 'aborted'].includes(r.status),
+    'T2 conductor_ask');
+  const tasks = asking.steps.implement.tasks!;
+  const pause = tasks.T2.pause;
+  if (pause?.kind !== 'conductor_ask') return assert.fail(JSON.stringify(tasks));
+  assert.equal(tasks.T1.pause, undefined);
+  assert.equal(asking.steps.implement.pause, undefined);
+  assert.deepEqual(pause.findings.map((f) => [f.id, f.title]), [['F1', '이름이 어긋남'], ['F2', '말투']]);
+  assert.deepEqual(pause.rulings.map((r) => [r.id, r.action]), [['F1', 'fix'], ['F2', 'ask']]);
+  assert.equal(fixBriefs.length, 0);
+
+  const ruled = await cookie.decide({
+    runId: id, nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' }, taskId: 'T2',
+  });
+  assert.equal(ruled.ok, true, ruled.error);
+  const done = await until(() => detail(id), (r) => !['running', 'awaiting'].includes(r.status), 'run end');
+  assert.equal(done.status, 'done', JSON.stringify(Object.values(done.steps).map((s) => [s.nodeId, s.status, s.pause, s.tasks])));
+
+  const step = done.steps.implement;
+  assert.deepEqual(step.taskTiers, { T1: { tier: '상', by: 'rule' }, T2: { tier: '하', by: 'rule' } });
+  const builds = step.attempts.filter((a) => a.role === 'implement');
+  assert.deepEqual(builds.map((a) => [a.taskId, a.tier, a.ai]).sort(), [['T1', '상', 'codex'], ['T2', '하', 'claude']]);
+  const reviewers = step.attempts.filter((a) => a.role === 'review' && a.taskId === 'T1');
+  assert.deepEqual(reviewers.map((a) => [a.reviewer, a.ai]).sort(), [[0, 'codex'], [1, 'gemini']]);
+
+  assert.deepEqual(asked, [{ code: 0, out: [answer], err: [] }]);
+  assert.equal(helperCalls.length, 1);
+  assert.ok(helperCalls[0].brief.includes(question), helperCalls[0].brief);
+  assert.equal(helperCalls[0].brief.includes('\uFEFF'), false);
+  assert.equal(helperCalls[0].ai, 'gemini');
+  const helper = step.attempts.filter((a) => a.role === 'helper');
+  const t1Build = builds.find((a) => a.taskId === 'T1')!;
+  assert.deepEqual(helper.map((a) => [a.parent, a.taskId, a.side, a.outcome]), [[t1Build.id, 'T1', true, 'completed']]);
+
+  assert.equal(fixBriefs.length, 1);
+  assert.match(fixBriefs[0].brief, /- F1 \[important\] 이름이 어긋남/);
+  assert.doesNotMatch(fixBriefs[0].brief, /말투/);
+  assert.deepEqual(step.taskRework.T2, { count: 1, extra: 0 });
+  assert.deepEqual(done.decisions.filter((d) => d.taskId).map((d) => [d.action, d.taskId, d.rulings]),
+    [['rule_findings', 'T2', { F1: 'fix', F2: 'keep' }]]);
+
+  const log = done.conductor?.log ?? [];
+  assert.deepEqual(log.filter((e) => e.kind === 'brief').map((e) => e.taskId).sort(), ['T1', 'T2']);
+  assert.deepEqual(log.filter((e) => e.kind === 'findings').map((e) => [e.taskId, e.decision, e.applied]), [
+    ['T2', '고침 1 · 둠 0 · 사람에게 1', 'auto'],
+    ['T2', '고침 1 · 둠 1', 'person'],
+  ]);
+  assert.equal(log.some((e) => e.kind === 'ask'), false);
+
+  assert.ok(done.baseCommit);
+  const merges = git(fx.repo, 'log', '--merges', '--format=%s', `${done.baseCommit}..flow/${id}`).trim().split('\n').sort();
+  assert.deepEqual(merges, ['Merge T1: 첫 작업', 'Merge T2: 둘째 작업']);
+  assert.equal(git(fx.repo, 'show', `flow/${id}:t2.txt`), 'T2 fixed\n');
+  assert.equal(git(fx.repo, 'show', `flow/${id}:t1-extra.txt`), 'T1 extra\n');
+  assert.equal(await snapshotRepo(fx.repo), original);
+  assert.ok(fs.readdirSync(fx.docs).includes(`${id}-report-v1.md`));
+});
+
+test('a loop flow runs a real check command until it passes', async (t) => {
+  let rounds = 0;
+  const agent = new FakeAgent();
+  agent.script = (req, role) => {
+    if (role !== 'loop') return undefined;
+    rounds += 1;
+    fs.writeFileSync(path.join(req.cwd, rounds === 1 ? 'step1.txt' : 'done.txt'), `round ${rounds}\n`);
+    return undefined;
+  };
+  const fx = await startHub(t, agent, {
+    commands: [{
+      id: 'check', label: '완료 파일 확인', cwd: 'worktree', needsApprove: false,
+      run: [process.execPath, '-e', "process.exit(require('fs').existsSync('done.txt') ? 0 : 1)"],
+    }],
+  });
+  const original = await snapshotRepo(fx.repo);
+  const defId = await saveDefinition({
+    name: '반복 흐름',
+    nodes: [
+      node('loop', 'implement', 0, {
+        roles: [{ ai: 'claude' }],
+        implement: { mode: 'loop', loop: { goal: { text: 'done.txt를 만든다' }, command: 'check', maxRounds: 5 } },
+      }),
+      node('report', 'report', 100),
+    ],
+    edges: [{ from: 'loop', to: 'report', kind: 'next' }],
+  });
+
+  const id = await startRun(fx, defId, '확인 명령이 통과할 때까지 반복한다');
+  const done = await until(() => detail(id), (r) => !['running', 'awaiting'].includes(r.status), 'run end');
+  assert.equal(done.status, 'done', JSON.stringify(Object.values(done.steps).map((s) => [s.nodeId, s.status, s.pause, s.loop])));
+
+  const loop = done.steps.loop.loop!;
+  assert.deepEqual(loop.rounds.map((r) => [r.no, r.check?.ok, r.check?.code, r.outcome]), [
+    [1, false, 1, 'not_yet'],
+    [2, true, 0, 'achieved'],
+  ]);
+  assert.equal(rounds, 2);
+  const progress = fs.readFileSync(path.join(fx.flowDir, 'loop', id, 'loop-loop.md'), 'utf8');
+  assert.deepEqual(progress.match(/^## 바퀴 \d+$/gm), ['## 바퀴 1', '## 바퀴 2']);
+  assert.match(progress, /## 바퀴 1\n- 커밋: [0-9a-f]+\n- 확인 명령: 실패\(코드 1\)/);
+  assert.match(progress, /## 바퀴 2\n- 커밋: [0-9a-f]+\n- 확인 명령: 통과/);
+
+  assert.ok(done.baseCommit);
+  assert.deepEqual(git(fx.repo, 'log', '--reverse', '--format=%s', `${done.baseCommit}..flow/${id}`).trim().split('\n'),
+    ['flow: loop round 1', 'flow: loop round 2']);
+  assert.equal(git(fx.repo, 'show', `flow/${id}:done.txt`), 'round 2\n');
+  assert.equal(await snapshotRepo(fx.repo), original);
 });

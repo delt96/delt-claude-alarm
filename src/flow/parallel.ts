@@ -1,7 +1,9 @@
 import { logger } from '../shared/logger.js';
+import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
-  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, join, messageOf, notCompleted, reviewTask, sameThread, short, taskSection,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, folderSection, implementRoles, join, messageOf, notCompleted, reviewTask, sameThread, short,
+  taskBriefNote, taskHelperNotes, taskSection, taskTier,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
@@ -11,8 +13,8 @@ type TaskPauseBody = DistributiveOmit<TaskPause, 'visit'>;
 const unended = (a: Attempt) => a.termination === 'running' || a.termination === 'unconfirmed' || a.termination === 'abandoned';
 
 // A task's own unconfirmed calls and recorded reason hold back that task only, never the step or the other tasks.
-export function taskRetryBlock(step: StepState, taskId: string): string | null {
-  const open = step.attempts.filter((a) => a.lane === taskId && unended(a)).map((a) => `호출 ${a.no}`);
+export function taskRetryBlock(step: StepState, taskId: string, liveSide?: ReadonlySet<string>): string | null {
+  const open = step.attempts.filter((a) => a.lane === taskId && unended(a) && !liveSide?.has(a.id)).map((a) => `호출 ${a.no}`);
   const reason = step.tasks?.[taskId]?.retryBlockedReason;
   if (open.length > 0) return `작업 ${taskId}의 이전 AI 호출 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
   return reason ?? null;
@@ -28,6 +30,8 @@ function asTaskPause(body: PauseBody): { status: TaskState['status']; pause: Tas
       return { status: 'limit_wait', pause: body };
     case 'review_exhausted':
       return { status: 'awaiting', pause: { kind: 'review_exhausted', findings: body.findings, reworkCount: body.reworkCount, maxRework: body.maxRework } };
+    case 'conductor_ask':
+      return { status: 'awaiting', pause: { kind: 'conductor_ask', findings: body.findings, rulings: body.rulings, summary: body.summary } };
     case 'failure':
       return { status: 'failed', pause: body };
     default:
@@ -36,12 +40,14 @@ function asTaskPause(body: PauseBody): { status: TaskState['status']; pause: Tas
 }
 
 function pauseTask(ctx: StepContext, taskId: string, status: TaskState['status'], pause: TaskPauseBody): boolean {
-  return ctx.progress((s, r) => {
+  const paused = ctx.progress((s, r) => {
     const t = s.tasks![taskId];
     t.status = status;
     r.pauseSeq += 1;
     t.pause = { ...pause, visit: r.pauseSeq } as TaskPause;
   });
+  if (paused) ctx.pausedTask(taskId);
+  return paused;
 }
 
 function recordMerged(s: StepState, taskId: string, at: number, mergeCommit: string | null): void {
@@ -56,15 +62,6 @@ function recordMerged(s: StepState, taskId: string, at: number, mergeCommit: str
   (s.taskEvents ??= []).push(mergeCommit
     ? { at, taskId, kind: 'merged', detail: short(mergeCommit) }
     : { at, taskId, kind: 'merged_empty', detail: '' });
-}
-
-function folderSection(task: PlanTask): string {
-  const files = task.files === undefined ? '정해지지 않음' : task.files.length === 0 ? '없음' : task.files.join(', ');
-  return [
-    '# 작업 폴더',
-    '지금 폴더는 이 작업만을 위한 worktree다. 다른 작업이 각자의 worktree에서 동시에 돌고 있으니 이 작업의 범위 밖은 고치지 않는다.',
-    `이 작업의 파일: ${files}`,
-  ].join('\n');
 }
 
 async function reworkSection(ctx: StepContext, rework: NonNullable<TaskState['rework']>, worktree: string): Promise<string> {
@@ -114,13 +111,15 @@ async function keepOldBranch(ctx: StepContext, task: PlanTask): Promise<StepOutc
   }) ? null : STALE;
 }
 
-async function runTask(ctx: StepContext, task: PlanTask, context: string): Promise<StepOutcome | null> {
+async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, context: string): Promise<StepOutcome | null> {
   const node = ctx.node;
+  const tier = await taskTier(ctx, tasks, task);
+  const roles = implementRoles(node, tier);
   const kept = await keepOldBranch(ctx, task);
   if (kept) return kept;
   let state = taskStates(ctx)[task.id];
   if (state.worktree === undefined || state.headBefore === undefined) {
-    const limited = await ctx.checkLimit(node.ai!, node.model!, 'implement');
+    const limited = await ctx.checkLimit(roles, 'implement');
     if (limited) return { type: 'pause', pause: limited };
     let head: string;
     let made: { worktree: string; branch: string };
@@ -147,18 +146,21 @@ async function runTask(ctx: StepContext, task: PlanTask, context: string): Promi
   if (state.stage !== 'review') {
     const message = `flow: ${task.id} ${task.title}`;
     const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
+    const note = await taskBriefNote(ctx, tasks, task, task.id);
+    const help = await taskHelperNotes(ctx, tasks, task, place);
+    if (help === null) return STALE;
     const c = await ctx.callAgent({
-      ai: node.ai!, model: node.model!, effort: node.effort!, limitKind: 'implement',
-      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework]), writes: true,
+      roles, limitKind: 'implement', tier: tier ?? undefined,
+      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework, note, help]), writes: true,
       taskId: task.id, headBefore, cwd: place.worktree, lane: task.id,
-      threadRef: sameThread(ctx.run().steps[node.id], node, task.id), keepThread: true, commitMessage: message, role: 'implement',
+      threadRef: sameThread(ctx.run().steps[node.id], task.id), keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
     const committed = await commitAttempt(ctx, c.attemptId, message, place);
     if (committed) return committed;
   }
-  if (node.implement?.reviewEach) {
+  if (taskReviewOf(node.implement)) {
     if (!ctx.progress((s) => {
       const t = s.tasks![task.id];
       t.status = 'reviewing';
@@ -210,13 +212,15 @@ async function mergeOne(ctx: StepContext, task: PlanTask): Promise<StepOutcome |
   }
   if (!merged.ok) {
     const files = merged.files;
-    return ctx.progress((s, r) => {
+    const paused = ctx.progress((s, r) => {
       const t = s.tasks![task.id];
       t.status = 'awaiting';
       r.pauseSeq += 1;
       t.pause = { kind: 'merge_conflict', files, visit: r.pauseSeq };
       (s.taskEvents ??= []).push({ at: ctx.now(), taskId: task.id, kind: 'conflict', detail: files.join(', ') });
-    }) ? null : STALE;
+    });
+    if (paused) ctx.pausedTask(task.id);
+    return paused ? null : STALE;
   }
   const commit = merged.commit;
   if (!ctx.progress((s) => recordMerged(s, task.id, ctx.now(), commit))) return STALE;
@@ -228,7 +232,7 @@ async function recoverActive(ctx: StepContext, task: PlanTask): Promise<StepOutc
   const step = ctx.run().steps[ctx.node.id];
   const state = step.tasks![task.id];
   const failed = (error: string) => (pauseTask(ctx, task.id, 'failed', { kind: 'failure', error }) ? null : STALE);
-  const blocked = taskRetryBlock(step, task.id);
+  const blocked = taskRetryBlock(step, task.id, ctx.liveSideIds());
   if (blocked) return failed(blocked);
   const pending = step.attempts.find((a) => a.lane === task.id && a.pendingCommit !== undefined);
   if (pending && state.worktree !== undefined) {
@@ -367,7 +371,7 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
     }
     const failure = result.type === 'fail' ? result.error : `작업 ${task.id}: 예상하지 못한 결과(${result.type})`;
     // A call whose end is unconfirmed may still be writing in the task worktree: a new call there must wait for a person.
-    const blocked = taskRetryBlock(ctx.run().steps[ctx.node.id], task.id);
+    const blocked = taskRetryBlock(ctx.run().steps[ctx.node.id], task.id, ctx.liveSideIds());
     const error = blocked ? `${failure}\n${blocked}` : failure;
     const retry = !blocked && taskStates(ctx)[task.id].failures < retries;
     const recorded = retry
@@ -387,7 +391,7 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       t.status = t.stage === 'review' ? 'reviewing' : 'running';
       delete t.pause;
     })) return false;
-    const work = runTask(ctx, task, context)
+    const work = runTask(ctx, tasks, task, context)
       .catch((err: unknown) => fail(messageOf(err)))
       .then((result) => {
         running.delete(task.id);

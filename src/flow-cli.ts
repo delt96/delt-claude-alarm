@@ -1,4 +1,4 @@
-import type { StartInput } from './flow/engine.js';
+import type { AskInput, StartInput } from './flow/engine.js';
 import { containedRealPath } from './flow/paths.js';
 import type { FlowPolicy } from './flow/policy.js';
 import type { RunStore } from './flow/run-store.js';
@@ -9,7 +9,8 @@ import { resolveWorkflowsHub } from './workflows-cli.js';
 
 export const FLOW_USAGE = `  claude-alarm flow start --flow <id> --task <text|-> --repo <id> --docs <id> [--from chat|write|implement] [--prior <file|->]
   claude-alarm flow status <runId>
-  claude-alarm flow list`;
+  claude-alarm flow list
+  claude-alarm flow ask --ticket <ticket> --helper <name> --brief <file|->`;
 
 const START_FLAGS = ['--flow', '--task', '--repo', '--docs', '--from', '--prior'];
 const RUNS_PATH = '/api/flows/runs';
@@ -26,15 +27,22 @@ type FlowCliDeps = {
   err: (s: string) => void;
 };
 
-async function startInput(args: string[], deps: FlowCliDeps): Promise<StartInput> {
+const errorMessage = (err: unknown) => err instanceof Error ? err.message : String(err);
+
+function parseOptions(args: string[], flags: readonly string[]): Map<string, string> {
   const options = new Map<string, string>();
   for (let i = 0; i < args.length; i += 2) {
     const flag = args[i];
     const value = args[i + 1];
-    if (!START_FLAGS.includes(flag)) throw new Error(`알 수 없는 옵션 ${flag}`);
+    if (!flags.includes(flag)) throw new Error(`알 수 없는 옵션 ${flag}`);
     if (value === undefined) throw new Error(`${flag} 값이 필요함`);
     options.set(flag, value);
   }
+  return options;
+}
+
+async function startInput(args: string[], deps: FlowCliDeps): Promise<StartInput> {
+  const options = parseOptions(args, START_FLAGS);
   const defId = options.get('--flow');
   const task = options.get('--task');
   const repoId = options.get('--repo');
@@ -80,13 +88,31 @@ export async function runFlowCli(argv: string[], deps: FlowCliDeps): Promise<num
   const usage = `Usage:\n${FLOW_USAGE}`;
   if (args.length === 0 && (command === 'help' || command === '--help' || command === '-h')) return print(usage);
 
-  let payload: StartInput | undefined;
+  let payload: StartInput | AskInput | undefined;
   let runId: string | undefined;
   if (command === 'start') {
     try {
       payload = await startInput(args, deps);
     } catch (error) {
-      return fail(`${error instanceof Error ? error.message : String(error)}\n${usage}`);
+      return fail(`${errorMessage(error)}\n${usage}`);
+    }
+  } else if (command === 'ask') {
+    let options: Map<string, string>;
+    try {
+      options = parseOptions(args, ['--ticket', '--helper', '--brief']);
+    } catch (error) {
+      return fail(`${errorMessage(error)}\n${usage}`);
+    }
+    const ticket = options.get('--ticket');
+    const helper = options.get('--helper');
+    const file = options.get('--brief');
+    if (!ticket || !helper || !file) return fail(usage);
+
+    try {
+      const brief = file === '-' ? await deps.readStdin() : deps.readFile(file);
+      payload = { ticket, helper, brief: brief.replace(/^\uFEFF/, '') };
+    } catch (error) {
+      return fail(`질문 파일을 읽지 못함: ${errorMessage(error)}`);
     }
   } else if (command === 'status') {
     if (args.length !== 1 || !isSafeId(args[0])) return fail(usage);
@@ -98,7 +124,7 @@ export async function runFlowCli(argv: string[], deps: FlowCliDeps): Promise<num
   }
 
   const { baseUrl, token } = resolveWorkflowsHub(deps.config.hub, deps.env);
-  const url = `${baseUrl}${RUNS_PATH}${runId ? `/${runId}` : ''}`;
+  const url = baseUrl + (command === 'ask' ? '/api/flows/ask' : `${RUNS_PATH}${runId ? `/${runId}` : ''}`);
   const headers = new Headers(token ? { Authorization: `Bearer ${token}` } : undefined);
   if (payload) headers.set('Content-Type', 'application/json');
   const request: RequestInit = payload ? { method: 'POST', headers, body: JSON.stringify(payload) } : { headers };
@@ -106,12 +132,25 @@ export async function runFlowCli(argv: string[], deps: FlowCliDeps): Promise<num
   try {
     response = await deps.hubFetch(url, request);
   } catch {
-    if (command === 'start') return fail('허브가 꺼져 있다');
+    if (command === 'start' || command === 'ask') return fail('허브가 꺼져 있다');
     if (runId) {
       const line = runLine(deps.store.get(runId));
       return line ? print(line) : fail(`저장된 실행 기록을 찾을 수 없음 (${runId})`);
     }
     return print(deps.store.list().map(runLine).filter(Boolean).join('\n') || '실행 기록 없음');
+  }
+
+  const invalidBody = `허브 응답 ${response.status}의 본문 형식이 올바르지 않음`;
+  if (command === 'ask') {
+    const result = await response.text().then((body): unknown => {
+      const lastLine = body.split('\n').reverse().find((line) => line.trim() !== '');
+      return lastLine === undefined ? undefined : JSON.parse(lastLine);
+    }).catch(() => undefined);
+    if (isRecord(result)) {
+      if (typeof result.answer === 'string') return print(result.answer);
+      if (typeof result.error === 'string') return fail(result.error);
+    }
+    return fail(invalidBody);
   }
 
   const result: unknown = await response.json().catch(() => undefined);
@@ -126,5 +165,5 @@ export async function runFlowCli(argv: string[], deps: FlowCliDeps): Promise<num
     const lines = body.runs.map(runLine);
     if (lines.every(Boolean)) return print(lines.join('\n') || '실행 기록 없음');
   }
-  return fail(`허브 응답 ${response.status}의 본문 형식이 올바르지 않음`);
+  return fail(invalidBody);
 }

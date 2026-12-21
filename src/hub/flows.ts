@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
+import { fileURLToPath } from 'node:url';
+import { AGENT_CAPS, confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
 import { FlowCatalog } from '../flow/catalog.js';
 import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition } from '../flow/def-store.js';
 import { mainPath } from '../flow/definition.js';
@@ -25,18 +26,21 @@ type FlowRuns = Extract<ChannelMessage, { type: 'flow_runs' }>;
 type FlowDecisionResult = Extract<ChannelMessage, { type: 'flow_decision_result' }>;
 type Body = Record<string, unknown>;
 
-export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'termination'>> & {
+export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'termination' | 'askCommand'>> & {
   dir?: string;
+  askKeepaliveMs?: number;
 };
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
 const START_KINDS = ['chat', 'write', 'implement'] as const;
-const DECISION_ACTIONS = ['approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task'] as const;
+const DECISION_ACTIONS = [
+  'approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task', 'rule_findings', 'loop_more', 'loop_next_model',
+] as const;
 const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
 const DEFINITIONS = '/api/flows/definitions';
 const DEFINITION_ROUTE = /^\/api\/flows\/definitions\/([^/]+?)(\/delete)?$/;
-const SAVE_FIELDS = ['name', 'nodes', 'edges', 'baseHash'] as const;
+const SAVE_FIELDS = ['name', 'nodes', 'edges', 'conductor', 'baseHash'] as const;
 
 const bad = (error: string) => new FlowError('bad_request', error);
 const notFound = () => new FlowError('not_found', 'Not found');
@@ -99,6 +103,10 @@ function integer(value: unknown, field: string, minimum: number): number {
   return value;
 }
 
+function isRulings(value: unknown): value is Record<string, 'fix' | 'keep'> {
+  return isRecord(value) && Object.values(value).every((v) => v === 'fix' || v === 'keep');
+}
+
 const FLOW_STATUS = { bad_request: 400, not_found: 404, conflict: 409, forbidden: 403 } as const;
 
 function publicError(err: unknown): { status: number; error: string } {
@@ -123,11 +131,18 @@ function summarize({ id, rev, defName, repoId, status, current, createdAt, updat
   return { id, rev, defName, repoId, status, current, createdAt, updatedAt };
 }
 
+export function resolveCliScript(baseDir: string): string | undefined {
+  return [path.join(baseDir, '..', 'cli.js'), path.join(baseDir, 'cli.js')]
+    .find((file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile());
+}
+
 export class FlowManager {
   private readonly store: RunStore;
   private readonly catalog: FlowCatalog;
   private readonly engine: FlowEngine;
+  private readonly caps: typeof AGENT_CAPS;
   private readonly defFile: string;
+  private readonly askKeepaliveMs: number;
   private readonly pending = new Map<string, { run: FlowRun; timer: ReturnType<typeof setTimeout> }>();
   private policy: FlowPolicy;
   private policyMtime?: number;
@@ -145,14 +160,19 @@ export class FlowManager {
     const policy = () => this.readPolicy();
     this.defFile = path.join(dir, 'definitions.json');
     this.catalog = new FlowCatalog({ file: this.defFile, policy });
+    this.askKeepaliveMs = options.askKeepaliveMs ?? 20_000;
+    this.caps = options.caps ?? AGENT_CAPS;
+    const script = resolveCliScript(path.dirname(fileURLToPath(import.meta.url)));
     this.engine = new FlowEngine({
       store: this.store, policy, catalog: this.catalog,
       agent: options.agent ?? makeAgentRunner(),
-      caps: options.caps,
+      caps: this.caps,
       limits: options.limits,
       termination: options.termination ?? { confirmEnded, endHandle },
       docsWriter: writeContainedDoc,
       now: Date.now,
+      askCommand: options.askCommand ?? (script ? [process.execPath, script] : ['claude-alarm']),
+      runDir: path.join(dir, 'loop'),
     });
     this.engine.on('run', this.queueRun);
   }
@@ -192,6 +212,10 @@ export class FlowManager {
         return;
       }
       this.requireWritable();
+      if (pathname === '/api/flows/ask') {
+        await this.handleAsk(req, res);
+        return;
+      }
       if (pathname === '/api/flows/runs') {
         const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = await readFlowBody(req,
           ['defId', 'instruction', 'repoId', 'docDirId', 'startKind', 'priorArtifact']);
@@ -248,9 +272,10 @@ export class FlowManager {
     const result = decisionResult(value);
     try {
       this.requireWritable();
-      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId']);
-      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId } = value;
+      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings']);
+      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings } = value;
       if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
+      if (rulings !== undefined && !isRulings(rulings)) throw bad('rulings 값이 올바르지 않음');
       await this.engine.decide(id(runId, 'runId'), {
         nodeId: id(nodeId, 'nodeId'), visit: integer(visit, 'visit', 0),
         action: oneOf(action, DECISION_ACTIONS, 'action'),
@@ -258,10 +283,39 @@ export class FlowManager {
         comment,
         reworkTo: reworkTo === undefined ? undefined : id(reworkTo, 'reworkTo'),
         ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }),
+        ...(rulings !== undefined && { rulings }),
       });
       return { ...result, ok: true };
     } catch (err) {
       return { ...result, error: publicError(err).error };
+    }
+  }
+
+  private async handleAsk(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const { ticket, helper, brief } = await readFlowBody(req, ['ticket', 'helper', 'brief']);
+    this.requireWritable();
+    const input = { ticket: text(ticket, 'ticket'), helper: text(helper, 'helper'), brief: text(brief, 'brief') };
+    if (res.destroyed) return;
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    const canWrite = () => !res.destroyed && !res.writableEnded;
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+    const keepalive = setInterval(() => {
+      if (canWrite()) res.write('\n');
+    }, this.askKeepaliveMs);
+    try {
+      res.flushHeaders();
+      const reply = await this.engine.ask(input, controller.signal);
+      const line = reply.ok ? { answer: reply.answer } : { error: reply.error };
+      if (canWrite()) res.end(`${JSON.stringify(line)}\n`);
+    } catch (err) {
+      logger.error('Flow ask failed:', err);
+      if (canWrite()) res.end('{"error":"Internal server error"}\n');
+    } finally {
+      clearInterval(keepalive);
     }
   }
 
@@ -276,9 +330,9 @@ export class FlowManager {
         json(res, 200, { hash });
         return;
       }
-      const { name, nodes, edges, baseHash } = await readFlowBody(req, SAVE_FIELDS);
+      const { name, nodes, edges, conductor, baseHash } = await readFlowBody(req, SAVE_FIELDS);
       const saved = saveDefinition(this.defFile, {
-        id: defId, name: nonblank(name, 'name'), nodes, edges, baseHash: text(baseHash, 'baseHash'),
+        id: defId, name: nonblank(name, 'name'), nodes, edges, conductor, baseHash: text(baseHash, 'baseHash'),
       }, { policy: this.readPolicy() });
       json(res, defId === undefined ? 201 : 200, saved);
     } catch (err) {
@@ -305,8 +359,10 @@ export class FlowManager {
       if (this.policyProblem) problems.push(this.policyProblem);
       json(res, 200, {
         flows, empty, problems,
+        geminiWrite: this.caps.gemini.fullWrite,
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         repos: policy.repoIds(), docDirs: policy.docDirIds(),
+        commands: policy.commandList().map(({ id, label, cwd, needsApprove }) => ({ id, label, cwd, needsApprove })),
       });
       return;
     }

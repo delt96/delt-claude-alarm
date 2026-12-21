@@ -5,6 +5,11 @@ export function normalizePlanPath(raw: string): string {
   return raw.trim().replace(/^`+|`+$/g, '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
+export function markWord(s: string): string {
+  const colon = Math.max(s.lastIndexOf(':'), s.lastIndexOf('：'));
+  return s.slice(colon + 1).replace(/^[\s\u200B\u2060]+|[\s\u200B\u2060]+$/gu, '');
+}
+
 function pathPrefix(entry: string): string | undefined {
   const star = entry.indexOf('*');
   if (star >= 0) return entry.slice(0, star);
@@ -54,8 +59,10 @@ type PendingTask = {
   completion?: { line: number; value: string };
   deps?: string[];
   files?: string[];
+  marks?: string[];
   depsSeen?: boolean;
   filesSeen?: boolean;
+  marksSeen?: boolean;
 };
 
 function splitList(value: string): string[] {
@@ -106,6 +113,7 @@ export function parsePlanTasks(markdown: string):
       const planTask: PlanTask = { id: task.id, title: task.title, body: task.body.slice(0, task.bodyEnd).join('\n'), done: task.completion.value };
       if (task.deps) planTask.deps = task.deps;
       if (task.files) planTask.files = task.files;
+      if (task.marks) planTask.marks = task.marks;
       tasks.push(planTask);
     }
   }
@@ -166,6 +174,16 @@ export function parsePlanTasks(markdown: string):
           else current.files = files;
         }
         continue;
+      }
+
+      if (current && !current.marksSeen) {
+        const label = /^표시\s*[:：]/.exec(content);
+        if (label) {
+          current.marksSeen = true;
+          const marks = content.slice(label[0].length).split(/[,，]/).map(markWord).filter(word => !isBlank(word));
+          if (marks.length > 0) current.marks = marks;
+          continue;
+        }
       }
 
       if (current && !current.completion) {

@@ -6,21 +6,33 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { confirmEnded, endHandle, type AgentResult } from '../src/flow/agents.js';
+import { confirmEnded, endHandle, type AgentRequest, type AgentResult } from '../src/flow/agents.js';
 import { resolveDefinition } from '../src/flow/catalog.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { RunStore } from '../src/flow/run-store.js';
-import { commitBase } from '../src/flow/steps.js';
-import type { FlowRun } from '../src/flow/types.js';
+import { BRIEF_HEAD, EXECUTORS, commitBase, reworkNotes } from '../src/flow/steps.js';
+import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
+import { markFormatLine } from '../src/flow/tiers.js';
+import type { ConductorSetup, FlowRun, HelperRule, ImplementSetup, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
 import {
-  ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup,
+  ALL_CAPS, COMBOS, PLAN_TEXT, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup, ticketOf,
+  type Script, type SetupOptions,
 } from './helpers/flow-engine-fixture.js';
 
 const FAIL = (error: string, over: Partial<AgentResult> = {}): Partial<AgentResult> => ({ status: 'failed', text: null, error, ...over });
 const REJECT = { structured: { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '이 부분을 고쳐라', file: null }] } };
 const BUSY_CODEX = { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 };
+
+const FILE_TIERS: TierSetup = {
+  order: ['하', '상'],
+  rules: [{ tier: '상', when: [[{ kind: 'files', op: 'gte', value: 2 }]] }],
+  rest: '하',
+  roles: { 상: [{ ai: 'codex' }], 하: [{ ai: 'claude' }] },
+};
+const TWO_FILE_PLAN = '### T1: 첫 작업\n완료 조건: 첫 작업이 끝남\n파일: a.txt, b.txt';
+const ONE_FILE_REPLAN = '### T1: 첫 작업\n완료 조건: 첫 작업이 끝남\n파일: a.txt';
 
 function resolvedDef(defId: string) {
   const result = resolveDefinition(PRESETS.find((p) => p.id === defId)!, new FlowPolicy({ combos: COMBOS.map((c) => ({ ...c })) }));
@@ -69,11 +81,11 @@ test('(a) design-then-implement runs chat, implement, review and report with the
   assert.deepEqual(run.definition, resolved.def);
   const node = (id: string) => resolved.def.nodes.find((n) => n.id === id)!;
   assert.deepEqual(fx.agent.calls.map((c) => [roleOf(c), c.ai, c.model, c.effort, c.writes]), [
-    ['summary', 'claude', node('chat').model, node('chat').effort, false],
-    ['implement', 'codex', node('implement').model, node('implement').effort, true],
-    ['review', 'codex', node('review').model, node('review').effort, false],
+    ['summary', 'claude', node('chat').roles![0].model, node('chat').roles![0].effort, false],
+    ['implement', 'codex', node('implement').roles![0].model, node('implement').roles![0].effort, true],
+    ['review', 'codex', node('review').roles![0].model, node('review').roles![0].effort, false],
   ]);
-  assert.equal(node('chat').model, 'claude-m');
+  assert.equal(node('chat').roles![0].model, 'claude-m');
   assert.equal(worktreeAtFirstCall, true);
   for (const call of fx.agent.calls) assert.equal(call.cwd, run.worktree);
   assert.deepEqual(Object.values(run.steps).map((s) => [s.nodeId, s.status]), [
@@ -224,7 +236,7 @@ test('(d) limits are read for each attempt, retry and per-task review with that 
   assert.deepEqual(attempts.map((a) => roleOfAttempt(run, a.id)), ['summary', 'plan', 'implement', 'implement', 'review', 'implement', 'review', 'review']);
   assert.deepEqual(attempts.map((a) => a.role ?? '-'), ['-', '-', 'implement', 'implement', 'review', 'implement', 'review', '-']);
   assert.deepEqual(fx.limitCalls, attempts.flatMap((a) => [[a.ai, a.model], [a.ai, a.model]]));
-  const reviewEach = run.definition.nodes.find((n) => n.id === 'implement')!.implement!.reviewEach!;
+  const reviewEach = run.definition.nodes.find((n) => n.id === 'implement')!.implement!.taskReview!.reviewers[0][0];
   const taskReview = run.steps.implement.attempts.find((a) => a.ai === reviewEach.ai && a.taskId === 'T1' && !a.checkpoint.headBefore)!;
   assert.equal(taskReview.limitBefore?.model, reviewEach.model);
   for (const a of attempts) {
@@ -353,10 +365,8 @@ test('preflight allows a Claude implementation only with full access and still r
   const withAi = (ai: 'claude' | 'gemini') => {
     const def = structuredClone(resolved.def);
     const node = def.nodes.find((n) => n.kind === 'implement')!;
-    node.ai = ai;
     const combo = COMBOS.find((c) => c.ai === ai)!;
-    node.model = combo.model;
-    node.effort = combo.effort;
+    node.roles = [{ ai, model: combo.model, effort: combo.effort }];
     return def;
   };
   const claudeProblems = fx.engine.preflight(withAi('claude'), 'implement').filter((r) => r.includes('(claude)') && r.includes('"implement"'));
@@ -364,6 +374,25 @@ test('preflight allows a Claude implementation only with full access and still r
   assert.ok(fx.engine.preflight(withAi('gemini'), 'implement').some((r) => r.includes('(gemini)')));
   fx.setPolicy({ allowFullAccessImplement: false });
   assert.ok(fx.engine.preflight(withAi('claude'), 'implement').some((r) => r.includes('(claude)') && r.includes('전체 권한이 꺼져 있음')));
+});
+
+test('a gemini implementation is allowed only with full access and a measured write', async (t) => {
+  const def = linearDef('gemini-implement', [
+    { id: 'implement', kind: 'implement', ai: 'gemini', implement: { mode: 'sequential' } },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status !== 'running');
+  const implement = fx.agent.calls.filter((req) => roleOf(req) === 'implement');
+  assert.ok(implement.length > 0);
+  assert.ok(implement.every((req) => req.ai === 'gemini' && req.fullAccess));
+
+  fx.setPolicy({ allowFullAccessImplement: false });
+  await rejectsWith(fx.start({ defId: def.id }), 'bad_request', /구현 단계 전체 권한이 꺼져 있음/);
+
+  const unmeasured = setup(t, { defs: [def], caps: { ...ALL_CAPS, gemini: { ...ALL_CAPS.gemini, fullWrite: false } } });
+  await rejectsWith(unmeasured.start({ defId: def.id }), 'bad_request', /구현 쓰기를 실측으로 확인하지 못함/);
 });
 
 test('(i) a step start rechecks the policy, and preflight reports combinations and capabilities', async (t) => {
@@ -817,6 +846,98 @@ test('(p) per-task review counts are per task: task 2 still has two reworks afte
   assert.equal(fx.agent.roles().filter((r) => r === 'fix').length, 4);
 });
 
+test('each task runs with the list of its tier', async (t) => {
+  const def = linearDef('tiered', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'implement', kind: 'implement', ai: 'gemini', implement: { mode: 'sequential', tiers: FILE_TIERS } },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (_req, role) => role === 'plan'
+    ? { text: `${TWO_FILE_PLAN}\n### T2: 둘째 작업\n완료 조건: 둘째 작업이 끝남\n파일: c.txt` }
+    : undefined;
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const calls = fx.agent.calls.filter((req) => roleOf(req) === 'implement');
+  assert.deepEqual(calls.map((req) => [/^# 작업 (T\d+):/m.exec(req.brief)?.[1], req.model]), [
+    ['T1', 'codex-m'], ['T2', 'claude-m'],
+  ]);
+  const step = run.steps.implement;
+  assert.deepEqual(step.taskTiers, { T1: { tier: '상', by: 'rule' }, T2: { tier: '하', by: 'rule' } });
+  assert.deepEqual(step.attempts.map((a) => [a.taskId, a.tier]), [['T1', '상'], ['T2', '하']]);
+});
+
+test('a whole fix after a final review rejection uses fixAll, else the top tier', async (t) => {
+  const cases: Array<{ tiers: TierSetup; fixAll?: RoleList; model: string }> = [
+    { tiers: FILE_TIERS, fixAll: [{ ai: 'claude' }], model: 'claude-m' },
+    { tiers: FILE_TIERS, model: 'codex-m' },
+    {
+      tiers: { order: ['하', 'constructor'], rules: [], rest: '하', roles: { 하: FILE_TIERS.roles.하 } },
+      model: 'gemini-4-neon-low',
+    },
+  ];
+  for (const { tiers, fixAll, model } of cases) {
+    const def = linearDef('tiered-fix', [
+      { id: 'implement', kind: 'implement', ai: 'gemini', implement: { mode: 'sequential', tiers, fixAll } },
+      { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'implement' } },
+    ], [['review', 'implement']]);
+    const fx = setup(t, { defs: [def] });
+    let rejected = false;
+    fx.agent.script = (_req, role) => {
+      if (role === 'review' && !rejected) {
+        rejected = true;
+        return REJECT;
+      }
+      return undefined;
+    };
+    const { id } = await fx.start({ defId: def.id });
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(fx.agent.roles(), ['implement', 'review', 'fix', 'review']);
+    const fix = fx.agent.calls.find((req) => roleOf(req) === 'fix');
+    assert.equal(fix?.model, model);
+    const attempt = run.steps.implement.attempts.find((a) => a.role === 'fix');
+    assert.ok(attempt);
+    assert.equal(attempt.taskId, undefined);
+  }
+});
+
+test('the plan brief asks for 표시 lines when a later implementation uses marks', async (t) => {
+  const markedTiers: TierSetup = { ...FILE_TIERS, rules: [{ tier: '상', when: [[{ kind: 'mark', word: '화면' }]] }] };
+  const markLine = markFormatLine(['화면']);
+  for (const tiers of [FILE_TIERS, markedTiers]) {
+    const def = linearDef('marked-plan', [
+      { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+      { id: 'implement', kind: 'implement', ai: 'codex', implement: { mode: 'sequential', tiers } },
+    ], [['approve', 'plan']]);
+    const fx = setup(t, { defs: [def] });
+    const { id } = await fx.start({ defId: def.id });
+    await fx.pauseOf(id, 'approve');
+    const brief = fx.agent.calls[0].brief;
+    const format = tiers === markedTiers ? `${markLine}\n${PLAN_TASK_FORMAT}` : PLAN_TASK_FORMAT;
+    assert.equal(brief.slice(brief.indexOf('# 계획 형식')), `# 계획 형식\n${format}`);
+  }
+});
+
+test('a plan redone after a rejection picks the tiers again', async (t) => {
+  const def = linearDef('redo-tiered', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'implement', kind: 'implement', ai: 'gemini', implement: { mode: 'sequential', tiers: FILE_TIERS } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']]);
+  const fx = setup(t, { defs: [def] });
+  let plans = 0;
+  fx.agent.script = (_req, role) => role === 'plan' ? { text: plans++ === 0 ? TWO_FILE_PLAN : ONE_FILE_REPLAN } : undefined;
+
+  const { id } = await fx.start({ defId: def.id });
+  const first = await fx.pauseOf(id, 'approve');
+  const visit = fx.pause(id).visit;
+  await fx.engine.decide(id, { nodeId: 'approve', visit, action: 'reject', comment: '파일 하나만 고치기' });
+  const redone = await fx.until(id, (r) => (r.steps.approve.pause?.visit ?? 0) > visit);
+  assert.equal(redone.steps.implement.taskTiers?.T1?.tier, '하');
+  assert.equal(first.steps.implement.taskTiers?.T1?.tier, '상');
+  assert.deepEqual(redone.steps.implement.attempts.map((a) => a.tier), ['상', '하']);
+});
+
 test('(p) a retry after task 2 failed sends only task 2 and keeps the task 1 commit', async (t) => {
   const fx = setup(t);
   let failed = false;
@@ -1163,4 +1284,1831 @@ test('commitBase uses the attempt base only in a parallel run', () => {
   assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [done, laned] })), laned), 'b1');
   const old = attempt('a2', { lane: 'T2' });
   assert.equal(commitBase(runOf(emptyStep('implement', { attempts: [done, old] })), old), 'c1');
+});
+
+const CLAUDE_M = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
+const CODEX_M = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
+const busy = (usedPercent: number, resetsAt: number | null = null) => ({ fiveHour: { usedPercent, resetsAt }, updatedAt: 0 });
+
+test('a node with two models falls back to the second when the first is over its limit', async (t) => {
+  const def = linearDef('fallback', [
+    { id: 'draft', kind: 'write', roles: [{ ...CLAUDE_M }, { ...CODEX_M }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' ? busy(85) : null) });
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.calls.map((req) => [req.ai, req.model, req.effort]), [['codex', 'codex-m', 'high']]);
+  assert.equal(run.steps.draft.status, 'done');
+  const [attempt] = run.steps.draft.attempts;
+  assert.deepEqual([attempt.ai, attempt.model, attempt.effort, attempt.roleIndex], ['codex', 'codex-m', 'high', 1]);
+  assert.equal(attempt.limitBefore?.ai, 'codex');
+  assert.equal(attempt.fellBack?.length, 1);
+  const [skipped] = attempt.fellBack!;
+  assert.deepEqual([skipped.ai, skipped.model, skipped.effort], ['claude', 'claude-m', 'low']);
+  assert.match(skipped.reason, /5시간 85% 사용/);
+});
+
+test('every model of a list over its limit waits with the earliest reset', async (t) => {
+  const def = linearDef('all-limited', [
+    { id: 'draft', kind: 'write', roles: [{ ...CLAUDE_M }, { ...CODEX_M }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' ? busy(85, 9_000_000) : busy(90, 5_000_000)) });
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.pauseOf(id, 'limit_wait');
+  assert.equal(run.steps.draft.status, 'limit_wait');
+  assert.deepEqual(run.steps.draft.attempts, []);
+  assert.deepEqual(fx.agent.calls, []);
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'limit_wait');
+  assert.equal(pause.ai, 'claude');
+  assert.equal(pause.reason, 'claude-m low: Claude 5시간 85% 사용 / codex-m high: Codex 5시간 90% 사용');
+  assert.equal(pause.threshold, '5시간 사용 80% 이상이면 차단');
+  assert.equal(pause.resetsAt, 5_000_000);
+});
+
+test('a fallback starts a new conversation with the transcript', async (t) => {
+  let claudeBusy = false;
+  const def = linearDef('talk', [
+    { id: 'chat', kind: 'chat', roles: [{ ...CLAUDE_M }, { ...CODEX_M }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' && claudeBusy ? busy(85) : null) });
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'chat', '첫 메시지');
+  await fx.until(id, (r) => r.chat.length === 2 && r.steps.chat.status === 'awaiting');
+  claudeBusy = true;
+  await fx.engine.chatSend(id, 'chat', '둘째 메시지');
+  const run = await fx.until(id, (r) => r.chat.length === 4 && r.steps.chat.status === 'awaiting');
+  const [first, second] = fx.agent.calls;
+  assert.deepEqual([first.ai, second.ai], ['claude', 'codex']);
+  assert.equal(second.threadRef, undefined);
+  assert.ok(second.brief.startsWith(BRIEF_HEAD.chat));
+  assert.match(second.brief, /# 지금까지의 대화\n## 사용자\n첫 메시지\n\n## AI\nchat answer 0/);
+  assert.match(second.brief, /# 사용자 메시지\n둘째 메시지$/);
+  assert.deepEqual(run.steps.chat.threadRef, { ai: 'codex', id: 'thread-1', model: 'codex-m', effort: 'high' });
+});
+
+test('a fallback thread goes on while the fallback runs and ends when the first model is back', async (t) => {
+  let firstBusy = false;
+  const CLAUDE_S = { ai: 'claude', model: 'claude-s', effort: 'low' } as const;
+  const def = linearDef('talk-same-ai', [
+    { id: 'chat', kind: 'chat', roles: [{ ...CLAUDE_M }, { ...CLAUDE_S }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, {
+    defs: [def], combos: [...COMBOS, CLAUDE_S],
+    limitsFor: (_ai, model) => (model === 'claude-m' && firstBusy ? busy(85) : null),
+  });
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'chat');
+  const send = async (text: string, turn: number) => {
+    await fx.engine.chatSend(id, 'chat', text);
+    return fx.until(id, (r) => r.chat.length === turn * 2 && r.steps.chat.status === 'awaiting');
+  };
+  await send('첫 메시지', 1);
+  firstBusy = true;
+  await send('둘째 메시지', 2);
+  await send('셋째 메시지', 3);
+  firstBusy = false;
+  const run = await send('넷째 메시지', 4);
+
+  const calls = fx.agent.calls;
+  assert.deepEqual(calls.map((req) => req.model), ['claude-m', 'claude-s', 'claude-s', 'claude-m']);
+  assert.equal(calls[1].threadRef, undefined);
+  assert.match(calls[1].brief, /# 지금까지의 대화/);
+  assert.equal(calls[2].threadRef?.id, 'thread-1');
+  assert.equal(calls[2].brief, '셋째 메시지');
+  assert.equal(calls[3].threadRef, undefined);
+  assert.match(calls[3].brief, /# 지금까지의 대화[\s\S]*셋째 메시지\n\n## AI\nchat answer 2/);
+  assert.deepEqual(run.steps.chat.attempts.map((a) => [a.roleIndex, a.fellBack?.length ?? 0]), [[0, 0], [1, 1], [1, 1], [0, 0]]);
+});
+
+test('a combo outside the allowed list anywhere in the definition refuses the start', async (t) => {
+  const outside = { ai: 'claude', model: 'claude-x', effort: 'low' } as const;
+  const tiers = {
+    order: ['상', '하'], rest: '하',
+    rules: [{ tier: '상', when: [[{ kind: 'files' as const, op: 'gte' as const, value: 3 }]] }],
+    roles: { 상: [{ ...CODEX_M }, { ...outside }], 하: [{ ...CODEX_M }] },
+  };
+  const def = linearDef('tiered', [
+    { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'sequential', tiers } },
+    { id: 'report', kind: 'report' },
+  ]);
+  let codexBusy = true;
+  const fx = setup(t, { defs: [def], combos: [...COMBOS, outside], limitsFor: (ai) => (ai === 'codex' && codexBusy ? busy(90) : null) });
+  const resolved = fx.catalog.resolve(def.id);
+  assert.ok(resolved.ok);
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'implement'), []);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'limit_wait');
+
+  fx.setPolicy({ combos: COMBOS.map((c) => ({ ...c })) });
+  const problems = fx.engine.preflight(resolved.def, 'implement');
+  assert.deepEqual(problems, ['노드 "implement" implement.tiers.roles.상(claude): 허용 목록에 없는 조합 (claude, claude-x, low)']);
+  await rejectsWith(fx.start({ defId: def.id }), 'bad_request', /implement\.tiers\.roles\.상/);
+
+  codexBusy = false;
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.permission === true, JSON.stringify(pause));
+  assert.match(pause.error, /implement\.tiers\.roles\.상/);
+  assert.deepEqual(fx.agent.calls, []);
+});
+
+test('an old run file whose nodes carry ai, model and effort still runs', async (t) => {
+  const legacy = structuredClone(PRESETS.find((p) => p.id === 'sdd')!);
+  const comboOf = (ai: string) => COMBOS.find((c) => c.ai === ai)!;
+  for (const node of legacy.nodes) {
+    if (node.ai) Object.assign(node, { model: comboOf(node.ai).model, effort: comboOf(node.ai).effort });
+    const each = node.implement?.reviewEach;
+    if (each) Object.assign(each, { model: comboOf(each.ai).model, effort: comboOf(each.ai).effort });
+  }
+  const root = seededRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  seedRun(path.join(root, 'runs'), {
+    id: 'old', rev: 0, defId: 'sdd', defName: legacy.name, definition: legacy, instruction: '할 일', repoId: 'repo',
+    repoKey: repoKeyOf(path.join(root, 'repo')), docDirId: 'docs', worktree: path.join(root, 'wt'), baseCommit: 'base0',
+    status: 'running', current: 'chat', steps: Object.fromEntries(legacy.nodes.map((n) => [n.id, emptyStep(n.id)])),
+    artifacts: [], chat: [], decisions: [], pauseSeq: 0, createdAt: 1, updatedAt: 1,
+  });
+  fs.mkdirSync(path.join(root, 'wt'));
+  const fx = setup(t, { root });
+  await fx.engine.recover();
+  assert.equal(fx.get('old').steps.chat.pause?.kind, 'recovery');
+  await fx.engine.resolve('old', 'chat', 'retry');
+  await fx.confirmChat('old');
+  await fx.approve('old');
+  const run = await fx.until('old', (r) => r.status === 'done');
+  const implement = run.definition.nodes.find((n) => n.id === 'implement')!;
+  assert.deepEqual([implement.roles, implement.ai, implement.implement?.reviewEach?.ai], [undefined, 'codex', 'codex']);
+
+  const fresh = setup(t);
+  const { id } = await fresh.start({ defId: 'sdd' });
+  await fresh.confirmChat(id);
+  await fresh.approve(id);
+  await fresh.until(id, (r) => r.status === 'done');
+  const callsOf = (agent: FakeAgent) => agent.calls.map((req) => [roleOf(req), req.ai, req.model, req.effort, req.writes]);
+  assert.deepEqual(callsOf(fx.agent), callsOf(fresh.agent));
+});
+
+test('a side call does not replace the open attempt of its lane', async (t) => {
+  const def = linearDef('side-call', [{ id: 'draft', kind: 'write', roles: [{ ...CLAUDE_M }] }, { id: 'report', kind: 'report' }]);
+  const fx = setup(t, { defs: [def] });
+  const original = EXECUTORS.write;
+  t.after(() => { EXECUTORS.write = original; });
+  const held = deferred<Partial<AgentResult>>();
+  const open: Record<'afterSide' | 'duringSlot', string[] | undefined> = { afterSide: undefined, duringSlot: undefined };
+  fx.agent.script = (req) => {
+    if (req.brief === 'slot') open.duringSlot = fx.store.list()[0].steps.draft.currentAttemptIds;
+    return req.brief === 'main' ? held.promise : undefined;
+  };
+  EXECUTORS.write = async (ctx) => {
+    const roles = [{ ...CLAUDE_M }];
+    const main = ctx.callAgent({ roles, limitKind: 'write', brief: 'main', writes: false, keepThread: false, role: 'implement' });
+    await fx.waitFor(() => fx.agent.calls.length === 1);
+    const mainId = ctx.run().steps.draft.attempts[0].id;
+    const side = await ctx.callAgent({
+      roles, limitKind: 'review', brief: 'side', writes: false, side: { parent: mainId }, keepThread: true, commitMessage: 'never kept', role: 'helper',
+    });
+    open.afterSide = ctx.run().steps.draft.currentAttemptIds;
+    const slot = await ctx.callAgent({ roles, limitKind: 'review', brief: 'slot', writes: false, slot: 'r1', keepThread: false, role: 'review' });
+    held.resolve({});
+    const results = [side, slot, await main];
+    return results.every((c) => c.type === 'ok') ? { type: 'done' } : { type: 'fail', error: results.map((c) => c.type).join(',') };
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [main, side, slot] = run.steps.draft.attempts;
+  assert.deepEqual(open.afterSide, [main.id]);
+  assert.deepEqual(open.duringSlot, [main.id, slot.id]);
+  assert.deepEqual([main.outcome, main.side], ['completed', undefined]);
+  assert.deepEqual([side.side, side.parent, side.outcome, side.pendingCommit], [true, main.id, 'completed', undefined]);
+  assert.deepEqual([slot.slot, slot.outcome], ['r1', 'completed']);
+  assert.equal(run.steps.draft.threadRef, undefined);
+});
+
+test('a loop check command must be an allowed worktree command without a person check', async (t) => {
+  const def = linearDef('looped', [
+    { id: 'loop', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'loop', loop: { goal: { text: '목표' }, command: 'check' } } },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  const resolved = fx.catalog.resolve(def.id);
+  assert.ok(resolved.ok, resolved.ok ? '' : resolved.reasons.join(' '));
+  const refusal = '노드 "loop": 반복의 확인 명령 check를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)';
+  const command = (over: Record<string, unknown>) => ({ commands: [{ id: 'check', label: '검사', run: ['node', '-v'], cwd: 'worktree', needsApprove: false, ...over }] });
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), [refusal]);
+  fx.setPolicy(command({ cwd: 'repo' }));
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), [refusal]);
+  fx.setPolicy(command({ needsApprove: true }));
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), [refusal]);
+  fx.setPolicy(command({}));
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), []);
+});
+
+
+const findingOf = (title: string) => ({ structured: { verdict: 'reject', findings: [{ severity: 'important', title, detail: `${title} 내용`, file: null }] } });
+// A resumed call answers on the thread it was given, as a real agent does.
+const echoThread = (req: AgentRequest) => (req.threadRef ? { threadRef: req.threadRef } : undefined);
+const RECHECK_HEAD = '# 재검토\n아래 직전 지적이 고쳐졌는지만 본다. 고쳐지지 않은 지적만 findings에 다시 적는다.';
+const UP_TIERS: TierSetup = { order: ['하', '상'], rules: [], rest: '하', roles: { 하: [{ ai: 'claude' }], 상: [{ ai: 'codex' }] } };
+
+function reviewedDef(id: string, implement: Partial<ImplementSetup>, node: Partial<StepNode> = {}) {
+  return linearDef(id, [{ id: 'implement', kind: 'implement', ai: 'claude', ...node, implement: { mode: 'sequential', ...implement } }]);
+}
+
+const callsOfRole = (fx: { agent: FakeAgent }, role: string) => fx.agent.calls.filter((req) => roleOf(req) === role);
+
+const THREE_TASK_PLAN = `${PLAN_TEXT}\n### T3: 셋째 작업\n셋째 작업 본문\n완료 조건: 셋째 작업이 끝남`;
+const INDEPENDENT_TASK_PLAN = PLAN_TEXT
+  .replace('완료 조건: 첫 작업이 끝남', '완료 조건: 첫 작업이 끝남\n의존: 없음\n파일: a.txt')
+  .replace('완료 조건: 둘째 작업이 끝남', '완료 조건: 둘째 작업이 끝남\n의존: 없음\n파일: b.txt');
+
+function conductorDef(id: string, mode: 'sequential' | 'parallel' = 'sequential', roles: RoleList = [{ ...CLAUDE_M }]) {
+  return {
+    ...linearDef(id, [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode } },
+    ]),
+    conductor: { roles, autoProceed: false },
+  };
+}
+
+test('the conductor adds a note to each task brief once and keeps one thread', async (t) => {
+  const def = conductorDef('conductor-brief');
+  const fx = setup(t, { defs: [def] });
+  const isBrief = (req: AgentRequest) => req.brief.includes('# 물음: 작업 브리프 보강');
+  let failT2 = true;
+  fx.agent.script = (req, role) => {
+    if (role === 'conductor' && !isBrief(req)) return { text: '{"decision":"ask","reason":"작업 실패 확인"}', threadRef: req.threadRef };
+    if (role === 'conductor') return { text: '{"addition":"앞 작업 확인"}', threadRef: req.threadRef ?? { ai: 'claude', id: 'conductor-thread' } };
+    if (role === 'implement' && failT2 && req.brief.includes('# 작업 T2:')) return FAIL('retry T2');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'failure');
+  failT2 = false;
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const calls = callsOfRole(fx, 'conductor').filter(isBrief);
+  assert.deepEqual(fx.agent.calls.filter((req) => roleOf(req) !== 'conductor' || isBrief(req)).map(roleOf),
+    ['plan', 'conductor', 'implement', 'conductor', 'implement', 'implement']);
+  assert.deepEqual(calls.map((c) => [c.ai, c.model, c.effort, c.cwd, c.writes, c.threadRef?.id]), [
+    ['claude', 'claude-m', 'low', run.worktree, false, undefined],
+    ['claude', 'claude-m', 'low', run.worktree, false, 'conductor-thread'],
+  ]);
+  assert.match(calls[0].brief, /# 물음: 작업 브리프 보강[\s\S]+T1 첫 작업[\s\S]+T2 둘째 작업[\s\S]+# 작업 T1: 첫 작업/);
+  assert.match(calls[1].brief, /# 작업 T2: 둘째 작업[\s\S]+T1 첫 작업: 완료, 커밋 c1/);
+  for (const c of callsOfRole(fx, 'implement')) assert.match(c.brief, /# 지휘자 메모\n앞 작업 확인/);
+  assert.deepEqual(run.steps.implement.briefNotes, { T1: '앞 작업 확인', T2: '앞 작업 확인' });
+  assert.deepEqual(run.conductor?.log.filter((e) => e.kind === 'brief')
+    .map(({ nodeId, taskId, kind, decision, reason, by, applied }) => [nodeId, taskId, kind, decision, reason, by, applied]), [
+    ['implement', 'T1', 'brief', '메모 더함', '앞 작업 확인', 'claude-m low', 'auto'],
+    ['implement', 'T2', 'brief', '메모 더함', '앞 작업 확인', 'claude-m low', 'auto'],
+  ]);
+});
+
+test('conductor calls of one run never overlap', async (t) => {
+  const def = conductorDef('conductor-queue', 'parallel');
+  const fx = setup(t, { defs: [def] });
+  const gate = deferred();
+  let active = 0;
+  let peak = 0;
+  fx.agent.script = async (req, role) => {
+    if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN };
+    if (role !== 'conductor') return;
+    peak = Math.max(peak, ++active);
+    await gate.promise;
+    active--;
+    return echoThread(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  try {
+    await fx.until(id, (r) => r.status === 'done' || (callsOfRole(fx, 'conductor').length >= 1 && fx.wt.taskCreated.length === 2));
+    await settle();
+    assert.equal(callsOfRole(fx, 'conductor').length, 1);
+    assert.equal(callsOfRole(fx, 'implement').length, 0);
+  } finally {
+    gate.resolve();
+  }
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const calls = callsOfRole(fx, 'conductor');
+  assert.equal(peak, 1);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((c) => c.cwd === run.worktree));
+  assert.equal(calls[1].threadRef?.id, `thread-${fx.agent.calls.indexOf(calls[0])}`);
+  assert.deepEqual(run.steps.implement.attempts.filter((a) => a.role === 'conductor').map((a) => [a.side, a.lane]).sort(), [[true, 'T1'], [true, 'T2']]);
+  assert.deepEqual(run.conductor?.log.map((e) => e.decision), ['더할 것 없음', '더할 것 없음']);
+});
+
+test('a failed or limited brief note lets the task go on and is logged', async (t) => {
+  const def = conductorDef('conductor-optional');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: THREE_TASK_PLAN };
+    if (role === 'conductor' && req.brief.includes('# 작업 T1:')) return FAIL('지휘자 호출 실패');
+    if (role === 'conductor') return { text: '{"addition":123}' };
+    if (role === 'implement' && req.brief.includes('# 작업 T2:')) fx.limitValues.claude = busy(95);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(callsOfRole(fx, 'conductor').length, 2);
+  assert.equal(callsOfRole(fx, 'implement').length, 3);
+  assert.ok(callsOfRole(fx, 'implement').every((c) => !c.brief.includes('# 지휘자 메모')));
+  assert.deepEqual(run.steps.implement.briefNotes, { T1: '', T2: '', T3: '' });
+  const log = run.conductor?.log ?? [];
+  assert.deepEqual(log.map((e) => [e.taskId, e.decision, e.applied]), [['T1', '실패', 'failed'], ['T2', '실패', 'failed'], ['T3', '실패', 'failed']]);
+  assert.match(log[0].reason, /지휘자 호출 실패/);
+  assert.match(log[1].reason, /형식/);
+  assert.match(log[2].reason, /claude-m low: Claude 5시간 95% 사용/);
+});
+
+test('a conductor over its limit falls back on a new thread and keeps it while the first model is limited', async (t) => {
+  const def = conductorDef('conductor-fallback', 'sequential', [{ ...CLAUDE_M }, { ...CODEX_M }]);
+  const fx = setup(t, { defs: [def] });
+  fx.limitValues.claude = busy(95);
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: THREE_TASK_PLAN };
+    if (role === 'implement' && req.brief.includes('# 작업 T2:')) fx.limitValues.claude = null;
+    if (role === 'conductor') return echoThread(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const calls = callsOfRole(fx, 'conductor');
+  assert.deepEqual(calls.map((c) => [c.model, c.threadRef?.id]), [['codex-m', undefined], ['codex-m', 'thread-1'], ['claude-m', undefined]]);
+  assert.match(calls[0].brief, /# 지금까지의 판단/);
+  assert.doesNotMatch(calls[1].brief, /# 지금까지의 판단/);
+  assert.match(calls[2].brief, /# 지금까지의 판단\n- \[brief\] 더할 것 없음 — /);
+  assert.deepEqual(run.conductor?.threadRef, { ai: 'claude', model: 'claude-m', effort: 'low', id: 'thread-5' });
+});
+
+test('without a conductor nothing calls one', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['summary', 'plan', 'implement', 'review', 'implement', 'review', 'review']);
+  assert.equal(run.conductor, undefined);
+  assert.equal(run.steps.implement.briefNotes, undefined);
+});
+
+test('two reviewers run at once and any rejection sends both findings to the fix', async (t) => {
+  const def = reviewedDef('two-reviewers', { taskReview: { reviewers: [[{ ai: 'claude' }], [{ ai: 'codex' }]] } });
+  const fx = setup(t, { defs: [def] });
+  const gate = deferred();
+  fx.agent.script = async (req, role) => {
+    if (role !== 'review' || callsOfRole(fx, 'fix').length > 0) return undefined;
+    await gate.promise;
+    return req.ai === 'claude' ? findingOf('첫째 지적') : findingOf('둘째 지적');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  try {
+    await fx.waitFor(() => callsOfRole(fx, 'review').length === 2);
+  } finally {
+    gate.resolve();
+  }
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const fixes = callsOfRole(fx, 'fix');
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].brief, /- F1 \[important\] 첫째 지적 — claude-m low: 첫째 지적 내용\n- F2 \[important\] 둘째 지적 — codex-m high: 둘째 지적 내용/);
+  const reviews = run.steps.implement.attempts.filter((a) => a.role === 'review');
+  assert.deepEqual(reviews.map((a) => `${a.slot}:${a.reviewer}:${a.model}`).toSorted(), [
+    'r0:0:claude-m', 'r0:0:claude-m', 'r1:1:codex-m', 'r1:1:codex-m',
+  ]);
+  assert.equal(run.steps.implement.reviewRounds?.T1, undefined);
+  assert.deepEqual(run.steps.implement.taskRework.T1, { count: 1, extra: 0 });
+});
+
+test('fix rounds 1 to 3 continue the implementation thread and round 4 starts a new one on the tier above', async (t) => {
+  const def = reviewedDef('fix-rounds', {
+    tiers: UP_TIERS,
+    taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 5, fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: 'tierUp' }] },
+  });
+  const fx = setup(t, { defs: [def] });
+  let rejects = 4;
+  fx.agent.script = (req, role) => (role === 'review' ? (rejects-- > 0 ? REJECT : undefined) : echoThread(req));
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [implement] = callsOfRole(fx, 'implement');
+  assert.equal(implement.model, 'claude-m');
+  assert.deepEqual(callsOfRole(fx, 'fix').map((req) => [req.model, req.threadRef?.id]), [
+    ['claude-m', 'thread-0'], ['claude-m', 'thread-0'], ['claude-m', 'thread-0'], ['codex-m', undefined],
+  ]);
+  assert.deepEqual(run.steps.implement.attempts.filter((a) => a.role === 'fix').map((a) => a.round), [1, 2, 3, 4]);
+  assert.deepEqual(fx.wt.commits.map((c) => c.subject).slice(1), [
+    'fix: review round 1', 'fix: review round 2', 'fix: review round 3', 'fix: review round 4',
+  ]);
+});
+
+test('a same-thread fix whose implementer is limited moves to the next model of the tier on a new thread', async (t) => {
+  let claudeBusy = false;
+  const def = reviewedDef('fix-limited', { taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] } }, {
+    roles: [{ ...CLAUDE_M }, { ...CODEX_M }],
+  });
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' && claudeBusy ? busy(85) : null) });
+  fx.agent.script = (req, role) => {
+    if (role !== 'review' || claudeBusy) return echoThread(req);
+    claudeBusy = true;
+    return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [fix] = callsOfRole(fx, 'fix');
+  assert.deepEqual([callsOfRole(fx, 'implement')[0].model, fix.model, fix.threadRef], ['claude-m', 'codex-m', undefined]);
+  const attempt = run.steps.implement.attempts.find((a) => a.role === 'fix')!;
+  assert.deepEqual([attempt.roleIndex, attempt.fellBack?.length, attempt.round], [1, 1, 1]);
+});
+
+test('a fix on a new thread gets the plan, the run input and the task range; a resumed fix does not', async (t) => {
+  const def = linearDef('fix-context', [
+    { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+    {
+      id: 'implement', kind: 'implement', ai: 'claude', implement: {
+        mode: 'sequential', tiers: UP_TIERS,
+        taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 5, fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: 'tierUp' }] },
+      },
+    },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  let rejects = 4;
+  fx.agent.script = (req, role) => {
+    if (role === 'review') return req.brief.includes('# 작업 T1:') && rejects-- > 0 ? REJECT : undefined;
+    return echoThread(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const fixes = callsOfRole(fx, 'fix');
+  assert.deepEqual(fixes.map((req) => [req.model, req.threadRef !== undefined]), [
+    ['claude-m', true], ['claude-m', true], ['claude-m', true], ['codex-m', false],
+  ]);
+  const head = fx.get(id).steps.implement.attempts.find((a) => a.role === 'implement' && a.taskId === 'T1')!.checkpoint.headBefore!;
+  for (const req of fixes.slice(0, 3)) {
+    assert.doesNotMatch(req.brief, /# 앞 단계 산출물: plan/);
+    assert.doesNotMatch(req.brief, /# 이 작업의 변경/);
+  }
+  const fresh = fixes[3].brief;
+  assert.ok(fresh.startsWith(`${BRIEF_HEAD.fix}\n\n# 작업 지시\n할 일\n\n# 앞 단계 산출물: plan v1\n${PLAN_TEXT}`), fresh);
+  assert.ok(fresh.includes(`# 이 작업의 변경\n이 작업의 커밋은 ${head}..HEAD 범위다.`), fresh);
+  assert.match(fresh, /# 작업 T1: 첫 작업\n[^]*# 리뷰 지적\n- F1 \[important\] 고칠 것/);
+  assert.doesNotMatch(fresh, /# 작업 폴더/);
+});
+
+test('a fallback fix keeps the implementer\'s thread: the next same-thread round goes back to it', async (t) => {
+  let claudeBusy = false;
+  const def = reviewedDef('fix-own-thread', { taskReview: { reviewers: [[{ ai: 'gemini' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] } }, {
+    roles: [{ ...CLAUDE_M }, { ...CODEX_M }],
+  });
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' && claudeBusy ? busy(85) : null) });
+  let reviews = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'review') {
+      reviews += 1;
+      if (reviews === 1) claudeBusy = true;
+      return reviews <= 2 ? REJECT : undefined;
+    }
+    if (role === 'fix') claudeBusy = false;
+    return echoThread(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [implement] = callsOfRole(fx, 'implement');
+  const implementThread = `thread-${fx.agent.calls.indexOf(implement)}`;
+  const fixes = callsOfRole(fx, 'fix');
+  assert.deepEqual(fixes.map((req) => [req.model, req.threadRef?.id]), [['codex-m', undefined], ['claude-m', implementThread]]);
+  const fallback = `thread-${fx.agent.calls.indexOf(fixes[0])}`;
+  assert.deepEqual(run.steps.implement.taskThreads?.T1.map((r) => [r.model, r.id]).toSorted(), [['claude-m', implementThread], ['codex-m', fallback]]);
+});
+
+test('an exhausted recheck keeps its scope when the step comes back at the same HEAD without a fix', async (t) => {
+  const def = reviewedDef('recheck-exhausted', {
+    taskReview: { reviewers: [[{ ai: 'codex' }]], recheck: [{ ai: 'gemini' }], maxRework: 1, fixRounds: [{ upTo: 1, by: 'same' }] },
+  });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role !== 'review') return undefined;
+    return req.ai === 'gemini' ? findingOf('남은 지적') : REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'review_exhausted');
+  const first = fx.pause(id);
+  assert.ok(first.kind === 'review_exhausted');
+  assert.equal(first.findings[0].title, '남은 지적');
+  const exhausted = fx.get(id).steps.implement;
+  assert.equal(exhausted.taskRework.T1.recheckOf?.[0].title, '고칠 것');
+  assert.equal(exhausted.reviewRounds?.T1.scope, 'recheck');
+  const reviewsBefore = callsOfRole(fx, 'review').length;
+
+  fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex').map((c) => ({ ...c })) });
+  await fx.engine.decide(id, { nodeId: 'implement', visit: first.visit, action: 'proceed' });
+  const blocked = fx.pause(id);
+  assert.ok(blocked.kind === 'failure' && blocked.permission === true);
+  fx.setPolicy({});
+  await fx.engine.resolve(id, 'implement', 'retry');
+  await fx.until(id, (r) => r.steps.implement.pause?.kind === 'review_exhausted' && r.steps.implement.pause.visit > blocked.visit);
+  const again = fx.pause(id);
+  assert.ok(again.kind === 'review_exhausted');
+  assert.deepEqual(again.findings.map((f) => f.title), ['남은 지적']);
+  const after = callsOfRole(fx, 'review').slice(reviewsBefore);
+  assert.ok(after.every((req) => req.ai === 'gemini' && req.brief.includes(RECHECK_HEAD)), JSON.stringify(after.map((req) => req.ai)));
+  assert.equal(callsOfRole(fx, 'fix').length, 1);
+
+  await fx.engine.decide(id, { nodeId: 'implement', visit: again.visit, action: 'proceed' });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.taskRework.T1.recheckOf, undefined);
+});
+
+test('with a recheck list only that list rereads the last findings', async (t) => {
+  const def = reviewedDef('recheck-list', { taskReview: { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]], recheck: [{ ai: 'claude' }] } });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => (role === 'review' && req.ai === 'codex' && callsOfRole(fx, 'fix').length === 0 ? REJECT : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const fixAt = fx.agent.calls.findIndex((req) => roleOf(req) === 'fix');
+  const before = fx.agent.calls.slice(0, fixAt).filter((req) => roleOf(req) === 'review');
+  const after = fx.agent.calls.slice(fixAt + 1).filter((req) => roleOf(req) === 'review');
+  assert.deepEqual(before.map((req) => req.model).toSorted(), ['codex-m', 'gemini-4-neon-low']);
+  for (const req of before) assert.ok(!req.brief.includes('# 재검토'));
+  assert.deepEqual(after.map((req) => req.model), ['claude-m']);
+  assert.ok(after[0].brief.includes(RECHECK_HEAD));
+  assert.match(after[0].brief, /- F1 \[important\] 고칠 것 — codex-m high: 이 부분을 고쳐라/);
+  assert.match(after[0].brief, /DIFF c1\.\.c2/);
+  const step = run.steps.implement;
+  assert.equal(step.taskRework.T1.recheckOf, undefined);
+  assert.equal(step.taskRework.T1.pendingFix, undefined);
+});
+
+test('without a recheck list the original reviewers recheck only the last findings', async (t) => {
+  const def = reviewedDef('recheck-same', {
+    taskReview: { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] },
+  });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => (role === 'review' && req.ai === 'gemini' && callsOfRole(fx, 'fix').length === 0 ? REJECT : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const fixAt = fx.agent.calls.findIndex((req) => roleOf(req) === 'fix');
+  const after = fx.agent.calls.slice(fixAt + 1).filter((req) => roleOf(req) === 'review');
+  assert.deepEqual(after.map((req) => req.model).toSorted(), ['codex-m', 'gemini-4-neon-low']);
+  for (const req of after) {
+    assert.ok(req.brief.includes(RECHECK_HEAD));
+    assert.match(req.brief, /- F1 \[important\] 고칠 것 — gemini-4-neon-low: 이 부분을 고쳐라/);
+  }
+});
+
+test('a legacy reviewEach keeps two rounds on the same thread', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (req, role) => (role === 'review' && req.brief.includes('# 작업 T1:') ? REJECT : echoThread(req));
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted' && pause.taskId === 'T1' && pause.reworkCount === 2 && pause.maxRework === 2);
+  const implementAt = fx.agent.calls.findIndex((req) => roleOf(req) === 'implement' && req.brief.includes('# 작업 T1:'));
+  const fixes = callsOfRole(fx, 'fix');
+  assert.deepEqual(fixes.map((req) => req.threadRef?.id), [`thread-${implementAt}`, `thread-${implementAt}`]);
+  const reviews = callsOfRole(fx, 'review').filter((req) => req.brief.includes('# 작업 T1:'));
+  assert.equal(reviews.length, 3);
+  for (const req of reviews) {
+    assert.ok(!req.brief.includes('# 재검토'));
+    assert.match(req.brief, /# 작업별 리뷰/);
+  }
+});
+
+test('a same-thread fix after a fallback implementation stays with the fallback model', async (t) => {
+  let claudeBusy = true;
+  const def = reviewedDef('fix-after-fallback', { taskReview: { reviewers: [[{ ai: 'gemini' }]] } }, { roles: [{ ...CLAUDE_M }, { ...CODEX_M }] });
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => (ai === 'claude' && claudeBusy ? busy(85) : null) });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') claudeBusy = false;
+    if (role !== 'review' || rejected) return echoThread(req);
+    rejected = true;
+    return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const [implement] = callsOfRole(fx, 'implement');
+  const [fix] = callsOfRole(fx, 'fix');
+  assert.deepEqual([implement.model, fix.model, fix.threadRef?.id], ['codex-m', 'codex-m', 'thread-0']);
+});
+
+test('a fix that commits nothing still gets a new review round', async (t) => {
+  const cases: Array<{ review: TaskReview; person: boolean }> = [
+    { review: { reviewers: [[{ ai: 'codex' }]], maxRework: 2, fixRounds: [{ upTo: 2, by: 'same' }] }, person: false },
+    { review: { reviewers: [[{ ai: 'codex' }]], maxRework: 0, fixRounds: [] }, person: true },
+  ];
+  for (const { review, person } of cases) {
+    const def = reviewedDef('empty-fix', { taskReview: review });
+    const fx = setup(t, { defs: [def] });
+    let rejected = false;
+    fx.agent.script = (_req, role) => {
+      if (role === 'fix') fx.wt.nothingToCommit = true;
+      if (role !== 'review' || rejected) return undefined;
+      rejected = true;
+      return REJECT;
+    };
+    const { id } = await fx.start({ defId: def.id });
+    if (person) {
+      await fx.pauseOf(id, 'review_exhausted');
+      await fx.engine.decide(id, { nodeId: 'implement', visit: fx.pause(id).visit, action: 'extra_rework' });
+    }
+    const run = await fx.until(id, (r) => r.status === 'done');
+    const reviews = callsOfRole(fx, 'review');
+    assert.equal(reviews.length, 2);
+    assert.ok(reviews[1].brief.includes(RECHECK_HEAD));
+    const fix = run.steps.implement.attempts.find((a) => a.role === 'fix')!;
+    assert.deepEqual([fix.outcome, fix.checkpoint.commits], ['completed', []]);
+  }
+});
+
+test('maxRework 0 with an empty fixRounds fixes on the same thread after a person allows one more', async (t) => {
+  const def = reviewedDef('zero-rework', { taskReview: { reviewers: [[{ ai: 'codex' }]], maxRework: 0, fixRounds: [] } });
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (role !== 'review' || rejected) return echoThread(req);
+    rejected = true;
+    return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted' && pause.reworkCount === 0 && pause.maxRework === 0);
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'extra_rework' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [fix] = callsOfRole(fx, 'fix');
+  assert.deepEqual([fix.model, fix.threadRef?.id], ['claude-m', 'thread-0']);
+  assert.deepEqual(run.steps.implement.taskRework.T1, { count: 1, extra: 1 });
+});
+
+
+const JUDGE = '# 물음: 리뷰 지적 판정';
+const reviewWith = (verdict: 'pass' | 'reject', ...titles: string[]) => ({
+  structured: { verdict, findings: titles.map((title) => ({ severity: 'important', title, detail: `${title} 내용`, file: null })) },
+});
+type RulingSpec = [id: string, action: 'fix' | 'keep' | 'ask', dupOf?: string];
+const rulingsAnswer = (...rulings: RulingSpec[]) => ({
+  text: JSON.stringify({ rulings: rulings.map(([id, action, dupOf = '']) => ({ id, action, reason: `${id} 이유`, dupOf })), summary: '판정 요약' }),
+});
+const isJudge = (req: AgentRequest, role: string) => role === 'conductor' && req.brief.includes(JUDGE);
+
+function judgedDef(id: string, review: Partial<TaskReview> = {}, autoProceed?: boolean) {
+  return {
+    ...reviewedDef(id, { taskReview: { reviewers: [[{ ai: 'codex' }]], ...review } }),
+    conductor: { roles: [{ ...CLAUDE_M }], ...(autoProceed !== undefined && { autoProceed }) },
+  };
+}
+
+function finalReviewDef(id: string, maxRework?: number) {
+  return {
+    ...linearDef(id, [
+      { id: 'implement', kind: 'implement', ai: 'claude', implement: { mode: 'sequential' } },
+      { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'implement', ...(maxRework !== undefined && { maxRework }) } },
+    ], [['review', 'implement']]),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+}
+
+const judgeLog = (run: FlowRun) => (run.conductor?.log ?? []).filter((e) => e.kind === 'findings')
+  .map(({ nodeId, taskId, decision, findingIds, by, applied }) => [nodeId, taskId, decision, findingIds, by, applied]);
+
+test('the conductor fixes only the findings it rules fix', async (t) => {
+  const def = judgedDef('judge-fix');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'keep'], ['F3', 'keep']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째', '둘째', '셋째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [question] = fx.agent.calls.filter((req) => isJudge(req, roleOf(req)));
+  assert.match(question.brief, /# 물음: 리뷰 지적 판정\n\n# 작업 T1: 전체 작업/);
+  assert.match(question.brief, /- F1 \[important\] 첫째 — codex-m high: 첫째 내용\n- F2 \[important\] 둘째 — codex-m high: 둘째 내용\n- F3 /);
+  assert.ok(question.brief.includes('같은 문제를 다른 검토자가 적었으면 하나를 대표로 판정하고 나머지는 dupOf에 대표 id를 적고 keep으로 둔다.'));
+  const fixes = callsOfRole(fx, 'fix');
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].brief, /- F1 \[important\] 첫째/);
+  assert.doesNotMatch(fixes[0].brief, /둘째|셋째/);
+  assert.deepEqual(judgeLog(run), [['implement', 'T1', '고침 1 · 둠 2 · 사람에게 0', ['F1', 'F2', 'F3'], 'claude-m low', 'auto']]);
+  assert.equal(run.conductor?.log.at(-1)?.reason, '판정 요약');
+});
+
+test('all pass with findings still goes to the conductor and keep-all passes', async (t) => {
+  const def = judgedDef('judge-pass', { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]] });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'keep']);
+    if (role === 'review' && req.ai === 'gemini') return reviewWith('pass', '참고할 점');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(fx.agent.calls.filter((req) => isJudge(req, roleOf(req))).length, 1);
+  assert.equal(callsOfRole(fx, 'fix').length, 0);
+  assert.deepEqual(run.steps.implement.tasksDone, ['T1']);
+  assert.equal(run.steps.implement.reviewRounds?.T1, undefined);
+  assert.deepEqual(judgeLog(run), [['implement', 'T1', '고침 0 · 둠 1 · 사람에게 0', ['F1'], 'claude-m low', 'auto']]);
+});
+
+test('any ask pauses as conductor_ask and the person rulings drive the fix', async (t) => {
+  const def = judgedDef('judge-ask');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'ask']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const paused = await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'conductor_ask');
+  assert.equal(pause.taskId, 'T1');
+  assert.equal(pause.summary, '판정 요약');
+  assert.deepEqual(pause.findings.map((f) => [f.id, f.title, f.by]), [['F1', '첫째', 'codex-m high'], ['F2', '둘째', 'codex-m high']]);
+  assert.deepEqual(pause.rulings, [{ id: 'F1', action: 'fix', reason: 'F1 이유' }, { id: 'F2', action: 'ask', reason: 'F2 이유' }]);
+  assert.equal(paused.steps.implement.status, 'awaiting');
+  assert.equal(paused.steps.implement.reviewRounds?.T1.results.length, 1);
+  assert.equal(callsOfRole(fx, 'fix').length, 0);
+
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' } });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const fixes = callsOfRole(fx, 'fix');
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].brief, /- F1 \[important\] 첫째/);
+  assert.doesNotMatch(fixes[0].brief, /둘째/);
+  const decision = run.decisions.find((d) => d.action === 'rule_findings');
+  assert.deepEqual(decision?.rulings, { F1: 'fix', F2: 'keep' });
+  assert.deepEqual(judgeLog(run), [
+    ['implement', 'T1', '고침 1 · 둠 0 · 사람에게 1', ['F1', 'F2'], 'claude-m low', 'auto'],
+    ['implement', 'T1', '고침 1 · 둠 1', ['F1', 'F2'], '사람', 'person'],
+  ]);
+  assert.deepEqual(run.steps.implement.taskRework.T1, { count: 1, extra: 0 });
+});
+
+test('an unreadable conductor answer asks the person about every finding', async (t) => {
+  const def = judgedDef('judge-unreadable');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return { text: '{"rulings":[{"id":"F9","action":"fix","reason":"","dupOf":""}],"summary":""}' };
+    if (role === 'review') return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'conductor_ask');
+  assert.deepEqual(pause.rulings.map((r) => [r.id, r.action]), [['F1', 'ask'], ['F2', 'ask']]);
+  assert.match(pause.summary, /^지휘자 판정 실패: /);
+  assert.equal(judgeLog(fx.get(id)).at(-1)?.[5], 'failed');
+});
+
+test('with autoProceed off every judged review stops for the person', async (t) => {
+  const def = judgedDef('judge-opinion', {}, false);
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'keep']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'conductor_ask');
+  assert.deepEqual(pause.rulings.map((r) => [r.id, r.action]), [['F1', 'keep']]);
+  assert.equal(judgeLog(fx.get(id)).at(-1)?.[5], 'opinion');
+  await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'keep' } });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(callsOfRole(fx, 'fix').length, 0);
+  assert.deepEqual(run.steps.implement.tasksDone, ['T1']);
+  assert.equal(run.steps.implement.reviewRounds?.T1, undefined);
+});
+
+test('a keep-all task ruling ignores a sent comment and reworkTo, so no whole fix starts', async (t) => {
+  const def = judgedDef('judge-keep-comment', {}, false);
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'keep']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  await fx.engine.decide(id, {
+    nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'keep' }, comment: '전부 다시 고쳐라', reworkTo: 'implement',
+  });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(callsOfRole(fx, 'fix').length, 0);
+  const decision = run.decisions.find((d) => d.action === 'rule_findings')!;
+  assert.deepEqual([decision.comment, decision.reworkTo], [undefined, undefined]);
+  assert.deepEqual(reworkNotes(run, 'implement'), []);
+});
+
+test('a final review judged by the conductor reworks with the fix findings only', async (t) => {
+  const def = finalReviewDef('judge-final');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'keep']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const rework = run.decisions.find((d) => d.action === 'review_reject')!;
+  assert.equal(rework.reworkTo, 'implement');
+  assert.match(rework.comment!, /^- F1 \[important\] 첫째 — codex-m high: 첫째 내용$/);
+  const fixes = callsOfRole(fx, 'fix');
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].brief, /# 반려 의견\n- F1 \[important\] 첫째/);
+  assert.doesNotMatch(fixes[0].brief, /둘째/);
+  assert.deepEqual(judgeLog(run), [['review', undefined, '고침 1 · 둠 1 · 사람에게 0', ['F1', 'F2'], 'claude-m low', 'auto']]);
+  assert.equal(run.steps.review.reworkCount, 1);
+});
+
+test('repeated conductor rejections of a final review reach review_exhausted', async (t) => {
+  const def = finalReviewDef('judge-final-exhausted', 1);
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'keep']);
+    if (role === 'review') return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted');
+  assert.deepEqual([pause.reworkCount, pause.maxRework, pause.taskId], [1, 1, undefined]);
+  assert.deepEqual(pause.findings.map((f) => [f.id, f.title]), [['F1', '첫째']]);
+  assert.equal(callsOfRole(fx, 'fix').length, 1);
+  assert.equal(fx.agent.calls.filter((req) => isJudge(req, roleOf(req))).length, 2);
+});
+
+const isNext = (req: AgentRequest, role: string) => role === 'conductor' && req.brief.includes('# 물음: 다음 수');
+const nextAnswer = (decision: string) => ({ text: JSON.stringify({ decision, reason: '다음 수의 이유' }) });
+const nextLog = (run: FlowRun) => (run.conductor?.log ?? []).filter((e) => ['failure', 'review_exhausted', 'merge_conflict'].includes(e.kind));
+
+const NEXT_TIERS: TierSetup = {
+  order: ['하', '중', '상'], rules: [], rest: '하',
+  roles: { 하: [{ ...CLAUDE_M }], 중: [{ ...COMBOS[2] }], 상: [{ ...CODEX_M }] },
+};
+
+function nextDef(id: string, { autoProceed = true, mode = 'sequential', tiers, onFail, taskReview }: {
+  autoProceed?: boolean;
+  mode?: 'sequential' | 'parallel';
+  tiers?: TierSetup;
+  onFail?: StepNode['onFail'];
+  taskReview?: TaskReview;
+} = {}) {
+  return {
+    ...linearDef(id, [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], onFail, implement: { mode, tiers, taskReview } },
+    ]),
+    conductor: { roles: [{ ...CLAUDE_M }], autoProceed },
+  };
+}
+
+test('after a failure the conductor retries once and the step goes on', async (t) => {
+  const def = nextDef('next-retry');
+  const fx = setup(t, { defs: [def] });
+  let implementations = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement' && ++implementations === 1) return FAIL('첫 구현 실패');
+    if (isNext(req, role)) return nextAnswer('retry');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(implementations, 2);
+  assert.equal(done.steps.implement.status, 'done');
+  assert.deepEqual(done.decisions, []);
+  assert.deepEqual(nextLog(done).map((e) => [e.kind, e.taskId, e.decision, e.applied]), [['failure', 'T1', 'retry', 'auto']]);
+  const judge = done.steps.implement.attempts.filter((a) => a.role === 'conductor').at(-1);
+  assert.deepEqual([judge?.taskId, judge?.lane, judge?.side], ['T1', undefined, true]);
+  const question = fx.agent.calls.find((req) => isNext(req, roleOf(req)))!.brief;
+  assert.match(question, /failure/);
+  assert.match(question, /첫 구현 실패/);
+  assert.match(question, /retry: 같은 담당으로 다시 시도/);
+});
+
+test('tier_up moves the task to the chosen higher tier and retries', async (t) => {
+  const def = nextDef('next-tier-up', { tiers: NEXT_TIERS });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement' && req.model === 'claude-m') return FAIL('하 실패');
+    if (isNext(req, role)) return nextAnswer('tier_up:상');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(done.steps.implement.taskTiers?.T1, { tier: '상', by: 'conductor' });
+  assert.deepEqual(callsOfRole(fx, 'implement').map((req) => req.model), ['claude-m', 'codex-m']);
+  const question = fx.agent.calls.find((req) => isNext(req, roleOf(req)))!.brief;
+  assert.match(question, /^- tier_up:중: 그 등급 담당으로 다시$/m);
+  assert.match(question, /^- tier_up:상: 그 등급 담당으로 다시$/m);
+  assert.deepEqual(nextLog(done).map((e) => [e.decision, e.applied]), [['tier_up:상', 'auto']]);
+});
+
+test('tier_up is not offered at the top tier or for a failure during review and such an answer is treated as unreadable', async (t) => {
+  for (const where of ['top', 'review']) {
+    await t.test(where, async (t) => {
+      const def = nextDef('next-no-tier-up', {
+        tiers: { ...NEXT_TIERS, rest: where === 'top' ? '상' : '하' },
+        ...(where === 'review' && { taskReview: { reviewers: [[{ ai: 'codex' }]] } }),
+      });
+      const fx = setup(t, { defs: [def] });
+      fx.agent.script = (req, role) => {
+        if (role === 'plan') return { text: ONE_FILE_REPLAN };
+        if (role === (where === 'top' ? 'implement' : 'review')) return FAIL('진행 실패');
+        if (isNext(req, role)) return nextAnswer('tier_up:상');
+      };
+      const { id } = await fx.start({ defId: def.id });
+      const stopped = await fx.until(id, (r) => r.steps.implement.pause?.opinion !== undefined);
+      const question = fx.agent.calls.find((req) => isNext(req, roleOf(req)))!.brief;
+      assert.doesNotMatch(question, /tier_up:/);
+      assert.deepEqual(stopped.steps.implement.pause?.opinion, { decision: 'ask', reason: '지휘자 응답 형식 오류', by: '지휘자' });
+      assert.equal(callsOfRole(fx, 'implement').length, 1);
+    });
+  }
+});
+
+test('onFail retry runs before the conductor is asked', async (t) => {
+  const def = nextDef('next-on-fail', { onFail: { mode: 'retry', times: 1 } });
+  const fx = setup(t, { defs: [def] });
+  let implementations = 0;
+  const askedAfter: number[] = [];
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement' && ++implementations <= 2) return FAIL('구현 실패');
+    if (isNext(req, role)) {
+      askedAfter.push(implementations);
+      return nextAnswer('retry');
+    }
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(implementations, 3);
+  assert.deepEqual(askedAfter, [2]);
+  assert.equal(nextLog(done).length, 1);
+});
+
+test('a permission failure and an unconfirmed call never go to the conductor', async (t) => {
+  const def = nextDef('next-ineligible');
+  const fx = setup(t, { defs: [def], confirmEnded: async () => 'ended' });
+  let implementations = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement') {
+      if (++implementations === 1) {
+        req.onHandle({ kind: 'process', pid: 4242, parentPid: 1, creationTime: 'ct' });
+        return FAIL('종료 미확인', { terminationConfirmed: false });
+      }
+      if (implementations === 2) return FAIL('다시 시도 가능한 실패');
+    }
+    if (isNext(req, role)) return nextAnswer('retry');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'failure');
+  await settle();
+  assert.equal(fx.get(id).steps.implement.attempts.find((a) => a.role === 'implement')?.termination, 'unconfirmed');
+  assert.equal(fx.agent.calls.filter((req) => isNext(req, roleOf(req))).length, 0);
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex') });
+  await fx.engine.resolve(id, 'implement', 'retry');
+  await settle();
+  const permission = fx.pause(id);
+  assert.ok(permission.kind === 'failure' && permission.permission);
+  assert.equal(fx.agent.calls.filter((req) => isNext(req, roleOf(req))).length, 0);
+  fx.setPolicy({});
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(nextLog(done).filter((e) => e.applied !== 'person').map((e) => [e.decision, e.applied]), [['retry', 'auto']]);
+});
+
+test('three decisions at the same spot hand the fourth to the person', async (t) => {
+  const def = nextDef('next-streak');
+  const fx = setup(t, { defs: [def] });
+  let implementations = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement' && ++implementations <= 5) return FAIL('구현 실패');
+    if (isNext(req, role)) return nextAnswer('retry');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const handedOff = await fx.until(id, (r) => r.steps.implement.pause?.opinion?.decision === 'ask');
+  assert.equal(implementations, 4);
+  assert.deepEqual(handedOff.steps.implement.pause?.opinion, { decision: 'ask', reason: '같은 자리에서 3번 결정해 사람에게 넘김', by: '지휘자' });
+  assert.deepEqual(nextLog(handedOff).map((e) => e.applied), ['auto', 'auto', 'auto']);
+  await fx.engine.resolve(id, 'implement', 'retry');
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(implementations, 6);
+  assert.deepEqual(nextLog(done).map((e) => e.applied), ['auto', 'auto', 'auto', 'person', 'auto']);
+});
+
+test('a conductor cannot extend a final review forever', async (t) => {
+  const def = finalReviewDef('next-review-streak', 0);
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (isNext(req, role)) return nextAnswer('extra_rework');
+    if (role === 'review') return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const waiting = await fx.until(id, (r) => r.steps.review.pause?.opinion?.decision === 'ask');
+  const pause = waiting.steps.review.pause!;
+  assert.equal(pause.kind, 'review_exhausted');
+  assert.equal(pause.opinion?.reason, '같은 자리에서 3번 결정해 사람에게 넘김');
+  assert.equal(fx.agent.calls.filter((req) => isNext(req, roleOf(req))).length, 3);
+  assert.equal(callsOfRole(fx, 'review').length, 4);
+  assert.deepEqual(nextLog(waiting).map((e) => [e.kind, e.decision, e.applied]), Array.from({ length: 3 }, () => ['review_exhausted', 'extra_rework', 'auto']));
+  assert.deepEqual(waiting.decisions.map((d) => [d.action, d.by]), Array.from({ length: 3 }, () => ['extra_rework', 'conductor']));
+});
+
+test('final review exhaustion: the conductor proceeds and the log says auto', async (t) => {
+  const def = finalReviewDef('next-review-proceed', 0);
+  def.nodes.push({ id: 'report', kind: 'report', label: 'report', x: 200, y: 0 });
+  def.edges.push({ from: 'review', to: 'report', kind: 'next' });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (isNext(req, role)) return nextAnswer('proceed');
+    if (role === 'review') return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.review.status, 'done');
+  assert.equal(done.steps.report.status, 'done');
+  assert.deepEqual(nextLog(done).map((e) => [e.kind, e.decision, e.applied]), [['review_exhausted', 'proceed', 'auto']]);
+  assert.deepEqual(done.decisions.map((d) => [d.action, d.by]), [['proceed', 'conductor']]);
+});
+
+test('release ignores a running conductor call', async (t) => {
+  const def = nextDef('next-release');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') return FAIL('작업 실패');
+    if (isNext(req, role)) return FakeAgent.untilAborted(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => fx.agent.calls.some((req) => isNext(req, roleOf(req))));
+  const paused = fx.pause(id);
+  assert.equal(paused.judging, true);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'recheck'), 'bad_request', /다시 확인할 것이 없음/);
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: paused.visit, action: 'release' }), 'bad_request', /종료 미확인 AI 호출이 없어 해제할 것이 없음/);
+  assert.equal(fx.get(id).steps.implement.attempts.at(-1)?.termination, 'running');
+});
+
+test('a person deciding first wins over a conductor still judging', async (t) => {
+  for (const mode of ['sequential', 'parallel'] as const) {
+    await t.test(mode, async (t) => {
+      const def = nextDef('next-person', { mode });
+      const late = deferred<Partial<AgentResult>>();
+      const answer = deferred<Partial<AgentResult>>();
+      t.after(() => { late.resolve(nextAnswer('retry')); answer.resolve(nextAnswer('ask')); });
+      const fx = setup(t, { defs: [def] });
+      let implementations = 0;
+      let judgments = 0;
+      fx.agent.script = (req, role) => {
+        if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN.split('### T2:')[0] };
+        if (role === 'implement') return FAIL(++implementations === 1 ? '첫 실패' : '새 실패');
+        if (isNext(req, role)) return ++judgments === 1 ? late.promise : answer.promise;
+      };
+      const { id } = await fx.start({ defId: def.id });
+      const pauseOf = (r: FlowRun) => mode === 'parallel' ? r.steps.implement.tasks?.T1.pause : r.steps.implement.pause;
+      const waiting = await fx.until(id, (r) => pauseOf(r)?.judging === true && judgments === 1);
+      const visit = pauseOf(waiting)!.visit;
+      await fx.engine.resolve(id, 'implement', 'retry', mode === 'parallel' ? { taskId: 'T1', visit } : undefined);
+      const retried = await fx.until(id, (r) => (pauseOf(r)?.visit ?? 0) > visit && pauseOf(r)?.judging === true);
+      const newPause = pauseOf(retried);
+      late.resolve(nextAnswer('retry'));
+      const logged = await fx.until(id, (r) => nextLog(r).some((e) => e.applied === 'opinion'));
+      assert.equal(implementations, 2);
+      assert.deepEqual(pauseOf(logged), newPause);
+      assert.deepEqual(nextLog(logged).map((e) => [e.decision, e.applied]), [['retry', 'person'], ['retry', 'opinion']]);
+      const attempt = logged.steps.implement.attempts.find((a) => a.role === 'conductor' && a.taskId === 'T1' && a.endedAt !== undefined);
+      assert.equal(attempt?.lane, mode === 'parallel' ? 'T1' : undefined);
+      answer.resolve(nextAnswer('ask'));
+      await fx.until(id, (r) => pauseOf(r)?.opinion?.decision === 'ask');
+    });
+  }
+});
+
+test('an applied decision refused by a policy check is logged as failed', async (t) => {
+  for (const decision of ['retry', 'tier_up:상']) {
+    await t.test(decision, async (t) => {
+      const def = nextDef('next-permission', { tiers: NEXT_TIERS });
+      const late = deferred<Partial<AgentResult>>();
+      t.after(() => late.resolve(nextAnswer(decision)));
+      const fx = setup(t, { defs: [def] });
+      fx.agent.script = (req, role) => {
+        if (role === 'implement') return FAIL('첫 실패');
+        if (isNext(req, role)) return late.promise;
+      };
+      const { id } = await fx.start({ defId: def.id });
+      await fx.waitFor(() => fx.agent.calls.some((req) => isNext(req, roleOf(req))));
+      fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex') });
+      late.resolve(nextAnswer(decision));
+      const stopped = await fx.until(id, (r) => nextLog(r).some((e) => e.applied === 'failed'));
+      const pause = stopped.steps.implement.pause;
+      assert.ok(pause?.kind === 'failure' && pause.permission && !pause.judging);
+      assert.deepEqual(stopped.steps.implement.taskTiers?.T1, { tier: '하', by: 'rule' });
+      assert.deepEqual(nextLog(stopped).map((e) => [e.decision, e.applied]), [[decision, 'failed']]);
+      assert.match(nextLog(stopped)[0].reason, /failure/);
+      assert.equal(callsOfRole(fx, 'implement').length, 1);
+    });
+  }
+});
+
+test('cancel during a conductor call aborts it and drops a queued one', async (t) => {
+  const def = nextDef('next-cancel', { mode: 'parallel' });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN };
+    if (role === 'implement') return FAIL('작업 실패');
+    if (isNext(req, role)) return FakeAgent.untilAborted(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => ['T1', 'T2'].every((taskId) => r.steps.implement.tasks?.[taskId].pause?.judging));
+  const calls = () => fx.agent.calls.filter((req) => isNext(req, roleOf(req)));
+  await fx.waitFor(() => calls().length === 1);
+  const [judging] = calls();
+  await fx.engine.cancel(id);
+  assert.equal(judging.signal.aborted, true);
+  const cancelled = await fx.until(id, (r) => r.steps.implement.attempts.some((a) => a.side && a.outcome === 'stale'));
+  await settle();
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(calls().length, 1);
+});
+
+test('with autoProceed off the opinion is shown and nothing is applied', async (t) => {
+  const def = nextDef('next-opinion', { autoProceed: false });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') return FAIL('구현 실패');
+    if (isNext(req, role)) return nextAnswer('retry');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const waiting = await fx.until(id, (r) => r.steps.implement.pause?.opinion !== undefined);
+  assert.ok(!waiting.steps.implement.pause?.judging);
+  assert.deepEqual(waiting.steps.implement.pause?.opinion, { decision: 'retry', reason: '다음 수의 이유', by: 'claude-m low' });
+  assert.deepEqual(nextLog(waiting).map((e) => [e.decision, e.applied]), [['retry', 'opinion']]);
+  assert.equal(callsOfRole(fx, 'implement').length, 1);
+  assert.deepEqual(waiting.decisions, []);
+});
+
+test('a judging mark left by a restart becomes an ask opinion', async (t) => {
+  const fx = setup(t);
+  const run = await seededRun('next-restart', 'design-then-implement', {
+    status: 'failed', current: 'implement', pauseSeq: 2,
+    steps: {
+      implement: emptyStep('implement', {
+        status: 'failed', pause: { kind: 'failure', error: '단계 실패', visit: 2, judging: true },
+        tasks: { T1: { status: 'failed', failures: 0, conflictRounds: 0, keptBranches: [], pause: {
+          kind: 'failure', error: '작업 실패', visit: 1, judging: true,
+        } } },
+      }),
+    },
+  });
+  fx.store.create(run);
+  await fx.engine.stop();
+  const restarted = fx.restart();
+  await restarted.engine.recover();
+  const step = restarted.get(run.id).steps.implement;
+  for (const pause of [step.pause, step.tasks?.T1.pause]) {
+    assert.ok(pause && !pause.judging);
+    assert.deepEqual(pause.opinion, { decision: 'ask', reason: '허브 재시작으로 지휘자 판단이 끊김', by: '지휘자' });
+  }
+  assert.equal(step.attempts.length, 0);
+});
+
+test('two reviewers reporting the same issue send it to the fix once', async (t) => {
+  for (const autoProceed of [true, false]) {
+    const def = judgedDef('judge-duplicate', { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]] }, autoProceed);
+    const fx = setup(t, { defs: [def] });
+    let reviews = 0;
+    fx.agent.script = (req, role) => {
+      if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'keep', 'F1']);
+      if (role === 'review' && ++reviews <= 2) return reviewWith('reject', '같은 문제');
+    };
+    const { id } = await fx.start({ defId: def.id });
+    if (!autoProceed) {
+      await fx.pauseOf(id, 'conductor_ask');
+      const pause = fx.pause(id);
+      assert.ok(pause.kind === 'conductor_ask');
+      assert.deepEqual(pause.rulings.map((r) => [r.id, r.action, r.dupOf]), [['F1', 'fix', undefined], ['F2', 'keep', 'F1']]);
+      await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' } });
+    }
+    await fx.until(id, (r) => r.status === 'done');
+    const fixes = callsOfRole(fx, 'fix');
+    assert.equal(fixes.length, 1);
+    assert.match(fixes[0].brief, /- F1 \[important\] 같은 문제 — codex-m high/);
+    assert.doesNotMatch(fixes[0].brief, /- F2 /);
+  }
+});
+
+test('rulings are bounded by maxRework, not by the same-spot limit', async (t) => {
+  const def = judgedDef('judge-bounded', { maxRework: 5 });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (role === 'review') return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'review_exhausted');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'review_exhausted');
+  assert.deepEqual([pause.reworkCount, pause.maxRework, pause.taskId], [5, 5, 'T1']);
+  assert.equal(callsOfRole(fx, 'fix').length, 5);
+  const run = fx.get(id);
+  assert.equal(judgeLog(run).length, 6);
+  assert.ok(judgeLog(run).every((line) => line[5] === 'auto'));
+});
+
+test('a fix after rule_findings that commits nothing is reviewed again', async (t) => {
+  const def = judgedDef('judge-empty-fix');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (role === 'fix') fx.wt.nothingToCommit = true;
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix'], ['F2', 'ask']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  await fx.engine.decide(id, { nodeId: 'implement', visit: fx.pause(id).visit, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' } });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(callsOfRole(fx, 'review').length, 2);
+  assert.equal(fx.agent.calls.filter((req) => isJudge(req, roleOf(req))).length, 1);
+  const fix = run.steps.implement.attempts.find((a) => a.role === 'fix')!;
+  assert.deepEqual([fix.outcome, fix.checkpoint.commits], ['completed', []]);
+});
+
+test('a person ruling on a final review names the whole fix commit as a review round', async (t) => {
+  const def = finalReviewDef('judge-final-person');
+  const fx = setup(t, { defs: [def] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'ask']);
+    if (role !== 'review' || rejected) return undefined;
+    rejected = true;
+    return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'conductor_ask' && pause.taskId === undefined);
+  await fx.engine.decide(id, { nodeId: 'review', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'fix' } });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.wt.commits.map((c) => c.subject), ['flow: T1 전체 작업', 'fix: review round 1']);
+  const decision = run.decisions.find((d) => d.action === 'rule_findings')!;
+  assert.deepEqual([decision.reworkTo, decision.rulings], ['implement', { F1: 'fix' }]);
+  assert.match(decision.comment!, /^- F1 \[important\] 첫째/);
+  assert.deepEqual([run.steps.review.reworkCount, run.steps.review.reworkExtra], [1, 0]);
+  assert.deepEqual(judgeLog(run).at(-1), ['review', undefined, '고침 1 · 둠 0', ['F1'], '사람', 'person']);
+});
+
+test('rule_findings refuses missing, null and extra rulings', async (t) => {
+  const def = judgedDef('judge-refuse');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'ask'], ['F2', 'keep']);
+    if (role === 'review') return reviewWith('reject', '첫째', '둘째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'conductor_ask');
+  const before = JSON.stringify(fx.get(id));
+  const { visit } = fx.pause(id);
+  const tries: unknown[] = [undefined, null, { F1: 'fix' }, { F1: 'fix', F2: 'keep', F9: 'fix' }, { F1: 'fix', F2: undefined }, { F1: 'fix', F2: 'maybe' }];
+  for (const rulings of tries) {
+    await rejectsWith(fx.engine.decide(id, {
+      nodeId: 'implement', visit, action: 'rule_findings', ...(rulings !== undefined && { rulings: rulings as Record<string, 'fix' | 'keep'> }),
+    }), 'bad_request', /모든 지적에 고침·둠을 골라야 함/);
+  }
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit, action: 'proceed' }), 'bad_request');
+  assert.equal(JSON.stringify(fx.get(id)), before);
+});
+
+
+const GEMINI_M = { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' } as const;
+const DESIGN = { name: 'design', roles: [{ ...CODEX_M }], about: '디자인' };
+const ASK_GONE = '이 표가 없거나 끝난 호출의 것임';
+const ASKED_CONDUCTOR = '# 물음: 구현 AI의 질문';
+const MARKED_PLAN = PLAN_TEXT.replace('완료 조건: 첫 작업이 끝남', '완료 조건: 첫 작업이 끝남\n표시: 화면');
+const SCREEN_HELP: HelperRule = { when: [[{ kind: 'mark', word: '화면' }]], roles: [{ ...CODEX_M }], task: '화면 구성을 검토' };
+const anySignal = () => new AbortController().signal;
+// Like a real process, the cut call takes a moment to exit after the abort.
+const slowExit = (req: AgentRequest) => new Promise<Partial<AgentResult>>((resolve) => {
+  req.signal.addEventListener('abort', () => setTimeout(() => resolve({ status: 'interrupted', text: null, error: 'interrupted' }), 50), { once: true });
+});
+
+function helpedDef(id: string, helpers: HelperRule[]) {
+  return linearDef(id, [
+    { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+    { id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode: 'sequential', helpers } },
+  ]);
+}
+
+function askDef(id: string, implement: Partial<ImplementSetup> = {}, conductor?: ConductorSetup, node: Partial<StepNode> = {}) {
+  return {
+    ...linearDef(id, [{ id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], ...node, implement: { mode: 'sequential', askable: [DESIGN], ...implement } }]),
+    ...(conductor && { conductor }),
+  };
+}
+
+function askSection(command: string, ticket: string, names: string[], limit: number): string {
+  return [
+    '# 다른 모델에게 묻기',
+    '작업 중 다른 모델의 의견이 필요하면 질문을 UTF-8 파일로 써서 아래 명령으로 묻는다. 답은 명령 출력으로 온다. 몇 분 걸릴 수 있으니 명령 실행 시간 제한을 600000ms로 둔다.',
+    `PowerShell: & ${command} flow ask --ticket ${ticket} --helper <이름> --brief <질문 파일>`,
+    `bash·cmd: ${command} flow ask --ticket ${ticket} --helper <이름> --brief <질문 파일>`,
+    '쓸 수 있는 이름:',
+    ...names,
+    `이 작업에서 최대 ${limit}번 물을 수 있다.`,
+  ].join('\n');
+}
+
+// The first implementation call waits for release; its brief holds the ticket the test asks with.
+async function heldImplementation(t: Parameters<typeof setup>[0], def: ReturnType<typeof askDef>, opts: SetupOptions = {}, script?: Script) {
+  const fx = setup(t, { defs: [def], ...opts });
+  const release = deferred<Partial<AgentResult>>();
+  let first: AgentRequest | undefined;
+  fx.agent.script = (req, role, index) => {
+    if (role === 'implement' && !first) {
+      first = req;
+      return release.promise;
+    }
+    return script?.(req, role, index);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => first !== undefined);
+  const ticket = ticketOf(first!)!;
+  const attemptId = () => fx.get(id).steps.implement.attempts.find((a) => a.role === 'implement')!.id;
+  const ask = (helper: string, brief = '버튼 색은?') => fx.engine.ask({ ticket, helper, brief }, anySignal());
+  return { fx, id, ticket, release, attemptId, ask };
+}
+
+test('a matching helper rule asks its model before the implementation', async (t) => {
+  const def = helpedDef('helped', [SCREEN_HELP]);
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (_req, role) => {
+    if (role === 'plan') return { text: MARKED_PLAN };
+    if (role === 'helper') return { text: '버튼은 위에 둔다' };
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['plan', 'helper', 'implement', 'implement']);
+  const [help] = callsOfRole(fx, 'helper');
+  assert.deepEqual([help.ai, help.model, help.writes, help.cwd, help.outputSchema], ['codex', 'codex-m', false, run.worktree, undefined]);
+  assert.ok(help.brief.startsWith(`${BRIEF_HEAD.helper}\n\n# 할 일\n화면 구성을 검토\n\n# 계획의 작업 목록\n- T1 첫 작업\n- T2 둘째 작업\n\n# 작업 T1: 첫 작업\n`), help.brief);
+  const note = '## codex-m high — 화면 구성을 검토\n버튼은 위에 둔다';
+  const [t1, t2] = callsOfRole(fx, 'implement');
+  assert.ok(t1.brief.includes(`# 도움 모델의 답\n${note}`), t1.brief);
+  assert.doesNotMatch(t2.brief, /# 도움 모델의 답/);
+  assert.deepEqual(run.steps.implement.helperNotes, { T1: [note], T2: [] });
+  const helper = run.steps.implement.attempts.find((a) => a.role === 'helper')!;
+  assert.deepEqual([helper.side, helper.parent, helper.taskId, helper.lane, helper.outcome], [true, undefined, 'T1', undefined, 'completed']);
+});
+
+test('a failed helper does not stop the task', async (t) => {
+  const def = helpedDef('helper-fails', [SCREEN_HELP, { ...SCREEN_HELP, roles: [{ ...GEMINI_M }], task: '접근성 검토' }]);
+  const fx = setup(t, { defs: [def] });
+  fx.limitValues.gemini = busy(90);
+  fx.agent.script = (_req, role) => {
+    if (role === 'plan') return { text: MARKED_PLAN };
+    if (role === 'helper') return FAIL('도움 모델 오류');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['plan', 'helper', 'implement', 'implement']);
+  const notes = [
+    '## codex-m high — 화면 구성을 검토\n(도움 호출 실패: 도움 모델 오류)',
+    '## gemini-4-neon-low — 접근성 검토\n(도움 호출 실패: gemini-4-neon-low: Gemini 5시간 잔여 10% (그룹 한도))',
+  ];
+  assert.deepEqual(run.steps.implement.helperNotes, { T1: notes, T2: [] });
+  assert.ok(callsOfRole(fx, 'implement')[0].brief.includes(`# 도움 모델의 답\n${notes.join('\n\n')}`));
+  assert.deepEqual(run.steps.implement.tasksDone, ['T1', 'T2']);
+});
+
+test('an implementation brief carries a ticket and the helper names', async (t) => {
+  const reviewed = linearDef('ask-brief', [
+    { id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode: 'sequential', askable: [DESIGN], askLimit: 2, taskReview: { reviewers: [[{ ...CODEX_M }]] } } },
+    { id: 'review', kind: 'review', roles: [{ ...CODEX_M }], review: { reworkTo: 'implement' } },
+  ], [['review', 'implement']]);
+  const fx = setup(t, { defs: [reviewed], askCommand: ['node', 'C:\\tools\\cli.js'] });
+  let rejected = false;
+  fx.agent.script = (req, role) => {
+    if (role === 'review' && !req.brief.includes('최종 리뷰') && !rejected) {
+      rejected = true;
+      return REJECT;
+    }
+  };
+  const { id } = await fx.start({ defId: reviewed.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const command = '"node" "C:\\tools\\cli.js"';
+  const writing = fx.agent.calls.filter((req) => req.writes);
+  assert.deepEqual(writing.map(roleOf), ['implement', 'fix']);
+  const tickets = writing.map((req) => ticketOf(req)!);
+  assert.notEqual(tickets[0], tickets[1]);
+  writing.forEach((req, i) => {
+    assert.ok(req.brief.endsWith(`\n\n${askSection(command, tickets[i], ['- design: 디자인 (codex-m high)'], 2)}`), req.brief);
+  });
+  const reviews = callsOfRole(fx, 'review');
+  assert.equal(reviews.length, 3);
+  for (const req of reviews) assert.doesNotMatch(req.brief, /# 다른 모델에게 묻기/);
+
+  const conducted = { ...linearDef('ask-brief-conductor', [{ id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode: 'sequential' } }]), conductor: { roles: [{ ...CLAUDE_M }] } };
+  const other = setup(t, { defs: [conducted] });
+  const started = await other.start({ defId: conducted.id });
+  await other.until(started.id, (r) => r.status === 'done');
+  const [built] = callsOfRole(other, 'implement');
+  assert.ok(built.brief.endsWith(`\n\n${askSection('"claude-alarm"', ticketOf(built)!, ['- conductor: 이 실행의 지휘자'], 3)}`), built.brief);
+  for (const req of callsOfRole(other, 'conductor')) assert.doesNotMatch(req.brief, /# 다른 모델에게 묻기/);
+});
+
+test('ask runs the named helper as a child call of the asking attempt', async (t) => {
+  const { fx, id, release, attemptId, ask } = await heldImplementation(t, askDef('ask-child'), {}, (_req, role) => (role === 'helper' ? { text: '파란색' } : undefined));
+  assert.deepEqual(await ask('design', '버튼 색은?'), { ok: true, answer: '파란색' });
+  const run = fx.get(id);
+  const step = run.steps.implement;
+  const helper = step.attempts.find((a) => a.role === 'helper')!;
+  assert.deepEqual([helper.side, helper.parent, helper.taskId, helper.ai, helper.model, helper.outcome], [true, attemptId(), 'T1', 'codex', 'codex-m', 'completed']);
+  assert.deepEqual(step.currentAttemptIds, [attemptId()]);
+  assert.deepEqual(step.asks, { T1: 1 });
+  const [call] = callsOfRole(fx, 'helper');
+  assert.deepEqual([call.writes, call.cwd, call.brief], [false, run.worktree, `${BRIEF_HEAD.helper}\n\n# 질문\n버튼 색은?`]);
+  release.resolve({});
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(done.steps.implement.attempts.find((a) => a.role === 'implement')!.outcome, 'completed');
+});
+
+test('ask refuses unknown tickets, unknown names, the conductor without one and calls over the limit', async (t) => {
+  const { fx, id, release, ask } = await heldImplementation(t, askDef('ask-refusals', { askLimit: 1 }));
+  assert.deepEqual(await fx.engine.ask({ ticket: 'f'.repeat(48), helper: 'design', brief: '질문' }, anySignal()), { ok: false, error: ASK_GONE });
+  assert.deepEqual(await ask('nobody'), { ok: false, error: '허락 목록에 없는 이름: nobody (쓸 수 있는 이름: design)' });
+  assert.deepEqual(await ask('conductor'), { ok: false, error: '이 흐름에는 지휘자가 없음' });
+  assert.deepEqual(await ask('design', ' \n'), { ok: false, error: '질문이 비어 있음' });
+  assert.equal((await ask('design')).ok, true);
+  assert.deepEqual(await ask('design'), { ok: false, error: '이 작업에서 물을 수 있는 1번을 다 씀' });
+  assert.equal(callsOfRole(fx, 'helper').length, 1);
+  release.resolve({});
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.implement.asks, { T1: 1 });
+  assert.deepEqual(run.steps.implement.tasksDone, ['T1']);
+});
+
+test('a ticket dies with its attempt', async (t) => {
+  const def = askDef('ask-dies', {}, undefined, { onFail: { mode: 'retry', times: 1 } });
+  const fx = setup(t, { defs: [def] });
+  const release = deferred<Partial<AgentResult>>();
+  const builds: AgentRequest[] = [];
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    builds.push(req);
+    return builds.length === 1 ? FAIL('첫 시도 실패') : release.promise;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => builds.length === 2);
+  const [old, current] = builds.map((req) => ticketOf(req)!);
+  assert.notEqual(old, current);
+  const ask = (ticket: string) => fx.engine.ask({ ticket, helper: 'design', brief: '질문' }, anySignal());
+  assert.deepEqual(await ask(old), { ok: false, error: ASK_GONE });
+  assert.equal((await ask(current)).ok, true);
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(await ask(current), { ok: false, error: ASK_GONE });
+  assert.equal(callsOfRole(fx, 'helper').length, 1);
+});
+
+test('a cut ask does not keep a failed sequential parent from retrying', async (t) => {
+  const def = askDef('ask-cut', {}, undefined, { onFail: { mode: 'retry', times: 1 } });
+  const fx = setup(t, { defs: [def] });
+  const helping = deferred();
+  const builds: AgentRequest[] = [];
+  fx.agent.script = async (req, role) => {
+    if (role === 'helper') {
+      helping.resolve();
+      return slowExit(req);
+    }
+    if (role !== 'implement') return undefined;
+    builds.push(req);
+    if (builds.length > 1) return undefined;
+    await helping.promise;
+    return FAIL('구현 실패');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => builds.length === 1);
+  const answer = await fx.engine.ask({ ticket: ticketOf(builds[0])!, helper: 'design', brief: '질문' }, anySignal());
+  assert.deepEqual(answer, { ok: false, error: '묻던 호출이 끝나 끊김' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(builds.length, 2);
+  const [first, helper] = run.steps.implement.attempts;
+  assert.deepEqual([first.role, first.outcome], ['implement', 'failed']);
+  assert.deepEqual([helper.role, helper.parent, helper.termination], ['helper', first.id, 'confirmed']);
+});
+
+test('ask conductor answers from the conductor thread and is logged', async (t) => {
+  const def = { ...linearDef('ask-conductor', [{ id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode: 'sequential' } }]), conductor: { roles: [{ ...CLAUDE_M }] } };
+  const { fx, id, release, attemptId, ask } = await heldImplementation(t, def, {}, (req, role) => {
+    if (role !== 'conductor') return undefined;
+    if (req.brief.includes(ASKED_CONDUCTOR)) return { text: '지휘자 답', threadRef: req.threadRef };
+    return { threadRef: req.threadRef ?? { ai: 'claude', id: 'conductor-thread' } };
+  });
+  assert.deepEqual(await ask('conductor', '이 방향이 맞나?'), { ok: true, answer: '지휘자 답' });
+  const run = fx.get(id);
+  const asked = fx.agent.calls.find((req) => req.brief.includes(ASKED_CONDUCTOR))!;
+  assert.deepEqual([asked.threadRef?.id, asked.cwd, asked.writes], ['conductor-thread', run.worktree, false]);
+  assert.ok(asked.brief.includes(`${ASKED_CONDUCTOR}\n작업: T1\n이 방향이 맞나?`), asked.brief);
+  const attempt = run.steps.implement.attempts.filter((a) => a.role === 'conductor').at(-1)!;
+  assert.deepEqual([attempt.side, attempt.parent, attempt.taskId], [true, attemptId(), 'T1']);
+  assert.deepEqual(run.conductor?.log.filter((e) => e.kind === 'ask').map(({ nodeId, taskId, decision, reason, by, applied }) => [nodeId, taskId, decision, reason, by, applied]),
+    [['implement', 'T1', '답함', '이 방향이 맞나?', 'claude-m low', 'auto']]);
+  assert.deepEqual(run.steps.implement.asks, { T1: 1 });
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
+});
+
+test('two asks at the last allowed slot: one runs, one is refused', async (t) => {
+  const answering = deferred<Partial<AgentResult>>();
+  const { fx, id, release, ask } = await heldImplementation(t, askDef('ask-race', { askLimit: 1 }), {}, (_req, role) => (role === 'helper' ? answering.promise : undefined));
+  const first = ask('design', '하나');
+  const second = ask('design', '둘');
+  assert.deepEqual(await second, { ok: false, error: '이 작업에서 물을 수 있는 1번을 다 씀' });
+  await fx.waitFor(() => callsOfRole(fx, 'helper').length === 1);
+  answering.resolve({ text: '답' });
+  assert.deepEqual(await first, { ok: true, answer: '답' });
+  assert.equal(callsOfRole(fx, 'helper').length, 1);
+  assert.deepEqual(fx.get(id).steps.implement.asks, { T1: 1 });
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
+});
+
+test('a queued conductor ask is dropped when its parent ends', async (t) => {
+  const def = {
+    ...linearDef('ask-queued', [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'parallel' } },
+    ]),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+  const fx = setup(t, { defs: [def] });
+  const judging = deferred();
+  const building = deferred<Partial<AgentResult>>();
+  let notes = 0;
+  let held: AgentRequest | undefined;
+  fx.agent.script = async (req, role) => {
+    if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN };
+    if (role === 'conductor' && ++notes === 2) await judging.promise;
+    if (role === 'implement' && !held) {
+      held = req;
+      return building.promise;
+    }
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => held !== undefined && notes === 2);
+  const taskId = /^# 작업 (T[0-9]+):/m.exec(held!.brief)![1];
+  const asking = fx.engine.ask({ ticket: ticketOf(held!)!, helper: 'conductor', brief: '이 방향이 맞나?' }, anySignal());
+  await settle();
+  building.resolve({});
+  await fx.until(id, (r) => r.steps.implement.attempts.some((a) => a.role === 'implement' && a.taskId === taskId && a.endedAt !== undefined));
+  await settle();
+  judging.resolve();
+  assert.deepEqual(await asking, { ok: false, error: ASK_GONE });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(fx.agent.calls.filter((req) => req.brief.includes(ASKED_CONDUCTOR)).length, 0);
+  assert.equal(run.steps.implement.asks?.[taskId], undefined);
+  assert.deepEqual(run.conductor?.log.filter((e) => e.kind === 'ask'), []);
+});
+
+test('an ask past its deadline fails and the parent goes on', async (t) => {
+  const { fx, id, release, attemptId, ask } = await heldImplementation(t, askDef('ask-deadline'), { helperTimeoutMs: 40 },
+    (req, role) => (role === 'helper' ? FakeAgent.untilAborted(req) : undefined));
+  assert.deepEqual(await ask('design'), { ok: false, error: '도움 호출 시간 초과' });
+  const [call] = callsOfRole(fx, 'helper');
+  assert.deepEqual([call.timeoutMs, call.signal.aborted], [40, true]);
+  const during = fx.get(id).steps.implement;
+  assert.deepEqual(during.currentAttemptIds, [attemptId()]);
+  assert.deepEqual(during.asks, { T1: 1 });
+  release.resolve({});
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const helper = run.steps.implement.attempts.find((a) => a.role === 'helper')!;
+  assert.deepEqual([helper.outcome, helper.termination], ['interrupted', 'confirmed']);
+  assert.equal(run.steps.implement.attempts.find((a) => a.role === 'implement')!.outcome, 'completed');
+});
+
+test('all models limited refuses the ask and gives the count back', async (t) => {
+  const { fx, id, release, ask } = await heldImplementation(t, askDef('ask-limited'), {}, (_req, role) => (role === 'helper' ? { text: '답' } : undefined));
+  assert.equal((await ask('design')).ok, true);
+  fx.limitValues.codex = busy(95);
+  assert.deepEqual(await ask('design'), { ok: false, error: '모든 모델이 한도에 막힘: codex-m high: Codex 5시간 95% 사용' });
+  assert.equal(callsOfRole(fx, 'helper').length, 1);
+  assert.deepEqual(fx.get(id).steps.implement.asks, { T1: 1 });
+  fx.limitValues.codex = null;
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
+});
+
+test('a helper failure keeps the count and a permission refusal gives it back', async (t) => {
+  const { fx, id, release, ask } = await heldImplementation(t, askDef('ask-failures'), {}, (_req, role) => (role === 'helper' ? FAIL('도움 모델 오류') : undefined));
+  assert.deepEqual(await ask('design'), { ok: false, error: '도움 호출 실패: 도움 모델 오류' });
+  assert.deepEqual(fx.get(id).steps.implement.asks, { T1: 1 });
+  fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex').map((c) => ({ ...c })) });
+  const refused = await ask('design');
+  assert.ok(!refused.ok && refused.error.startsWith('권한 문제로 부를 수 없음: '), JSON.stringify(refused));
+  assert.match(refused.ok ? '' : refused.error, /허용 목록에 없는 조합 \(codex, codex-m, high\)/);
+  assert.equal(callsOfRole(fx, 'helper').length, 1);
+  assert.deepEqual(fx.get(id).steps.implement.asks, { T1: 1 });
+  fx.setPolicy({});
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
+});
+
+
+test('a whole fix asks under its own key', async (t) => {
+  const def = linearDef('ask-whole-fix', [
+    { id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode: 'sequential', askable: [DESIGN] } },
+    { id: 'review', kind: 'review', roles: [{ ...CODEX_M }], review: { reworkTo: 'implement' } },
+  ], [['review', 'implement']]);
+  const fx = setup(t, { defs: [def] });
+  const answers: unknown[] = [];
+  let rejected = false;
+  fx.agent.script = async (req, role) => {
+    if (role === 'review' && !rejected) {
+      rejected = true;
+      return REJECT;
+    }
+    if (role === 'fix') answers.push(await fx.engine.ask({ ticket: ticketOf(req)!, helper: 'design', brief: '고칠 방향은?' }, anySignal()));
+    if (role === 'helper') return { text: '이렇게 고친다' };
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(answers, [{ ok: true, answer: '이렇게 고친다' }]);
+  assert.deepEqual(run.steps.implement.asks, { fix: 1 });
+  const helper = run.steps.implement.attempts.find((a) => a.role === 'helper')!;
+  const fix = run.steps.implement.attempts.find((a) => a.role === 'fix')!;
+  assert.deepEqual([helper.parent, helper.taskId], [fix.id, undefined]);
+});
+
+test('a plan redone after a rejection asks the helpers again and resets the ask counts', async (t) => {
+  const def = linearDef('redo-helped', [
+    { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+    { id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: {
+      mode: 'sequential', askable: [DESIGN], helpers: [{ when: [[{ kind: 'files', op: 'gte', value: 1 }]], roles: [{ ...CODEX_M }], task: '살펴보기' }],
+    } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']]);
+  const fx = setup(t, { defs: [def] });
+  let helps = 0;
+  fx.agent.script = async (req, role) => {
+    if (role === 'plan') return { text: TWO_FILE_PLAN };
+    if (role === 'helper') return { text: `도움 ${++helps}` };
+    if (role === 'implement') await fx.engine.ask({ ticket: ticketOf(req)!, helper: 'design', brief: '질문' }, anySignal());
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const first = await fx.pauseOf(id, 'approve');
+  assert.deepEqual(first.steps.implement.asks, { T1: 1 });
+  assert.deepEqual(first.steps.implement.helperNotes, { T1: ['## codex-m high — 살펴보기\n도움 1'] });
+  const visit = fx.pause(id).visit;
+  await fx.engine.decide(id, { nodeId: 'approve', visit, action: 'reject', comment: '다시' });
+  const redone = await fx.until(id, (r) => (r.steps.approve.pause?.visit ?? 0) > visit);
+  assert.equal(callsOfRole(fx, 'implement').length, 2);
+  assert.deepEqual(redone.steps.implement.asks, { T1: 1 });
+  assert.deepEqual(redone.steps.implement.helperNotes, { T1: ['## codex-m high — 살펴보기\n도움 3'] });
+});
+
+
+// A parallel run whose second brief note holds the conductor queue while the first task's implementation runs.
+async function queuedBehindNote(t: Parameters<typeof setup>[0], opts: SetupOptions = {}) {
+  const def = {
+    ...linearDef('ask-queue-cut', [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'parallel' } },
+    ]),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+  const fx = setup(t, { defs: [def], ...opts });
+  const judging = deferred();
+  const building = deferred<Partial<AgentResult>>();
+  let notes = 0;
+  let held: AgentRequest | undefined;
+  fx.agent.script = async (req, role) => {
+    if (role === 'plan') return { text: INDEPENDENT_TASK_PLAN };
+    if (role === 'conductor' && ++notes === 2) await judging.promise;
+    if (role === 'implement' && !held) {
+      held = req;
+      return building.promise;
+    }
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => held !== undefined && notes === 2);
+  const taskId = /^# 작업 (T[0-9]+):/m.exec(held!.brief)![1];
+  const parentId = fx.get(id).steps.implement.attempts.find((a) => a.role === 'implement' && a.taskId === taskId)!.id;
+  const ask = (signal: AbortSignal) => fx.engine.ask({ ticket: ticketOf(held!)!, helper: 'conductor', brief: '이 방향이 맞나?' }, signal);
+  const release = async () => {
+    judging.resolve();
+    building.resolve({});
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.equal(fx.agent.calls.filter((req) => req.brief.includes(ASKED_CONDUCTOR)).length, 0);
+    assert.deepEqual(run.steps.implement.attempts.filter((a) => a.parent === parentId), []);
+    assert.deepEqual(run.conductor?.log.filter((e) => e.kind === 'ask'), []);
+  };
+  return { fx, id, taskId, ask, release };
+}
+
+const stillWaiting = (ms: number) => new Promise<'still waiting'>((resolve) => setTimeout(() => resolve('still waiting'), ms));
+
+test('a queued conductor ask gives up at its deadline and gives the count back', async (t) => {
+  const { fx, id, taskId, ask, release } = await queuedBehindNote(t, { helperTimeoutMs: 40 });
+  const answer = await Promise.race([ask(anySignal()), stillWaiting(2_000)]);
+  assert.deepEqual(answer, { ok: false, error: '도움 호출 시간 초과' });
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
+  await release();
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
+});
+
+test('a queued conductor ask whose request ends answers at once and gives the count back', async (t) => {
+  const { fx, id, taskId, ask, release } = await queuedBehindNote(t);
+  const request = new AbortController();
+  const asking = ask(request.signal);
+  await settle();
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], 1);
+  request.abort();
+  const answer = await Promise.race([asking, stillWaiting(2_000)]);
+  assert.deepEqual(answer, { ok: false, error: '묻기 요청이 끊김' });
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
+  await release();
+  assert.equal(fx.get(id).steps.implement.asks?.[taskId], undefined);
+});
+
+// The limit lookup an ask makes before launching its call is held by limitGate.
+async function askDuringLookup(t: Parameters<typeof setup>[0], def: ReturnType<typeof askDef>, opts: SetupOptions = {}) {
+  const held = await heldImplementation(t, def, opts);
+  const lookup = deferred();
+  held.fx.limitGate.current = lookup.promise;
+  const asked = held.fx.limitCalls.length;
+  const lookingUp = () => held.fx.limitCalls.length > asked;
+  const finish = async () => {
+    lookup.resolve();
+    held.fx.limitGate.current = null;
+    await settle();
+    held.release.resolve({});
+    return held.fx.until(held.id, (r) => r.status === 'done');
+  };
+  return { ...held, lookingUp, finish };
+}
+
+const sideAttempts = (run: FlowRun) => run.steps.implement.attempts.filter((a) => a.side);
+
+test('an ask whose deadline passes during the limit lookup answers at the deadline and launches nothing', async (t) => {
+  const { fx, id, ask, lookingUp, finish } = await askDuringLookup(t, askDef('ask-lookup-deadline'), { helperTimeoutMs: 40 });
+  const asking = ask('design');
+  await fx.waitFor(lookingUp);
+  assert.deepEqual(await Promise.race([asking, stillWaiting(2_000)]), { ok: false, error: '도움 호출 시간 초과' });
+  assert.equal(fx.get(id).steps.implement.asks, undefined);
+  const run = await finish();
+  assert.deepEqual(sideAttempts(run), []);
+  assert.equal(callsOfRole(fx, 'helper').length, 0);
+  assert.equal(run.steps.implement.asks, undefined);
+});
+
+test('an ask whose request ends during the limit lookup launches nothing and gives the count back', async (t) => {
+  const { fx, id, ticket, lookingUp, finish } = await askDuringLookup(t, askDef('ask-lookup-request'));
+  const request = new AbortController();
+  const asking = fx.engine.ask({ ticket, helper: 'design', brief: '버튼 색은?' }, request.signal);
+  await fx.waitFor(lookingUp);
+  request.abort();
+  assert.deepEqual(await Promise.race([asking, stillWaiting(2_000)]), { ok: false, error: '묻기 요청이 끊김' });
+  assert.equal(fx.get(id).steps.implement.asks, undefined);
+  const run = await finish();
+  assert.deepEqual(sideAttempts(run), []);
+  assert.equal(callsOfRole(fx, 'helper').length, 0);
+  assert.equal(run.steps.implement.asks, undefined);
+});
+
+test('a conductor ask whose deadline passes during the limit lookup answers at the deadline and launches nothing', async (t) => {
+  const def = askDef('ask-lookup-conductor', {}, { roles: [{ ...CODEX_M }] });
+  const { fx, id, ask, lookingUp, finish } = await askDuringLookup(t, def, { helperTimeoutMs: 40 });
+  const before = sideAttempts(fx.get(id)).length;
+  const asking = ask('conductor');
+  await fx.waitFor(lookingUp);
+  assert.deepEqual(await Promise.race([asking, stillWaiting(2_000)]), { ok: false, error: '도움 호출 시간 초과' });
+  assert.equal(fx.get(id).steps.implement.asks, undefined);
+  const run = await finish();
+  assert.equal(sideAttempts(run).length, before);
+  assert.equal(fx.agent.calls.filter((req) => req.brief.includes('# 물음: 구현 AI의 질문')).length, 0);
+  assert.equal(run.steps.implement.asks, undefined);
 });
