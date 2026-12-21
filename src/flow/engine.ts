@@ -7,12 +7,13 @@ import { logger } from '../shared/logger.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { AGENT_CAPS, jsonFromText, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
 import type { FlowCatalog } from './catalog.js';
+import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
 import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
-import { taskRetryBlock } from './parallel.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
+import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import type { FlowPolicy } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
@@ -1609,6 +1610,7 @@ export class FlowEngine extends EventEmitter {
       && r.current === nodeId && r.steps[nodeId]?.status === 'running';
     const liveAttempt = (r: FlowRun, attemptId: string) => liveStep(r) && (r.steps[nodeId].currentAttemptIds ?? []).includes(attemptId);
     const stopper = new AbortController();
+    let commands = 0;
     const ctx: LiveContext = {
       runId, node, fresh, repoPath, docDir, dead: false, aborting: false, controllers: new Map(), inflight: new Map(), changed: newSignal(),
       stopper, signal: stopper.signal,
@@ -1665,6 +1667,13 @@ export class FlowEngine extends EventEmitter {
       },
       runFile: (name) => path.join(this.deps.runDir, `${runId}-${name}`),
       command: (id) => this.deps.policy().command(id),
+      runCommand: (cmd, vars) => {
+        // Not an attempt id, so inspect() and the open-attempt checks never read it as a live call.
+        const key = `command:${nodeId}:${++commands}`;
+        const work = runAllowedCommand(cmd, { cwd: ctx.worktree, vars, signal: stopper.signal });
+        ctx.inflight.set(key, work);
+        return work.finally(() => ctx.inflight.delete(key));
+      },
       waitChange: () => ctx.changed.promise,
       alive: () => {
         const current = this.deps.store.get(runId);

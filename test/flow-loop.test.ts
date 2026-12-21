@@ -402,7 +402,7 @@ test('a changed upstream goal starts the loop over', async (t) => {
   assert.deepEqual(roundHeads(progressOf(fx, id)), ['## 바퀴 1']);
 });
 
-function seedLoop(fx: Fixture, def: FlowDefinition, id: string, loop: LoopState, attempts: Attempt[]): FlowRun {
+function seedLoop(fx: Fixture, def: FlowDefinition, id: string, loop: LoopState, attempts: Attempt[], decisions: FlowRun['decisions'] = []): FlowRun {
   const worktree = path.join(fx.root, 'wt-' + id);
   fs.mkdirSync(worktree, { recursive: true });
   fs.writeFileSync(path.join(worktree, 'done.txt'), 'ok');
@@ -410,8 +410,11 @@ function seedLoop(fx: Fixture, def: FlowDefinition, id: string, loop: LoopState,
   const run: FlowRun = {
     id, rev: 0, defId: def.id, defName: def.name, definition: def, instruction: '할 일', repoId: 'repo',
     repoKey: process.platform === 'win32' ? real.toLowerCase() : real, docDirId: 'docs', worktree, branch: 'flow/' + id, baseCommit: 'base0',
-    status: 'running', current: 'loop', pauseSeq: 0, createdAt: 1, updatedAt: 1, artifacts: [], chat: [], decisions: [],
-    steps: { loop: emptyStep('loop', { status: 'running', startedAt: 10, attempts, loop }), report: emptyStep('report') },
+    status: 'running', current: 'loop', pauseSeq: 0, createdAt: 1, updatedAt: 1, artifacts: [], chat: [], decisions,
+    steps: {
+      ...Object.fromEntries(def.nodes.map((n) => [n.id, emptyStep(n.id)])),
+      loop: emptyStep('loop', { status: 'running', startedAt: 10, attempts, loop }),
+    },
   };
   fx.store.create(run);
   return run;
@@ -509,4 +512,63 @@ test('a first round that changes nothing records no commit', async (t) => {
   assert.match(progressOf(fx, id), /^## 바퀴 1\n- 커밋: 없음\n/);
   const summary = run.artifacts.find((a) => a.nodeId === 'loop')!;
   assert.match(fx.readDoc(summary.file), /^- 바퀴 1: 커밋 없음 · 확인 없음 · 판정 달성$/m);
+});
+
+test('a rework into the loop node seen first after a restart still runs one more round, and only once', async (t) => {
+  const def = linearDef('loop-rework-seed', [
+    loopNode({ goal: { text: '버튼을 파랗게' }, maxRounds: 3 }),
+    { id: 'review', kind: 'review', roles: [{ ...CODEX_M }], review: { reworkTo: 'loop' } },
+    { id: 'report', kind: 'report' },
+  ], [['review', 'loop']]);
+  const fx = loopFixture(t, [def]);
+  const achieved = { no: 1, roleIndex: 0, commit: 'c9', check: { ok: true, code: 0, tail: 'found', timedOut: false }, judge: { achieved: true, remaining: [] }, outcome: 'achieved' as const, logged: true as const };
+  const rework: FlowRun['decisions'] = [{
+    nodeId: 'review', visit: 0, action: 'review_reject', comment: '- [important] 고칠 것: 이 부분을 고쳐라', reworkTo: 'loop', active: true, at: 50,
+  }];
+  // Not yet applied: the hub stopped after the step turned running, before loopStep ran.
+  seedLoop(fx, def, 'seed-new', { roleIndex: 0, budget: 3, remaining: [], done: true, rounds: [structuredClone(achieved)] }, [builtAttempt()], structuredClone(rework));
+  // Applied already, and its extra round is done.
+  seedLoop(fx, def, 'seed-old', {
+    roleIndex: 0, budget: 2, remaining: ['고칠 것'], done: true, reworkAt: 50,
+    rounds: [structuredClone(achieved), { ...structuredClone(achieved), no: 2, commit: 'c10' }],
+  }, [builtAttempt(), builtAttempt({ no: 2, id: 'a2', round: 2, startedAt: 60, checkpoint: { base: 'c9', commits: ['c10'], artifactIds: [] } })], structuredClone(rework));
+  const restarted = await restartAndRetry(fx, ['seed-new', 'seed-old']);
+
+  const rounds = callsOf(restarted, 'loop');
+  assert.equal(rounds.length, 1);
+  assert.match(rounds[0].brief, /# 남은 것\n- \[important\] 고칠 것: 이 부분을 고쳐라\n/);
+  const fresh = restarted.get('seed-new').steps.loop.loop!;
+  assert.deepEqual([fresh.rounds.map((r) => r.outcome), fresh.budget, fresh.reworkAt], [['achieved', 'achieved'], 2, 50]);
+  const old = restarted.get('seed-old').steps.loop.loop!;
+  assert.deepEqual([old.rounds.length, old.budget], [2, 2]);
+  assert.equal(restarted.get('seed-old').steps.loop.attempts.length, 2);
+});
+
+test('stop waits for a running check command until its process is gone', async (t) => {
+  const slow = {
+    ...CHECK,
+    run: [process.execPath, '-e', "const fs = require('fs'); fs.writeFileSync('pid.txt', String(process.pid)); setTimeout(() => fs.writeFileSync('late.txt', 'x'), 15000);"],
+  };
+  const def = textLoopDef('loop-stop');
+  const fx = setup(t, { defs: [def] });
+  fx.setPolicy({ commands: [slow] });
+  const { id } = await fx.start({ defId: def.id });
+  const worktree = fx.get(id).worktree!;
+  const pidFile = path.join(worktree, 'pid.txt');
+  await fx.waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8') !== '');
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  assert.equal(alive(), true);
+  await fx.engine.stop();
+  // Gone without its marker: it was killed, since its own end comes 15 s after the start and writes the marker first.
+  assert.equal(alive(), false, 'stop resolved while the check command was still running');
+  assert.equal(fs.existsSync(path.join(worktree, 'late.txt')), false);
+  assert.equal(fx.get(id).steps.loop.loop!.rounds[0].check, undefined);
 });

@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText } from './agents.js';
-import { runAllowedCommand } from './commands.js';
 import type { AllowedCommand } from './policy.js';
 import { nodeRoles } from './roles.js';
 import {
@@ -190,9 +189,7 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
     const problem = loopCommandProblem(node.id, commandId, allowed);
     if (problem || !allowed) return { type: 'pause', pause: { kind: 'failure', permission: true, error: problem! } };
     const run = ctx.run();
-    const result = await runAllowedCommand(allowed, {
-      cwd: ctx.worktree, vars: { runId: ctx.runId, branch: run.branch ?? '', baseCommit: ctx.baseCommit }, signal: ctx.signal,
-    });
+    const result = await ctx.runCommand(allowed, { runId: ctx.runId, branch: run.branch ?? '', baseCommit: ctx.baseCommit });
     if (ctx.signal.aborted) return STALE;
     if (!ctx.progress((s) => { roundIn(s, no).check = result; })) return STALE;
   }
@@ -271,12 +268,15 @@ export async function loopStep(ctx: StepContext, context: string): Promise<StepO
     }
   }
   const started = ctx.run().steps[node.id].loop;
-  const reworked = ctx.fresh && started !== undefined && started.rounds.length > 0 && reworkNotes(ctx.run(), node.id).length > 0;
-  if ((!started || reworked) && !ctx.progress((s, r) => {
+  const notes = reworkNotes(ctx.run(), node.id);
+  const reworkAt = notes.length > 0 ? Math.max(...notes.map((d) => d.at)) : undefined;
+  // Read from the stored decision, not ctx.fresh: a restart after the step turned running re-enters it as not fresh.
+  const reworked = started !== undefined && started.rounds.length > 0 && reworkAt !== undefined && reworkAt > (started.reworkAt ?? -Infinity);
+  if ((!started || reworked) && !ctx.progress((s) => {
     const loop = (s.loop ??= { roleIndex: 0, budget: setup.maxRounds ?? DEFAULT_MAX_ROUNDS, remaining: [], rounds: [] });
-    const notes = reworkNotes(r, node.id);
     // R9: a rework into this node is one more round with the findings as what is left, even after an achieved round.
     if (reworked) {
+      loop.reworkAt = reworkAt;
       loop.budget = loop.rounds.length + 1;
       // Comments are list text (findingsText) or free text; one line is one thing left.
       loop.remaining = notes.flatMap((d) => d.comment!.split(/\r?\n/).map((line) => line.replace(/^\s*[-*]\s+/, '').trim()).filter((line) => !isBlank(line)));

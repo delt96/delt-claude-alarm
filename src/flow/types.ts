@@ -170,7 +170,8 @@ export type LoopRound = {
   outcome?: 'achieved' | 'not_yet';
   logged?: true;
 };
-export type LoopState = { roleIndex: number; budget: number; remaining: string[]; rounds: LoopRound[]; done?: true };
+// reworkAt: the time of the latest rework decision into this node already turned into one more round.
+export type LoopState = { roleIndex: number; budget: number; remaining: string[]; rounds: LoopRound[]; done?: true; reworkAt?: number };
 
 export type StepState = {
   nodeId: string;

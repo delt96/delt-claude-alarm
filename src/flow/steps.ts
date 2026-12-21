@@ -4,6 +4,7 @@ import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult }
 import { mainPath } from './definition.js';
 import { loopStep, roundSummaryLine } from './loop.js';
 import { runParallel } from './parallel.js';
+import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
 import { fixAssignee, nodeRoles, roleLabel, taskReviewOf } from './roles.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
@@ -87,6 +88,8 @@ export interface StepContext {
   runFile(name: string): string;
   // The allowed command as the config reads now.
   command(id: string): AllowedCommand | null;
+  // Runs an allowed command in the run's worktree. It is cut when the context dies, and stop() waits for it as for an agent call.
+  runCommand(cmd: AllowedCommand, vars: Record<string, string>): Promise<CommandResult>;
   // Settles on the next notify or when this context dies. Called after the death it never settles: race it with the work being waited on.
   waitChange(): Promise<void>;
   // A limit_wait body only when every entry of the list is over its limit.
