@@ -55,6 +55,8 @@ export function roleOf(req: AgentRequest): Role {
   return 'chat';
 }
 
+export const ticketOf = (req: AgentRequest) => /--ticket ([0-9a-f]{48}) /.exec(req.brief)?.[1];
+
 export function deferred<T = void>() {
   let resolve!: (value: T) => void;
   let reject!: (err: unknown) => void;
@@ -300,6 +302,8 @@ export type SetupOptions = {
   realRepositoryKey?: boolean;
   clock?: { value: number };
   limitsFor?: (ai: Ai, model: string) => AgentLimits | null;
+  askCommand?: string[];
+  helperTimeoutMs?: number;
 };
 
 // Engines that share a root (a restarted hub) are stopped before the owner removes the folder.
@@ -360,6 +364,8 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     docsWriter: opts.docsWriter ?? writeContainedDoc,
     now,
     newId,
+    ...(opts.askCommand && { askCommand: opts.askCommand }),
+    ...(opts.helperTimeoutMs !== undefined && { helperTimeoutMs: opts.helperTimeoutMs }),
   });
   const owner = !enginesByRoot.has(root);
   if (owner) enginesByRoot.set(root, []);

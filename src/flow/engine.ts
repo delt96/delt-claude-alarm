@@ -18,7 +18,7 @@ import { roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  EXECUTORS, activeBefore, findingsText, implementationAttempts, lastCheckpoint, notCompleted, planTasksOf,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
@@ -44,7 +44,12 @@ export interface FlowEngineDeps {
   docsWriter: DocsWriter;
   now: () => number;
   newId?: () => string;
+  askCommand?: string[];
+  helperTimeoutMs?: number;
 }
+
+export type AskInput = { ticket: string; helper: string; brief: string };
+export type AskResult = { ok: true; answer: string } | { ok: false; error: string };
 
 export type StartInput = {
   defId: string;
@@ -81,6 +86,25 @@ type RolePick =
   | { ok: true; used: Assignee; index: number; before: LimitSnapshot; fellBack: NonNullable<Attempt['fellBack']> }
   | { ok: false; pause: PauseBody };
 
+type ConsultAnswer = ConsultResult | { ok: false; reason: string; called: false; refused: 'limit' | 'permission' };
+
+type AskTicket = {
+  runId: string;
+  nodeId: string;
+  lane?: string;
+  taskId?: string;
+  attemptId: string;
+  askKey: string;
+  cwd: string;
+  controllers: Set<AbortController>;
+  guard: CallGuard;
+  registry: CallRegistry;
+};
+type AskCut = 'parent' | 'timeout' | 'request';
+// called: the side call was made, so the ask keeps its count.
+type AskReply = { ok: true; answer: string } | { ok: false; error: string; called: boolean };
+type AskSetup = { live: (r: FlowRun) => boolean; timeoutMs: number; signal: AbortSignal; cutText: () => string | null; droppedText: () => string };
+
 type LiveContext = StepContext & CallRegistry & {
   dead: boolean;
   docDir: string;
@@ -93,6 +117,13 @@ const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
 };
 const STALE: CallResult = { type: 'stale' };
+const ASK_DRAIN_MS = 5_000;
+// Ends before the 600000 ms command limit the brief asks the AI to set, so the answer or refusal still reaches the command output.
+const HELPER_TIMEOUT_MS = 9 * 60_000;
+// Definitions fill askLimit only next to askable; a node asked through the conductor alone gets the same default.
+const DEFAULT_ASK_LIMIT = 3;
+const ASK_GONE = '이 표가 없거나 끝난 호출의 것임';
+const ASK_CUT: Record<AskCut, string> = { parent: '묻던 호출이 끝나 끊김', timeout: '도움 호출 시간 초과', request: '묻기 요청이 끊김' };
 
 const DEFAULT_WORKTREE: WorktreeOps = {
   repositoryKey: worktreeOps.repositoryKey,
@@ -245,6 +276,7 @@ export class FlowEngine extends EventEmitter {
   private readonly sideCalls = new Map<string, CallRegistry>();
   private readonly loops = new Map<string, Promise<void>>();
   private readonly conductorQueue = new Map<string, Promise<void>>();
+  private readonly tickets = new Map<string, AskTicket>();
   private readonly again = new Set<string>();
   private readonly creating = new Set<string>();
   private stopped = false;
@@ -544,6 +576,73 @@ export class FlowEngine extends EventEmitter {
       return fs.readFileSync(real, 'utf8');
     } catch {
       return null;
+    }
+  }
+
+  async ask(input: AskInput, signal: AbortSignal): Promise<AskResult> {
+    const refuse = (error: string): AskResult => ({ ok: false, error });
+    const { ticket, helper, brief } = isRecord(input) ? input : ({} as Partial<AskInput>);
+    const id = typeof ticket === 'string' ? ticket : '';
+    const entry = this.tickets.get(id);
+    const run = entry && !this.stopped ? this.deps.store.get(entry.runId) : null;
+    if (!entry || !run) return refuse(ASK_GONE);
+    const implement = nodeOf(run.definition, entry.nodeId)?.implement;
+    const askable = implement?.askable ?? [];
+    const conducted = run.definition.conductor !== undefined;
+    let roles: Assignee[] | undefined;
+    if (helper === 'conductor') {
+      if (!conducted) return refuse('이 흐름에는 지휘자가 없음');
+    } else {
+      roles = askable.find(({ name }) => name === helper)?.roles;
+      const names = [...askable.map(({ name }) => name), ...(conducted ? ['conductor'] : [])];
+      if (!roles) return refuse(`허락 목록에 없는 이름: ${String(helper)} (쓸 수 있는 이름: ${names.join(', ')})`);
+    }
+    if (typeof brief !== 'string' || isBlank(brief)) return refuse('질문이 비어 있음');
+
+    // Checked and counted in one synchronous stretch, so two asks at once cannot both take the last allowed one.
+    const limit = implement?.askLimit ?? DEFAULT_ASK_LIMIT;
+    let spent = false;
+    const counted = this.tryWrite(entry.runId, (r) => {
+      if (this.tickets.get(id) !== entry || !entry.guard.attempt(r, entry.attemptId)
+        || r.steps[entry.nodeId].attempts.find((a) => a.id === entry.attemptId)?.endedAt !== undefined) return false;
+      spent = (r.steps[entry.nodeId].asks?.[entry.askKey] ?? 0) >= limit;
+      return !spent;
+    }, (r) => {
+      const asks = (r.steps[entry.nodeId].asks ??= {});
+      asks[entry.askKey] = (asks[entry.askKey] ?? 0) + 1;
+    });
+    if (!counted) return refuse(spent ? `이 작업에서 물을 수 있는 ${limit}번을 다 씀` : ASK_GONE);
+
+    const cut = new AbortController();
+    let cause: AskCut | undefined;
+    const end = (why: AskCut) => {
+      cause ??= why;
+      cut.abort();
+    };
+    // The end of the asking attempt aborts this through the ticket without naming a cause.
+    cut.signal.addEventListener('abort', () => { cause ??= 'parent'; }, { once: true });
+    const onRequestEnd = () => end('request');
+    if (signal.aborted) onRequestEnd();
+    else signal.addEventListener('abort', onRequestEnd, { once: true });
+    const timeoutMs = this.deps.helperTimeoutMs ?? HELPER_TIMEOUT_MS;
+    const timer = setTimeout(() => end('timeout'), timeoutMs);
+    entry.controllers.add(cut);
+    const how: AskSetup = {
+      live: (r) => this.tickets.get(id) === entry && entry.guard.step(r),
+      timeoutMs,
+      signal: cut.signal,
+      cutText: () => (cause === undefined ? null : ASK_CUT[cause]),
+      droppedText: () => (cause === 'timeout' || cause === 'request' ? ASK_CUT[cause] : ASK_GONE),
+    };
+    try {
+      const reply = roles ? await this.askHelper(entry, roles, brief, how) : await this.askConductor(entry, brief, how);
+      if (reply.ok) return reply;
+      if (!reply.called) this.giveBackAsk(entry);
+      return refuse(reply.error);
+    } finally {
+      clearTimeout(timer);
+      entry.controllers.delete(cut);
+      signal.removeEventListener('abort', onRequestEnd);
     }
   }
 
@@ -1073,6 +1172,8 @@ export class FlowEngine extends EventEmitter {
         delete s.tasks;
         delete s.taskTiers;
         delete s.briefNotes;
+        delete s.helperNotes;
+        delete s.asks;
         delete s.reviewRounds;
         for (const rework of Object.values(s.taskRework)) delete rework.recheckOf;
       }
@@ -1541,10 +1642,10 @@ export class FlowEngine extends EventEmitter {
   private consult(runId: string, nodeId: string, req: {
     kind: ConductorKind; question: string; schema?: object; lane?: string; taskId?: string; guard: (r: FlowRun) => boolean; registry?: CallRegistry;
     timeoutMs?: number; signal?: AbortSignal; parent?: string;
-  }): Promise<ConsultResult> {
+  }): Promise<ConsultAnswer> {
     const live = (r: FlowRun) => !this.stopped && !req.signal?.aborted && req.guard(r);
     const stale = (called: boolean): ConsultResult => ({ ok: false, reason: '실행이나 부른 호출이 끝남', called });
-    const call = (this.conductorQueue.get(runId) ?? Promise.resolve()).then(async (): Promise<ConsultResult> => {
+    const call = (this.conductorQueue.get(runId) ?? Promise.resolve()).then(async (): Promise<ConsultAnswer> => {
       const run = this.deps.store.get(runId);
       if (!run || !live(run)) return stale(false);
       const setup = run.definition.conductor;
@@ -1564,7 +1665,7 @@ export class FlowEngine extends EventEmitter {
       if (c.type === 'stale') return stale(c.attemptId !== undefined);
       if (c.type === 'pause') {
         const reason = c.pause.kind === 'failure' ? c.pause.error : c.pause.kind === 'limit_wait' ? c.pause.reason : '지휘자 호출 실패';
-        return { ok: false, reason, called: false };
+        return { ok: false, reason, called: false, refused: c.pause.kind === 'limit_wait' ? 'limit' : 'permission' };
       }
       const { result, used } = c;
       const current = this.deps.store.get(runId);
@@ -1582,6 +1683,102 @@ export class FlowEngine extends EventEmitter {
     const tail = call.then(clear, clear);
     this.conductorQueue.set(runId, tail);
     return call;
+  }
+
+  private async askHelper(entry: AskTicket, roles: Assignee[], question: string, how: AskSetup): Promise<AskReply> {
+    const c = await this.startCall(entry.runId, entry.nodeId, {
+      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, `# 질문\n${question}`]), writes: false,
+      taskId: entry.taskId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
+      timeoutMs: how.timeoutMs, signal: how.signal,
+    }, { step: how.live, attempt: how.live }, entry.registry);
+    if (c.type === 'pause') {
+      const error = c.pause.kind === 'limit_wait' ? `모든 모델이 한도에 막힘: ${c.pause.reason}`
+        : `권한 문제로 부를 수 없음: ${c.pause.kind === 'failure' ? c.pause.error : c.pause.kind}`;
+      return { ok: false, error, called: false };
+    }
+    if (c.type === 'stale') {
+      return c.attemptId === undefined ? { ok: false, error: how.droppedText(), called: false } : { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true };
+    }
+    const { result } = c;
+    if (result.status === 'completed' && result.text && !isBlank(result.text)) return { ok: true, answer: result.text };
+    const why = result.status === 'completed' ? 'AI 답이 비어 있음' : CALL_FAILURE[result.status];
+    const error = how.cutText() ?? (result.status === 'timedOut' ? ASK_CUT.timeout : `도움 호출 실패: ${result.error ?? why}`);
+    return { ok: false, error, called: true };
+  }
+
+  private async askConductor(entry: AskTicket, question: string, how: AskSetup): Promise<AskReply> {
+    const answer = await this.consult(entry.runId, entry.nodeId, {
+      kind: 'ask', question: ['# 물음: 구현 AI의 질문', ...(entry.taskId === undefined ? [] : [`작업: ${entry.taskId}`]), question].join('\n'),
+      lane: entry.lane, taskId: entry.taskId, guard: how.live, registry: entry.registry,
+      timeoutMs: how.timeoutMs, signal: how.signal, parent: entry.attemptId,
+    });
+    let reply: AskReply;
+    if (answer.ok) reply = { ok: true, answer: answer.text };
+    else if ('refused' in answer) {
+      const error = answer.refused === 'limit' ? `모든 모델이 한도에 막힘: ${answer.reason}` : `권한 문제로 부를 수 없음: ${answer.reason}`;
+      reply = { ok: false, error, called: false };
+    } else if (!answer.called) return { ok: false, error: how.droppedText(), called: false };
+    else reply = { ok: false, error: how.cutText() ?? `지휘자 답을 받지 못함: ${answer.reason}`, called: true };
+    this.logConductor(entry.runId, {
+      nodeId: entry.nodeId, ...(entry.taskId !== undefined && { taskId: entry.taskId }), kind: 'ask', decision: '답함',
+      reason: reply.ok ? firstLine(question.trim()) : reply.error, by: answer.ok ? answer.by : '지휘자', applied: reply.ok ? 'auto' : 'failed',
+    });
+    return reply;
+  }
+
+  private giveBackAsk(entry: AskTicket): void {
+    this.write(entry.runId, (r) => {
+      const s = r.steps[entry.nodeId];
+      const count = s.asks?.[entry.askKey];
+      if (count === undefined) return;
+      if (count > 1) s.asks![entry.askKey] = count - 1;
+      else delete s.asks![entry.askKey];
+      if (Object.keys(s.asks!).length === 0) delete s.asks;
+    });
+  }
+
+  private openTicket(run: FlowRun, nodeId: string, call: AgentCall, attemptId: string, cwd: string, guard: CallGuard, registry: CallRegistry):
+    { id: string; section: string } | null {
+    const implement = nodeOf(run.definition, nodeId)?.implement;
+    const askable = implement?.askable ?? [];
+    const conducted = run.definition.conductor !== undefined;
+    if (askable.length === 0 && !conducted) return null;
+    const id = randomBytes(24).toString('hex');
+    const askKey = implement?.mode === 'loop' && call.round !== undefined ? `loop-${call.round}` : call.taskId ?? 'fix';
+    this.tickets.set(id, { runId: run.id, nodeId, lane: call.lane, taskId: call.taskId, attemptId, askKey, cwd, controllers: new Set(), guard, registry });
+    const command = (this.deps.askCommand ?? ['claude-alarm']).map((part) => `"${part}"`).join(' ');
+    const args = `flow ask --ticket ${id} --helper <이름> --brief <질문 파일>`;
+    const section = [
+      '# 다른 모델에게 묻기',
+      '작업 중 다른 모델의 의견이 필요하면 질문을 UTF-8 파일로 써서 아래 명령으로 묻는다. 답은 명령 출력으로 온다. 몇 분 걸릴 수 있으니 명령 실행 시간 제한을 600000ms로 둔다.',
+      // PowerShell reads a line that starts with a quote as an expression, so its line needs the call operator.
+      `PowerShell: & ${command} ${args}`,
+      `bash·cmd: ${command} ${args}`,
+      '쓸 수 있는 이름:',
+      ...askable.map(({ name, about, roles }) => `- ${name}: ${about} (${roleLabel(roles[0])})`),
+      ...(conducted ? ['- conductor: 이 실행의 지휘자'] : []),
+      `이 작업에서 최대 ${implement?.askLimit ?? DEFAULT_ASK_LIMIT}번 물을 수 있다.`,
+    ].join('\n');
+    return { id, section };
+  }
+
+  // Waits for the cut asks to record their end: the failure of the asking call must not find them still open and hold back its retry.
+  private async closeTicket(id: string): Promise<void> {
+    const entry = this.tickets.get(id);
+    if (!entry) return;
+    this.tickets.delete(id);
+    for (const controller of entry.controllers) controller.abort();
+    const step = this.deps.store.get(entry.runId)?.steps[entry.nodeId];
+    const children = (step?.attempts ?? [])
+      .filter((a) => a.parent === entry.attemptId && a.termination === 'running')
+      .flatMap((a) => {
+        const work = entry.registry.inflight.get(a.id);
+        return work ? [work.catch(() => {})] : [];
+      });
+    if (children.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all(children), new Promise<void>((resolve) => { timer = setTimeout(resolve, ASK_DRAIN_MS); })]);
+    clearTimeout(timer);
   }
 
   private logConductor(runId: string, entry: Omit<ConductorEntry, 'at'>, progress?: (step: StepState) => void): void {
@@ -1637,7 +1834,7 @@ export class FlowEngine extends EventEmitter {
     const ref = call.threadRef;
     const resumed = ref !== undefined && ref.ai === used.ai
       && (ref.model === undefined || (ref.model === used.model && ref.effort === used.effort));
-    const brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
+    let brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
     const cwd = call.cwd ?? run.worktree;
     if (cwd === undefined) throw new Error('worktree 정보가 없어 AI를 부를 수 없음');
     let base: string | undefined;
@@ -1685,6 +1882,8 @@ export class FlowEngine extends EventEmitter {
       s.currentAttemptIds = [...others, attemptId];
     });
     if (!created) return STALE;
+    const ticket = call.withAsk ? this.openTicket(run, nodeId, call, attemptId, cwd, guard, registry) : null;
+    if (ticket) brief = join([brief, ticket.section]);
     const controller = new AbortController();
     const cut = () => controller.abort();
     if (call.signal?.aborted) cut();
@@ -1701,6 +1900,7 @@ export class FlowEngine extends EventEmitter {
       registry.inflight.delete(attemptId);
       registry.controllers.delete(attemptId);
       call.signal?.removeEventListener('abort', cut);
+      if (ticket) await this.closeTicket(ticket.id);
     }
   }
 

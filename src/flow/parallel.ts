@@ -3,7 +3,7 @@ import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
   BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, implementRoles, join, messageOf, notCompleted, reviewTask, sameThread, short, taskBriefNote,
-  taskSection, taskTier,
+  taskHelperNotes, taskSection, taskTier,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
@@ -156,11 +156,13 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
     const message = `flow: ${task.id} ${task.title}`;
     const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
     const note = await taskBriefNote(ctx, tasks, task, task.id);
+    const help = await taskHelperNotes(ctx, tasks, task, place);
+    if (help === null) return STALE;
     const c = await ctx.callAgent({
       roles, limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework, note]), writes: true,
+      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskSection(task), rework, note, help]), writes: true,
       taskId: task.id, headBefore, cwd: place.worktree, lane: task.id,
-      threadRef: sameThread(ctx.run().steps[node.id], task.id), keepThread: true, commitMessage: message, role: 'implement',
+      threadRef: sameThread(ctx.run().steps[node.id], task.id), keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;

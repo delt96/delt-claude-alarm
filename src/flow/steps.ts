@@ -6,7 +6,7 @@ import { runParallel } from './parallel.js';
 import { fixAssignee, nodeRoles, roleLabel, taskReviewOf } from './roles.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
-import { higherTier, markFormatLine, markWords, taskFacts, tierFor } from './tiers.js';
+import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
 import type {
   ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding,
   ReviewRound, RoleList, Ruling, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
@@ -98,6 +98,7 @@ export const BRIEF_HEAD = {
   fix: '수정 단계다. 지금 폴더(이 실행의 worktree)에서 아래 지적을 고친다. 커밋은 하지 않는다(허브가 커밋한다).',
   review: '리뷰 단계다. 아래 변경을 검토한다. 파일을 만들거나 고치지 않는다.',
   conductor: '지휘 단계다. 이 흐름 실행의 판단을 맡는다. 파일을 만들거나 고치지 않는다. 묻는 것에 정해진 형식으로만 답한다.',
+  helper: '도움 요청이다. 다른 AI가 작업 중에 의견을 묻는다. 파일을 만들거나 고치지 않고 답만 한다.',
 };
 
 const SEVERITIES = new Set(['critical', 'important', 'minor']);
@@ -265,11 +266,13 @@ export const sameThread = (step: StepState, lane?: string): ThreadRef | undefine
   (lane === undefined ? step.threadRef : step.tasks?.[lane]?.threadRef);
 export const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
 
+export const CALL_FAILURE = { failed: 'AI 호출 실패', interrupted: 'AI 호출이 중단됨', timedOut: 'AI 호출 시간 초과' };
+
 export function notCompleted(c: CallResult): StepOutcome | null {
   if (c.type === 'stale') return STALE;
   if (c.type === 'pause') return { type: 'pause', pause: c.pause };
   if (c.result.status === 'completed') return null;
-  const why = { failed: 'AI 호출 실패', interrupted: 'AI 호출이 중단됨', timedOut: 'AI 호출 시간 초과' }[c.result.status];
+  const why = CALL_FAILURE[c.result.status];
   return fail(c.result.error ? `${why}: ${c.result.error}` : why);
 }
 
@@ -444,7 +447,7 @@ export async function fixCall(
     roles: who?.roles ?? (taskId === undefined ? wholeFixRoles(node) : nodeRoles(node)), limitKind: 'implement', brief, writes: true,
     ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
     threadRef: who ? who.threadRef : sameThread(ctx.run().steps[node.id], place.lane), keepThread: who?.keepThread ?? true,
-    ...(who?.round !== undefined && { round: who.round }), commitMessage: message, role: 'fix',
+    ...(who?.round !== undefined && { round: who.round }), commitMessage: message, role: 'fix', withAsk: true,
   });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -599,6 +602,8 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
   }
 }
 
+const planList = (tasks: PlanTask[]) => `# 계획의 작업 목록\n${tasks.map(({ id, title }) => `- ${id} ${title}`).join('\n')}`;
+
 export async function taskBriefNote(ctx: StepContext, tasks: PlanTask[], task: PlanTask, lane?: string): Promise<string> {
   const run = ctx.run();
   if (!run.definition.conductor || ctx.node.implement?.mode === 'loop') return '';
@@ -608,7 +613,7 @@ export async function taskBriefNote(ctx: StepContext, tasks: PlanTask[], task: P
   const done = tasks.filter(({ id }) => step.tasksDone.includes(id));
   const question = join([
     '# 물음: 작업 브리프 보강',
-    `# 계획의 작업 목록\n${tasks.map(({ id, title }) => `- ${id} ${title}`).join('\n')}`,
+    planList(tasks),
     taskSection(task),
     ['# 끝난 작업의 결과', ...done.map((t) => taskResultLine(step, t, lane !== undefined))].join('\n'),
     '이 작업을 맡은 AI가 알아야 할 앞 작업 결과나 계획의 모호한 점이 있으면 addition에 적는다. 없으면 빈 문자열로 둔다.',
@@ -622,6 +627,36 @@ export async function taskBriefNote(ctx: StepContext, tasks: PlanTask[], task: P
     by: answer.ok ? answer.by : '지휘자', applied: addition === null ? 'failed' : 'auto',
   }, (s) => { (s.briefNotes ??= {})[task.id] = note; })) return '';
   return note === '' ? '' : `# 지휘자 메모\n${note}`;
+}
+
+function helperAnswer(c: Exclude<CallResult, { type: 'stale' }>): string {
+  let reason: string;
+  if (c.type === 'pause') reason = c.pause.kind === 'limit_wait' ? c.pause.reason : c.pause.kind === 'failure' ? c.pause.error : c.pause.kind;
+  else if (c.result.status === 'completed' && c.result.text && !isBlank(c.result.text)) return c.result.text;
+  else reason = c.result.error ?? (c.result.status === 'completed' ? 'AI 답이 비어 있음' : CALL_FAILURE[c.result.status]);
+  return `(도움 호출 실패: ${reason})`;
+}
+
+// null: the step is no longer live.
+export async function taskHelperNotes(ctx: StepContext, tasks: PlanTask[], task: PlanTask, place: Place): Promise<string | null> {
+  let notes = ctx.run().steps[ctx.node.id].helperNotes?.[task.id];
+  if (notes === undefined) {
+    const facts = taskFacts(tasks, task);
+    const rules = (ctx.node.implement?.helpers ?? []).filter((rule) => matches(rule.when, facts));
+    const answers: string[] = [];
+    for (const rule of rules) {
+      const c = await ctx.callAgent({
+        roles: rule.roles, limitKind: 'review', writes: false, taskId: task.id, cwd: place.worktree,
+        ...(place.lane !== undefined && { lane: place.lane }), side: {}, keepThread: false, role: 'helper',
+        brief: join([BRIEF_HEAD.helper, `# 할 일\n${rule.task}`, planList(tasks), taskSection(task)]),
+      });
+      if (c.type === 'stale') return null;
+      answers.push(`## ${roleLabel(c.type === 'ok' ? c.used : rule.roles[0])} — ${rule.task}\n${helperAnswer(c)}`);
+    }
+    if (!ctx.progress((s) => { (s.helperNotes ??= {})[task.id] = answers; })) return null;
+    notes = answers;
+  }
+  return notes.length > 0 ? `# 도움 모델의 답\n${notes.join('\n\n')}` : '';
 }
 
 async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, context: string, leftover: string): Promise<StepOutcome | null> {
@@ -639,10 +674,12 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
   if (!attempts.some((a) => a.outcome === 'completed')) {
     const message = `flow: ${task.id} ${task.title}`;
     const note = await taskBriefNote(ctx, tasks, task);
+    const help = await taskHelperNotes(ctx, tasks, task, { worktree: ctx.worktree });
+    if (help === null) return STALE;
     const c = await ctx.callAgent({
       roles: implementRoles(node, tier), limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task), note]), writes: true,
-      taskId: task.id, headBefore, keepThread: true, commitMessage: message, role: 'implement',
+      brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task), note, help]), writes: true,
+      taskId: task.id, headBefore, keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;

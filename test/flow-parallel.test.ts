@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentRequest } from '../src/flow/agents.js';
 import type { ConductorSetup, FlowRun, StepNode } from '../src/flow/types.js';
-import { COMBOS, FakeAgent, deferred, linearDef, rejectsWith, roleOf, settle, setup, type Script, type SetupOptions } from './helpers/flow-engine-fixture.js';
+import { COMBOS, FakeAgent, deferred, linearDef, rejectsWith, roleOf, settle, setup, ticketOf, type Script, type SetupOptions } from './helpers/flow-engine-fixture.js';
 
 const REJECT = { structured: { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '이 부분을 고쳐라', file: null }] } };
 
@@ -1283,4 +1283,59 @@ test('a ruling made after the other tasks drained wakes the step', async (t) => 
   assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T2', 'T1']);
   assert.deepEqual(done.steps.implement.taskRework.T1, { count: 1, extra: 0 });
   assert.equal(done.steps.implement.status, 'done');
+});
+
+
+test('a cut ask does not keep the failed parent from retrying', async (t) => {
+  const helping = deferred();
+  const builds: AgentRequest[] = [];
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    implement: { askable: [{ name: 'design', roles: [{ ai: 'claude' }], about: '디자인' }] },
+    node: { onFail: { mode: 'retry', times: 1 } },
+    script: async (req, role) => {
+      if (role === 'helper') {
+        helping.resolve();
+        return FakeAgent.untilAborted(req);
+      }
+      if (role !== 'implement') return undefined;
+      builds.push(req);
+      if (builds.length > 1) return undefined;
+      await helping.promise;
+      return { status: 'failed', text: null, error: '구현 실패' };
+    },
+  });
+  await fx.waitFor(() => builds.length === 1);
+  const answer = await fx.engine.ask({ ticket: ticketOf(builds[0])!, helper: 'design', brief: '질문' }, new AbortController().signal);
+  assert.deepEqual(answer, { ok: false, error: '묻던 호출이 끝나 끊김' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(builds.length, 2);
+  assert.equal(run.steps.implement.tasks!.T1.failures, 1);
+  const [first, helper] = run.steps.implement.attempts;
+  assert.deepEqual([first.role, first.outcome], ['implement', 'failed']);
+  assert.deepEqual([helper.role, helper.lane, helper.parent, helper.termination], ['helper', 'T1', first.id, 'confirmed']);
+  const [call] = fx.agent.calls.filter((req) => roleOf(req) === 'helper');
+  assert.equal(call.cwd, path.join(fx.root, `wt-${id}-T1`));
+});
+
+test('cancel during a helper A call leaves no note', async (t) => {
+  const helpers: AgentRequest[] = [];
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    implement: { helpers: [{ when: [[{ kind: 'files', op: 'gte', value: 1 }]], roles: [{ ai: 'claude' }], task: '살펴보기' }] },
+    script: (req, role) => {
+      if (role !== 'helper') return undefined;
+      helpers.push(req);
+      return FakeAgent.untilAborted(req);
+    },
+  });
+  await fx.waitFor(() => helpers.length === 1);
+  assert.equal(helpers[0].cwd, path.join(fx.root, `wt-${id}-T1`));
+  await fx.engine.cancel(id);
+  assert.equal(helpers[0].signal.aborted, true);
+  await fx.until(id, (r) => r.steps.implement.attempts.every((a) => a.endedAt !== undefined));
+  await settle();
+  const run = fx.get(id);
+  assert.equal(run.status, 'cancelled');
+  assert.equal(run.steps.implement.helperNotes?.T1, undefined);
+  assert.deepEqual(run.steps.implement.attempts.map((a) => [a.role, a.lane, a.side, a.outcome]), [['helper', 'T1', true, 'stale']]);
+  assert.equal(fx.agent.calls.filter((req) => roleOf(req) === 'implement').length, 0);
 });
