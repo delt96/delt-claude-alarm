@@ -111,17 +111,31 @@ function savedPaths(policy: FlowPolicy): string[] {
   return policy.repoIds().map((id) => policy.repoPath(id)!);
 }
 
-function savedKeys(policy: FlowPolicy): Map<string, string> {
-  const keys = new Map<string, string>();
-  for (const saved of savedPaths(policy)) {
-    try {
-      const key = repositoryKey(saved);
-      if (!keys.has(key)) keys.set(key, saved);
-    } catch {
-      // The folder of a saved repository may be gone.
-    }
+// The folder of a saved repository may be gone; it then has no key.
+const keyOf = (dir: string) => readRepositoryKey(dir).catch(() => undefined);
+
+function keyOfNow(dir: string): string | undefined {
+  try {
+    return repositoryKey(dir);
+  } catch {
+    return undefined;
   }
-  return keys;
+}
+
+async function readSavedKeys(policy: FlowPolicy): Promise<Map<string, string | undefined>> {
+  const paths = savedPaths(policy);
+  const keys = await lookUpAll(paths, keyOf);
+  return new Map(paths.map((saved, i) => [saved, keys[i]]));
+}
+
+/** Blocks on git only for a path that is not in `read`: each blocking call stops the whole hub for a moment. */
+function savedByKey(policy: FlowPolicy, read: ReadonlyMap<string, string | undefined>): Map<string, string> {
+  const saved = new Map<string, string>();
+  for (const dir of savedPaths(policy)) {
+    const key = read.has(dir) ? read.get(dir) : keyOfNow(dir);
+    if (key !== undefined && !saved.has(key)) saved.set(key, dir);
+  }
+  return saved;
 }
 
 /** Rejects with the first failure in the order of the list. */
@@ -334,8 +348,9 @@ export class FeatureSettings {
     const found = many
       ? await lookUpAll(paths as string[], (entry) => this.lookUp(entry).catch((err) => { throw naming(err, cleanPath(entry)); }))
       : [await this.lookUp(typed).catch((err) => this.offerInside(err))];
+    const read = await readSavedKeys(this.requireFlow().currentPolicy());
     // No await from here to the save: another request could add the same repository in between.
-    const saved = savedKeys(this.requireFlow().currentPolicy());
+    const saved = savedByKey(this.requireFlow().currentPolicy(), read);
     const listed = new Set<string>();
     for (const { dir, key } of found) {
       const problem = saved.has(key) ? `Already added: ${saved.get(key)}`
@@ -369,8 +384,7 @@ export class FeatureSettings {
     if (!(err instanceof NotARepositoryError)) throw err;
     const { repos, note } = await findRepositories(err.dir);
     if (repos.length === 0) throw err;
-    const keyOf = (dir: string) => readRepositoryKey(dir).catch(() => undefined);
-    const saved = new Set(await lookUpAll(savedPaths(this.requireFlow().currentPolicy()), keyOf));
+    const saved = new Set((await readSavedKeys(this.requireFlow().currentPolicy())).values());
     saved.delete(undefined);
     const keys = saved.size > 0 ? await lookUpAll(repos, (repo) => keyOf(repo.path)) : [];
     throw new SettingsError(400, err.message, {
