@@ -72,6 +72,18 @@ export function parseAgyModels(text: string): ModelEntry[] {
   });
 }
 
+function readFailure(reason: string, err: unknown): Error {
+  logger.warn(`Flow models could not be read (${reason}):`, err);
+  return new Error(reason);
+}
+
+function agyFailure(err: unknown): string {
+  const { code, killed } = err as { code?: unknown; killed?: boolean };
+  if (code === 'ENOENT') return 'agy를 찾을 수 없음';
+  // Passing the output limit can also set killed, but then code is a string.
+  return killed && typeof code !== 'string' ? 'agy가 제때 답하지 않음' : 'agy 명령이 실패함';
+}
+
 export function makeModelSources(exec: typeof execFileText = execFileText): ModelSources {
   return {
     async codex() {
@@ -80,12 +92,24 @@ export function makeModelSources(exec: typeof execFileText = execFileText): Mode
         text = await readFile(path.join(codexHome(), 'models_cache.json'), 'utf8');
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('Codex 모델 목록 파일이 없음');
-        throw err;
+        throw readFailure('Codex 모델 목록 파일을 읽을 수 없음', err);
       }
-      return parseCodexModels(JSON.parse(text));
+      let value: unknown;
+      try {
+        value = JSON.parse(text);
+      } catch (err) {
+        throw readFailure('Codex 모델 목록 파일이 올바른 JSON이 아님', err);
+      }
+      return parseCodexModels(value);
     },
     async gemini() {
-      return parseAgyModels(await exec(agyCommand(), ['models'], 30_000));
+      let text: string;
+      try {
+        text = await exec(agyCommand(), ['models'], 30_000);
+      } catch (err) {
+        throw readFailure(agyFailure(err), err);
+      }
+      return parseAgyModels(text);
     },
   };
 }

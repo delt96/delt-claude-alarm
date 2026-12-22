@@ -84,6 +84,45 @@ test('the default sources read the Codex cache and the agy command', async (t) =
   assert.deepEqual(exec.mock.calls.map((call) => call.arguments.slice(0, 2)), [[path.join(dir, 'agy-stand-in'), ['models']]]);
 });
 
+test('a source that cannot be read gives a short Korean reason and logs the original error', async (t) => {
+  const dir = path.dirname(modelsFile(t));
+  const { CODEX_HOME } = process.env;
+  t.after(() => {
+    if (CODEX_HOME === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = CODEX_HOME;
+  });
+  process.env.CODEX_HOME = dir;
+  const warn = t.mock.method(logger, 'warn', () => {});
+  const failure = (over: object) => Object.assign(new Error('Command failed: C:\\apps\\agy.exe models'), over);
+  const reasonOf = async (source: () => Promise<ModelEntry[]>, original?: Error) => {
+    warn.mock.resetCalls();
+    let reason = '';
+    await source().then(() => assert.fail('the read must fail'), (err: Error) => { reason = err.message; });
+    assert.doesNotMatch(reason, /[\\/]|Command|failed|exe|EISDIR|JSON\.parse|Unexpected/);
+    assert.equal(warn.mock.callCount(), 1);
+    const logged = (warn.mock.calls[0].arguments as unknown[]).at(-1);
+    if (original) assert.equal(logged, original);
+    else assert.ok((logged as Error).message);
+    return reason;
+  };
+  for (const [error, reason] of [
+    [failure({ killed: true, code: null, signal: 'SIGTERM' }), 'agy가 제때 답하지 않음'],
+    [failure({ killed: false, code: 'ENOENT' }), 'agy를 찾을 수 없음'],
+    [failure({ killed: false, code: 1 }), 'agy 명령이 실패함'],
+    [failure({ killed: true, code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }), 'agy 명령이 실패함'],
+  ] as const) {
+    assert.equal(await reasonOf(makeModelSources(async () => { throw error; }).gemini, error), reason);
+  }
+
+  const cache = path.join(dir, 'models_cache.json');
+  const { codex } = makeModelSources(async () => assert.fail('agy is not called'));
+  fs.mkdirSync(cache);
+  assert.equal(await reasonOf(codex), 'Codex 모델 목록 파일을 읽을 수 없음');
+  fs.rmdirSync(cache);
+  fs.writeFileSync(cache, '{ "models": [');
+  assert.equal(await reasonOf(codex), 'Codex 모델 목록 파일이 올바른 JSON이 아님');
+});
+
 test('a callback that throws does not fail a read', async (t) => {
   const error = t.mock.method(logger, 'error', () => {});
   const failure = new Error('broken callback');
