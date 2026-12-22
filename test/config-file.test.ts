@@ -3,9 +3,13 @@ import './isolate-home.js';
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { CONFIG_DIR, CONFIG_FILE } from '../src/shared/constants.js';
-import { ConfigFileError, readConfigFile, setCodexEnabled, updateConfig } from '../src/shared/config.js';
+import {
+  ConfigFileError, getOrCreateToken, hubTokenSource, currentToken, loadConfig, readConfigFile, readSavedToken, setCodexEnabled, setHubToken, updateConfig,
+} from '../src/shared/config.js';
 
 const BROKEN = ['{"hub":{"token":"keep",', '[]', ''];
 
@@ -47,6 +51,68 @@ for (const text of BROKEN) {
     assert.deepEqual(fs.readFileSync(CONFIG_FILE), bytes);
   });
 }
+
+for (const text of BROKEN) {
+  test(`loadConfig gives defaults without a token and never saves over ${JSON.stringify(text)}`, () => {
+    const bytes = put(text);
+    const config = loadConfig();
+    assert.equal(config.hub.token, undefined);
+    assert.equal(config.hub.port, 7900);
+    assert.throws(() => setHubToken('my-own-token-value-123'), refusal("config.json can't be read: "));
+    assert.throws(() => setHubToken(), refusal("config.json can't be read: "));
+    assert.throws(() => getOrCreateToken(), refusal("config.json can't be read: "));
+    assert.deepEqual(fs.readFileSync(CONFIG_FILE), bytes);
+
+    const source = hubTokenSource(undefined, config.hub.token);
+    assert.equal(currentToken(source), undefined);
+    put('{"hub":{"token":"repaired"}}');
+    assert.equal(currentToken(source), 'repaired');
+  });
+
+  test(`the hub does not start and no token is made with ${JSON.stringify(text)}`, () => {
+    const bytes = put(text);
+    // If a hub got this far it would use the default port, where the real one may be.
+    const guard = path.join(CONFIG_DIR, 'no-listen.mjs');
+    fs.writeFileSync(guard, "import net from 'node:net';\nnet.Server.prototype.listen = () => { console.error('LISTENED'); process.exit(70); };\n");
+    const runs = [
+      ['src/hub/server.ts'],
+      ...[['hub', 'start'], ['hub', 'start', '-d'], ['token'], ['token', 'new'], ['token', 'set', 'my-own-token-value-123']].map((args) => ['src/cli.ts', ...args]),
+    ];
+    for (const args of runs) {
+      const result = spawnSync(process.execPath, ['--import', 'tsx', '--import', pathToFileURL(guard).href, ...args], {
+        encoding: 'utf8', timeout: 30_000, windowsHide: true,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, args.join(' ') + result.stderr);
+      assert.match(result.stderr, /config\.json can't be read: [^\n]+\n$/, args.join(' '));
+      assert.doesNotMatch(result.stderr, /\n\s+at /, args.join(' '));
+      assert.equal(result.stdout, '', args.join(' '));
+      assert.deepEqual(fs.readFileSync(CONFIG_FILE), bytes, args.join(' '));
+    }
+  });
+}
+
+test('loadConfig keeps the token and every key of a file with a BOM', () => {
+  const original = { hub: { token: 'tok-0123456789abcdef', port: 7940, extra: 1 }, webhooks: [{ url: 'https://hooks.test/a' }], unknown: { a: 1 } };
+  const bytes = put(String.fromCharCode(0xfeff) + JSON.stringify(original));
+  const { hub, webhooks, unknown } = loadConfig() as unknown as typeof original;
+  assert.deepEqual({ hub, webhooks, unknown }, { ...original, hub: { host: '127.0.0.1', ...original.hub } });
+  assert.equal(readSavedToken(), 'tok-0123456789abcdef');
+  assert.deepEqual(fs.readFileSync(CONFIG_FILE), bytes);
+  setHubToken('my-own-token-value-123');
+  assert.deepEqual((saved() as typeof original).unknown, { a: 1 });
+});
+
+test('a missing file, or a valid one without a token, still gets a token', () => {
+  const made = loadConfig();
+  assert.ok(made.hub.token);
+  assert.deepEqual(saved(), JSON.parse(JSON.stringify(made)));
+  put('{"hub":{"port":7940},"unknown":{"a":1}}');
+  const { token } = loadConfig().hub;
+  assert.ok(token);
+  const file = saved() as { hub: unknown; unknown: unknown };
+  assert.deepEqual([file.hub, file.unknown], [{ host: '127.0.0.1', port: 7940, token }, { a: 1 }]);
+});
 
 test('the reason never quotes the file, which holds tokens', () => {
   put('{"hub":{"token":secret-value}}');

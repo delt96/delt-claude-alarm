@@ -96,7 +96,7 @@ test('an adapter started by the hub waits while another runs and takes over when
     assert.equal(b.logs.join('').split('Another Codex adapter is running').length - 1, 1);
     assert.deepEqual(await requestStop(endpoint, TOKEN), { state: 'stopping', pid: pidB });
     assert.equal(await exited(b.child), 0);
-    assert.ok(b.logs.join('').includes('Stopped by claude-alarm codex stop; the hub will not start the Codex adapter again until the hub restarts'));
+    assert.ok(b.logs.join('').includes('Stopped by claude-alarm codex stop; the hub will not start the Codex adapter again until you turn Codex (GPT) off and on in Settings or restart the hub'));
   } finally {
     a.child.kill();
     b?.child.kill();

@@ -6,7 +6,7 @@ import { text as readStreamText } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub, readSavedFlow, ConfigFileError } from './shared/config.js';
+import { codexCommand, loadConfig, loadConfigOrThrow, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub, readSavedFlow, ConfigFileError } from './shared/config.js';
 import type { AppConfig } from './shared/types.js';
 import { findCodex } from './codex/transport.js';
 import { runFromCli, type RunIo } from './codex/run.js';
@@ -113,7 +113,7 @@ async function checkForUpdates() {
 }
 
 async function hubStart(daemon: boolean) {
-  const config = loadConfig();
+  const config = loadConfigOrThrow();
   const host = config.hub.host ?? DEFAULT_HUB_HOST;
   const port = config.hub.port ?? DEFAULT_HUB_PORT;
   const displayHost = hubUrlHost(host);
@@ -510,7 +510,7 @@ async function init() {
     if (shouldOfferCodex(config, findCodex('codex') !== undefined)) {
       const answer = await ask('\nCodex is installed. Show Codex conversations on the dashboard too? (y/N): ');
       if (answer.toLowerCase() === 'y') codexEnable(true);
-      else setCodexEnabled(false);
+      else saveCodexEnabled(false);
     }
   }
 
@@ -585,15 +585,20 @@ function readCodexPid(): number | undefined {
   return Number.isNaN(pid) ? undefined : pid;
 }
 
-function codexEnable(enabled: boolean) {
+function saveCodexEnabled(enabled: boolean): boolean {
   try {
     setCodexEnabled(enabled);
+    return true;
   } catch (err) {
     if (!(err instanceof ConfigFileError)) throw err;
     console.error(err.message);
     process.exitCode = 1;
-    return;
+    return false;
   }
+}
+
+function codexEnable(enabled: boolean) {
+  if (!saveCodexEnabled(enabled)) return;
   console.log(enabled
     ? 'Codex adapter enabled. Restart the hub to apply: claude-alarm hub stop, then claude-alarm hub start'
     : 'Codex adapter disabled. Restart the hub to apply.');
@@ -606,7 +611,7 @@ async function codexStart() {
   legacyNote(controlDeps());
   const code = await startAdapter({
     hub: resolveAdapterHub(config),
-    command: config.codex?.command ?? 'codex',
+    command: codexCommand(config.codex?.command),
     logFile: CODEX_LOG_FILE,
     queryOwner: () => queryOwner(controlEndpoint(CONFIG_DIR)),
     spawnAdapter: () => {
@@ -866,7 +871,8 @@ async function main() {
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => {
-    logger.error('CLI error:', err);
+    if (err instanceof ConfigFileError) console.error(err.message);
+    else logger.error('CLI error:', err);
     process.exit(1);
   });
 }

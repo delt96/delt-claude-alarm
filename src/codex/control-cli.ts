@@ -58,7 +58,7 @@ export async function stopAdapter(d: ControlDeps, startWithHub: boolean): Promis
     if (now.state === 'absent' || (now.state === 'running' && now.pid !== reply.pid)) {
       d.out(`Codex adapter stopped (PID: ${reply.pid})`);
       if (now.state === 'running') d.out(`Another Codex adapter took over (PID: ${now.pid})`);
-      else if (startWithHub) d.out('If the hub started it, the hub will not start it again until you restart the hub.');
+      else if (startWithHub) d.out('If the hub started it, the hub will not start it again until you turn Codex (GPT) off and on in Settings or restart the hub.');
       return 0;
     }
   }

@@ -1,5 +1,5 @@
 import { findAgy } from '../agy/command.js';
-import { codexInstalled, defaultSpawn, findOnPath, killTree } from '../codex/transport.js';
+import { codexInstalled, defaultSpawn, findCodex, killTree } from '../codex/transport.js';
 import type { Ai } from '../flow/types.js';
 import type { LoginState, LoginStates } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
@@ -65,7 +65,8 @@ export async function readLogins(commands: Partial<Record<Ai, string>>, probe: L
 }
 
 export function loginCommands(codexCommand: string, env: NodeJS.ProcessEnv = process.env): Partial<Record<Ai, string>> {
-  const claude = findOnPath('claude', process.platform, env);
+  // The lookup resolveCommand makes when a flow runs claude; it also finds an npm install that is not on PATH.
+  const claude = findCodex('claude', process.platform, env);
   // Any codex on this PC will do: they all share the sign-in in ~/.codex.
   const codex = [codexCommand, 'codex'].find((command) => codexInstalled(command, process.platform, env));
   const gemini = findAgy(env);

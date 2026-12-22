@@ -122,19 +122,29 @@ export class CodexSupervisor {
     child.stdout?.on('data', (d) => process.stdout.write(d));
     child.stderr?.on('data', (d) => process.stderr.write(d));
     child.stdin?.on('error', () => {});
-    child.on('error', (err) => logger.warn(`Codex adapter failed to start: ${err.message}`));
-    child.on('exit', (code, signal) => {
-      if (this.child === child) this.child = undefined;
-      this.endedByItself = !this.stopped && code === 0;
-      this.onChange?.();
-      if (this.stopped || code === 0) return;
+    const restart = (reason: string) => {
       if (Date.now() - startedAt > HEALTHY_RUN_MS) this.delay = this.minDelayMs;
-      logger.warn(`Codex adapter exited (${signal ?? code}); restarting in ${this.delay}ms`);
+      logger.warn(`${reason}; restarting in ${this.delay}ms`);
       this.timer = setTimeout(() => {
         this.timer = undefined;
         if (!this.stopped) this.launch();
       }, this.delay);
       this.delay = Math.min(this.delay * 2, this.maxDelayMs);
+    };
+    child.on('error', (err) => {
+      logger.warn(`Codex adapter failed to start: ${err.message}`);
+      // A process the OS could not start has no PID and never emits 'exit'.
+      if (child.pid !== undefined || this.child !== child) return;
+      this.child = undefined;
+      this.onChange?.();
+      if (!this.stopped) restart('Codex adapter has no process');
+    });
+    child.on('exit', (code, signal) => {
+      if (this.child === child) this.child = undefined;
+      this.endedByItself = !this.stopped && code === 0;
+      this.onChange?.();
+      if (this.stopped || code === 0) return;
+      restart(`Codex adapter exited (${signal ?? code})`);
     });
     this.onChange?.();
   }

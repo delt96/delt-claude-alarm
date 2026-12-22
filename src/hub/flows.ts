@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { AGENT_CAPS, confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
+import { AGENT_CAPS, aiInstalled, confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
 import { FlowCatalog } from '../flow/catalog.js';
 import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition } from '../flow/def-store.js';
 import { mainPath } from '../flow/definition.js';
@@ -26,7 +26,7 @@ type FlowRuns = Extract<ChannelMessage, { type: 'flow_runs' }>;
 type FlowDecisionResult = Extract<ChannelMessage, { type: 'flow_decision_result' }>;
 type Body = Record<string, unknown>;
 
-export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'termination' | 'askCommand'>> & {
+export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'aiInstalled' | 'termination' | 'askCommand'>> & {
   dir?: string;
   askKeepaliveMs?: number;
 };
@@ -167,6 +167,8 @@ export class FlowManager {
       store: this.store, policy, catalog: this.catalog,
       agent: options.agent ?? makeAgentRunner(),
       caps: this.caps,
+      // A stand-in agent needs no CLI on this PC.
+      aiInstalled: options.aiInstalled ?? (options.agent ? undefined : aiInstalled),
       limits: options.limits,
       termination: options.termination ?? { confirmEnded, endHandle },
       docsWriter: writeContainedDoc,

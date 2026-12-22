@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { resolveCommand } from '../src/codex/transport.js';
 import type { Ai } from '../src/flow/types.js';
 import { FeatureSettings } from '../src/hub/features.js';
 import { cliProbe, loginCommands, readLogins, type LoginProbe } from '../src/hub/logins.js';
@@ -122,6 +123,17 @@ test('the hub looks for codex.command first, then codex, and for claude on PATH'
   assert.deepEqual(loginCommands(own, env), { claude, codex: 'codex', gemini: agy });
   put('own-codex');
   assert.equal(loginCommands(own, env).codex, own);
+});
+
+test('claude is found where npm put it, as flows find it', { skip: process.platform !== 'win32' }, (t) => {
+  const dir = tempDir(t);
+  const env = { PATH: dir, APPDATA: dir, CLAUDE_ALARM_AGY_COMMAND: path.join(dir, 'no-agy.exe') };
+  const shim = path.join(dir, 'npm', 'claude.cmd');
+  fs.mkdirSync(path.dirname(shim));
+  assert.deepEqual(loginCommands('codex', env), {});
+  fs.writeFileSync(shim, '');
+  assert.deepEqual(loginCommands('codex', env), { claude: shim });
+  assert.equal(resolveCommand('claude', 'win32', env).file, shim);
 });
 
 test('two requests share one read', async (t) => {

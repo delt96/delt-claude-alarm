@@ -8,6 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import type { AgentRequest, AgentResult } from '../src/flow/agents.js';
 import { PRESETS } from '../src/flow/presets.js';
+import { defaultFlowConfig } from '../src/flow/settings.js';
 import { FeatureSettings } from '../src/hub/features.js';
 import { FlowManager } from '../src/hub/flows.js';
 import { CONFIG_DIR } from '../src/shared/constants.js';
@@ -347,6 +348,106 @@ test('a flow value that is not an object is left for the person to fix', async (
     assert.deepEqual(fx.bytes(), bytes);
   }
   assert.equal((await fx.get('/flow')).status, 404);
+});
+
+test('turning Flow off without a flow block writes none, and the next turn-on writes the defaults', async (t) => {
+  const fx = featureHub(t, PORT);
+  const docDir = path.join(fx.dir, 'default-docs');
+  await fx.start({ config: { flow: fx.flowConfig }, features: { docDir } });
+  const rest = { hub: { token: TOKEN }, unknown: { a: 1 } };
+  fx.write(rest);
+  await until(() => fx.setFlow(false), (res) => res.status === 200);
+  assert.deepEqual(fx.saved(), rest);
+  assert.equal((await fx.get('/flow')).status, 404);
+  assert.equal((await fx.setFlow(true)).status, 200);
+  assert.deepEqual(fx.saved(), { ...rest, flow: defaultFlowConfig(docDir) });
+});
+
+test('Flow stays on when its block is no longer an object', async (t) => {
+  const fx = featureHub(t, PORT);
+  await fx.start({ config: { flow: fx.flowConfig } });
+  fx.write({ hub: { token: TOKEN }, flow: [] });
+  const bytes = fx.bytes();
+  const res = await until(() => fx.setFlow(false), (r) => r.json.error !== RECOVERING);
+  assert.equal(res.status, 409);
+  assert.deepEqual(res.json, { error: 'flow in config.json must be an object' });
+  assert.deepEqual(fx.bytes(), bytes);
+  assert.equal((await fx.get('/flow')).status, 200);
+});
+
+const PRESET_IDS = PRESETS.map((preset) => preset.id);
+const CODEX_MISSING = 'Codex(GPT)가 이 PC에 설치되어 있지 않음';
+const GEMINI_MISSING = 'Gemini가 이 PC에 설치되어 있지 않음';
+
+async function preflights(fx: Fixture): Promise<Record<string, string[]>> {
+  const { flows } = (await fx.get(META)).json;
+  return Object.fromEntries(flows.map((f: { id: string; preflight: string[] }) => [f.id, f.preflight]));
+}
+
+function geminiChat(fx: Fixture): string {
+  const def = linearDef('gemini-chat', [{ id: 'chat', kind: 'chat', roles: [{ ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' }] }]);
+  fs.writeFileSync(path.join(fx.dir, 'definitions.json'), JSON.stringify([def]));
+  return def.id;
+}
+
+test('a flow whose AI is not installed says so and does not start', async (t) => {
+  const fx = featureHub(t, PORT);
+  gitRepo(fx.repo);
+  const geminiId = geminiChat(fx);
+  await fx.start({ config: { flow: fx.flowConfig }, features: { aiInstalled: (ai) => ai !== 'codex' } });
+  const found = await preflights(fx);
+  for (const defId of PRESET_IDS) {
+    assert.ok(found[defId].length > 0, defId);
+    assert.ok(found[defId].every((reason) => reason.endsWith(`(codex): ${CODEX_MISSING}`)), found[defId].join('\n'));
+    assert.equal(new Set(found[defId]).size, found[defId].length, 'one reason per role');
+  }
+  assert.equal(found['design-then-implement'].length, 2);
+  assert.deepEqual(found[geminiId], []);
+
+  const start = (defId: string) => fx.post(RUNS, { defId, instruction: '작업 지시', repoId: 'repo', docDirId: 'docs' });
+  await until(() => start('sdd'), (res) => !res.text.includes('복구 중'));
+  for (const defId of PRESET_IDS) {
+    const res = await start(defId);
+    assert.equal(res.status, 400, res.text);
+    assert.ok(res.json.error.includes(CODEX_MISSING), res.json.error);
+  }
+  assert.deepEqual((await fx.get(RUNS)).json.runs, []);
+  assert.equal((await start(geminiId)).status, 201);
+});
+
+test('an AI that is off keeps that reason alone, and a run already going is not checked again', async (t) => {
+  const fx = featureHub(t, PORT);
+  gitRepo(fx.repo);
+  let installed = true;
+  await fx.start({ config: { flow: fx.flowConfig }, features: { aiInstalled: () => installed } });
+  for (const reasons of Object.values(await preflights(fx))) assert.deepEqual(reasons, []);
+  const { id } = await fx.startRun();
+  await chatPause(fx, id);
+  installed = false;
+  assert.equal((await fx.post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: '안녕' })).status, 202);
+  await until(() => fx.agent.calls.length === 1);
+  await chatPause(fx, id);
+  assert.equal((await fx.post(`${RUNS}/${id}/chat/confirm`, { nodeId: 'chat' })).status, 200);
+  await until(() => fx.run(id), (run) => run.steps.approve.pause?.kind === 'approve');
+
+  assert.equal((await fx.post(`${FLOW}/ai`, { ai: 'codex', enabled: false })).status, 200);
+  const { flows } = (await fx.get(META)).json;
+  for (const { reasons, preflight } of flows) {
+    const all = [...reasons, ...preflight].join('\n');
+    assert.match(all, /Codex\(GPT\)가 꺼져 있음/);
+    assert.doesNotMatch(all, /설치되어 있지 않음/);
+  }
+});
+
+test('without a given check the hub looks for the real CLIs, but not when the agent is a fake', async (t) => {
+  for (const [flow, reasons] of [[{ agent: undefined }, [`노드 "chat" roles(gemini): ${GEMINI_MISSING}`]], [{}, []]] as const) {
+    const fx = featureHub(t, PORT);
+    const defId = geminiChat(fx);
+    // test/isolate-home.ts names an agy that does not exist.
+    const hub = await fx.start({ config: { flow: fx.flowConfig }, flow });
+    assert.deepEqual((await preflights(fx))[defId], reasons);
+    await hub.stop();
+  }
 });
 
 test('a document folder that cannot be made is reported and nothing is saved', async (t) => {

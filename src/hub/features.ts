@@ -2,10 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { findAgy } from '../agy/command.js';
 import { agyFailure, agyFiles, agyLaunch, agySetup, installAgy, uninstallAgy, type AgyFiles, type AgyInstallResult, type AgyLaunch } from '../agy/install.js';
 import type { OwnerState } from '../codex/instance-lock.js';
-import { codexInstalled } from '../codex/transport.js';
+import { aiInstalled } from '../flow/agents.js';
 import type { FlowPolicy, SwitchableAi } from '../flow/policy.js';
 import { addRepo, defaultFlowConfig, removeRepo, setAiEnabled } from '../flow/settings.js';
 import { repositoryKey, repositoryRoot } from '../flow/worktree.js';
@@ -32,7 +31,7 @@ export interface FeatureHost {
 
 export interface FeatureOptions {
   docDir?: string;
-  /** Whether flows can call the AI. They always run plain `codex`, whatever `codex.command` says. */
+  /** Stands in for the check in flow/agents.ts, here and in the Flow start check. */
   aiInstalled?: (ai: SwitchableAi) => boolean;
   repositoryRoot?: (dir: string) => Promise<string>;
   makeCodexSupervisor?: (onChange: () => void) => CodexSupervisor | undefined;
@@ -119,7 +118,7 @@ export class FeatureSettings {
 
   constructor(private readonly host: FeatureHost, options: FeatureOptions = {}) {
     this.docDir = options.docDir ?? path.join(CONFIG_DIR, 'flow-docs');
-    this.aiInstalled = options.aiInstalled ?? ((ai) => (ai === 'codex' ? codexInstalled('codex') : findAgy() !== undefined));
+    this.aiInstalled = options.aiInstalled ?? aiInstalled;
     this.repositoryRoot = options.repositoryRoot ?? repositoryRoot;
     this.agyFiles = options.agyFiles ?? agyFiles();
     this.agyLaunch = () => options.agyLaunch ?? agyLaunch(path.dirname(fileURLToPath(import.meta.url)));

@@ -527,6 +527,8 @@ test('meta lists the disabled AIs', async (t) => {
   await fx.start();
   assert.deepEqual((await (await get(META)).json()).disabledAis, []);
   fx.save({ ...fx.flow, disabledAis: ['codex', 'claude'] });
+  // Two saves within a millisecond can share a time, and the hub reads the file again only when the time has changed.
+  fs.utimesSync(CONFIG_FILE, new Date(), new Date(Date.now() + 5000));
   const meta = await (await get(META)).json();
   assert.deepEqual(meta.disabledAis, ['codex']);
   assert.deepEqual(meta.combos.codex, []);

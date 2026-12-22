@@ -16,6 +16,10 @@ export function aiOffReason(ai: SwitchableAi): string {
   return `${SWITCHABLE_NAMES[ai]}가 꺼져 있음(설정 화면의 Models in Flow에서 켬)`;
 }
 
+export function aiMissingReason(ai: SwitchableAi): string {
+  return `${SWITCHABLE_NAMES[ai]}가 이 PC에 설치되어 있지 않음`;
+}
+
 export type AllowedCommand = {
   id: string;
   label: string;

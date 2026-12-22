@@ -1,5 +1,5 @@
 import type { OwnerState } from '../codex/instance-lock.js';
-import { ConfigFileError, readConfigFile, updateConfig } from '../shared/config.js';
+import { codexCommand, ConfigFileError, readConfigFile, updateConfig } from '../shared/config.js';
 import { logger } from '../shared/logger.js';
 import type { CodexStatus } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
@@ -104,12 +104,11 @@ export class CodexControl {
 
 /** `codex.command` as config.json has it now; while the file can't be read, the last one it had. */
 export function codexCommandReader(startCommand: unknown): () => string {
-  const commandOf = (value: unknown) => (typeof value === 'string' ? value : 'codex');
-  let last = commandOf(startCommand);
+  let last = codexCommand(startCommand);
   return () => {
     try {
       const { codex } = readConfigFile();
-      last = commandOf(isRecord(codex) ? codex.command : undefined);
+      last = codexCommand(isRecord(codex) ? codex.command : undefined);
     } catch (err) {
       if (!(err instanceof ConfigFileError)) throw err;
     }

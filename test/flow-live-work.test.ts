@@ -114,6 +114,89 @@ test('a conductor judging a pause is live work', async (t) => {
   await idle(fx);
 });
 
+function conducted() {
+  return {
+    ...linearDef('conducted', [{ id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode: 'sequential' } }]),
+    conductor: { roles: [{ ...CODEX_M }] },
+  };
+}
+
+type Consult = (runId: string, nodeId: string, req: { kind: string }) => Promise<unknown>;
+type Inside = { busy: Set<string>; loops: Map<string, unknown>; calls: Set<unknown>; consult: Consult };
+const inside = (fx: Fixture) => fx.engine as unknown as Inside;
+// The conductor is also asked about the implement brief, before the step fails.
+const asksNext = (req: AgentRequest) => req.brief.includes('# 물음: 다음 수');
+
+test('a conductor is live work before its call starts', async (t) => {
+  const gate = deferred();
+  let reads = 0;
+  const fx: Fixture = setup(t, { defs: [conducted()], limitsFor: (ai) => {
+    // The limit is read before and after the implement call; the next read is for the judgment.
+    if (ai === 'claude' && ++reads === 2) fx.limitGate.current = gate.promise;
+    return null;
+  } });
+  fx.agent.script = (_req, role) => (role === 'implement' ? { status: 'failed', text: null, error: '빌드 실패' } : undefined);
+  const { id } = await fx.start({ defId: 'conducted' });
+  await fx.pauseOf(id, 'failure');
+  await fx.waitFor(() => fx.limitCalls.at(-1)![0] === 'codex' && inside(fx).loops.size === 0);
+  assert.equal(fx.agent.calls.some(asksNext), false, 'the conductor has not been called');
+  assert.equal(inside(fx).calls.size, 0);
+  assert.equal(fx.engine.hasLiveWork(), true);
+
+  gate.resolve();
+  await idle(fx);
+  assert.equal(fx.agent.calls.filter(asksNext).length, 1);
+});
+
+test('a conductor answer that waits for another request is live work until it is recorded', async (t) => {
+  const fx = setup(t, { defs: [conducted()] });
+  const judging = deferred<Reply>();
+  let asked = false;
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') return { status: 'failed', text: null, error: '빌드 실패' };
+    if (!asksNext(req)) return undefined;
+    asked = true;
+    return judging.promise;
+  };
+  const { id } = await fx.start({ defId: 'conducted' });
+  await fx.waitFor(() => asked && inside(fx).loops.size === 0);
+  inside(fx).busy.add(id);
+  const text = JSON.stringify({ decision: 'ask', reason: '사람이 볼 일' });
+  judging.resolve({ text, structured: JSON.parse(text) });
+  await fx.waitFor(() => inside(fx).calls.size === 0);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  inside(fx).busy.delete(id);
+  const judgments = () => (fx.get(id).conductor?.log ?? []).filter((entry) => entry.kind === 'failure');
+  assert.deepEqual(judgments(), [], 'the answer still waits');
+  assert.equal(fx.engine.hasLiveWork(), true);
+
+  await idle(fx);
+  assert.deepEqual(judgments().map((entry) => entry.decision), ['ask']);
+  const pause = fx.pause(id);
+  assert.equal(pause.judging, undefined);
+  assert.equal(pause.opinion?.reason, '사람이 볼 일');
+});
+
+test('a conductor judgment that fails stops being live work once the failure is recorded', async (t) => {
+  const fx = setup(t, { defs: [conducted()] });
+  const failing = deferred();
+  let asked = false;
+  const consult = inside(fx).consult.bind(fx.engine);
+  inside(fx).consult = async (runId, nodeId, req) => {
+    if (req.kind !== 'failure') return consult(runId, nodeId, req);
+    asked = true;
+    await failing.promise;
+    throw new Error('지휘자 고장');
+  };
+  fx.agent.script = (_req, role) => (role === 'implement' ? { status: 'failed', text: null, error: '빌드 실패' } : undefined);
+  const { id } = await fx.start({ defId: 'conducted' });
+  await fx.waitFor(() => asked && inside(fx).loops.size === 0);
+  assert.equal(fx.engine.hasLiveWork(), true);
+  failing.resolve();
+  await idle(fx);
+  assert.deepEqual(fx.get(id).conductor!.log.filter((entry) => entry.kind === 'failure').map((entry) => entry.applied), ['failed']);
+});
+
 test('creating the worktree is live work', async (t) => {
   const fx = setup(t);
   const gate = deferred();

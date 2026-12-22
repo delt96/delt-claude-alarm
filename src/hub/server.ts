@@ -29,7 +29,7 @@ import { Notifier } from './notifier.js';
 import { TelegramBot } from './telegram.js';
 import { CodexControl, codexCommandReader } from './codex-control.js';
 import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-supervisor.js';
-import { ConfigFileError, loadConfig, readConfigFile, updateConfig } from '../shared/config.js';
+import { ConfigFileError, loadConfig, loadConfigOrThrow, readConfigFile, updateConfig } from '../shared/config.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
@@ -180,7 +180,7 @@ export class HubServer {
     this.host = config?.hub?.host ?? DEFAULT_HUB_HOST;
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
-    this.flowOptions = options.flow ?? {};
+    this.flowOptions = { aiInstalled: options.features?.aiInstalled, ...options.flow };
     this.onShutdown = options.onShutdown;
     if (config?.flow?.enabled === true) this.flowManager = this.makeFlowManager(config.flow);
     this.codexSupervisor = this.makeCodexControl(config?.codex, options.features);
@@ -1699,7 +1699,14 @@ export class HubServer {
 if (isEntryScript(process.argv[1], ['/hub/server.js', '/hub/server.ts'])) {
   installCrashGuard('hub daemon');
   logStartup('Hub daemon');
-  const config = loadConfig();
+  let config: AppConfig;
+  try {
+    config = loadConfigOrThrow();
+  } catch (err) {
+    if (!(err instanceof ConfigFileError)) throw err;
+    logger.error(err.message);
+    process.exit(1);
+  }
   const shutdown = (): Promise<void> => hub.stop().then(() => { process.exit(0); });
   const hub = new HubServer(config, { onShutdown: shutdown });
   hub.start().catch((err) => {

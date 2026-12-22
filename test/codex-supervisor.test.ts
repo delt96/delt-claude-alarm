@@ -187,6 +187,58 @@ test('every start and exit is reported after the state has changed', async () =>
   assert.deepEqual(seen, [[1, false], [undefined, false], [2, false], [undefined, true]]);
 });
 
+test('a process that could not be started is tried again, and stop has nothing to wait for', async (t) => {
+  t.mock.method(logger, 'warn', () => {});
+  const children: FakeChild[] = [];
+  let changes = 0;
+  const sup = new CodexSupervisor('/x/codex/main.js', {
+    spawnFn: () => {
+      const child = new FakeChild();
+      children.push(child);
+      return child as any;
+    },
+    minDelayMs: 10,
+    maxDelayMs: 40,
+    onChange: () => { changes += 1; },
+  });
+  sup.start();
+  assert.equal(changes, 1);
+  children[0].emit('error', new Error('spawn EPERM'));
+  assert.equal(changes, 2);
+  assert.equal(sup.ended, false);
+  await sleep(30);
+  assert.equal(children.length, 2, 'started again after the delay');
+
+  children[1].emit('error', new Error('spawn EPERM'));
+  const settled = await Promise.race([
+    Promise.all([sup.stop(), sup.waitForExit(5000)]).then(() => 'stopped'),
+    sleep(200).then(() => 'still waiting'),
+  ]);
+  assert.equal(settled, 'stopped');
+  await sleep(80);
+  assert.equal(children.length, 2, 'no restart after stop');
+});
+
+test('an error from a running child or from an earlier one changes nothing', async (t) => {
+  t.mock.method(logger, 'warn', () => {});
+  const { sup, children } = harness(10);
+  sup.start();
+  Object.assign(children[0], { pid: 11 });
+  children[0].emit('error', new Error('kill EPERM'));
+  await sleep(30);
+  assert.equal(sup.pid, 11);
+  assert.equal(children.length, 1);
+  children[0].emit('exit', 1, null);
+  await sleep(30);
+  Object.assign(children[1], { pid: 22 });
+  Object.assign(children[0], { pid: undefined });
+  children[0].emit('error', new Error('late'));
+  await sleep(30);
+  assert.equal(sup.pid, 22);
+  assert.equal(children.length, 2);
+  sup.stop();
+});
+
 test('resolveAdapterScript finds the adapter next to the hub or the bundled CLI', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-dist-'));
   fs.mkdirSync(path.join(root, 'hub'));
