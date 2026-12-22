@@ -1413,6 +1413,21 @@
     return needsLeaveConfirm(edit) ? 'confirm' : 'free';
   }
 
+  function flowOffChange(wasOff, features) {
+    const off = !(Array.isArray(features) && features.includes('flow'));
+    return off === !!wasOff ? null : off ? 'off' : 'on';
+  }
+
+  function settingsHints(meta, defs) {
+    if (!meta) return [];
+    const hints = [];
+    if (!meta.repos.length) hints.push('등록된 저장소가 없습니다. 설정 화면의 Repositories에서 추가하세요.');
+    if (defs && defs.allowFullAccess === false && meta.flows.some((f) => ((f.def && f.def.nodes) || []).some((n) => n.kind === 'implement'))) {
+      hints.push('구현 단계가 있는 흐름을 실행하려면 설정 화면의 Allow implementation (full access)을 켜세요.');
+    }
+    return hints;
+  }
+
   // Edit/copy read the definitions first; by the time the answer arrives the user may have moved on.
   // `seq` changes when the Flow tab is closed, so a read started before that never opens an edit in the hidden tab.
   function canOpenEdit(request, now) {
@@ -2388,7 +2403,7 @@
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
     flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), graphKey: '', connected: false,
     defs: null, defsError: '', defNotice: null, savedIssues: null, edit: null, editSeq: 0, editBusy: false, editMsg: null, wantFlow: null,
-    implementTab: null, rulingPicks: new Map(),
+    implementTab: null, rulingPicks: new Map(), flowOff: false, readFlash: null,
   };
   let socket = null;
   let editor = null;
@@ -2424,12 +2439,13 @@
     const flash = { runId, text, ok: !!ok };
     state.flash = flash;
     renderSide();
-    if (!flash.ok) return;
+    if (!flash.ok) return flash;
     setTimeout(() => {
       if (state.flash !== flash) return;
       state.flash = null;
       renderSide();
     }, FLASH_OK_MS);
+    return flash;
   }
 
   function currentRun() {
@@ -2442,13 +2458,43 @@
   }
 
   // --- data ---
+  // Raised each time Flow goes off or comes back, so answers to requests sent before that are dropped.
+  let flowEpoch = 0;
+  function staleRead(epoch, failed) {
+    return epoch !== flowEpoch || (failed && state.flowOff);
+  }
+
+  // A tab can reconnect to a hub with Flow off, and its reads may fail before the hub says so; those errors go too.
+  function applyHubInfo(features) {
+    const change = flowOffChange(state.flowOff, features);
+    if (!change) return;
+    state.flowOff = change === 'off';
+    flowEpoch++;
+    state.metaError = '';
+    state.defsError = '';
+    state.decisionBusy = null;
+    if (state.flash === state.readFlash) state.flash = null;
+    renderAll();
+    if (state.flowOff) return;
+    loadMeta();
+    loadRuns();
+    if (selectedRunId()) loadDetail(selectedRunId());
+  }
+
+  let metaSeq = 0;
   async function loadMeta() {
+    const seq = ++metaSeq;
+    const epoch = flowEpoch;
+    let meta = null;
+    let error = '';
     try {
-      state.meta = await api('GET', '/api/flows/meta');
-      state.metaError = '';
+      meta = await api('GET', '/api/flows/meta');
     } catch (err) {
-      state.metaError = err.message;
+      error = err.message;
     }
+    if (seq !== metaSeq || staleRead(epoch, !meta)) return;
+    if (meta) state.meta = meta;
+    state.metaError = error;
     renderStart();
     renderGraph();
     if (sideFollowsMeta(!!state.edit, !!currentRun())) renderSide();
@@ -2459,11 +2505,14 @@
   let defsSeq = 0;
   async function loadDefs() {
     const seq = ++defsSeq;
+    const epoch = flowEpoch;
     let defs = null;
     try {
       defs = await api('GET', '/api/flows/definitions');
+      if (staleRead(epoch, false)) return null;
       if (seq === defsSeq) { state.defs = defs; state.defsError = ''; }
     } catch (err) {
+      if (staleRead(epoch, true)) return null;
       if (seq === defsSeq) state.defsError = err.message;
     }
     renderStart();
@@ -2471,10 +2520,13 @@
   }
 
   async function loadRuns() {
+    const epoch = flowEpoch;
     try {
       const { runs } = await api('GET', '/api/flows/runs');
+      if (staleRead(epoch, false)) return;
       mergeAll(runs);
     } catch (err) {
+      if (staleRead(epoch, true)) return;
       state.metaError = state.metaError || err.message;
       renderStart();
     }
@@ -2492,13 +2544,14 @@
 
   async function loadDetail(runId) {
     const token = { runId, seq: selection.seq };
+    const epoch = flowEpoch;
     try {
       const { run } = await api('GET', '/api/flows/runs/' + encodeURIComponent(runId));
-      if (!isCurrentSelection(token)) return;
+      if (!isCurrentSelection(token) || staleRead(epoch, false)) return;
       mergeRun(state, run);
     } catch (err) {
-      if (!isCurrentSelection(token)) return;
-      setFlash(runId, '실행을 읽지 못함: ' + err.message);
+      if (!isCurrentSelection(token) || staleRead(epoch, true)) return;
+      state.readFlash = setFlash(runId, '실행을 읽지 못함: ' + err.message);
     }
     renderAll();
   }
@@ -2607,6 +2660,12 @@
         }
         break;
       }
+      case 'hub_info':
+        applyHubInfo(msg.features);
+        break;
+      case 'flow_config':
+        loadMeta();
+        break;
       case 'usage_limits':
         state.limits = msg.limits || null;
         renderLimits();
@@ -2617,7 +2676,7 @@
   // --- actions ---
   async function startRun() {
     const flow = metaFlow();
-    if (runBlockedReasons(flow).length > 0) return;
+    if (state.flowOff || runBlockedReasons(flow).length > 0) return;
     const body = {
       defId: flow.id, instruction: $('#instruction').value, repoId: $('#repoSelect').value, docDirId: $('#docSelect').value,
     };
@@ -2673,7 +2732,7 @@
     const run = currentRun();
     const c = chatComposer(run, state.chatPending);
     const text = $('#chatInput').value;
-    if (!c.canSend || !text.trim()) return;
+    if (state.flowOff || !c.canSend || !text.trim()) return;
     state.chatPending = { runId: run.id, rev: run.rev };
     renderChat();
     try {
@@ -2689,7 +2748,7 @@
   async function confirmChat() {
     const run = currentRun();
     const c = chatComposer(run, state.chatPending);
-    if (!c.canConfirm) return;
+    if (state.flowOff || !c.canConfirm) return;
     state.chatPending = { runId: run.id, rev: run.rev };
     renderChat();
     try {
@@ -2812,7 +2871,7 @@
 
   async function saveEdit() {
     const edit = state.edit;
-    if (!edit || state.editBusy || !edit.name.trim()) return;
+    if (!edit || state.flowOff || state.editBusy || !edit.name.trim()) return;
     state.editBusy = true;
     state.editMsg = { text: '저장하는 중…', ok: true };
     renderEditBar();
@@ -2877,7 +2936,7 @@
       return;
     }
     if (!defs) {
-      state.editMsg = { text: '정의를 다시 읽지 못함(' + (state.defsError || '알 수 없는 오류') + ') — 편집 내용은 그대로입니다', ok: false, reload: true };
+      state.editMsg = { text: '정의를 다시 읽지 못함(' + (state.defsError || (state.flowOff ? 'Flow가 꺼져 있음' : '알 수 없는 오류')) + ') — 편집 내용은 그대로입니다', ok: false, reload: true };
       renderEditBar();
       return;
     }
@@ -2927,10 +2986,24 @@
     if (usable) el.value = usable.value;
   }
 
+  // The dashboard around this page answers whether this connection may use Features; a tab opened on its own has none.
+  function canOpenSettings() {
+    try {
+      const { canOpenFeatureSettings } = window.parent;
+      return typeof canOpenFeatureSettings === 'function' && canOpenFeatureSettings() === true;
+    } catch {
+      return false;
+    }
+  }
+
   function renderStart() {
     const meta = state.meta;
     const notice = $('#notice');
     const parts = [];
+    if (state.flowOff) {
+      parts.push('<div class="warn">Flow가 꺼졌습니다. 대시보드의 Settings &gt; Features에서 다시 켤 수 있습니다.'
+        + '<span id="offKept"' + (needsLeaveConfirm(state.edit) ? '' : ' hidden') + '> 저장하지 않은 편집은 이 화면에 남아 있습니다.</span></div>');
+    }
     if (state.metaError) parts.push('<div class="err">흐름 정보를 읽지 못함: ' + esc(state.metaError) + '</div>');
     if (meta) {
       fillSelect($('#flowSelect'), meta.flows.map((f) => {
@@ -2947,10 +3020,13 @@
       if (meta.empty) {
         parts.push('<div><b>허용 목록이 비어 있어 실행할 수 없습니다.</b> <span class="dim">~/.claude-alarm/config.json의 flow에 허용 조합(combos)·저장소(repos)·문서 폴더(docDirs)를 적으세요. 저장하면 허브가 다시 읽습니다.</span> <button type="button" id="reloadMeta">다시 읽기</button></div><pre>' + esc(CONFIG_EXAMPLE) + '</pre>');
       }
+      const hints = settingsHints(meta, state.defs);
+      parts.push(...hints.map((text) => '<div>' + esc(text) + '</div>'));
       const blockedFlows = meta.flows.filter((f) => runBlockedReasons(f).length > 0);
       if (blockedFlows.length && !meta.empty) {
         parts.push('<div>쓸 수 없는 흐름</div><ul>' + blockedFlows.map((f) => '<li>' + esc(f.name) + ': ' + esc(runBlockedReasons(f).join(' / ')) + '</li>').join('') + '</ul>');
       }
+      if ((hints.length || blockedFlows.length) && canOpenSettings()) parts.push('<button type="button" id="openSettings">설정 열기</button>');
       if (meta.problems.length) parts.push('<div class="warn">설정 문제</div><ul>' + meta.problems.map((p) => '<li>' + esc(p) + '</li>').join('') + '</ul>');
     }
     if (state.defsError) parts.push('<div class="err">흐름 정의를 읽지 못함: ' + esc(state.defsError) + '</div>');
@@ -2960,10 +3036,12 @@
     notice.hidden = parts.length === 0;
     const reload = $('#reloadMeta');
     if (reload) reload.onclick = () => loadMeta();
+    const openSettings = $('#openSettings');
+    if (openSettings) openSettings.onclick = () => window.parent.openFeatureSettings();
     const why = runBlockedReasons(metaFlow());
     const missing = !$('#repoSelect').value || !$('#docSelect').value || !$('#instruction').value.trim();
-    $('#runBtn').disabled = !meta || meta.empty || why.length > 0 || missing || !!state.edit;
-    $('#runBtn').title = state.edit ? '편집을 마친 뒤 실행하세요' : why.length ? why.join('\n') : missing ? '저장소·문서 폴더·작업 지시를 채우세요' : '';
+    $('#runBtn').disabled = state.flowOff || !meta || meta.empty || why.length > 0 || missing || !!state.edit;
+    $('#runBtn').title = state.flowOff ? 'Flow가 꺼져 있습니다' : state.edit ? '편집을 마친 뒤 실행하세요' : why.length ? why.join('\n') : missing ? '저장소·문서 폴더·작업 지시를 채우세요' : '';
     renderFlowTools();
     renderEditBar();
   }
@@ -2974,6 +3052,7 @@
     $('#flowEdit').hidden = !tools.edit;
     $('#flowCopy').hidden = !tools.copy;
     $('#flowDelete').hidden = !tools.remove;
+    for (const id of ['#flowEdit', '#flowCopy', '#flowDelete']) $(id).disabled = state.flowOff;
     $('#flowCopy').title = flow && flow.preset ? '프리셋은 복제해서 고치세요' : '';
   }
 
@@ -2984,13 +3063,15 @@
     if (!edit) return;
     const name = $('#editName');
     if (name) name.disabled = state.editBusy;
-    $('#editSave').disabled = state.editBusy || !edit.name.trim();
+    $('#editSave').disabled = state.flowOff || state.editBusy || !edit.name.trim();
     $('#editCancel').disabled = state.editBusy;
     $('#editSave').title = edit.name.trim() ? '' : '이름을 적으세요';
     $('#editDirty').hidden = !isDirty(edit);
+    const kept = $('#offKept');
+    if (kept) kept.hidden = !isDirty(edit);
     const msg = state.editMsg;
     $('#editMsg').innerHTML = msg
-      ? '<span class="' + (msg.ok ? 'dim' : 'err') + '">' + esc(msg.text) + '</span>' + (msg.reload ? ' <button type="button" id="editReload">다시 불러오기</button>' : '')
+      ? '<span class="' + (msg.ok ? 'dim' : 'err') + '">' + esc(msg.text) + '</span>' + (msg.reload ? ' <button type="button" id="editReload"' + (state.flowOff ? ' disabled' : '') + '>다시 불러오기</button>' : '')
       : '<span class="dim">' + (edit.id ? '사용자 흐름 고치는 중' : '새 흐름 — 저장하면 파일에 추가됩니다') + '</span>';
     const reload = $('#editReload');
     if (reload) reload.onclick = reloadEdit;
@@ -3086,7 +3167,7 @@
     bar.hidden = false;
     bar.innerHTML = '<span class="grow">실행 <b>' + esc(run.id) + '</b> · ' + esc(run.defName) + ' · ' + esc(run.repoId) + (now ? ' · ' + esc(now) : '') + '</span>'
       + '<span class="badge s-' + esc(run.status) + '">' + esc(RUN_STATUS[run.status] || run.status) + '</span>'
-      + actions.map((a, i) => '<button type="button" data-run-action="' + i + '"' + (a.blocked ? ' disabled title="' + esc(a.blocked) + '"' : '') + (a.id === 'cancel' ? ' class="danger"' : '') + '>' + esc(a.label) + '</button>').join('')
+      + actions.map((a, i) => '<button type="button" data-run-action="' + i + '"' + (a.blocked || state.flowOff ? ' disabled' : '') + (a.blocked ? ' title="' + esc(a.blocked) + '"' : '') + (a.id === 'cancel' ? ' class="danger"' : '') + '>' + esc(a.label) + '</button>').join('')
       + '<button type="button" id="newRun">새 실행</button>';
     bar.querySelectorAll('[data-run-action]').forEach((b) => {
       b.onclick = () => {
@@ -3138,8 +3219,8 @@
       }).join('');
     if (atBottom) list.scrollTop = list.scrollHeight;
     composer.hidden = !c.nodeId;
-    $('#chatSend').disabled = !c.canSend;
-    $('#chatConfirm').disabled = !c.canConfirm;
+    $('#chatSend').disabled = state.flowOff || !c.canSend;
+    $('#chatConfirm').disabled = state.flowOff || !c.canConfirm;
     $('#chatInput').disabled = !c.canSend;
     $('#chatNote').textContent = c.note;
   }
@@ -3584,7 +3665,7 @@
 
   function pauseHtml(run, step, node) {
     const p = step.pause;
-    const busy = state.decisionBusy && state.decisionBusy.runId === run.id;
+    const busy = state.flowOff || state.decisionBusy?.runId === run.id;
     const ruling = p.kind === 'conductor_ask';
     const picks = ruling ? state.rulingPicks.get(rulingKey(run.id, step.nodeId, p.visit)) : undefined;
     let body = '';
@@ -3708,7 +3789,7 @@
     if (!step || node.kind !== 'implement') return '';
     const judgments = conductorHtml(run, node.id);
     if (node.implement?.mode === 'loop') return loopPanelHtml(step.loop) + judgments;
-    const busy = !!state.decisionBusy && state.decisionBusy.runId === run.id;
+    const busy = state.flowOff || state.decisionBusy?.runId === run.id;
     const rows = taskRows(run, node.id);
     const planIds = rows.map((r) => r.id);
     const ordered = [...planIds, ...Object.keys(step.tasks || {}).filter((id) => !planIds.includes(id))];
@@ -3739,7 +3820,7 @@
         input.onchange = () => {
           const picks = { ...state.rulingPicks.get(key), [input.dataset.rulingFinding]: input.value };
           state.rulingPicks.set(key, picks);
-          submit.disabled = state.decisionBusy?.runId === run.id || !rulingsReady(pause, picks);
+          submit.disabled = state.flowOff || state.decisionBusy?.runId === run.id || !rulingsReady(pause, picks);
         };
       });
     });
@@ -3766,7 +3847,7 @@
     return '<div class="box bad"><h3>해제 확인</h3><div>' + esc(a.confirm) + '</div>'
       + '<div class="why">남은 핸들: ' + esc(a.handles.length ? a.handles.join(', ') : '없음') + '</div>'
       + '<ul class="tasks">' + a.reasons.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>'
-      + '<div class="actions"><button type="button" class="danger" id="releaseYes">해제</button><button type="button" id="releaseNo">그만두기</button></div></div>';
+      + '<div class="actions"><button type="button" class="danger" id="releaseYes"' + (state.flowOff ? ' disabled' : '') + '>해제</button><button type="button" id="releaseNo">그만두기</button></div></div>';
   }
 
   function artifactPreviewHtml(run) {
@@ -3921,7 +4002,7 @@
     }
     if (has('fullAccess')) {
       const access = state.defs && typeof state.defs.allowFullAccess === 'boolean' ? (state.defs.allowFullAccess ? '켜짐' : '꺼짐') : '알 수 없음';
-      parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span>' + esc(access) + ' (전역 설정)</span><span class="why">config.json의 flow.allowFullAccessImplement 하나로 모든 구현 단계에 걸립니다.</span></div>');
+      parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span>' + esc(access) + ' (전역 설정)</span><span class="why">설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.</span></div>');
     }
     return '<div class="node-form">' + parts.join('') + '</div>';
   }
@@ -4147,7 +4228,7 @@
       comment.oninput = () => {
         state.rejectComment = comment.value;
         const btn = $('#rejectBtn');
-        if (btn) btn.disabled = !!state.decisionBusy || !comment.value.trim() || !$('#rejectTo').value;
+        if (btn) btn.disabled = state.flowOff || !!state.decisionBusy || !comment.value.trim() || !$('#rejectTo').value;
       };
     }
     const target = $('#rejectTo');
@@ -4204,6 +4285,8 @@
     renderAll();
     return true;
   };
+  // Asked when Flow goes off under the open tab: the answer decides whether the page is kept, so it must not prompt.
+  window.flowHasUnsaved = () => needsLeaveConfirm(state.edit);
   window.addEventListener('beforeunload', (e) => {
     if (!needsLeaveConfirm(state.edit)) return;
     e.preventDefault();

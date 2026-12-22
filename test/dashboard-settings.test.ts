@@ -889,3 +889,80 @@ test('a path with markup is listed as text', async () => {
   assert.match(list, /&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.match(list, /aria-label="Remove \/tmp\/&quot;&lt;img/);
 });
+
+test('Flow going away keeps an unsaved edit until the user leaves it', async () => {
+  const { ctx, $ } = load();
+  const frames = () => $('#flowView').children.length;
+  const openEdit = () => {
+    ctx.handleMessage({ type: 'hub_info', features: ['flow'] });
+    ctx.showView('flow');
+    $('#flowView iframe').contentWindow = { flowHasUnsaved: () => true, flowCanLeave: () => leave };
+  };
+  let leave = false;
+  openEdit();
+  ctx.handleMessage({ type: 'hub_info', features: [] });
+  assert.equal(ctx.currentView(), 'flow');
+  assert.equal($('#flowTab').hidden, false);
+  assert.equal(frames(), 1);
+  assert.equal(ctx.showView('dashboard'), false);
+  assert.equal(frames(), 1, 'staying keeps the page');
+  leave = true;
+  assert.equal(ctx.showView('settings'), true);
+  assert.equal(ctx.currentView(), 'settings');
+  assert.equal(frames(), 0);
+  assert.equal($('#flowTab').hidden, true);
+
+  openEdit();
+  ctx.handleMessage({ type: 'hub_info', features: [] });
+  ctx.handleMessage({ type: 'hub_info', features: ['flow'] });
+  assert.equal(ctx.showView('dashboard'), true);
+  assert.equal(frames(), 1, 'Flow is back, so the page stays');
+  assert.equal($('#flowTab').hidden, false);
+  await settle();
+});
+
+test('Flow going away without an unsaved edit closes at once', async () => {
+  const { ctx, $ } = load();
+  for (const contentWindow of [{ flowHasUnsaved: () => false }, {}, { get flowHasUnsaved() { throw new Error('cross-origin'); } }]) {
+    ctx.applyFlowFeature(['flow']);
+    ctx.showView('flow');
+    $('#flowView iframe').contentWindow = contentWindow;
+    ctx.applyFlowFeature([]);
+    assert.equal(ctx.currentView(), 'dashboard');
+    assert.equal($('#flowView').children.length, 0);
+    assert.equal($('#flowTab').hidden, true);
+  }
+  ctx.applyFlowFeature(['flow']);
+  ctx.showView('flow');
+  $('#flowView iframe').contentWindow = { flowHasUnsaved: () => true };
+  ctx.showView('settings');
+  ctx.applyFlowFeature([]);
+  assert.equal(ctx.currentView(), 'settings');
+  assert.equal($('#flowView').children.length, 0, 'only the open Flow view is kept');
+  await settle();
+});
+
+test('the Flow page opens Features only where it may be used', async () => {
+  const { ctx, $, page, reads, visiblePanes } = load();
+  const host = page as any;
+  assert.equal(host.canOpenFeatureSettings(), false);
+  host.openFeatureSettings();
+  assert.equal(ctx.currentView(), 'dashboard');
+
+  ctx.applySettingsAccess(['feature_settings']);
+  assert.equal(host.canOpenFeatureSettings(), true);
+  $('#settingsToggle').click();
+  $('#navWebhook').click();
+  ctx.showView('flow');
+  let leave = false;
+  $('#flowView iframe').contentWindow = { flowCanLeave: () => leave };
+  host.openFeatureSettings();
+  assert.equal(ctx.currentView(), 'flow', 'an unsaved edit is asked about first');
+  leave = true;
+  const before = reads(FEATURES);
+  host.openFeatureSettings();
+  assert.equal(ctx.currentView(), 'settings');
+  assert.deepEqual(visiblePanes(), ['Features']);
+  assert.equal(reads(FEATURES), before + 1);
+  await settle();
+});

@@ -2106,3 +2106,344 @@ test('run history lists fallbacks and conductor lines', () => {
   assert.match(texts[3], / · 판정 · /);
   assert.match(texts[4], / · 지휘 · /);
 });
+
+// Runs the whole inline script against a small fake page, so tests act only through the page, the socket and fetch.
+function loadFlowPage(parent?: unknown) {
+  type El = ReturnType<typeof makeEl>;
+  const makeEl = (hidden = false) => {
+    const el = {
+      innerHTML: '', textContent: '', value: '', title: '', hidden, disabled: false, dataset: {} as Record<string, string>,
+      childElementCount: 0, scrollHeight: 0, scrollTop: 0, clientHeight: 0, onclick: undefined as any, oninput: undefined as any,
+      classList: { toggle() {}, add() {}, remove() {} }, addEventListener() {}, focus() {}, setAttribute() {},
+      querySelectorAll: () => [],
+      querySelector: (sel: string) => {
+        const attr = sel.match(/^\[(data-[\w-]+)\]$/);
+        return attr && el.innerHTML.includes(attr[1] + '=') ? makeEl() : null;
+      },
+    };
+    return el;
+  };
+  const page = FLOW_HTML.slice(FLOW_HTML.indexOf('<body>'), FLOW_HTML.indexOf('<script'));
+  const fixed = new Map<string, El>();
+  for (const [tag, id] of page.matchAll(/<[^>]*\bid="([^"]+)"[^>]*>/g)) fixed.set(id, makeEl(/\shidden[\s>]/.test(tag)));
+  // Elements the script writes as markup live until that markup changes.
+  const drawn = new Map<string, { markup: string; el: El }>();
+  const $ = (sel: string): any => {
+    const id = sel.match(/^#([\w-]+)$/)?.[1];
+    if (!id) return null;
+    if (fixed.has(id)) return fixed.get(id);
+    const markup = [...fixed.values()].map((el) => el.innerHTML).find((html) => html.includes(' id="' + id + '"'));
+    if (!markup) return null;
+    if (drawn.get(id)?.markup !== markup) {
+      const tag = markup.match(new RegExp('<[^>]* id="' + id + '"[^>]*>'))![0];
+      const el = makeEl(/\shidden[\s>]/.test(tag));
+      el.disabled = /\sdisabled[\s>]/.test(tag);
+      drawn.set(id, { markup, el });
+    }
+    return drawn.get(id)!.el;
+  };
+  type Call = { method: string; url: string; reply: (status: number, body: unknown) => Promise<void> };
+  const calls: Call[] = [];
+  const sockets: any[] = [];
+  const timers: (() => void)[] = [];
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    send() {}
+    constructor() { sockets.push(this); }
+  }
+  const window: any = { addEventListener() {} };
+  window.parent = parent ?? window;
+  vm.runInNewContext(FLOW_HTML.slice(FLOW_HTML.lastIndexOf('<script>') + 8, FLOW_HTML.lastIndexOf('</script>')), {
+    window, WebSocket: Socket, location: { protocol: 'http:', host: '127.0.0.1:7900' }, localStorage: { getItem: () => null },
+    document: { documentElement: makeEl(), querySelector: $, createElement: () => makeEl() },
+    setInterval() {}, setTimeout: (fn: () => void) => { timers.push(fn); },
+    alert: (text: string) => assert.fail(text), confirm: (text: string) => assert.fail(text),
+    fetch: (url: string, init: { method?: string } = {}) => new Promise((resolve) => {
+      calls.push({
+        method: init.method ?? 'GET', url,
+        reply: (status, body) => {
+          resolve({ ok: status < 400, status, json: async () => structuredClone(body) });
+          return tick();
+        },
+      });
+    }),
+  });
+  const socket = () => sockets.at(-1);
+  const push = (msg: unknown) => socket().onmessage({ data: JSON.stringify(msg) });
+  const info = (...features: string[]) => push({ type: 'hub_info', features });
+  const pending = (url: string) => {
+    const at = calls.findIndex((c) => c.url === url);
+    assert.ok(at >= 0, 'no open request to ' + url);
+    return calls.splice(at, 1)[0];
+  };
+  const reconnect = () => {
+    socket().onclose();
+    timers.shift()!();
+    socket().onopen();
+  };
+  const notice = () => ($('#notice').hidden ? '' : $('#notice').innerHTML);
+  return { $, window, calls, push, info, pending, reconnect, notice };
+}
+
+const tick = async () => { for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve)); };
+const META = '/api/flows/meta';
+const DEFS = '/api/flows/definitions';
+const RUNS = '/api/flows/runs';
+const NOT_FOUND = { error: 'Not found' };
+const OFF_TEXT = 'Flow가 꺼졌습니다. 대시보드의 Settings &gt; Features에서 다시 켤 수 있습니다.';
+const KEPT_TEXT = '저장하지 않은 편집은 이 화면에 남아 있습니다.';
+
+function myFlow() {
+  return { ...structuredClone(PRESETS.find((p) => p.id === 'sdd')!), id: 'mine', name: '내 흐름' };
+}
+
+function flowMeta(over: Record<string, unknown> = {}) {
+  const def = myFlow();
+  return {
+    flows: [{ id: def.id, name: def.name, preset: false, available: true, reasons: [], preflight: [], def }],
+    empty: false, problems: [], geminiWrite: null, disabledAis: [], combos: { claude: [], codex: [], gemini: [] },
+    repos: ['alarm'], docDirs: ['docs'], commands: [], ...over,
+  };
+}
+
+const flowDefs = (allowFullAccess = true) => ({ hash: 'h1', presets: [], defs: [myFlow()], problems: [], allowFullAccess });
+
+async function openFlowPage(opts: { meta?: unknown; defs?: unknown; runs?: unknown[]; parent?: unknown } = {}) {
+  const page = loadFlowPage(opts.parent);
+  page.info('flow');
+  await page.pending(META).reply(200, opts.meta ?? flowMeta());
+  await page.pending(DEFS).reply(200, opts.defs ?? flowDefs());
+  await page.pending(RUNS).reply(200, { runs: opts.runs ?? [] });
+  assert.deepEqual(page.calls, []);
+  return page;
+}
+
+async function editFlowPage(page: Awaited<ReturnType<typeof openFlowPage>>) {
+  page.$('#flowEdit').onclick();
+  await page.pending(DEFS).reply(200, flowDefs());
+  page.$('#editName').oninput({ currentTarget: { value: '고친 이름' } });
+  assert.equal(page.window.flowHasUnsaved(), true);
+  assert.equal(page.$('#editSave').disabled, false);
+}
+
+test('flowOffChange reports only a change', () => {
+  const { flowOffChange } = loadHelpers(FLOW_HTML);
+  assert.equal(flowOffChange(false, ['codex', 'flow']), null);
+  assert.equal(flowOffChange(false, ['codex']), 'off');
+  assert.equal(flowOffChange(true, ['flow']), 'on');
+  assert.equal(flowOffChange(true, []), null);
+  assert.equal(flowOffChange(false, undefined), 'off');
+});
+
+test('settingsHints points to the settings a flow still needs', () => {
+  const { settingsHints } = loadHelpers(FLOW_HTML);
+  const noRepo = '등록된 저장소가 없습니다. 설정 화면의 Repositories에서 추가하세요.';
+  const noAccess = '구현 단계가 있는 흐름을 실행하려면 설정 화면의 Allow implementation (full access)을 켜세요.';
+  const hints = (meta: unknown, defs: unknown) => plain(settingsHints(meta, defs));
+  assert.deepEqual(hints(flowMeta({ repos: [] }), flowDefs()), [noRepo]);
+  assert.deepEqual(hints(flowMeta(), flowDefs(false)), [noAccess]);
+  assert.deepEqual(hints(flowMeta({ repos: [] }), flowDefs(false)), [noRepo, noAccess]);
+  const reviewOnly = myFlow();
+  reviewOnly.nodes = reviewOnly.nodes.filter((n) => n.kind !== 'implement');
+  assert.deepEqual(hints(flowMeta({ flows: [{ id: 'mine', def: reviewOnly }, { id: 'broken' }] }), flowDefs(false)), []);
+  assert.deepEqual(hints(flowMeta(), flowDefs()), []);
+  assert.deepEqual(hints(flowMeta(), null), [], 'the definitions are not read yet');
+  assert.deepEqual(hints(null, null), []);
+});
+
+test('flow_config reads the settings once, and the newest read wins', async () => {
+  const { push, pending, calls, notice, $ } = await openFlowPage();
+  push({ type: 'flow_config' });
+  assert.deepEqual(calls.map((c) => c.url), [META]);
+  const older = pending(META);
+  push({ type: 'flow_config' });
+  const newer = pending(META);
+  await newer.reply(200, flowMeta({ repos: ['alarm', 'added'] }));
+  await pending(DEFS).reply(200, flowDefs());
+  await older.reply(200, flowMeta({ repos: [] }));
+  assert.match($('#repoSelect').innerHTML, /added/);
+  assert.equal(notice(), '');
+  assert.deepEqual(calls, [], 'a replaced read asks for nothing more');
+
+  push({ type: 'flow_config' });
+  const failing = pending(META);
+  push({ type: 'flow_config' });
+  await pending(META).reply(200, flowMeta());
+  await failing.reply(500, { error: 'late failure' });
+  assert.equal(notice(), '');
+});
+
+test('answers to requests sent before Flow went off are dropped after it is back', async () => {
+  const run = sddRun();
+  const page = await openFlowPage({ runs: [run] });
+  const { push, info, pending, calls, notice, $ } = page;
+  push({ type: 'flow_config' });
+  await pending(META).reply(200, flowMeta());
+  const lateDefs = pending(DEFS);
+  page.reconnect();
+  const lateMeta = pending(META);
+  const lateRuns = pending(RUNS);
+  info('codex');
+  assert.ok(notice().includes(OFF_TEXT), notice());
+  assert.ok(!notice().includes('id="offKept">'), 'there is no edit to keep');
+  info('codex', 'flow');
+  assert.equal(notice(), '');
+  assert.deepEqual(calls.map((c) => c.url), [META, RUNS]);
+  for (const late of [lateDefs, lateMeta, lateRuns]) await late.reply(404, NOT_FOUND);
+  assert.equal(notice(), '');
+  await pending(META).reply(200, flowMeta({ repos: ['alarm', 'added'] }));
+  await pending(DEFS).reply(200, flowDefs());
+  assert.match($('#repoSelect').innerHTML, /added/);
+});
+
+test('with Flow off nothing can be started or answered, and the chosen run is read again when it is back', async () => {
+  const run = sddRun({ artifacts: [{ id: 'art1', nodeId: 'plan', version: 1, kind: 'plan', file: 'plan.md', active: true }] as any });
+  const approve = run.definition.nodes.find((n) => n.kind === 'approve')!.id;
+  paused(run, approve, { kind: 'approve', artifactId: 'art1', artifactVersion: 1 });
+  const { $, info, pending, calls, notice } = await openFlowPage();
+  $('#instruction').value = '고쳐 주세요';
+  $('#instruction').oninput();
+  assert.equal($('#runBtn').disabled, false);
+  assert.equal($('#flowDelete').disabled, false);
+
+  $('#runBtn').onclick();
+  const { steps, ...summary } = run;
+  await pending(RUNS).reply(200, { run: summary });
+  await pending(RUNS + '/run1').reply(200, { run });
+  $('#rejectTo').value = 'chat';
+  $('#rejectComment').value = '다시';
+  $('#rejectComment').oninput();
+  $('#instruction').value = '다음 일';
+  $('#instruction').oninput();
+  assert.equal($('#approveBtn').disabled, false);
+  assert.equal($('#rejectBtn').disabled, false);
+  assert.doesNotMatch($('#runBar').innerHTML, /data-run-action="0" disabled/);
+
+  info('codex');
+  for (const id of ['#runBtn', '#flowDelete', '#approveBtn', '#rejectBtn']) assert.equal($(id).disabled, true, id);
+  assert.match($('#runBar').innerHTML, /data-run-action="0" disabled/);
+  $('#rejectTo').value = 'chat';
+  $('#rejectComment').value = '다시 한 번';
+  $('#rejectComment').oninput();
+  assert.equal($('#rejectBtn').disabled, true, 'typing does not bring the button back');
+  assert.ok(notice().startsWith('<div class="warn">' + OFF_TEXT), notice());
+
+  info('flow');
+  assert.equal(notice(), '');
+  assert.equal($('#approveBtn').disabled, false);
+  assert.equal($('#runBtn').disabled, false);
+  assert.deepEqual(calls.map((c) => c.url), [META, RUNS, RUNS + '/run1']);
+});
+
+test('with Flow off a paused step, a finished run, a release and the chat are locked', async () => {
+  const { pauseHtml, releaseHtml, renderRunBar, taskPanelHtml, state, bar } = loadRunView();
+  (state as any).confirmRelease = { runId: 'run1', action: { confirm: '해제?', handles: [], reasons: [] } };
+  const enabled = (html: string) => (html.match(/<button[^>]*>/g) ?? []).filter((b) => !/\sdisabled/.test(b) && !/id="(newRun|releaseNo|showArtifact)"/.test(b));
+  const run = sddRun();
+  const failed = paused(run, 'plan', { kind: 'failure', error: 'x' });
+  const { run: parallel, nodeId } = parallelRun();
+  parallel.steps[nodeId].tasks = { T1: { id: 'T1', status: 'failed', attempts: [], pause: { kind: 'failure', visit: 1, error: 'x' } } } as any;
+  const node = parallel.definition.nodes.find((n) => n.id === nodeId);
+  const finished = sddRun({ finishedAt: NOW, status: 'done' });
+  const draw = () => {
+    (state as any).runs = { run1: finished };
+    renderRunBar();
+    return [pauseHtml(run, failed, run.definition.nodes[1]), taskPanelHtml(parallel, parallel.steps[nodeId], node), bar.innerHTML];
+  };
+  for (const html of draw()) assert.ok(enabled(html).length > 0, html);
+  assert.equal(enabled(releaseHtml()).length, 1);
+  (state as any).flowOff = true;
+  assert.deepEqual(enabled(releaseHtml()), []);
+  for (const html of draw()) assert.deepEqual(enabled(html), []);
+
+  const chat = sddRun();
+  paused(chat, 'chat', { kind: 'chat' });
+  const page = await openFlowPage();
+  page.$('#instruction').value = 'x';
+  page.$('#runBtn').onclick();
+  await page.pending(RUNS).reply(200, { run: chat });
+  await page.pending(RUNS + '/run1').reply(200, { run: chat });
+  assert.equal(page.$('#chatSend').disabled, false);
+  page.info();
+  page.$('#chatInput').value = '보내던 말';
+  assert.equal(page.$('#chatSend').disabled, true);
+  assert.equal(page.$('#chatConfirm').disabled, true);
+  await page.$('#chatSend').onclick();
+  assert.deepEqual(page.calls, [], 'Ctrl+Enter takes the same path');
+  assert.equal(page.$('#chatInput').value, '보내던 말');
+});
+
+test('a tab that reconnects to a hub with Flow off shows no error and keeps the edit', async () => {
+  for (const infoFirst of [true, false]) {
+    const page = await openFlowPage();
+    const { $, info, pending, calls, notice, window } = page;
+    await editFlowPage(page);
+    const form = $('#side').innerHTML;
+    page.reconnect();
+    if (infoFirst) info('codex');
+    await pending(META).reply(404, NOT_FOUND);
+    await pending(RUNS).reply(404, NOT_FOUND);
+    for (const call of calls.splice(0)) await call.reply(404, NOT_FOUND);
+    if (!infoFirst) info('codex');
+    assert.ok(notice().includes(OFF_TEXT), notice());
+    assert.ok(notice().includes(KEPT_TEXT), notice());
+    assert.equal($('#offKept').hidden, false);
+    assert.doesNotMatch(notice(), /Not found|읽지 못함/);
+    assert.equal($('#editSave').disabled, true);
+    assert.equal($('#side').innerHTML, form);
+    assert.equal(window.flowHasUnsaved(), true);
+    assert.equal($('#editBar').hidden, false);
+
+    info('codex');
+    assert.deepEqual(calls, [], 'the same state again changes nothing');
+    info('flow');
+    await pending(META).reply(200, flowMeta());
+    assert.equal(notice(), '');
+    assert.equal($('#editSave').disabled, false);
+    assert.equal(window.flowHasUnsaved(), true);
+  }
+});
+
+test('a chosen run that cannot be read because Flow went off shows no error', async () => {
+  for (const infoFirst of [true, false]) {
+    const run = sddRun();
+    const page = await openFlowPage();
+    page.$('#instruction').value = 'x';
+    page.$('#runBtn').onclick();
+    await page.pending(RUNS).reply(200, { run });
+    await page.pending(RUNS + '/run1').reply(200, { run });
+    page.reconnect();
+    if (infoFirst) page.info();
+    await page.pending(RUNS + '/run1').reply(404, NOT_FOUND);
+    if (!infoFirst) page.info();
+    assert.doesNotMatch(page.$('#side').innerHTML, /Not found/);
+  }
+});
+
+test('the settings button shows only where the dashboard may open Features', async () => {
+  let opened = 0;
+  const host = (allowed: unknown) => ({ canOpenFeatureSettings: () => allowed, openFeatureSettings: () => { opened++; } });
+  const meta = flowMeta({ repos: [] });
+  const page = await openFlowPage({ meta, parent: host(true) });
+  assert.match(page.notice(), /등록된 저장소가 없습니다/);
+  page.$('#openSettings').onclick();
+  assert.equal(opened, 1);
+
+  const blocked = flowMeta();
+  (blocked.flows[0] as any).reasons = ['Gemini가 꺼져 있음'];
+  assert.ok((await openFlowPage({ meta: blocked, parent: host(true) })).$('#openSettings'), 'a blocked flow is enough');
+  assert.equal((await openFlowPage({ parent: host(true) })).$('#openSettings'), null, 'nothing to set');
+
+  const crossOrigin = { get canOpenFeatureSettings() { throw new Error('cross-origin'); } };
+  for (const parent of [undefined, host(false), {}, crossOrigin]) {
+    const other = await openFlowPage({ meta, parent });
+    assert.match(other.notice(), /등록된 저장소가 없습니다/);
+    assert.equal(other.$('#openSettings'), null);
+  }
+});
+
+test('the implement form says where full access is set', () => {
+  assert.ok(FLOW_HTML.includes('설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.'), 'the new text');
+  assert.ok(!FLOW_HTML.includes('config.json의 flow.allowFullAccessImplement'), 'the old text');
+});

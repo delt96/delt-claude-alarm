@@ -1904,6 +1904,14 @@
       return true;
     }
   }
+
+  function flowHasEdit(frameWindow) {
+    try {
+      return !!frameWindow && typeof frameWindow.flowHasUnsaved === 'function' && frameWindow.flowHasUnsaved() === true;
+    } catch {
+      return false;
+    }
+  }
   // --- end flow helpers ---
 
   // --- settings helpers ---
@@ -1992,6 +2000,7 @@
     document.body.classList.toggle('settings-open', next === 'settings');
     $('#flowTab').classList.toggle('active', next === 'flow');
     $('#settingsToggle').classList.toggle('active', next === 'settings');
+    if (from === 'flow' && state.flowOff) removeFlow();
     if (next === 'settings') {
       showSettingsPane(state.settingsPane);
       if (featuresShown()) loadFeatures();
@@ -2005,13 +2014,30 @@
   $('#navDashboard').addEventListener('click', () => showView('dashboard'));
 
   function applyFlowFeature(features) {
-    const show = flowTabVisible(features);
-    $('#flowTab').hidden = !show;
-    if (show) return;
+    state.flowOff = !flowTabVisible(features);
+    if (!state.flowOff) {
+      $('#flowTab').hidden = false;
+      return;
+    }
+    const open = currentView() === 'flow';
+    if (open && flowHasEdit($('#flowView iframe')?.contentWindow)) return;
     // Removed before the view changes: with no page left, showView has nothing to ask.
-    $('#flowView').replaceChildren();
-    if (currentView() === 'flow') showView('dashboard');
+    removeFlow();
+    if (open) showView('dashboard');
   }
+
+  function removeFlow() {
+    $('#flowTab').hidden = true;
+    $('#flowView').replaceChildren();
+  }
+
+  // Called by the Flow page in the iframe.
+  window.canOpenFeatureSettings = () => state.canConfigure;
+  window.openFeatureSettings = () => {
+    if (!state.canConfigure || !showView('settings') || featuresShown()) return;
+    showSettingsPane('features');
+    loadFeatures();
+  };
 
   function showSettingsPane(name) {
     state.settingsPane = settingsPane(name, state.canConfigure);
