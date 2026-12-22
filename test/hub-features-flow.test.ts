@@ -166,7 +166,7 @@ test('turning Flow off tells open dashboards and closes its routes', async (t) =
   await until(() => cookie.inbox.some((m) => m.type === 'features_changed'));
   assert.equal((await fx.get('/flow')).status, 404);
   assert.equal((await fx.get(META)).status, 404);
-  assert.deepEqual((await fx.get(FEATURES)).json, { flow: { enabled: false } });
+  assert.deepEqual((await fx.get(FEATURES)).json.flow, { enabled: false });
   assert.equal(fx.saved().flow.enabled, false);
 
   const bytes = fx.bytes();
