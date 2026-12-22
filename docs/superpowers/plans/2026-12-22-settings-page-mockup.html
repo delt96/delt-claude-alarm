@@ -1,0 +1,60 @@
+<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>설정 - 페이지 목업</title><style>
+body{background:#0f1117;color:#e1e4ed;font:13px 'Segoe UI',sans-serif;margin:0;padding:20px}
+.wrap{display:flex;gap:28px;align-items:flex-start;flex-wrap:wrap;justify-content:center}
+.modal{width:520px;background:#1a1d27;border:1px solid #2a2d3a;border-radius:12px;padding:22px}
+h2{text-align:center;font-size:18px;margin:0 0 12px}
+.tabs{display:flex;border-bottom:1px solid #2a2d3a;margin-bottom:6px}
+.tabs div{flex:1;text-align:center;padding:9px;color:#8b8fa3}
+.tabs div.on{color:#e1e4ed;border-bottom:2px solid #e0a86d;font-weight:600}
+.row{display:flex;align-items:center;gap:10px;padding:13px 0;border-bottom:1px solid #2a2d3a}
+.row .t{flex:1}.row b{display:block;font-size:14px}.dim{color:#8b8fa3;font-size:12px}
+.sw{width:38px;height:21px;border-radius:11px;background:#3a3d4a;position:relative;flex:none}
+.sw:after{content:'';position:absolute;top:3px;left:3px;width:15px;height:15px;border-radius:50%;background:#fff}
+.sw.on{background:#e0a86d}.sw.on:after{left:20px}
+.sub{margin:0 0 0 14px;padding:4px 0 4px 14px;border-left:2px solid #2a2d3a}
+.repo{display:flex;gap:8px;align-items:center;padding:6px 8px;border:1px solid #2a2d3a;border-radius:6px;margin-top:6px;font-family:monospace;font-size:12px}
+.repo span{flex:1}input[type=text]{flex:1;background:#0f1117;border:1px solid #2a2d3a;border-radius:6px;color:#e1e4ed;padding:8px}
+button{background:none;border:1px solid #2a2d3a;color:#e1e4ed;border-radius:6px;padding:7px 14px}
+.no{display:inline-block;min-width:18px;height:18px;border-radius:9px;background:#e0a030;color:#111;font-weight:700;font-size:11px;text-align:center;line-height:18px;margin-right:5px;vertical-align:1px}
+.new{outline:1px dashed #e0a030;outline-offset:3px}.chg{outline:1px dashed #4aa3ff;outline-offset:3px}
+.notes{max-width:420px;line-height:1.65}.notes li{margin-bottom:8px}
+.hdr{display:flex;gap:8px;justify-content:flex-end;width:100%;max-width:980px;margin:0 auto 16px}
+.page{width:860px;border:1px solid #2a2d3a;border-radius:10px;overflow:hidden;background:#0f1117}
+.top{display:flex;align-items:center;gap:8px;padding:12px 16px;background:#1a1d27;border-bottom:1px solid #2a2d3a}.top .name{flex:1;font-weight:600;font-size:15px}
+.top .act{border-color:#e0a86d;color:#e0a86d}
+.body{display:flex;min-height:520px}.side{width:170px;border-right:1px solid #2a2d3a;padding:12px 8px}
+.side div{padding:9px 12px;border-radius:6px;color:#8b8fa3;margin-bottom:2px}.side div.on{background:#1a1d27;color:#e1e4ed;font-weight:600}
+.main{flex:1;padding:18px 26px;max-width:600px}.main h3{margin:0 0 4px;font-size:16px}
+</style></head><body><div class="wrap">
+<div class="page">
+ <div class="top"><span class="name">claude-alarm</span><button><span class="no">8</span>Flow</button><button class="chg act"><span class="no">1</span>&#9881;</button></div>
+ <div class="body">
+  <div class="side new"><div style="color:#e1e4ed"><span class="no">2</span>&#8592; Dashboard</div><div class="on">Features</div><div>Webhook</div><div>Telegram</div></div>
+  <div class="main"><h3 class="new"><span class="no">3</span>Features</h3>
+ <div class="row"><div class="t"><b><span class="no">4</span>Codex (GPT)</b><span class="dim">Show Codex chats on the dashboard · Running</span></div><div class="sw on"></div></div>
+ <div class="row"><div class="t"><b><span class="no">5</span>Gemini (agy)</b><span class="dim">Show agy windows on the dashboard · Restart open agy windows after changing</span></div><div class="sw on"></div></div>
+ <div class="row"><div class="t"><b><span class="no">6</span>Flow</b><span class="dim">Run multi-step work from the dashboard</span></div><div class="sw on"></div></div>
+ <div class="sub">
+  <div class="row"><div class="t"><b><span class="no">7</span>Models in Flow</b><span class="dim">Claude is always available</span></div>
+   <span>GPT</span><div class="sw on"></div><span>Gemini</span><div class="sw"></div></div>
+  <div style="padding:13px 0"><b><span class="no">8</span>Repositories</b>
+   <div class="repo"><span>C:\workspace\claude-alarm</span><button>Remove</button></div>
+   <div style="display:flex;gap:8px;margin-top:8px"><input type="text" placeholder="C:\path\to\git\repo"><button>Add</button></div>
+   <div class="dim" style="margin-top:8px"></div><div class="row new" style="border:0"><div class="t"><b><span class="no">9</span>Allow implementation (full access)</b><span class="dim">Agents run commands without asking and can change files outside the worktree</span></div><div class="sw"></div></div></div>
+ </div>
+  </div>
+ </div>
+</div>
+<div class="notes"><b>점선: <span style="color:#e0a030">주황 = 새로 생김</span>, <span style="color:#4aa3ff">파랑 = 바뀜</span></b>
+<ol>
+<li>톱니바퀴를 누르면 모달 대신 설정 화면으로 바뀝니다. 다시 누르면 대시보드로 돌아갑니다. 페이지를 새로 읽지 않습니다.</li>
+<li>왼쪽 메뉴. "← Dashboard"로도 돌아갑니다. Webhook·Telegram은 지금 모달의 내용을 그대로 옮깁니다. 좁은 화면(휴대폰)에서는 메뉴가 위쪽 가로줄이 됩니다.</li>
+<li><b>Features는 이 PC에서 접속했을 때만</b> 보입니다. 원격에서는 Webhook부터 보입니다.</li>
+<li>Codex: 바로 시작·중지하고 상태를 적습니다.</li>
+<li>Gemini: agy install / uninstall과 같은 동작. agy가 없으면 비활성.</li>
+<li>Flow: 바로 적용. 실행 중이면 끌 수 없습니다.</li>
+<li>Flow에서 GPT·Gemini 사용 여부. 모델 목록은 지우지 않습니다.</li>
+<li>(상단) Flow를 켜면 버튼이 바로 생깁니다.<br>(본문) 저장소는 전체 경로로 추가하고, 삭제해도 폴더는 남습니다.</li>
+<li>구현 전체 권한. 기본 꺼짐. 켤 때 확인 창을 띄웁니다. 꺼져 있으면 구현 단계가 있는 흐름은 시작되지 않습니다.</li></ol>
+<div class="dim">Features에는 저장 버튼이 없습니다. Webhook·Telegram은 지금처럼 Save를 누릅니다.</div></div>
+</div></body></html>
