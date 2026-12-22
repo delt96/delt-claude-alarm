@@ -44,7 +44,7 @@ export function parseAgyUsage(output: unknown, now: number): AgentLimits | null 
   return groups ? limitsOf(groups, now) : null;
 }
 
-const execFileText = (file: string, args: string[], timeoutMs: number): Promise<string> =>
+export const execFileText = (file: string, args: string[], timeoutMs: number): Promise<string> =>
   new Promise((resolve, reject) => {
     execFile(file, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) reject(err);
