@@ -618,6 +618,79 @@ test('short model names and role texts', () => {
   assert.equal(comboText(node), '대화 · Neon medium 외 2');
 });
 
+test('the picker lists every model of the AIs that are on, then the extra combinations', () => {
+  const { modelRows, roleChipsHtml } = loadHelpers(FLOW_HTML);
+  const astra = { model: 'gpt-6.3-astra', effort: 'high' };
+  const ultra = { ...astra, effort: 'ultra' };
+  const custom = { model: 'my-model', effort: 'high' };
+  const opus = { model: 'opus', effort: 'medium' };
+  const neon = { model: 'gemini-4-neon-high', effort: 'high' };
+  const meta = {
+    models: {
+      codex: { list: [{ name: 'GPT-6.3-Astra', options: [astra, astra] }], readAt: NOW },
+      claude: { list: [{ name: 'Claude Opus', options: [opus] }], readAt: NOW },
+      gemini: { list: [{ name: 'Neon', options: [neon] }], readAt: NOW },
+    },
+    combos: { codex: [custom, astra, ultra], gemini: [neon] },
+    disabledAis: ['gemini'],
+  };
+  const choice = (role: { model: string; effort: string }) => ({ ...role, disabled: false, why: '' });
+  assert.deepEqual(plain(modelRows(meta, {})), [
+    { ai: 'claude', name: 'Claude Opus', options: [choice(opus)] },
+    { ai: 'codex', name: 'GPT-6.3-Astra', options: [choice(astra), choice(ultra)] },
+    { ai: 'codex', name: 'my-model', options: [choice(custom)] },
+  ]);
+  const html = roleChipsHtml([{ ai: 'codex', ...astra }], 'roles', meta);
+  assert.match(html, /aria-pressed="true"[^>]*>high<\/button>/);
+  assert.match(html, /GPT-6\.3-Astra[^]*>ultra<\/button>[^]*my-model/);
+  assert.doesNotMatch(html, /Gemini|Neon/);
+});
+
+test('an older model with the same short name shows its version', () => {
+  const { setKnownModels, roleText } = loadHelpers(FLOW_HTML);
+  const role = (ai: string, model: string, effort = 'high') => ({ ai, model, effort });
+  const astra = role('codex', 'gpt-6.3-astra');
+  const older = role('codex', 'gpt-6.2-astra');
+  const efforts = ['low', 'medium', 'high', 'xhigh'];
+  const neon = efforts.map((effort) => role('gemini', 'gemini-4-neon-' + effort, effort));
+  const oldNeon = role('gemini', 'gemini-3.1-neon-high');
+  setKnownModels({
+    codex: { list: [{ name: 'GPT-6.3-Astra', options: [astra] }, { name: 'GPT-6.2-Astra', options: [older] }], readAt: NOW },
+    gemini: { list: [{ name: 'Neon', options: neon }, { name: 'Neon 3.1', options: [oldNeon] }], readAt: NOW },
+  });
+  assert.equal(roleText(astra), 'Astra high');
+  assert.equal(roleText(older), 'Astra 6.2 high');
+  assert.equal(roleText(role('codex', 'gpt-6.1-astra')), 'Astra 6.1 high');
+  assert.deepEqual(neon.map(roleText), efforts.map((effort) => 'Neon ' + effort));
+  assert.equal(roleText(oldNeon), 'Neon 3.1 high');
+  setKnownModels(null);
+  assert.equal(roleText(astra), 'Astra high');
+  assert.equal(roleText(older), 'Astra high');
+});
+
+test('a failed list still offers the last one and says why', () => {
+  const { roleChipsHtml } = loadHelpers(FLOW_HTML);
+  const error = 'Command failed: C:/Users/test/agy.exe models\n<stderr>';
+  const meta = { models: { gemini: { readAt: NOW, error, list: [
+    { name: 'Neon', options: [{ model: 'gemini-4-neon-high', effort: 'high' }] },
+  ] } } };
+  const html = roleChipsHtml([], 'roles', meta);
+  assert.match(html, /Gemini[^]*Neon[^]*data-role-add="[^"]+"[^>]*>high<\/button>/);
+  assert.match(html, /title="Command failed: C:\/Users\/test\/agy\.exe models\n&lt;stderr&gt;">목록을 읽지 못해 마지막 목록을 보여 줍니다: <span>모델 읽기 명령 실패<\//);
+  assert.match(html, /목록 다시 읽기[^]*읽은 시각/);
+});
+
+test('a model that left the list is marked, an unread list marks nothing', () => {
+  const { roleChipsHtml } = loadHelpers(FLOW_HTML);
+  const missing = { ai: 'codex', model: 'gpt-6.1-astra', effort: 'high' };
+  const custom = { ai: 'codex', model: 'my-model', effort: 'high' };
+  const opts = { combos: { codex: [custom] }, models: { codex: { list: [], readAt: NOW } } };
+  const html = roleChipsHtml([missing, custom], 'roles', opts);
+  assert.match(html, /class="chip x warning"[^>]*title="gpt-6\.1-astra high\n이 PC의 모델 목록에 없는 모델"/);
+  assert.match(html, /class="chip x"[^>]*title="my-model high"/);
+  assert.doesNotMatch(roleChipsHtml([missing], 'roles', { ...opts, models: { codex: { list: [], readAt: null } } }), /이 PC의 모델 목록에 없는 모델/);
+});
+
 test('role list edits keep order, skip duplicates and stop at five', () => {
   const { addRole, removeRole, moveRole, roleChipsHtml } = loadHelpers(FLOW_HTML);
   const roles = Array.from({ length: 5 }, (_, i) => ({ ai: 'codex', model: `model-${i}`, effort: 'high' }));
@@ -637,24 +710,26 @@ test('role list edits keep order, skip duplicates and stop at five', () => {
 });
 
 test('gemini is not offered for writing lists without full access or a measured write', () => {
-  const { comboChoices, roleChipsHtml } = loadHelpers(FLOW_HTML);
+  const { modelRows, roleChipsHtml } = loadHelpers(FLOW_HTML);
   const combos = {
     claude: [{ model: 'claude-opus-5-5', effort: 'medium' }],
     codex: [{ model: 'gpt-6.2-sol', effort: 'high' }],
     gemini: [{ model: 'gemini-4-neon-high', effort: 'high' }],
   };
   const opts = { writes: true, allowFullAccess: true, geminiWrite: false };
-  const choices = plain(comboChoices(combos, opts));
-  assert.deepEqual(choices.map(({ ai, text, disabled, why }: any) => ({ ai, text, disabled, why })), [
-    { ai: 'claude', text: 'Opus medium', disabled: false, why: '' },
-    { ai: 'codex', text: 'Sol high', disabled: false, why: '' },
-    { ai: 'gemini', text: 'Neon high', disabled: true, why: 'Gemini 구현 쓰기를 실측으로 확인하지 못함' },
+  const choices = (over = {}) => plain(modelRows({ combos }, { ...opts, ...over }).flatMap(
+    ({ ai, options }: any) => options.map((option: any) => ({ ai, ...option })),
+  ));
+  assert.deepEqual(choices(), [
+    { ai: 'claude', ...combos.claude[0], disabled: false, why: '' },
+    { ai: 'codex', ...combos.codex[0], disabled: false, why: '' },
+    { ai: 'gemini', ...combos.gemini[0], disabled: true, why: 'Gemini 구현 쓰기를 실측으로 확인하지 못함' },
   ]);
-  assert.ok(comboChoices(combos, { ...opts, allowFullAccess: false, geminiWrite: true })
+  assert.ok(choices({ allowFullAccess: false, geminiWrite: true })
     .every((c: any) => c.disabled && c.why === '구현 전체 권한이 꺼져 있음'));
-  assert.ok(comboChoices(combos, { ...opts, writes: false, allowFullAccess: false }).every((c: any) => !c.disabled));
-  assert.ok(comboChoices(combos, { ...opts, geminiWrite: true }).every((c: any) => !c.disabled));
-  assert.match(roleChipsHtml([], 'roles', { ...opts, combos }), /disabled[^>]*>.*Gemini 구현 쓰기를 실측으로 확인하지 못함/);
+  assert.ok(choices({ writes: false, allowFullAccess: false }).every((c: any) => !c.disabled));
+  assert.ok(choices({ geminiWrite: true }).every((c: any) => !c.disabled));
+  assert.match(roleChipsHtml([], 'roles', { ...opts, combos }), /disabled[^>]*>[^]*Gemini 구현 쓰기를 실측으로 확인하지 못함/);
 });
 
 test('applyRoles writes each path and drops empty optional lists', () => {
@@ -960,10 +1035,26 @@ test('a combination outside the policy saves and comes back as a yellow warning 
   const warnings = plain(warningsFor((prepared as any).entry, policy));
   assert.deepEqual(plain(nodeErrorMap([], warnings)), { implement: 'warning' });
   assert.deepEqual(plain(issueRows([], warnings, input.nodes)), [
-    { level: 'warning', code: 'combo_not_allowed', nodeId: 'implement', where: 'Implement', text: '허용된 모델·effort 조합이 아닙니다(경고)' },
+    { level: 'warning', code: 'combo_not_allowed', nodeId: 'implement', where: 'Implement', text: '모델 목록을 아직 읽지 못해 not-allowed high를 확인할 수 없음' },
   ]);
-  assert.equal(warningNotice(warnings, input.nodes), ' — 경고 1건(실행 전에 확인하세요): Implement: 허용된 모델·effort 조합이 아닙니다(경고)');
+  assert.equal(warningNotice(warnings, input.nodes), ' — 경고 1건(실행 전에 확인하세요): Implement: 모델 목록을 아직 읽지 못해 not-allowed high를 확인할 수 없음');
   assert.equal(warningNotice({}, input.nodes), '');
+});
+
+test('a combination warning names the model', () => {
+  const { issueRows } = loadHelpers(FLOW_HTML);
+  const reasons = [
+    '이 PC의 모델 목록에 없는 모델: gpt-6.1-astra high',
+    '모델 목록을 아직 읽지 못해 gpt-6.1-astra high를 확인할 수 없음',
+    'Claude 조합이 없음(config.json의 flow.combos)',
+  ];
+  const warnings = reasons.map((reason) => ({
+    code: 'combo_not_allowed', nodeId: 'implement', message: 'hub context',
+    combo: { ai: 'codex', model: 'gpt-6.1-astra', effort: 'high', reason },
+  }));
+  const off = '단계 "Implement"(gemini): Gemini가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
+  const rows = issueRows([], { implement: [...warnings, { code: 'combo_not_allowed', message: off }] }, [{ id: 'implement' }]);
+  assert.deepEqual(plain(rows.map((r: any) => r.text)), [...reasons, off]);
 });
 
 test('a warning about a switched-off AI names that AI', () => {
@@ -979,7 +1070,7 @@ test('a warning about a switched-off AI names that AI', () => {
   const off = rows.filter((r: any) => r.text.includes('Codex(GPT)가 꺼져 있음'));
   assert.ok(off.some((r: any) => r.nodeId === 'implement'), JSON.stringify(rows));
   assert.deepEqual(rows.filter((r: any) => !off.includes(r)), [
-    { level: 'warning', code: 'combo_not_allowed', nodeId: 'plan', where: rows.find((r: any) => r.nodeId === 'plan').where, text: '허용된 모델·effort 조합이 아닙니다(경고)' },
+    { level: 'warning', code: 'combo_not_allowed', nodeId: 'plan', where: rows.find((r: any) => r.nodeId === 'plan').where, text: '모델 목록을 아직 읽지 못해 not-allowed high를 확인할 수 없음' },
   ]);
   assert.match(warningNotice({ implement: warnings.implement }, input.nodes), /Codex\(GPT\)가 꺼져 있음/);
 });
@@ -2095,23 +2186,30 @@ function loadFlowPage(parent?: unknown) {
     let html = '';
     let children = new Map<number, El>();
     const tags = (selector: string): El[] => {
-      const parsed = selector.match(/^([\w-]+)?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/);
+      const parsed = selector.match(/^([\w-]+)?(?:\[([\w-]+)(?:="([^"]*)")?\])?(:not\(\[disabled\]\))?$/);
       if (!parsed) return [];
-      const [, tag, attr, value] = parsed;
-      return [...html.matchAll(/<([\w-]+)\b[^>]*>/g)].flatMap(([markup, name], i) => {
+      const [, tag, attr, value, enabledOnly] = parsed;
+      return [...html.matchAll(/<([\w-]+)\b[^>]*>/g)].flatMap((match, i) => {
+        const [markup, name] = match;
         if (tag && tag !== name) return [];
+        const disabled = /\sdisabled[\s>]/.test(markup);
+        if (enabledOnly && disabled) return [];
         if (attr) {
-          const match = markup.match(new RegExp('\\s' + attr + '="([^"]*)"'));
+          const match = markup.match(new RegExp('\\s' + attr + '(?:="([^"]*)")?(?=[\\s>])'));
           if (!match || (value !== undefined && value !== match[1])) return [];
         }
         if (!children.has(i)) {
           const child = makeEl(/\shidden[\s>]/.test(markup));
           child.tagName = name.toUpperCase();
-          child.disabled = /\sdisabled[\s>]/.test(markup);
+          child.disabled = disabled;
           for (const [, key, value] of markup.matchAll(/\sdata-([\w-]+)="([^"]*)"/g)) {
-            child.dataset[key.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value;
+            child.dataset[key.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value.replace(/&quot;/g, '"');
           }
           for (const key of ['type', 'value'] as const) child[key] = markup.match(new RegExp('\\s' + key + '="([^"]*)"'))?.[1] || '';
+          if ('roleField' in child.dataset) {
+            const after = match.index + markup.length;
+            child.innerHTML = html.slice(after, html.indexOf('</details></div>', after) + '</details>'.length);
+          }
           children.set(i, child);
         }
         return [children.get(i)!];
@@ -2240,6 +2338,64 @@ async function editFlowPage(page: Awaited<ReturnType<typeof openFlowPage>>) {
   assert.equal(page.window.flowHasUnsaved(), true);
   assert.equal(page.$('#editSave').disabled, false);
 }
+
+test('the rework choice writes and clears the reject line', async () => {
+  const { setRework, reworkTargets } = loadHelpers(FLOW_HTML);
+  const def = myFlow();
+  const review = def.nodes.find((n) => n.id === 'final-review');
+  assert.deepEqual(plain(reworkTargets(def, review)), [{ id: 'implement', label: 'Implement' }]);
+  const edges = setRework(def.edges, 'final-review', null);
+  assert.deepEqual(plain(setRework(edges, 'final-review', 'implement')), def.edges);
+  assert.ok(def.edges.some((e) => e.from === 'approve' && e.kind === 'reject'));
+
+  const page = await openFlowPage();
+  await editFlowPage(page);
+  const { $, pending } = page;
+  const select = (id: string) => $('#flowRows').querySelector('[data-step="' + id + '"]').fire('click');
+  const choices = () => $('#side').innerHTML.match(/<select id="editReworkTo">([^]*?)<\/select>/)?.[1];
+  select('final-review');
+  assert.match($('#side').innerHTML, /고칠 것이 있으면<select id="editReworkTo">/);
+  assert.match(choices()!, /<option value="implement" selected>Implement 단계로 되돌리기<\/option>/);
+  assert.doesNotMatch(choices()!, /value="plan"/);
+  select('approve');
+  assert.match(choices()!, /^<option value="">바로 앞 작성·구현 단계로 되돌리기<\/option>/);
+  $('#editReworkTo').value = '';
+  $('#editReworkTo').onchange();
+  $('#editSave').onclick();
+  const { body } = pending(DEFS + '/mine');
+  assert.deepEqual((body as { edges: typeof def.edges }).edges, def.edges.filter((e) => e.from !== 'approve' || e.kind !== 'reject'));
+});
+
+test('refreshing the conductor picker offers the new models without losing the edit', async () => {
+  const oldModels = { codex: { list: [{ name: 'Old model', options: [{ model: 'old', effort: 'high' }] }], readAt: NOW } };
+  const newModels = { codex: { list: [{ name: 'GPT-6.3-Astra', options: [{ model: 'gpt-6.3-astra', effort: 'high' }] }], readAt: NOW + MIN } };
+  const page = await openFlowPage({ meta: flowMeta({ models: oldModels }) });
+  await editFlowPage(page);
+  const { $, pending, push } = page;
+  const picker = () => $('#side').querySelector('[data-role-field]');
+  assert.match(picker().innerHTML, /Old model/);
+  const refresh = picker().querySelector('[data-model-refresh]');
+  refresh.fire('click');
+  assert.equal(refresh.disabled, true);
+  const request = pending('/api/flows/models/refresh');
+  assert.equal(request.method, 'POST');
+  assert.deepEqual(request.body, {});
+
+  push({ type: 'flow_config' });
+  await request.reply(200, { models: newModels });
+  await pending(META).reply(200, flowMeta({ models: oldModels }));
+  await pending(DEFS).reply(200, flowDefs());
+  assert.match(picker().innerHTML, /GPT-6\.3-Astra/);
+  assert.doesNotMatch(picker().innerHTML, /Old model/);
+  const add = picker().querySelector('[data-role-add]');
+  add.fire('click');
+  assert.match(picker().innerHTML, /Astra high<\/span>/);
+  assert.match(picker().innerHTML, /aria-pressed="true"[^>]*>high<\/button>/);
+  $('#editSave').onclick();
+  const { body } = pending(DEFS + '/mine');
+  assert.equal((body as EntryInput).name, '고친 이름');
+  assert.deepEqual((body as EntryInput).conductor?.roles, [{ ai: 'codex', model: 'gpt-6.3-astra', effort: 'high' }]);
+});
 
 test('a run update does not redraw rows while a step is dragged', async () => {
   const page = await openFlowPage();
