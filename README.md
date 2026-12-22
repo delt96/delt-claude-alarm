@@ -75,7 +75,7 @@ Click **âš™** in the header to open the settings screen; click it again, or **â†
 
 - **Codex (GPT)**: starts or stops the hub's Codex adapter, which puts Codex conversations on the dashboard (see [Codex Sessions](#codex-sessions)).
 - **Gemini (agy)**: adds claude-alarm to agy's settings or takes it out again (see [agy Sessions](#agy-sessions-antigravity-cli)). Restart open agy windows afterwards.
-- **Flow**: adds a **Flow** button to the header, for running multi-step work (design, plan, implement, review) with Claude, Codex and Gemini. It can't be turned off while a run is in progress. A run that waits for your input is kept and comes back when you turn Flow on again. While Flow is on, three more settings show:
+- **Flow**: adds a **Flow** button to the header, for running multi-step work (design, plan, implement, review) with Claude, Codex and Gemini. The button shows in a dashboard opened on the hub PC, not in one that another PC opens at the hub's own address. A dashboard opened through a tunnel or proxy running on the hub PC does show it. Flow can't be turned off while a run is in progress. A run that waits for your input is kept and comes back when you turn Flow on again. While Flow is on, three more settings show:
   - **Models in Flow**: whether flows may use GPT and Gemini. Claude is always available. A flow that uses a model you turned off does not start, and says why; the built-in flows use GPT.
   - **Repositories**: the git repositories flows can work in. Enter the full path of a folder and click **Add**. **Remove** only takes it off this list; a repository used by an unfinished run stays until that run ends.
   - **Allow implementation (full access)**: see below.
@@ -84,7 +84,7 @@ A line under each switch shows its state, for example that Codex was not found o
 
 **Full access is off by default.** With it on, the AI that implements a step runs commands without asking and can change files outside the worktree made for the run, so the dashboard asks you to confirm. While it is off, flows with an implementation step, including all three built-in ones, do not start. Turning it off applies from the next AI call; a call already running is not cut off. If `config.json` already had a `flow` section without `allowFullAccessImplement`, full access counts as on, and the switch shows it.
 
-**Features shows only in a dashboard opened on the hub PC itself**, at `http://localhost:7900` or `http://127.0.0.1:7900`. From another PC, or through a tunnel or proxy, the menu is hidden and the hub refuses the changes; Webhook and Telegram are still there. If `hub.host` is a specific address such as a Tailscale IP, the hub does not answer on `localhost`, so change these settings with the CLI and `config.json` instead and restart the hub.
+**Features shows only in a dashboard opened on the hub PC itself**, at `http://localhost:7900` or `http://127.0.0.1:7900`. From another PC, or through a tunnel or proxy, the menu is hidden and the hub refuses the changes; Webhook and Telegram are still there. If `hub.host` is a specific address such as a Tailscale IP, the hub does not answer on `localhost`, so Features can't be opened. Use `claude-alarm codex enable` / `disable` (then restart the hub) and `claude-alarm agy install` / `uninstall` instead. Flow is not available on such a hub; it needs `hub.host` to be `127.0.0.1` or `0.0.0.0`.
 
 If `config.json` can't be read (for example after a typo while editing it), the settings screen shows the reason and saves nothing to it until you fix the file.
 
