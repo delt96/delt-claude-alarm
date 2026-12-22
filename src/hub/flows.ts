@@ -167,7 +167,8 @@ export class FlowManager {
     this.models = new ModelBook({
       file: path.join(dir, 'models.json'),
       sources: options.models ?? (options.agent || options.aiInstalled ? undefined : defaultModelSources),
-      wanted: (ai) => this.policy.aiOn(ai) && (installed?.(ai) ?? true),
+      wanted: (ai) => this.policy.aiOn(ai),
+      installed: (ai) => installed?.(ai) ?? true,
       onChange: this.onChange,
     });
     this.policy = new FlowPolicy(config, { models: this.models });

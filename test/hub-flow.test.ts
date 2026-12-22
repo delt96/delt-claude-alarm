@@ -1071,12 +1071,33 @@ test('an AI turned off keeps its list out of meta, and one turned on is read', a
   assert.deepEqual(meta.models.gemini, { list: [], readAt: null });
 });
 
-test('an AI that is not installed is not read', async (t) => {
+test('manual refresh reports an enabled missing AI and keeps its last model list', async (t) => {
+  const fx = fixture(t);
   const { models, reads } = fakeModels();
-  await fixture(t).start(undefined, { models, aiInstalled: (ai) => ai !== 'codex' });
-  await whenRead('gemini');
-  assert.equal((await post(REFRESH)).status, 200);
-  assert.deepEqual(reads, { codex: 0, gemini: 2 });
+  const saved = { list: GEMINI_LIST, readAt: 1 };
+  fs.writeFileSync(path.join(fx.dir, 'models.json'), JSON.stringify({ version: 1, gemini: saved }));
+  let installed = false;
+  await fx.start({ ...fx.flow, disabledAis: ['codex'] }, { models, aiInstalled: () => installed });
+  const before = await readMeta();
+  assert.deepEqual(before.models.gemini, saved);
+  assert.deepEqual(reads, { codex: 0, gemini: 0 });
+
+  const response = await post(REFRESH);
+  assert.equal(response.status, 200);
+  const missing = { ...saved, error: '이 PC에 설치되어 있지 않음' };
+  const { models: refreshed } = await response.json();
+  assert.deepEqual(refreshed.gemini, missing);
+  assert.deepEqual(refreshed.codex, { list: [], readAt: null });
+  assert.deepEqual((await readMeta()).models.gemini, missing);
+  assert.deepEqual(reads, { codex: 0, gemini: 0 });
+
+  installed = true;
+  const retry = await post(REFRESH);
+  assert.equal(retry.status, 200);
+  const { models: recovered } = await retry.json();
+  assert.ok(recovered.gemini.readAt > saved.readAt);
+  assert.deepEqual(recovered.gemini, { list: GEMINI_LIST, readAt: recovered.gemini.readAt });
+  assert.deepEqual(reads, { codex: 0, gemini: 1 });
 });
 
 test('a finished read tells local dashboards to load again', async (t) => {

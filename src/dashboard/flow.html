@@ -9,7 +9,7 @@
     --bg: #0f1117; --surface: #1a1d27; --surface-2: #222634; --border: #2a2d3a; --text: #e1e4ed; --text-dim: #8b8fa3;
     --accent: #e0a86d; --green: #3dd68c; --yellow: #f59e0b; --red: #ef4444; --blue: #60a5fa;
     --green-text: #3dd68c; --yellow-text: #f5b942; --red-text: #f87171;
-    --step: #252a39; --step-review: #1d212d; --step-review-2: #222735;
+    --step: #252a39; --step-review: #1d212d; --step-review-2: #222735; --step-dim: #9a9eb2;
     --gate: #e6e3da; --gate-text: #16181f; --gate-dim: #4d4a42;
     --st-done: #1c3a2c; --st-running: #1b3350; --st-wait: #f5b942; --st-fail: #4a2025; --st-todo: #1b1e29;
     --st-info: #7db4fb;
@@ -18,7 +18,7 @@
     --bg: #f5f5f7; --surface: #ffffff; --surface-2: #f0f1f4; --border: #d1d5db; --text: #1f2937; --text-dim: #6b7280;
     --accent: #c48d52; --green: #22c55e; --yellow: #d97706; --red: #ef4444; --blue: #3b82f6;
     --green-text: #15803d; --yellow-text: #b45309; --red-text: #b91c1c;
-    --step: #dfe3ec; --step-review: #eceef3; --step-review-2: #e2e5ec;
+    --step: #dfe3ec; --step-review: #eceef3; --step-review-2: #e2e5ec; --step-dim: #5b6270;
     --gate: #2b2f3a; --gate-text: #f5f3ec; --gate-dim: #c9c5b8;
     --st-done: #cdebd9; --st-running: #cfe1fb; --st-wait: #f5b942; --st-fail: #f8d3d3; --st-todo: #eceef2;
     --st-info: #1d4ed8;
@@ -133,12 +133,12 @@
   .lane ol { display: flex; flex-wrap: wrap; gap: 2px; row-gap: 6px; list-style: none; }
   .lane ol > li { min-width: 0; max-width: 100%; }
   .lane li:has(> .step:not(.k-approve)) { min-width: min(128px, 100%); }
-  .step { display: block; width: 100%; height: 100%; max-width: 100%; padding: 9px 14px 10px; background: var(--step); border: 0; border-radius: 0; text-align: left; overflow-wrap: anywhere; }
+  .step { display: flex; flex-direction: column; justify-content: flex-start; width: 100%; height: 100%; max-width: 100%; padding: 9px 14px 10px; background: var(--step); border: 0; border-radius: 0; text-align: left; overflow-wrap: anywhere; }
   .lane li:first-child .step { border-start-start-radius: 4px; border-end-start-radius: 4px; }
   .lane li:last-child .step, .lane li:has(+ .step-add) .step { border-start-end-radius: 4px; border-end-end-radius: 4px; }
   .step .name { display: block; font-size: 14px; font-weight: 600; }
   .step .meta, .step .back, .step .stt, .step .step-detail, .step .step-issue { display: block; }
-  .step .kind, .step .back, .step .step-detail { color: var(--text-dim); }
+  .step .kind, .step .back, .step .step-detail { color: var(--step-dim); }
   .k-review { background: repeating-linear-gradient(135deg, var(--step-review) 0 6px, var(--step-review-2) 6px 12px); }
   .k-approve { background: var(--gate); color: var(--gate-text); min-width: 0; }
   .k-approve .kind, .k-approve .back { color: var(--gate-dim); }
@@ -147,10 +147,11 @@
   .step:focus-visible { outline: 2px solid var(--text); outline-offset: -4px; }
   .k-approve:focus-visible { outline-color: var(--gate-text); }
   .run .step { color: var(--text); }
-  .run .step .kind, .run .step .back { color: var(--text-dim); }
+  .run .step .kind, .run .step .back { color: var(--step-dim); }
   .run .done { background: var(--st-done); }
   .run .running { background: var(--st-running); }
   .run .fail { background: var(--st-fail); }
+  [data-theme="light"] .run .fail { --step-dim: #5a616f; }
   .run .todo, .run .skip { background: var(--st-todo); color: var(--text-dim); }
   .run .skip .name { text-decoration: line-through; }
   .run .wait { background: var(--st-wait); }
@@ -3093,7 +3094,7 @@
 
   function syncEdit() {
     const { edit, defs } = state;
-    if (!edit || !defs || state.editBusy || stepDrag || laneRename !== null || flowRename !== null) return;
+    if (!edit || !defs || state.editBusy || stepDrag || laneRename !== null || flowRename !== null || actionPress?.area === 'flowList') return;
     const active = document.activeElement;
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(active?.tagName) && $('#editSide').contains(active)) return;
     const plan = reopenPlan(edit, defs);
@@ -3144,6 +3145,11 @@
     openEdit(startEdit(edit, { origin: 'new', name, hash: state.defs.hash }));
   }
 
+  function warnChangedDelete(edit, source, hash) {
+    edit.deleteTarget = { name: source.name, hash };
+    state.defNotice = { text: '다른 곳에서 바뀌었습니다. 확인 뒤 다시 지우세요', ok: false };
+  }
+
   async function deleteFlow() {
     if (state.edit?.deleteTarget && !hasUnsavedEdit()) {
       flowRename = null;
@@ -3153,6 +3159,15 @@
     }
     const edit = state.edit;
     if (!edit || edit.origin !== 'own' || state.editBusy || state.flowOff) return;
+    if (!edit.deleteTarget && !hasUnsavedEdit() && edit.hash !== state.defs.hash) {
+      const source = sourceFor(state.defs, edit);
+      if (source) {
+        warnChangedDelete(edit, source, state.defs.hash);
+        syncEdit();
+        renderStart();
+        return;
+      }
+    }
     // A focused field can defer reopening a clean edit. Wait until it shows the content named in the retry.
     if (edit.deleteTarget && !hasUnsavedEdit() && edit.hash !== state.defs.hash) {
       state.defNotice = { text: '고치던 칸에 커서가 있어 바뀐 내용을 아직 보여 주지 못했습니다. 칸 밖을 누른 뒤 다시 지우세요', ok: false };
@@ -3178,8 +3193,7 @@
         const defs = await readLatestDefs();
         const fresh = defs && sourceFor(defs, edit);
         if (fresh && defs.hash !== hash) {
-          edit.deleteTarget = { name: fresh.name, hash: defs.hash };
-          state.defNotice = { text: '다른 곳에서 바뀌었습니다. 확인 뒤 다시 지우세요', ok: false };
+          warnChangedDelete(edit, fresh, defs.hash);
         } else if (fresh) {
           state.defNotice = { text: '지우지 못함: ' + err.message, ok: false };
         } else if (defs) {
@@ -3336,6 +3350,40 @@
     }
   }
 
+  let actionPress = null;
+  function endActionPress(press) {
+    actionPress = null;
+    if (press.area === 'flowList') syncEdit();
+    renderStart();
+  }
+
+  function releaseActionPress(e) {
+    const press = actionPress;
+    if (!press || (e.type !== 'blur' && (press.pointerId !== e.pointerId || press.key !== e.key))) return;
+    // Native activation can dispatch click after pointerup or keyup.
+    setTimeout(() => { if (actionPress === press) endActionPress(press); }, 0);
+  }
+
+  function wireAction(button, area, action) {
+    button.onpointerdown = (e) => {
+      if (e.button === 0) actionPress = { button, area, pointerId: e.pointerId };
+    };
+    button.onkeydown = (e) => {
+      if (e.isComposing || (e.key !== 'Enter' && e.key !== ' ')) return;
+      if (e.repeat) e.preventDefault();
+      else actionPress = { button, area, key: e.key };
+    };
+    button.onblur = (e) => {
+      if (actionPress?.button === button && actionPress.key) releaseActionPress(e);
+    };
+    button.onclick = () => {
+      const press = actionPress?.button === button ? actionPress : null;
+      if (press) actionPress = null;
+      action();
+      if (press) endActionPress(press);
+    };
+  }
+
   let noticeMarkup = '';
   function renderStart() {
     const meta = state.meta;
@@ -3372,14 +3420,16 @@
     if (state.view === 'runs' && state.editMsg) parts.push('<div class="' + (state.editMsg.ok ? 'dim' : 'err') + '">' + esc(state.editMsg.text) + '</div>');
     if (state.startError) parts.push('<div class="err">실행을 시작하지 못함: ' + esc(state.startError) + '</div>');
     const markup = parts.join('');
-    if (markup !== noticeMarkup) {
+    if (markup !== noticeMarkup && !actionPress) {
+      const focused = document.activeElement && ['#reloadMeta', '#openSettings'].find((id) => $(id) === document.activeElement);
       noticeMarkup = markup;
       notice.innerHTML = markup;
       notice.hidden = !markup;
       const reload = $('#reloadMeta');
-      if (reload) reload.onclick = () => loadMeta();
+      if (reload) wireAction(reload, 'notice', loadMeta);
       const openSettings = $('#openSettings');
-      if (openSettings) openSettings.onclick = () => window.parent.openFeatureSettings();
+      if (openSettings) wireAction(openSettings, 'notice', () => window.parent.openFeatureSettings());
+      if (focused) $(focused)?.focus({ preventScroll: true });
     }
     const editing = state.view === 'edit';
     $('#flowApp').dataset.view = state.view;
@@ -3414,7 +3464,7 @@
     $('#flowNew').disabled = locked || !state.defs;
     const box = $('#flowList');
     const renaming = flowRename !== null;
-    if (!renaming || !$('#editName')) {
+    if (actionPress?.area !== 'flowList' && (!renaming || !$('#editName'))) {
       const rows = flowListRows(state.defs, edit);
       const group = (preset, label) => {
         const list = rows.filter((row) => row.preset === preset);
@@ -3452,7 +3502,7 @@
     const copy = $('#flowCopy');
     if (copy) { copy.disabled = locked; copy.onclick = copyFlow; }
     const remove = $('#flowDelete');
-    if (remove) { remove.disabled = locked; remove.onclick = deleteFlow; }
+    if (remove) { remove.disabled = locked; wireAction(remove, 'flowList', deleteFlow); }
     const input = $('#editName');
     if (input) {
       input.setAttribute('aria-invalid', String(!!problem));
@@ -4574,6 +4624,9 @@
   // Asked when Flow goes off under the open tab: the answer decides whether the page is kept, so it must not prompt.
   window.flowHasUnsaved = hasUnsavedEdit;
   window.addEventListener('blur', () => finishStepDrag());
+  for (const event of ['pointerup', 'pointercancel', 'keyup', 'blur']) {
+    window.addEventListener(event, releaseActionPress);
+  }
   window.addEventListener('focus', () => { if (!state.flowOff) loadMeta(); });
   document.addEventListener('visibilitychange', () => {
     if (!state.flowOff && document.visibilityState === 'visible') loadMeta();

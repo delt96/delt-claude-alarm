@@ -2155,7 +2155,7 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
       },
       fire(type: string, props: Record<string, unknown> = {}) {
         const e = {
-          target: this, currentTarget: this, defaultPrevented: false,
+          type, target: this, currentTarget: this, defaultPrevented: false,
           preventDefault() { this.defaultPrevented = true; },
           ...props,
         };
@@ -2289,7 +2289,8 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
     socket().onopen();
   };
   const notice = () => ($('#notice').hidden ? '' : $('#notice').innerHTML);
-  return { $, window, document, storage, calls, requests, prompts, promptDefaults, confirms, promptAnswers, confirmAnswers, push, info, pending, reconnect, notice };
+  const runTimers = () => timers.splice(0).forEach((timer) => timer());
+  return { $, window, document, storage, calls, requests, prompts, promptDefaults, confirms, promptAnswers, confirmAnswers, push, info, pending, reconnect, notice, runTimers };
 }
 
 const tick = async () => { for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve)); };
@@ -2742,6 +2743,50 @@ test('a clean external refresh waits for the focused step input', async () => {
   page.window.fire('focus');
   await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [{ ...myFlow(), name: '다른 이름' }] });
   assert.match(page.$('#flowList').innerHTML, /다른 이름/);
+});
+
+test('delete refuses an outside change that was hidden by field focus when pressed', async () => {
+  const page = await openFlowPage();
+  const side = page.$('#editSide');
+  chooseStep(page, 'implement');
+  const label = side.querySelector('[data-field="label"]');
+  label.focus();
+  const flow = myFlow();
+  const external = { ...flow, name: '새 이름', nodes: flow.nodes.map((node) =>
+    node.id === 'implement' ? { ...node, label: '새 구현' } : node) };
+
+  page.window.fire('blur');
+  page.window.fire('focus');
+  await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [external] });
+  assert.notEqual(label.value, '새 구현');
+  const remove = page.$('#flowDelete');
+  remove.fire('pointerdown', { button: 0, pointerId: 1 });
+  remove.focus();
+  side.fire('focusout', { target: label, relatedTarget: remove });
+  page.runTimers();
+  assert.equal(page.$('#flowDelete'), remove, 'the pressed delete button must stay mounted');
+  page.window.fire('pointerup', { pointerId: 1 });
+  remove.fire('click');
+  page.runTimers();
+
+  assert.deepEqual(page.confirms, []);
+  assert.deepEqual(page.calls, []);
+  assert.match(page.notice(), /다른 곳에서 바뀌었습니다\. 확인 뒤 다시 지우세요/);
+  assert.equal(side.querySelector('[data-field="label"]').value, '새 구현');
+  page.confirmAnswers.push(true);
+  page.$('#flowDelete').fire('click');
+  assert.match(page.confirms[0], /새 이름[^]*다른 곳에서 바뀐 내용까지 지웁니다/);
+  assert.deepEqual(page.pending(DEFS + '/mine/delete').body, { baseHash: 'h2' });
+
+  const clean = await openFlowPage();
+  clean.window.fire('focus');
+  await readFlows(clean, { ...flowDefs(), hash: 'h2', defs: [external] });
+  assert.match(clean.$('#flowList').innerHTML, /새 이름/);
+  clean.confirmAnswers.push(true);
+  clean.$('#flowDelete').fire('click');
+  assert.match(clean.confirms[0], /흐름 "새 이름"을 지울까요/);
+  assert.doesNotMatch(clean.confirms[0], /다른 곳에서/);
+  assert.deepEqual(clean.pending(DEFS + '/mine/delete').body, { baseHash: 'h2' });
 });
 
 test('coming back to the window reads the flows again', async () => {
@@ -3465,28 +3510,38 @@ test('the settings button shows only where the dashboard may open Features', asy
   }
 });
 
-test('window focus keeps notice buttons in place until the notice changes', async () => {
-  let opened = 0;
-  const parent = { canOpenFeatureSettings: () => true, openFeatureSettings: () => { opened++; } };
-  const meta = flowMeta({ repos: [], empty: true });
-  const page = await openFlowPage({ meta, parent });
-  const { $, window } = page;
-  const settings = $('#openSettings');
-  const reload = $('#reloadMeta');
-  assert.ok(settings, 'the notice offers to open Settings');
-  assert.ok(reload, 'the notice offers to read Flow settings again');
-  window.fire('focus');
-  await readFlows(page, flowDefs(), meta);
-  assert.equal($('#openSettings'), settings);
-  assert.equal($('#reloadMeta'), reload);
-  settings.fire('click');
-  assert.equal(opened, 1);
-  reload.fire('click');
-  await readFlows(page);
-  assert.equal($('#openSettings'), null);
-  assert.equal($('#reloadMeta'), null);
-  assert.equal(page.notice(), '');
-});
+for (const id of ['#openSettings', '#reloadMeta']) {
+  for (const key of [null, ' ']) {
+    test(`window focus keeps ${id} working during a notice change with ${key === ' ' ? 'Space' : key ?? 'a pointer'}`, async () => {
+      let opened = 0;
+      const parent = { canOpenFeatureSettings: () => true, openFeatureSettings: () => { opened++; } };
+      const meta = flowMeta({ repos: [], empty: true });
+      const page = await openFlowPage({ meta, parent });
+      const { $, window, requests } = page;
+      const button = $(id);
+      button.focus();
+      if (key) button.fire('keydown', { key });
+      else button.fire('pointerdown', { button: 0, pointerId: 1 });
+      window.fire('focus');
+      const changed = { ...meta, problems: ['바뀐 설정 문제'] };
+      await readFlows(page, flowDefs(), changed);
+      assert.equal($(id), button, 'the focused or pressed button must stay mounted');
+      if (key) window.fire('keyup', { key });
+      else window.fire('pointerup', { pointerId: 1 });
+      const before = requests.length;
+      button.fire('click');
+      page.runTimers();
+      assert.match(page.notice(), /바뀐 설정 문제/);
+      assert.equal(opened, id === '#openSettings' ? 1 : 0);
+      assert.equal(requests.length - before, id === '#reloadMeta' ? 1 : 0);
+      if (id === '#openSettings') window.fire('focus');
+      await readFlows(page);
+      assert.equal($('#openSettings'), null);
+      assert.equal($('#reloadMeta'), null);
+      assert.equal(page.notice(), '');
+    });
+  }
+}
 
 test('the implement form offers the models of this PC', async () => {
   const page = await openFlowPage();

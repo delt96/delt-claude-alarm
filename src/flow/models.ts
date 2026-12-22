@@ -145,6 +145,7 @@ export class ModelBook {
     file: string;
     sources?: ModelSources;
     wanted: (ai: SwitchableAi) => boolean;
+    installed: (ai: SwitchableAi) => boolean;
     onChange: () => void;
     now?: () => number;
   }) {
@@ -184,6 +185,10 @@ export class ModelBook {
     const pending: Promise<void>[] = [];
     for (const ai of READABLE_AIS) {
       if (!this.opts.wanted(ai) || (staleOnly && !this.isStale(ai))) continue;
+      if (!this.opts.installed(ai)) {
+        if (!staleOnly) this.recordFailure(ai, '이 PC에 설치되어 있지 않음');
+        continue;
+      }
       this.reading[ai] ??= Promise.resolve().then(() => this.read(ai, sources[ai])).finally(() => {
         delete this.reading[ai];
       });
@@ -208,18 +213,19 @@ export class ModelBook {
       result = { error: err instanceof Error && err.message ? err.message : '모델 목록을 읽지 못함' };
     }
     if (this.stopped) return;
+    if ('error' in result) return this.recordFailure(ai, result.error);
     const previous = this.models[ai];
-    const now = this.now();
-    if ('error' in result) {
-      this.failedAt[ai] = now;
-      this.models[ai] = { ...previous, error: result.error };
-    } else {
-      delete this.failedAt[ai];
-      this.models[ai] = { list: result.list, readAt: now };
-      this.save();
-    }
-    const current = this.models[ai];
-    if (previous.error !== current.error || !isDeepStrictEqual(previous.list, current.list)) this.notifyChange();
+    delete this.failedAt[ai];
+    this.models[ai] = { list: result.list, readAt: this.now() };
+    this.save();
+    if (previous.error !== undefined || !isDeepStrictEqual(previous.list, result.list)) this.notifyChange();
+  }
+
+  private recordFailure(ai: SwitchableAi, error: string): void {
+    const previous = this.models[ai];
+    this.failedAt[ai] = this.now();
+    this.models[ai] = { ...previous, error };
+    if (previous.error !== error) this.notifyChange();
   }
 
   private notifyChange(): void {

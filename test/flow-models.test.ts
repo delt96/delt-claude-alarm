@@ -31,7 +31,7 @@ function modelsFile(t: TestContext): string {
 }
 
 function openBook(file: string, opts: Partial<ConstructorParameters<typeof ModelBook>[0]> = {}): ModelBook {
-  return new ModelBook({ file, sources, wanted: () => true, onChange: () => {}, ...opts });
+  return new ModelBook({ file, sources, wanted: () => true, installed: () => true, onChange: () => {}, ...opts });
 }
 
 function deferList() {
