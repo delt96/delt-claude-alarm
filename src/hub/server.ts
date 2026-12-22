@@ -22,7 +22,7 @@ import {
 } from '../shared/constants.js';
 import { controlEndpoint, queryOwner } from '../codex/instance-lock.js';
 import { codexInstalled } from '../codex/transport.js';
-import { containedRealPath, resolveVendorPath } from '../flow/paths.js';
+import { containedRealPath } from '../flow/paths.js';
 import { AgyConversations, agyHookEffect, readAgyHookReport, type AgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
@@ -74,16 +74,6 @@ type CodexCallOutcome = { status: number; body: unknown };
 const GEMINI_MIN_GAP_MS = 5 * 60_000;
 
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
-
-const FLOW_VENDOR_PREFIX = '/flow/vendor/';
-const FLOW_ASSET_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-  '.woff2': 'font/woff2',
-};
 
 const isFlowRoute = (p: string) => p === '/flow' || p.startsWith('/flow/') || p === '/api/flows' || p.startsWith('/api/flows/');
 const isSettingsRoute = (p: string) => p.startsWith('/api/settings/');
@@ -507,8 +497,8 @@ export class HubServer {
         void this.flowManager.handleHttp(req, res, url.pathname);
         return;
       }
-      if (req.method === 'GET' && (url.pathname === '/flow' || url.pathname.startsWith(FLOW_VENDOR_PREFIX))) {
-        this.serveFlowAsset(res, url);
+      if (req.method === 'GET' && url.pathname === '/flow') {
+        this.serveFlowPage(res);
         return;
       }
     }
@@ -528,22 +518,19 @@ export class HubServer {
     }
   }
 
-  private serveFlowAsset(res: http.ServerResponse, url: URL): void {
+  private serveFlowPage(res: http.ServerResponse): void {
     const dir = this.flowOptions.assetDir
       ?? dashboardDirs().find((d) => fs.existsSync(path.join(d, 'flow.html')));
-    const file = !dir ? null
-      : url.pathname === '/flow' ? containedRealPath(dir, 'flow.html', { mustExist: true })
-      : resolveVendorPath(path.join(dir, 'vendor'), url.pathname.slice(FLOW_VENDOR_PREFIX.length));
-    const type = file ? FLOW_ASSET_TYPES[path.extname(file).toLowerCase()] : undefined;
+    const file = dir ? containedRealPath(dir, 'flow.html', { mustExist: true }) : null;
     let body: Buffer | undefined;
-    if (file && type) {
+    if (file) {
       try { body = fs.readFileSync(file); } catch { body = undefined; }
     }
-    if (!body || !type) {
+    if (!body) {
       this.jsonResponse(res, 404, { error: 'Not found' });
       return;
     }
-    res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
     res.end(body);
   }
 

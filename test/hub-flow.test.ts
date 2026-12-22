@@ -779,7 +779,7 @@ test('flow assets and feature advertising require a hub token', async (t) => {
   });
   await hub.start();
   assert.equal((await get('/flow', {})).status, 401);
-  assert.equal((await get('/flow/vendor/drawflow/drawflow.min.js', {})).status, 401);
+  assert.equal((await get(META, {})).status, 401);
   const dash = await socket(t, {});
   const info = await until(() => dash.inbox.find((m) => m.type === 'hub_info'), Boolean);
   assert.equal(info.features.includes('flow'), false);

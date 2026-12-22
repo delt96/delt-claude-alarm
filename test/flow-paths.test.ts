@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { containedRealPath, resolveVendorPath } from '../src/flow/paths.js';
+import { containedRealPath } from '../src/flow/paths.js';
 
 let tmp: string;
 let root: string;
@@ -17,8 +17,6 @@ before(() => {
   fs.mkdirSync(path.join(root, 'sub'), { recursive: true });
   fs.mkdirSync(outside);
   fs.writeFileSync(path.join(root, 'sub', 'inside.js'), 'inside');
-  // On NTFS this is an alternate data stream of inside.js; realpath resolves it and extname reads .js.
-  fs.writeFileSync(path.join(root, 'sub', 'inside.js:alt.js'), 'stream');
   fs.writeFileSync(path.join(outside, 'secret.js'), 'secret');
   links.push(path.join(root, 'escape'), path.join(root, 'dangling'));
   fs.symlinkSync(outside, links[0], 'junction');
@@ -68,29 +66,4 @@ test('containedRealPath rejects a junction that points outside the root, even fo
 
 test('containedRealPath does not fall back to the parent for a link whose target is missing', () => {
   assert.equal(containedRealPath(root, 'dangling', { mustExist: false }), null);
-});
-
-test('resolveVendorPath returns the real path of a file inside the vendor folder', () => {
-  assert.equal(resolveVendorPath(root, 'sub/inside.js'), real(root, 'sub', 'inside.js'));
-  assert.equal(resolveVendorPath(root, 'sub/inside%2Ejs'), real(root, 'sub', 'inside.js'));
-});
-
-test('resolveVendorPath rejects traversal, backslashes, NUL, drive letters, absolute paths and bad encoding', () => {
-  for (const rest of [
-    '../outside/secret.js',
-    '%2e%2e/outside/secret.js',
-    '..%2Foutside%2Fsecret.js',
-    '..%5coutside%5csecret.js',
-    'sub/..%2Fsub%2Finside.js',
-    'sub%5cinside.js',
-    'sub/inside.js:alt.js',
-    'sub/inside.js%00',
-    encodeURIComponent(real(root, 'sub', 'inside.js').replace(/\\/g, '/')),
-    encodeURIComponent(real(root, 'sub', 'inside.js')),
-    'escape/secret.js',
-    '%E0%A4%A',
-    '',
-  ]) {
-    assert.equal(resolveVendorPath(root, rest), null, rest);
-  }
 });
