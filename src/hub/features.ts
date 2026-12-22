@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { defaultFlowConfig } from '../flow/settings.js';
+import { findAgy } from '../agy/command.js';
+import { codexInstalled } from '../codex/transport.js';
+import type { FlowPolicy, SwitchableAi } from '../flow/policy.js';
+import { addRepo, defaultFlowConfig, removeRepo, setAiEnabled } from '../flow/settings.js';
+import { repositoryKey, repositoryRoot } from '../flow/worktree.js';
 import { ConfigFileError, readConfigFile, updateConfig } from '../shared/config.js';
 import { CONFIG_DIR } from '../shared/constants.js';
+import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import type { FeatureState, FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
@@ -20,6 +25,9 @@ export interface FeatureHost {
 
 export interface FeatureOptions {
   docDir?: string;
+  /** Whether flows can call the AI. They always run plain `codex`, whatever `codex.command` says. */
+  aiInstalled?: (ai: SwitchableAi) => boolean;
+  repositoryRoot?: (dir: string) => Promise<string>;
 }
 
 export class SettingsError extends Error {
@@ -29,6 +37,7 @@ export class SettingsError extends Error {
 }
 
 const FEATURES = '/api/settings/features';
+const CLI_NAMES: Record<SwitchableAi, string> = { codex: 'Codex', gemini: 'agy' };
 
 // readFlowBody explains itself in Korean for the flow page; the settings screen is in English.
 export async function settingsBody(req: IncomingMessage, fields: readonly string[]): Promise<Record<string, unknown>> {
@@ -50,6 +59,36 @@ function savedFlow(config: Record<string, unknown>): Record<string, unknown> | u
   return config.flow;
 }
 
+// Explorer's "Copy as path" puts quotes around the path.
+function cleanPath(typed: string): string {
+  const text = typed.trim();
+  return (/^"(.*)"$/s.exec(text)?.[1] ?? text).trim();
+}
+
+function isFullPath(dir: string): boolean {
+  // path.isAbsolute also accepts \folder on Windows, which means whatever drive the hub was started on.
+  return process.platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(dir) : path.isAbsolute(dir);
+}
+
+function gitProblem(err: unknown, dir: string): SettingsError {
+  const { code, stderr, message } = err as { code?: unknown; stderr?: unknown; message: string };
+  if (code === 'ENOENT') return new SettingsError(409, 'Git was not found on this PC');
+  const detail = (typeof stderr === 'string' && stderr.trim()) || message;
+  if (/not a git repository/i.test(detail)) return new SettingsError(400, `Not a git repository: ${dir}`);
+  if (/must be run in a work tree/i.test(detail)) return new SettingsError(400, `This repository has no working tree: ${dir}`);
+  return new SettingsError(409, detail.split(/\r?\n/)[0]);
+}
+
+function savedPathOf(policy: FlowPolicy, key: string): string | undefined {
+  return policy.repoIds().map((id) => policy.repoPath(id)!).find((saved) => {
+    try {
+      return repositoryKey(saved) === key;
+    } catch {
+      return false;
+    }
+  });
+}
+
 function json(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -57,9 +96,13 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 
 export class FeatureSettings {
   private readonly docDir: string;
+  private readonly aiInstalled: (ai: SwitchableAi) => boolean;
+  private readonly repositoryRoot: (dir: string) => Promise<string>;
 
   constructor(private readonly host: FeatureHost, options: FeatureOptions = {}) {
     this.docDir = options.docDir ?? path.join(CONFIG_DIR, 'flow-docs');
+    this.aiInstalled = options.aiInstalled ?? ((ai) => (ai === 'codex' ? codexInstalled('codex') : findAgy() !== undefined));
+    this.repositoryRoot = options.repositoryRoot ?? repositoryRoot;
   }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
@@ -81,20 +124,40 @@ export class FeatureSettings {
     if (req.method === 'GET' && pathname === FEATURES) return this.state();
     if (req.method === 'POST') {
       this.requireRunning();
-      if (pathname === `${FEATURES}/flow`) {
+      if (await this.change(req, pathname)) return { ok: true };
+    }
+    throw new SettingsError(404, 'Not found');
+  }
+
+  private async change(req: IncomingMessage, pathname: string): Promise<boolean> {
+    switch (pathname) {
+      case `${FEATURES}/flow`: {
         const { enabled } = await settingsBody(req, ['enabled']);
         const on = flag(enabled, 'enabled');
         this.requireRunning();
         if (on) this.turnFlowOn();
         else await this.turnFlowOff();
-        return { ok: true };
+        return true;
       }
+      case `${FEATURES}/flow/ai`:
+        this.setAi(await this.flowBody(req, ['ai', 'enabled']));
+        return true;
+      case `${FEATURES}/flow/full-access`:
+        this.setFullAccess(await this.flowBody(req, ['enabled', 'confirmed']));
+        return true;
+      case `${FEATURES}/flow/repos`:
+        await this.addRepository(await this.flowBody(req, ['path']));
+        return true;
+      case `${FEATURES}/flow/repos/delete`:
+        this.removeRepository(await this.flowBody(req, ['id']));
+        return true;
+      default:
+        return false;
     }
-    throw new SettingsError(404, 'Not found');
   }
 
   private state(): FeatureState {
-    const state: FeatureState = { flow: { enabled: this.host.flow() !== undefined } };
+    const state: FeatureState = { flow: this.flowState() };
     try {
       readConfigFile();
     } catch (err) {
@@ -104,9 +167,90 @@ export class FeatureSettings {
     return state;
   }
 
+  private flowState(): FeatureState['flow'] {
+    const policy = this.host.flow()?.currentPolicy();
+    if (!policy) return { enabled: false };
+    const ai = (name: SwitchableAi) => ({ on: policy.combosFor(name).length > 0, installed: this.aiInstalled(name) });
+    return {
+      enabled: true,
+      ais: { codex: ai('codex'), gemini: ai('gemini') },
+      fullAccess: policy.allowFullAccess(),
+      repos: policy.repoIds().map((id) => ({ id, path: policy.repoPath(id)! })),
+    };
+  }
+
   // Call this again after every await that comes before a save.
   private requireRunning(): void {
     if (this.host.stopping()) throw new SettingsError(409, 'The hub is stopping');
+  }
+
+  private requireFlow(): FlowManager {
+    const manager = this.host.flow();
+    if (!manager) throw new SettingsError(409, 'Turn Flow on first');
+    return manager;
+  }
+
+  private flowBody(req: IncomingMessage, fields: readonly string[]): Promise<Record<string, unknown>> {
+    this.requireFlow();
+    return settingsBody(req, fields);
+  }
+
+  private changeFlow(mutate: (flow: Record<string, unknown>) => void): void {
+    this.requireRunning();
+    this.requireFlow();
+    updateConfig((config) => {
+      const saved = savedFlow(config);
+      // A block with only the changed key would count as full access allowed and keep the next turn-on from writing the defaults.
+      if (!saved) throw new SettingsError(409, 'flow is missing from config.json. Turn Flow off and on again to write it');
+      mutate(saved);
+    });
+    this.host.flowConfigChanged();
+    this.host.changed();
+  }
+
+  private setAi({ ai, enabled }: Record<string, unknown>): void {
+    if (ai !== 'codex' && ai !== 'gemini') throw new SettingsError(400, 'Invalid ai');
+    const on = flag(enabled, 'enabled');
+    if (on && !this.aiInstalled(ai)) throw new SettingsError(409, `${CLI_NAMES[ai]} is not installed on this PC`);
+    this.changeFlow((flow) => setAiEnabled(flow, ai, on));
+  }
+
+  private setFullAccess({ enabled, confirmed = false }: Record<string, unknown>): void {
+    const on = flag(enabled, 'enabled');
+    if (!flag(confirmed, 'confirmed') && on) throw new SettingsError(400, 'Confirm full access first');
+    this.changeFlow((flow) => { flow.allowFullAccessImplement = on; });
+  }
+
+  private async addRepository({ path: typed }: Record<string, unknown>): Promise<void> {
+    if (typeof typed !== 'string' || typed.includes('\0')) throw new SettingsError(400, 'Invalid path');
+    const dir = cleanPath(typed);
+    if (!isFullPath(dir)) throw new SettingsError(400, 'Enter a full path');
+    const folder = await fs.promises.stat(dir).catch(() => undefined);
+    if (!folder?.isDirectory()) throw new SettingsError(400, `Folder not found: ${dir}`);
+    let root: string;
+    let key: string;
+    try {
+      root = await this.repositoryRoot(dir);
+      key = repositoryKey(root);
+    } catch (err) {
+      throw gitProblem(err, dir);
+    }
+    // No await from here to the save: another request could add the same repository in between.
+    const saved = savedPathOf(this.requireFlow().currentPolicy(), key);
+    if (saved !== undefined) throw new SettingsError(409, `Already added: ${saved}`);
+    this.changeFlow((flow) => { addRepo(flow, root); });
+  }
+
+  private removeRepository({ id }: Record<string, unknown>): void {
+    if (!isSafeId(id)) throw new SettingsError(400, 'Invalid id');
+    const manager = this.requireFlow();
+    const root = manager.currentPolicy().repoPath(id);
+    if (root === null) throw new SettingsError(404, 'Repository not found');
+    const users = manager.repoUsers(id);
+    if (users.length > 0) throw new SettingsError(409, `Used by a run that is not finished: ${users.join(', ')}`);
+    this.changeFlow((flow) => {
+      if (!removeRepo(flow, id, root)) throw new SettingsError(404, 'Repository not found');
+    });
   }
 
   private turnFlowOn(): void {

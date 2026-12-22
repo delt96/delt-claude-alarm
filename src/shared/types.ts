@@ -1,6 +1,7 @@
 import type { ControlKind } from './control-protocol.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
 import type { DecisionInput } from '../flow/engine.js';
+import type { SwitchableAi } from '../flow/policy.js';
 import type { FlowRun } from '../flow/types.js';
 
 export type FlowRunSummary = Pick<FlowRun, 'id' | 'rev' | 'defName' | 'repoId' | 'status' | 'current' | 'createdAt' | 'updatedAt'>;
@@ -223,7 +224,13 @@ export interface FlowConfigInput {
 /** What `GET /api/settings/features` answers */
 export interface FeatureState {
   configProblem?: string;
-  flow: { enabled: boolean };
+  flow: { enabled: false } | {
+    enabled: true;
+    ais: Record<SwitchableAi, { on: boolean; installed: boolean }>;
+    fullAccess: boolean;
+    /** Only the ones the policy accepts */
+    repos: Array<{ id: string; path: string }>;
+  };
 }
 
 /** Hub status response */
