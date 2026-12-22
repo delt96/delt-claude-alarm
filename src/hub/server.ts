@@ -23,7 +23,8 @@ import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
 import { TelegramBot } from './telegram.js';
 import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-supervisor.js';
-import { loadConfig, saveConfig } from '../shared/config.js';
+import { ConfigFileError, loadConfig, readConfigFile, updateConfig } from '../shared/config.js';
+import { isRecord } from '../shared/usage-limits.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
 import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
@@ -399,16 +400,20 @@ export class HubServer {
     } else if (url.pathname === '/api/codex/threads/close' && req.method === 'POST') {
       this.handleCodexClose(req, res);
     } else if (url.pathname === '/api/webhooks' && req.method === 'GET') {
-      const config = loadConfig();
-      this.jsonResponse(res, 200, { webhooks: config.webhooks || [] });
+      this.withConfigFile(res, () => {
+        this.jsonResponse(res, 200, { webhooks: readConfigFile().webhooks || [] });
+      });
     } else if (url.pathname === '/api/webhooks' && req.method === 'POST') {
       this.handleWebhookSave(req, res);
     } else if (url.pathname === '/api/telegram' && req.method === 'GET') {
-      const cfg = loadConfig();
-      const tg = cfg.telegram ?? { botToken: '', chatId: '', enabled: false };
-      // Mask bot token for security
-      this.jsonResponse(res, 200, {
-        telegram: { ...tg, botToken: tg.botToken ? `${tg.botToken.slice(0, 8)}...` : '' },
+      this.withConfigFile(res, () => {
+        const saved = readConfigFile().telegram;
+        const tg = isRecord(saved) ? saved : { chatId: '', enabled: false };
+        const botToken = typeof tg.botToken === 'string' ? tg.botToken : '';
+        // Mask bot token for security
+        this.jsonResponse(res, 200, {
+          telegram: { ...tg, botToken: botToken ? `${botToken.slice(0, 8)}...` : '' },
+        });
       });
     } else if (url.pathname === '/api/telegram' && req.method === 'POST') {
       this.handleTelegramSave(req, res);
@@ -1269,16 +1274,25 @@ export class HubServer {
     }, 5 * 60 * 1000).unref();
   }
 
+  private withConfigFile(res: http.ServerResponse, respond: () => void): void {
+    try {
+      respond();
+    } catch (err) {
+      if (!(err instanceof ConfigFileError)) throw err;
+      this.jsonResponse(res, 409, { error: err.message });
+    }
+  }
+
   private async handleWebhookSave(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const body = await this.readBody(req);
     if (!body) { this.jsonResponse(res, 400, { error: 'Invalid JSON' }); return; }
     const { webhooks } = body as { webhooks?: WebhookConfig[] };
     if (!Array.isArray(webhooks)) { this.jsonResponse(res, 400, { error: 'webhooks must be an array' }); return; }
-    const config = loadConfig();
-    config.webhooks = webhooks;
-    saveConfig(config);
-    this.notifier.configure({ webhooks });
-    this.jsonResponse(res, 200, { ok: true });
+    this.withConfigFile(res, () => {
+      updateConfig((config) => { config.webhooks = webhooks; });
+      this.notifier.configure({ webhooks });
+      this.jsonResponse(res, 200, { ok: true });
+    });
   }
 
   private initTelegram(config: TelegramConfig): void {
@@ -1335,20 +1349,26 @@ export class HubServer {
   private async handleTelegramSave(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const body = await this.readBody(req);
     if (!body) { this.jsonResponse(res, 400, { error: 'Invalid JSON' }); return; }
-    const { telegram } = body as { telegram?: TelegramConfig };
-    if (!telegram) { this.jsonResponse(res, 400, { error: 'telegram config required' }); return; }
+    const { telegram } = body as { telegram?: unknown };
+    if (!isRecord(telegram) || typeof telegram.botToken !== 'string' || typeof telegram.chatId !== 'string' || typeof telegram.enabled !== 'boolean') {
+      this.jsonResponse(res, 400, { error: 'Invalid Telegram settings' });
+      return;
+    }
+    const requested = { ...telegram, botToken: telegram.botToken, chatId: telegram.chatId, enabled: telegram.enabled };
+    this.withConfigFile(res, () => this.saveTelegram(res, requested));
+  }
 
-    const config = loadConfig();
+  private saveTelegram(res: http.ServerResponse, telegram: TelegramConfig): void {
     // GET /api/telegram returns a masked token ("12345678..."), and the dashboard sends it back unchanged.
     if (telegram.botToken.includes('...')) {
-      if (!config.telegram?.botToken) {
+      const saved = readConfigFile().telegram;
+      if (!isRecord(saved) || typeof saved.botToken !== 'string' || !saved.botToken) {
         this.jsonResponse(res, 400, { error: 'Bot Token is masked. Please enter the full token.' });
         return;
       }
-      telegram.botToken = config.telegram.botToken;
+      telegram.botToken = saved.botToken;
     }
-    config.telegram = telegram;
-    saveConfig(config);
+    updateConfig((config) => { config.telegram = telegram; });
 
     // Stop existing bot if running
     if (this.telegramBot) {

@@ -6,7 +6,7 @@ import { text as readStreamText } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub, readSavedFlow } from './shared/config.js';
+import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub, readSavedFlow, ConfigFileError } from './shared/config.js';
 import type { AppConfig } from './shared/types.js';
 import { findCodex } from './codex/transport.js';
 import { runFromCli, type RunIo } from './codex/run.js';
@@ -579,7 +579,14 @@ function readCodexPid(): number | undefined {
 }
 
 function codexEnable(enabled: boolean) {
-  setCodexEnabled(enabled);
+  try {
+    setCodexEnabled(enabled);
+  } catch (err) {
+    if (!(err instanceof ConfigFileError)) throw err;
+    console.error(err.message);
+    process.exitCode = 1;
+    return;
+  }
   console.log(enabled
     ? 'Codex adapter enabled. Restart the hub to apply: claude-alarm hub stop, then claude-alarm hub start'
     : 'Codex adapter disabled. Restart the hub to apply.');

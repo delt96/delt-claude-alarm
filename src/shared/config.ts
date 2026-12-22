@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CONFIG_DIR, CONFIG_FILE, DEFAULT_HUB_HOST, DEFAULT_HUB_PORT } from './constants.js';
+import { writeJsonAtomic } from './json-file.js';
 import type { AppConfig, FlowConfigInput } from './types.js';
 import { isRecord } from './usage-limits.js';
 
@@ -119,11 +120,43 @@ export function saveConfig(config: AppConfig): void {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: 0o600 });
 }
 
-export function setCodexEnabled(enabled: boolean): AppConfig {
-  const config = loadConfig();
-  config.codex = { ...config.codex, enabled };
-  saveConfig(config);
+export class ConfigFileError extends Error {
+  override name = 'ConfigFileError';
+}
+
+// JSON.parse quotes the text around the mistake, and config.json holds tokens.
+function withoutQuotedSource(message: string): string {
+  return message.replace(/, (?:\.\.\.)?".*"(?:\.\.\.)? is not valid JSON$/s, ' in JSON');
+}
+
+/** config.json exactly as written: unlike loadConfig it adds no defaults and never writes. */
+export function readConfigFile(): Record<string, unknown> {
+  let config: unknown;
+  try {
+    config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw new ConfigFileError(`config.json can't be read: ${withoutQuotedSource((err as Error).message)}`);
+  }
+  if (!isRecord(config)) throw new ConfigFileError("config.json can't be read: it must contain an object");
   return config;
+}
+
+/** Synchronous from read to write, so no other change made by this process can fall in between. */
+export function updateConfig(mutate: (config: Record<string, unknown>) => void): void {
+  const config = readConfigFile();
+  mutate(config);
+  try {
+    writeJsonAtomic(CONFIG_FILE, config, 2, 0o600);
+  } catch (err) {
+    throw new ConfigFileError(`config.json can't be saved: ${(err as Error).message}`);
+  }
+}
+
+export function setCodexEnabled(enabled: boolean): void {
+  updateConfig((config) => {
+    config.codex = { ...(isRecord(config.codex) ? config.codex : {}), enabled };
+  });
 }
 
 export function shouldOfferCodex(config: AppConfig, installed: boolean): boolean {
