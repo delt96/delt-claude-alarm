@@ -290,6 +290,7 @@ export class FlowEngine extends EventEmitter {
   private readonly tickets = new Map<string, AskTicket>();
   private readonly again = new Set<string>();
   private readonly creating = new Set<string>();
+  private readonly calls = new Set<Promise<unknown>>();
   private stopped = false;
   private stopping: Promise<void> | null = null;
 
@@ -390,6 +391,11 @@ export class FlowEngine extends EventEmitter {
     });
     this.wake(runId);
     return started;
+  }
+
+  hasLiveWork(): boolean {
+    // A cut call leaves `active` and `sideCalls` before it has ended, so only `calls` still knows about it.
+    return [this.creating, this.busy, this.loops, this.conductorQueue, this.calls].some((work) => work.size > 0);
   }
 
   async chatSend(runId: string, nodeId: string, text: string): Promise<void> {
@@ -1983,9 +1989,11 @@ export class FlowEngine extends EventEmitter {
     const work = this.runAttempt(runId, nodeId, call, { attemptId, used, index, brief, cwd, docDir: docDir ?? paths.docDir!, threadRef: resumed ? ref : undefined },
       controller.signal, current, policy.allowFullAccess());
     registry.inflight.set(attemptId, work);
+    this.calls.add(work);
     try {
       return await work;
     } finally {
+      this.calls.delete(work);
       registry.inflight.delete(attemptId);
       registry.controllers.delete(attemptId);
       call.signal?.removeEventListener('abort', cut);
