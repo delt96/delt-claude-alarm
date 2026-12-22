@@ -1135,7 +1135,7 @@
       for (const d of run.decisions || []) {
         if (d.nodeId === node.id && d.reworkTo) counts.set(d.reworkTo, (counts.get(d.reworkTo) || 0) + 1);
       }
-      back = [...counts].map(([id, count]) => (nodeOf(def, id)?.label || id) + '으로 ' + count + '회 되돌림').join(' · ');
+      back = [...counts].map(([id, count]) => withDirection(nodeOf(def, id)?.label || id) + ' ' + count + '회 되돌림').join(' · ');
     } else if (!step) {
       back = reworkNote(def, node);
     }
@@ -1427,11 +1427,16 @@
     return next;
   }
 
+  // The hub picks the closest one of these when an approval names no step to go back to.
+  function hasWorkBefore(def, node) {
+    return reworkTargets(def, node).some(({ id }) => ['write', 'implement'].includes(nodeOf(def, id).kind));
+  }
+
   function reworkProblem(def, node) {
     if (node.kind !== 'review' && node.kind !== 'approve') return '';
     const current = withLineRework(node, def.edges);
     const id = current.review?.reworkTo || current.approve?.reworkTo;
-    if (!id) return node.kind === 'review' ? '되돌릴 단계를 고르세요' : '';
+    if (!id) return node.kind === 'review' || !hasWorkBefore(def, node) ? '되돌릴 단계를 고르세요' : '';
     const nodes = orderedNodes(def);
     if (nodes.findIndex((n) => n.id === id) > nodes.findIndex((n) => n.id === node.id)) {
       return '되돌릴 단계가 이 단계보다 뒤에 있습니다';
@@ -1440,12 +1445,19 @@
       : node.kind === 'review' ? '되돌릴 단계를 고르세요' : '';
   }
 
+  function withDirection(name) {
+    const syllable = name.charCodeAt(name.length - 1) - 0xac00;
+    const final = syllable >= 0 && syllable < 11172 ? syllable % 28 : -1;
+    // 0 is no final consonant and 8 is ㄹ.
+    return name + (final === 0 || final === 8 ? '로' : '으로');
+  }
+
   function reworkNote(def, node) {
     if (node.kind !== 'review' && node.kind !== 'approve') return '';
     const current = withLineRework(node, def.edges);
     const target = nodeOf(def, current.review?.reworkTo || current.approve?.reworkTo);
     if (!target) return '';
-    return target.label + '으로' + (node.kind === 'review' ? ', 최대 ' + (node.review?.maxRework ?? 2) + '회' : '');
+    return withDirection(target.label) + (node.kind === 'review' ? ', 최대 ' + (node.review?.maxRework ?? 2) + '회' : '');
   }
 
   // Key order is not stable after form edits, so compare with sorted keys.
@@ -2021,7 +2033,7 @@
       + '<fieldset>' + (tiers ? '<legend>등급별 구현 담당</legend>' + tiers.order.map((tier) =>
         '<span>' + esc(tier) + '</span>' + chips(Object.hasOwn(tiers.roles || {}, tier) ? tiers.roles[tier] : [], 'implement.tiers.roles.' + tier, true)).join('') : '')
       + '<span>' + (tiers ? '기본 담당 (목록 없는 등급)' : '기본 담당') + '</span>' + chips(rolesOfNode(node), 'roles', true)
-      + '<div class="why">칩은 끌어서 순서 바꿈. 고를 수 있는 모델은 허브 설정의 허용 조합 전체. Gemini 칩은 "구현 전체 권한"이 켜져 있을 때만 쓸 수 있음</div></fieldset>';
+      + '<div class="why">칩은 끌어서 순서 바꿈. 이 PC에서 쓸 수 있는 모델을 모두 고를 수 있음. Gemini 칩은 "구현 전체 권한"이 켜져 있을 때만 쓸 수 있음</div></fieldset>';
   }
 
   function fixRoundsHtml(review, chips) {
@@ -3052,13 +3064,13 @@
   }
 
   // --- definition editing ---
-  function confirmLeavingEdit() {
+  function confirmLeavingEdit(question = '저장하지 않은 흐름 편집이 있습니다. 버리고 나갈까요?') {
     const check = leaveCheck(state.edit, state.editBusy, laneRenameDirty());
     if (check === 'busy') {
       alert('흐름 정의를 저장하거나 다시 읽는 중입니다. 끝난 뒤 다시 시도하세요.');
       return false;
     }
-    return check !== 'confirm' || confirm('저장하지 않은 흐름 편집이 있습니다. 버리고 나갈까요?');
+    return check !== 'confirm' || confirm(question);
   }
 
   function editFrom(source, preset) {
@@ -3124,18 +3136,29 @@
 
   function copyFlow() {
     const edit = state.edit;
-    if (!edit || edit.origin === 'new' || state.flowOff || !confirmLeavingEdit()) return;
+    if (!edit || edit.origin === 'new' || state.flowOff
+      || !confirmLeavingEdit('저장하지 않은 변경은 사본으로 옮기고, 원래 흐름은 저장된 내용 그대로 둡니다. 복제할까요?')
+      || !applyOpenLaneRename()) return;
     const name = availableFlowName(edit.name + ' 사본', flowNames());
     state.defNotice = null;
     openEdit(startEdit(edit, { origin: 'new', name, hash: state.defs.hash }));
   }
 
   async function deleteFlow() {
-    if (state.edit?.deleteTarget) syncEdit();
+    if (state.edit?.deleteTarget && !hasUnsavedEdit()) {
+      flowRename = null;
+      laneRename = null;
+      syncEdit();
+      renderEditBar();
+    }
     const edit = state.edit;
     if (!edit || edit.origin !== 'own' || state.editBusy || state.flowOff) return;
     // A focused field can defer reopening a clean edit. Wait until it shows the content named in the retry.
-    if (edit.deleteTarget && !hasUnsavedEdit() && edit.hash !== edit.deleteTarget.hash) return;
+    if (edit.deleteTarget && !hasUnsavedEdit() && edit.hash !== state.defs.hash) {
+      state.defNotice = { text: '고치던 칸에 커서가 있어 바뀐 내용을 아직 보여 주지 못했습니다. 칸 밖을 누른 뒤 다시 지우세요', ok: false };
+      renderStart();
+      return;
+    }
     const { name, hash } = edit.deleteTarget || { name: edit.baseName, hash: edit.hash };
     const extra = edit.deleteTarget ? ' 다른 곳에서 바뀐 내용까지 지웁니다.' : '';
     if (!confirm('흐름 "' + name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.' + extra)) return;
@@ -3191,7 +3214,7 @@
         message = problem;
       }
     } else if (nameProblem(name, edit, state.defs)) return;
-    if (laneRename !== null && !finishLaneRename(true, false)) return;
+    if (!applyOpenLaneRename()) return;
     if (flowRename !== null && document.activeElement !== $('#editName')) flowRename = null;
     state.editBusy = true;
     state.editMsg = { text: '저장하는 중…', ok: true };
@@ -3655,7 +3678,7 @@
 
   function addEditNode(kind, afterId) {
     const edit = state.edit;
-    if (!edit || laneRename !== null) return;
+    if (!edit || !applyOpenLaneRename()) return;
     const node = newNode(kind, reservedNodes(edit), state.meta?.combos);
     updateSteps(insertStep(edit, node, afterId), node.id);
   }
@@ -3665,6 +3688,7 @@
     if (!edit || edit.nodes.length <= 1) return;
     const at = edit.nodes.findIndex((n) => n.id === id);
     if (at === -1) return;
+    if (!applyOpenLaneRename()) return;
     const next = edit.nodes[at + 1] || edit.nodes[at - 1];
     updateSteps(removeStep(edit, id), next.id);
   }
@@ -3699,8 +3723,13 @@
     return true;
   }
 
+  // Leaves out syncEdit, which could replace the edit that the caller is about to change.
+  function applyOpenLaneRename() {
+    return laneRename === null || finishLaneRename(true, false);
+  }
+
   function openLaneRename(index) {
-    if (!state.edit || laneRename !== null || stepDrag) return;
+    if (!state.edit || stepDrag || !applyOpenLaneRename()) return;
     laneRename = index;
     renderGraph(true, true);
     const input = $('#laneNameInput');
@@ -3760,18 +3789,24 @@
       el.onclick = () => { if (!editing || !stepDrag) selectStep(id, editing); };
       if (!editing) return;
       el.addEventListener('keydown', (e) => {
-        if (!state.edit || laneRename !== null || stepDrag) return;
+        if (!state.edit || stepDrag) return;
         const dir = e.altKey && e.key === 'ArrowLeft' ? -1 : e.altKey && e.key === 'ArrowRight' ? 1 : 0;
         if (dir) {
           e.preventDefault();
-          updateSteps(shiftStep(state.edit, id, dir), id);
+          if (applyOpenLaneRename()) updateSteps(shiftStep(state.edit, id, dir), id);
         } else if (e.key === 'Delete') {
           e.preventDefault();
           if (!e.repeat) removeEditNode(id);
         }
       });
       el.addEventListener('dragstart', (e) => {
-        if (!state.edit || laneRename !== null) { e.preventDefault(); return; }
+        if (!state.edit) { e.preventDefault(); return; }
+        if (laneRename !== null) {
+          // Applying the name replaces the dragged element, so only the next drag can go on.
+          e.preventDefault();
+          finishLaneRename(true);
+          return;
+        }
         stepDrag = { id, element: el, drop: null };
         el.classList.add('dragging');
         if (e.dataTransfer) {
@@ -4153,12 +4188,17 @@
       if (html === markup) return;
       const open = box.querySelector('details').open;
       const scroll = box.querySelector('.role-choices').scrollTop;
-      const focused = document.activeElement === refresh;
+      const active = document.activeElement;
+      const focused = box.contains(active);
       box.innerHTML = html;
       box.querySelector('details').open = open;
       box.querySelector('.role-choices').scrollTop = scroll;
       wireRoleChips(root, box, list, writes, update, render, html);
-      if (focused) box.querySelector('[data-model-refresh]').focus({ preventScroll: true });
+      if (!focused) return;
+      const same = [['roleAdd', '[data-role-add]'], ['roleRemove', '[data-role-remove]'], ['modelRefresh', '[data-model-refresh]']]
+        .filter(([key]) => key in active.dataset)
+        .flatMap(([key, selector]) => [...box.querySelectorAll(selector)].filter((el) => el.dataset[key] === active.dataset[key]))[0];
+      (same && !same.disabled ? same : box.querySelector('summary')).focus({ preventScroll: true });
     });
     refresh.onclick = async () => {
       if (state.flowOff || !state.meta || refreshingModels === flowEpoch) return;
@@ -4235,7 +4275,7 @@
     if (has('reworkTo')) {
       const target = node.review?.reworkTo || node.approve?.reworkTo || '';
       const targets = reworkTargets(edit, node).map(({ id, label }) => ({ value: id, text: (label || id) + ' 단계로 되돌리기' }));
-      const none = node.kind === 'review' ? '되돌릴 단계를 고르세요' : '바로 앞 작성·구현 단계로 되돌리기';
+      const none = node.kind === 'review' || !hasWorkBefore(edit, node) ? '되돌릴 단계를 고르세요' : '바로 앞 작성·구현 단계로 되돌리기';
       const problem = reworkProblem(edit, node);
       if (target && !targets.some((item) => item.value === target)) {
         targets.push({ value: target, text: (nodeOf(edit, target)?.label || target) + ' 단계로 되돌리기' });
@@ -4311,15 +4351,15 @@
     };
     for (const [selector, dir] of [['#stepBack', -1], ['#stepForward', 1]]) {
       $(selector).onclick = () => {
-        if (laneRename !== null || stepDrag) return;
-        updateSteps(shiftStep(edit, id, dir), id);
+        if (stepDrag || !applyOpenLaneRename()) return;
+        updateSteps(shiftStep(state.edit, id, dir), id);
         const button = $(selector);
         if (!button.disabled) button.focus();
       };
     }
     const split = $('#stepSplit');
-    if (split) split.onclick = () => { if (laneRename === null) updateSteps(splitLane(edit, id), id); };
-    $('#nodeDelete').onclick = () => { if (laneRename === null) removeEditNode(id); };
+    if (split) split.onclick = () => { if (applyOpenLaneRename()) updateSteps(splitLane(state.edit, id), id); };
+    $('#nodeDelete').onclick = () => removeEditNode(id);
     renderNodeIssues();
     wireRoles(side);
     wireImplementControls(side, side, id, commands);

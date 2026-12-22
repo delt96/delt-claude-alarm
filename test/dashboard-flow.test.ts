@@ -156,6 +156,27 @@ test('removing the target of a review asks for a new one', () => {
   assert.deepEqual(plain(removeStep(only, 'last')), { nodes: plain(only.nodes), edges: only.edges });
 });
 
+test('a person check with nothing to go back to asks for a step before the save', () => {
+  const { insertStep, moveStep, newNode, removeStep, reworkProblem, setRework } = loadHelpers(FLOW_HTML);
+  const ask = '되돌릴 단계를 고르세요';
+  const problemOf = (def: any) => reworkProblem(def, def.nodes.find((n: any) => n.kind === 'approve'));
+  const chatOnly = chain(['chat'], ['approve']);
+  chatOnly.nodes[1].kind = 'approve';
+  chatOnly.nodes[1].roles = [];
+  assert.equal(problemOf(chatOnly), ask);
+  const chosen = { ...chatOnly, edges: setRework(chatOnly.edges, 'approve', 'chat') };
+  assert.equal(problemOf(chosen), '');
+  const saved = prepareEntry(chosen);
+  assert.ok(saved.ok, JSON.stringify(saved));
+
+  for (const kind of ['write', 'implement']) {
+    const work = { ...chatOnly, ...insertStep(chatOnly, newNode(kind, chatOnly.nodes, {}), 'chat') };
+    assert.equal(problemOf(work), '');
+    assert.equal(problemOf(moveStep(work, 'approve', { before: kind })), ask);
+    assert.equal(problemOf(removeStep(work, kind)), ask);
+  }
+});
+
 test('shifting past the end of a row changes only the row', () => {
   const { lanesOf, shiftStep } = loadHelpers(FLOW_HTML);
   const def = chain(['a', '설계'], ['b', '설계'], ['c', '구현']);
@@ -228,6 +249,20 @@ test('step rows show state, tiers and rework', () => {
   assert.doesNotMatch(lanesHtml(view, run, {}), /class="back"/);
   assert.match(lanesHtml(view, { ...run, decisions: [{ nodeId: 'review', reworkTo: 'implement' }] }, {}),
     /구현으로 1회 되돌림/);
+});
+
+test('the particle after a step to go back to follows its last letter', () => {
+  const { stepHtml } = loadHelpers(FLOW_HTML);
+  for (const [label, text] of [['대화', '대화로'], ['구현', '구현으로'], ['할 일', '할 일로'], ['Write plan', 'Write plan으로'], ['작성 2', '작성 2으로']]) {
+    const def = chain(['chat'], ['approve']);
+    def.nodes[0].label = label;
+    def.nodes[1].kind = 'approve';
+    def.edges.push({ from: 'approve', to: 'chat', kind: 'reject' });
+    const back = (step: unknown, opts: unknown) => stepHtml(def, def.nodes[1], step, opts).match(/<span class="back">([^<]*)</)?.[1];
+    assert.equal(back(undefined, { edit: true }), text);
+    const run = { steps: {}, decisions: [{ nodeId: 'approve', reworkTo: 'chat' }] };
+    assert.equal(back({ status: 'running' }, { run }), text + ' 1회 되돌림');
+  }
 });
 
 const NOW = Date.UTC(2026, 11, 18, 3, 0, 0);
@@ -2192,6 +2227,7 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
       const tag = parent.innerHTML.match(new RegExp('<[^>]* id="' + id + '"[^>]*>'))![0];
       const el = makeEl(/\shidden[\s>]/.test(tag));
       el.disabled = /\sdisabled[\s>]/.test(tag);
+      el.value = tag.match(/\svalue="([^"]*)"/)?.[1] || '';
       drawn.set(id, { parent, writes: parent.writes, el });
     }
     return drawn.get(id)!.el;
@@ -2969,6 +3005,217 @@ test('steps move by keyboard and repeated Delete leaves the next step in place',
   assert.ok(step('final-review'));
 });
 
+function rowsFlow() {
+  const phases = ['설계', '설계', '구현', '구현', '마무리', '마무리'];
+  const def = myFlow();
+  return { ...def, nodes: def.nodes.map((n, i) => ({ ...n, phase: phases[i] })) };
+}
+
+function openRowName(page: FlowPage, index: number, value?: string) {
+  page.$('#editRows').querySelector('[data-lane-name="' + index + '"]').fire('click');
+  const input = page.$('#laneNameInput');
+  if (value !== undefined) {
+    input.value = value;
+    input.fire('input');
+  }
+  return input;
+}
+
+test('a step action applies the open row name first, or shows why it cannot', async () => {
+  const rest = [['approve', '구현'], ['implement', '구현'], ['final-review', '마무리'], ['report', '마무리']];
+  const rowsOf = (page: FlowPage) => page.$('#editRows');
+  const step = (page: FlowPage, id: string) => rowsOf(page).querySelector('[data-step="' + id + '"]');
+  const dataTransfer = { setData() {} };
+  const actions: Record<string, { run: (page: FlowPage) => void; after: (row: string) => string[][] }> = {
+    add: {
+      run: (page) => rowsOf(page).querySelector('[data-add-kind="report"]').fire('click'),
+      after: (row) => [['chat', row], ['plan', row], ['report-2', row], ...rest],
+    },
+    'delete in the panel': { run: (page) => page.$('#nodeDelete').fire('click'), after: (row) => [['chat', row], ...rest] },
+    'Delete key': { run: (page) => step(page, 'plan').fire('keydown', { key: 'Delete' }), after: (row) => [['chat', row], ...rest] },
+    'Alt+Right': {
+      run: (page) => step(page, 'plan').fire('keydown', { key: 'ArrowRight', altKey: true }),
+      after: (row) => [['chat', row], ['plan', '구현'], ...rest],
+    },
+    forward: { run: (page) => page.$('#stepForward').fire('click'), after: (row) => [['chat', row], ['plan', '구현'], ...rest] },
+    back: { run: (page) => page.$('#stepBack').fire('click'), after: (row) => [['plan', row], ['chat', row], ...rest] },
+    split: { run: (page) => page.$('#stepSplit').fire('click'), after: (row) => [['chat', row], ['plan', '큰 단계 1'], ...rest] },
+    'another row name': {
+      run: (page) => rowsOf(page).querySelector('[data-lane-name="1"]').fire('click'),
+      after: (row) => [['chat', row], ['plan', row], ...rest],
+    },
+    drag: {
+      run: (page) => {
+        assert.equal(step(page, 'plan').fire('dragstart', { dataTransfer }).defaultPrevented, true);
+        if (page.$('#laneNameInput')) return;
+        assert.equal(step(page, 'plan').fire('dragstart', { dataTransfer }).defaultPrevented, false);
+        rowsOf(page).querySelector('[data-lane-end="0"]').fire('drop');
+        rowsOf(page).querySelector('[data-step="plan"]').fire('dragstart', { dataTransfer });
+        rowsOf(page).querySelector('[data-lane-end="1"]').fire('drop');
+      },
+      after: (row) => [['chat', row], ['approve', '구현'], ['implement', '구현'], ['plan', '구현'], ...rest.slice(2)],
+    },
+  };
+  for (const [name, { run, after }] of Object.entries(actions)) {
+    for (const value of ['기획', undefined, '구현']) {
+      const page = await openFlowPage({ defs: { ...flowDefs(), defs: [rowsFlow()] } });
+      chooseStep(page, 'plan');
+      const input = openRowName(page, 0, value);
+      const before = rowsOf(page).writes;
+      run(page);
+      if (value === '구현') {
+        assert.equal(page.$('#laneNameInput'), input, name);
+        assert.equal(page.$('#laneNameError').textContent, '바로 옆 큰 단계와 이름이 같습니다', name);
+        assert.equal(page.document.activeElement, input, name);
+        assert.equal(rowsOf(page).writes, before, name);
+        page.$('#laneNameCancel').fire('click');
+        assert.equal(page.window.flowHasUnsaved(), false, name);
+        continue;
+      }
+      if (name === 'another row name') {
+        assert.equal(page.$('#laneNameInput').value, '구현');
+        assert.match(rowsOf(page).innerHTML, new RegExp('data-lane-name="0">' + (value ?? '설계') + '<'));
+      } else assert.equal(page.$('#laneNameInput'), null, name);
+      page.$('#editSave').fire('click');
+      const body = page.pending(DEFS + '/mine').body as { nodes: { id: string; phase: string }[] };
+      assert.deepEqual(body.nodes.map((n) => [n.id, n.phase]), after(value ?? '설계'), name);
+    }
+  }
+});
+
+test('copying a changed flow moves every change to the copy and says so', async () => {
+  const change = async () => {
+    const page = await openFlowPage({ defs: { ...flowDefs(), defs: [rowsFlow()] } });
+    await editFlowPage(page);
+    chooseStep(page, 'plan');
+    const label = page.$('#editSide').querySelector('[data-field="label"]');
+    label.value = '고친 단계';
+    label.fire('input');
+    return page;
+  };
+  const page = await change();
+  const input = openRowName(page, 0, '기획');
+  page.confirmAnswers.push(false, true, true);
+  page.$('#flowCopy').fire('click');
+  assert.match(page.confirms[0], /저장하지 않은 변경은 사본으로 옮기고, 원래 흐름은 저장된 내용 그대로/);
+  assert.doesNotMatch(page.confirms[0], /버리고/);
+  assert.equal(page.$('#laneNameInput'), input);
+  assert.equal(input.value, '기획');
+  assert.match(page.$('#flowList').innerHTML, /<b>고친 이름<\/b>/);
+
+  page.$('#flowCopy').fire('click');
+  assert.match(page.$('#flowList').innerHTML, /<b>고친 이름 사본<\/b>[^]*<b>내 흐름<\/b>/);
+  assert.match(page.$('#editRows').innerHTML, /data-lane-name="0">기획<[^]*고친 단계/);
+  page.$('#editCancel').fire('click');
+  chooseFlow(page, 'mine');
+  assert.equal(page.window.flowHasUnsaved(), false);
+  assert.match(page.$('#flowList').innerHTML, /<b>내 흐름<\/b>/);
+  assert.match(page.$('#editRows').innerHTML, /data-lane-name="0">설계<[^]*Write plan/);
+
+  const refusedPage = await change();
+  openRowName(refusedPage, 0, '구현');
+  refusedPage.confirmAnswers.push(true);
+  refusedPage.$('#flowCopy').fire('click');
+  assert.match(refusedPage.$('#laneNameError').textContent, /바로 옆 큰 단계와 이름이 같습니다/);
+  assert.doesNotMatch(refusedPage.$('#flowList').innerHTML, /사본/);
+});
+
+test('a second delete closes an untouched name field, or says what holds it back', async () => {
+  for (const open of ['flow name', 'row name', 'panel field']) {
+    const page = await openFlowPage({ defs: { ...flowDefs(), defs: [rowsFlow()] } });
+    if (open === 'flow name') page.$('#flowRename').fire('click');
+    else if (open === 'row name') openRowName(page, 0);
+    else page.$('#editSide').querySelector('[data-field="label"]').focus();
+    page.confirmAnswers.push(true, true);
+    page.$('#flowDelete').fire('click');
+    await page.pending(DEFS + '/mine/delete').reply(409, { error: 'conflict' });
+    await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [{ ...rowsFlow(), name: '새로 읽은 이름' }] });
+
+    page.$('#flowDelete').fire('click');
+    if (open === 'panel field') {
+      assert.equal(page.confirms.length, 1);
+      assert.match(page.notice(), /고치던 칸/);
+      page.document.activeElement = null;
+      page.$('#flowDelete').fire('click');
+    }
+    assert.equal(page.$('#editName'), null, open);
+    assert.equal(page.$('#laneNameInput'), null, open);
+    assert.match(page.confirms[1], /새로 읽은 이름[^]*다른 곳에서 바뀐 내용까지 지웁니다/, open);
+    assert.deepEqual(page.pending(DEFS + '/mine/delete').body, { baseHash: 'h2' }, open);
+  }
+});
+
+test('a model update keeps the focus on the same control of an open picker', async () => {
+  const models = (...efforts: string[]) => ({ codex: {
+    list: [{ name: 'GPT-6.3-Astra', options: efforts.map((effort) => ({ model: 'gpt-6.3-astra', effort })) }], readAt: NOW + efforts.length,
+  } });
+  const conductor = { roles: [{ ai: 'codex' as const, model: 'gpt-6.3-astra', effort: 'low' }] };
+  const defs = { ...flowDefs(), defs: [{ ...myFlow(), conductor }] };
+  const page = await openFlowPage({ defs, meta: flowMeta({ models: models('low', 'high') }) });
+  chooseStep(page, 'implement');
+  const update = async (next: unknown, nextDefs = defs) => {
+    page.push({ type: 'flow_config' });
+    await readFlows(page, nextDefs, flowMeta({ models: next }));
+  };
+  const conductorBox = () => page.$('#conductor').querySelector('[data-role-field]');
+  const high = (box: any) => box.querySelectorAll('[data-role-add]').find((b: any) => JSON.parse(b.dataset.roleAdd).effort === 'high');
+  const focus = (control: any) => { control.focus(); return control; };
+  const landed = (before: any, control: any, what: string) => {
+    assert.ok(control, what);
+    assert.notEqual(control, before, what);
+    assert.equal(page.document.activeElement, control, what);
+  };
+  conductorBox().querySelector('details').open = true;
+
+  let before = focus(high(conductorBox()));
+  await update(models('low', 'medium', 'high'));
+  landed(before, high(conductorBox()), 'effort button');
+  assert.equal(conductorBox().querySelector('details').open, true);
+
+  before = focus(conductorBox().querySelector('[data-role-remove]'));
+  await update(models('low', 'high'));
+  landed(before, conductorBox().querySelector('[data-role-remove]'), 'chip remove');
+
+  before = focus(conductorBox().querySelector('summary'));
+  await update(models('low', 'medium', 'high'));
+  landed(before, conductorBox().querySelector('summary'), 'summary');
+
+  before = focus(high(conductorBox()));
+  await update(models('low', 'medium'));
+  landed(before, conductorBox().querySelector('summary'), 'a model that is gone');
+
+  await update(models('low', 'high'));
+  const sideBox = () => page.$('#editSide').querySelector('[data-role-field]');
+  before = focus(high(sideBox()));
+  await update(models('low', 'high'), { ...defs, allowFullAccess: false });
+  assert.equal(high(sideBox()).disabled, true);
+  landed(before, sideBox().querySelector('summary'), 'a disabled button');
+});
+
+test('the panel asks for a step when a person check loses the only one before it', async () => {
+  const def = myFlow();
+  const page = await openFlowPage({ defs: { ...flowDefs(), defs: [{
+    ...def, nodes: def.nodes.filter((n) => ['chat', 'plan', 'approve'].includes(n.id)).map(({ write: _write, ...n }) => n),
+    edges: [{ from: 'chat', to: 'plan', kind: 'next' as const }, { from: 'plan', to: 'approve', kind: 'next' as const }],
+  }] } });
+  const { $ } = page;
+  const empty = () => $('#editSide').innerHTML.match(/<select id="editReworkTo"><option value=""[^>]*>([^<]*)</)?.[1];
+  chooseStep(page, 'approve');
+  assert.equal(empty(), '바로 앞 작성·구현 단계로 되돌리기');
+  assert.doesNotMatch($('#editRows').innerHTML, /step-issue/);
+  $('#editRows').querySelector('[data-step="plan"]').fire('keydown', { key: 'Delete' });
+  chooseStep(page, 'approve');
+  assert.equal(empty(), '되돌릴 단계를 고르세요');
+  assert.match($('#editSide').innerHTML, /<div class="err">되돌릴 단계를 고르세요</);
+  assert.match($('#editRows').innerHTML, /step-issue">오류 · 되돌릴 단계를 고르세요</);
+  $('#editReworkTo').value = 'chat';
+  $('#editReworkTo').onchange();
+  assert.doesNotMatch($('#editRows').innerHTML, /step-issue/);
+  $('#editSave').fire('click');
+  const saved = prepareEntry({ ...page.pending(DEFS + '/mine').body as EntryInput, id: 'mine' });
+  assert.ok(saved.ok, JSON.stringify(saved));
+});
+
 test('flowOffChange reports only a change', () => {
   const { flowOffChange } = loadHelpers(FLOW_HTML);
   assert.equal(flowOffChange(false, ['codex', 'flow']), null);
@@ -3239,6 +3486,14 @@ test('window focus keeps notice buttons in place until the notice changes', asyn
   assert.equal($('#openSettings'), null);
   assert.equal($('#reloadMeta'), null);
   assert.equal(page.notice(), '');
+});
+
+test('the implement form offers the models of this PC', async () => {
+  const page = await openFlowPage();
+  chooseStep(page, 'implement');
+  const html = page.$('#editSide').innerHTML;
+  assert.doesNotMatch(html, /허용 조합 전체/);
+  assert.match(html, /칩은 끌어서 순서 바꿈\. 이 PC에서 쓸 수 있는 모델을 모두 고를 수 있음\. Gemini 칩은/);
 });
 
 test('the implement form says where full access is set', () => {
