@@ -3,7 +3,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { AiModels } from '../src/flow/models.js';
 import { aiOffReason, FlowPolicy } from '../src/flow/policy.js';
+import type { Ai } from '../src/flow/types.js';
+
+function modelList(lists: Partial<Record<Ai, Array<[model: string, effort: string]>>>) {
+  const view = (ai: Ai): AiModels => {
+    const options = lists[ai]?.map(([model, effort]) => ({ model, effort }));
+    return options ? { list: [{ name: ai, options }], readAt: 1 } : { list: [], readAt: null };
+  };
+  const has = (ai: Ai, model: string, effort: string) =>
+    view(ai).list.some(({ options }) => options.some((option) => option.model === model && option.effort === effort));
+  return { has, view };
+}
 
 test('allows exact combinations and uses the first valid combination for each AI', () => {
   const high = { model: 'gpt-5.4', effort: 'high' };
@@ -110,6 +122,38 @@ test('a disabled AI has no combos but stays in the file settings', () => {
   assert.deepEqual(new FlowPolicy({ combos }).disabledAis(), []);
   assert.equal(aiOffReason('codex'), 'Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)');
   assert.equal(aiOffReason('gemini'), 'Gemini가 꺼져 있음(설정 화면의 Models in Flow에서 켬)');
+});
+
+test('a listed model is allowed only while its AI is on', () => {
+  const combos = [{ ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' }];
+  const models = modelList({ codex: [['gpt-6.3-astra', 'high']] });
+  const on = new FlowPolicy({ combos }, { models });
+  assert.equal(on.aiOn('codex'), true);
+  assert.equal(on.comboAllowed('codex', 'gpt-6.3-astra', 'high'), true);
+  assert.equal(on.comboProblem('codex', 'gpt-6.3-astra', 'high'), null);
+  assert.equal(on.comboAllowed('codex', 'gpt-6.2-sol', 'high'), true, 'a combination outside the list stays allowed');
+  assert.equal(on.comboAllowed('codex', 'gpt-6.3-astra', 'low'), false);
+  assert.deepEqual(on.combosFor('codex'), [{ model: 'gpt-6.2-sol', effort: 'high' }]);
+  assert.deepEqual(on.defaultsFor('codex'), { model: 'gpt-6.2-sol', effort: 'high' });
+
+  for (const off of [new FlowPolicy({ combos, disabledAis: ['codex'] }, { models }), new FlowPolicy({ combos: [] }, { models })]) {
+    assert.equal(off.aiOn('codex'), false);
+    assert.equal(off.comboAllowed('codex', 'gpt-6.3-astra', 'high'), false);
+    assert.equal(off.comboProblem('codex', 'gpt-6.3-astra', 'high'), aiOffReason('codex'));
+  }
+});
+
+test('the reason tells an unread list from a missing model', () => {
+  const combos = [
+    { ai: 'claude', model: 'opus', effort: 'high' },
+    { ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
+    { ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high' },
+  ];
+  const policy = new FlowPolicy({ combos }, { models: modelList({ codex: [['gpt-6.3-astra', 'high']] }) });
+  assert.equal(policy.comboProblem('codex', 'gpt-6.1-astra', 'high'), '이 PC의 모델 목록에 없는 모델: gpt-6.1-astra high');
+  assert.equal(policy.comboProblem('gemini', 'gemini-4-neon-low', 'low'), '모델 목록을 아직 읽지 못해 gemini-4-neon-low low를 확인할 수 없음');
+  assert.equal(new FlowPolicy({ combos }).comboProblem('codex', 'gpt-6.1-astra', 'high'), '모델 목록을 아직 읽지 못해 gpt-6.1-astra high를 확인할 수 없음');
+  assert.equal(new FlowPolicy({ combos: combos.slice(1) }).comboProblem('claude', 'opus', 'high'), 'Claude 조합이 없음(config.json의 flow.combos)');
 });
 
 test('bad disabledAis entries are reported and ignored', () => {

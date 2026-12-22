@@ -17,7 +17,7 @@ const CODEX_M = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
 const GEMINI_M = { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' } as const;
 const BUSY = { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 };
 const REJECT = { structured: { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '이 부분을 고쳐라', file: null }] } };
-const REFUSAL = '노드 "loop": 반복의 확인 명령 check를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)';
+const REFUSAL = '단계 "loop": 반복의 확인 명령 check를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)';
 
 // Passes once the round's implementation left done.txt in the worktree; the marker shows whether it ran at all.
 const CHECK = {

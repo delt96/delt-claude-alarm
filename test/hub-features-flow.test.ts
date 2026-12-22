@@ -440,7 +440,7 @@ test('an AI that is off keeps that reason alone, and a run already going is not 
 });
 
 test('without a given check the hub looks for the real CLIs, but not when the agent is a fake', async (t) => {
-  for (const [flow, reasons] of [[{ agent: undefined }, [`노드 "chat" roles(gemini): ${GEMINI_MISSING}`]], [{}, []]] as const) {
+  for (const [flow, reasons] of [[{ agent: undefined }, [`단계 "chat" roles(gemini): ${GEMINI_MISSING}`]], [{}, []]] as const) {
     const fx = featureHub(t, PORT);
     const defId = geminiChat(fx);
     // test/isolate-home.ts names an agy that does not exist.

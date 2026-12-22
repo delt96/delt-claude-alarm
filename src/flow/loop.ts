@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText } from './agents.js';
+import { stepName } from './definition.js';
 import type { AllowedCommand } from './policy.js';
 import { nodeRoles } from './roles.js';
 import {
@@ -9,7 +10,7 @@ import {
   type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
-import type { Attempt, LoopRound, LoopState, StepState } from './types.js';
+import type { Attempt, LoopRound, LoopState, StepNode, StepState } from './types.js';
 
 export type Judgment = { achieved: boolean; remaining: string[] };
 
@@ -76,9 +77,9 @@ export function parseJudge(value: unknown): Judgment | null {
   return remaining.every((r): r is string => typeof r === 'string') ? { achieved: value.achieved, remaining } : null;
 }
 
-export function loopCommandProblem(nodeId: string, commandId: string, allowed: AllowedCommand | null): string | null {
+export function loopCommandProblem(node: StepNode, commandId: string, allowed: AllowedCommand | null): string | null {
   if (allowed && allowed.cwd === 'worktree' && !allowed.needsApprove) return null;
-  return `노드 "${nodeId}": 반복의 확인 명령 ${commandId}를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)`;
+  return `단계 "${stepName(node)}": 반복의 확인 명령 ${commandId}를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)`;
 }
 
 // The list position the next model starts at: after the model that actually ran the last round, not the head of the list it was given.
@@ -186,7 +187,7 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
   if (commandId !== undefined && roundIn(step(), no).check === undefined) {
     // Read again right before the launch: the config may have dropped or changed the command since the step started.
     const allowed = ctx.command(commandId);
-    const problem = loopCommandProblem(node.id, commandId, allowed);
+    const problem = loopCommandProblem(node, commandId, allowed);
     if (problem || !allowed) return { type: 'pause', pause: { kind: 'failure', permission: true, error: problem! } };
     const run = ctx.run();
     const result = await ctx.runCommand(allowed, { runId: ctx.runId, branch: run.branch ?? '', baseCommit: ctx.baseCommit });

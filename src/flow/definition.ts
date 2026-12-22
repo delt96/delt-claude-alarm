@@ -13,13 +13,22 @@ export type DefErrorCode =
   | 'review_without_implement' | 'plan_without_implement' | 'combo_not_allowed' | 'missing_field'
   | 'bad_value' | 'skip_not_allowed';
 
-export type DefinitionError = { code: DefErrorCode; nodeId?: string; message: string };
+export type DefinitionError = {
+  code: DefErrorCode;
+  nodeId?: string;
+  message: string;
+  combo?: { ai: Ai; model: string; effort: string; reason: string };
+};
 type ValidationOptions = {
   mode: 'template' | 'runnable';
   comboAllowed?: (ai: Ai, model: string, effort: string) => boolean;
 };
 type AddError = (code: DefErrorCode, message: string, nodeId?: string) => void;
 type NextLinks = Map<string, { incoming: number; outgoing: string[] }>;
+
+export function stepName({ id, label }: Pick<StepNode, 'id' | 'label'>): string {
+  return label && !isBlank(label) ? label : id;
+}
 
 function indexNextLinks(def: FlowDefinition): NextLinks {
   const links: NextLinks = new Map(def.nodes.map(({ id }) => [id, { incoming: 0, outgoing: [] }]));
