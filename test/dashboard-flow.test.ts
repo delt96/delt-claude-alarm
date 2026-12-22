@@ -644,6 +644,20 @@ test('the picker lists every model of the AIs that are on, then the extra combin
   assert.match(html, /aria-pressed="true"[^>]*>high<\/button>/);
   assert.match(html, /GPT-6\.3-Astra[^]*>ultra<\/button>[^]*my-model/);
   assert.doesNotMatch(html, /Gemini|Neon/);
+
+  const neonLow = { model: 'gemini-4-neon-low', effort: 'low' };
+  const gemini = {
+    ...meta, disabledAis: [],
+    models: { ...meta.models, gemini: { list: [], readAt: NOW } },
+    combos: { ...meta.combos, gemini: [neon, neonLow, neonLow] },
+  };
+  assert.deepEqual(plain(modelRows(gemini, {}).filter(({ ai }: { ai: string }) => ai === 'gemini')), [
+    { ai: 'gemini', name: neon.model, options: [choice(neon)] },
+    { ai: 'gemini', name: neonLow.model, options: [choice(neonLow)] },
+  ]);
+  assert.deepEqual(plain(modelRows({ ...gemini, models: meta.models }, {}).filter(({ ai }: { ai: string }) => ai === 'gemini')), [
+    { ai: 'gemini', name: 'Neon', options: [choice(neon), choice(neonLow)] },
+  ]);
 });
 
 test('an older model with the same short name shows its version', () => {
@@ -676,8 +690,18 @@ test('a failed list still offers the last one and says why', () => {
   ] } } };
   const html = roleChipsHtml([], 'roles', meta);
   assert.match(html, /Gemini[^]*Neon[^]*data-role-add="[^"]+"[^>]*>high<\/button>/);
-  assert.match(html, /title="Command failed: C:\/Users\/test\/agy\.exe models\n&lt;stderr&gt;">목록을 읽지 못해 마지막 목록을 보여 줍니다: <span>모델 읽기 명령 실패<\//);
+  assert.match(html, /title="Command failed: C:\/Users\/test\/agy\.exe models\n&lt;stderr&gt;">목록을 읽지 못해 마지막 목록을 보여 줍니다: Command failed: C:\/Users\/test\/agy\.exe models<\/div>/);
   assert.match(html, /목록 다시 읽기[^]*읽은 시각/);
+  const busy = { models: { gemini: { ...meta.models.gemini, error: 'EBUSY: resource busy <reader>' } } };
+  assert.match(roleChipsHtml([], 'roles', busy), /목록을 읽지 못해 마지막 목록을 보여 줍니다: EBUSY: resource busy &lt;reader&gt;<\/div>/);
+});
+
+test('a failed first read says why while no previous model list exists', () => {
+  const { roleChipsHtml } = loadHelpers(FLOW_HTML);
+  const opts = { models: { gemini: { readAt: null, list: [], error: '모델 파일이 잠겼습니다' } } };
+  const html = roleChipsHtml([], 'roles', opts);
+  assert.match(html, /Gemini[^]*목록을 읽지 못했습니다: 모델 파일이 잠겼습니다<\/div>/);
+  assert.doesNotMatch(html, /마지막 목록을 보여 줍니다|data-role-add=/);
 });
 
 test('a model that left the list is marked, an unread list marks nothing', () => {
@@ -2186,12 +2210,13 @@ function loadFlowPage(parent?: unknown) {
     let html = '';
     let children = new Map<number, El>();
     const tags = (selector: string): El[] => {
-      const parsed = selector.match(/^([\w-]+)?(?:\[([\w-]+)(?:="([^"]*)")?\])?(:not\(\[disabled\]\))?$/);
+      const parsed = selector.match(/^([\w-]+)?(?:\.([\w-]+)|\[([\w-]+)(?:="([^"]*)")?\])?(:not\(\[disabled\]\))?$/);
       if (!parsed) return [];
-      const [, tag, attr, value, enabledOnly] = parsed;
+      const [, tag, cls, attr, value, enabledOnly] = parsed;
       return [...html.matchAll(/<([\w-]+)\b[^>]*>/g)].flatMap((match, i) => {
         const [markup, name] = match;
         if (tag && tag !== name) return [];
+        if (cls && !markup.match(/\sclass="([^"]*)"/)?.[1].split(' ').includes(cls)) return [];
         const disabled = /\sdisabled[\s>]/.test(markup);
         if (enabledOnly && disabled) return [];
         if (attr) {
@@ -2219,6 +2244,7 @@ function loadFlowPage(parent?: unknown) {
       ...eventTarget(), writes: 0, get innerHTML() { return html; },
       set innerHTML(value: string) { html = value; this.writes++; children = new Map(); },
       textContent: '', value: '', title: '', tagName: '', type: '', hidden, disabled: false, dataset: {} as Record<string, string>,
+      open: false,
       childElementCount: 0, scrollHeight: 0, scrollTop: 0, clientHeight: 0, onclick: undefined as any, oninput: undefined as any,
       classList: { toggle() {}, add() {}, remove() {} }, focus() { document.activeElement = el; }, select() {}, setAttribute() {},
       querySelectorAll: tags, querySelector: (sel: string) => tags(sel)[0] ?? null,
@@ -2295,7 +2321,7 @@ function loadFlowPage(parent?: unknown) {
     socket().onopen();
   };
   const notice = () => ($('#notice').hidden ? '' : $('#notice').innerHTML);
-  return { $, window, calls, requests, prompts, confirms, promptAnswers, confirmAnswers, push, info, pending, reconnect, notice };
+  return { $, window, document, calls, requests, prompts, confirms, promptAnswers, confirmAnswers, push, info, pending, reconnect, notice };
 }
 
 const tick = async () => { for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve)); };
@@ -2371,20 +2397,29 @@ test('refreshing the conductor picker offers the new models without losing the e
   const newModels = { codex: { list: [{ name: 'GPT-6.3-Astra', options: [{ model: 'gpt-6.3-astra', effort: 'high' }] }], readAt: NOW + MIN } };
   const page = await openFlowPage({ meta: flowMeta({ models: oldModels }) });
   await editFlowPage(page);
-  const { $, pending, push } = page;
+  const { $, document, pending, push } = page;
   const picker = () => $('#side').querySelector('[data-role-field]');
   assert.match(picker().innerHTML, /Old model/);
   const refresh = picker().querySelector('[data-model-refresh]');
+  refresh.focus();
   refresh.fire('click');
-  assert.equal(refresh.disabled, true);
   const request = pending('/api/flows/models/refresh');
   assert.equal(request.method, 'POST');
   assert.deepEqual(request.body, {});
 
+  const name = $('#editName');
+  name.focus();
+  name.value = '새 이름';
+  name.fire('input');
+  const writes = $('#side').writes;
   push({ type: 'flow_config' });
   await request.reply(200, { models: newModels });
   await pending(META).reply(200, flowMeta({ models: oldModels }));
   await pending(DEFS).reply(200, flowDefs());
+  assert.equal($('#side').writes, writes);
+  assert.equal($('#editName'), name);
+  assert.equal(document.activeElement, name);
+  assert.equal(name.value, '새 이름');
   assert.match(picker().innerHTML, /GPT-6\.3-Astra/);
   assert.doesNotMatch(picker().innerHTML, /Old model/);
   const add = picker().querySelector('[data-role-add]');
@@ -2393,8 +2428,60 @@ test('refreshing the conductor picker offers the new models without losing the e
   assert.match(picker().innerHTML, /aria-pressed="true"[^>]*>high<\/button>/);
   $('#editSave').onclick();
   const { body } = pending(DEFS + '/mine');
-  assert.equal((body as EntryInput).name, '고친 이름');
+  assert.equal((body as EntryInput).name, '새 이름');
   assert.deepEqual((body as EntryInput).conductor?.roles, [{ ai: 'codex', model: 'gpt-6.3-astra', effort: 'high' }]);
+});
+
+test('refreshing an implement tab updates the current pickers and preserves form focus', async () => {
+  const oldModels = { codex: { list: [{ name: 'Old model', options: [{ model: 'old', effort: 'high' }] }], readAt: NOW } };
+  const newModels = { codex: { list: [{ name: 'GPT-6.3-Astra', options: [{ model: 'gpt-6.3-astra', effort: 'high' }] }], readAt: NOW + MIN } };
+  const page = await openFlowPage({ meta: flowMeta({ models: oldModels }) });
+  await editFlowPage(page);
+  const { $, document, pending } = page;
+  $('#flowRows').querySelector('[data-step="implement"]').fire('click');
+  const side = $('#side');
+  const boxes = () => side.querySelectorAll('[data-role-field]');
+  const box = () => side.querySelector('[data-role-field="implement.taskReview.reviewers[0]"]');
+  const refresh = () => box().querySelector('[data-model-refresh]');
+  side.querySelector('[data-implement-tab="review"]').fire('click');
+
+  const original = box();
+  refresh().fire('click');
+  // Changing roles redraws the panel before the request resolves.
+  original.querySelector('[data-role-add]').fire('click');
+  assert.notEqual(box(), original);
+  assert.match(box().innerHTML, />Old high<\/span>/);
+  assert.ok(boxes().length > 1);
+  for (const [i, picker] of boxes().entries()) {
+    picker.querySelector('details').open = i < 2;
+    if (i < 2) picker.querySelector('.role-choices').scrollTop = 30 + i;
+  }
+  const label = side.querySelector('[data-field="label"]');
+  label.focus();
+  label.value = '구현 중';
+  label.fire('input');
+  const writes = side.writes;
+  await pending('/api/flows/models/refresh').reply(200, { models: newModels });
+
+  assert.equal(side.writes, writes);
+  assert.equal(side.querySelector('[data-field="label"]'), label);
+  assert.equal(document.activeElement, label);
+  assert.equal(label.value, '구현 중');
+  assert.match(box().innerHTML, />Old high<\/span>/);
+  for (const [i, picker] of boxes().entries()) {
+    assert.match(picker.innerHTML, /GPT-6\.3-Astra/);
+    assert.equal(picker.querySelector('details').open, i < 2);
+    if (i < 2) assert.equal(picker.querySelector('.role-choices').scrollTop, 30 + i);
+  }
+
+  refresh().focus();
+  refresh().fire('click');
+  await pending('/api/flows/models/refresh').reply(500, { error: 'reader unavailable' });
+  assert.equal(side.writes, writes);
+  assert.equal(document.activeElement, refresh());
+  for (const picker of boxes()) {
+    assert.match(picker.innerHTML, /GPT-6\.3-Astra[^]*title="reader unavailable">목록을 다시 읽지 못했습니다/);
+  }
 });
 
 test('a run update does not redraw rows while a step is dragged', async () => {

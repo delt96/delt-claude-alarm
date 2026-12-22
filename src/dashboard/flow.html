@@ -216,8 +216,8 @@
   .model-efforts button { min-height: 26px; padding: 2px 6px; font-size: 12px; overflow-wrap: anywhere; }
   .model-efforts button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: #111; opacity: 1; }
   .model-refresh { margin-top: 6px; }
-  .model-error { font-size: 12px; }
-  .model-error span { white-space: nowrap; }
+  .model-refresh button[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+  .model-error { font-size: 12px; overflow-wrap: anywhere; }
   .box { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
   .box.attn { border-color: var(--yellow); }
   .box.bad { border-color: var(--red); }
@@ -936,28 +936,30 @@
       if (opts.writes && !opts.allowFullAccess) why = '구현 전체 권한이 꺼져 있음';
       else if (opts.writes && ai === 'gemini' && !opts.geminiWrite) why = 'Gemini 구현 쓰기를 실측으로 확인하지 못함';
       const row = (name) => ({ ai, name, ...(book?.error && { error: book.error }), options: [] });
-      const offer = (name, { model, effort }) => {
-        const family = modelFamily(ai, model);
-        if (!rows.has(family)) rows.set(family, row(name));
-        const options = rows.get(family).options;
+      const offer = (key, name, { model, effort }) => {
+        if (!rows.has(key)) rows.set(key, row(name));
+        const options = rows.get(key).options;
         if (!options.some((option) => option.model === model && option.effort === effort)) {
           options.push({ model, effort, disabled: !!why, why });
         }
       };
-      for (const entry of book?.list || []) for (const option of entry.options) offer(entry.name, option);
-      for (const combo of meta?.combos?.[ai] || []) offer(combo.model, combo);
+      for (const entry of book?.list || []) {
+        for (const option of entry.options) offer(modelFamily(ai, option.model), entry.name, option);
+      }
+      const listed = new Set(rows.keys());
+      for (const combo of meta?.combos?.[ai] || []) {
+        const family = modelFamily(ai, combo.model);
+        offer(listed.has(family) ? family : combo.model, combo.model, combo);
+      }
       if (rows.size) return [...rows.values()];
       return book?.error || book?.readAt != null ? [row('')] : [];
     });
   }
 
   function modelReadReason(error) {
-    if (/^(?:Codex 모델 목록 파일이 없음|사용할 수 있는 모델이 없음|모델 목록을 읽지 못함)$/.test(error)) return error;
-    if (/timed?\s*out|ETIMEDOUT/i.test(error)) return '모델 읽기 시간 초과';
-    if (/EACCES|EPERM|permission denied/i.test(error)) return '모델 목록 접근 권한 없음';
-    if (/JSON/i.test(error)) return '모델 목록 형식 오류';
-    if (/Command failed|spawn /i.test(error)) return '모델 읽기 명령 실패';
-    return '모델 목록 읽기 오류';
+    const firstLine = error.trim().split(/\r?\n/, 1)[0].trim();
+    const chars = Array.from(firstLine);
+    return chars.length > 160 ? chars.slice(0, 160).join('') + '…' : firstLine;
   }
 
   function unknownModel(role, opts) {
@@ -970,6 +972,10 @@
   const CHIP_BORDERS = { claude: 'c', codex: 'x', gemini: 'g' };
 
   function roleChipsHtml(list, field, opts) {
+    return '<div class="role-chips" data-role-field="' + esc(field) + '">' + rolePickerContentsHtml(list, opts) + '</div>';
+  }
+
+  function rolePickerContentsHtml(list, opts) {
     const chips = list.map((a, i) => {
       const warning = unknownModel(a, opts);
       const full = a.model ? [a.model, a.effort].filter(Boolean).join(' ') : roleText(a);
@@ -983,6 +989,8 @@
     const groups = ais.map((ai) => {
       const group = rows.filter((row) => row.ai === ai);
       const error = group[0].error;
+      const errorText = opts.models?.[ai]?.list.length
+        ? '목록을 읽지 못해 마지막 목록을 보여 줍니다: ' : '목록을 읽지 못했습니다: ';
       const why = group.find(({ options }) => options.length)?.options[0].why;
       const models = group.filter(({ options }) => options.length).map(({ name, options }) => {
         const buttons = options.map(({ model, effort, disabled }) => {
@@ -998,22 +1006,23 @@
       });
       return '<section class="model-group"><h3>' + AI_NAMES[ai] + '</h3>' + models.join('')
         + (why ? '<div class="why">' + esc(why) + '</div>' : '')
-        + (error ? '<div class="model-error warn" title="' + esc(error) + '">목록을 읽지 못해 마지막 목록을 보여 줍니다: <span>'
-          + esc(modelReadReason(error)) + '</span></div>' : '') + '</section>';
+        + (error ? '<div class="model-error warn" title="' + esc(error) + '">' + errorText
+          + esc(modelReadReason(error)) + '</div>' : '') + '</section>';
     });
     const times = ais.map((ai) => {
       const at = opts.models?.[ai]?.readAt;
       return AI_NAMES[ai] + ' ' + (at == null ? '아직 읽지 않음' : new Date(at).toLocaleString('ko-KR'));
     });
-    return '<div class="role-chips" data-role-field="' + esc(field) + '">' + chips.join('<span class="arrow" aria-hidden="true">→</span>')
+    return chips.join('<span class="arrow" aria-hidden="true">→</span>')
       + '<details class="role-picker"><summary class="role-add">+ 모델</summary><div class="role-choices">'
       + (list.length >= MAX_ROLES ? '<span class="why">모델은 최대 5개까지 고를 수 있습니다.</span>' : '')
       + (groups.join('') || '<span class="why">허용된 모델 조합이 없습니다.</span>') + '</div>'
-      + '<div class="model-refresh"><button type="button" data-model-refresh' + (opts.refreshDisabled ? ' disabled' : '') + '>'
+      + '<div class="model-refresh"><button type="button" data-model-refresh' + (opts.refreshDisabled ? ' disabled' : '')
+      + (opts.refreshing ? ' aria-disabled="true"' : '') + '>'
       + (opts.refreshing ? '목록 읽는 중…' : '목록 다시 읽기') + '</button>'
       + '<span class="why">읽은 시각: ' + esc(times.join(' · ') || '아직 읽지 않음') + '</span></div>'
       + (opts.refreshError ? '<div class="model-error err" title="' + esc(opts.refreshError) + '">목록을 다시 읽지 못했습니다</div>' : '')
-      + '</details></div>';
+      + '</details>';
   }
 
   function setOptionalRoles(target, key, list) {
@@ -2723,24 +2732,22 @@
   }
 
   async function refreshModels() {
-    if (state.flowOff || !state.meta || refreshingModels === flowEpoch) return false;
     const epoch = flowEpoch;
     refreshingModels = epoch;
     modelRefreshError = '';
     try {
       const { models } = await api('POST', '/api/flows/models/refresh', {});
-      if (staleRead(epoch, false)) return false;
+      if (staleRead(epoch, false)) return;
       state.meta.models = models;
       modelsRevision++;
       setKnownModels(models);
       renderGraph();
     } catch (err) {
-      if (staleRead(epoch, true)) return false;
+      if (staleRead(epoch, true)) return;
       modelRefreshError = err.message;
     } finally {
       if (refreshingModels === epoch) refreshingModels = null;
     }
-    return true;
   }
 
   // Returns this call's own answer (null on failure) so callers never mistake the cached list for a fresh read.
@@ -3950,12 +3957,14 @@
     return {
       models: state.meta?.models, combos: state.meta?.combos, disabledAis: state.meta?.disabledAis,
       writes, allowFullAccess: state.defs?.allowFullAccess, geminiWrite: state.meta?.geminiWrite,
-      refreshDisabled: state.flowOff || !state.meta || refreshingModels === flowEpoch,
+      refreshDisabled: state.flowOff || !state.meta,
       refreshing: refreshingModels === flowEpoch, refreshError: modelRefreshError,
     };
   }
 
-  function wireRoleChips(root, box, list, update, render) {
+  const roleBoxRenders = new WeakMap();
+
+  function wireRoleChips(root, box, list, writes, update, render) {
     const field = box.dataset.roleField;
     const findBox = () => [...root.querySelectorAll('[data-role-field]')].find((el) => el.dataset.roleField === field);
     const redraw = (focus, keepOpen) => {
@@ -3982,17 +3991,23 @@
       };
     });
     const refresh = box.querySelector('[data-model-refresh]');
-    if (refresh) refresh.onclick = async () => {
-      if (state.flowOff || refreshingModels === flowEpoch) return;
-      refresh.disabled = true;
+    roleBoxRenders.set(box, () => {
+      const open = box.querySelector('details').open;
+      const scroll = box.querySelector('.role-choices').scrollTop;
+      const focused = document.activeElement === refresh;
+      box.innerHTML = rolePickerContentsHtml(list, rolePickerOptions(writes));
+      box.querySelector('details').open = open;
+      box.querySelector('.role-choices').scrollTop = scroll;
+      wireRoleChips(root, box, list, writes, update, render);
+      if (focused) box.querySelector('[data-model-refresh]').focus({ preventScroll: true });
+    });
+    refresh.onclick = async () => {
+      if (state.flowOff || !state.meta || refreshingModels === flowEpoch) return;
+      // Keep the button focusable while the read runs so focus can be restored after replacing it.
+      refresh.setAttribute('aria-disabled', 'true');
       refresh.textContent = '목록 읽는 중…';
-      const done = await refreshModels();
-      if (done && findBox() === box) redraw('[data-model-refresh]', true);
-      else if (done && state.edit) render();
-      else {
-        refresh.disabled = state.flowOff;
-        refresh.textContent = '목록 다시 읽기';
-      }
+      await refreshModels();
+      root.querySelectorAll('[data-role-field]').forEach((current) => roleBoxRenders.get(current)?.());
     };
     let from = null;
     box.querySelectorAll('[data-role-index]').forEach((chip) => {
@@ -4095,7 +4110,7 @@
       applyConductor(edit, list, e.currentTarget.checked);
       renderEditBar();
     };
-    wireRoleChips(side, side.querySelector('[data-role-field]'), list, (next) => {
+    wireRoleChips(side, side.querySelector('[data-role-field]'), list, false, (next) => {
       applyConductor(edit, next, edit.conductor?.autoProceed);
       renderEditBar();
     }, () => renderSide(true));
@@ -4115,12 +4130,13 @@
     const commands = state.meta?.commands;
     const roleLists = new Map();
     const chips = (list, path, writes) => {
-      roleLists.set(path, list);
+      roleLists.set(path, { list, writes });
       return roleChipsHtml(list, path, rolePickerOptions(writes));
     };
     const wireRoles = (root) => root.querySelectorAll('[data-role-field]').forEach((box) => {
       const path = box.dataset.roleField;
-      wireRoleChips(side, box, roleLists.get(path), (list) => updateEditNode(id, (n) => applyRoles(n, path, list)), () => renderSide(true));
+      const { list, writes } = roleLists.get(path);
+      wireRoleChips(side, box, list, writes, (next) => updateEditNode(id, (n) => applyRoles(n, path, next)), () => renderSide(true));
     });
     const position = orderedNodes(edit).findIndex((n) => n.id === id);
     const canSplit = lanesOf(edit).some((lane) => lane.ids.indexOf(id) > 0);
