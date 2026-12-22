@@ -1940,6 +1940,19 @@
     return setup === 'partial' ? 'Partly set up. Turn it on to repair' : 'Restart open agy windows after changing';
   }
 
+  function signInNote(login, command) {
+    if (login === 'in') return 'Signed in';
+    if (login === 'out') return `Not signed in: run ${command}`;
+    return login === 'unknown' ? 'Sign-in status unavailable' : '';
+  }
+
+  const CLAUDE_NOTES = {
+    in: 'Claude is signed in',
+    out: 'Claude is not signed in: run claude auth login',
+    missing: 'Claude Code was not found on this PC',
+    unknown: 'Claude sign-in status unavailable',
+  };
+
   // features and logins are null until they are read. busy maps a row to the value the user pressed while its request is out.
   function featureView(features, logins, busy) {
     const { configProblem, codex, agy, flow } = features || {};
@@ -1953,11 +1966,11 @@
       codex: row('codex', codex && codex.enabled, false,
         'Show Codex chats on the dashboard',
         codex && CODEX_NOTES[codex.status],
-        login.codex === 'out' && 'Not signed in: run codex login'),
+        signInNote(login.codex, 'codex login')),
       agy: row('agy', agy && agy.enabled, !!agy && (agy.setup === 'unreadable' || (!agy.installed && !agy.enabled)),
         'Show agy windows on the dashboard',
         agy && agyNote(agy),
-        login.gemini === 'out' && 'Not signed in: run agy login'),
+        signInNote(login.gemini, 'agy login')),
       flow: row('flow', flow && flow.enabled, false, 'Run multi-step work from the dashboard'),
     };
     if (!flow || !flow.enabled) return view;
@@ -1965,8 +1978,7 @@
     const gemini = flow.ais.gemini;
     view.models = row('models', true, false,
       'Claude is always available',
-      login.claude === 'out' && 'Claude is not signed in: run claude auth login',
-      login.claude === 'missing' && 'Claude Code was not found on this PC',
+      CLAUDE_NOTES[login.claude],
       !gpt.installed && 'GPT is not installed',
       !gemini.installed && 'Gemini is not installed');
     view.gpt = row('gpt', gpt.on, !gpt.installed && !gpt.on);
@@ -3336,6 +3348,8 @@
   // Keyboard shortcuts: Enter=allow, Esc=deny — works even in textarea when permission is pending
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== 'Escape') return;
+    // Settings and Flow cover the request, and Enter there belongs to the focused control.
+    if (currentView() !== 'dashboard') return;
     if (e.target.classList && e.target.classList.contains('name-edit-input')) return;
     const sid = state.selectedSession;
     if (!sid) return;
@@ -3610,6 +3624,7 @@
   let webhookData = [];
   let webhookRead = 0;
   let webhookSaving = false;
+  let webhookEdits = 0;
   let telegramRead = 0;
   let telegramSaving = false;
 
@@ -3629,8 +3644,8 @@
     },
   };
   const featureBusy = new Map();
-  // The first read sent after a row's request ended; the row stays busy until that one or a later one is on screen.
-  const featureWaits = new Map();
+  // Rows whose request has ended. Each end sends a new read, so the newest read shows its result and frees the row.
+  const featureWaits = new Set();
   const featureErrors = new Map();
   let featureData = null;
   let featureLogins = null;
@@ -3669,11 +3684,8 @@
     if (read !== featureRead) return;
     featureLoadError = data.error ? 'Connection error' : '';
     if (!data.error) featureData = data;
-    for (const [row, first] of featureWaits) {
-      if (first > read) continue;
-      featureWaits.delete(row);
-      featureBusy.delete(row);
-    }
+    for (const row of featureWaits) featureBusy.delete(row);
+    featureWaits.clear();
     renderFeatures();
   }
 
@@ -3691,7 +3703,7 @@
     renderFeatures();
     const { error, offline } = await requestSettings(`${FEATURES_URL}/${path}`, body);
     if (error) featureErrors.set(row, offline ? 'Connection error' : error);
-    featureWaits.set(row, featureRead + 1);
+    featureWaits.add(row);
     readFeatures();
     renderFeatures();
     return !error;
@@ -3824,18 +3836,24 @@
   });
 
   // Webhook
+  function webhooksEdited() {
+    webhookEdits++;
+    $('#webhookStatus').style.display = 'none';
+  }
   $('#webhookAdd').addEventListener('click', () => {
     webhookData.push({ url: '' });
+    webhooksEdited();
     renderWebhooks();
   });
   $('#webhookSave').addEventListener('click', async () => {
     const valid = webhookData.filter(w => w.url.trim());
+    const edits = webhookEdits;
     webhookSaving = true;
     $('#webhookSave').disabled = true;
     const { error } = await requestSettings('/api/webhooks', { webhooks: valid });
     webhookSaving = false;
     $('#webhookSave').disabled = false;
-    showSettingsStatus($('#webhookStatus'), error || 'Saved', !error);
+    if (error || edits === webhookEdits) showSettingsStatus($('#webhookStatus'), error || 'Saved', !error);
   });
   function renderWebhooks() {
     const el = $('#webhookList');
@@ -3844,17 +3862,21 @@
       return;
     }
     el.innerHTML = webhookData.map((w, i) => `<div style="display:flex;gap:8px;margin-bottom:8px;align-items:center">
-      <input type="text" value="${esc(w.url)}" placeholder="https://hooks.slack.com/services/..." style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px 12px;color:var(--text);font-size:13px;outline:none;font-family:monospace" data-idx="${i}">
+      <input type="text" value="${escAttr(w.url)}" placeholder="https://hooks.slack.com/services/..." style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px 12px;color:var(--text);font-size:13px;outline:none;font-family:monospace" data-idx="${i}">
       <button style="background:none;border:1px solid var(--border);border-radius:6px;color:var(--text-dim);cursor:pointer;padding:6px 10px;font-size:14px;transition:color 0.15s" data-rm="${i}">&times;</button>
     </div>`).join('');
     el.querySelectorAll('input').forEach(inp => {
-      inp.addEventListener('input', () => { webhookData[parseInt(inp.dataset.idx)].url = inp.value; });
+      inp.addEventListener('input', () => {
+        webhookData[parseInt(inp.dataset.idx)].url = inp.value;
+        webhooksEdited();
+      });
       inp.addEventListener('focus', () => { inp.style.borderColor = 'var(--accent)'; });
       inp.addEventListener('blur', () => { inp.style.borderColor = 'var(--border)'; });
     });
     el.querySelectorAll('[data-rm]').forEach(btn => {
       btn.addEventListener('click', () => {
         webhookData.splice(parseInt(btn.dataset.rm), 1);
+        webhooksEdited();
         renderWebhooks();
       });
       btn.addEventListener('mouseenter', () => { btn.style.color = 'var(--red)'; });

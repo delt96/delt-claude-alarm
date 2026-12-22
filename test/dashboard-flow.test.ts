@@ -1009,6 +1009,24 @@ test('a combination outside the policy saves and comes back as a yellow warning 
   assert.equal(warningNotice({}, input.nodes), '');
 });
 
+test('a warning about a switched-off AI names that AI', () => {
+  const { issueRows, warningNotice } = loadHelpers(FLOW_HTML);
+  const combos = [{ ai: 'claude', model: 'claude-opus-4-6', effort: 'high' }, { ai: 'codex', model: 'gpt-5.4', effort: 'medium' }];
+  const policy = new FlowPolicy({ combos, disabledAis: ['codex'] });
+  const input = sddInput();
+  input.nodes = (input.nodes as any[]).map((n) => (n.id === 'plan' ? { ...n, model: 'not-allowed', effort: 'high' } : n));
+  const prepared = prepareEntry(input);
+  assert.equal(prepared.ok, true);
+  const warnings = plain(warningsFor((prepared as any).entry, policy));
+  const rows = plain(issueRows([], warnings, input.nodes));
+  const off = rows.filter((r: any) => r.text.includes('Codex(GPT)가 꺼져 있음'));
+  assert.ok(off.some((r: any) => r.nodeId === 'implement'), JSON.stringify(rows));
+  assert.deepEqual(rows.filter((r: any) => !off.includes(r)), [
+    { level: 'warning', code: 'combo_not_allowed', nodeId: 'plan', where: rows.find((r: any) => r.nodeId === 'plan').where, text: '허용된 모델·effort 조합이 아닙니다(경고)' },
+  ]);
+  assert.match(warningNotice({ implement: warnings.implement }, input.nodes), /Codex\(GPT\)가 꺼져 있음/);
+});
+
 test('issue rows fall back to the hub message, name removed nodes, and keep errors before warnings', () => {
   const { issueRows, warningNotice } = loadHelpers(FLOW_HTML);
   const nodes = [{ id: 'a', kind: 'chat', label: '' }, { id: '__proto__', kind: 'write', label: 'Proto' }];
@@ -2403,6 +2421,57 @@ test('a tab that reconnects to a hub with Flow off shows no error and keeps the 
     assert.equal($('#editSave').disabled, false);
     assert.equal(window.flowHasUnsaved(), true);
   }
+});
+
+// The fake page finds no elements by selector, so the issue rows are read from the markup they were drawn with.
+function issueButtons(page: Awaited<ReturnType<typeof openFlowPage>>) {
+  const box = page.$('#editIssues');
+  let buttons: { dataset: { issue: string }; onclick?: () => void }[] = [];
+  box.querySelectorAll = () => {
+    buttons = [...box.innerHTML.matchAll(/ data-issue="(\d+)"/g)].map(([, issue]) => ({ dataset: { issue } }));
+    return buttons;
+  };
+  return {
+    tags: () => (box.innerHTML.match(/<button[^>]*>/g) ?? []) as string[],
+    click: () => { buttons[0].onclick!(); return tick(); },
+  };
+}
+
+test('with Flow off the warnings of the last save cannot be clicked, and they can once it is back', async () => {
+  const page = await openFlowPage();
+  const { $, pending, info, calls } = page;
+  await editFlowPage(page);
+  const rows = issueButtons(page);
+  $('#editSave').onclick();
+  await pending(DEFS + '/mine').reply(200, {
+    id: 'mine', hash: 'h1', warnings: { implement: [{ code: 'combo_not_allowed', nodeId: 'implement', message: 'z' }] },
+  });
+  await pending(META).reply(200, flowMeta());
+  await pending(DEFS).reply(200, flowDefs());
+  const locked = () => rows.tags().map((tag) => /\sdisabled/.test(tag));
+  assert.deepEqual(locked(), [false]);
+  info('codex');
+  assert.deepEqual(locked(), [true]);
+  info('flow');
+  assert.deepEqual(locked(), [false]);
+  calls.length = 0;
+  await rows.click();
+  assert.deepEqual(calls.map((c) => c.url), [DEFS], 'it opens the edit');
+});
+
+test('with Flow off an issue row still selects its node in an open edit', async () => {
+  const page = await openFlowPage();
+  const { $, pending, info } = page;
+  await editFlowPage(page);
+  const rows = issueButtons(page);
+  $('#editSave').onclick();
+  await pending(DEFS + '/mine').reply(400, { error: '정의가 올바르지 않음', errors: [{ code: 'missing_field', nodeId: 'implement', message: 'x' }] });
+  info('codex');
+  assert.equal(rows.tags().length, 1);
+  assert.doesNotMatch(rows.tags()[0], /\sdisabled/);
+  assert.doesNotMatch($('#side').innerHTML, /id="nodeIssues"/);
+  await rows.click();
+  assert.match($('#side').innerHTML, /id="nodeIssues"/);
 });
 
 test('a chosen run that cannot be read because Flow went off shows no error', async () => {

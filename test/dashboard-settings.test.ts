@@ -46,7 +46,8 @@ class FakeElement {
     this.parsed = [...value.matchAll(/<(input|button)\b([^>]*)>/g)].map(([, tag, attrs]) => {
       const el = new FakeElement(tag);
       for (const [, name, text] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
-        if (name === 'value') el.value = text;
+        el.attributes[name] = unescapeText(text);
+        if (name === 'value') el.value = unescapeText(text);
         if (name.startsWith('data-')) el.dataset[name.slice(5)] = text;
       }
       return el;
@@ -70,6 +71,7 @@ type Reply = { status?: number; body?: unknown };
 const FEATURES = '/api/settings/features';
 const LOGINS = '/api/settings/logins';
 const escapeText = (s: string) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const unescapeText = (s: string) => s.replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
 
 function featureState(): any {
   return {
@@ -122,10 +124,23 @@ function load() {
   }
   const page = new FakeElement('window');
   const sockets: any[] = [];
+  const captured: ((e: any) => void)[] = [];
+  const answers: any[] = [];
   const ctx: Record<string, any> = {
     $,
-    state: { canConfigure: false, settingsPane: undefined },
-    document: { body, createElement: (tag: string) => new FakeElement(tag) },
+    state: {
+      canConfigure: false, settingsPane: undefined, selectedSession: null, permissionRequests: {},
+      ws: { send: (data: string) => answers.push(JSON.parse(data)) },
+    },
+    document: {
+      body, createElement: (tag: string) => new FakeElement(tag),
+      addEventListener: (type: string, fn: (e: any) => void, capture: unknown) => {
+        assert.deepEqual([type, capture], ['keydown', true]);
+        captured.push(fn);
+      },
+    },
+    renderNotifications() {},
+    renderMarkdown: (text: string) => text,
     window: page,
     location: { protocol: 'http:', host: '127.0.0.1:7900' },
     WebSocket: class { constructor() { sockets.push(this); } },
@@ -144,6 +159,7 @@ function load() {
   vm.runInContext(slice('  function escAttr(', '  function formatDuration('), ctx);
   vm.runInContext(slice('  // --- WebSocket ---', '  // --- flow helpers ---'), ctx);
   vm.runInContext(slice('  // --- flow helpers ---', '  // --- Render ---'), ctx);
+  vm.runInContext(slice('  // --- Permission relay ---', '  // Flash title for attention'), ctx);
   vm.runInContext(slice('  // --- Settings screen ---', '  // Refresh relative times'), ctx);
   const posts = () => calls.filter((c) => c.method === 'POST');
   const reads = (url: string) => calls.filter((c) => c.method === 'GET' && c.url === url).length;
@@ -154,6 +170,21 @@ function load() {
   const openFeatures = async () => { ctx.applySettingsAccess(['feature_settings']); await open(); };
   const push = async () => { ctx.handleMessage({ type: 'features_changed' }); await settle(); };
   const press = async (row: string) => { $('#feature-' + row).click(); await settle(); };
+  // As a browser does it: the document's capture listeners, then the element's own, then a button's click.
+  const key = async (selector: string, name: string) => {
+    let stopped = false;
+    let prevented = false;
+    const target = $(selector);
+    const event = { target, key: name, shiftKey: false, stopPropagation() { stopped = true; }, preventDefault() { prevented = true; } };
+    for (const fn of captured) fn(event);
+    if (!stopped) target.fire('keydown', event);
+    if (name === 'Enter' && !prevented && target.tag === 'button') target.click();
+    await settle();
+  };
+  const askPermission = () => {
+    ctx.state.selectedSession = 's1';
+    ctx.state.permissionRequests = { s1: [{ requestId: 'r1', toolName: 'Bash', description: '', inputPreview: '{"command":"ls"}', resolved: false, choices: null }] };
+  };
   const shown = (row: string) => ({
     on: $('#feature-' + row).attributes['aria-checked'] === 'true',
     disabled: $('#feature-' + row).disabled,
@@ -161,7 +192,7 @@ function load() {
   });
   return {
     ctx, $, body, server, calls, replies, posts, reads, urls, visiblePanes, currentNav, open,
-    elements, page, sockets, openFeatures, push, press, shown,
+    elements, page, sockets, openFeatures, push, press, shown, key, askPermission, answers,
   };
 }
 
@@ -361,6 +392,56 @@ test('saving webhooks stays on the settings screen and shows the result', async 
   assert.deepEqual(posts().at(-1)!.body, { webhooks: [{ url: 'https://hooks.test/saved' }, { url: 'https://hooks.test/new' }] });
 });
 
+test('Saved goes away once the webhooks are changed again', async () => {
+  const { $, open, replies } = load();
+  await open();
+  const boxes = () => $('#webhookList').querySelectorAll('input');
+  const status = $('#webhookStatus');
+  const edits: Record<string, () => void> = {
+    add: () => $('#webhookAdd').click(),
+    edit: () => { boxes()[0].value = 'https://hooks.test/edited'; boxes()[0].fire('input'); },
+    remove: () => $('#webhookList').querySelectorAll('[data-rm]')[0].click(),
+  };
+  for (const [name, change] of Object.entries(edits)) {
+    $('#webhookSave').click();
+    await settle();
+    assert.deepEqual([status.textContent, status.style.display], ['Saved', 'block'], name);
+    change();
+    assert.equal(status.style.display, 'none', name);
+  }
+
+  $('#webhookAdd').click();
+  for (const [name, change] of Object.entries(edits)) {
+    const post = deferred();
+    replies['POST /api/webhooks'] = () => post.promise;
+    $('#webhookSave').click();
+    change();
+    post.resolve({ body: { ok: true } });
+    await settle();
+    assert.equal(status.style.display, 'none', name + ' during the save');
+  }
+  const refused = deferred();
+  replies['POST /api/webhooks'] = () => refused.promise;
+  $('#webhookSave').click();
+  edits.add();
+  refused.resolve(broken());
+  await settle();
+  assert.deepEqual([status.textContent, status.style.display], [BROKEN, 'block'], 'a refusal is still shown');
+});
+
+test('a saved webhook URL with quotes shows as text and adds no attribute', async () => {
+  const { $, open, server, urls } = load();
+  const names = () => Object.keys($('#webhookList').querySelectorAll('input')[0].attributes);
+  await open();
+  const plain = names();
+  const url = 'https://hooks.test/x" onfocus="alert(1)" autofocus="';
+  server.webhooks = [{ url }];
+  $('#settingsCancel1').click();
+  await settle();
+  assert.deepEqual(urls(), [url]);
+  assert.deepEqual(names(), plain);
+});
+
 test('Cancel reads the saved webhooks again', async () => {
   const { ctx, $, open, reads, urls, posts } = load();
   await open();
@@ -491,10 +572,28 @@ test('featureView words every Codex status and the sign-in', () => {
   assert.equal(signedOut.codex.note, 'Show Codex chats on the dashboard · Running · Not signed in: run codex login');
   assert.equal(signedOut.agy.note,
     'Show agy windows on the dashboard · Restart open agy windows after changing · Not signed in: run agy login');
-  for (const login of ['in', 'missing', 'unknown']) {
-    const quiet = view(featureState(), { claude: 'in', codex: login, gemini: login });
-    assert.doesNotMatch(quiet.codex.note + quiet.agy.note, /signed in/, login);
+  const codexRunning = 'Show Codex chats on the dashboard · Running';
+  const agyRestart = 'Show agy windows on the dashboard · Restart open agy windows after changing';
+  for (const [login, text] of [['in', ' · Signed in'], ['unknown', ' · Sign-in status unavailable'], ['missing', '']]) {
+    const { codex, agy } = view(featureState(), { claude: 'in', codex: login, gemini: login });
+    assert.deepEqual([codex.note, agy.note], [codexRunning + text, agyRestart + text], login);
   }
+  const unread = view(featureState(), null);
+  assert.deepEqual([unread.codex.note, unread.agy.note], [codexRunning, agyRestart], 'nothing before the first read');
+});
+
+test('featureView words the Claude sign-in in the Models in Flow line', () => {
+  const view = loadFeatureView();
+  const notes: Record<string, string> = {
+    in: ' · Claude is signed in',
+    unknown: ' · Claude sign-in status unavailable',
+    out: ' · Claude is not signed in: run claude auth login',
+    missing: ' · Claude Code was not found on this PC',
+  };
+  for (const [claude, text] of Object.entries(notes)) {
+    assert.equal(view(featureState(), { claude, codex: 'in', gemini: 'in' }).models.note, 'Claude is always available' + text);
+  }
+  assert.equal(view(featureState(), null).models.note, 'Claude is always available');
 });
 
 test('featureView words the agy setup and only blocks what the hub refuses', () => {
@@ -867,6 +966,59 @@ test('one repository request at a time, and a path typed meanwhile stays', async
   await settle();
   assert.equal(box.value, 'C:\\work\\next');
   assert.equal($('#repoAdd').disabled, false);
+});
+
+test('Enter and Esc in Settings answer no permission request', async () => {
+  const { $, answers, askPermission, key, openFeatures, posts } = load();
+  askPermission();
+  await openFeatures();
+  $('#repoPath').value = 'C:\\work\\new';
+  await key('#repoPath', 'Enter');
+  assert.deepEqual(answers, []);
+  assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/repos', body: { path: 'C:\\work\\new' } }]);
+  await key('#feature-codex', 'Enter');
+  assert.deepEqual(posts()[1], { method: 'POST', url: FEATURES + '/codex', body: { enabled: false } });
+  await key('#repoPath', 'Escape');
+  await key('#feature-codex', 'Escape');
+  assert.deepEqual(answers, []);
+});
+
+test('Enter and Esc answer a permission request on the dashboard, not while Flow is shown', async () => {
+  const { ctx, answers, askPermission, key } = load();
+  askPermission();
+  ctx.showView('flow');
+  for (const name of ['Enter', 'Escape']) await key('#flowView', name);
+  assert.deepEqual(answers, []);
+  ctx.showView('dashboard');
+  await key('#msgInput', 'Enter');
+  assert.deepEqual(answers, [{ type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'allow' }]);
+  askPermission();
+  await key('#msgInput', 'Escape');
+  assert.equal(answers[1].behavior, 'deny');
+});
+
+test('a failed sign-in read keeps the last note', async () => {
+  const { $, page, server, replies, openFeatures, reads } = load();
+  server.logins.codex = 'out';
+  await openFeatures();
+  replies['GET ' + LOGINS] = () => ({ status: 500, body: { error: 'Unexpected error' } });
+  page.fire('focus');
+  await settle();
+  assert.equal(reads(LOGINS), 2);
+  assert.match($('#feature-codex-note').textContent, /Not signed in: run codex login$/);
+});
+
+test('an older sign-in read never replaces a newer one', async () => {
+  const { $, page, server, replies, openFeatures } = load();
+  const first = deferred();
+  replies['GET ' + LOGINS] = () => first.promise;
+  await openFeatures();
+  replies['GET ' + LOGINS] = () => ({ body: { ...server.logins, codex: 'out' } });
+  page.fire('focus');
+  await settle();
+  first.resolve({ body: server.logins });
+  await settle();
+  assert.match($('#feature-codex-note').textContent, /Not signed in: run codex login$/);
 });
 
 test('Remove sends the id and an emptied list says what to do', async () => {

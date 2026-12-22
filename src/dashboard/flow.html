@@ -1266,7 +1266,9 @@
       const id = typeof issue.nodeId === 'string' ? issue.nodeId : fallbackId;
       const node = id === null ? null : (nodes || []).find((n) => n.id === id) || null;
       const code = typeof issue.code === 'string' ? issue.code : '';
-      const text = (Object.prototype.hasOwnProperty.call(DEF_ERROR_TEXT, code) && DEF_ERROR_TEXT[code]) || issue.message || code || '알 수 없는 문제';
+      // aiOffReason in src/flow/policy.ts words this one; the general text would hide which switch to turn on.
+      const aiOff = code === 'combo_not_allowed' && /(?:Codex\(GPT\)|Gemini)가 꺼져 있음/.test(issue.message);
+      const text = (!aiOff && Object.prototype.hasOwnProperty.call(DEF_ERROR_TEXT, code) && DEF_ERROR_TEXT[code]) || issue.message || code || '알 수 없는 문제';
       rows.push({
         level, code, nodeId: node ? node.id : null,
         where: id === null ? '흐름 전체' : node ? node.label || node.id : id + ' (지운 노드)',
@@ -3095,11 +3097,13 @@
     renderNodeIssues();
     box.hidden = rows.length === 0;
     if (!rows.length) { box.innerHTML = ''; return; }
+    // Outside an edit a row opens one, which needs Flow on.
+    const locked = state.flowOff && !src.editing;
     const group = (level, title) => {
       const list = rows.filter((r) => r.level === level);
       if (!list.length) return '';
       return '<h3 class="' + (level === 'error' ? 'err' : 'warn') + '">' + title + ' ' + list.length + '건</h3><ul>'
-        + list.map((r) => '<li><button type="button" class="issue-row ' + level + '"' + (r.nodeId === null ? ' disabled' : ' data-issue="' + rows.indexOf(r) + '" title="이 노드 고르기"')
+        + list.map((r) => '<li><button type="button" class="issue-row ' + level + '"' + (r.nodeId === null || locked ? ' disabled' : ' data-issue="' + rows.indexOf(r) + '" title="이 노드 고르기"')
           + '><span class="where">' + esc(r.where) + '</span><span>' + esc(r.text) + '</span></button></li>').join('') + '</ul>';
     };
     box.innerHTML = group('error', '저장 막힘') + group('warning', '경고(저장됨)')
