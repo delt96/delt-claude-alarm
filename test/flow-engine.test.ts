@@ -2114,6 +2114,37 @@ test('a keep-all task ruling ignores a sent comment and reworkTo, so no whole fi
   assert.deepEqual(reworkNotes(run, 'implement'), []);
 });
 
+test('only a rejection keeps a sent comment and reworkTo', async (t) => {
+  const stray = { comment: '전부 다시 고쳐라', reworkTo: 'implement' };
+  const decisionOf = (run: FlowRun, action: string) => {
+    const decision = run.decisions.find((d) => d.action === action)!;
+    return [decision.comment, decision.reworkTo];
+  };
+
+  const fx = setup(t);
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'review_exhausted');
+  await fx.engine.decide(id, { nodeId: 'review', visit: fx.pause(id).visit, action: 'proceed', ...stray });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(decisionOf(done, 'proceed'), [undefined, undefined]);
+  assert.ok(reworkNotes(done, 'implement').every((d) => d.action === 'review_reject'));
+
+  const def = linearDef('approve-stray', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'implement', kind: 'implement', ai: 'codex', implement: { mode: 'sequential' } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']]);
+  const fx2 = setup(t, { defs: [def] });
+  const second = await fx2.start({ defId: def.id });
+  await fx2.pauseOf(second.id, 'approve');
+  const pause = fx2.pause(second.id);
+  assert.ok(pause.kind === 'approve');
+  await fx2.engine.decide(second.id, { nodeId: 'approve', visit: pause.visit, action: 'approve', artifactVersion: pause.artifactVersion, ...stray });
+  assert.deepEqual(decisionOf(fx2.get(second.id), 'approve'), [undefined, undefined]);
+});
+
 test('a final review judged by the conductor reworks with the fix findings only', async (t) => {
   const def = finalReviewDef('judge-final');
   const fx = setup(t, { defs: [def] });

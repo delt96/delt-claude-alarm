@@ -673,11 +673,11 @@ export class FlowEngine extends EventEmitter {
     const pause = step?.pause;
     if (!step || !node || !pause) throw conflict('이 단계에는 기다리는 결정이 없음');
     if (pause.visit !== d.visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
-    // rule_findings writes its own comment and target in the fix branch below; a client's would read as a rework note.
-    const ruling = d.action === 'rule_findings';
+    // Only a rejection takes the client's comment and reworkTo: on any other decision reworkNotes would read them as
+    // a rejection note.
+    const sent = d.action === 'reject' ? { comment: d.comment, reworkTo: d.reworkTo } : {};
     const record = withoutUndefined({
-      nodeId: d.nodeId, visit: d.visit, action: d.action, artifactVersion: d.artifactVersion,
-      comment: ruling ? undefined : d.comment, reworkTo: ruling ? undefined : d.reworkTo, by,
+      nodeId: d.nodeId, visit: d.visit, action: d.action, artifactVersion: d.artifactVersion, ...sent, by,
     });
     const consume = (r: FlowRun, extra: Partial<FlowRun['decisions'][number]> = {}) => {
       if (!by) this.logPersonNext(r, d.nodeId, pause, d.action);

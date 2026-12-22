@@ -1815,13 +1815,35 @@ test('task rows show tier and who ran it with fallbacks, fix rounds and helpers'
   const rows = plain(taskRows(run, nodeId));
   assert.deepEqual(rows.slice(0, 3).map((r: any) => r.tier), ['하', '상↑', '']);
   assert.deepEqual(rows[1].who, {
-    main: 'Sol high',
+    main: 'Sol high', ai: 'gemini',
     notes: ['Opus high 한도 초과로 넘김', '수정 2회차', '+ Astra 디자인안을기존화면에(A)', '묻기 2회(B)'],
   });
   assert.deepEqual(plain(taskWho(step, 'T1')), { main: '', notes: [] });
   const html = taskPanelHtml(run, step, run.definition.nodes.find((n) => n.id === nodeId));
   assert.match(html, /<th>작업<\/th><th>제목<\/th><th>등급<\/th><th>담당<\/th><th>상태<\/th><th>AI 호출<\/th>/);
   assert.match(html, /Sol high.*Opus high 한도 초과로 넘김/);
+  assert.match(html, /<span class="chip g">Sol high<\/span>/);
+});
+
+test('the run history writes times the same way as the conductor log', () => {
+  const run = sddRun();
+  run.steps.chat.attempts = [{ ...attempt('confirmed'), startedAt: NOW }];
+  const list = { innerHTML: '', querySelectorAll: () => [] };
+  const ctx = loadHelpers(FLOW_HTML);
+  Object.assign(ctx, { currentRun: () => run, openArtifact() {}, $: (sel: string) => (sel === '#history' ? list : {}) });
+  const from = FLOW_HTML.indexOf('function renderHistory()');
+  vm.runInContext(FLOW_HTML.slice(from, FLOW_HTML.indexOf("$('#flowSelect').onchange", from)), ctx);
+  ctx.renderHistory();
+  assert.ok(list.innerHTML.includes(`<time>${ctx.clock(NOW)}</time>`), list.innerHTML);
+});
+
+// A nowrap child (a long limit chip, a toolbar) must not widen the single column past the window: the panels clip.
+test('the page columns may shrink below their content', () => {
+  assert.match(FLOW_HTML, /\.app \{[^}]*grid-template-columns: minmax\(0, 1fr\)/);
+  const narrow = FLOW_HTML.slice(FLOW_HTML.indexOf('@media (max-width: 900px)'), FLOW_HTML.indexOf('</style>'));
+  assert.match(narrow, /main \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+  assert.match(narrow, /footer \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+  assert.match(narrow, /\.limit \{ white-space: normal; \}/);
 });
 
 test('sequential implementation shows the task table too', async () => {
