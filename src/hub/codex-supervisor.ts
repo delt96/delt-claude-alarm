@@ -19,6 +19,7 @@ export interface SupervisorOptions {
   maxDelayMs?: number;
   stopGraceMs?: number;
   env?: NodeJS.ProcessEnv;
+  onChange?: () => void;
 }
 
 // An adapter the hub starts must reach this hub, not one named by CLAUDE_ALARM_HUB_* in the shell; its token comes from config.json, not the environment.
@@ -32,12 +33,14 @@ export class CodexSupervisor {
   private child?: ChildProcess;
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = true;
+  private endedByItself = false;
   private delay: number;
   private readonly spawnFn: SupervisorSpawn;
   private readonly minDelayMs: number;
   private readonly maxDelayMs: number;
   private readonly stopGraceMs: number;
   private readonly env?: NodeJS.ProcessEnv;
+  private readonly onChange?: () => void;
 
   constructor(private script: string, opts: SupervisorOptions = {}) {
     this.spawnFn = opts.spawnFn ?? spawn;
@@ -45,11 +48,23 @@ export class CodexSupervisor {
     this.maxDelayMs = opts.maxDelayMs ?? 60_000;
     this.stopGraceMs = opts.stopGraceMs ?? SUPERVISOR_STOP_GRACE_MS;
     this.env = opts.env;
+    this.onChange = opts.onChange;
     this.delay = this.minDelayMs;
+  }
+
+  /** The child it started, until that child has exited. */
+  get pid(): number | undefined {
+    return this.child?.pid;
+  }
+
+  /** The adapter exited cleanly without being asked by the hub, as after `codex stop`; it is not started again. */
+  get ended(): boolean {
+    return this.endedByItself;
   }
 
   start(): void {
     this.stopped = false;
+    this.endedByItself = false;
     this.launch();
   }
 
@@ -58,7 +73,6 @@ export class CodexSupervisor {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     const child = this.child;
-    this.child = undefined;
     if (!child) return Promise.resolve();
     return new Promise((resolve) => {
       const done = () => {
@@ -74,6 +88,24 @@ export class CodexSupervisor {
       force.unref();
       child.once('exit', done);
       child.stdin?.end();
+    });
+  }
+
+  /** stop() settles right after its kill; this waits for the killed child to be gone. */
+  waitForExit(ms: number): Promise<void> {
+    const child = this.child;
+    if (!child) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        child.removeListener('exit', done);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        logger.warn(`Codex adapter (PID: ${child.pid}) is still running ${ms}ms after it was killed`);
+        done();
+      }, ms);
+      child.once('exit', done);
     });
   }
 
@@ -93,6 +125,8 @@ export class CodexSupervisor {
     child.on('error', (err) => logger.warn(`Codex adapter failed to start: ${err.message}`));
     child.on('exit', (code, signal) => {
       if (this.child === child) this.child = undefined;
+      this.endedByItself = !this.stopped && code === 0;
+      this.onChange?.();
       if (this.stopped || code === 0) return;
       if (Date.now() - startedAt > HEALTHY_RUN_MS) this.delay = this.minDelayMs;
       logger.warn(`Codex adapter exited (${signal ?? code}); restarting in ${this.delay}ms`);
@@ -102,5 +136,6 @@ export class CodexSupervisor {
       }, this.delay);
       this.delay = Math.min(this.delay * 2, this.maxDelayMs);
     });
+    this.onChange?.();
   }
 }

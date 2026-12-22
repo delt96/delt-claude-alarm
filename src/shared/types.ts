@@ -221,9 +221,13 @@ export interface FlowConfigInput {
   disabledAis?: unknown;
 }
 
+export type CodexStatus = 'off' | 'running' | 'waiting' | 'stopping' | 'stopped' | 'external' | 'not_found';
+
 /** What `GET /api/settings/features` answers */
 export interface FeatureState {
   configProblem?: string;
+  /** `enabled` is the value the hub last applied, which `claude-alarm codex enable` or `disable` does not change while it runs. */
+  codex: { enabled: boolean; status: CodexStatus };
   flow: { enabled: false } | {
     enabled: true;
     ais: Record<SwitchableAi, { on: boolean; installed: boolean }>;

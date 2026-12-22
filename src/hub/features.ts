@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { findAgy } from '../agy/command.js';
+import type { OwnerState } from '../codex/instance-lock.js';
 import { codexInstalled } from '../codex/transport.js';
 import type { FlowPolicy, SwitchableAi } from '../flow/policy.js';
 import { addRepo, defaultFlowConfig, removeRepo, setAiEnabled } from '../flow/settings.js';
@@ -12,9 +13,12 @@ import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import type { FeatureState, FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
+import type { CodexControl } from './codex-control.js';
+import type { CodexSupervisor } from './codex-supervisor.js';
 import { readFlowBody, type FlowManager } from './flows.js';
 
 export interface FeatureHost {
+  codex: CodexControl;
   flow(): FlowManager | undefined;
   startFlow(config: FlowConfigInput): void;
   stopFlow(): Promise<void>;
@@ -28,6 +32,9 @@ export interface FeatureOptions {
   /** Whether flows can call the AI. They always run plain `codex`, whatever `codex.command` says. */
   aiInstalled?: (ai: SwitchableAi) => boolean;
   repositoryRoot?: (dir: string) => Promise<string>;
+  makeCodexSupervisor?: (onChange: () => void) => CodexSupervisor | undefined;
+  /** Who answers on the Codex adapter's control pipe */
+  codexOwner?: () => Promise<OwnerState>;
 }
 
 export class SettingsError extends Error {
@@ -131,6 +138,11 @@ export class FeatureSettings {
 
   private async change(req: IncomingMessage, pathname: string): Promise<boolean> {
     switch (pathname) {
+      case `${FEATURES}/codex`: {
+        const { enabled } = await settingsBody(req, ['enabled']);
+        await this.host.codex.setEnabled(flag(enabled, 'enabled'));
+        return true;
+      }
       case `${FEATURES}/flow`: {
         const { enabled } = await settingsBody(req, ['enabled']);
         const on = flag(enabled, 'enabled');
@@ -156,8 +168,9 @@ export class FeatureSettings {
     }
   }
 
-  private state(): FeatureState {
-    const state: FeatureState = { flow: this.flowState() };
+  private async state(): Promise<FeatureState> {
+    const codex = await this.host.codex.status();
+    const state: FeatureState = { codex, flow: this.flowState() };
     try {
       readConfigFile();
     } catch (err) {

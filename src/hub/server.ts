@@ -1,12 +1,14 @@
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { logger } from '../shared/logger.js';
 import { randomUUID } from 'node:crypto';
 import {
+  CONFIG_DIR,
   DEFAULT_HUB_HOST,
   DEFAULT_HUB_PORT,
   WS_PATH_CHANNEL,
@@ -18,17 +20,20 @@ import {
   FLOW_FEATURE,
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
+import { controlEndpoint, queryOwner } from '../codex/instance-lock.js';
+import { codexInstalled } from '../codex/transport.js';
 import { containedRealPath, resolveVendorPath } from '../flow/paths.js';
 import { AgyConversations, agyHookEffect, readAgyHookReport, type AgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
 import { TelegramBot } from './telegram.js';
+import { CodexControl, codexCommandReader } from './codex-control.js';
 import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-supervisor.js';
 import { ConfigFileError, loadConfig, readConfigFile, updateConfig } from '../shared/config.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
-import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, FlowConfigInput, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
+import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexConfig, CodexLinkMessage, FlowConfigInput, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
 import { readAgyLimits } from '../agy/usage.js';
 import { decisionResult, FlowManager, readFlowBody, sendFlowError, type FlowManagerOptions } from './flows.js';
@@ -131,12 +136,11 @@ export class HubServer {
   private host: string;
   private port: number;
   private token?: string;
-  private codexEnabled: boolean;
   private flowOptions: HubFlowOptions;
   private flowManager?: FlowManager;
   private readonly features: FeatureSettings;
   private readonly onShutdown?: () => void | Promise<void>;
-  private codexSupervisor?: CodexSupervisor;
+  private readonly codexSupervisor: CodexControl;
   private stopping?: Promise<void>;
   private wssCodex: WebSocketServer;
   private codexAdapters = new Map<string, { ws: WebSocket; info: CodexAdapterInfo }>();
@@ -176,11 +180,12 @@ export class HubServer {
     this.host = config?.hub?.host ?? DEFAULT_HUB_HOST;
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
-    this.codexEnabled = config?.codex?.enabled === true;
     this.flowOptions = options.flow ?? {};
     this.onShutdown = options.onShutdown;
     if (config?.flow?.enabled === true) this.flowManager = this.makeFlowManager(config.flow);
+    this.codexSupervisor = this.makeCodexControl(config?.codex, options.features);
     this.features = new FeatureSettings({
+      codex: this.codexSupervisor,
       flow: () => this.flowManager,
       startFlow: (flow) => this.startFlow(flow),
       stopFlow: () => this.stopFlow(),
@@ -188,9 +193,7 @@ export class HubServer {
         this.flowManager?.configChanged();
         this.sendToLocalDashboards({ type: 'flow_config' });
       },
-      changed: () => {
-        for (const ws of this.settingsSockets) this.sendToSocket(ws, { type: 'features_changed' });
-      },
+      changed: () => this.featuresChanged(),
       stopping: () => this.stopping !== undefined,
     }, options.features);
 
@@ -278,7 +281,7 @@ export class HubServer {
         this.cleanupUploads();
         this.startHeartbeat();
         this.startUsageLimits();
-        this.startCodexAdapter();
+        this.codexSupervisor.start();
         resolve();
       });
     });
@@ -289,8 +292,7 @@ export class HubServer {
     if (this.stopping) return this.stopping;
     this.stopping = (async () => {
       await this.flowManager?.stop();
-      const adapterStopped = this.codexSupervisor?.stop();
-      this.codexSupervisor = undefined;
+      const adapterStopped = this.codexSupervisor.stop();
       const serverStopped = new Promise<void>((resolve) => {
         if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
         if (this.usageLimitsTimer) clearInterval(this.usageLimitsTimer);
@@ -1008,6 +1010,7 @@ export class HubServer {
 
   private broadcastCodexAdapters(): void {
     this.broadcastToDashboards({ type: 'codex_adapters', adapters: this.codexAdapterList() });
+    this.featuresChanged();
   }
 
   // --- Dashboard WebSocket ---
@@ -1526,16 +1529,27 @@ export class HubServer {
     }
   }
 
-  private startCodexAdapter(): void {
-    if (!this.codexEnabled) return;
-    const script = resolveAdapterScript(__dirname);
-    if (!script) {
-      logger.warn('Codex adapter is enabled but codex/main.js was not found next to the hub');
-      return;
-    }
-    this.codexSupervisor = new CodexSupervisor(script, { env: adapterEnv(process.env, { host: this.host, port: this.port }) });
-    this.codexSupervisor.start();
-    logger.info('Codex adapter started');
+  private featuresChanged(): void {
+    for (const ws of this.settingsSockets) this.sendToSocket(ws, { type: 'features_changed' });
+  }
+
+  private makeCodexControl(config: CodexConfig | undefined, options: FeatureOptions = {}): CodexControl {
+    const changed = () => this.featuresChanged();
+    const command = codexCommandReader(config?.command);
+    const makeSupervisor = options.makeCodexSupervisor ?? ((onChange: () => void) => {
+      const script = resolveAdapterScript(__dirname);
+      return script ? new CodexSupervisor(script, { env: adapterEnv(process.env, { host: this.host, port: this.port }), onChange }) : undefined;
+    });
+    return new CodexControl({
+      enabled: config?.enabled === true,
+      makeSupervisor: () => makeSupervisor(changed),
+      owner: options.codexOwner ?? (() => queryOwner(controlEndpoint(CONFIG_DIR))),
+      installed: () => codexInstalled(command()),
+      // A hub bound to an address such as Tailscale's sees this PC's own adapter come from that address, not loopback.
+      ready: () => this.codexAdapterList().some((a) => a.ready && (a.isLocal || a.host === os.hostname())),
+      stopping: () => this.stopping !== undefined,
+      changed,
+    });
   }
 
   private refreshUsageLimits(): boolean {
