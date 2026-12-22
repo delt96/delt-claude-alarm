@@ -60,11 +60,30 @@ class FakeElement {
   appendChild(child: any) { this.children.push(child); }
   replaceChildren(...children: any[]) { this.children = children; }
   addEventListener(type: string, fn: (e: any) => unknown) { (this.listeners[type] ??= []).push(fn); }
-  fire(type: string) { for (const fn of this.listeners[type] ?? []) fn({ target: this }); }
+  fire(type: string, event: Record<string, unknown> = {}) {
+    for (const fn of this.listeners[type] ?? []) fn({ target: this, preventDefault() {}, ...event });
+  }
   click() { if (!this.disabled) this.fire('click'); }
 }
 
 type Reply = { status?: number; body?: unknown };
+const FEATURES = '/api/settings/features';
+const LOGINS = '/api/settings/logins';
+const escapeText = (s: string) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function featureState(): any {
+  return {
+    codex: { enabled: true, status: 'running' },
+    agy: { enabled: false, installed: true, setup: 'off' },
+    flow: {
+      enabled: true,
+      ais: { codex: { on: true, installed: true }, gemini: { on: false, installed: true } },
+      fullAccess: false,
+      repos: [{ id: 'alarm', path: 'C:\\work\\alarm' }],
+    },
+  };
+}
+
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)); };
 
 function load() {
@@ -86,6 +105,8 @@ function load() {
   const server = {
     webhooks: [{ url: 'https://hooks.test/saved' }] as unknown,
     telegram: { botToken: '12345678...', chatId: '42', enabled: true } as Record<string, unknown>,
+    features: featureState(),
+    logins: { claude: 'in', codex: 'in', gemini: 'in' } as Record<string, string>,
   };
   const calls: { method: string; url: string; body?: any }[] = [];
   const replies: Record<string, () => Reply | Promise<Reply>> = {
@@ -93,12 +114,24 @@ function load() {
     'GET /api/telegram': () => ({ body: { telegram: server.telegram } }),
     'POST /api/webhooks': () => ({ body: { ok: true } }),
     'POST /api/telegram': () => ({ body: { ok: true } }),
+    ['GET ' + FEATURES]: () => ({ body: server.features }),
+    ['GET ' + LOGINS]: () => ({ body: server.logins }),
   };
+  for (const path of ['codex', 'agy', 'flow', 'flow/ai', 'flow/full-access', 'flow/repos', 'flow/repos/delete']) {
+    replies[`POST ${FEATURES}/${path}`] = () => ({ body: { ok: true } });
+  }
+  const page = new FakeElement('window');
+  const sockets: any[] = [];
   const ctx: Record<string, any> = {
     $,
     state: { canConfigure: false, settingsPane: undefined },
     document: { body, createElement: (tag: string) => new FakeElement(tag) },
-    esc: (s: string) => s,
+    window: page,
+    location: { protocol: 'http:', host: '127.0.0.1:7900' },
+    WebSocket: class { constructor() { sockets.push(this); } },
+    hideTokenForm() {},
+    confirm: () => assert.fail('nothing should be asked'),
+    esc: escapeText,
     setTimeout: () => assert.fail('the settings screen must not leave by itself'),
     fetch: async (url: string, options: { method?: string; body?: string } = {}) => {
       const method = options.method ?? 'GET';
@@ -108,6 +141,8 @@ function load() {
     },
   };
   vm.createContext(ctx);
+  vm.runInContext(slice('  function escAttr(', '  function formatDuration('), ctx);
+  vm.runInContext(slice('  // --- WebSocket ---', '  // --- flow helpers ---'), ctx);
   vm.runInContext(slice('  // --- flow helpers ---', '  // --- Render ---'), ctx);
   vm.runInContext(slice('  // --- Settings screen ---', '  // Refresh relative times'), ctx);
   const posts = () => calls.filter((c) => c.method === 'POST');
@@ -116,7 +151,18 @@ function load() {
   const visiblePanes = () => ['Features', 'Webhook', 'Telegram'].filter((name) => !$('#pane' + name).hidden);
   const currentNav = () => ['Features', 'Webhook', 'Telegram'].filter((name) => $('#nav' + name).attributes['aria-current'] === 'page');
   const open = async () => { $('#settingsToggle').click(); await settle(); };
-  return { ctx, $, body, server, calls, replies, posts, reads, urls, visiblePanes, currentNav, open };
+  const openFeatures = async () => { ctx.applySettingsAccess(['feature_settings']); await open(); };
+  const push = async () => { ctx.handleMessage({ type: 'features_changed' }); await settle(); };
+  const press = async (row: string) => { $('#feature-' + row).click(); await settle(); };
+  const shown = (row: string) => ({
+    on: $('#feature-' + row).attributes['aria-checked'] === 'true',
+    disabled: $('#feature-' + row).disabled,
+    error: $(`#feature-${row}-error`).textContent,
+  });
+  return {
+    ctx, $, body, server, calls, replies, posts, reads, urls, visiblePanes, currentNav, open,
+    elements, page, sockets, openFeatures, push, press, shown,
+  };
 }
 
 function deferred() {
@@ -413,4 +459,433 @@ test('Telegram Cancel puts the saved values, the typed token and the step back',
   assert.equal($('#tgStep2').style.display, 'block');
   assert.equal($('#tgStep3').style.display, 'none');
   assert.equal(ctx.currentView(), 'settings');
+});
+
+function loadFeatureView() {
+  const ctx: Record<string, any> = {};
+  vm.createContext(ctx);
+  vm.runInContext(slice('  // --- settings helpers ---', '  // --- end settings helpers ---'), ctx);
+  // Copied out of the sandbox: its objects have other prototypes.
+  return (features: any, logins: any = null, busy = new Map<string, boolean>()) =>
+    JSON.parse(JSON.stringify(ctx.featureView(features, logins, busy)));
+}
+const SWITCHES = ['codex', 'agy', 'flow', 'gpt', 'gemini', 'fullAccess'];
+
+test('featureView words every Codex status and the sign-in', () => {
+  const view = loadFeatureView();
+  const notes: Record<string, string> = {
+    off: 'Off',
+    running: 'Running',
+    waiting: 'Waiting for Codex',
+    stopping: 'Stopping…',
+    stopped: 'Stopped. Turn it off and on to start it again',
+    external: 'Running outside the hub (claude-alarm codex start)',
+    not_found: 'Codex was not found on this PC',
+  };
+  for (const [status, text] of Object.entries(notes)) {
+    const enabled = !['off', 'stopping'].includes(status);
+    const { codex } = view({ ...featureState(), codex: { enabled, status } });
+    assert.deepEqual(codex, { on: enabled, disabled: false, note: 'Show Codex chats on the dashboard · ' + text });
+  }
+  const signedOut = view(featureState(), { claude: 'in', codex: 'out', gemini: 'out' });
+  assert.equal(signedOut.codex.note, 'Show Codex chats on the dashboard · Running · Not signed in: run codex login');
+  assert.equal(signedOut.agy.note,
+    'Show agy windows on the dashboard · Restart open agy windows after changing · Not signed in: run agy login');
+  for (const login of ['in', 'missing', 'unknown']) {
+    const quiet = view(featureState(), { claude: 'in', codex: login, gemini: login });
+    assert.doesNotMatch(quiet.codex.note + quiet.agy.note, /signed in/, login);
+  }
+});
+
+test('featureView words the agy setup and only blocks what the hub refuses', () => {
+  const view = loadFeatureView();
+  const agy = (state: any) => view({ ...featureState(), agy: { enabled: state.setup === 'on', installed: true, ...state } }).agy;
+  const text = (rest: string) => 'Show agy windows on the dashboard · ' + rest;
+  const restart = text('Restart open agy windows after changing');
+  assert.deepEqual(agy({ setup: 'on' }), { on: true, disabled: false, note: restart });
+  assert.deepEqual(agy({ setup: 'off' }), { on: false, disabled: false, note: restart });
+  assert.deepEqual(agy({ setup: 'partial' }), { on: false, disabled: false, note: text('Partly set up. Turn it on to repair') });
+  assert.deepEqual(agy({ setup: 'unreadable', file: 'C:\\x\\settings.json' }),
+    { on: false, disabled: true, note: text("C:\\x\\settings.json can't be read as JSON. Fix the file first") });
+
+  const missing = text('agy is not installed on this PC');
+  assert.deepEqual(agy({ setup: 'off', installed: false }), { on: false, disabled: true, note: missing });
+  assert.deepEqual(agy({ setup: 'on', installed: false }), { on: true, disabled: false, note: missing });
+  assert.deepEqual(agy({ setup: 'partial', installed: false }),
+    { on: false, disabled: true, note: missing + '. Run claude-alarm agy uninstall to remove what is left' });
+});
+
+test('featureView shows the Flow rows only while Flow is on', () => {
+  const view = loadFeatureView();
+  const off = view({ ...featureState(), flow: { enabled: false } });
+  assert.deepEqual(Object.keys(off).sort(), ['agy', 'codex', 'flow']);
+  assert.deepEqual(off.flow, { on: false, disabled: false, note: 'Run multi-step work from the dashboard' });
+
+  const state = featureState();
+  const on = view(state);
+  assert.equal(on.flow.on, true);
+  assert.equal(on.models.note, 'Claude is always available');
+  assert.equal(on.repos.note, '');
+  assert.deepEqual(on.fullAccess,
+    { on: false, disabled: false, note: 'Agents run commands without asking and can change files outside the worktree' });
+  state.flow.repos = [];
+  assert.equal(view(state).repos.note, 'No repositories yet. Add one to start a flow.');
+
+  state.flow.ais = { codex: { on: true, installed: false }, gemini: { on: false, installed: false } };
+  const missing = view(state, { claude: 'out', codex: 'missing', gemini: 'missing' });
+  assert.equal(missing.gpt.on, true);
+  assert.equal(missing.gpt.disabled, false, 'one that is on can still be turned off');
+  assert.equal(missing.gemini.disabled, true);
+  assert.equal(missing.models.note,
+    'Claude is always available · Claude is not signed in: run claude auth login · GPT is not installed · Gemini is not installed');
+  assert.equal(view(featureState(), { claude: 'missing' }).models.note,
+    'Claude is always available · Claude Code was not found on this PC');
+});
+
+test('featureView locks everything before the first read and while config.json is broken', () => {
+  const view = loadFeatureView();
+  const unread = view(null);
+  assert.deepEqual(unread.codex, { on: false, disabled: true, note: 'Show Codex chats on the dashboard' });
+  for (const row of ['agy', 'flow']) assert.equal(unread[row].disabled, true, row);
+  const locked = view({ ...featureState(), configProblem: BROKEN });
+  for (const row of [...SWITCHES, 'repos']) assert.equal(locked[row].disabled, true, row);
+  assert.equal(locked.codex.on, true);
+});
+
+test('featureView keeps the pressed value of a busy row', () => {
+  const rows = loadFeatureView()(featureState(), null, new Map([['codex', false], ['gemini', true]]));
+  assert.deepEqual([rows.codex.on, rows.codex.disabled], [false, true]);
+  assert.deepEqual([rows.gemini.on, rows.gemini.disabled], [true, true]);
+  assert.equal(rows.flow.disabled, false);
+});
+
+test('every switch is a named switch in the page', () => {
+  const names: Record<string, string> = {
+    codex: 'Codex (GPT)', agy: 'Gemini (agy)', flow: 'Flow',
+    gpt: 'Models in Flow: GPT', gemini: 'Models in Flow: Gemini', fullAccess: 'Allow implementation (full access)',
+  };
+  for (const [row, name] of Object.entries(names)) {
+    const tag = html.match(new RegExp('<button[^>]*\\bid="feature-' + row + '"[^>]*>'))![0];
+    for (const attr of ['type="button"', 'role="switch"', 'aria-checked="false"', `aria-label="${name}"`, ' disabled']) {
+      assert.ok(tag.includes(attr), row + ' has no ' + attr);
+    }
+  }
+});
+
+test('opening Features shows the state and the sign-ins', async () => {
+  const { $, server, reads, openFeatures, shown } = load();
+  server.logins.codex = 'out';
+  assert.deepEqual(shown('codex'), { on: false, disabled: true, error: '' }, 'locked before it is read');
+  await openFeatures();
+  assert.deepEqual(shown('codex'), { on: true, disabled: false, error: '' });
+  assert.deepEqual(shown('gemini'), { on: false, disabled: false, error: '' });
+  assert.match($('#feature-codex-note').textContent, /Running · Not signed in: run codex login$/);
+  assert.equal($('#featureFlowRows').hidden, false);
+  assert.match($('#repoList').innerHTML, /title="alarm"[\s\S]*C:\\work\\alarm/);
+  assert.equal(reads(FEATURES), 1);
+  assert.equal(reads(LOGINS), 1);
+});
+
+test('the features show while the sign-ins are still being read', async () => {
+  const { replies, openFeatures, shown } = load();
+  replies['GET ' + LOGINS] = () => new Promise<Reply>(() => {});
+  await openFeatures();
+  assert.equal(shown('codex').disabled, false);
+});
+
+test('nothing is read while Features is not on screen, and opening it again shows the new state', async () => {
+  const { $, page, server, reads, open, openFeatures, push, shown } = load();
+  await openFeatures();
+  $('#navWebhook').click();
+  await push();
+  page.fire('focus');
+  $('#settingsToggle').click();
+  server.features.codex = { enabled: false, status: 'off' };
+  await push();
+  page.fire('focus');
+  await settle();
+  assert.equal(reads(FEATURES), 1);
+  assert.equal(reads(LOGINS), 1);
+
+  await open();
+  assert.equal(reads(FEATURES), 1, 'Webhook is still the open pane');
+  $('#navFeatures').click();
+  await settle();
+  assert.equal(shown('codex').on, false);
+  $('#settingsToggle').click();
+  server.features.codex = { enabled: true, status: 'waiting' };
+  await push();
+  await open();
+  assert.equal(shown('codex').on, true);
+});
+
+test('a push reads the state; focus and a reconnect read the sign-ins too', async () => {
+  const { ctx, page, sockets, reads, openFeatures, push } = load();
+  await openFeatures();
+  await push();
+  assert.deepEqual([reads(FEATURES), reads(LOGINS)], [2, 1]);
+  page.fire('focus');
+  await settle();
+  assert.deepEqual([reads(FEATURES), reads(LOGINS)], [3, 2]);
+  ctx.connect();
+  sockets[0].onopen();
+  await settle();
+  assert.deepEqual([reads(FEATURES), reads(LOGINS)], [4, 3]);
+});
+
+test('an older read never replaces a newer one', async () => {
+  const { server, replies, openFeatures, push, shown } = load();
+  const first = deferred();
+  replies['GET ' + FEATURES] = () => first.promise;
+  await openFeatures();
+  const newer = featureState();
+  newer.codex = { enabled: false, status: 'off' };
+  replies['GET ' + FEATURES] = () => ({ body: newer });
+  await push();
+  assert.deepEqual(shown('codex'), { on: false, disabled: false, error: '' });
+  first.resolve({ body: server.features });
+  await settle();
+  assert.equal(shown('codex').on, false);
+});
+
+test('a switch does not flip back while a newer read is pending', async () => {
+  const { server, replies, posts, openFeatures, push, press, shown } = load();
+  await openFeatures();
+  const own = deferred();
+  const newer = deferred();
+  replies['GET ' + FEATURES] = () => own.promise;
+  await press('codex');
+  assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/codex', body: { enabled: false } }]);
+  replies['GET ' + FEATURES] = () => newer.promise;
+  await push();
+  own.resolve({ body: server.features });
+  await settle();
+  assert.deepEqual(shown('codex'), { on: false, disabled: true, error: '' });
+  newer.resolve({ body: { ...featureState(), codex: { enabled: false, status: 'off' } } });
+  await settle();
+  assert.deepEqual(shown('codex'), { on: false, disabled: false, error: '' });
+});
+
+test('a push during the request keeps the pressed value', async () => {
+  const { $, server, replies, openFeatures, push, press, shown } = load();
+  await openFeatures();
+  const post = deferred();
+  replies[`POST ${FEATURES}/codex`] = () => post.promise;
+  await press('codex');
+  server.features.codex.status = 'waiting';
+  await push();
+  assert.match($('#feature-codex-note').textContent, /Waiting for Codex/, 'the new state is on screen');
+  assert.deepEqual(shown('codex'), { on: false, disabled: true, error: '' });
+  assert.equal(shown('flow').disabled, false, 'only the pressed row waits');
+  server.features.codex = { enabled: false, status: 'off' };
+  post.resolve({ body: { ok: true } });
+  await settle();
+  assert.deepEqual(shown('codex'), { on: false, disabled: false, error: '' });
+});
+
+test('a refused switch goes back and shows the reason', async () => {
+  const { replies, reads, openFeatures, press, shown } = load();
+  const reason = 'A run is in progress (SDD). Cancel it or wait until it stops.';
+  await openFeatures();
+  replies[`POST ${FEATURES}/flow`] = () => ({ status: 409, body: { error: reason } });
+  await press('flow');
+  assert.deepEqual(shown('flow'), { on: true, disabled: false, error: reason });
+  assert.equal(reads(FEATURES), 2, 'the state is read again after a refusal too');
+
+  const post = deferred();
+  replies[`POST ${FEATURES}/flow`] = () => post.promise;
+  await press('flow');
+  assert.deepEqual(shown('flow'), { on: false, disabled: true, error: '' }, 'pressing again clears the reason');
+  post.resolve({ body: { ok: true } });
+  await settle();
+});
+
+test('a lost connection frees the switch, says so and keeps the last state', async () => {
+  const { $, replies, openFeatures, push, press, shown } = load();
+  const lost = () => { throw new TypeError('Failed to fetch'); };
+  await openFeatures();
+  const read = replies['GET ' + FEATURES];
+  replies[`POST ${FEATURES}/codex`] = lost;
+  replies['GET ' + FEATURES] = lost;
+  await press('codex');
+  assert.deepEqual(shown('codex'), { on: true, disabled: false, error: 'Connection error' });
+  assert.equal($('#featuresLoadError').textContent, 'Connection error');
+  replies['GET ' + FEATURES] = read;
+  await push();
+  assert.equal($('#featuresLoadError').textContent, '');
+});
+
+test('a failed read during a request does not free the switch', async () => {
+  const { replies, openFeatures, push, press, shown } = load();
+  await openFeatures();
+  replies[`POST ${FEATURES}/codex`] = () => new Promise<Reply>(() => {});
+  await press('codex');
+  replies['GET ' + FEATURES] = () => { throw new TypeError('Failed to fetch'); };
+  await push();
+  assert.deepEqual(shown('codex'), { on: false, disabled: true, error: '' });
+});
+
+test('a broken config.json locks the switches and says why', async () => {
+  const { $, server, posts, openFeatures, push, press, shown } = load();
+  server.features.configProblem = BROKEN;
+  await openFeatures();
+  assert.equal($('#featuresProblem').textContent, BROKEN + '. Nothing is saved until the file is fixed.');
+  for (const row of SWITCHES) {
+    assert.equal(shown(row).disabled, true, row);
+    await press(row);
+  }
+  assert.equal($('#repoAdd').disabled, true);
+  assert.equal($('#repoList').querySelectorAll('[data-rm]')[0].disabled, true);
+  $('#repoPath').value = 'C:\\work\\new';
+  $('#repoPath').fire('keydown', { key: 'Enter' });
+  await settle();
+  assert.deepEqual(posts(), []);
+  delete server.features.configProblem;
+  await push();
+  assert.equal($('#featuresProblem').textContent, '');
+  assert.equal($('#repoAdd').disabled, false);
+  assert.equal($('#repoList').querySelectorAll('[data-rm]')[0].disabled, false);
+});
+
+test('every switch asks for the opposite of what it shows', async () => {
+  const { posts, openFeatures, press } = load();
+  await openFeatures();
+  for (const row of ['codex', 'agy', 'flow', 'gpt', 'gemini']) await press(row);
+  assert.deepEqual(posts().map(({ url, body }) => [url.slice(FEATURES.length), body]), [
+    ['/codex', { enabled: false }],
+    ['/agy', { enabled: true }],
+    ['/flow', { enabled: false }],
+    ['/flow/ai', { ai: 'codex', enabled: false }],
+    ['/flow/ai', { ai: 'gemini', enabled: true }],
+  ]);
+});
+
+test('full access asks first', async () => {
+  const { ctx, server, posts, openFeatures, press, shown } = load();
+  await openFeatures();
+  const asked: string[] = [];
+  ctx.confirm = (text: string) => { asked.push(text); return false; };
+  await press('fullAccess');
+  assert.deepEqual(asked, ['Allow implementation with full access?\n\nImplementation agents run commands without asking and can change files outside the worktree.']);
+  assert.deepEqual(posts(), []);
+  assert.deepEqual(shown('fullAccess'), { on: false, disabled: false, error: '' });
+
+  ctx.confirm = () => true;
+  server.features.flow.fullAccess = true;
+  await press('fullAccess');
+  assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/full-access', body: { enabled: true, confirmed: true } }]);
+  ctx.confirm = () => assert.fail('turning it off asks nothing');
+  await press('fullAccess');
+  assert.deepEqual(posts()[1].body, { enabled: false });
+});
+
+test('turning Flow off asks about an unsaved edit first', async () => {
+  const { ctx, $, server, posts, openFeatures, press, shown } = load();
+  ctx.showView('flow');
+  await openFeatures();
+  let answer = false;
+  $('#flowView iframe').contentWindow = { flowCanLeave: () => answer };
+  await press('flow');
+  assert.deepEqual(posts(), []);
+  assert.equal(shown('flow').on, true);
+  answer = true;
+  server.features.flow = { enabled: false };
+  await press('flow');
+  assert.deepEqual(posts().map((c) => c.body), [{ enabled: false }]);
+  assert.equal($('#featureFlowRows').hidden, true);
+  $('#flowView iframe').contentWindow = { flowCanLeave: () => assert.fail('turning it on drops nothing') };
+  await press('flow');
+  assert.deepEqual(posts()[1].body, { enabled: true });
+});
+
+test('a push while typing keeps the path in the box', async () => {
+  const { $, server, elements, openFeatures, push } = load();
+  await openFeatures();
+  const box = $('#repoPath');
+  box.value = 'C:\\work\\half';
+  server.features.flow.repos.push({ id: 'other', path: 'C:\\work\\other' });
+  await push();
+  assert.match($('#repoList').innerHTML, /C:\\work\\other/);
+  assert.equal($('#repoPath'), box);
+  assert.equal(box.value, 'C:\\work\\half');
+  assert.equal(box.disabled, false);
+  const pane = slice('<div id="paneFeatures"', '<div class="settings-form" id="paneWebhook"');
+  assert.match(pane, /<input[^>]*id="repoPath"[^>]*placeholder="C:\\path\\to\\git\\repo"/);
+  for (const [selector, el] of elements) {
+    if (selector === '#repoList' || !pane.includes(`id="${selector.slice(1)}"`)) continue;
+    assert.equal(el.innerHTML, '', selector + ' was drawn again');
+    assert.equal(el.children.length, 0, selector + ' was drawn again');
+  }
+});
+
+test('a push that changes no repository keeps the drawn list', async () => {
+  const { $, server, openFeatures, push } = load();
+  await openFeatures();
+  const button = $('#repoList').querySelectorAll('[data-rm]')[0];
+  server.features.codex.status = 'waiting';
+  await push();
+  assert.equal($('#repoList').querySelectorAll('[data-rm]')[0], button, 'its focus would be lost');
+});
+
+test('a refused repository stays in the box', async () => {
+  const { $, replies, posts, openFeatures } = load();
+  await openFeatures();
+  const typed = '"C:\\work\\없음"';
+  $('#repoPath').value = typed;
+  replies[`POST ${FEATURES}/flow/repos`] = () => ({ status: 400, body: { error: 'Folder not found' } });
+  $('#repoAdd').click();
+  await settle();
+  assert.deepEqual(posts()[0].body, { path: typed });
+  assert.equal($('#repoPath').value, typed);
+  assert.equal($('#feature-repos-error').textContent, 'Folder not found');
+
+  replies[`POST ${FEATURES}/flow/repos`] = () => ({ body: { ok: true } });
+  $('#repoAdd').click();
+  await settle();
+  assert.equal($('#repoPath').value, '');
+  assert.equal($('#feature-repos-error').textContent, '');
+});
+
+test('one repository request at a time, and a path typed meanwhile stays', async () => {
+  const { $, replies, posts, openFeatures } = load();
+  await openFeatures();
+  const box = $('#repoPath');
+  const enter = async (isComposing = false) => { box.fire('keydown', { key: 'Enter', isComposing }); await settle(); };
+  box.value = 'C:\\work\\한글';
+  await enter(true);
+  assert.deepEqual(posts(), [], 'Enter that ends a composition adds nothing');
+  const post = deferred();
+  replies[`POST ${FEATURES}/flow/repos`] = () => post.promise;
+  await enter();
+  assert.equal($('#repoAdd').disabled, true);
+  assert.equal($('#repoList').querySelectorAll('[data-rm]')[0].disabled, true);
+  assert.equal(box.disabled, false);
+  box.value = 'C:\\work\\next';
+  await enter();
+  assert.equal(posts().length, 1);
+  post.resolve({ body: { ok: true } });
+  await settle();
+  assert.equal(box.value, 'C:\\work\\next');
+  assert.equal($('#repoAdd').disabled, false);
+});
+
+test('Remove sends the id and an emptied list says what to do', async () => {
+  const { $, server, posts, openFeatures } = load();
+  await openFeatures();
+  server.features.flow.repos = [];
+  $('#repoList').querySelectorAll('[data-rm]')[0].click();
+  await settle();
+  assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/repos/delete', body: { id: 'alarm' } }]);
+  assert.equal($('#repoList').innerHTML, '');
+  assert.equal($('#feature-repos-note').textContent, 'No repositories yet. Add one to start a flow.');
+});
+
+test('a path with markup is listed as text', async () => {
+  const { $, server, openFeatures } = load();
+  server.features.flow.repos = [{ id: 'x', path: '/tmp/"<img src=x onerror=alert(1)>' }];
+  await openFeatures();
+  const list = $('#repoList').innerHTML;
+  assert.doesNotMatch(list, /<img/);
+  assert.match(list, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(list, /aria-label="Remove \/tmp\/&quot;&lt;img/);
 });
