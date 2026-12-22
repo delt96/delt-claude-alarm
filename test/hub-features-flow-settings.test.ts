@@ -152,6 +152,16 @@ test('the same repository is not added twice', async (t) => {
   assert.deepEqual(fx.saved().flow.repos.map((r: { id: string }) => r.id), ['repo', 'other']);
 });
 
+test('a repository saved while the saved ones are being read is not added again', async (t) => {
+  const { fx } = await startHub(t, { repos: [] });
+  const repo = gitRepo(path.join(fx.dir, 'wanted'));
+  // Reading this one takes a git call, and the other requests save meanwhile.
+  await accepted(fx, REPOS, { path: gitRepo(path.join(fx.dir, 'saved')) });
+  const statuses = (await Promise.all(Array.from({ length: 5 }, () => fx.post(REPOS, { path: repo })))).map((res) => res.status);
+  assert.deepEqual(statuses.sort(), [200, 409, 409, 409, 409]);
+  assert.equal((await flowState(fx)).repos.length, 2);
+});
+
 test('two requests for one repository at the same time add it once', async (t) => {
   const { gate, waiting, repositoryRoot } = gatedLookup();
   const { fx } = await startHub(t, { repos: [] }, { repositoryRoot });
