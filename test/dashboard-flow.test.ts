@@ -2179,19 +2179,20 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
   const page = FLOW_HTML.slice(FLOW_HTML.indexOf('<body>'), FLOW_HTML.indexOf('<script'));
   const fixed = new Map<string, El>();
   for (const [tag, id] of page.matchAll(/<[^>]*\bid="([^"]+)"[^>]*>/g)) fixed.set(id, makeEl(/\shidden[\s>]/.test(tag)));
-  // Elements the script writes as markup live until that markup changes.
-  const drawn = new Map<string, { markup: string; el: El }>();
+  // Reassigning innerHTML replaces elements even when the new string is identical.
+  const drawn = new Map<string, { parent: El; writes: number; el: El }>();
   const $ = (sel: string): any => {
     const id = sel.match(/^#([\w-]+)$/)?.[1];
     if (!id) return null;
     if (fixed.has(id)) return fixed.get(id);
-    const markup = [...fixed.values()].map((el) => el.innerHTML).find((html) => html.includes(' id="' + id + '"'));
-    if (!markup) return null;
-    if (drawn.get(id)?.markup !== markup) {
-      const tag = markup.match(new RegExp('<[^>]* id="' + id + '"[^>]*>'))![0];
+    const parent = [...fixed.values()].find((el) => el.innerHTML.includes(' id="' + id + '"'));
+    if (!parent) return null;
+    const previous = drawn.get(id);
+    if (previous?.parent !== parent || previous.writes !== parent.writes) {
+      const tag = parent.innerHTML.match(new RegExp('<[^>]* id="' + id + '"[^>]*>'))![0];
       const el = makeEl(/\shidden[\s>]/.test(tag));
       el.disabled = /\sdisabled[\s>]/.test(tag);
-      drawn.set(id, { markup, el });
+      drawn.set(id, { parent, writes: parent.writes, el });
     }
     return drawn.get(id)!.el;
   };
@@ -2337,6 +2338,18 @@ test('choosing any flow opens it for editing', async () => {
     assert.ok(page.$('#flowCopy'));
   }
   assert.deepEqual(page.requests.map((r) => r.url), [META, RUNS, DEFS]);
+});
+
+test('the empty graph hint is shown only when there is no flow in either view', async () => {
+  const page = await openFlowPage();
+  assert.equal(page.$('#editGraphEmpty').hidden, true);
+  chooseView(page, 'runs');
+  assert.equal(page.$('#graphEmpty').hidden, true);
+
+  const empty = await openFlowPage({ defs: { ...flowDefs(), defs: [], presets: [] }, meta: flowMeta({ flows: [] }) });
+  assert.equal(empty.$('#editGraphEmpty').hidden, false);
+  chooseView(empty, 'runs');
+  assert.equal(empty.$('#graphEmpty').hidden, false);
 });
 
 test('saving a built-in flow asks for a name and leaves the original', async () => {
@@ -2529,15 +2542,19 @@ test('revert and leaving discard edits, including a copied draft', async () => {
 });
 
 test('a delete refused as changed reloads and says so', async () => {
-  for (const action of ['delete', 'cancel', 'gone']) {
+  for (const action of ['delete', 'cancel', 'gone', 'clean']) {
     const page = await openFlowPage();
-    await editFlowPage(page);
+    if (action === 'clean') chooseStep(page, 'implement');
+    else await editFlowPage(page);
     page.confirmAnswers.push(true);
     page.$('#flowDelete').fire('click');
     const first = page.pending(DEFS + '/mine/delete');
     assert.deepEqual(first.body, { baseHash: 'h1' });
     await first.reply(409, { error: 'conflict' });
-    const external = { ...myFlow(), name: '새로 읽은 이름' };
+    const external = {
+      ...myFlow(), name: '새로 읽은 이름',
+      nodes: myFlow().nodes.map((n) => n.id === 'implement' ? { ...n, label: '새로 읽은 구현' } : n),
+    };
     await readFlows(page, { ...flowDefs(), hash: 'h2', defs: action === 'gone' ? [] : [external] });
     if (action === 'gone') {
       assert.match(page.notice(), /이미 지워졌습니다/);
@@ -2545,6 +2562,31 @@ test('a delete refused as changed reloads and says so', async () => {
       continue;
     }
     assert.match(page.notice(), /다른 곳에서 바뀌었습니다\. 확인 뒤 다시 지우세요/);
+    if (action === 'clean') {
+      const newest = {
+        ...external, name: '다시 바뀐 이름',
+        nodes: external.nodes.map((n) => n.id === 'implement' ? { ...n, label: '다시 바뀐 구현' } : n),
+      };
+      const checkEdit = (name: string, label: string) => {
+        assert.ok(page.$('#flowList').innerHTML.includes(name), 'the list shows ' + name);
+        assert.ok(page.$('#editRows').innerHTML.includes(label), 'the rows show ' + label);
+        assert.equal(page.$('#editSide').querySelector('[data-field="label"]').value, label);
+        assert.equal(page.window.flowHasUnsaved(), false);
+      };
+      checkEdit(external.name, '새로 읽은 구현');
+      page.push({ type: 'flow_config' });
+      await readFlows(page, { ...flowDefs(), hash: 'h3', defs: [newest] });
+      checkEdit(newest.name, '다시 바뀐 구현');
+      page.confirmAnswers.push(true);
+      page.$('#flowDelete').fire('click');
+      assert.match(page.confirms[1], /다시 바뀐 이름[^]*다른 곳에서 바뀐 내용까지 지웁니다/);
+      const second = page.pending(DEFS + '/mine/delete');
+      assert.deepEqual(second.body, { baseHash: 'h3' });
+      await second.reply(200, { id: 'mine', hash: 'h4' });
+      await readFlows(page, { ...flowDefs(), hash: 'h4', defs: [] });
+      assert.doesNotMatch(page.$('#flowList').innerHTML, /data-flow-id="mine"/);
+      continue;
+    }
     page.confirmAnswers.push(action === 'delete');
     page.$('#flowDelete').fire('click');
     assert.match(page.confirms[1], /새로 읽은 이름[^]*다른 곳에서 바뀐 내용까지 지웁니다/);
@@ -2571,6 +2613,21 @@ test('a delete refused as changed reloads and says so', async () => {
       assert.match(page.$('#flowList').innerHTML, /새로 읽은 이름/);
     }
   }
+});
+
+test('a delete conflict with the same hash shows the hub reason without offering to delete external changes', async () => {
+  const page = await openFlowPage();
+  const error = '파일이 사용 중 — 잠시 뒤 다시 시도';
+  page.confirmAnswers.push(true, true);
+  page.$('#flowDelete').fire('click');
+  const first = page.pending(DEFS + '/mine/delete');
+  await first.reply(409, { error });
+  await readFlows(page);
+  assert.ok(page.notice().includes('지우지 못함: ' + error), page.notice());
+  page.$('#flowDelete').fire('click');
+  assert.equal(page.confirms[1], page.confirms[0]);
+  assert.doesNotMatch(page.confirms[1], /다른 곳에서 바뀐 내용까지 지웁니다/);
+  assert.deepEqual(page.pending(DEFS + '/mine/delete').body, first.body);
 });
 
 test('an old read that ends after a save changes nothing', async () => {
@@ -2814,6 +2871,52 @@ test('refreshing an implement tab updates the current pickers and preserves form
   for (const picker of boxes()) {
     assert.match(picker.innerHTML, /GPT-6\.3-Astra[^]*title="reader unavailable">목록을 다시 읽지 못했습니다/);
   }
+});
+
+test('accepted settings redraw only changed role pickers and the full access line', async () => {
+  const oldModels = { codex: { list: [{ name: 'Old model', options: [{ model: 'old', effort: 'high' }] }], readAt: NOW } };
+  const newModels = { gemini: { list: [{ name: 'New model', options: [{ model: 'new', effort: 'low' }] }], readAt: NOW + MIN } };
+  const page = await openFlowPage({ meta: flowMeta({ models: oldModels, disabledAis: ['gemini'] }) });
+  chooseStep(page, 'implement');
+  const { $, document, push } = page;
+  const side = $('#editSide');
+  const pickers = [$('#conductor').querySelector('[data-role-field]'), side.querySelector('[data-role-field]')];
+  for (const picker of pickers) {
+    assert.match(picker.innerHTML, /Old model/);
+    picker.querySelector('details').open = true;
+    picker.querySelector('.role-choices').scrollTop = 42;
+  }
+  assert.match(side.innerHTML, /켜짐 \(전역 설정\)/);
+  const label = side.querySelector('[data-field="label"]');
+  label.focus();
+  label.value = '고치는 중';
+  label.fire('input');
+
+  const meta = flowMeta({ models: { ...oldModels, ...newModels }, disabledAis: ['codex'], geminiWrite: true });
+  const defs = flowDefs(false);
+  push({ type: 'flow_config' });
+  await readFlows(page, defs, meta);
+  assert.equal(side.querySelector('[data-field="label"]'), label);
+  assert.equal(document.activeElement, label);
+  assert.equal(label.value, '고치는 중');
+  for (const picker of pickers) {
+    assert.match(picker.innerHTML, /New model/);
+    assert.doesNotMatch(picker.innerHTML, /Old model/);
+    assert.equal(picker.querySelector('details').open, true);
+    assert.equal(picker.querySelector('.role-choices').scrollTop, 42);
+  }
+  assert.equal($('#editFullAccess').textContent, '꺼짐 (전역 설정)');
+  assert.ok(pickers[0].querySelector('[data-role-add]:not([disabled])'), 'Gemini is offered to the conductor');
+  assert.equal(pickers[1].querySelector('[data-role-add]:not([disabled])'), null);
+
+  const choices = pickers.map((picker) => picker.querySelector('[data-role-add]'));
+  const access = $('#editFullAccess');
+  page.window.fire('focus');
+  await readFlows(page, defs, meta);
+  assert.equal($('#conductor').querySelector('[data-role-field]'), pickers[0]);
+  assert.equal(side.querySelector('[data-role-field]'), pickers[1]);
+  for (const [i, picker] of pickers.entries()) assert.equal(picker.querySelector('[data-role-add]'), choices[i]);
+  assert.equal($('#editFullAccess'), access);
 });
 
 test('a run update does not redraw rows while a step is dragged', async () => {
@@ -3113,6 +3216,29 @@ test('the settings button shows only where the dashboard may open Features', asy
     assert.match(other.notice(), /등록된 저장소가 없습니다/);
     assert.equal(other.$('#openSettings'), null);
   }
+});
+
+test('window focus keeps notice buttons in place until the notice changes', async () => {
+  let opened = 0;
+  const parent = { canOpenFeatureSettings: () => true, openFeatureSettings: () => { opened++; } };
+  const meta = flowMeta({ repos: [], empty: true });
+  const page = await openFlowPage({ meta, parent });
+  const { $, window } = page;
+  const settings = $('#openSettings');
+  const reload = $('#reloadMeta');
+  assert.ok(settings, 'the notice offers to open Settings');
+  assert.ok(reload, 'the notice offers to read Flow settings again');
+  window.fire('focus');
+  await readFlows(page, flowDefs(), meta);
+  assert.equal($('#openSettings'), settings);
+  assert.equal($('#reloadMeta'), reload);
+  settings.fire('click');
+  assert.equal(opened, 1);
+  reload.fire('click');
+  await readFlows(page);
+  assert.equal($('#openSettings'), null);
+  assert.equal($('#reloadMeta'), null);
+  assert.equal(page.notice(), '');
 });
 
 test('the implement form says where full access is set', () => {

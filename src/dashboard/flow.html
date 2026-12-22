@@ -2754,6 +2754,7 @@
       if (revision !== modelsRevision) meta.models = state.meta.models;
       state.meta = meta;
       setKnownModels(meta.models);
+      renderEditPolicy();
     }
     state.metaError = error;
     renderStart();
@@ -2777,6 +2778,7 @@
       if (source) openEdit(editFrom(source, !defs.defs.length));
     }
     syncEdit();
+    renderEditPolicy();
     renderStart();
     return defs;
   }
@@ -3079,7 +3081,7 @@
 
   function syncEdit() {
     const { edit, defs } = state;
-    if (!edit || !defs || state.editBusy || edit.deleteTarget || stepDrag || laneRename !== null || flowRename !== null) return;
+    if (!edit || !defs || state.editBusy || stepDrag || laneRename !== null || flowRename !== null) return;
     const active = document.activeElement;
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(active?.tagName) && $('#editSide').contains(active)) return;
     const plan = reopenPlan(edit, defs);
@@ -3090,7 +3092,10 @@
     } else if (edit.origin === 'preset') {
       edit.hash = defs.hash;
     } else {
-      openEdit(editFrom(sourceFor(defs, edit), false), state.editNode);
+      const source = sourceFor(defs, edit);
+      const next = editFrom(source, false);
+      if (edit.deleteTarget) next.deleteTarget = { name: source.name, hash: defs.hash };
+      openEdit(next, state.editNode);
     }
   }
 
@@ -3126,8 +3131,11 @@
   }
 
   async function deleteFlow() {
+    if (state.edit?.deleteTarget) syncEdit();
     const edit = state.edit;
     if (!edit || edit.origin !== 'own' || state.editBusy || state.flowOff) return;
+    // A focused field can defer reopening a clean edit. Wait until it shows the content named in the retry.
+    if (edit.deleteTarget && !hasUnsavedEdit() && edit.hash !== edit.deleteTarget.hash) return;
     const { name, hash } = edit.deleteTarget || { name: edit.baseName, hash: edit.hash };
     const extra = edit.deleteTarget ? ' 다른 곳에서 바뀐 내용까지 지웁니다.' : '';
     if (!confirm('흐름 "' + name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.' + extra)) return;
@@ -3146,9 +3154,11 @@
       if (err.status === 409 || err.status === 404) {
         const defs = await readLatestDefs();
         const fresh = defs && sourceFor(defs, edit);
-        if (fresh) {
+        if (fresh && defs.hash !== hash) {
           edit.deleteTarget = { name: fresh.name, hash: defs.hash };
           state.defNotice = { text: '다른 곳에서 바뀌었습니다. 확인 뒤 다시 지우세요', ok: false };
+        } else if (fresh) {
+          state.defNotice = { text: '지우지 못함: ' + err.message, ok: false };
         } else if (defs) {
           state.defNotice = { text: '흐름 "' + name + '"은 이미 지워졌습니다', ok: true };
           openEdit(null);
@@ -3160,6 +3170,7 @@
       state.defNotice = { text: '지우지 못함: ' + err.message, ok: false };
     } finally {
       state.editBusy = false;
+      syncEdit();
       renderStart();
     }
     await loadMeta();
@@ -3302,6 +3313,7 @@
     }
   }
 
+  let noticeMarkup = '';
   function renderStart() {
     const meta = state.meta;
     const notice = $('#notice');
@@ -3336,12 +3348,16 @@
     if (state.defNotice) parts.push('<div class="' + (!state.defNotice.ok ? 'err' : state.defNotice.warn ? 'warn' : 'dim') + '">' + esc(state.defNotice.text) + '</div>');
     if (state.view === 'runs' && state.editMsg) parts.push('<div class="' + (state.editMsg.ok ? 'dim' : 'err') + '">' + esc(state.editMsg.text) + '</div>');
     if (state.startError) parts.push('<div class="err">실행을 시작하지 못함: ' + esc(state.startError) + '</div>');
-    notice.innerHTML = parts.join('');
-    notice.hidden = parts.length === 0;
-    const reload = $('#reloadMeta');
-    if (reload) reload.onclick = () => loadMeta();
-    const openSettings = $('#openSettings');
-    if (openSettings) openSettings.onclick = () => window.parent.openFeatureSettings();
+    const markup = parts.join('');
+    if (markup !== noticeMarkup) {
+      noticeMarkup = markup;
+      notice.innerHTML = markup;
+      notice.hidden = !markup;
+      const reload = $('#reloadMeta');
+      if (reload) reload.onclick = () => loadMeta();
+      const openSettings = $('#openSettings');
+      if (openSettings) openSettings.onclick = () => window.parent.openFeatureSettings();
+    }
     const editing = state.view === 'edit';
     $('#flowApp').dataset.view = state.view;
     for (const id of ['#runStart', '#limits', '#runMain', '#runFooter']) $(id).hidden = editing;
@@ -3592,7 +3608,7 @@
     const edit = state.edit;
     const src = editing ? (edit && { def: edit, run: null }) : graphSource();
     const box = $(editing ? '#editRows' : '#flowRows');
-    $(editing ? '#editGraphEmpty' : '#graphEmpty').hidden = !src;
+    $(editing ? '#editGraphEmpty' : '#graphEmpty').hidden = !!src;
     const selected = editing ? selectedEditNode() : state.selectedNode || defaultNode();
     const html = src ? lanesHtml(src.def, src.run, {
       edit: editing, selected, rename: editing ? laneRename : null,
@@ -4089,7 +4105,21 @@
 
   const roleBoxRenders = new WeakMap();
 
-  function wireRoleChips(root, box, list, writes, update, render) {
+  function fullAccessText() {
+    const allowed = state.defs?.allowFullAccess;
+    return (allowed === true ? '켜짐' : allowed === false ? '꺼짐' : '알 수 없음') + ' (전역 설정)';
+  }
+
+  function renderEditPolicy() {
+    for (const panel of [$('#conductor'), $('#editSide')]) {
+      panel.querySelectorAll('[data-role-field]').forEach((box) => roleBoxRenders.get(box)?.());
+    }
+    const access = $('#editFullAccess');
+    const text = fullAccessText();
+    if (access && access.textContent !== text) access.textContent = text;
+  }
+
+  function wireRoleChips(root, box, list, writes, update, render, markup = rolePickerContentsHtml(list, rolePickerOptions(writes))) {
     const field = box.dataset.roleField;
     const findBox = () => [...root.querySelectorAll('[data-role-field]')].find((el) => el.dataset.roleField === field);
     const redraw = (focus, keepOpen) => {
@@ -4116,27 +4146,27 @@
       };
     });
     const refresh = box.querySelector('[data-model-refresh]');
+    let from = null;
     roleBoxRenders.set(box, () => {
+      if (from !== null) return;
+      const html = rolePickerContentsHtml(list, rolePickerOptions(writes));
+      if (html === markup) return;
       const open = box.querySelector('details').open;
       const scroll = box.querySelector('.role-choices').scrollTop;
       const focused = document.activeElement === refresh;
-      box.innerHTML = rolePickerContentsHtml(list, rolePickerOptions(writes));
+      box.innerHTML = html;
       box.querySelector('details').open = open;
       box.querySelector('.role-choices').scrollTop = scroll;
-      wireRoleChips(root, box, list, writes, update, render);
+      wireRoleChips(root, box, list, writes, update, render, html);
       if (focused) box.querySelector('[data-model-refresh]').focus({ preventScroll: true });
     });
     refresh.onclick = async () => {
       if (state.flowOff || !state.meta || refreshingModels === flowEpoch) return;
-      // Keep the button focusable while the read runs so focus can be restored after replacing it.
-      refresh.setAttribute('aria-disabled', 'true');
-      refresh.textContent = '목록 읽는 중…';
-      await refreshModels();
-      for (const panel of [$('#conductor'), $('#editSide')]) {
-        panel.querySelectorAll('[data-role-field]').forEach((current) => roleBoxRenders.get(current)?.());
-      }
+      const read = refreshModels();
+      renderEditPolicy();
+      await read;
+      renderEditPolicy();
     };
-    let from = null;
     box.querySelectorAll('[data-role-index]').forEach((chip) => {
       const to = Number(chip.dataset.roleIndex);
       chip.ondragstart = (e) => {
@@ -4158,7 +4188,10 @@
         }
         from = null;
       };
-      chip.ondragend = () => { from = null; };
+      chip.ondragend = () => {
+        from = null;
+        roleBoxRenders.get(box)?.();
+      };
     });
   }
 
@@ -4213,8 +4246,7 @@
     if (has('review.maxRework')) parts.push(numberHtml('review.maxRework', node.review && node.review.maxRework, '되돌림 횟수(0~5)', '기본 2'));
     if (instruction && node.kind === 'review') parts.push(instruction);
     if (has('fullAccess')) {
-      const access = state.defs && typeof state.defs.allowFullAccess === 'boolean' ? (state.defs.allowFullAccess ? '켜짐' : '꺼짐') : '알 수 없음';
-      parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span>' + esc(access) + ' (전역 설정)</span><span class="why">설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.</span></div>');
+      parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span id="editFullAccess">' + fullAccessText() + '</span><span class="why">설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.</span></div>');
     }
     return '<div class="node-form">' + parts.join('') + '</div>';
   }
