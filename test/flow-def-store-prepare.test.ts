@@ -236,7 +236,7 @@ test('warnings group by node id and keep issues without a node under the flow ke
   const noCombos = new FlowPolicy({});
   const warnings = warningsFor(entry, noCombos);
   assert.deepEqual(Object.keys(warnings).sort(), ['implement', 'review']);
-  assert.ok(warnings.implement.every(({ code, nodeId }) => code === 'missing_field' && nodeId === 'implement'));
+  assert.deepEqual(warnings.implement.map(({ code, nodeId }) => [code, nodeId]), [['combo_not_allowed', 'implement']]);
   assert.equal(FLOW_WARNING_KEY, '_flow');
 });
 
