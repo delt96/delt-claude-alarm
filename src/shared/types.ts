@@ -239,6 +239,14 @@ export interface FeatureState {
   };
 }
 
+/** What adding a repository answers next to `error` when the folder is not a repository but holds some */
+export interface RepoCandidates {
+  /** `name` is the path relative to the folder; `added` ones are in the list of Flow already. */
+  candidates: Array<{ path: string; name: string; added: boolean }>;
+  /** Shown under the list when it is not complete */
+  note?: string;
+}
+
 /** `missing`: its CLI was not found. `unknown`: the CLI did not say. */
 export type LoginState = 'in' | 'out' | 'missing' | 'unknown';
 

@@ -67,12 +67,20 @@ export function taskLocation(runId: string, taskId: string): { worktree: string;
   return { worktree, branch };
 }
 
-export function repositoryKey(repoPath: string): string {
-  const common = execFileSync('git', ['rev-parse', '--git-common-dir'], {
-    cwd: repoPath, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-  }).trimEnd();
-  const real = fs.realpathSync.native(path.resolve(repoPath, common));
+function commonDirKey(repoPath: string, common: string): string {
+  const real = fs.realpathSync.native(path.resolve(repoPath, common.trimEnd()));
   return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+export function repositoryKey(repoPath: string): string {
+  return commonDirKey(repoPath, execFileSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd: repoPath, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }));
+}
+
+/** The same key as repositoryKey, without blocking the hub while many repositories are looked up */
+export async function readRepositoryKey(repoPath: string): Promise<string> {
+  return commonDirKey(repoPath, await git(repoPath, 'rev-parse', '--git-common-dir'));
 }
 
 export async function repositoryRoot(dir: string): Promise<string> {

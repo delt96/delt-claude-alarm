@@ -8,6 +8,7 @@ import { test, type TestContext } from 'node:test';
 import type { AgentResult } from '../src/flow/agents.js';
 import { repositoryRoot } from '../src/flow/worktree.js';
 import type { FeatureOptions } from '../src/hub/features.js';
+import { findRepositories } from '../src/hub/repo-search.js';
 import { isSafeId } from '../src/shared/control-protocol.js';
 import { deferred, linearDef } from './helpers/flow-engine-fixture.js';
 import { AUTH, FEATURES, REMOTE, TOKEN, featureHub, gitRepo, until } from './helpers/hub-features-fixture.js';
@@ -397,4 +398,195 @@ test('a repository looked up while the hub stops is not saved', async (t) => {
   assert.deepEqual([res.status, res.json], [409, { error: 'The hub is stopping' }]);
   await stopped;
   assert.deepEqual(fx.bytes(), bytes);
+});
+
+const STOPPED_EARLY = 'The search stopped early, so some may be missing.';
+
+/** Enough for the search, which only looks for the folder; Git itself refuses it. */
+function emptyRepo(...parts: string[]): string {
+  const dir = path.join(...parts);
+  fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+  return dir;
+}
+
+test('a folder that only holds repositories offers the ones inside', async (t) => {
+  const { fx } = await startHub(t, { repos: [] });
+  const parent = path.join(fx.dir, 'uzb');
+  const manual = gitRepo(path.join(parent, 'manual'));
+  const backend = gitRepo(path.join(parent, 'internal', 'uzbek-backend'));
+  emptyRepo(parent, 'internal', '한글 & b');
+  emptyRepo(manual, 'inside-a-repository');
+  emptyRepo(parent, 'one', 'two', 'three-levels-down');
+  emptyRepo(parent, '.hidden');
+  emptyRepo(parent, 'node_modules', 'package');
+  fs.symlinkSync(emptyRepo(fx.dir, 'elsewhere', 'behind-a-link'), path.join(parent, 'link'), 'junction');
+  fs.symlinkSync(path.join(fx.dir, 'elsewhere'), path.join(parent, 'internal', 'link'), 'junction');
+  git(manual, 'worktree', 'add', '--quiet', '-b', 'side', path.join(parent, 'linked'));
+  emptyRepo(parent, 'linked', 'vendor');
+  // The saved path is a linked worktree: the same repository to Flow, at another path.
+  const elsewhere = path.join(fx.dir, 'manual-side');
+  git(manual, 'worktree', 'add', '--quiet', '-b', 'other-side', elsewhere);
+  await accepted(fx, REPOS, { path: elsewhere });
+
+  const local = await fx.socket();
+  const seen = local.inbox.length;
+  const bytes = fx.bytes();
+  const res = await fx.post(REPOS, { path: `"${parent}${path.sep}" ` });
+  assert.equal(res.status, 400);
+  assert.deepEqual(res.json, {
+    error: `Not a git repository: ${parent}${path.sep}`,
+    candidates: [
+      { path: real(backend), name: path.join('internal', 'uzbek-backend'), added: false },
+      { path: path.join(real(parent), 'internal', '한글 & b'), name: path.join('internal', '한글 & b'), added: false },
+      { path: real(manual), name: 'manual', added: true },
+    ],
+  });
+  assert.deepEqual(fx.bytes(), bytes);
+  assert.equal(local.inbox.slice(seen).some((m) => m.type === 'features_changed'), false);
+});
+
+test('only a folder Git calls no repository is searched', async (t) => {
+  let failure: Error & { code?: unknown; stderr?: string } = new Error();
+  const { fx } = await startHub(t, {}, { repositoryRoot: async () => { throw failure; } });
+  const parent = path.dirname(emptyRepo(fx.dir, 'parent', 'inside'));
+  for (const [code, stderr, status, error] of [
+    ['ENOENT', '', 409, 'Git was not found on this PC'],
+    [128, "fatal: detected dubious ownership in repository at 'x'\n", 409, "fatal: detected dubious ownership in repository at 'x'"],
+    [128, 'fatal: this operation must be run in a work tree\n', 400, `This repository has no working tree: ${parent}`],
+  ] as const) {
+    failure = Object.assign(new Error('failed'), { code, stderr });
+    await refused(fx, REPOS, { path: parent }, status, error);
+  }
+  failure = Object.assign(new Error('failed'), { code: 128, stderr: 'fatal: not a git repository (or any of the parent directories): .git\n' });
+  assert.deepEqual((await fx.post(REPOS, { path: parent })).json.candidates.map((c: { name: string }) => c.name), ['inside']);
+});
+
+test('a folder without repositories two levels down is refused as before', async (t) => {
+  const { fx } = await startHub(t);
+  const parent = path.join(fx.dir, 'plain');
+  emptyRepo(parent, 'one', 'two', 'three');
+  await refused(fx, REPOS, { path: parent }, 400, `Not a git repository: ${parent}`);
+});
+
+test('at most 100 repositories are listed, by name, and the answer says so', async (t) => {
+  const { fx } = await startHub(t, { repos: [] });
+  const parent = path.join(fx.dir, 'many');
+  const names = Array.from({ length: 101 }, (_, i) => `r${String(i).padStart(3, '0')}`);
+  for (const name of names.slice(0, 100).reverse()) emptyRepo(parent, name);
+  const exact = await fx.post(REPOS, { path: parent });
+  assert.equal(exact.json.candidates.length, 100);
+  assert.equal('note' in exact.json, false);
+
+  emptyRepo(parent, names[100]);
+  const { json } = await fx.post(REPOS, { path: parent });
+  assert.deepEqual(json.candidates.map((c: { name: string }) => c.name), names.slice(0, 100));
+  assert.equal(json.note, 'Only the first 100 are listed.');
+});
+
+test('the search ends on a huge folder and says that some may be missing', async (t) => {
+  const { fx } = await startHub(t);
+  const parent = path.join(fx.dir, 'huge');
+  emptyRepo(parent, 'top');
+  for (const name of ['a', 'b', 'c']) emptyRepo(parent, name, 'deep');
+  const names = async (limits?: { folders: number; ms: number }) => {
+    const { repos, note } = await findRepositories(parent, limits);
+    return [repos.map((r) => r.name), note];
+  };
+  const all = ['a', 'b', 'c'].map((name) => path.join(name, 'deep'));
+  assert.deepEqual(await names(), [[...all, 'top'], undefined]);
+  assert.deepEqual(await names({ folders: 7, ms: 60_000 }), [[...all, 'top'], undefined]);
+  assert.deepEqual(await names({ folders: 4, ms: 60_000 }), [['top'], STOPPED_EARLY], 'the first level comes first');
+  assert.deepEqual(await names({ folders: 7, ms: -1 }), [[], STOPPED_EARLY]);
+});
+
+test('a folder that cannot be read is skipped', async (t) => {
+  const { fx } = await startHub(t);
+  const parent = path.join(fx.dir, 'parent');
+  emptyRepo(parent, 'locked', 'unseen');
+  emptyRepo(parent, 'open', 'seen');
+  const { opendir } = fs.promises;
+  t.mock.method(fs.promises, 'opendir', async (dir: string) => {
+    if (path.basename(dir) === 'locked') throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    return opendir(dir);
+  });
+  const res = await fx.post(REPOS, { path: parent });
+  assert.deepEqual(res.json.candidates.map((c: { name: string }) => c.name), [path.join('open', 'seen')]);
+});
+
+test('several repositories are added with one save', async (t) => {
+  const { fx, config } = await startHub(t);
+  gitRepo(fx.repo);
+  const one = gitRepo(path.join(fx.dir, 'x', 'app'));
+  const two = gitRepo(path.join(fx.dir, 'y', 'app'));
+  fs.mkdirSync(path.join(two, 'sub'));
+  const local = await fx.socket();
+  const seen = local.inbox.length;
+
+  await accepted(fx, REPOS, { paths: [one, ` "${path.join(two, 'sub')}" `] });
+  const { flow } = fx.saved();
+  assert.deepEqual({ ...flow, repos: undefined }, { ...config, repos: undefined });
+  assert.deepEqual(flow.repos.map((r: { id: string }) => r.id), ['repo', 'app', 'app-2']);
+  assert.deepEqual(flow.repos.slice(1).map((r: { path: string }) => real(r.path)), [real(one), real(two)]);
+  assert.deepEqual((await fx.get(META)).json.repos, ['repo', 'app', 'app-2']);
+  const news = await until(() => local.inbox.slice(seen), (messages) => messages.some((m) => m.type === 'features_changed'));
+  assert.deepEqual(news.map((m) => m.type), ['flow_config', 'features_changed']);
+});
+
+test('one bad path in a list saves nothing and is named', async (t) => {
+  const { fx } = await startHub(t);
+  gitRepo(fx.repo);
+  const good = gitRepo(path.join(fx.dir, 'good'));
+  const missing = path.join(fx.dir, 'missing');
+  const parent = path.dirname(emptyRepo(fx.dir, 'parent', 'inside'));
+  const sub = path.join(fx.repo, 'sub');
+  const goodSub = path.join(good, 'sub');
+  fs.mkdirSync(sub);
+  fs.mkdirSync(goodSub);
+  await refused(fx, REPOS, { paths: [good, 'work/app'] }, 400, 'work/app: Enter a full path');
+  await refused(fx, REPOS, { paths: [good, missing, 'work/app'] }, 400, `Folder not found: ${missing}`);
+  await refused(fx, REPOS, { paths: [parent, good] }, 400, `Not a git repository: ${parent}`);
+  await refused(fx, REPOS, { paths: [good, fx.repo] }, 409, `Already added: ${fx.repo}`);
+  await refused(fx, REPOS, { paths: [good, sub] }, 409, `${sub}: Already added: ${fx.repo}`);
+  await refused(fx, REPOS, { paths: [good, goodSub] }, 409, `${goodSub}: The same repository is in the list twice`);
+});
+
+test('a list and a single path at the same time never save one repository twice', async (t) => {
+  const { gate, waiting, repositoryRoot } = gatedLookup();
+  const { fx } = await startHub(t, { repos: [] }, { repositoryRoot });
+  const other = gitRepo(path.join(fx.dir, 'other'));
+  gitRepo(fx.repo);
+  const single = fx.post(REPOS, { path: fx.repo });
+  const list = fx.post(REPOS, { paths: [other, fx.repo] });
+  await until(() => waiting.length === 3);
+  gate.resolve();
+  const statuses = [(await single).status, (await list).status];
+  const ids = fx.saved().flow.repos.map((r: { id: string }) => r.id);
+  assert.deepEqual([statuses, ids], statuses[0] === 200 ? [[200, 409], ['repo']] : [[409, 200], ['other', 'repo']]);
+});
+
+test('a list looked up while Flow is turned off is not saved', async (t) => {
+  const { gate, waiting, repositoryRoot } = gatedLookup();
+  const { fx } = await startHub(t, { repos: [] }, { repositoryRoot });
+  gitRepo(fx.repo);
+  const adding = fx.post(REPOS, { paths: [fx.repo] });
+  await until(() => waiting.length === 1);
+  await until(() => fx.setFlow(false), (res) => res.status === 200);
+  const bytes = fx.bytes();
+  gate.resolve();
+  const res = await adding;
+  assert.deepEqual([res.status, res.json], [409, { error: 'Turn Flow on first' }]);
+  assert.deepEqual(fx.bytes(), bytes);
+});
+
+test('a list of the wrong shape is refused', async (t) => {
+  const { fx } = await startHub(t);
+  for (const [body, error] of [
+    [{ path: fx.repo, paths: [fx.repo] }, 'Invalid request body'],
+    [{ path: null, paths: [fx.repo] }, 'Invalid request body'],
+    [{ paths: fx.repo }, 'Invalid paths'],
+    [{ paths: null }, 'Invalid paths'],
+    [{ paths: [] }, 'Invalid paths'],
+    [{ paths: [fx.repo, 1] }, 'Invalid paths'],
+    [{ paths: Array(101).fill(fx.repo) }, 'Invalid paths'],
+  ] as const) await refused(fx, REPOS, body, 400, error);
 });

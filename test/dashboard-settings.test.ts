@@ -33,17 +33,26 @@ class FakeElement {
   value = '';
   textContent = '';
   hidden = false;
-  disabled = false;
   checked = false;
+  indeterminate = false;
+  static focused: FakeElement | null = null;
+  private locked = false;
   contentWindow: any;
   private listeners: Record<string, ((e: any) => unknown)[]> = {};
   private markup = '';
   private parsed: FakeElement[] = [];
   constructor(readonly tag = 'div') {}
+  get disabled() { return this.locked; }
+  // As in a browser: a control that gets disabled loses the focus and cannot take it.
+  set disabled(value: boolean) {
+    this.locked = value;
+    if (value && FakeElement.focused === this) FakeElement.focused = null;
+  }
+  focus() { if (!this.disabled) FakeElement.focused = this; }
   get innerHTML() { return this.markup; }
   set innerHTML(value: string) {
     this.markup = value;
-    this.parsed = [...value.matchAll(/<(input|button)\b([^>]*)>/g)].map(([, tag, attrs]) => {
+    this.parsed = [...value.matchAll(/<(input|button|span)\b([^>]*)>/g)].map(([, tag, attrs]) => {
       const el = new FakeElement(tag);
       for (const [, name, text] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
         el.attributes[name] = unescapeText(text);
@@ -54,7 +63,8 @@ class FakeElement {
     });
   }
   querySelectorAll(selector: string) {
-    return this.parsed.filter((el) => (selector === '[data-rm]' ? 'rm' in el.dataset : el.tag === selector));
+    const data = /^\[data-(\w+)\]$/.exec(selector)?.[1];
+    return this.parsed.filter((el) => (data ? data in el.dataset : el.tag === selector));
   }
   setAttribute(name: string, value: string) { this.attributes[name] = value; }
   removeAttribute(name: string) { delete this.attributes[name]; }
@@ -70,6 +80,7 @@ class FakeElement {
 type Reply = { status?: number; body?: unknown };
 const FEATURES = '/api/settings/features';
 const LOGINS = '/api/settings/logins';
+const PARENT = 'C:\\work\\uzb';
 const escapeText = (s: string) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const unescapeText = (s: string) => s.replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
 
@@ -104,6 +115,7 @@ function load() {
     return el;
   };
   const body = new FakeElement('body');
+  FakeElement.focused = null;
   const server = {
     webhooks: [{ url: 'https://hooks.test/saved' }] as unknown,
     telegram: { botToken: '12345678...', chatId: '42', enabled: true } as Record<string, unknown>,
@@ -133,6 +145,7 @@ function load() {
       ws: { send: (data: string) => answers.push(JSON.parse(data)) },
     },
     document: {
+      get activeElement() { return FakeElement.focused ?? body; },
       body, createElement: (tag: string) => new FakeElement(tag),
       addEventListener: (type: string, fn: (e: any) => void, capture: unknown) => {
         assert.deepEqual([type, capture], ['keydown', true]);
@@ -185,6 +198,27 @@ function load() {
     ctx.state.selectedSession = 's1';
     ctx.state.permissionRequests = { s1: [{ requestId: 'r1', toolName: 'Bash', description: '', inputPreview: '{"command":"ls"}', resolved: false, choices: null }] };
   };
+  const type = (path: string) => { $('#repoPath').value = path; $('#repoPath').fire('input'); };
+  const answerRepos = (status: number, body: unknown) => { replies[`POST ${FEATURES}/flow/repos`] = () => ({ status, body }); };
+  /** Presses Add for a parent folder; the hub answers with these repositories inside it. */
+  const openPicker = async (names = ['internal\\api', 'manual', 'web'], extra: Record<string, unknown> = {}, added: string[] = []) => {
+    answerRepos(400, {
+      error: 'Not a git repository: ' + PARENT, ...extra,
+      candidates: names.map((name) => ({ path: PARENT + '\\' + name, name, added: added.includes(name) })),
+    });
+    type(PARENT);
+    $('#repoAdd').click();
+    await settle();
+  };
+  const boxes = (): FakeElement[] => $('#repoChoices').querySelectorAll('[data-pick]');
+  const pick = (index: number, on = true) => { boxes()[index].checked = on; boxes()[index].fire('change'); };
+  const picker = () => ({
+    open: !$('#repoPicker').hidden,
+    picked: boxes().map((box) => box.checked),
+    disabled: boxes().map((box) => box.disabled),
+    added: $('#repoChoices').querySelectorAll('[data-added]').map((tag: FakeElement) => tag.textContent),
+    add: !$('#repoPickAdd').disabled,
+  });
   const shown = (row: string) => ({
     on: $('#feature-' + row).attributes['aria-checked'] === 'true',
     disabled: $('#feature-' + row).disabled,
@@ -193,6 +227,7 @@ function load() {
   return {
     ctx, $, body, server, calls, replies, posts, reads, urls, visiblePanes, currentNav, open,
     elements, page, sockets, openFeatures, push, press, shown, key, askPermission, answers,
+    type, answerRepos, openPicker, boxes, pick, picker,
   };
 }
 
@@ -1194,4 +1229,230 @@ test('the Flow page opens Features only where it may be used', async () => {
   assert.deepEqual(visiblePanes(), ['Features']);
   assert.equal(reads(FEATURES), before + 1);
   await settle();
+});
+
+test('a parent folder shows the repositories inside instead of the error', async () => {
+  const { $, posts, openFeatures, openPicker, picker } = load();
+  await openFeatures();
+  assert.equal(picker().open, false);
+  await openPicker(undefined, {}, ['manual']);
+  assert.deepEqual(posts().map((c) => c.body), [{ path: PARENT }]);
+  assert.deepEqual(picker(), { open: true, picked: [false, false, false], disabled: [false, true, false], added: ['', 'Added', ''], add: false });
+  assert.equal($('#repoPickerTitle').textContent, 'This folder is not a repository, but it has 3 inside:');
+  assert.equal($('#repoPickerNote').textContent, '');
+  assert.equal($('#feature-repos-error').textContent, '');
+  assert.equal($('#repoPath').value, PARENT);
+  assert.equal($('#repoPickCancel').disabled, false);
+
+  await openPicker(['web'], { note: 'Only the first 100 are listed.' });
+  assert.equal($('#repoPickerTitle').textContent, 'This folder is not a repository, but it has at least 1 inside:');
+  assert.equal($('#repoPickerNote').textContent, 'Only the first 100 are listed.');
+});
+
+test('Select all covers the rows that can be picked and follows single picks', async () => {
+  const { $, openFeatures, openPicker, pick, picker } = load();
+  await openFeatures();
+  await openPicker(undefined, {}, ['manual']);
+  const all = $('#repoPickAll');
+  const state = () => [all.checked, all.indeterminate, picker().add];
+  assert.deepEqual(state(), [false, false, false]);
+  pick(0);
+  assert.deepEqual(state(), [false, true, true]);
+  pick(2);
+  assert.deepEqual(state(), [true, false, true]);
+  assert.deepEqual(picker().picked, [true, false, true]);
+  all.checked = false;
+  all.fire('change');
+  assert.deepEqual(picker().picked, [false, false, false]);
+  assert.deepEqual(state(), [false, false, false]);
+  all.checked = true;
+  all.fire('change');
+  assert.deepEqual(picker().picked, [true, false, true]);
+  pick(2, false);
+  assert.deepEqual(state(), [false, true, true]);
+
+  await openPicker(['manual'], {}, ['manual']);
+  assert.deepEqual([all.checked, all.disabled, picker().add], [false, true, false], 'nothing left to pick');
+});
+
+test('Add selected sends the picks at once, empties the box and closes the list', async () => {
+  const { $, ctx, server, posts, answerRepos, openFeatures, openPicker, pick, picker } = load();
+  await openFeatures();
+  await openPicker();
+  pick(2);
+  pick(0);
+  answerRepos(200, { ok: true });
+  server.features.flow.repos.push({ id: 'api', path: PARENT + '\\internal\\api' }, { id: 'web', path: PARENT + '\\web' });
+  $('#repoPickAdd').focus();
+  $('#repoPickAdd').click();
+  await settle();
+  assert.deepEqual(posts()[1].body, { paths: [PARENT + '\\internal\\api', PARENT + '\\web'] });
+  assert.equal(posts().length, 2);
+  assert.equal($('#repoPath').value, '');
+  assert.equal(picker().open, false);
+  assert.match($('#repoList').innerHTML, /uzb\\internal\\api[\s\S]*uzb\\web/);
+  assert.equal(ctx.document.activeElement, $('#repoPath'), 'the pressed button is gone');
+});
+
+test('a refused selection keeps the list, the picks and the focus and shows the reason', async () => {
+  const { $, ctx, answerRepos, openFeatures, openPicker, pick, picker } = load();
+  await openFeatures();
+  await openPicker();
+  pick(1);
+  const reason = 'Folder not found: ' + PARENT + '\\manual';
+  answerRepos(400, { error: reason });
+  $('#repoPickAdd').focus();
+  $('#repoPickAdd').click();
+  await settle();
+  assert.equal($('#feature-repos-error').textContent, reason);
+  assert.deepEqual(picker(), { open: true, picked: [false, true, false], disabled: [false, false, false], added: ['', '', ''], add: true });
+  assert.equal($('#repoPath').value, PARENT);
+  assert.equal(ctx.document.activeElement, $('#repoPickAdd'));
+  $('#repoPickCancel').click();
+  assert.equal($('#feature-repos-error').textContent, '', 'the reason belonged to the list');
+});
+
+test('Cancel keeps the typed path and typing another one closes the list', async () => {
+  const { $, ctx, posts, type, openFeatures, openPicker, pick, picker } = load();
+  await openFeatures();
+  await openPicker();
+  pick(0);
+  $('#repoPickCancel').click();
+  assert.equal(picker().open, false);
+  assert.equal($('#repoPath').value, PARENT);
+  assert.equal(ctx.document.activeElement, $('#repoPath'));
+  await openPicker();
+  assert.deepEqual(picker().picked, [false, false, false], 'a new list starts without picks');
+  type(PARENT + '\\web');
+  assert.equal(picker().open, false);
+  assert.equal(posts().length, 2);
+});
+
+test('a push keeps the list with its picks and focus, and a repository added meanwhile turns into Added', async () => {
+  const { $, ctx, server, openFeatures, openPicker, push, boxes, pick, picker } = load();
+  await openFeatures();
+  await openPicker();
+  pick(0);
+  pick(1);
+  const drawn = boxes();
+  drawn[0].focus();
+  server.features.codex.status = 'waiting';
+  await push();
+  assert.deepEqual(picker().picked, [true, true, false]);
+  server.features.flow.repos.push({ id: 'manual', path: 'c:/work/UZB/manual' });
+  await push();
+  assert.ok(boxes().every((box, i) => box === drawn[i]), 'the rows were drawn again');
+  assert.equal(ctx.document.activeElement, drawn[0]);
+  assert.deepEqual(picker(), { open: true, picked: [true, false, false], disabled: [false, true, false], added: ['', 'Added', ''], add: true });
+  $('#repoPickAll').checked = true;
+  $('#repoPickAll').fire('change');
+  assert.deepEqual(picker().picked, [true, false, true]);
+
+  server.features.flow.repos.pop();
+  await push();
+  assert.deepEqual(picker().disabled, [false, false, false], 'a removed one can be picked again');
+});
+
+test('a repository registered at another path stays Added', async () => {
+  const { server, openFeatures, openPicker, push, picker } = load();
+  await openFeatures();
+  await openPicker(undefined, {}, ['manual']);
+  server.features.flow.repos = [];
+  await push();
+  assert.deepEqual(picker().added, ['', 'Added', '']);
+});
+
+test('the whole list is locked during a request and while config.json cannot be read', async () => {
+  const { $, server, replies, posts, openFeatures, openPicker, push, pick, picker } = load();
+  await openFeatures();
+  await openPicker();
+  pick(0);
+  const controls = ['#repoPickAll', '#repoPickAdd', '#repoPickCancel'];
+  const locked = () => [...picker().disabled, ...controls.map((selector) => $(selector).disabled)];
+  const post = deferred();
+  replies[`POST ${FEATURES}/flow/repos`] = () => post.promise;
+  $('#repoPickAdd').click();
+  await push();
+  assert.deepEqual(locked(), Array(6).fill(true));
+  $('#repoPickAdd').click();
+  assert.equal(posts().length, 2);
+  post.resolve({ status: 409, body: { error: 'no' } });
+  await settle();
+  assert.deepEqual(locked(), Array(6).fill(false));
+
+  server.features.configProblem = BROKEN;
+  await push();
+  assert.deepEqual(locked(), Array(6).fill(true));
+  assert.deepEqual(picker().picked, [true, false, false]);
+  delete server.features.configProblem;
+  await push();
+  assert.deepEqual(locked(), Array(6).fill(false));
+});
+
+test('the list goes away when Flow is turned off', async () => {
+  const { server, openFeatures, openPicker, push, picker } = load();
+  await openFeatures();
+  await openPicker();
+  const { flow } = server.features;
+  server.features.flow = { enabled: false };
+  await push();
+  assert.equal(picker().open, false);
+  server.features.flow = flow;
+  await push();
+  assert.equal(picker().open, false, 'it does not come back');
+});
+
+test('a late answer for an older path opens no list', async () => {
+  const { $, replies, type, openFeatures, picker } = load();
+  await openFeatures();
+  const post = deferred();
+  replies[`POST ${FEATURES}/flow/repos`] = () => post.promise;
+  type(PARENT);
+  $('#repoAdd').click();
+  type('C:\\work\\next');
+  const error = 'Not a git repository: ' + PARENT;
+  post.resolve({ status: 400, body: { error, candidates: [{ path: PARENT + '\\web', name: 'web', added: false }] } });
+  await settle();
+  assert.equal(picker().open, false);
+  assert.equal($('#feature-repos-error').textContent, error);
+  assert.equal($('#repoPath').value, 'C:\\work\\next');
+});
+
+test('a path typed while a selection is being added stays', async () => {
+  const { $, replies, type, openFeatures, openPicker, pick, picker } = load();
+  await openFeatures();
+  await openPicker();
+  pick(0);
+  const post = deferred();
+  replies[`POST ${FEATURES}/flow/repos`] = () => post.promise;
+  $('#repoPickAdd').click();
+  type('C:\\work\\next');
+  assert.equal(picker().open, false);
+  post.resolve({ body: { ok: true } });
+  await settle();
+  assert.equal($('#repoPath').value, 'C:\\work\\next');
+});
+
+test('Enter in the path box still means Add while the list is open', async () => {
+  const { $, posts, answerRepos, key, openFeatures, openPicker, pick, picker } = load();
+  await openFeatures();
+  await openPicker();
+  pick(0);
+  answerRepos(409, { error: 'Already added: ' + PARENT });
+  await key('#repoPath', 'Enter');
+  assert.deepEqual(posts().map((c) => c.body), [{ path: PARENT }, { path: PARENT }]);
+  assert.equal(picker().open, false);
+  assert.equal($('#feature-repos-error').textContent, 'Already added: ' + PARENT);
+});
+
+test('names and paths in the list are text, and each checkbox sits in its label', async () => {
+  const { $, openFeatures, openPicker } = load();
+  await openFeatures();
+  await openPicker(['"><img src=x onerror=alert(1)>', 'web']);
+  const list = $('#repoChoices').innerHTML;
+  assert.doesNotMatch(list, /<img/);
+  assert.match(list, /title="C:\\work\\uzb\\&quot;&gt;&lt;img/);
+  assert.match(list, /<label[^>]*>\s*<input type="checkbox"[^>]*>\s*<span[^>]*>web<\/span>/);
+  assert.match(html, /<label[^>]*>\s*<input type="checkbox" id="repoPickAll"[^>]*>\s*Select all\s*<\/label>/);
+  assert.match(html, /id="repoPicker" role="group" aria-labelledby="repoPickerTitle" hidden/);
 });

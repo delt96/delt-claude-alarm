@@ -242,6 +242,19 @@
   }
   .feature-button:hover:not(:disabled), .feature-button:focus-visible { border-color: var(--accent); }
   .feature-repos .feature-error { margin: 8px 0 0; }
+  .repo-picker { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+  .repo-picker[hidden] { display: none; }
+  /* The page hides every scrollbar; without one here a long list looks complete. */
+  .repo-choices { max-height: 240px; margin: 6px 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--text-dim) transparent; }
+  .repo-choice, .repo-pick-all { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+  .repo-choice { padding: 5px 10px 5px 4px; font-family: monospace; font-size: 12px; }
+  .repo-choice span:first-of-type { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .repo-choice .feature-note { flex: none; }
+  .repo-choice:has(:disabled), .repo-pick-all:has(:disabled) { color: var(--text-dim); cursor: not-allowed; }
+  .repo-picker input { flex: none; width: 15px; height: 15px; accent-color: var(--accent); cursor: inherit; }
+  .repo-picker input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .repo-picker-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; padding-left: 4px; }
+  .repo-pick-all { margin-right: auto; }
   .settings-status { display: none; margin-top: 12px; padding: 8px 12px; border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; }
 
   .container {
@@ -1235,6 +1248,16 @@
             <div class="feature-add">
               <input type="text" id="repoPath" placeholder="C:\path\to\git\repo" aria-label="Repository path" autocomplete="off" spellcheck="false">
               <button type="button" class="feature-button" id="repoAdd" disabled>Add</button>
+            </div>
+            <div class="repo-picker" id="repoPicker" role="group" aria-labelledby="repoPickerTitle" hidden>
+              <div class="feature-note" id="repoPickerTitle" role="status"></div>
+              <div class="repo-choices" id="repoChoices"></div>
+              <div class="feature-note" id="repoPickerNote"></div>
+              <div class="repo-picker-actions">
+                <label class="repo-pick-all"><input type="checkbox" id="repoPickAll"> Select all</label>
+                <button type="button" class="feature-button" id="repoPickCancel">Cancel</button>
+                <button type="button" class="feature-button" id="repoPickAdd" disabled>Add selected</button>
+              </div>
             </div>
             <div class="feature-error" id="feature-repos-error" role="alert"></div>
           </div>
@@ -3658,6 +3681,8 @@
   let featureRead = 0;
   let loginRead = 0;
   let repoMarkup = '';
+  // The repositories the hub found inside a typed folder, while they are offered.
+  let repoPicker = null;
 
   async function requestSettings(url, body) {
     const res = await fetch(url, body && {
@@ -3668,7 +3693,7 @@
     if (!res) return { error: 'Connection error.', offline: true };
     const data = await res.json().catch(() => null);
     if (res.ok && data) return data;
-    return { error: (data && data.error) || `Request failed (${res.status}).` };
+    return { ...data, error: (data && data.error) || `Request failed (${res.status}).` };
   }
 
   function showSettingsStatus(el, msg, ok) {
@@ -3702,12 +3727,14 @@
     renderFeatures();
   }
 
-  async function changeFeature(row, pressed, path, body) {
+  // takeRefusal may show a refusal in its own way; it then returns true and the row shows no error.
+  async function changeFeature(row, pressed, path, body, takeRefusal = () => false) {
     featureErrors.delete(row);
     featureBusy.set(row, pressed);
     renderFeatures();
-    const { error, offline } = await requestSettings(`${FEATURES_URL}/${path}`, body);
-    if (error) featureErrors.set(row, offline ? 'Connection error' : error);
+    const reply = await requestSettings(`${FEATURES_URL}/${path}`, body);
+    const { error, offline } = reply;
+    if (error && !takeRefusal(reply)) featureErrors.set(row, offline ? 'Connection error' : error);
     featureWaits.add(row);
     readFeatures();
     renderFeatures();
@@ -3719,7 +3746,7 @@
     if (el.textContent !== text) el.textContent = text;
   }
 
-  // Only the repository list is drawn again: a push may arrive while a path is being typed.
+  // Only the list of saved repositories is drawn again: a push may arrive while a path is being typed.
   function renderFeatures() {
     const view = featureView(featureData, featureLogins, featureBusy);
     const problem = featureData && featureData.configProblem;
@@ -3738,6 +3765,8 @@
       setText($(`#feature-${row}-error`), featureErrors.get(row) || '');
     }
     if (view.repos) renderRepos(featureData.flow.repos, view.repos.disabled);
+    else repoPicker = null;
+    renderRepoPicker(!view.repos || view.repos.disabled);
   }
 
   function renderRepos(repos, disabled) {
@@ -3757,6 +3786,80 @@
     $('#repoAdd').disabled = disabled;
   }
 
+  function savedRepoPaths() {
+    return new Set(((featureData && featureData.flow.repos) || []).map(({ path }) => comparablePath(path)));
+  }
+
+  function comparablePath(path) {
+    return /^([a-z]:|\\\\)/i.test(path) ? path.replace(/\//g, '\\').toLowerCase() : path;
+  }
+
+  function openRepoPicker(typed, { candidates, note }) {
+    if (!Array.isArray(candidates) || !candidates.length || $('#repoPath').value !== typed) return false;
+    const saved = savedRepoPaths();
+    repoPicker = {
+      // A repository can be saved at another path, such as a linked worktree. Only the hub can tell, so its answer stays.
+      rows: candidates.map(({ path, added }) => ({ path, savedElsewhere: added && !saved.has(comparablePath(path)) })),
+      picked: new Set(),
+      focus: null,
+    };
+    $('#repoPickerNote').textContent = note || '';
+    const list = $('#repoChoices');
+    list.innerHTML = candidates.map(({ path, name }) => `<label class="repo-choice" title="${escAttr(path)}">
+      <input type="checkbox" data-pick="${escAttr(path)}">
+      <span>${esc(name)}</span>
+      <span class="feature-note" data-added=""></span>
+    </label>`).join('');
+    list.querySelectorAll('[data-pick]').forEach((box, i) => {
+      box.addEventListener('change', () => {
+        repoPicker.picked[box.checked ? 'add' : 'delete'](candidates[i].path);
+        renderFeatures();
+      });
+    });
+    $('#repoPicker').hidden = false;
+    setText($('#repoPickerTitle'), `This folder is not a repository, but it has ${note ? 'at least ' : ''}${candidates.length} inside:`);
+    return true;
+  }
+
+  function closeRepoPicker() {
+    if (!repoPicker) return;
+    repoPicker = null;
+    featureErrors.delete('repos');
+    renderFeatures();
+  }
+
+  // The rows are drawn once, when the list opens, and only change in place: a push must not take the focus.
+  function renderRepoPicker(disabled) {
+    $('#repoPicker').hidden = !repoPicker;
+    if (!repoPicker) return;
+    const { rows, picked } = repoPicker;
+    const boxes = [...$('#repoChoices').querySelectorAll('[data-pick]')];
+    const tags = $('#repoChoices').querySelectorAll('[data-added]');
+    const all = $('#repoPickAll');
+    const add = $('#repoPickAdd');
+    const cancel = $('#repoPickCancel');
+    // Disabling the focused control drops the focus.
+    if (disabled) repoPicker.focus = [...boxes, all, add, cancel].find((el) => el === document.activeElement) || repoPicker.focus;
+    const saved = savedRepoPaths();
+    let free = 0;
+    rows.forEach(({ path, savedElsewhere }, i) => {
+      const added = savedElsewhere || saved.has(comparablePath(path));
+      if (added) picked.delete(path);
+      else free++;
+      setText(tags[i], added ? 'Added' : '');
+      boxes[i].checked = picked.has(path);
+      boxes[i].disabled = disabled || added;
+    });
+    all.checked = free > 0 && picked.size === free;
+    all.indeterminate = picked.size > 0 && picked.size < free;
+    all.disabled = disabled || !free;
+    add.disabled = disabled || !picked.size;
+    cancel.disabled = disabled;
+    if (disabled || !repoPicker.focus) return;
+    if (document.activeElement === document.body) repoPicker.focus.focus();
+    repoPicker.focus = null;
+  }
+
   for (const [row, { path, body, allow }] of Object.entries(FEATURE_SWITCHES)) {
     $(`#feature-${row}`).addEventListener('click', () => {
       const pressed = !featureView(featureData, featureLogins, featureBusy)[row].on;
@@ -3768,7 +3871,31 @@
   $('#repoAdd').addEventListener('click', async () => {
     const box = $('#repoPath');
     const path = box.value;
-    if (await changeFeature('repos', true, 'flow/repos', { path }) && box.value === path) box.value = '';
+    closeRepoPicker();
+    const added = await changeFeature('repos', true, 'flow/repos', { path }, (reply) => openRepoPicker(path, reply));
+    if (added && box.value === path) box.value = '';
+  });
+  $('#repoPath').addEventListener('input', closeRepoPicker);
+  $('#repoPickAll').addEventListener('change', () => {
+    const on = $('#repoPickAll').checked;
+    // renderRepoPicker takes the ones that are already added out again.
+    repoPicker.picked = new Set(on ? repoPicker.rows.map(({ path }) => path) : []);
+    renderFeatures();
+  });
+  $('#repoPickCancel').addEventListener('click', () => {
+    closeRepoPicker();
+    $('#repoPath').focus();
+  });
+  $('#repoPickAdd').addEventListener('click', async () => {
+    const picker = repoPicker;
+    const box = $('#repoPath');
+    const typed = box.value;
+    const paths = picker.rows.map(({ path }) => path).filter((path) => picker.picked.has(path));
+    if (!await changeFeature('repos', true, 'flow/repos', { paths })) return;
+    if (box.value === typed) box.value = '';
+    if (repoPicker !== picker) return;
+    closeRepoPicker();
+    if ([document.body, $('#repoPickAdd')].includes(document.activeElement)) box.focus();
   });
   $('#repoPath').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) $('#repoAdd').click();
