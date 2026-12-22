@@ -215,6 +215,7 @@ export interface FlowConfigInput {
   docDirs?: unknown;
   commands?: unknown;
   allowFullAccessImplement?: unknown;
+  disabledAis?: unknown;
 }
 
 /** Hub status response */

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FlowCatalog, isStoredNode, loadDefinitions, resolveDefinition } from '../src/flow/catalog.js';
+import { checkRunnable, FlowCatalog, isStoredNode, loadDefinitions, resolveDefinition } from '../src/flow/catalog.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { toStoredShape } from '../src/flow/roles.js';
@@ -227,6 +227,27 @@ test('every role list gets defaults and its own AI in the issue prefix', () => {
   ]);
   assert.deepEqual(result.def?.nodes[0].implement?.tiers?.roles.상[0], claude);
   assert.deepEqual(result.def?.conductor?.roles[0], claude);
+});
+
+test('a flow that uses a disabled AI gives that one reason per role', () => {
+  const codexOff = new FlowPolicy({ combos: [claude, codex], disabledAis: ['codex'] });
+  const off = 'Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
+  const preset = resolveDefinition(PRESETS.find(({ id }) => id === 'design-then-implement')!, codexOff);
+  assert.deepEqual(preset.ok ? [] : preset.reasons, [
+    `Node "implement" (codex). roles[0]: ${off}`,
+    `Node "review" (codex). roles[0]: ${off}`,
+  ]);
+
+  const def = savedDefinition();
+  def.nodes[0] = { ...def.nodes[0], ai: undefined, roles: [{ ai: 'claude' }, { ai: 'codex', model: codex.model, effort: codex.effort }] };
+  def.conductor = { roles: [{ ai: 'claude', model: 'off-list' }, { ai: 'codex' }] };
+  const fallback = checkRunnable(def, codexOff);
+  assert.deepEqual(fallback.ok ? [] : fallback.issues, [
+    { code: 'combo_not_allowed', nodeId: 'design', message: `Node "design" (codex). roles[1]: ${off}` },
+    { code: 'combo_not_allowed', message: 'Conductor (claude). conductor.roles[0].combination is not allowed (claude, off-list, high).' },
+    { code: 'combo_not_allowed', message: `Conductor (codex). conductor.roles[1]: ${off}` },
+  ]);
+  assert.deepEqual(fallback.def.nodes[0].roles?.[0], claude);
 });
 
 test('a saved entry whose reviewEach extras make a bad taskReview is skipped and the others still load', (t) => {

@@ -360,6 +360,7 @@ export class FlowManager {
       json(res, 200, {
         flows, empty, problems,
         geminiWrite: this.caps.gemini.fullWrite,
+        disabledAis: policy.disabledAis(),
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         repos: policy.repoIds(), docDirs: policy.docDirIds(),
         commands: policy.commandList().map(({ id, label, cwd, needsApprove }) => ({ id, label, cwd, needsApprove })),

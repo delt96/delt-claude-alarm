@@ -15,7 +15,7 @@ import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
-import type { FlowPolicy } from './policy.js';
+import { aiOffReason, type FlowPolicy } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
@@ -1903,11 +1903,11 @@ export class FlowEngine extends EventEmitter {
     const pick = call.roles.length > 0 ? await this.pickRole(call.roles, call.limitKind) : null;
     const run = this.deps.store.get(runId);
     if (!live(run)) return STALE;
-    const policy = this.deps.policy();
+    let policy = this.deps.policy();
     const label = `노드 "${nodeId}"`;
+    const roleProblems = () => call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy));
     const paths = this.runPaths(run, policy);
-    const problems = [...paths.problems,
-      ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy)))];
+    const problems = [...paths.problems, ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : roleProblems())];
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
     if (!pick.ok) return { type: 'pause', pause: pick.pause };
     const { used, index, before, fellBack } = pick;
@@ -1927,6 +1927,12 @@ export class FlowEngine extends EventEmitter {
     }
     // A cut that came during the limit lookup launches nothing, so an ask can give its count back.
     if (call.signal?.aborted) return STALE;
+    if (call.writes) {
+      // The settings may have changed while HEAD was read. Nothing may be awaited from here until the attempt is recorded.
+      policy = this.deps.policy();
+      const changed = roleProblems();
+      if (changed.length > 0) return { type: 'pause', pause: this.permissionPause(changed) };
+    }
     const attemptId = this.newId();
     const lane = call.lane ?? '';
     const slot = call.slot ?? '';
@@ -2234,11 +2240,12 @@ export class FlowEngine extends EventEmitter {
   }
 
   private callProblems(label: string, c: { ai?: Ai; model?: string; effort?: string }, writes: boolean, policy: FlowPolicy): string[] {
+    if (c.ai && c.ai !== 'claude' && policy.aiDisabled(c.ai)) return [`${label}(${c.ai}): ${aiOffReason(c.ai)}`];
     if (!c.ai || !c.model || !c.effort) return [`${label}: 담당 AI·모델·effort가 없음`];
     const where = `${label}(${c.ai})`;
     if (!policy.comboAllowed(c.ai, c.model, c.effort)) return [`${where}: 허용 목록에 없는 조합 (${c.ai}, ${c.model}, ${c.effort})`];
     if (!writes) return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
-    if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음`];
+    if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음(설정 화면의 Allow implementation에서 켬)`];
     if (c.ai === 'gemini' && !this.caps.gemini.fullWrite) return [`${where}: gemini 구현 쓰기를 실측으로 확인하지 못함`];
     return [];
   }

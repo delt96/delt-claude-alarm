@@ -8,6 +8,14 @@ import type { Ai } from './types.js';
 
 type ModelEffort = { model: string; effort: string };
 
+export type SwitchableAi = 'codex' | 'gemini';
+
+const SWITCHABLE_NAMES: Record<SwitchableAi, string> = { codex: 'Codex(GPT)', gemini: 'Gemini' };
+
+export function aiOffReason(ai: SwitchableAi): string {
+  return `${SWITCHABLE_NAMES[ai]}가 꺼져 있음(설정 화면의 Models in Flow에서 켬)`;
+}
+
 export type AllowedCommand = {
   id: string;
   label: string;
@@ -37,6 +45,7 @@ function unknownPlaceholder(run: string[]): string | undefined {
 
 export class FlowPolicy {
   private readonly combos: Array<ModelEffort & { ai: Ai }> = [];
+  private readonly disabled = new Set<SwitchableAi>();
   private readonly repos: Map<string, string>;
   private readonly docDirs: Map<string, string>;
   private readonly commands: Map<string, AllowedCommand>;
@@ -60,6 +69,10 @@ export class FlowPolicy {
       } else {
         this.combos.push({ ai, model, effort });
       }
+    }
+    for (const [index, ai] of this.readList('disabledAis', cfg?.disabledAis).entries()) {
+      if (ai === 'codex' || ai === 'gemini') this.disabled.add(ai);
+      else this.configProblems.push(`disabledAis[${index}] must be codex or gemini.`);
     }
     this.repos = this.readPaths('repos', cfg?.repos);
     this.docDirs = this.readPaths('docDirs', cfg?.docDirs);
@@ -122,17 +135,20 @@ export class FlowPolicy {
     return commands;
   }
 
+  aiDisabled(ai: Ai): boolean { return ai !== 'claude' && this.disabled.has(ai); }
+  disabledAis(): SwitchableAi[] { return [...this.disabled]; }
+
   comboAllowed(ai: Ai, model: string, effort: string): boolean {
-    return this.combos.some((combo) => combo.ai === ai && combo.model === model && combo.effort === effort);
+    return this.combosFor(ai).some((combo) => combo.model === model && combo.effort === effort);
   }
 
   combosFor(ai: Ai): ModelEffort[] {
+    if (this.aiDisabled(ai)) return [];
     return this.combos.filter((combo) => combo.ai === ai).map(({ model, effort }) => ({ model, effort }));
   }
 
   defaultsFor(ai: Ai): ModelEffort | null {
-    const combo = this.combos.find((combo) => combo.ai === ai);
-    return combo ? { model: combo.model, effort: combo.effort } : null;
+    return this.combosFor(ai)[0] ?? null;
   }
 
   effortInModelName(_ai: Ai, model: string, effort: string): boolean {
@@ -146,6 +162,7 @@ export class FlowPolicy {
   command(id: string): AllowedCommand | null { return this.commands.get(id) ?? null; }
   commandList(): AllowedCommand[] { return [...this.commands.values()]; }
 
+  // Counts the combos as written: turning every listed AI off is a choice to undo, not a missing setup.
   isEmpty(): boolean {
     return this.combos.length === 0 && this.repos.size === 0 && this.docDirs.size === 0;
   }

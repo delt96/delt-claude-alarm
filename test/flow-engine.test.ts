@@ -422,6 +422,89 @@ test('(i) a step start rechecks the policy, and preflight reports combinations a
   assert.deepEqual(fx2.agent.roles(), ['summary']);
 });
 
+test('a run stops with the reason when its AI was turned off meanwhile', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  fx.setPolicy({ disabledAis: ['codex'] });
+  await fx.engine.chatConfirm(id, 'chat');
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.permission === true, JSON.stringify(pause));
+  assert.match(pause.error, /\(codex\): Codex\(GPT\)가 꺼져 있음/);
+  assert.equal(fx.get(id).current, 'implement');
+  assert.deepEqual(fx.agent.roles(), ['summary']);
+
+  const template = PRESETS.find((p) => p.id === 'design-then-implement')!;
+  const reasons = fx.engine.preflight(template, 'implement');
+  assert.deepEqual(reasons, ['implement', 'review'].map((node) =>
+    `노드 "${node}" roles(codex): Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)`));
+});
+
+test('a permission turned off while the call is being prepared stops it', async (t) => {
+  for (const [change, reason] of [
+    [{ allowFullAccessImplement: false }, /구현 단계 전체 권한이 꺼져 있음\(설정 화면의 Allow implementation에서 켬\)/],
+    [{ disabledAis: ['codex'] }, /Codex\(GPT\)가 꺼져 있음/],
+  ] as const) {
+    const gate = deferred();
+    // The limit lookup comes after the step has read HEAD, so this gate holds only the HEAD read that prepares the call.
+    const fx = setup(t, { limitsFor: (ai) => {
+      if (ai === 'codex') fx.wt.headGate = gate.promise;
+      return null;
+    } });
+    const { id } = await fx.start();
+    await fx.confirmChat(id);
+    await fx.waitFor(() => fx.wt.headWaiting);
+    fx.setPolicy(change);
+    gate.resolve();
+    await fx.until(id, (r) => r.status !== 'running');
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'failure' && pause.permission === true, JSON.stringify(pause));
+    assert.match(pause.error, reason);
+    assert.deepEqual(fx.agent.roles(), ['summary']);
+    assert.deepEqual(fx.get(id).steps.implement.attempts, []);
+  }
+});
+
+test('a run cancelled while the call is being prepared stays cancelled when its AI is turned off', async (t) => {
+  const gate = deferred();
+  const fx = setup(t, { limitsFor: (ai) => {
+    if (ai === 'codex') fx.wt.headGate = gate.promise;
+    return null;
+  } });
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.waitFor(() => fx.wt.headWaiting);
+  await fx.engine.cancel(id);
+  fx.setPolicy({ disabledAis: ['codex'] });
+  gate.resolve();
+  await settle();
+  const run = fx.get(id);
+  assert.equal(run.status, 'cancelled');
+  assert.equal(run.steps.implement.pause, undefined);
+  assert.deepEqual(fx.agent.roles(), ['summary']);
+});
+
+test('turning an AI off leaves a call in progress alone', async (t) => {
+  const fx = setup(t);
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'implement' ? hold.promise : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.waitFor(() => fx.agent.roles().includes('implement'));
+  fx.setPolicy({ disabledAis: ['codex'], allowFullAccessImplement: false });
+  await settle();
+  const call = fx.agent.calls.at(-1)!;
+  assert.equal(call.signal.aborted, false);
+  hold.resolve({ text: '구현 결과' });
+  const run = await fx.pauseOf(id, 'failure');
+  assert.equal(call.signal.aborted, false);
+  assert.equal(run.current, 'review');
+  assert.equal(run.steps.implement.status, 'done');
+  assert.equal(run.steps.implement.attempts[0].outcome, 'completed');
+  assert.ok(run.artifacts.some((a) => a.nodeId === 'implement' && fx.readDoc(a.file).includes('구현 결과')));
+});
+
 test('(j) an unconfirmed end blocks retry until recheck confirms it', async (t) => {
   let state: 'ended' | 'running' | 'unknown' = 'unknown';
   const fx = setup(t, { confirmEnded: async () => state });

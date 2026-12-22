@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FlowPolicy } from '../src/flow/policy.js';
+import { aiOffReason, FlowPolicy } from '../src/flow/policy.js';
 
 test('allows exact combinations and uses the first valid combination for each AI', () => {
   const high = { model: 'gpt-5.4', effort: 'high' };
@@ -84,6 +84,45 @@ test('disables implementation full access and reports any non-boolean setting', 
     assert.equal(policy.allowFullAccess(), false, JSON.stringify(value));
     assert.deepEqual(policy.problems(), ['allowFullAccessImplement must be a boolean.']);
   }
+});
+
+test('a disabled AI has no combos but stays in the file settings', () => {
+  const combos = [
+    { ai: 'codex', model: 'gpt-5.4', effort: 'high' },
+    { ai: 'claude', model: 'claude-opus-4-6', effort: 'high' },
+    { ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high' },
+  ];
+  const policy = new FlowPolicy({ combos, disabledAis: ['codex', 'codex'] });
+
+  assert.deepEqual(policy.disabledAis(), ['codex']);
+  assert.equal(policy.aiDisabled('codex'), true);
+  assert.equal(policy.comboAllowed('codex', 'gpt-5.4', 'high'), false);
+  assert.deepEqual(policy.combosFor('codex'), []);
+  assert.equal(policy.defaultsFor('codex'), null);
+  for (const { ai, model, effort } of combos.slice(1) as Array<{ ai: 'claude' | 'gemini'; model: string; effort: string }>) {
+    assert.equal(policy.aiDisabled(ai), false);
+    assert.equal(policy.comboAllowed(ai, model, effort), true);
+    assert.deepEqual(policy.combosFor(ai), [{ model, effort }]);
+    assert.deepEqual(policy.defaultsFor(ai), { model, effort });
+  }
+  assert.deepEqual(policy.problems(), []);
+  assert.equal(new FlowPolicy({ combos: combos.slice(0, 1), disabledAis: ['codex'] }).isEmpty(), false);
+  assert.deepEqual(new FlowPolicy({ combos }).disabledAis(), []);
+  assert.equal(aiOffReason('codex'), 'Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)');
+  assert.equal(aiOffReason('gemini'), 'Gemini가 꺼져 있음(설정 화면의 Models in Flow에서 켬)');
+});
+
+test('bad disabledAis entries are reported and ignored', () => {
+  const combos = [{ ai: 'claude', model: 'claude-opus-4-6', effort: 'high' }, { ai: 'codex', model: 'gpt-5.4', effort: 'high' }];
+  const entries = new FlowPolicy({ combos, disabledAis: ['claude', 'x', 'gemini'] });
+  assert.deepEqual(entries.problems(), ['disabledAis[0] must be codex or gemini.', 'disabledAis[1] must be codex or gemini.']);
+  assert.deepEqual(entries.disabledAis(), ['gemini']);
+  assert.equal(entries.combosFor('claude').length, 1);
+
+  const text = new FlowPolicy({ combos, disabledAis: 'codex' });
+  assert.deepEqual(text.problems(), ['disabledAis must be an array.']);
+  assert.deepEqual(text.disabledAis(), []);
+  assert.equal(text.combosFor('codex').length, 1);
 });
 
 test('reports non-array lists and treats them as empty', () => {
