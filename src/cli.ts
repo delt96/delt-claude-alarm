@@ -23,7 +23,7 @@ import { controlEndpoint, queryOwner, requestStop } from './codex/instance-lock.
 import { adapterStatus, legacyNote, stopAdapter, type ControlDeps } from './codex/control-cli.js';
 import { installStatusLine, uninstallStatusLine } from './statusline/install.js';
 import { installMod, isNpxPath, uninstallMod } from './mod/install.js';
-import { agyFiles, installAgy, uninstallAgy } from './agy/install.js';
+import { agyFailure, agyFiles, agyLaunch, installAgy, uninstallAgy, type AgyInstallResult } from './agy/install.js';
 import { claudeConfigDir } from './channel/peer-name.js';
 import { resolveWorkflowsHub, workflowsCommand } from './workflows-cli.js';
 import { FLOW_USAGE, runFlowCli } from './flow-cli.js';
@@ -406,13 +406,20 @@ function installModFromCli(): void {
 
 function agyFromCli(action: 'install' | 'uninstall'): void {
   const files = agyFiles();
-  const result = action === 'install'
-    ? installAgy(files, { node: process.execPath, cli: path.join(__dirname, 'cli.js'), hook: path.join(__dirname, 'agy', 'hook.js') })
-    : uninstallAgy(files);
+  let result: AgyInstallResult;
+  if (action === 'install') {
+    const launch = agyLaunch(__dirname);
+    if (!launch) {
+      console.error('The claude-alarm build files were not found next to the CLI.');
+      process.exitCode = 1;
+      return;
+    }
+    result = installAgy(files, launch);
+  } else {
+    result = uninstallAgy(files);
+  }
   if (!result.ok) {
-    console.error(result.reason === 'npx'
-      ? 'Install claude-alarm globally first (npm i -g @delt/claude-alarm); an npx copy can move.'
-      : `${result.file} is not valid JSON; nothing was changed.`);
+    console.error(agyFailure(result));
     process.exitCode = 1;
     return;
   }

@@ -228,6 +228,8 @@ export interface FeatureState {
   configProblem?: string;
   /** `enabled` is the value the hub last applied, which `claude-alarm codex enable` or `disable` does not change while it runs. */
   codex: { enabled: boolean; status: CodexStatus };
+  /** `enabled` only when every piece is in agy's settings; `file` names the one that can't be read. */
+  agy: { enabled: boolean; installed: boolean; setup: 'on' | 'partial' | 'off' | 'unreadable'; file?: string };
   flow: { enabled: false } | {
     enabled: true;
     ais: Record<SwitchableAi, { on: boolean; installed: boolean }>;

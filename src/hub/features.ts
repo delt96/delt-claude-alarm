@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { findAgy } from '../agy/command.js';
+import { agyFailure, agyFiles, agyLaunch, agySetup, installAgy, uninstallAgy, type AgyFiles, type AgyInstallResult, type AgyLaunch } from '../agy/install.js';
 import type { OwnerState } from '../codex/instance-lock.js';
 import { codexInstalled } from '../codex/transport.js';
 import type { FlowPolicy, SwitchableAi } from '../flow/policy.js';
@@ -35,6 +37,8 @@ export interface FeatureOptions {
   makeCodexSupervisor?: (onChange: () => void) => CodexSupervisor | undefined;
   /** Who answers on the Codex adapter's control pipe */
   codexOwner?: () => Promise<OwnerState>;
+  agyFiles?: AgyFiles;
+  agyLaunch?: AgyLaunch;
 }
 
 export class SettingsError extends Error {
@@ -105,11 +109,15 @@ export class FeatureSettings {
   private readonly docDir: string;
   private readonly aiInstalled: (ai: SwitchableAi) => boolean;
   private readonly repositoryRoot: (dir: string) => Promise<string>;
+  private readonly agyFiles: AgyFiles;
+  private readonly agyLaunch: () => AgyLaunch | undefined;
 
   constructor(private readonly host: FeatureHost, options: FeatureOptions = {}) {
     this.docDir = options.docDir ?? path.join(CONFIG_DIR, 'flow-docs');
     this.aiInstalled = options.aiInstalled ?? ((ai) => (ai === 'codex' ? codexInstalled('codex') : findAgy() !== undefined));
     this.repositoryRoot = options.repositoryRoot ?? repositoryRoot;
+    this.agyFiles = options.agyFiles ?? agyFiles();
+    this.agyLaunch = () => options.agyLaunch ?? agyLaunch(path.dirname(fileURLToPath(import.meta.url)));
   }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
@@ -143,6 +151,13 @@ export class FeatureSettings {
         await this.host.codex.setEnabled(flag(enabled, 'enabled'));
         return true;
       }
+      case `${FEATURES}/agy`: {
+        const { enabled } = await settingsBody(req, ['enabled']);
+        const on = flag(enabled, 'enabled');
+        this.requireRunning();
+        this.setAgy(on);
+        return true;
+      }
       case `${FEATURES}/flow`: {
         const { enabled } = await settingsBody(req, ['enabled']);
         const on = flag(enabled, 'enabled');
@@ -170,7 +185,7 @@ export class FeatureSettings {
 
   private async state(): Promise<FeatureState> {
     const codex = await this.host.codex.status();
-    const state: FeatureState = { codex, flow: this.flowState() };
+    const state: FeatureState = { codex, agy: this.agyState(), flow: this.flowState() };
     try {
       readConfigFile();
     } catch (err) {
@@ -178,6 +193,31 @@ export class FeatureSettings {
       state.configProblem = err.message;
     }
     return state;
+  }
+
+  private agyState(): FeatureState['agy'] {
+    const { state, ...where } = agySetup(this.agyFiles);
+    return { enabled: state === 'on', installed: this.aiInstalled('gemini'), setup: state, ...where };
+  }
+
+  private setAgy(on: boolean): void {
+    let change = () => uninstallAgy(this.agyFiles);
+    if (on) {
+      if (!this.aiInstalled('gemini')) throw new SettingsError(409, 'agy is not installed on this PC');
+      const launch = this.agyLaunch();
+      if (!launch) throw new SettingsError(409, 'The claude-alarm build files were not found next to the hub');
+      change = () => installAgy(this.agyFiles, launch);
+    }
+    let result: AgyInstallResult;
+    try {
+      result = change();
+    } catch (err) {
+      // The files before the failing one may already be saved.
+      this.host.changed();
+      throw new SettingsError(409, `agy settings could not be changed: ${(err as Error).message}`);
+    }
+    if (!result.ok) throw new SettingsError(409, agyFailure(result));
+    this.host.changed();
   }
 
   private flowState(): FeatureState['flow'] {
