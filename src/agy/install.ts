@@ -12,6 +12,7 @@ const HOOK_EVENTS = ['SessionStart', 'PreInvocation', 'Stop'] as const;
 export interface AgyFiles { mcpConfig: string; hooks: string; settings: string }
 export interface AgyLaunch { node: string; cli: string; hook: string }
 export type AgyInstallResult = { ok: true; changed: string[] } | { ok: false; reason: 'npx' } | { ok: false; reason: 'bad-json'; file: string };
+export type AgySetup = { state: 'on' | 'partial' | 'off' } | { state: 'unreadable'; file: string };
 
 type Obj = Record<string, unknown>;
 
@@ -27,6 +28,19 @@ export function hookCommand(launch: AgyLaunch): string {
   return `"${launch.node}" "${launch.hook}"`;
 }
 
+export function agyLaunch(baseDir: string): AgyLaunch | undefined {
+  const isFile = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true;
+  return [path.join(baseDir, '..'), baseDir]
+    .map((dir) => ({ node: process.execPath, cli: path.join(dir, 'cli.js'), hook: path.join(dir, 'agy', 'hook.js') }))
+    .find(({ cli, hook }) => isFile(cli) && isFile(hook));
+}
+
+export function agyFailure(result: Extract<AgyInstallResult, { ok: false }>): string {
+  return result.reason === 'npx'
+    ? 'Install claude-alarm globally first (npm i -g @delt/claude-alarm); an npx copy can move.'
+    : `${result.file} is not valid JSON; nothing was changed.`;
+}
+
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 function readAll(files: AgyFiles): { docs: Obj[] } | { bad: string } {
@@ -36,13 +50,13 @@ function readAll(files: AgyFiles): { docs: Obj[] } | { bad: string } {
       docs.push({});
       continue;
     }
-    let text = fs.readFileSync(file, 'utf8');
-    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    if (text.trim() === '') {
-      docs.push({});
-      continue;
-    }
     try {
+      let text = fs.readFileSync(file, 'utf8');
+      if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      if (text.trim() === '') {
+        docs.push({});
+        continue;
+      }
       const value: unknown = JSON.parse(text);
       if (!isObj(value)) return { bad: file };
       docs.push(value);
@@ -62,6 +76,24 @@ function writeChanged(files: AgyFiles, before: Obj[], after: Obj[]): string[] {
     changed.push(file);
   });
   return changed;
+}
+
+export function agySetup(files: AgyFiles): AgySetup {
+  const read = readAll(files);
+  if ('bad' in read) return { state: 'unreadable', file: read.bad };
+  const [mcp, hooks, settings] = read.docs;
+  const events = isObj(hooks[NAME]) ? hooks[NAME] : {};
+  const allow = isObj(settings.permissions) ? settings.permissions.allow : undefined;
+  const pieces = [
+    isObj(mcp.mcpServers) && isObj(mcp.mcpServers[NAME]),
+    ...HOOK_EVENTS.map((event) => {
+      const entries = events[event];
+      return Array.isArray(entries) && entries.length > 0;
+    }),
+    Array.isArray(allow) && allow.includes(ALLOW_RULE),
+  ];
+  if (pieces.every(Boolean)) return { state: 'on' };
+  return { state: pieces.some(Boolean) ? 'partial' : 'off' };
 }
 
 export function installAgy(files: AgyFiles, launch: AgyLaunch): AgyInstallResult {

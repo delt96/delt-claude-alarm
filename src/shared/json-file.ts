@@ -14,11 +14,11 @@ export function readJsonObject(file: string): JsonObjectRead {
   }
 }
 
-export function writeJsonAtomic(file: string, value: unknown, space?: number): void {
+export function writeJsonAtomic(file: string, value: unknown, space?: number, mode?: number): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(value, null, space) + (space ? '\n' : ''));
+    fs.writeFileSync(tmp, JSON.stringify(value, null, space) + (space ? '\n' : ''), { mode });
     fs.renameSync(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });

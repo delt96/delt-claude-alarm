@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { isSafeId, parseJsonText } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { validateDefinition, type DefinitionError } from './definition.js';
-import type { FlowPolicy } from './policy.js';
+import { aiOffReason, type FlowPolicy } from './policy.js';
 import { PRESETS } from './presets.js';
 import { roleLists, toStoredShape } from './roles.js';
 import { isBlank } from './text.js';
@@ -177,14 +177,14 @@ function fillDefaults(target: Assignee, policy: FlowPolicy): void {
 
 export type RunnableIssue = DefinitionError;
 
-function issueAi(lists: ReturnType<typeof roleLists>, message: string): Ai | undefined {
-  let best: { path: string; ai?: Ai } | undefined;
+function issueRole(lists: ReturnType<typeof roleLists>, message: string): { path: string; index: string; ai?: Ai } | undefined {
+  let best: { path: string; index: string; ai?: Ai } | undefined;
   for (const { path, roles } of lists) {
     if (!message.startsWith(`${path}[`) || (best && best.path.length >= path.length)) continue;
-    const index = /^(\d+)\]\./.exec(message.slice(path.length + 1));
-    if (index) best = { path, ai: roles[Number(index[1])]?.ai };
+    const index = /^(\d+)\]\./.exec(message.slice(path.length + 1))?.[1];
+    if (index !== undefined) best = { path, index, ai: roles[Number(index)]?.ai };
   }
-  return best ? best.ai : lists.find(({ path }) => path === 'roles' || path === 'conductor.roles')?.roles[0]?.ai;
+  return best;
 }
 
 export function checkRunnable(def: FlowDefinition, policy: FlowPolicy):
@@ -202,16 +202,28 @@ export function checkRunnable(def: FlowDefinition, policy: FlowPolicy):
   if (result.ok) return result;
 
   const lists = roleLists(candidate);
-  const issues = result.errors.map((error) => {
+  const issues: RunnableIssue[] = [];
+  const offRoles = new Set<string>();
+  for (const error of result.errors) {
     const { nodeId, message } = error;
-    if (nodeId === undefined) {
-      if (!message.startsWith('conductor.')) return error;
-      const ai = issueAi(lists.filter((list) => list.nodeId === undefined), message);
-      return { ...error, message: `Conductor${ai ? ` (${ai})` : ''}. ${message}` };
+    if (nodeId === undefined && !message.startsWith('conductor.')) {
+      issues.push(error);
+      continue;
     }
-    const ai = issueAi(lists.filter((list) => list.nodeId === nodeId), message);
-    return { ...error, message: `Node "${nodeId}"${ai ? ` (${ai})` : ''}. ${message}` };
-  });
+    const own = lists.filter((list) => list.nodeId === nodeId);
+    const role = issueRole(own, message);
+    const ai = role ? role.ai : own.find(({ path }) => path === 'roles' || path === 'conductor.roles')?.roles[0]?.ai;
+    const head = `${nodeId === undefined ? 'Conductor' : `Node "${nodeId}"`}${ai ? ` (${ai})` : ''}. `;
+    if (!role?.ai || role.ai === 'claude' || !policy.aiDisabled(role.ai)) {
+      issues.push({ ...error, message: head + message });
+      continue;
+    }
+    // A switched-off AI has no defaults, so one role can fail on both model and effort; only the switch is the cause.
+    const text = `${head}${role.path}[${role.index}]: ${aiOffReason(role.ai)}`;
+    if (offRoles.has(text)) continue;
+    offRoles.add(text);
+    issues.push({ ...error, code: 'combo_not_allowed', message: text });
+  }
   return { ok: false, issues, def: candidate };
 }
 

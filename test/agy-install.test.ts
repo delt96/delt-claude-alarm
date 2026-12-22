@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyFiles, hookCommand, installAgy, uninstallAgy, type AgyLaunch } from '../src/agy/install.js';
+import { agyFailure, agyFiles, agyLaunch, agySetup, hookCommand, installAgy, uninstallAgy, type AgyLaunch } from '../src/agy/install.js';
 
 const launch: AgyLaunch = {
   node: 'C:\\Program Files\\nodejs\\node.exe',
@@ -134,4 +134,76 @@ test('uninstall on clean files changes nothing, and drops what it leaves empty',
   assert.deepEqual(read(files.mcpConfig), {});
   assert.deepEqual(read(files.hooks), {});
   assert.deepEqual(read(files.settings), {});
+});
+
+test('the setup is on only while every piece is there', () => {
+  const { files } = setup();
+  assert.deepEqual(agySetup(files), { state: 'off' });
+  installAgy(files, launch);
+  assert.deepEqual(agySetup(files), { state: 'on' });
+
+  const breakOne: Array<[string, (doc: any) => void]> = [
+    [files.mcpConfig, (doc) => { delete doc.mcpServers['claude-alarm']; }],
+    ...['SessionStart', 'PreInvocation', 'Stop'].map((event): [string, (doc: any) => void] => [files.hooks, (doc) => { delete doc['claude-alarm'][event]; }]),
+    [files.hooks, (doc) => { doc['claude-alarm'].Stop = []; }],
+    [files.settings, (doc) => { doc.permissions.allow = ['read_file(*)']; }],
+  ];
+  for (const [file, change] of breakOne) {
+    const doc = read(file);
+    change(doc);
+    write(file, doc);
+    assert.deepEqual(agySetup(files), { state: 'partial' }, String(change));
+    installAgy(files, launch);
+    assert.deepEqual(agySetup(files), { state: 'on' });
+  }
+  uninstallAgy(files);
+  assert.deepEqual(agySetup(files), { state: 'off' });
+});
+
+test('entries of other tools do not count as set up', () => {
+  const { files } = setup();
+  const o = other();
+  write(files.mcpConfig, o.mcp);
+  write(files.hooks, o.hooks);
+  write(files.settings, o.settings);
+  assert.deepEqual(agySetup(files), { state: 'off' });
+  write(files.mcpConfig, { mcpServers: [] });
+  write(files.hooks, { 'claude-alarm': 'x' });
+  write(files.settings, { permissions: { allow: 'mcp(claude-alarm/*)' } });
+  assert.deepEqual(agySetup(files), { state: 'off' });
+});
+
+test('a file that is broken or cannot be opened is named and stops every change', () => {
+  const broken = setup().files;
+  installAgy(broken, launch);
+  write(broken.settings, '{nope');
+  assert.deepEqual(agySetup(broken), { state: 'unreadable', file: broken.settings });
+
+  const folder = setup().files;
+  fs.mkdirSync(folder.hooks, { recursive: true });
+  assert.deepEqual(agySetup(folder), { state: 'unreadable', file: folder.hooks });
+  for (const result of [installAgy(folder, launch), uninstallAgy(folder)]) {
+    assert.deepEqual(result, { ok: false, reason: 'bad-json', file: folder.hooks });
+  }
+  assert.equal(fs.existsSync(folder.mcpConfig), false);
+});
+
+test('a refusal is explained in the words of the CLI', () => {
+  assert.equal(agyFailure({ ok: false, reason: 'npx' }), 'Install claude-alarm globally first (npm i -g @delt/claude-alarm); an npx copy can move.');
+  assert.equal(agyFailure({ ok: false, reason: 'bad-json', file: 'C:/x/hooks.json' }), 'C:/x/hooks.json is not valid JSON; nothing was changed.');
+});
+
+test('the build files are found from the hub and from the CLI', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-launch-'));
+  const dist = path.join(root, 'dist');
+  const expected = { node: process.execPath, cli: path.join(dist, 'cli.js'), hook: path.join(dist, 'agy', 'hook.js') };
+  fs.mkdirSync(path.join(dist, 'hub'), { recursive: true });
+  fs.writeFileSync(expected.cli, '');
+  assert.equal(agyLaunch(path.join(dist, 'hub')), undefined);
+  assert.equal(agyLaunch(dist), undefined);
+  write(expected.hook, '');
+  assert.deepEqual(agyLaunch(path.join(dist, 'hub')), expected);
+  assert.deepEqual(agyLaunch(dist), expected);
+  fs.rmSync(expected.cli);
+  assert.equal(agyLaunch(dist), undefined);
 });

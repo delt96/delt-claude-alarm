@@ -102,7 +102,7 @@ test('status lines', async () => {
 test('stop explains the hub restart when enabled and no adapter takes over', async () => {
   const t = deps({ owners: [{ state: 'running', pid: 10 }, { state: 'absent' }], stop: { state: 'stopping', pid: 10 } });
   assert.equal(await stopAdapter(t.d, true), 0);
-  assert.deepEqual(t.out, ['Codex adapter stopped (PID: 10)', 'If the hub started it, the hub will not start it again until you restart the hub.']);
+  assert.deepEqual(t.out, ['Codex adapter stopped (PID: 10)', 'If the hub started it, the hub will not start it again until you turn Codex (GPT) off and on in Settings or restart the hub.']);
 });
 
 test('running status points out a different live legacy PID only', async () => {

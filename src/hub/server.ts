@@ -1,12 +1,14 @@
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { logger } from '../shared/logger.js';
 import { randomUUID } from 'node:crypto';
 import {
+  CONFIG_DIR,
   DEFAULT_HUB_HOST,
   DEFAULT_HUB_PORT,
   WS_PATH_CHANNEL,
@@ -14,22 +16,28 @@ import {
   WS_PATH_CODEX,
   UPLOADS_DIR,
   HUB_FEATURES,
+  FEATURE_SETTINGS,
   FLOW_FEATURE,
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
+import { controlEndpoint, queryOwner } from '../codex/instance-lock.js';
+import { codexInstalled } from '../codex/transport.js';
 import { containedRealPath, resolveVendorPath } from '../flow/paths.js';
 import { AgyConversations, agyHookEffect, readAgyHookReport, type AgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
 import { TelegramBot } from './telegram.js';
+import { CodexControl, codexCommandReader } from './codex-control.js';
 import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-supervisor.js';
-import { loadConfig, saveConfig } from '../shared/config.js';
+import { ConfigFileError, loadConfig, loadConfigOrThrow, readConfigFile, updateConfig } from '../shared/config.js';
+import { isRecord } from '../shared/usage-limits.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
-import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
+import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexConfig, CodexLinkMessage, FlowConfigInput, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
 import { readAgyLimits } from '../agy/usage.js';
 import { decisionResult, FlowManager, readFlowBody, sendFlowError, type FlowManagerOptions } from './flows.js';
+import { FeatureSettings, type FeatureOptions } from './features.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
 import { QuestionBook } from './questions.js';
@@ -42,6 +50,7 @@ import {
   isAuthorized,
   isCookieOnlyAuth,
   isCrossOrigin,
+  isDirectLoopback,
   isJsonRequest,
   isSecureRequest,
   safeEqual,
@@ -77,6 +86,7 @@ const FLOW_ASSET_TYPES: Record<string, string> = {
 };
 
 const isFlowRoute = (p: string) => p === '/flow' || p.startsWith('/flow/') || p === '/api/flows' || p.startsWith('/api/flows/');
+const isSettingsRoute = (p: string) => p.startsWith('/api/settings/');
 
 export type HubFlowOptions = FlowManagerOptions & {
   isLocalRequest?: (req: http.IncomingMessage) => boolean;
@@ -111,6 +121,7 @@ export class HubServer {
   // All connected dashboard WebSockets
   private dashboardSockets = new Set<WebSocket>();
   private dashboardSocketInfo = new Map<WebSocket, { isLocal: boolean; cookieOnly: boolean }>();
+  private settingsSockets = new Set<WebSocket>();
 
   private telegramBot?: TelegramBot;
   private heartbeatInterval?: ReturnType<typeof setInterval>;
@@ -125,12 +136,11 @@ export class HubServer {
   private host: string;
   private port: number;
   private token?: string;
-  private codexEnabled: boolean;
-  private flowEnabled: boolean;
   private flowOptions: HubFlowOptions;
   private flowManager?: FlowManager;
+  private readonly features: FeatureSettings;
   private readonly onShutdown?: () => void | Promise<void>;
-  private codexSupervisor?: CodexSupervisor;
+  private readonly codexSupervisor: CodexControl;
   private stopping?: Promise<void>;
   private wssCodex: WebSocketServer;
   private codexAdapters = new Map<string, { ws: WebSocket; info: CodexAdapterInfo }>();
@@ -158,6 +168,7 @@ export class HubServer {
       readGeminiLimits?: () => Promise<AgentLimits | null>;
       geminiMinGapMs?: number;
       flow?: HubFlowOptions;
+      features?: FeatureOptions;
       onShutdown?: () => void | Promise<void>;
     } = {},
   ) {
@@ -169,30 +180,22 @@ export class HubServer {
     this.host = config?.hub?.host ?? DEFAULT_HUB_HOST;
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
-    this.codexEnabled = config?.codex?.enabled === true;
-    this.flowEnabled = config?.flow?.enabled === true;
-    this.flowOptions = options.flow ?? {};
+    this.flowOptions = { aiInstalled: options.features?.aiInstalled, ...options.flow };
     this.onShutdown = options.onShutdown;
-    if (this.flowEnabled) {
-      this.flowManager = new FlowManager(config?.flow, {
-        ...this.flowOptions,
-        limits: this.flowOptions.limits ?? (async (ai, model) => {
-          const readAt = Date.now();
-          try {
-            const limits = ai === 'gemini' ? await this.readGeminiLimits() : this.readUsageLimits()[ai];
-            return { ai, model, readAt, limits };
-          } catch (err) {
-            return { ai, model, readAt, limits: null, error: err instanceof Error ? err.message : String(err) };
-          }
-        }),
-      }, (msg) => {
-        if (!this.token) return;
-        const data = JSON.stringify(msg);
-        for (const [ws, info] of this.dashboardSocketInfo) {
-          if (info.isLocal && ws.readyState === WebSocket.OPEN) ws.send(data);
-        }
-      });
-    }
+    if (config?.flow?.enabled === true) this.flowManager = this.makeFlowManager(config.flow);
+    this.codexSupervisor = this.makeCodexControl(config?.codex, options.features);
+    this.features = new FeatureSettings({
+      codex: this.codexSupervisor,
+      flow: () => this.flowManager,
+      startFlow: (flow) => this.startFlow(flow),
+      stopFlow: () => this.stopFlow(),
+      flowConfigChanged: () => {
+        this.flowManager?.configChanged();
+        this.sendToLocalDashboards({ type: 'flow_config' });
+      },
+      changed: () => this.featuresChanged(),
+      stopping: () => this.stopping !== undefined,
+    }, options.features);
 
     if (config?.notifications) {
       this.notifier.configure({
@@ -278,7 +281,7 @@ export class HubServer {
         this.cleanupUploads();
         this.startHeartbeat();
         this.startUsageLimits();
-        this.startCodexAdapter();
+        this.codexSupervisor.start();
         resolve();
       });
     });
@@ -289,8 +292,7 @@ export class HubServer {
     if (this.stopping) return this.stopping;
     this.stopping = (async () => {
       await this.flowManager?.stop();
-      const adapterStopped = this.codexSupervisor?.stop();
-      this.codexSupervisor = undefined;
+      const adapterStopped = this.codexSupervisor.stop();
       const serverStopped = new Promise<void>((resolve) => {
         if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
         if (this.usageLimitsTimer) clearInterval(this.usageLimitsTimer);
@@ -343,13 +345,18 @@ export class HubServer {
       this.handleLogin(req, res);
       return;
     }
-    const tokenRequired = url.pathname === '/api/shutdown' || isFlowRoute(url.pathname);
+    const tokenRequired = url.pathname === '/api/shutdown' || isFlowRoute(url.pathname) || isSettingsRoute(url.pathname);
     if ((tokenRequired && !this.token) || !this.authorized(req, false)) {
       this.jsonResponse(res, 401, { error: 'Unauthorized' });
       return;
     }
     if (isFlowRoute(url.pathname)) {
       this.handleFlowHttp(req, res, url);
+      return;
+    }
+    if (isSettingsRoute(url.pathname)) {
+      if (this.canConfigure(req)) void this.features.handleHttp(req, res, url.pathname);
+      else this.jsonResponse(res, 403, { error: 'Features can be changed only in a dashboard opened on the hub PC' });
       return;
     }
 
@@ -399,16 +406,20 @@ export class HubServer {
     } else if (url.pathname === '/api/codex/threads/close' && req.method === 'POST') {
       this.handleCodexClose(req, res);
     } else if (url.pathname === '/api/webhooks' && req.method === 'GET') {
-      const config = loadConfig();
-      this.jsonResponse(res, 200, { webhooks: config.webhooks || [] });
+      this.withConfigFile(res, () => {
+        this.jsonResponse(res, 200, { webhooks: readConfigFile().webhooks || [] });
+      });
     } else if (url.pathname === '/api/webhooks' && req.method === 'POST') {
       this.handleWebhookSave(req, res);
     } else if (url.pathname === '/api/telegram' && req.method === 'GET') {
-      const cfg = loadConfig();
-      const tg = cfg.telegram ?? { botToken: '', chatId: '', enabled: false };
-      // Mask bot token for security
-      this.jsonResponse(res, 200, {
-        telegram: { ...tg, botToken: tg.botToken ? `${tg.botToken.slice(0, 8)}...` : '' },
+      this.withConfigFile(res, () => {
+        const saved = readConfigFile().telegram;
+        const tg = isRecord(saved) ? saved : { chatId: '', enabled: false };
+        const botToken = typeof tg.botToken === 'string' ? tg.botToken : '';
+        // Mask bot token for security
+        this.jsonResponse(res, 200, {
+          telegram: { ...tg, botToken: botToken ? `${botToken.slice(0, 8)}...` : '' },
+        });
       });
     } else if (url.pathname === '/api/telegram' && req.method === 'POST') {
       this.handleTelegramSave(req, res);
@@ -453,6 +464,40 @@ export class HubServer {
 
   private isFlowLocal(req: http.IncomingMessage): boolean {
     return this.flowOptions.isLocalRequest ? this.flowOptions.isLocalRequest(req) : this.isLocalRequest(req);
+  }
+
+  private canConfigure(req: http.IncomingMessage): boolean {
+    return this.isFlowLocal(req) && isCookieOnlyAuth(req, this.token) && isDirectLoopback(req);
+  }
+
+  private makeFlowManager(config: FlowConfigInput): FlowManager {
+    return new FlowManager(config, {
+      ...this.flowOptions,
+      limits: this.flowOptions.limits ?? (async (ai, model) => {
+        const readAt = Date.now();
+        try {
+          const limits = ai === 'gemini' ? await this.readGeminiLimits() : this.readUsageLimits()[ai];
+          return { ai, model, readAt, limits };
+        } catch (err) {
+          return { ai, model, readAt, limits: null, error: err instanceof Error ? err.message : String(err) };
+        }
+      }),
+    }, (msg) => this.sendToLocalDashboards(msg));
+  }
+
+  private startFlow(config: FlowConfigInput): void {
+    const manager = this.makeFlowManager(config);
+    this.flowManager = manager;
+    manager.recover();
+    this.resendDashboardInfo();
+    this.sendToLocalDashboards(manager.snapshot());
+  }
+
+  private async stopFlow(): Promise<void> {
+    const manager = this.flowManager;
+    this.flowManager = undefined;
+    this.resendDashboardInfo();
+    await manager?.stop();
   }
 
   private handleFlowHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL): void {
@@ -848,7 +893,7 @@ export class HubServer {
   }
 
   private sendHubInfo(ws: WebSocket): void {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'hub_info', features: [...HUB_FEATURES] } satisfies ChannelMessage));
+    this.sendToSocket(ws, { type: 'hub_info', features: [...HUB_FEATURES] });
   }
 
   private handleCodexConnection(ws: WebSocket, req: http.IncomingMessage): void {
@@ -965,6 +1010,7 @@ export class HubServer {
 
   private broadcastCodexAdapters(): void {
     this.broadcastToDashboards({ type: 'codex_adapters', adapters: this.codexAdapterList() });
+    this.featuresChanged();
   }
 
   // --- Dashboard WebSocket ---
@@ -973,6 +1019,7 @@ export class HubServer {
     const isLocal = this.isFlowLocal(req);
     this.dashboardSockets.add(ws);
     this.dashboardSocketInfo.set(ws, { isLocal, cookieOnly: isCookieOnlyAuth(req, this.token) });
+    if (this.canConfigure(req)) this.settingsSockets.add(ws);
     logger.info(`Dashboard connected (total: ${this.dashboardSockets.size})`);
 
     ws.on('error', (err) => {
@@ -1000,8 +1047,7 @@ export class HubServer {
     if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     else ws.send(JSON.stringify({ type: 'usage_limits', limits: this.usageLimits } satisfies ChannelMessage));
     ws.send(JSON.stringify({ type: 'workflows_list', workflows: this.workflows.all(Date.now()) } satisfies ChannelMessage));
-    const features = [...HUB_FEATURES, ...(this.flowEnabled && isLocal && this.token ? [FLOW_FEATURE] : [])];
-    ws.send(JSON.stringify({ type: 'hub_info', features } satisfies ChannelMessage));
+    this.sendDashboardInfo(ws);
     if (isLocal && this.token && this.flowManager) ws.send(JSON.stringify(this.flowManager.snapshot()));
 
     ws.on('message', (data) => {
@@ -1059,11 +1105,36 @@ export class HubServer {
     ws.on('close', () => {
       this.dashboardSockets.delete(ws);
       this.dashboardSocketInfo.delete(ws);
+      this.settingsSockets.delete(ws);
       logger.info(`Dashboard disconnected (total: ${this.dashboardSockets.size})`);
     });
   }
 
   // --- Helpers ---
+
+  private sendDashboardInfo(ws: WebSocket): void {
+    const flow = this.flowManager && this.token && this.dashboardSocketInfo.get(ws)?.isLocal;
+    this.sendToSocket(ws, {
+      type: 'hub_info',
+      features: [...HUB_FEATURES, ...(flow ? [FLOW_FEATURE] : []), ...(this.settingsSockets.has(ws) ? [FEATURE_SETTINGS] : [])],
+    });
+  }
+
+  private resendDashboardInfo(): void {
+    for (const ws of this.dashboardSockets) this.sendDashboardInfo(ws);
+  }
+
+  private sendToLocalDashboards(msg: ChannelMessage): void {
+    if (!this.token) return;
+    const data = JSON.stringify(msg);
+    for (const [ws, info] of this.dashboardSocketInfo) {
+      if (info.isLocal && ws.readyState === WebSocket.OPEN) ws.send(data);
+    }
+  }
+
+  private sendToSocket(ws: WebSocket, msg: ChannelMessage): void {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  }
 
   private forwardSessionCommand(ws: WebSocket, msg: { sessionId: string; requestId: unknown; kind: unknown }): void {
     const { sessionId, requestId, kind } = msg;
@@ -1269,16 +1340,25 @@ export class HubServer {
     }, 5 * 60 * 1000).unref();
   }
 
+  private withConfigFile(res: http.ServerResponse, respond: () => void): void {
+    try {
+      respond();
+    } catch (err) {
+      if (!(err instanceof ConfigFileError)) throw err;
+      this.jsonResponse(res, 409, { error: err.message });
+    }
+  }
+
   private async handleWebhookSave(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const body = await this.readBody(req);
     if (!body) { this.jsonResponse(res, 400, { error: 'Invalid JSON' }); return; }
     const { webhooks } = body as { webhooks?: WebhookConfig[] };
     if (!Array.isArray(webhooks)) { this.jsonResponse(res, 400, { error: 'webhooks must be an array' }); return; }
-    const config = loadConfig();
-    config.webhooks = webhooks;
-    saveConfig(config);
-    this.notifier.configure({ webhooks });
-    this.jsonResponse(res, 200, { ok: true });
+    this.withConfigFile(res, () => {
+      updateConfig((config) => { config.webhooks = webhooks; });
+      this.notifier.configure({ webhooks });
+      this.jsonResponse(res, 200, { ok: true });
+    });
   }
 
   private initTelegram(config: TelegramConfig): void {
@@ -1335,20 +1415,26 @@ export class HubServer {
   private async handleTelegramSave(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const body = await this.readBody(req);
     if (!body) { this.jsonResponse(res, 400, { error: 'Invalid JSON' }); return; }
-    const { telegram } = body as { telegram?: TelegramConfig };
-    if (!telegram) { this.jsonResponse(res, 400, { error: 'telegram config required' }); return; }
+    const { telegram } = body as { telegram?: unknown };
+    if (!isRecord(telegram) || typeof telegram.botToken !== 'string' || typeof telegram.chatId !== 'string' || typeof telegram.enabled !== 'boolean') {
+      this.jsonResponse(res, 400, { error: 'Invalid Telegram settings' });
+      return;
+    }
+    const requested = { ...telegram, botToken: telegram.botToken, chatId: telegram.chatId, enabled: telegram.enabled };
+    this.withConfigFile(res, () => this.saveTelegram(res, requested));
+  }
 
-    const config = loadConfig();
+  private saveTelegram(res: http.ServerResponse, telegram: TelegramConfig): void {
     // GET /api/telegram returns a masked token ("12345678..."), and the dashboard sends it back unchanged.
     if (telegram.botToken.includes('...')) {
-      if (!config.telegram?.botToken) {
+      const saved = readConfigFile().telegram;
+      if (!isRecord(saved) || typeof saved.botToken !== 'string' || !saved.botToken) {
         this.jsonResponse(res, 400, { error: 'Bot Token is masked. Please enter the full token.' });
         return;
       }
-      telegram.botToken = config.telegram.botToken;
+      telegram.botToken = saved.botToken;
     }
-    config.telegram = telegram;
-    saveConfig(config);
+    updateConfig((config) => { config.telegram = telegram; });
 
     // Stop existing bot if running
     if (this.telegramBot) {
@@ -1443,16 +1529,27 @@ export class HubServer {
     }
   }
 
-  private startCodexAdapter(): void {
-    if (!this.codexEnabled) return;
-    const script = resolveAdapterScript(__dirname);
-    if (!script) {
-      logger.warn('Codex adapter is enabled but codex/main.js was not found next to the hub');
-      return;
-    }
-    this.codexSupervisor = new CodexSupervisor(script, { env: adapterEnv(process.env, { host: this.host, port: this.port }) });
-    this.codexSupervisor.start();
-    logger.info('Codex adapter started');
+  private featuresChanged(): void {
+    for (const ws of this.settingsSockets) this.sendToSocket(ws, { type: 'features_changed' });
+  }
+
+  private makeCodexControl(config: CodexConfig | undefined, options: FeatureOptions = {}): CodexControl {
+    const changed = () => this.featuresChanged();
+    const command = codexCommandReader(config?.command);
+    const makeSupervisor = options.makeCodexSupervisor ?? ((onChange: () => void) => {
+      const script = resolveAdapterScript(__dirname);
+      return script ? new CodexSupervisor(script, { env: adapterEnv(process.env, { host: this.host, port: this.port }), onChange }) : undefined;
+    });
+    return new CodexControl({
+      enabled: config?.enabled === true,
+      makeSupervisor: () => makeSupervisor(changed),
+      owner: options.codexOwner ?? (() => queryOwner(controlEndpoint(CONFIG_DIR))),
+      installed: () => codexInstalled(command()),
+      // A hub bound to an address such as Tailscale's sees this PC's own adapter come from that address, not loopback.
+      ready: () => this.codexAdapterList().some((a) => a.ready && (a.isLocal || a.host === os.hostname())),
+      stopping: () => this.stopping !== undefined,
+      changed,
+    });
   }
 
   private refreshUsageLimits(): boolean {
@@ -1602,7 +1699,14 @@ export class HubServer {
 if (isEntryScript(process.argv[1], ['/hub/server.js', '/hub/server.ts'])) {
   installCrashGuard('hub daemon');
   logStartup('Hub daemon');
-  const config = loadConfig();
+  let config: AppConfig;
+  try {
+    config = loadConfigOrThrow();
+  } catch (err) {
+    if (!(err instanceof ConfigFileError)) throw err;
+    logger.error(err.message);
+    process.exit(1);
+  }
   const shutdown = (): Promise<void> => hub.stop().then(() => { process.exit(0); });
   const hub = new HubServer(config, { onShutdown: shutdown });
   hub.start().catch((err) => {

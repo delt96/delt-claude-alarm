@@ -67,12 +67,31 @@ export function taskLocation(runId: string, taskId: string): { worktree: string;
   return { worktree, branch };
 }
 
-export function repositoryKey(repoPath: string): string {
-  const common = execFileSync('git', ['rev-parse', '--git-common-dir'], {
-    cwd: repoPath, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-  }).trimEnd();
-  const real = fs.realpathSync.native(path.resolve(repoPath, common));
+function commonDirKey(repoPath: string, common: string): string {
+  const real = fs.realpathSync.native(path.resolve(repoPath, common.trimEnd()));
   return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+export function repositoryKey(repoPath: string): string {
+  return commonDirKey(repoPath, execFileSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd: repoPath, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }));
+}
+
+/** The same key as repositoryKey, without blocking the hub while many repositories are looked up */
+export async function readRepositoryKey(repoPath: string): Promise<string> {
+  return commonDirKey(repoPath, await git(repoPath, 'rev-parse', '--git-common-dir'));
+}
+
+export async function repositoryRoot(dir: string): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
+    // Callers tell the failures apart by Git's messages, which are translated in other locales.
+    cwd: dir, windowsHide: true, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' },
+  });
+  const root = stdout.replace(/\r?\n$/, '');
+  // Git before 2.25 prints nothing and exits with 0 here, and resolving that would give the hub's own folder.
+  if (!root) throw new Error('fatal: this operation must be run in a work tree');
+  return path.resolve(root);
 }
 
 export async function createRunWorktree(repoPath: string, runId: string): Promise<{ worktree: string; branch: string; baseCommit: string }> {

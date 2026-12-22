@@ -30,7 +30,7 @@ export function findOnPath(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   const dirs = (env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean);
-  for (const ext of platform === 'win32' ? ['.exe', '.cmd'] : ['']) {
+  for (const ext of platform === 'win32' && !path.extname(command) ? ['.exe', '.cmd'] : ['']) {
     for (const dir of dirs) {
       const file = path.join(dir, command + ext);
       if (fs.existsSync(file)) return file;
@@ -52,6 +52,14 @@ export function findCodex(
     env.APPDATA && path.join(env.APPDATA, 'npm', `${command}.cmd`),
   ];
   return candidates.find((file): file is string => !!file && fs.existsSync(file));
+}
+
+export function codexInstalled(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return /[\\/]/.test(command) ? fs.existsSync(command) : findCodex(command, platform, env) !== undefined;
 }
 
 const shellSpawns = new WeakSet<ChildProcess>();

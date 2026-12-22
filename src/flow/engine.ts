@@ -15,7 +15,7 @@ import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
-import type { FlowPolicy } from './policy.js';
+import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
@@ -42,6 +42,8 @@ export interface FlowEngineDeps {
   limits: LimitReader;
   termination: { confirmEnded: typeof confirmEnded; endHandle: typeof endHandle };
   caps?: typeof AGENT_CAPS;
+  /** Whether the AI's CLI is on this PC; without it every AI counts as installed. */
+  aiInstalled?: (ai: SwitchableAi) => boolean;
   worktree?: Partial<WorktreeOps>;
   docsWriter: DocsWriter;
   now: () => number;
@@ -290,6 +292,8 @@ export class FlowEngine extends EventEmitter {
   private readonly tickets = new Map<string, AskTicket>();
   private readonly again = new Set<string>();
   private readonly creating = new Set<string>();
+  private readonly calls = new Set<Promise<unknown>>();
+  private readonly judgments = new Set<Promise<void>>();
   private stopped = false;
   private stopping: Promise<void> | null = null;
 
@@ -324,7 +328,7 @@ export class FlowEngine extends EventEmitter {
         throw bad('시작 단계 앞에 사람 확인이 있어 그 단계부터 시작할 수 없음');
       }
     }
-    const problems = [...this.idProblems(policy, repoId, docDirId), ...this.checkFrom(def, startId, policy)];
+    const problems = [...this.idProblems(policy, repoId, docDirId), ...this.startProblems(def, startId, policy)];
     if (problems.length > 0) throw bad(problems.join('\n'));
 
     const repoPath = canonicalPath(policy.repoPath(repoId));
@@ -390,6 +394,11 @@ export class FlowEngine extends EventEmitter {
     });
     this.wake(runId);
     return started;
+  }
+
+  hasLiveWork(): boolean {
+    // Cancelling drops the run from `active` at once, and a cut helper call can outlast its loop, so only `calls` still knows about it.
+    return [this.creating, this.busy, this.loops, this.conductorQueue, this.judgments, this.calls].some((work) => work.size > 0);
   }
 
   async chatSend(runId: string, nodeId: string, text: string): Promise<void> {
@@ -500,7 +509,7 @@ export class FlowEngine extends EventEmitter {
   }
 
   preflight(def: FlowDefinition, fromNodeId: string): string[] {
-    return this.checkFrom(def, fromNodeId, this.deps.policy());
+    return this.startProblems(def, fromNodeId, this.deps.policy());
   }
 
   async recover(): Promise<void> {
@@ -1381,9 +1390,11 @@ export class FlowEngine extends EventEmitter {
   }
 
   private afterPause(runId: string, nodeId: string, taskId?: string): void {
-    this.judgePause(runId, nodeId, taskId).catch((err) => {
+    // Kept past the conductor's answer: applying it can wait for another request to finish.
+    const judgment = this.judgePause(runId, nodeId, taskId).catch((err) => {
       logger.warn(`flow conductor judgment of ${runId}/${nodeId} failed: ${messageOf(err)}`);
-    });
+    }).finally(() => { this.judgments.delete(judgment); });
+    this.judgments.add(judgment);
   }
 
   private nextTaskId(run: FlowRun, nodeId: string, pause: NextPause, lane?: string): string | undefined {
@@ -1903,11 +1914,11 @@ export class FlowEngine extends EventEmitter {
     const pick = call.roles.length > 0 ? await this.pickRole(call.roles, call.limitKind) : null;
     const run = this.deps.store.get(runId);
     if (!live(run)) return STALE;
-    const policy = this.deps.policy();
+    let policy = this.deps.policy();
     const label = `노드 "${nodeId}"`;
+    const roleProblems = () => call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy));
     const paths = this.runPaths(run, policy);
-    const problems = [...paths.problems,
-      ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy)))];
+    const problems = [...paths.problems, ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : roleProblems())];
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
     if (!pick.ok) return { type: 'pause', pause: pick.pause };
     const { used, index, before, fellBack } = pick;
@@ -1927,6 +1938,12 @@ export class FlowEngine extends EventEmitter {
     }
     // A cut that came during the limit lookup launches nothing, so an ask can give its count back.
     if (call.signal?.aborted) return STALE;
+    if (call.writes) {
+      // The settings may have changed while HEAD was read. Nothing may be awaited from here until the attempt is recorded.
+      policy = this.deps.policy();
+      const changed = roleProblems();
+      if (changed.length > 0) return { type: 'pause', pause: this.permissionPause(changed) };
+    }
     const attemptId = this.newId();
     const lane = call.lane ?? '';
     const slot = call.slot ?? '';
@@ -1977,9 +1994,11 @@ export class FlowEngine extends EventEmitter {
     const work = this.runAttempt(runId, nodeId, call, { attemptId, used, index, brief, cwd, docDir: docDir ?? paths.docDir!, threadRef: resumed ? ref : undefined },
       controller.signal, current, policy.allowFullAccess());
     registry.inflight.set(attemptId, work);
+    this.calls.add(work);
     try {
       return await work;
     } finally {
+      this.calls.delete(work);
       registry.inflight.delete(attemptId);
       registry.controllers.delete(attemptId);
       call.signal?.removeEventListener('abort', cut);
@@ -2203,15 +2222,22 @@ export class FlowEngine extends EventEmitter {
     });
   }
 
-  private checkFrom(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy): string[] {
+  // Only a start asks whether the CLIs are there; a run already going fails at the call and can be tried again.
+  private startProblems(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy): string[] {
+    const installed = this.deps.aiInstalled;
+    const missing = (['codex', 'gemini'] as const).filter((ai) => installed && !policy.aiDisabled(ai) && !installed(ai));
+    return this.checkFrom(def, fromNodeId, policy, missing);
+  }
+
+  private checkFrom(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy, missing: SwitchableAi[] = []): string[] {
     const order = mainPath(def);
     const at = order.indexOf(fromNodeId);
     if (at < 0) return [`시작 노드가 경로에 없음: ${fromNodeId}`];
-    return this.nodeCallProblems(def, order.slice(at), policy);
+    return this.nodeCallProblems(def, order.slice(at), policy, missing);
   }
 
   // Any entry of a list may be called after a fallback, and the conductor (a list without a node) from any step.
-  private nodeCallProblems(def: FlowDefinition, nodeIds: string[], policy: FlowPolicy): string[] {
+  private nodeCallProblems(def: FlowDefinition, nodeIds: string[], policy: FlowPolicy, missing: SwitchableAi[] = []): string[] {
     const on = new Set(nodeIds.filter((id) => {
       const kind = nodeOf(def, id)?.kind;
       return kind !== 'approve' && kind !== 'report';
@@ -2221,7 +2247,10 @@ export class FlowEngine extends EventEmitter {
       if (nodeId !== undefined && !on.has(nodeId)) continue;
       const head = nodeId === undefined ? '지휘자' : `노드 "${nodeId}" ${path}`;
       if (roles.length === 0) problems.push(`${head}: 담당 목록이 비어 있음`);
-      for (const role of roles) problems.push(...this.callProblems(head, role, writes, policy));
+      for (const role of roles) {
+        const absent = missing.find((ai) => ai === role.ai);
+        problems.push(...(absent ? [`${head}(${absent}): ${aiMissingReason(absent)}`] : this.callProblems(head, role, writes, policy)));
+      }
     }
     for (const id of on) {
       const implement = nodeOf(def, id)?.implement;
@@ -2234,11 +2263,12 @@ export class FlowEngine extends EventEmitter {
   }
 
   private callProblems(label: string, c: { ai?: Ai; model?: string; effort?: string }, writes: boolean, policy: FlowPolicy): string[] {
+    if (c.ai && c.ai !== 'claude' && policy.aiDisabled(c.ai)) return [`${label}(${c.ai}): ${aiOffReason(c.ai)}`];
     if (!c.ai || !c.model || !c.effort) return [`${label}: 담당 AI·모델·effort가 없음`];
     const where = `${label}(${c.ai})`;
     if (!policy.comboAllowed(c.ai, c.model, c.effort)) return [`${where}: 허용 목록에 없는 조합 (${c.ai}, ${c.model}, ${c.effort})`];
     if (!writes) return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
-    if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음`];
+    if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음(설정 화면의 Allow implementation에서 켬)`];
     if (c.ai === 'gemini' && !this.caps.gemini.fullWrite) return [`${where}: gemini 구현 쓰기를 실측으로 확인하지 못함`];
     return [];
   }

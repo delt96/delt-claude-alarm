@@ -1,7 +1,8 @@
 import type { ControlKind } from './control-protocol.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
 import type { DecisionInput } from '../flow/engine.js';
-import type { FlowRun } from '../flow/types.js';
+import type { SwitchableAi } from '../flow/policy.js';
+import type { Ai, FlowRun } from '../flow/types.js';
 
 export type FlowRunSummary = Pick<FlowRun, 'id' | 'rev' | 'defName' | 'repoId' | 'status' | 'current' | 'createdAt' | 'updatedAt'>;
 
@@ -94,6 +95,8 @@ export type ChannelMessage =
   | { type: 'flow_run'; run: FlowRun }
   | ({ type: 'flow_decision'; runId: string } & DecisionInput)
   | { type: 'flow_decision_result'; runId: string; nodeId: string; ok: boolean; error?: string }
+  | { type: 'flow_config' }
+  | { type: 'features_changed' }
   | { type: 'register'; session: SessionInfo }
   | { type: 'hub_info'; features: string[] }
   | { type: 'status'; sessionId: string; status: SessionStatus }
@@ -215,7 +218,40 @@ export interface FlowConfigInput {
   docDirs?: unknown;
   commands?: unknown;
   allowFullAccessImplement?: unknown;
+  disabledAis?: unknown;
 }
+
+export type CodexStatus = 'off' | 'running' | 'waiting' | 'stopping' | 'stopped' | 'external' | 'not_found';
+
+/** What `GET /api/settings/features` answers */
+export interface FeatureState {
+  configProblem?: string;
+  /** `enabled` is the value the hub last applied, which `claude-alarm codex enable` or `disable` does not change while it runs. */
+  codex: { enabled: boolean; status: CodexStatus };
+  /** `enabled` only when every piece is in agy's settings; `file` names the one that can't be read. */
+  agy: { enabled: boolean; installed: boolean; setup: 'on' | 'partial' | 'off' | 'unreadable'; file?: string };
+  flow: { enabled: false } | {
+    enabled: true;
+    ais: Record<SwitchableAi, { on: boolean; installed: boolean }>;
+    fullAccess: boolean;
+    /** Only the ones the policy accepts */
+    repos: Array<{ id: string; path: string }>;
+  };
+}
+
+/** What adding a repository answers next to `error` when the folder is not a repository but holds some */
+export interface RepoCandidates {
+  /** `name` is the path relative to the folder; `added` ones are in the list of Flow already. */
+  candidates: Array<{ path: string; name: string; added: boolean }>;
+  /** Shown under the list when it is not complete */
+  note?: string;
+}
+
+/** `missing`: its CLI was not found. `unknown`: the CLI did not say. */
+export type LoginState = 'in' | 'out' | 'missing' | 'unknown';
+
+/** What `GET /api/settings/logins` answers */
+export type LoginStates = Record<Ai, LoginState>;
 
 /** Hub status response */
 export interface HubStatus {

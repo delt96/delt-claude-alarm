@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { findAgy } from '../agy/command.js';
 import { agyRunArgs, runGeminiTask } from '../agy/run.js';
 import { RpcClient } from '../codex/rpc.js';
 import { runCodexTask, TurnStartUnconfirmed } from '../codex/run.js';
 import { closeWithinLimit } from '../codex/shutdown.js';
 import {
+  codexInstalled,
   connectProxy,
   descendantsOf,
   endProcesses as defaultEndProcesses,
@@ -21,7 +23,7 @@ import {
 } from '../codex/transport.js';
 import { CHANNEL_SERVER_VERSION } from '../shared/constants.js';
 import { logger } from '../shared/logger.js';
-import { FlowPolicy } from './policy.js';
+import { FlowPolicy, type SwitchableAi } from './policy.js';
 import type { AgentHandle, Ai } from './types.js';
 
 export interface AgentRequest {
@@ -134,6 +136,11 @@ export function codexDaemonStateOf(code: number | null, output: string): DaemonS
   }
   if (code !== 0 && /^Error: failed to connect to /m.test(output)) return 'down';
   return 'unknown';
+}
+
+/** Whether flows can call the AI. They always run plain `codex`, whatever `codex.command` says. */
+export function aiInstalled(ai: SwitchableAi): boolean {
+  return ai === 'codex' ? codexInstalled('codex') : findAgy() !== undefined;
 }
 
 export function codexDaemonState(command = 'codex'): Promise<DaemonState> {

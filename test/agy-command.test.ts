@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyCommand } from '../src/agy/command.js';
+import { agyCommand, findAgy } from '../src/agy/command.js';
 
 function wingetHome(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'agy-command-'));
@@ -46,4 +46,24 @@ test('agyCommand returns plain agy when nothing is found', () => {
   assert.equal(agyCommand({ PATH: '', LOCALAPPDATA: home }, 'win32'), 'agy');
   assert.equal(agyCommand({ PATH: '', LOCALAPPDATA: path.join(home, 'missing') }, 'win32'), 'agy');
   assert.equal(agyCommand({ PATH: '', LOCALAPPDATA: home }, 'linux'), 'agy');
+});
+
+test('findAgy tells an installed agy from a missing one', () => {
+  const home = wingetHome();
+  assert.equal(findAgy({ PATH: path.join(home, 'bin'), LOCALAPPDATA: home }, 'win32'), undefined);
+  const link = touch(path.join(home, 'Microsoft', 'WinGet', 'Links', 'agy.exe'));
+  assert.equal(findAgy({ PATH: path.join(home, 'bin'), LOCALAPPDATA: home }, 'win32'), link);
+  const onPath = touch(path.join(home, 'bin', 'agy.exe'));
+  assert.equal(findAgy({ PATH: path.join(home, 'bin'), LOCALAPPDATA: home }, 'win32'), onPath);
+});
+
+test('findAgy looks nowhere else when CLAUDE_ALARM_AGY_COMMAND names a missing file', () => {
+  const home = wingetHome();
+  const named = path.join(home, 'named', 'agy.exe');
+  touch(path.join(home, 'bin', 'agy.exe'));
+  const env = { CLAUDE_ALARM_AGY_COMMAND: named, PATH: path.join(home, 'bin'), LOCALAPPDATA: home };
+  assert.equal(findAgy(env, 'win32'), undefined);
+  assert.equal(agyCommand(env, 'win32'), named);
+  touch(named);
+  assert.equal(findAgy(env, 'win32'), named);
 });

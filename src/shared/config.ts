@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CONFIG_DIR, CONFIG_FILE, DEFAULT_HUB_HOST, DEFAULT_HUB_PORT } from './constants.js';
+import { writeJsonAtomic } from './json-file.js';
 import type { AppConfig, FlowConfigInput } from './types.js';
 import { isRecord } from './usage-limits.js';
 
@@ -23,20 +24,14 @@ export function ensureConfigDir(): void {
   }
 }
 
-export function loadConfig(): AppConfig {
+function withDefaults(saved: Partial<AppConfig>): AppConfig {
+  return { ...DEFAULT_CONFIG, ...saved, hub: { ...DEFAULT_CONFIG.hub, ...saved.hub } };
+}
+
+/** For a caller that needs the real settings, such as the hub: a config.json that cannot be read throws ConfigFileError. */
+export function loadConfigOrThrow(): AppConfig {
   ensureConfigDir();
-  let config: AppConfig;
-  if (!fs.existsSync(CONFIG_FILE)) {
-    config = { ...DEFAULT_CONFIG, hub: { ...DEFAULT_CONFIG.hub } };
-  } else {
-    try {
-      const raw = fs.readFileSync(CONFIG_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      config = { ...DEFAULT_CONFIG, ...parsed, hub: { ...DEFAULT_CONFIG.hub, ...parsed.hub }, ...(parsed.telegram ? { telegram: parsed.telegram } : {}) };
-    } catch {
-      config = { ...DEFAULT_CONFIG, hub: { ...DEFAULT_CONFIG.hub } };
-    }
-  }
+  const config = withDefaults(readConfigFile());
 
   // Auto-generate token if missing
   if (!config.hub.token) {
@@ -47,9 +42,19 @@ export function loadConfig(): AppConfig {
   return config;
 }
 
+/** While config.json cannot be read this gives the defaults without a token: saving one would erase the file. */
+export function loadConfig(): AppConfig {
+  try {
+    return loadConfigOrThrow();
+  } catch (err) {
+    if (!(err instanceof ConfigFileError)) throw err;
+    return withDefaults({});
+  }
+}
+
 /** Get the current token, generating one if needed */
 export function getOrCreateToken(): string {
-  const config = loadConfig();
+  const config = loadConfigOrThrow();
   return config.hub.token!;
 }
 
@@ -58,20 +63,15 @@ const MIN_TOKEN_LENGTH = 16;
 export function setHubToken(token: string = randomUUID()): string {
   if (token.length < MIN_TOKEN_LENGTH) throw new Error(`The token must be at least ${MIN_TOKEN_LENGTH} characters long.`);
   if (/\s/.test(token)) throw new Error('The token must not contain spaces.');
-  const config = loadConfig();
+  const config = loadConfigOrThrow();
   config.hub.token = token;
   saveConfig(config);
   return token;
 }
 
-// Unlike loadConfig this never writes: a config caught mid-write would otherwise be replaced by defaults and a new token.
+// Unlike loadConfig this never makes a token: a file that is missing for a moment must not get a new one.
 export function readSavedToken(): string | undefined {
-  try {
-    const token = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'))?.hub?.token;
-    return typeof token === 'string' && token !== '' ? token : undefined;
-  } catch {
-    return undefined;
-  }
+  return readSavedHub().token;
 }
 
 export function readSavedHub(): Partial<AppConfig['hub']> {
@@ -119,11 +119,48 @@ export function saveConfig(config: AppConfig): void {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: 0o600 });
 }
 
-export function setCodexEnabled(enabled: boolean): AppConfig {
-  const config = loadConfig();
-  config.codex = { ...config.codex, enabled };
-  saveConfig(config);
+export class ConfigFileError extends Error {
+  override name = 'ConfigFileError';
+}
+
+// JSON.parse quotes the text around the mistake, and config.json holds tokens.
+function withoutQuotedSource(message: string): string {
+  return message.replace(/, (?:\.\.\.)?".*"(?:\.\.\.)? is not valid JSON$/s, ' in JSON');
+}
+
+/** config.json exactly as written: unlike loadConfig it adds no defaults and never writes. */
+export function readConfigFile(): Record<string, unknown> {
+  let config: unknown;
+  try {
+    config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw new ConfigFileError(`config.json can't be read: ${withoutQuotedSource((err as Error).message)}`);
+  }
+  if (!isRecord(config)) throw new ConfigFileError("config.json can't be read: it must contain an object");
   return config;
+}
+
+/** Synchronous from read to write, so no other change made by this process can fall in between. */
+export function updateConfig(mutate: (config: Record<string, unknown>) => void): void {
+  const config = readConfigFile();
+  mutate(config);
+  try {
+    writeJsonAtomic(CONFIG_FILE, config, 2, 0o600);
+  } catch (err) {
+    throw new ConfigFileError(`config.json can't be saved: ${(err as Error).message}`);
+  }
+}
+
+/** `codex.command` as it can be run: config.json is edited by hand, and anything but a string means `codex`. */
+export function codexCommand(saved: unknown): string {
+  return typeof saved === 'string' ? saved : 'codex';
+}
+
+export function setCodexEnabled(enabled: boolean): void {
+  updateConfig((config) => {
+    config.codex = { ...(isRecord(config.codex) ? config.codex : {}), enabled };
+  });
 }
 
 export function shouldOfferCodex(config: AppConfig, installed: boolean): boolean {

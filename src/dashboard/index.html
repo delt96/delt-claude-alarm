@@ -146,11 +146,116 @@
   .status-dot.connected { background: var(--green); }
   .flow-tab { font-size: 13px; font-weight: 500; }
   .flow-tab[hidden] { display: none; }
-  .flow-tab.active { border-color: var(--accent); color: var(--accent); }
+  .theme-toggle.active { border-color: var(--accent); color: var(--accent); }
   .flow-view { display: none; height: calc(100vh - 57px); }
   .flow-view iframe { display: block; width: 100%; height: 100%; border: 0; }
   body.flow-open .container, body.flow-open .mobile-tabs { display: none; }
   body.flow-open .flow-view { display: block; }
+
+  body.settings-open { display: flex; flex-direction: column; }
+  body.settings-open header { flex: none; }
+  body.settings-open .container, body.settings-open .mobile-tabs { display: none; }
+  .settings-view { display: none; flex: 1; min-height: 0; }
+  body.settings-open .settings-view { display: flex; }
+  .settings-nav { flex: none; width: 170px; padding: 12px 8px; border-right: 1px solid var(--border); }
+  .settings-nav button {
+    display: block;
+    width: 100%;
+    margin-bottom: 2px;
+    padding: 9px 12px;
+    background: none;
+    border: none;
+    border-radius: 6px;
+    color: var(--text-dim);
+    cursor: pointer;
+    font: inherit;
+    font-size: 13px;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .settings-nav button:hover, .settings-nav .settings-back { color: var(--text); }
+  .settings-nav button[aria-current="page"] { background: var(--surface); color: var(--text); font-weight: 600; }
+  .settings-main { flex: 1; min-width: 0; overflow-y: auto; padding: 18px 26px; }
+  .settings-body { max-width: 600px; }
+  .settings-body h2 { margin-bottom: 12px; font-size: 16px; }
+  .feature-row { display: flex; align-items: center; gap: 10px; padding: 13px 0; }
+  .feature-item:not(.feature-repos) + .feature-item { border-top: 1px solid var(--border); }
+  .feature-item:has(+ .feature-sub:not([hidden])) { border-bottom: 1px solid var(--border); }
+  .feature-text { flex: 1; min-width: 0; }
+  .feature-text b { display: block; font-size: 14px; }
+  .feature-note { color: var(--text-dim); font-size: 12px; overflow-wrap: anywhere; }
+  .feature-model { font-size: 13px; }
+  .feature-error { margin-bottom: 12px; color: var(--red-text); font-size: 12px; overflow-wrap: anywhere; }
+  .feature-error:empty { display: none; }
+  .feature-switch {
+    flex: none;
+    position: relative;
+    width: 38px;
+    height: 21px;
+    border: none;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--text-dim) 45%, var(--bg));
+    cursor: pointer;
+  }
+  .feature-switch::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: #fff;
+  }
+  .feature-switch[aria-checked="true"] { background: var(--accent); }
+  .feature-switch[aria-checked="true"]::after { left: 20px; }
+  .feature-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .feature-switch:disabled, .feature-button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .feature-sub { margin-left: 14px; padding-left: 14px; border-left: 2px solid var(--border); }
+  .feature-repos { padding: 13px 0; }
+  .feature-repos b { font-size: 14px; }
+  .feature-repo, .feature-add { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .feature-repo { padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; font-family: monospace; font-size: 12px; }
+  .feature-repo span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .feature-add input {
+    flex: 1;
+    min-width: 0;
+    padding: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    font-family: monospace;
+    font-size: 13px;
+    outline: none;
+  }
+  .feature-add input:focus { border-color: var(--accent); }
+  .feature-button {
+    flex: none;
+    padding: 7px 14px;
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .feature-button:hover:not(:disabled), .feature-button:focus-visible { border-color: var(--accent); }
+  .feature-repos .feature-error { margin: 8px 0 0; }
+  .repo-picker { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+  .repo-picker[hidden] { display: none; }
+  /* The page hides every scrollbar; without one here a long list looks complete. */
+  .repo-choices { max-height: 240px; margin: 6px 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--text-dim) transparent; }
+  .repo-choice, .repo-pick-all { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+  .repo-choice { padding: 5px 10px 5px 4px; font-family: monospace; font-size: 12px; }
+  .repo-choice span:first-of-type { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .repo-choice .feature-note { flex: none; }
+  .repo-choice:has(:disabled), .repo-pick-all:has(:disabled) { color: var(--text-dim); cursor: not-allowed; }
+  .repo-picker input { flex: none; width: 15px; height: 15px; accent-color: var(--accent); cursor: inherit; }
+  .repo-picker input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .repo-picker-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; padding-left: 4px; }
+  .repo-pick-all { margin-right: auto; }
+  .settings-status { display: none; margin-top: 12px; padding: 8px 12px; border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; }
 
   .container {
     display: grid;
@@ -968,7 +1073,7 @@
   }
   .token-form h2 { font-size: 18px; margin-bottom: 8px; }
   .token-form p { font-size: 13px; color: var(--text-dim); margin-bottom: 20px; }
-  .token-form input {
+  .token-form input, .settings-form input {
     width: 100%;
     background: var(--bg);
     border: 1px solid var(--border);
@@ -980,8 +1085,8 @@
     outline: none;
     margin-bottom: 12px;
   }
-  .token-form input:focus { border-color: var(--accent); }
-  .token-form button {
+  .token-form input:focus, .settings-form input:focus { border-color: var(--accent); }
+  .token-form button, .settings-form button {
     background: var(--accent);
     color: white;
     border: none;
@@ -991,7 +1096,8 @@
     font-size: 14px;
     font-weight: 500;
   }
-  .token-form button:hover { background: var(--accent-dim); }
+  .token-form button:hover, .settings-form button:hover { background: var(--accent-dim); }
+  .settings-form button:disabled { opacity: 0.5; cursor: not-allowed !important; }
   .token-error { color: var(--red); font-size: 12px; margin-top: 8px; display: none; }
 
   /* Mobile tabs */
@@ -1023,7 +1129,9 @@
       grid-template-columns: 1fr;
       height: calc(100vh - 97px);
     }
-    header { flex-wrap: wrap; }
+    header { flex-wrap: wrap; padding-inline: 12px; }
+    .header-right { gap: 8px; }
+    #themeToggle { width: 36px; padding-inline: 0; }
     .usage-strip {
       order: 3;
       flex-basis: 100%;
@@ -1053,6 +1161,10 @@
       overflow-y: auto;
     }
     .mobile-tabs { display: flex; }
+    body.settings-open .settings-view { flex-direction: column; }
+    .settings-nav { display: flex; gap: 4px; width: auto; padding: 6px 8px; border-right: none; border-bottom: 1px solid var(--border); overflow-x: auto; }
+    .settings-nav button { flex: none; width: auto; min-height: 40px; margin-bottom: 0; }
+    .settings-main { padding: 16px; }
     .message { max-width: 95%; }
   }
 </style>
@@ -1063,7 +1175,7 @@
   <div class="usage-strip" id="usageStrip" hidden></div>
   <div class="header-right">
     <button class="theme-toggle flow-tab" id="flowTab" type="button" title="Flow" hidden>Flow</button>
-    <button class="theme-toggle" id="settingsToggle" title="Notification settings">&#9881;</button>
+    <button class="theme-toggle" id="settingsToggle" type="button" title="Settings" aria-label="Settings">&#9881;</button>
     <button class="theme-toggle" id="themeToggle" title="Toggle theme">&#9790;</button>
     <div class="status-badge">
       <span class="status-dot" id="connDot"></span>
@@ -1082,87 +1194,159 @@
   </div>
 </div>
 
-<div class="token-overlay hidden" id="settingsOverlay">
-  <div class="token-form" style="max-width:520px;text-align:left">
-    <h2 style="text-align:center;margin-bottom:12px">Notification Settings</h2>
-    <div style="display:flex;border-bottom:1px solid var(--border);margin-bottom:16px">
-      <button class="settings-tab active" data-settings-tab="webhook" style="flex:1;padding:10px;background:none;border:none;border-bottom:2px solid var(--accent);color:var(--text);cursor:pointer;font-size:13px;font-weight:600;transition:all 0.15s">Webhook</button>
-      <button class="settings-tab" data-settings-tab="telegram" style="flex:1;padding:10px;background:none;border:none;border-bottom:2px solid transparent;color:var(--text-dim);cursor:pointer;font-size:13px;font-weight:500;transition:all 0.15s">Telegram</button>
-    </div>
-    <div id="settingsWebhook">
-      <p style="margin-bottom:12px;font-size:12px;color:var(--text-dim)">Send notifications to Slack, Discord, or any webhook endpoint.</p>
-      <div id="webhookList" style="max-height:200px;overflow-y:auto"></div>
-      <button id="webhookAdd" style="width:100%;margin-top:10px;background:none;color:var(--text-dim);border:1px dashed var(--border);border-radius:6px;padding:10px;cursor:pointer;font-size:13px;transition:border-color 0.15s">+ Add Webhook</button>
-      <div style="display:flex;gap:8px;margin-top:16px">
-        <button id="webhookSave" style="flex:1;padding:10px">Save</button>
-        <button id="settingsCancel1" style="flex:1;padding:10px;background:none;color:var(--text);border:1px solid var(--border);border-radius:6px;cursor:pointer;font-size:14px;font-weight:500">Cancel</button>
+<div class="flow-view" id="flowView"></div>
+<div class="settings-view" id="settingsView">
+  <nav class="settings-nav" aria-label="Settings">
+    <button type="button" class="settings-back" id="navDashboard">&#8592; Dashboard</button>
+    <button type="button" id="navFeatures" hidden>Features</button>
+    <button type="button" id="navWebhook">Webhook</button>
+    <button type="button" id="navTelegram">Telegram</button>
+  </nav>
+  <div class="settings-main">
+    <div class="settings-body">
+      <div id="paneFeatures" hidden>
+        <h2>Features</h2>
+        <div class="feature-error" id="featuresProblem" role="alert"></div>
+        <div class="feature-error" id="featuresLoadError" role="alert"></div>
+        <div class="feature-item">
+          <div class="feature-row">
+            <div class="feature-text"><b>Codex (GPT)</b><span class="feature-note" id="feature-codex-note"></span></div>
+            <button type="button" class="feature-switch" id="feature-codex" role="switch" aria-checked="false" aria-label="Codex (GPT)" disabled></button>
+          </div>
+          <div class="feature-error" id="feature-codex-error" role="alert"></div>
+        </div>
+        <div class="feature-item">
+          <div class="feature-row">
+            <div class="feature-text"><b>Gemini (agy)</b><span class="feature-note" id="feature-agy-note"></span></div>
+            <button type="button" class="feature-switch" id="feature-agy" role="switch" aria-checked="false" aria-label="Gemini (agy)" disabled></button>
+          </div>
+          <div class="feature-error" id="feature-agy-error" role="alert"></div>
+        </div>
+        <div class="feature-item">
+          <div class="feature-row">
+            <div class="feature-text"><b>Flow</b><span class="feature-note" id="feature-flow-note"></span></div>
+            <button type="button" class="feature-switch" id="feature-flow" role="switch" aria-checked="false" aria-label="Flow" disabled></button>
+          </div>
+          <div class="feature-error" id="feature-flow-error" role="alert"></div>
+        </div>
+        <div class="feature-sub" id="featureFlowRows" hidden>
+          <div class="feature-item">
+            <div class="feature-row">
+              <div class="feature-text"><b>Models in Flow</b><span class="feature-note" id="feature-models-note"></span></div>
+              <span class="feature-model">GPT</span>
+              <button type="button" class="feature-switch" id="feature-gpt" role="switch" aria-checked="false" aria-label="Models in Flow: GPT" disabled></button>
+              <span class="feature-model">Gemini</span>
+              <button type="button" class="feature-switch" id="feature-gemini" role="switch" aria-checked="false" aria-label="Models in Flow: Gemini" disabled></button>
+            </div>
+            <div class="feature-error" id="feature-gpt-error" role="alert"></div>
+            <div class="feature-error" id="feature-gemini-error" role="alert"></div>
+          </div>
+          <div class="feature-item feature-repos">
+            <b>Repositories</b>
+            <div id="repoList"></div>
+            <div class="feature-note" id="feature-repos-note"></div>
+            <div class="feature-add">
+              <input type="text" id="repoPath" placeholder="C:\path\to\git\repo" aria-label="Repository path" autocomplete="off" spellcheck="false">
+              <button type="button" class="feature-button" id="repoAdd" disabled>Add</button>
+            </div>
+            <div class="repo-picker" id="repoPicker" role="group" aria-labelledby="repoPickerTitle" hidden>
+              <div class="feature-note" id="repoPickerTitle" role="status"></div>
+              <div class="repo-choices" id="repoChoices"></div>
+              <div class="feature-note" id="repoPickerNote"></div>
+              <div class="repo-picker-actions">
+                <label class="repo-pick-all"><input type="checkbox" id="repoPickAll"> Select all</label>
+                <button type="button" class="feature-button" id="repoPickCancel">Cancel</button>
+                <button type="button" class="feature-button" id="repoPickAdd" disabled>Add selected</button>
+              </div>
+            </div>
+            <div class="feature-error" id="feature-repos-error" role="alert"></div>
+          </div>
+          <div class="feature-item">
+            <div class="feature-row">
+              <div class="feature-text"><b>Allow implementation (full access)</b><span class="feature-note" id="feature-fullAccess-note"></span></div>
+              <button type="button" class="feature-switch" id="feature-fullAccess" role="switch" aria-checked="false" aria-label="Allow implementation (full access)" disabled></button>
+            </div>
+            <div class="feature-error" id="feature-fullAccess-error" role="alert"></div>
+          </div>
+        </div>
       </div>
-    </div>
-    <div id="settingsTelegram" style="display:none">
-      <!-- Step 1: Bot Token -->
-      <div id="tgStep1">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
-          <span style="background:var(--accent);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0">1</span>
-          <span style="font-size:13px;font-weight:600;color:var(--text)">Create a bot &amp; paste the token</span>
+      <div class="settings-form" id="paneWebhook" hidden>
+        <h2>Webhook</h2>
+        <p style="margin-bottom:12px;font-size:12px;color:var(--text-dim)">Send notifications to Slack, Discord, or any webhook endpoint.</p>
+        <div id="webhookList" style="max-height:200px;overflow-y:auto"></div>
+        <button id="webhookAdd" style="width:100%;margin-top:10px;background:none;color:var(--text-dim);border:1px dashed var(--border);border-radius:6px;padding:10px;cursor:pointer;font-size:13px;transition:border-color 0.15s">+ Add Webhook</button>
+        <div style="display:flex;gap:8px;margin-top:16px">
+          <button id="webhookSave" style="flex:1;padding:10px">Save</button>
+          <button id="settingsCancel1" style="flex:1;padding:10px;background:none;color:var(--text);border:1px solid var(--border);border-radius:6px;cursor:pointer;font-size:14px;font-weight:500">Cancel</button>
         </div>
-        <p style="margin:0 0 10px 30px;font-size:12px;color:var(--text-dim)">Open <strong>@BotFather</strong> on Telegram → <code>/newbot</code> → copy the token</p>
-        <div style="margin-left:30px;margin-bottom:12px">
-          <input type="text" id="tgBotToken" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v..." autocomplete="off" style="width:100%;box-sizing:border-box;padding:10px;background:var(--input-bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;font-family:monospace">
-        </div>
-        <div style="margin-left:30px">
-          <button id="tgNextStep2" style="padding:8px 20px;font-size:13px">Next →</button>
-        </div>
+        <div class="settings-status" id="webhookStatus" role="status"></div>
       </div>
+      <div class="settings-form" id="paneTelegram" hidden>
+        <h2>Telegram</h2>
+        <div class="settings-status" id="tgLoadError" role="alert" style="margin:0 0 12px"></div>
+        <!-- Step 1: Bot Token -->
+        <div id="tgStep1">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+            <span style="background:var(--accent);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0">1</span>
+            <span style="font-size:13px;font-weight:600;color:var(--text)">Create a bot &amp; paste the token</span>
+          </div>
+          <p style="margin:0 0 10px 30px;font-size:12px;color:var(--text-dim)">Open <strong>@BotFather</strong> on Telegram → <code>/newbot</code> → copy the token</p>
+          <div style="margin-left:30px;margin-bottom:12px">
+            <input type="text" id="tgBotToken" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v..." autocomplete="off" style="width:100%;box-sizing:border-box;padding:10px;background:var(--input-bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;font-family:monospace">
+          </div>
+          <div style="margin-left:30px">
+            <button id="tgNextStep2" style="padding:8px 20px;font-size:13px">Next →</button>
+          </div>
+        </div>
 
-      <!-- Step 2: Detect Chat ID -->
-      <div id="tgStep2" style="display:none">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
-          <span style="background:var(--accent);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0">2</span>
-          <span style="font-size:13px;font-weight:600;color:var(--text)">Find your Chat ID</span>
+        <!-- Step 2: Detect Chat ID -->
+        <div id="tgStep2" style="display:none">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+            <span style="background:var(--accent);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0">2</span>
+            <span style="font-size:13px;font-weight:600;color:var(--text)">Find your Chat ID</span>
+          </div>
+          <p style="margin:0 0 10px 30px;font-size:12px;color:var(--text-dim)">Send any message to your bot on Telegram, then click Detect.</p>
+          <div style="margin-left:30px;margin-bottom:10px;display:flex;gap:8px">
+            <button id="tgDetect" style="padding:8px 20px;font-size:13px;background:none;color:var(--accent);border:1px solid var(--accent);border-radius:6px;cursor:pointer;font-weight:500">Detect Chat ID</button>
+            <span id="tgDetectStatus" style="font-size:12px;color:var(--text-dim);display:flex;align-items:center"></span>
+          </div>
+          <div id="tgChatList" style="margin-left:30px;margin-bottom:10px"></div>
+          <div style="margin-left:30px;margin-bottom:12px">
+            <label style="display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px">Or enter manually:</label>
+            <input type="text" id="tgChatId" placeholder="-1001234567890" autocomplete="off" style="width:100%;box-sizing:border-box;padding:10px;background:var(--input-bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;font-family:monospace">
+          </div>
+          <div style="margin-left:30px;display:flex;gap:8px">
+            <button id="tgBackStep1" style="padding:8px 20px;font-size:13px;background:none;color:var(--text-dim);border:1px solid var(--border);border-radius:6px;cursor:pointer">← Back</button>
+            <button id="tgNextStep3" style="padding:8px 20px;font-size:13px">Next →</button>
+          </div>
         </div>
-        <p style="margin:0 0 10px 30px;font-size:12px;color:var(--text-dim)">Send any message to your bot on Telegram, then click Detect.</p>
-        <div style="margin-left:30px;margin-bottom:10px;display:flex;gap:8px">
-          <button id="tgDetect" style="padding:8px 20px;font-size:13px;background:none;color:var(--accent);border:1px solid var(--accent);border-radius:6px;cursor:pointer;font-weight:500">Detect Chat ID</button>
-          <span id="tgDetectStatus" style="font-size:12px;color:var(--text-dim);display:flex;align-items:center"></span>
-        </div>
-        <div id="tgChatList" style="margin-left:30px;margin-bottom:10px"></div>
-        <div style="margin-left:30px;margin-bottom:12px">
-          <label style="display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px">Or enter manually:</label>
-          <input type="text" id="tgChatId" placeholder="-1001234567890" autocomplete="off" style="width:100%;box-sizing:border-box;padding:10px;background:var(--input-bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;font-family:monospace">
-        </div>
-        <div style="margin-left:30px;display:flex;gap:8px">
-          <button id="tgBackStep1" style="padding:8px 20px;font-size:13px;background:none;color:var(--text-dim);border:1px solid var(--border);border-radius:6px;cursor:pointer">← Back</button>
-          <button id="tgNextStep3" style="padding:8px 20px;font-size:13px">Next →</button>
-        </div>
-      </div>
 
-      <!-- Step 3: Test & Save -->
-      <div id="tgStep3" style="display:none">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
-          <span style="background:var(--accent);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0">3</span>
-          <span style="font-size:13px;font-weight:600;color:var(--text)">Test &amp; Enable</span>
-        </div>
-        <div style="margin-left:30px;margin-bottom:12px;padding:10px;background:var(--input-bg);border-radius:6px;font-size:12px;color:var(--text-dim)">
-          <div>Bot Token: <span id="tgSummaryToken" style="color:var(--text);font-family:monospace"></span></div>
-          <div style="margin-top:4px">Chat ID: <span id="tgSummaryChatId" style="color:var(--text);font-family:monospace"></span></div>
-        </div>
-        <div style="margin-left:30px;margin-bottom:12px;display:flex;align-items:center;gap:8px">
-          <input type="checkbox" id="tgEnabled" checked style="width:16px;height:16px;accent-color:var(--accent)">
-          <label for="tgEnabled" style="font-size:13px;color:var(--text)">Enable Telegram notifications</label>
-        </div>
-        <div id="tgStatus" style="display:none;margin:0 0 12px 30px;padding:8px 12px;border-radius:6px;font-size:12px"></div>
-        <div style="margin-left:30px;display:flex;gap:8px">
-          <button id="tgBackStep2" style="padding:8px 20px;font-size:13px;background:none;color:var(--text-dim);border:1px solid var(--border);border-radius:6px;cursor:pointer">← Back</button>
-          <button id="tgTest" style="flex:1;padding:10px;background:none;color:var(--accent);border:1px solid var(--accent);border-radius:6px;cursor:pointer;font-size:13px;font-weight:500">Send Test</button>
-          <button id="tgSave" style="flex:1;padding:10px">Save</button>
-          <button id="settingsCancel2" style="padding:10px 16px;background:none;color:var(--text);border:1px solid var(--border);border-radius:6px;cursor:pointer;font-size:13px">Cancel</button>
+        <!-- Step 3: Test & Save -->
+        <div id="tgStep3" style="display:none">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+            <span style="background:var(--accent);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0">3</span>
+            <span style="font-size:13px;font-weight:600;color:var(--text)">Test &amp; Enable</span>
+          </div>
+          <div style="margin-left:30px;margin-bottom:12px;padding:10px;background:var(--input-bg);border-radius:6px;font-size:12px;color:var(--text-dim)">
+            <div>Bot Token: <span id="tgSummaryToken" style="color:var(--text);font-family:monospace"></span></div>
+            <div style="margin-top:4px">Chat ID: <span id="tgSummaryChatId" style="color:var(--text);font-family:monospace"></span></div>
+          </div>
+          <div style="margin-left:30px;margin-bottom:12px;display:flex;align-items:center;gap:8px">
+            <input type="checkbox" id="tgEnabled" checked style="width:16px;height:16px;accent-color:var(--accent)">
+            <label for="tgEnabled" style="font-size:13px;color:var(--text)">Enable Telegram notifications</label>
+          </div>
+          <div id="tgStatus" style="display:none;margin:0 0 12px 30px;padding:8px 12px;border-radius:6px;font-size:12px"></div>
+          <div style="margin-left:30px;display:flex;gap:8px">
+            <button id="tgBackStep2" style="padding:8px 20px;font-size:13px;background:none;color:var(--text-dim);border:1px solid var(--border);border-radius:6px;cursor:pointer">← Back</button>
+            <button id="tgTest" style="flex:1;padding:10px;background:none;color:var(--accent);border:1px solid var(--accent);border-radius:6px;cursor:pointer;font-size:13px;font-weight:500">Send Test</button>
+            <button id="tgSave" style="flex:1;padding:10px">Save</button>
+            <button id="settingsCancel2" style="padding:10px 16px;background:none;color:var(--text);border:1px solid var(--border);border-radius:6px;cursor:pointer;font-size:13px">Cancel</button>
+          </div>
         </div>
       </div>
     </div>
   </div>
 </div>
-
-<div class="flow-view" id="flowView"></div>
 <div class="mobile-tabs" id="mobileTabs">
   <button class="active" data-tab="sessions">Sessions</button>
   <button data-tab="messages">Messages</button>
@@ -1259,6 +1443,8 @@
     usageLimits: null,
     workflows: [],
     workflowChips: {},
+    canConfigure: false,
+    settingsPane: undefined,
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -1597,6 +1783,8 @@
       hideTokenForm();
       $('#connDot').classList.add('connected');
       $('#connLabel').textContent = 'Connected';
+      // The hub may have come back with other settings, and no push covers the time in between.
+      if (featuresShown()) loadFeatures();
     };
     ws.onclose = async () => {
       state.ws = null;
@@ -1703,6 +1891,10 @@
       }
       case 'hub_info':
         applyFlowFeature(msg.features);
+        applySettingsAccess(msg.features);
+        break;
+      case 'features_changed':
+        if (featuresShown()) readFeatures();
         break;
       case 'usage_limits':
         state.usageLimits = msg.limits || null;
@@ -1738,32 +1930,178 @@
       return true;
     }
   }
+
+  function flowHasEdit(frameWindow) {
+    try {
+      return !!frameWindow && typeof frameWindow.flowHasUnsaved === 'function' && frameWindow.flowHasUnsaved() === true;
+    } catch {
+      return false;
+    }
+  }
   // --- end flow helpers ---
 
-  function applyFlowFeature(features) {
-    const show = flowTabVisible(features);
-    $('#flowTab').hidden = !show;
-    if (show) return;
-    setFlowOpen(false);
-    $('#flowView').replaceChildren();
+  // --- settings helpers ---
+  const SETTINGS_PANES = { features: 'Features', webhook: 'Webhook', telegram: 'Telegram' };
+
+  function settingsPane(wanted, canConfigure) {
+    if (Object.hasOwn(SETTINGS_PANES, wanted) && (wanted !== 'features' || canConfigure)) return wanted;
+    return canConfigure ? 'features' : 'webhook';
   }
 
-  // The iframe is created on first open so a hub without the flow feature never gets a /flow request.
-  function setFlowOpen(open) {
-    if (open && !$('#flowView iframe')) {
+  const CODEX_NOTES = {
+    off: 'Off',
+    running: 'Running',
+    waiting: 'Waiting for Codex',
+    stopping: 'Stopping…',
+    stopped: 'Stopped. Turn it off and on to start it again',
+    external: 'Running outside the hub (claude-alarm codex start)',
+    not_found: 'Codex was not found on this PC',
+  };
+
+  function agyNote({ installed, setup, file }) {
+    if (setup === 'unreadable') return `${file} can't be read as JSON. Fix the file first`;
+    if (!installed) {
+      return 'agy is not installed on this PC' + (setup === 'partial' ? '. Run claude-alarm agy uninstall to remove what is left' : '');
+    }
+    return setup === 'partial' ? 'Partly set up. Turn it on to repair' : 'Restart open agy windows after changing';
+  }
+
+  function signInNote(login, command) {
+    if (login === 'in') return 'Signed in';
+    if (login === 'out') return `Not signed in: run ${command}`;
+    return login === 'unknown' ? 'Sign-in status unavailable' : '';
+  }
+
+  const CLAUDE_NOTES = {
+    in: 'Claude is signed in',
+    out: 'Claude is not signed in: run claude auth login',
+    missing: 'Claude Code was not found on this PC',
+    unknown: 'Claude sign-in status unavailable',
+  };
+
+  // features and logins are null until they are read. busy maps a row to the value the user pressed while its request is out.
+  function featureView(features, logins, busy) {
+    const { configProblem, codex, agy, flow } = features || {};
+    const login = logins || {};
+    const row = (name, on, blocked, ...notes) => ({
+      on: busy.has(name) ? busy.get(name) : !!on,
+      disabled: !features || !!configProblem || blocked || busy.has(name),
+      note: notes.filter(Boolean).join(' · '),
+    });
+    const view = {
+      codex: row('codex', codex && codex.enabled, false,
+        'Show Codex chats on the dashboard',
+        codex && CODEX_NOTES[codex.status],
+        signInNote(login.codex, 'codex login')),
+      agy: row('agy', agy && agy.enabled, !!agy && (agy.setup === 'unreadable' || (!agy.installed && !agy.enabled)),
+        'Show agy windows on the dashboard',
+        agy && agyNote(agy),
+        signInNote(login.gemini, 'agy login')),
+      flow: row('flow', flow && flow.enabled, false, 'Run multi-step work from the dashboard'),
+    };
+    if (!flow || !flow.enabled) return view;
+    const gpt = flow.ais.codex;
+    const gemini = flow.ais.gemini;
+    view.models = row('models', true, false,
+      'Claude is always available',
+      CLAUDE_NOTES[login.claude],
+      !gpt.installed && 'GPT is not installed',
+      !gemini.installed && 'Gemini is not installed');
+    view.gpt = row('gpt', gpt.on, !gpt.installed && !gpt.on);
+    view.gemini = row('gemini', gemini.on, !gemini.installed && !gemini.on);
+    view.repos = row('repos', true, false, !flow.repos.length && 'No repositories yet. Add one to start a flow.');
+    view.fullAccess = row('fullAccess', flow.fullAccess, false,
+      'Agents run commands without asking and can change files outside the worktree');
+    return view;
+  }
+  // --- end settings helpers ---
+
+  function currentView() {
+    const { classList } = document.body;
+    if (classList.contains('flow-open')) return 'flow';
+    return classList.contains('settings-open') ? 'settings' : 'dashboard';
+  }
+
+  // Returns false when the user stays in Flow to keep an unsaved edit.
+  function showView(next) {
+    const from = currentView();
+    if (from === next) return true;
+    if (from === 'flow' && !flowCanClose($('#flowView iframe')?.contentWindow)) return false;
+    // The iframe is created on first open so a hub without the flow feature never gets a /flow request.
+    if (next === 'flow' && !$('#flowView iframe')) {
       const frame = document.createElement('iframe');
       frame.src = '/flow';
       frame.title = 'Flow';
       $('#flowView').appendChild(frame);
     }
-    document.body.classList.toggle('flow-open', open);
-    $('#flowTab').classList.toggle('active', open);
+    document.body.classList.toggle('flow-open', next === 'flow');
+    document.body.classList.toggle('settings-open', next === 'settings');
+    $('#flowTab').classList.toggle('active', next === 'flow');
+    $('#settingsToggle').classList.toggle('active', next === 'settings');
+    if (from === 'flow' && state.flowOff) removeFlow();
+    if (next === 'settings') {
+      showSettingsPane(state.settingsPane);
+      if (featuresShown()) loadFeatures();
+      loadWebhooks();
+      loadTelegram();
+    }
+    return true;
   }
-  $('#flowTab').addEventListener('click', () => {
-    const open = document.body.classList.contains('flow-open');
-    if (open && !flowCanClose($('#flowView iframe')?.contentWindow)) return;
-    setFlowOpen(!open);
-  });
+  $('#flowTab').addEventListener('click', () => showView(currentView() === 'flow' ? 'dashboard' : 'flow'));
+  $('#settingsToggle').addEventListener('click', () => showView(currentView() === 'settings' ? 'dashboard' : 'settings'));
+  $('#navDashboard').addEventListener('click', () => showView('dashboard'));
+
+  function applyFlowFeature(features) {
+    state.flowOff = !flowTabVisible(features);
+    if (!state.flowOff) {
+      $('#flowTab').hidden = false;
+      return;
+    }
+    const open = currentView() === 'flow';
+    if (open && flowHasEdit($('#flowView iframe')?.contentWindow)) return;
+    // Removed before the view changes: with no page left, showView has nothing to ask.
+    removeFlow();
+    if (open) showView('dashboard');
+  }
+
+  function removeFlow() {
+    $('#flowTab').hidden = true;
+    $('#flowView').replaceChildren();
+  }
+
+  // Called by the Flow page in the iframe.
+  window.canOpenFeatureSettings = () => state.canConfigure;
+  window.openFeatureSettings = () => {
+    if (!state.canConfigure || !showView('settings') || featuresShown()) return;
+    showSettingsPane('features');
+    loadFeatures();
+  };
+
+  function showSettingsPane(name) {
+    state.settingsPane = settingsPane(name, state.canConfigure);
+    for (const [pane, title] of Object.entries(SETTINGS_PANES)) {
+      const shown = pane === state.settingsPane;
+      $(`#pane${title}`).hidden = !shown;
+      if (shown) $(`#nav${title}`).setAttribute('aria-current', 'page');
+      else $(`#nav${title}`).removeAttribute('aria-current');
+    }
+  }
+  for (const [pane, title] of Object.entries(SETTINGS_PANES)) {
+    $(`#nav${title}`).addEventListener('click', () => {
+      showSettingsPane(pane);
+      if (featuresShown()) loadFeatures();
+    });
+  }
+
+  function featuresShown() {
+    return currentView() === 'settings' && state.settingsPane === 'features';
+  }
+
+  function applySettingsAccess(features) {
+    state.canConfigure = Array.isArray(features) && features.includes('feature_settings');
+    $('#navFeatures').hidden = !state.canConfigure;
+    if (currentView() === 'settings') showSettingsPane(state.settingsPane);
+  }
 
   // --- Render ---
   function formatAge(ms) {
@@ -3036,6 +3374,8 @@
   // Keyboard shortcuts: Enter=allow, Esc=deny — works even in textarea when permission is pending
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== 'Escape') return;
+    // Settings and Flow cover the request, and Enter there belongs to the focused control.
+    if (currentView() !== 'dashboard') return;
     if (e.target.classList && e.target.classList.contains('name-edit-input')) return;
     const sid = state.selectedSession;
     if (!sid) return;
@@ -3306,82 +3646,365 @@
       createCodexConversation();
     }
   });
-  // --- Settings modal (Webhook + Telegram) ---
+  // --- Settings screen ---
   let webhookData = [];
-  const closeSettings = () => $('#settingsOverlay').classList.add('hidden');
+  let webhookRead = 0;
+  let webhookLoadFailed = false;
+  let webhookSaving = false;
+  let webhookEdits = 0;
+  let telegramRead = 0;
+  let telegramLoadFailure = null;
+  let telegramSaving = false;
 
-  // Tab switching
-  document.querySelectorAll('.settings-tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-      document.querySelectorAll('.settings-tab').forEach(t => {
-        t.classList.remove('active');
-        t.style.borderBottomColor = 'transparent';
-        t.style.color = 'var(--text-dim)';
-        t.style.fontWeight = '500';
+  const FEATURES_URL = '/api/settings/features';
+  const FULL_ACCESS_QUESTION = 'Allow implementation with full access?\n\nImplementation agents run commands without asking and can change files outside the worktree.';
+  const setEnabled = (enabled) => ({ enabled });
+  const FEATURE_SWITCHES = {
+    codex: { path: 'codex', body: setEnabled },
+    agy: { path: 'agy', body: setEnabled },
+    flow: { path: 'flow', body: setEnabled, allow: (on) => on || flowCanClose($('#flowView iframe')?.contentWindow) },
+    gpt: { path: 'flow/ai', body: (enabled) => ({ ai: 'codex', enabled }) },
+    gemini: { path: 'flow/ai', body: (enabled) => ({ ai: 'gemini', enabled }) },
+    fullAccess: {
+      path: 'flow/full-access',
+      body: (enabled) => (enabled ? { enabled, confirmed: true } : { enabled }),
+      allow: (on) => !on || confirm(FULL_ACCESS_QUESTION),
+    },
+  };
+  const featureBusy = new Map();
+  // Rows whose request has ended. Each end sends a new read, so the newest read shows its result and frees the row.
+  const featureWaits = new Set();
+  const featureErrors = new Map();
+  let featureData = null;
+  let featureLogins = null;
+  let featureLoadError = '';
+  let featureRead = 0;
+  let loginRead = 0;
+  let repoMarkup = '';
+  // The repositories the hub found inside a typed folder, while they are offered.
+  let repoPicker = null;
+
+  async function requestSettings(url, body) {
+    const res = await fetch(url, body && {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).catch(() => null);
+    if (!res) return { error: 'Connection error.', offline: true };
+    const data = await res.json().catch(() => null);
+    if (res.ok && data) return data;
+    return { ...data, error: (data && data.error) || `Request failed (${res.status}).` };
+  }
+
+  function showSettingsStatus(el, msg, ok) {
+    el.textContent = msg;
+    el.style.display = 'block';
+    el.style.background = ok ? 'rgba(34,197,94,0.15)' : 'rgba(239,68,68,0.15)';
+    el.style.color = ok ? 'var(--green)' : 'var(--red)';
+  }
+
+  function loadFeatures() {
+    readFeatures();
+    readLogins();
+  }
+
+  async function readFeatures() {
+    const read = ++featureRead;
+    const data = await requestSettings(FEATURES_URL);
+    if (read !== featureRead) return;
+    featureLoadError = data.error ? 'Connection error' : '';
+    if (!data.error) featureData = data;
+    for (const row of featureWaits) featureBusy.delete(row);
+    featureWaits.clear();
+    renderFeatures();
+  }
+
+  async function readLogins() {
+    const read = ++loginRead;
+    const data = await requestSettings('/api/settings/logins');
+    if (read !== loginRead || data.error) return;
+    featureLogins = data;
+    renderFeatures();
+  }
+
+  // takeRefusal may show a refusal in its own way; it then returns true and the row shows no error.
+  async function changeFeature(row, pressed, path, body, takeRefusal = () => false) {
+    featureErrors.delete(row);
+    featureBusy.set(row, pressed);
+    renderFeatures();
+    const reply = await requestSettings(`${FEATURES_URL}/${path}`, body);
+    const { error, offline } = reply;
+    if (error && !takeRefusal(reply)) featureErrors.set(row, offline ? 'Connection error' : error);
+    featureWaits.add(row);
+    readFeatures();
+    renderFeatures();
+    return !error;
+  }
+
+  function setText(el, text) {
+    // Writing the same text again would make a screen reader repeat an alert.
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  // Only the list of saved repositories is drawn again: a push may arrive while a path is being typed.
+  function renderFeatures() {
+    const view = featureView(featureData, featureLogins, featureBusy);
+    const problem = featureData && featureData.configProblem;
+    setText($('#featuresProblem'), problem ? `${problem}. Nothing is saved until the file is fixed.` : '');
+    setText($('#featuresLoadError'), featureLoadError);
+    $('#featureFlowRows').hidden = !view.repos;
+    for (const row of Object.keys(FEATURE_SWITCHES)) {
+      if (!view[row]) continue;
+      $(`#feature-${row}`).setAttribute('aria-checked', String(view[row].on));
+      $(`#feature-${row}`).disabled = view[row].disabled;
+    }
+    for (const row of ['codex', 'agy', 'flow', 'models', 'repos', 'fullAccess']) {
+      if (view[row]) setText($(`#feature-${row}-note`), view[row].note);
+    }
+    for (const row of [...Object.keys(FEATURE_SWITCHES), 'repos']) {
+      setText($(`#feature-${row}-error`), featureErrors.get(row) || '');
+    }
+    if (view.repos) renderRepos(featureData.flow.repos, view.repos.disabled);
+    else repoPicker = null;
+    renderRepoPicker(!view.repos || view.repos.disabled);
+  }
+
+  function renderRepos(repos, disabled) {
+    const list = $('#repoList');
+    const markup = repos.map(({ id, path }) => `<div class="feature-repo" title="${escAttr(id)}">
+      <span>${esc(path)}</span>
+      <button type="button" class="feature-button" data-rm="${escAttr(id)}" aria-label="Remove ${escAttr(path)}">Remove</button>
+    </div>`).join('');
+    if (markup !== repoMarkup) {
+      repoMarkup = markup;
+      list.innerHTML = markup;
+      list.querySelectorAll('[data-rm]').forEach((btn) => {
+        btn.addEventListener('click', () => changeFeature('repos', true, 'flow/repos/delete', { id: btn.dataset.rm }));
       });
-      tab.classList.add('active');
-      tab.style.borderBottomColor = 'var(--accent)';
-      tab.style.color = 'var(--text)';
-      tab.style.fontWeight = '600';
-      const target = tab.dataset.settingsTab;
-      $('#settingsWebhook').style.display = target === 'webhook' ? 'block' : 'none';
-      $('#settingsTelegram').style.display = target === 'telegram' ? 'block' : 'none';
-    });
-  });
+    }
+    list.querySelectorAll('[data-rm]').forEach((btn) => { btn.disabled = disabled; });
+    $('#repoAdd').disabled = disabled;
+  }
 
-  // Open settings
-  $('#settingsToggle').addEventListener('click', async () => {
-    // Load webhook data
-    try {
-      const res = await fetch(`/api/webhooks`);
-      const data = await res.json();
-      webhookData = data.webhooks || [];
-    } catch { webhookData = []; }
-    renderWebhooks();
-    // Load telegram data
-    try {
-      const res = await fetch(`/api/telegram`);
-      const data = await res.json();
-      const tg = data.telegram || {};
-      if (!$('#tgBotToken').value || $('#tgBotToken').value.includes('...')) {
-        $('#tgBotToken').value = tg.botToken || '';
-      }
-      $('#tgChatId').value = tg.chatId || '';
-      $('#tgEnabled').checked = !!tg.enabled;
-      // Jump to appropriate step
-      if (tg.chatId && tg.botToken) {
-        $('#tgSummaryToken').textContent = (tg.botToken || '').slice(0, 8) + '...';
-        $('#tgSummaryChatId').textContent = tg.chatId;
-        showTgStep(3);
-      } else if (tg.botToken) {
-        showTgStep(2);
-      } else {
-        showTgStep(1);
-      }
-    } catch { showTgStep(1); }
-    $('#tgStatus').style.display = 'none';
-    $('#settingsOverlay').classList.remove('hidden');
+  function savedRepoPaths() {
+    return new Set(((featureData && featureData.flow.repos) || []).map(({ path }) => comparablePath(path)));
+  }
+
+  function comparablePath(path) {
+    return /^([a-z]:|\\\\)/i.test(path) ? path.replace(/\//g, '\\').toLowerCase() : path;
+  }
+
+  function openRepoPicker(typed, { candidates, note }) {
+    if (!Array.isArray(candidates) || !candidates.length || $('#repoPath').value !== typed) return false;
+    const saved = savedRepoPaths();
+    repoPicker = {
+      // A repository can be saved at another path, such as a linked worktree. Only the hub can tell, so its answer stays.
+      rows: candidates.map(({ path, added }) => ({ path, savedElsewhere: added && !saved.has(comparablePath(path)) })),
+      picked: new Set(),
+      focus: null,
+    };
+    $('#repoPickerNote').textContent = note || '';
+    const list = $('#repoChoices');
+    list.innerHTML = candidates.map(({ path, name }) => `<label class="repo-choice" title="${escAttr(path)}">
+      <input type="checkbox" data-pick="${escAttr(path)}">
+      <span>${esc(name)}</span>
+      <span class="feature-note" data-added=""></span>
+    </label>`).join('');
+    list.querySelectorAll('[data-pick]').forEach((box, i) => {
+      box.addEventListener('change', () => {
+        repoPicker.picked[box.checked ? 'add' : 'delete'](candidates[i].path);
+        renderFeatures();
+      });
+    });
+    $('#repoPicker').hidden = false;
+    setText($('#repoPickerTitle'), `This folder is not a repository, but it has ${note ? 'at least ' : ''}${candidates.length} inside:`);
+    return true;
+  }
+
+  function closeRepoPicker() {
+    if (!repoPicker) return;
+    repoPicker = null;
+    featureErrors.delete('repos');
+    renderFeatures();
+  }
+
+  // The rows are drawn once, when the list opens, and only change in place: a push must not take the focus.
+  function renderRepoPicker(disabled) {
+    $('#repoPicker').hidden = !repoPicker;
+    if (!repoPicker) return;
+    const { rows, picked } = repoPicker;
+    const boxes = [...$('#repoChoices').querySelectorAll('[data-pick]')];
+    const tags = $('#repoChoices').querySelectorAll('[data-added]');
+    const all = $('#repoPickAll');
+    const add = $('#repoPickAdd');
+    const cancel = $('#repoPickCancel');
+    // Disabling the focused control drops the focus.
+    if (disabled) repoPicker.focus = [...boxes, all, add, cancel].find((el) => el === document.activeElement) || repoPicker.focus;
+    const saved = savedRepoPaths();
+    let free = 0;
+    rows.forEach(({ path, savedElsewhere }, i) => {
+      const added = savedElsewhere || saved.has(comparablePath(path));
+      if (added) picked.delete(path);
+      else free++;
+      setText(tags[i], added ? 'Added' : '');
+      boxes[i].checked = picked.has(path);
+      boxes[i].disabled = disabled || added;
+    });
+    all.checked = free > 0 && picked.size === free;
+    all.indeterminate = picked.size > 0 && picked.size < free;
+    all.disabled = disabled || !free;
+    add.disabled = disabled || !picked.size;
+    cancel.disabled = disabled;
+    if (disabled || !repoPicker.focus) return;
+    if (document.activeElement === document.body) repoPicker.focus.focus();
+    repoPicker.focus = null;
+  }
+
+  for (const [row, { path, body, allow }] of Object.entries(FEATURE_SWITCHES)) {
+    $(`#feature-${row}`).addEventListener('click', () => {
+      const pressed = !featureView(featureData, featureLogins, featureBusy)[row].on;
+      featureErrors.delete(row);
+      renderFeatures();
+      if (!allow || allow(pressed)) changeFeature(row, pressed, path, body(pressed));
+    });
+  }
+  $('#repoAdd').addEventListener('click', async () => {
+    const box = $('#repoPath');
+    const path = box.value;
+    closeRepoPicker();
+    const added = await changeFeature('repos', true, 'flow/repos', { path }, (reply) => openRepoPicker(path, reply));
+    if (added && box.value === path) box.value = '';
   });
+  $('#repoPath').addEventListener('input', closeRepoPicker);
+  $('#repoPickAll').addEventListener('change', () => {
+    const on = $('#repoPickAll').checked;
+    // renderRepoPicker takes the ones that are already added out again.
+    repoPicker.picked = new Set(on ? repoPicker.rows.map(({ path }) => path) : []);
+    renderFeatures();
+  });
+  $('#repoPickCancel').addEventListener('click', () => {
+    closeRepoPicker();
+    $('#repoPath').focus();
+  });
+  $('#repoPickAdd').addEventListener('click', async () => {
+    const picker = repoPicker;
+    const box = $('#repoPath');
+    const typed = box.value;
+    const paths = picker.rows.map(({ path }) => path).filter((path) => picker.picked.has(path));
+    if (!await changeFeature('repos', true, 'flow/repos', { paths })) return;
+    if (box.value === typed) box.value = '';
+    if (repoPicker !== picker) return;
+    closeRepoPicker();
+    if ([document.body, $('#repoPickAdd')].includes(document.activeElement)) box.focus();
+  });
+  $('#repoPath').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) $('#repoAdd').click();
+  });
+  window.addEventListener('focus', () => {
+    if (currentView() !== 'settings') return;
+    if (featuresShown()) loadFeatures();
+    if (state.settingsPane === 'webhook' && webhookLoadFailed) loadWebhooks();
+    if (state.settingsPane === 'telegram' && telegramLoadFailure) loadTelegram(true);
+  });
+  renderFeatures();
+
+  // Save stays disabled until a read succeeds: saving a list that was never read would erase the stored one.
+  async function loadWebhooks() {
+    // During a save the hub may still answer with the old values; the screen already holds the new ones.
+    if (webhookSaving) return;
+    const read = ++webhookRead;
+    webhookLoadFailed = false;
+    $('#webhookSave').disabled = true;
+    $('#webhookAdd').disabled = true;
+    const data = await requestSettings('/api/webhooks');
+    if (read !== webhookRead) return;
+    const error = data.error || (Array.isArray(data.webhooks) ? '' : 'The saved webhooks could not be read.');
+    if (error) {
+      webhookLoadFailed = true;
+      webhookData = [];
+      $('#webhookList').innerHTML = '';
+      showSettingsStatus($('#webhookStatus'), error, false);
+      return;
+    }
+    webhookData = data.webhooks;
+    renderWebhooks();
+    $('#webhookStatus').style.display = 'none';
+    $('#webhookSave').disabled = false;
+    $('#webhookAdd').disabled = false;
+  }
+
+  async function loadTelegram(keepEdits = false) {
+    if (telegramSaving) return;
+    const read = ++telegramRead;
+    const failedValues = keepEdits ? telegramLoadFailure : null;
+    telegramLoadFailure = null;
+    const token = $('#tgBotToken');
+    const chatId = $('#tgChatId');
+    const enabled = $('#tgEnabled');
+    const before = { token: token.value, chatId: chatId.value, enabled: enabled.checked };
+    $('#tgSave').disabled = true;
+    const data = await requestSettings('/api/telegram');
+    if (read !== telegramRead) return;
+    $('#tgStatus').style.display = 'none';
+    if (data.error) {
+      telegramLoadFailure = failedValues || before;
+      showSettingsStatus($('#tgLoadError'), data.error, false);
+      if (!failedValues) showTgStep(1);
+      return;
+    }
+    $('#tgLoadError').style.display = 'none';
+    const tg = data.telegram || {};
+    const keepToken = failedValues && token.value !== failedValues.token;
+    const keepChatId = failedValues && chatId.value !== failedValues.chatId;
+    const keepEnabled = failedValues && enabled.checked !== failedValues.enabled;
+    if (!keepToken && (!token.value || token.value.includes('...'))) {
+      token.value = tg.botToken || '';
+    }
+    if (!keepChatId) chatId.value = tg.chatId || '';
+    if (!keepEnabled) enabled.checked = !!tg.enabled;
+    if (keepToken || keepChatId || keepEnabled) {
+      $('#tgSummaryToken').textContent = token.value.trim().slice(0, 8) + '...';
+      $('#tgSummaryChatId').textContent = chatId.value.trim();
+    } else if (tg.chatId && tg.botToken) {
+      $('#tgSummaryToken').textContent = tg.botToken.slice(0, 8) + '...';
+      $('#tgSummaryChatId').textContent = tg.chatId;
+      showTgStep(3);
+    } else if (tg.botToken) {
+      showTgStep(2);
+    } else {
+      showTgStep(1);
+    }
+    $('#tgSave').disabled = false;
+  }
 
   // Cancel buttons
-  $('#settingsCancel1').addEventListener('click', closeSettings);
-  $('#settingsCancel2').addEventListener('click', closeSettings);
+  $('#settingsCancel1').addEventListener('click', loadWebhooks);
+  $('#settingsCancel2').addEventListener('click', () => {
+    if (telegramSaving) return;
+    // loadTelegram keeps a typed token, so it has to go first.
+    $('#tgBotToken').value = '';
+    loadTelegram();
+  });
 
   // Webhook
+  function webhooksEdited() {
+    webhookEdits++;
+    $('#webhookStatus').style.display = 'none';
+  }
   $('#webhookAdd').addEventListener('click', () => {
     webhookData.push({ url: '' });
+    webhooksEdited();
     renderWebhooks();
   });
   $('#webhookSave').addEventListener('click', async () => {
     const valid = webhookData.filter(w => w.url.trim());
-    try {
-      await fetch(`/api/webhooks`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ webhooks: valid }),
-      });
-    } catch {}
-    closeSettings();
+    const edits = webhookEdits;
+    webhookSaving = true;
+    $('#webhookSave').disabled = true;
+    const { error } = await requestSettings('/api/webhooks', { webhooks: valid });
+    webhookSaving = false;
+    $('#webhookSave').disabled = false;
+    if (error || edits === webhookEdits) showSettingsStatus($('#webhookStatus'), error || 'Saved', !error);
   });
   function renderWebhooks() {
     const el = $('#webhookList');
@@ -3390,17 +4013,21 @@
       return;
     }
     el.innerHTML = webhookData.map((w, i) => `<div style="display:flex;gap:8px;margin-bottom:8px;align-items:center">
-      <input type="text" value="${esc(w.url)}" placeholder="https://hooks.slack.com/services/..." style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px 12px;color:var(--text);font-size:13px;outline:none;font-family:monospace" data-idx="${i}">
+      <input type="text" value="${escAttr(w.url)}" placeholder="https://hooks.slack.com/services/..." style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px 12px;color:var(--text);font-size:13px;outline:none;font-family:monospace" data-idx="${i}">
       <button style="background:none;border:1px solid var(--border);border-radius:6px;color:var(--text-dim);cursor:pointer;padding:6px 10px;font-size:14px;transition:color 0.15s" data-rm="${i}">&times;</button>
     </div>`).join('');
     el.querySelectorAll('input').forEach(inp => {
-      inp.addEventListener('input', () => { webhookData[parseInt(inp.dataset.idx)].url = inp.value; });
+      inp.addEventListener('input', () => {
+        webhookData[parseInt(inp.dataset.idx)].url = inp.value;
+        webhooksEdited();
+      });
       inp.addEventListener('focus', () => { inp.style.borderColor = 'var(--accent)'; });
       inp.addEventListener('blur', () => { inp.style.borderColor = 'var(--border)'; });
     });
     el.querySelectorAll('[data-rm]').forEach(btn => {
       btn.addEventListener('click', () => {
         webhookData.splice(parseInt(btn.dataset.rm), 1);
+        webhooksEdited();
         renderWebhooks();
       });
       btn.addEventListener('mouseenter', () => { btn.style.color = 'var(--red)'; });
@@ -3415,13 +4042,7 @@
     $('#tgStep3').style.display = step === 3 ? 'block' : 'none';
   }
 
-  function showTgStatus(msg, ok) {
-    const el = $('#tgStatus');
-    el.textContent = msg;
-    el.style.display = 'block';
-    el.style.background = ok ? 'rgba(34,197,94,0.15)' : 'rgba(239,68,68,0.15)';
-    el.style.color = ok ? 'var(--green)' : 'var(--red)';
-  }
+  function showTgStatus(msg, ok) { showSettingsStatus($('#tgStatus'), msg, ok); }
 
   // Step navigation
   $('#tgNextStep2').addEventListener('click', () => {
@@ -3504,21 +4125,13 @@
     const chatId = $('#tgChatId').value.trim();
     const enabled = $('#tgEnabled').checked;
     if (!botToken || !chatId) { showTgStatus('Bot Token and Chat ID are required.', false); return; }
-    try {
-      // A masked token ("12345678...") is sent as is: the hub keeps the stored token.
-      const res = await fetch(`/api/telegram`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ telegram: { botToken, chatId, enabled } }),
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        showTgStatus(data.error || 'Save failed.', false);
-        return;
-      }
-      showTgStatus('Saved!', true);
-      setTimeout(closeSettings, 800);
-    } catch { showTgStatus('Save failed.', false); }
+    telegramSaving = true;
+    $('#tgSave').disabled = true;
+    // A masked token ("12345678...") is sent as is: the hub keeps the stored token.
+    const { error } = await requestSettings('/api/telegram', { telegram: { botToken, chatId, enabled } });
+    telegramSaving = false;
+    $('#tgSave').disabled = false;
+    showTgStatus(error || 'Saved', !error);
   });
 
   // Refresh relative times every 30s

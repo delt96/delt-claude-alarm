@@ -1,4 +1,4 @@
-import { hubTokenSource, loadConfig, readSavedToken } from '../shared/config.js';
+import { codexCommand, hubTokenSource, loadConfig, readSavedToken } from '../shared/config.js';
 import { CONFIG_DIR } from '../shared/constants.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
 import { logger } from '../shared/logger.js';
@@ -55,7 +55,7 @@ async function takeLock(): Promise<boolean> {
       token: config.hub.token ?? '',
       currentToken: readSavedToken,
       onStop: () => {
-        if (supervised) logger.warn('Stopped by claude-alarm codex stop; the hub will not start the Codex adapter again until the hub restarts');
+        if (supervised) logger.warn('Stopped by claude-alarm codex stop; the hub will not start the Codex adapter again until you turn Codex (GPT) off and on in Settings or restart the hub');
         shutdown();
       },
     });
@@ -88,7 +88,7 @@ async function takeLock(): Promise<boolean> {
 void takeLock().then(async (owned) => {
   if (!owned) return;
   logStartup('Codex adapter');
-  const command = config.codex?.command ?? 'codex';
+  const command = codexCommand(config.codex?.command);
   const daemon = await startDaemon(command);
   if (daemon.ok) logger.info(`Codex daemon: ${daemon.status}`);
   else if (!daemon.notFound) logger.warn(`Codex daemon could not be started: ${daemon.error}`);

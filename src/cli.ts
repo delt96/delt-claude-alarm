@@ -6,7 +6,7 @@ import { text as readStreamText } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { loadConfig, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub, readSavedFlow } from './shared/config.js';
+import { codexCommand, loadConfig, loadConfigOrThrow, ensureConfigDir, setupMcpConfig, getOrCreateToken, setCodexEnabled, shouldOfferCodex, setHubToken, readSavedHub, readSavedFlow, ConfigFileError } from './shared/config.js';
 import type { AppConfig } from './shared/types.js';
 import { findCodex } from './codex/transport.js';
 import { runFromCli, type RunIo } from './codex/run.js';
@@ -23,7 +23,7 @@ import { controlEndpoint, queryOwner, requestStop } from './codex/instance-lock.
 import { adapterStatus, legacyNote, stopAdapter, type ControlDeps } from './codex/control-cli.js';
 import { installStatusLine, uninstallStatusLine } from './statusline/install.js';
 import { installMod, isNpxPath, uninstallMod } from './mod/install.js';
-import { agyFiles, installAgy, uninstallAgy } from './agy/install.js';
+import { agyFailure, agyFiles, agyLaunch, installAgy, uninstallAgy, type AgyInstallResult } from './agy/install.js';
 import { claudeConfigDir } from './channel/peer-name.js';
 import { resolveWorkflowsHub, workflowsCommand } from './workflows-cli.js';
 import { FLOW_USAGE, runFlowCli } from './flow-cli.js';
@@ -113,7 +113,7 @@ async function checkForUpdates() {
 }
 
 async function hubStart(daemon: boolean) {
-  const config = loadConfig();
+  const config = loadConfigOrThrow();
   const host = config.hub.host ?? DEFAULT_HUB_HOST;
   const port = config.hub.port ?? DEFAULT_HUB_PORT;
   const displayHost = hubUrlHost(host);
@@ -406,13 +406,20 @@ function installModFromCli(): void {
 
 function agyFromCli(action: 'install' | 'uninstall'): void {
   const files = agyFiles();
-  const result = action === 'install'
-    ? installAgy(files, { node: process.execPath, cli: path.join(__dirname, 'cli.js'), hook: path.join(__dirname, 'agy', 'hook.js') })
-    : uninstallAgy(files);
+  let result: AgyInstallResult;
+  if (action === 'install') {
+    const launch = agyLaunch(__dirname);
+    if (!launch) {
+      console.error('The claude-alarm build files were not found next to the CLI.');
+      process.exitCode = 1;
+      return;
+    }
+    result = installAgy(files, launch);
+  } else {
+    result = uninstallAgy(files);
+  }
   if (!result.ok) {
-    console.error(result.reason === 'npx'
-      ? 'Install claude-alarm globally first (npm i -g @delt/claude-alarm); an npx copy can move.'
-      : `${result.file} is not valid JSON; nothing was changed.`);
+    console.error(agyFailure(result));
     process.exitCode = 1;
     return;
   }
@@ -503,7 +510,7 @@ async function init() {
     if (shouldOfferCodex(config, findCodex('codex') !== undefined)) {
       const answer = await ask('\nCodex is installed. Show Codex conversations on the dashboard too? (y/N): ');
       if (answer.toLowerCase() === 'y') codexEnable(true);
-      else setCodexEnabled(false);
+      else saveCodexEnabled(false);
     }
   }
 
@@ -578,8 +585,20 @@ function readCodexPid(): number | undefined {
   return Number.isNaN(pid) ? undefined : pid;
 }
 
+function saveCodexEnabled(enabled: boolean): boolean {
+  try {
+    setCodexEnabled(enabled);
+    return true;
+  } catch (err) {
+    if (!(err instanceof ConfigFileError)) throw err;
+    console.error(err.message);
+    process.exitCode = 1;
+    return false;
+  }
+}
+
 function codexEnable(enabled: boolean) {
-  setCodexEnabled(enabled);
+  if (!saveCodexEnabled(enabled)) return;
   console.log(enabled
     ? 'Codex adapter enabled. Restart the hub to apply: claude-alarm hub stop, then claude-alarm hub start'
     : 'Codex adapter disabled. Restart the hub to apply.');
@@ -592,7 +611,7 @@ async function codexStart() {
   legacyNote(controlDeps());
   const code = await startAdapter({
     hub: resolveAdapterHub(config),
-    command: config.codex?.command ?? 'codex',
+    command: codexCommand(config.codex?.command),
     logFile: CODEX_LOG_FILE,
     queryOwner: () => queryOwner(controlEndpoint(CONFIG_DIR)),
     spawnAdapter: () => {
@@ -852,7 +871,8 @@ async function main() {
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => {
-    logger.error('CLI error:', err);
+    if (err instanceof ConfigFileError) console.error(err.message);
+    else logger.error('CLI error:', err);
     process.exit(1);
   });
 }

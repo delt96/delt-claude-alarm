@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type http from 'node:http';
+import { isIPv4 } from 'node:net';
 
 export const SESSION_COOKIE = 'ca_session';
 const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
@@ -49,6 +50,15 @@ export function isCookieOnlyAuth(req: RequestLike, token: string | undefined): b
   if (!token || req.headers.authorization !== undefined) return false;
   if (new URL(req.url ?? '/', 'http://hub').searchParams.has('token')) return false;
   return safeEqual(parseCookies(req.headers.cookie)[SESSION_COOKIE], dashboardCookieValue(token));
+}
+
+const PROXY_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'forwarded', 'cf-connecting-ip'];
+
+// A tunnel or proxy on this PC also connects from 127.0.0.1, so the socket address alone does not mean the person is here.
+export function isDirectLoopback(req: RequestLike): boolean {
+  if (PROXY_HEADERS.some((name) => req.headers[name] !== undefined)) return false;
+  const name = (req.headers.host ?? '').replace(/:\d+$/, '').toLowerCase();
+  return name === 'localhost' || name === '[::1]' || (isIPv4(name) && name.startsWith('127.'));
 }
 
 export function isCrossOrigin(req: RequestLike): boolean {

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { connectProxy, defaultSpawn, endProcesses, queryProcesses, treeKiller, findCodex, findOnPath, resolveCommand, type KillTreeFn, type ProcessIdentity, type SpawnFn } from '../src/codex/transport.js';
+import { codexInstalled, connectProxy, defaultSpawn, endProcesses, queryProcesses, treeKiller, findCodex, findOnPath, resolveCommand, type KillTreeFn, type ProcessIdentity, type SpawnFn } from '../src/codex/transport.js';
 import { FakeDaemon, until } from './helpers/fake-codex-daemon.js';
 
 test('connectProxy speaks WebSocket over the proxy stdio', async () => {
@@ -140,6 +140,29 @@ test('findCodex looks only on PATH outside Windows', () => {
   w.put(w.standalone);
   w.put(w.npm);
   assert.equal(findCodex('codex', 'linux', w.env), undefined);
+});
+
+test('codexInstalled checks a command with a folder as a file', () => {
+  const w = winInstall();
+  const file = w.put(path.join(w.env.LOCALAPPDATA, 'my codex', 'codex.exe'));
+  w.put(w.onPath('codex.exe'));
+  assert.equal(codexInstalled(file, 'win32', w.env), true);
+  assert.equal(codexInstalled(path.join(w.env.LOCALAPPDATA, 'other', 'codex.exe'), 'win32', w.env), false);
+});
+
+test('codexInstalled looks up a bare name where the hub would run it from', () => {
+  const w = winInstall();
+  assert.equal(codexInstalled('codex', 'win32', w.env), false);
+  w.put(w.standalone);
+  assert.equal(codexInstalled('codex', 'win32', w.env), true);
+  assert.equal(codexInstalled('codex', 'linux', w.env), false);
+});
+
+test('codexInstalled takes a name with an extension as it is written', () => {
+  const w = winInstall();
+  w.put(w.onPath('codex.cmd'));
+  assert.equal(codexInstalled('codex.cmd', 'win32', w.env), true);
+  assert.equal(codexInstalled('codex.exe', 'win32', w.env), false);
 });
 
 const FAKE_PROXY = fileURLToPath(new URL('./fixtures/fake-codex-proxy.mjs', import.meta.url));
