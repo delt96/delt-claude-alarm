@@ -23,8 +23,10 @@ export const WS_PATH_DASHBOARD = '/ws/dashboard';
 export const WS_PATH_CODEX = '/ws/codex';
 
 export const HUB_FEATURES: readonly string[] = ['questions', 'context_tokens', 'session_control', WORKFLOWS_FEATURE];
-// Sent only to local dashboard sockets of a hub with flow.enabled, never to channels, so it stays out of HUB_FEATURES.
+// Sent only to local dashboard sockets while Flow is on, never to channels, so it stays out of HUB_FEATURES.
 export const FLOW_FEATURE = 'flow';
+// Sent only to dashboard sockets that may use /api/settings, so it stays out of HUB_FEATURES too.
+export const FEATURE_SETTINGS = 'feature_settings';
 
 export const CHANNEL_SERVER_NAME = 'claude-alarm';
 export const CHANNEL_SERVER_VERSION = '0.1.0';

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SESSION_COOKIE, safeEqual, dashboardCookieValue, parseCookies, sessionCookieHeader,
-  isAuthorized, isCrossOrigin, isJsonRequest, isSecureRequest,
+  isAuthorized, isCrossOrigin, isDirectLoopback, isJsonRequest, isSecureRequest,
 } from '../src/hub/auth.js';
 
 const TOKEN = 'tok-123';
@@ -74,4 +74,18 @@ test('json content-type detection', () => {
 test('secure request detection', () => {
   assert.equal(isSecureRequest(req({ 'x-forwarded-proto': 'https' })), true);
   assert.equal(isSecureRequest(req()), false);
+});
+
+test('only a direct loopback request counts as this PC', () => {
+  for (const host of ['localhost:7900', '127.0.0.1:7900', '[::1]:7900', 'LOCALHOST', '127.1.2.3']) {
+    assert.equal(isDirectLoopback(req({ host })), true, host);
+  }
+  for (const host of ['alarm.example.com', '127.0.0.1.example.com', 'localhost.example.com:7900', '100.64.0.1:7900', '127.0.0.999', '']) {
+    assert.equal(isDirectLoopback(req({ host })), false, host);
+  }
+  assert.equal(isDirectLoopback(req()), false);
+  for (const header of ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'forwarded', 'cf-connecting-ip']) {
+    assert.equal(isDirectLoopback(req({ host: '127.0.0.1:7900', [header]: '127.0.0.1' })), false, header);
+    assert.equal(isDirectLoopback(req({ host: '127.0.0.1:7900', [header]: '' })), false, `empty ${header}`);
+  }
 });

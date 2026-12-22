@@ -14,6 +14,7 @@ import {
   WS_PATH_CODEX,
   UPLOADS_DIR,
   HUB_FEATURES,
+  FEATURE_SETTINGS,
   FLOW_FEATURE,
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
@@ -27,10 +28,11 @@ import { ConfigFileError, loadConfig, readConfigFile, updateConfig } from '../sh
 import { isRecord } from '../shared/usage-limits.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
-import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
+import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexLinkMessage, FlowConfigInput, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
 import { readAgyLimits } from '../agy/usage.js';
 import { decisionResult, FlowManager, readFlowBody, sendFlowError, type FlowManagerOptions } from './flows.js';
+import { FeatureSettings, type FeatureOptions } from './features.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { normalizeQuestionRequest, questionSummary, readAnswers } from '../shared/questions.js';
 import { QuestionBook } from './questions.js';
@@ -43,6 +45,7 @@ import {
   isAuthorized,
   isCookieOnlyAuth,
   isCrossOrigin,
+  isDirectLoopback,
   isJsonRequest,
   isSecureRequest,
   safeEqual,
@@ -78,6 +81,7 @@ const FLOW_ASSET_TYPES: Record<string, string> = {
 };
 
 const isFlowRoute = (p: string) => p === '/flow' || p.startsWith('/flow/') || p === '/api/flows' || p.startsWith('/api/flows/');
+const isSettingsRoute = (p: string) => p.startsWith('/api/settings/');
 
 export type HubFlowOptions = FlowManagerOptions & {
   isLocalRequest?: (req: http.IncomingMessage) => boolean;
@@ -112,6 +116,7 @@ export class HubServer {
   // All connected dashboard WebSockets
   private dashboardSockets = new Set<WebSocket>();
   private dashboardSocketInfo = new Map<WebSocket, { isLocal: boolean; cookieOnly: boolean }>();
+  private settingsSockets = new Set<WebSocket>();
 
   private telegramBot?: TelegramBot;
   private heartbeatInterval?: ReturnType<typeof setInterval>;
@@ -127,9 +132,9 @@ export class HubServer {
   private port: number;
   private token?: string;
   private codexEnabled: boolean;
-  private flowEnabled: boolean;
   private flowOptions: HubFlowOptions;
   private flowManager?: FlowManager;
+  private readonly features: FeatureSettings;
   private readonly onShutdown?: () => void | Promise<void>;
   private codexSupervisor?: CodexSupervisor;
   private stopping?: Promise<void>;
@@ -159,6 +164,7 @@ export class HubServer {
       readGeminiLimits?: () => Promise<AgentLimits | null>;
       geminiMinGapMs?: number;
       flow?: HubFlowOptions;
+      features?: FeatureOptions;
       onShutdown?: () => void | Promise<void>;
     } = {},
   ) {
@@ -171,29 +177,22 @@ export class HubServer {
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
     this.codexEnabled = config?.codex?.enabled === true;
-    this.flowEnabled = config?.flow?.enabled === true;
     this.flowOptions = options.flow ?? {};
     this.onShutdown = options.onShutdown;
-    if (this.flowEnabled) {
-      this.flowManager = new FlowManager(config?.flow, {
-        ...this.flowOptions,
-        limits: this.flowOptions.limits ?? (async (ai, model) => {
-          const readAt = Date.now();
-          try {
-            const limits = ai === 'gemini' ? await this.readGeminiLimits() : this.readUsageLimits()[ai];
-            return { ai, model, readAt, limits };
-          } catch (err) {
-            return { ai, model, readAt, limits: null, error: err instanceof Error ? err.message : String(err) };
-          }
-        }),
-      }, (msg) => {
-        if (!this.token) return;
-        const data = JSON.stringify(msg);
-        for (const [ws, info] of this.dashboardSocketInfo) {
-          if (info.isLocal && ws.readyState === WebSocket.OPEN) ws.send(data);
-        }
-      });
-    }
+    if (config?.flow?.enabled === true) this.flowManager = this.makeFlowManager(config.flow);
+    this.features = new FeatureSettings({
+      flow: () => this.flowManager,
+      startFlow: (flow) => this.startFlow(flow),
+      stopFlow: () => this.stopFlow(),
+      flowConfigChanged: () => {
+        this.flowManager?.configChanged();
+        this.sendToLocalDashboards({ type: 'flow_config' });
+      },
+      changed: () => {
+        for (const ws of this.settingsSockets) this.sendToSocket(ws, { type: 'features_changed' });
+      },
+      stopping: () => this.stopping !== undefined,
+    }, options.features);
 
     if (config?.notifications) {
       this.notifier.configure({
@@ -344,13 +343,18 @@ export class HubServer {
       this.handleLogin(req, res);
       return;
     }
-    const tokenRequired = url.pathname === '/api/shutdown' || isFlowRoute(url.pathname);
+    const tokenRequired = url.pathname === '/api/shutdown' || isFlowRoute(url.pathname) || isSettingsRoute(url.pathname);
     if ((tokenRequired && !this.token) || !this.authorized(req, false)) {
       this.jsonResponse(res, 401, { error: 'Unauthorized' });
       return;
     }
     if (isFlowRoute(url.pathname)) {
       this.handleFlowHttp(req, res, url);
+      return;
+    }
+    if (isSettingsRoute(url.pathname)) {
+      if (this.canConfigure(req)) void this.features.handleHttp(req, res, url.pathname);
+      else this.jsonResponse(res, 403, { error: 'Features can be changed only in a dashboard opened on the hub PC' });
       return;
     }
 
@@ -458,6 +462,40 @@ export class HubServer {
 
   private isFlowLocal(req: http.IncomingMessage): boolean {
     return this.flowOptions.isLocalRequest ? this.flowOptions.isLocalRequest(req) : this.isLocalRequest(req);
+  }
+
+  private canConfigure(req: http.IncomingMessage): boolean {
+    return this.isFlowLocal(req) && isCookieOnlyAuth(req, this.token) && isDirectLoopback(req);
+  }
+
+  private makeFlowManager(config: FlowConfigInput): FlowManager {
+    return new FlowManager(config, {
+      ...this.flowOptions,
+      limits: this.flowOptions.limits ?? (async (ai, model) => {
+        const readAt = Date.now();
+        try {
+          const limits = ai === 'gemini' ? await this.readGeminiLimits() : this.readUsageLimits()[ai];
+          return { ai, model, readAt, limits };
+        } catch (err) {
+          return { ai, model, readAt, limits: null, error: err instanceof Error ? err.message : String(err) };
+        }
+      }),
+    }, (msg) => this.sendToLocalDashboards(msg));
+  }
+
+  private startFlow(config: FlowConfigInput): void {
+    const manager = this.makeFlowManager(config);
+    this.flowManager = manager;
+    manager.recover();
+    this.resendDashboardInfo();
+    this.sendToLocalDashboards(manager.snapshot());
+  }
+
+  private async stopFlow(): Promise<void> {
+    const manager = this.flowManager;
+    this.flowManager = undefined;
+    this.resendDashboardInfo();
+    await manager?.stop();
   }
 
   private handleFlowHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL): void {
@@ -853,7 +891,7 @@ export class HubServer {
   }
 
   private sendHubInfo(ws: WebSocket): void {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'hub_info', features: [...HUB_FEATURES] } satisfies ChannelMessage));
+    this.sendToSocket(ws, { type: 'hub_info', features: [...HUB_FEATURES] });
   }
 
   private handleCodexConnection(ws: WebSocket, req: http.IncomingMessage): void {
@@ -978,6 +1016,7 @@ export class HubServer {
     const isLocal = this.isFlowLocal(req);
     this.dashboardSockets.add(ws);
     this.dashboardSocketInfo.set(ws, { isLocal, cookieOnly: isCookieOnlyAuth(req, this.token) });
+    if (this.canConfigure(req)) this.settingsSockets.add(ws);
     logger.info(`Dashboard connected (total: ${this.dashboardSockets.size})`);
 
     ws.on('error', (err) => {
@@ -1005,8 +1044,7 @@ export class HubServer {
     if (this.refreshUsageLimits()) this.broadcastToDashboards({ type: 'usage_limits', limits: this.usageLimits });
     else ws.send(JSON.stringify({ type: 'usage_limits', limits: this.usageLimits } satisfies ChannelMessage));
     ws.send(JSON.stringify({ type: 'workflows_list', workflows: this.workflows.all(Date.now()) } satisfies ChannelMessage));
-    const features = [...HUB_FEATURES, ...(this.flowEnabled && isLocal && this.token ? [FLOW_FEATURE] : [])];
-    ws.send(JSON.stringify({ type: 'hub_info', features } satisfies ChannelMessage));
+    this.sendDashboardInfo(ws);
     if (isLocal && this.token && this.flowManager) ws.send(JSON.stringify(this.flowManager.snapshot()));
 
     ws.on('message', (data) => {
@@ -1064,11 +1102,36 @@ export class HubServer {
     ws.on('close', () => {
       this.dashboardSockets.delete(ws);
       this.dashboardSocketInfo.delete(ws);
+      this.settingsSockets.delete(ws);
       logger.info(`Dashboard disconnected (total: ${this.dashboardSockets.size})`);
     });
   }
 
   // --- Helpers ---
+
+  private sendDashboardInfo(ws: WebSocket): void {
+    const flow = this.flowManager && this.token && this.dashboardSocketInfo.get(ws)?.isLocal;
+    this.sendToSocket(ws, {
+      type: 'hub_info',
+      features: [...HUB_FEATURES, ...(flow ? [FLOW_FEATURE] : []), ...(this.settingsSockets.has(ws) ? [FEATURE_SETTINGS] : [])],
+    });
+  }
+
+  private resendDashboardInfo(): void {
+    for (const ws of this.dashboardSockets) this.sendDashboardInfo(ws);
+  }
+
+  private sendToLocalDashboards(msg: ChannelMessage): void {
+    if (!this.token) return;
+    const data = JSON.stringify(msg);
+    for (const [ws, info] of this.dashboardSocketInfo) {
+      if (info.isLocal && ws.readyState === WebSocket.OPEN) ws.send(data);
+    }
+  }
+
+  private sendToSocket(ws: WebSocket, msg: ChannelMessage): void {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  }
 
   private forwardSessionCommand(ws: WebSocket, msg: { sessionId: string; requestId: unknown; kind: unknown }): void {
     const { sessionId, requestId, kind } = msg;
