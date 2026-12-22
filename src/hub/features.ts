@@ -13,11 +13,12 @@ import { ConfigFileError, readConfigFile, updateConfig } from '../shared/config.
 import { CONFIG_DIR } from '../shared/constants.js';
 import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
-import type { FeatureState, FlowConfigInput } from '../shared/types.js';
+import type { FeatureState, FlowConfigInput, LoginStates } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
-import type { CodexControl } from './codex-control.js';
+import { codexCommandReader, type CodexControl } from './codex-control.js';
 import type { CodexSupervisor } from './codex-supervisor.js';
 import { readFlowBody, type FlowManager } from './flows.js';
+import { loginCommands, readLogins } from './logins.js';
 
 export interface FeatureHost {
   codex: CodexControl;
@@ -39,6 +40,7 @@ export interface FeatureOptions {
   codexOwner?: () => Promise<OwnerState>;
   agyFiles?: AgyFiles;
   agyLaunch?: AgyLaunch;
+  readLogins?: () => Promise<LoginStates>;
 }
 
 export class SettingsError extends Error {
@@ -48,6 +50,7 @@ export class SettingsError extends Error {
 }
 
 const FEATURES = '/api/settings/features';
+const LOGINS = '/api/settings/logins';
 const CLI_NAMES: Record<SwitchableAi, string> = { codex: 'Codex', gemini: 'agy' };
 
 // readFlowBody explains itself in Korean for the flow page; the settings screen is in English.
@@ -111,6 +114,8 @@ export class FeatureSettings {
   private readonly repositoryRoot: (dir: string) => Promise<string>;
   private readonly agyFiles: AgyFiles;
   private readonly agyLaunch: () => AgyLaunch | undefined;
+  private readonly readLogins: () => Promise<LoginStates>;
+  private loginsBeingRead?: Promise<LoginStates>;
 
   constructor(private readonly host: FeatureHost, options: FeatureOptions = {}) {
     this.docDir = options.docDir ?? path.join(CONFIG_DIR, 'flow-docs');
@@ -118,6 +123,8 @@ export class FeatureSettings {
     this.repositoryRoot = options.repositoryRoot ?? repositoryRoot;
     this.agyFiles = options.agyFiles ?? agyFiles();
     this.agyLaunch = () => options.agyLaunch ?? agyLaunch(path.dirname(fileURLToPath(import.meta.url)));
+    const codexCommand = codexCommandReader(undefined);
+    this.readLogins = options.readLogins ?? (() => readLogins(loginCommands(codexCommand())));
   }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
@@ -137,6 +144,7 @@ export class FeatureSettings {
 
   private async route(req: IncomingMessage, pathname: string): Promise<unknown> {
     if (req.method === 'GET' && pathname === FEATURES) return this.state();
+    if (req.method === 'GET' && pathname === LOGINS) return this.logins();
     if (req.method === 'POST') {
       this.requireRunning();
       if (await this.change(req, pathname)) return { ok: true };
@@ -181,6 +189,10 @@ export class FeatureSettings {
       default:
         return false;
     }
+  }
+
+  private logins(): Promise<LoginStates> {
+    return this.loginsBeingRead ??= this.readLogins().finally(() => { this.loginsBeingRead = undefined; });
   }
 
   private async state(): Promise<FeatureState> {

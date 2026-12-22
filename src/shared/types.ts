@@ -2,7 +2,7 @@ import type { ControlKind } from './control-protocol.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
 import type { DecisionInput } from '../flow/engine.js';
 import type { SwitchableAi } from '../flow/policy.js';
-import type { FlowRun } from '../flow/types.js';
+import type { Ai, FlowRun } from '../flow/types.js';
 
 export type FlowRunSummary = Pick<FlowRun, 'id' | 'rev' | 'defName' | 'repoId' | 'status' | 'current' | 'createdAt' | 'updatedAt'>;
 
@@ -238,6 +238,12 @@ export interface FeatureState {
     repos: Array<{ id: string; path: string }>;
   };
 }
+
+/** `missing`: its CLI was not found. `unknown`: the CLI did not say. */
+export type LoginState = 'in' | 'out' | 'missing' | 'unknown';
+
+/** What `GET /api/settings/logins` answers */
+export type LoginStates = Record<Ai, LoginState>;
 
 /** Hub status response */
 export interface HubStatus {
