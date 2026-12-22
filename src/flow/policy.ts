@@ -3,6 +3,7 @@ import { findOnPath } from '../codex/transport.js';
 import { isSafeId } from '../shared/control-protocol.js';
 import type { FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
+import type { ModelBook } from './models.js';
 import { isBlank } from './text.js';
 import type { Ai } from './types.js';
 
@@ -12,7 +13,8 @@ export type SwitchableAi = 'codex' | 'gemini';
 
 const SWITCHABLE_NAMES: Record<SwitchableAi, string> = { codex: 'Codex(GPT)', gemini: 'Gemini' };
 
-export function aiOffReason(ai: SwitchableAi): string {
+export function aiOffReason(ai: Ai): string {
+  if (ai === 'claude') return 'Claude 조합이 없음(config.json의 flow.combos)';
   return `${SWITCHABLE_NAMES[ai]}가 꺼져 있음(설정 화면의 Models in Flow에서 켬)`;
 }
 
@@ -54,12 +56,16 @@ export class FlowPolicy {
   private readonly docDirs: Map<string, string>;
   private readonly commands: Map<string, AllowedCommand>;
   private readonly fullAccess: boolean;
+  private readonly models?: Pick<ModelBook, 'has' | 'view'>;
   private readonly configProblems: string[] = [];
 
   constructor(
     cfg: FlowConfigInput | undefined,
-    { platform = process.platform, env = process.env }: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
+    { platform = process.platform, env = process.env, models }: {
+      platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; models?: Pick<ModelBook, 'has' | 'view'>;
+    } = {},
   ) {
+    this.models = models;
     for (const [index, raw] of this.readList('combos', cfg?.combos).entries()) {
       if (!isRecord(raw)) {
         this.configProblems.push(`combos[${index}] must be an object.`);
@@ -141,9 +147,17 @@ export class FlowPolicy {
 
   aiDisabled(ai: Ai): boolean { return ai !== 'claude' && this.disabled.has(ai); }
   disabledAis(): SwitchableAi[] { return [...this.disabled]; }
+  aiOn(ai: Ai): boolean { return this.combosFor(ai).length > 0; }
 
   comboAllowed(ai: Ai, model: string, effort: string): boolean {
-    return this.combosFor(ai).some((combo) => combo.model === model && combo.effort === effort);
+    return this.comboProblem(ai, model, effort) === null;
+  }
+
+  comboProblem(ai: Ai, model: string, effort: string): string | null {
+    if (!this.aiOn(ai)) return aiOffReason(ai);
+    if (this.combosFor(ai).some((combo) => combo.model === model && combo.effort === effort)) return null;
+    if (!this.models || this.models.view(ai).readAt === null) return `모델 목록을 아직 읽지 못해 ${model} ${effort}를 확인할 수 없음`;
+    return this.models.has(ai, model, effort) ? null : `이 PC의 모델 목록에 없는 모델: ${model} ${effort}`;
   }
 
   combosFor(ai: Ai): ModelEffort[] {

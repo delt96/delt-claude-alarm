@@ -36,6 +36,7 @@ export type StepNode = {
   id: string;
   kind: StepKind;
   label: string;
+  phase?: string;
   x: number;
   y: number;
   ai?: Ai;

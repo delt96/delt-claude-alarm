@@ -8,6 +8,8 @@ import path from 'node:path';
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-alarm-test-home-'));
 process.env.HOME = home;
 process.env.USERPROFILE = home;
+// A set CODEX_HOME would lead past the throwaway home to the real Codex folder.
+delete process.env.CODEX_HOME;
 
 // Hub tests must never start the real agy: it spends Gemini quota.
 process.env.CLAUDE_ALARM_AGY_COMMAND = path.join(home, 'no-agy.exe');

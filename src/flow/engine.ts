@@ -9,7 +9,7 @@ import { AGENT_CAPS, jsonFromText, type AgentResult, type AgentRunner, type conf
 import type { FlowCatalog } from './catalog.js';
 import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
-import { mainPath } from './definition.js';
+import { mainPath, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
@@ -1915,8 +1915,8 @@ export class FlowEngine extends EventEmitter {
     const run = this.deps.store.get(runId);
     if (!live(run)) return STALE;
     let policy = this.deps.policy();
-    const label = `노드 "${nodeId}"`;
-    const roleProblems = () => call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy));
+    const label = `단계 "${stepName(nodeOf(run.definition, nodeId)!)}"`;
+    const roleProblems = () => call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy, false));
     const paths = this.runPaths(run, policy);
     const problems = [...paths.problems, ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : roleProblems())];
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
@@ -2222,22 +2222,22 @@ export class FlowEngine extends EventEmitter {
     });
   }
 
-  // Only a start asks whether the CLIs are there; a run already going fails at the call and can be tried again.
+  // Only a start asks whether the CLIs are there and whether this PC lists the model; a run already going fails at the call and can be tried again.
   private startProblems(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy): string[] {
-    const installed = this.deps.aiInstalled;
-    const missing = (['codex', 'gemini'] as const).filter((ai) => installed && !policy.aiDisabled(ai) && !installed(ai));
-    return this.checkFrom(def, fromNodeId, policy, missing);
+    return this.checkFrom(def, fromNodeId, policy, true);
   }
 
-  private checkFrom(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy, missing: SwitchableAi[] = []): string[] {
+  private checkFrom(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy, starting: boolean): string[] {
     const order = mainPath(def);
     const at = order.indexOf(fromNodeId);
     if (at < 0) return [`시작 노드가 경로에 없음: ${fromNodeId}`];
-    return this.nodeCallProblems(def, order.slice(at), policy, missing);
+    return this.nodeCallProblems(def, order.slice(at), policy, starting);
   }
 
   // Any entry of a list may be called after a fallback, and the conductor (a list without a node) from any step.
-  private nodeCallProblems(def: FlowDefinition, nodeIds: string[], policy: FlowPolicy, missing: SwitchableAi[] = []): string[] {
+  private nodeCallProblems(def: FlowDefinition, nodeIds: string[], policy: FlowPolicy, starting: boolean): string[] {
+    const installed = starting ? this.deps.aiInstalled : undefined;
+    const missing = (['codex', 'gemini'] as const).filter((ai) => installed && policy.aiOn(ai) && !installed(ai));
     const on = new Set(nodeIds.filter((id) => {
       const kind = nodeOf(def, id)?.kind;
       return kind !== 'approve' && kind !== 'report';
@@ -2245,28 +2245,30 @@ export class FlowEngine extends EventEmitter {
     const problems: string[] = [];
     for (const { nodeId, path, roles, writes } of roleLists(def)) {
       if (nodeId !== undefined && !on.has(nodeId)) continue;
-      const head = nodeId === undefined ? '지휘자' : `노드 "${nodeId}" ${path}`;
+      const head = nodeId === undefined ? '지휘자' : `단계 "${stepName(nodeOf(def, nodeId)!)}" ${path}`;
       if (roles.length === 0) problems.push(`${head}: 담당 목록이 비어 있음`);
       for (const role of roles) {
         const absent = missing.find((ai) => ai === role.ai);
-        problems.push(...(absent ? [`${head}(${absent}): ${aiMissingReason(absent)}`] : this.callProblems(head, role, writes, policy)));
+        problems.push(...(absent ? [`${head}(${absent}): ${aiMissingReason(absent)}`] : this.callProblems(head, role, writes, policy, starting)));
       }
     }
     for (const id of on) {
-      const implement = nodeOf(def, id)?.implement;
+      const node = nodeOf(def, id)!;
+      const { implement } = node;
       const command = implement?.mode === 'loop' ? implement.loop?.command : undefined;
       if (command === undefined) continue;
-      const problem = loopCommandProblem(id, command, policy.command(command));
+      const problem = loopCommandProblem(node, command, policy.command(command));
       if (problem) problems.push(problem);
     }
     return problems;
   }
 
-  private callProblems(label: string, c: { ai?: Ai; model?: string; effort?: string }, writes: boolean, policy: FlowPolicy): string[] {
-    if (c.ai && c.ai !== 'claude' && policy.aiDisabled(c.ai)) return [`${label}(${c.ai}): ${aiOffReason(c.ai)}`];
+  private callProblems(label: string, c: { ai?: Ai; model?: string; effort?: string }, writes: boolean, policy: FlowPolicy, starting: boolean): string[] {
+    if (c.ai && !policy.aiOn(c.ai)) return [`${label}(${c.ai}): ${aiOffReason(c.ai)}`];
     if (!c.ai || !c.model || !c.effort) return [`${label}: 담당 AI·모델·effort가 없음`];
     const where = `${label}(${c.ai})`;
-    if (!policy.comboAllowed(c.ai, c.model, c.effort)) return [`${where}: 허용 목록에 없는 조합 (${c.ai}, ${c.model}, ${c.effort})`];
+    const unlisted = starting ? policy.comboProblem(c.ai, c.model, c.effort) : null;
+    if (unlisted) return [`${where}: ${unlisted}`];
     if (!writes) return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
     if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음(설정 화면의 Allow implementation에서 켬)`];
     if (c.ai === 'gemini' && !this.caps.gemini.fullWrite) return [`${where}: gemini 구현 쓰기를 실측으로 확인하지 못함`];
@@ -2298,12 +2300,12 @@ export class FlowEngine extends EventEmitter {
 
   private problemsFrom(run: FlowRun, nodeId: string): string[] {
     const policy = this.deps.policy();
-    return [...this.runPaths(run, policy).problems, ...this.checkFrom(run.definition, nodeId, policy)];
+    return [...this.runPaths(run, policy).problems, ...this.checkFrom(run.definition, nodeId, policy, false)];
   }
 
   private nodeProblems(run: FlowRun, nodeId: string): string[] {
     const policy = this.deps.policy();
-    return [...this.runPaths(run, policy).problems, ...this.nodeCallProblems(run.definition, [nodeId], policy)];
+    return [...this.runPaths(run, policy).problems, ...this.nodeCallProblems(run.definition, [nodeId], policy, false)];
   }
 
   private chatStepOf(run: FlowRun, nodeId: string): StepState {

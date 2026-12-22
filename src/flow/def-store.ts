@@ -9,7 +9,7 @@ import { FlowError } from './errors.js';
 import type { FlowPolicy } from './policy.js';
 import { PRESETS } from './presets.js';
 import { roleLists, toStoredShape } from './roles.js';
-import { isBlank } from './text.js';
+import { isBlank, nameKey, trimBlank } from './text.js';
 import type { ConductorSetup, Edge, StepNode } from './types.js';
 
 export const NO_FILE_HASH = 'none';
@@ -181,7 +181,10 @@ export function prepareEntry(input: EntryInput):
 
   // validateDefinition fills defaults (maxRework, approve targets) into its result; only the converted input is stored.
   const entry: StoredEntry = { ...sent, nodes: nodes.map(toStoredShape) };
-  for (const node of entry.nodes) dropEmpty(node, ['instruction']);
+  for (const node of entry.nodes) {
+    if (node.phase !== undefined) node.phase = trimBlank(node.phase);
+    dropEmpty(node, ['instruction', 'phase']);
+  }
   for (const { roles } of roleLists({ ...entry, preset: false })) {
     for (const role of roles) dropEmpty(role, ['model', 'effort']);
   }
@@ -321,10 +324,8 @@ function targetIndex(entries: unknown[], id: string): number {
   return index;
 }
 
-// Case-insensitive on purpose: a user flow saved by hand as "SDD" stays in the file but cannot be edited or deleted here.
 function refusePreset(id: string): void {
-  const lower = id.toLowerCase();
-  if (PRESETS.some((preset) => preset.id.toLowerCase() === lower)) throw new FlowError('forbidden', PRESET_MESSAGE);
+  if (isPresetId(id)) throw new FlowError('forbidden', PRESET_MESSAGE);
 }
 
 function writeAtomic(file: string, text: string, baseHash: string, deps: StoreDeps): string {
@@ -370,6 +371,15 @@ function saveLocked(file: string, input: SaveInput, deps: StoreDeps): SaveResult
 
   const prepared = prepareEntry({ id, name: input.name, nodes: input.nodes, edges: input.edges, conductor: input.conductor });
   if (!prepared.ok) throw new InvalidDefinitionError(prepared.errors);
+
+  const name = nameKey(prepared.entry.name);
+  const previous = loaded.entries[index] as { name: string } | undefined;
+  if (previous === undefined || nameKey(previous.name) !== name) {
+    const { defs } = acceptEntries(loaded.entries);
+    if ([...PRESETS, ...defs].some((def) => def.id !== id && nameKey(def.name) === name)) {
+      throw new InvalidDefinitionError([{ code: 'duplicate_name', message: 'Another flow has this name.' }]);
+    }
+  }
 
   const layout = scanArray(loaded.text);
   if (layout.items.length !== loaded.entries.length) throw new Error('Definitions file layout does not match its entries.');

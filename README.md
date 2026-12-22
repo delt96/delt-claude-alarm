@@ -80,7 +80,7 @@ Click **⚙** in the header to open the settings screen; click it again, or **�
   - **Repositories**: the git repositories flows can work in. Enter the full path of a folder and click **Add**. If the folder is not a repository itself, the ones up to two levels inside it are listed, so you can pick several and add them at once. **Remove** only takes it off this list; a repository used by an unfinished run stays until that run ends.
   - **Allow implementation (full access)**: see below.
 
-The line under Codex, Gemini and Models in Flow also shows whether you are signed in, and problems such as Codex not being found on this PC. Model combinations and document folders for Flow are still set in the `flow` section of `config.json`.
+The line under Codex, Gemini and Models in Flow also shows whether you are signed in, and problems such as Codex not being found on this PC. On the Flow page, open any flow under **흐름 편집** and pick each step's models from the ones this PC can use; a changed built-in flow is saved under a new name. To use a model that is not in the list, add it to `flow.combos` in `config.json`. Document folders for Flow are still set in the `flow` section of `config.json`.
 
 **Full access is off by default.** With it on, the AI that implements a step runs commands without asking and can change files outside the worktree made for the run, so the dashboard asks you to confirm. While it is off, flows with an implementation step, including all three built-in ones, do not start. Turning it off applies from the next AI call; a call already running is not cut off. If `config.json` already had a `flow` section without `allowFullAccessImplement`, full access counts as on, and the switch shows it.
 

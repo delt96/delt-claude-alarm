@@ -39,15 +39,3 @@ export function writeContainedDoc(docDirPath: string, fileName: string, text: st
   fs.writeFileSync(target, text, { flag: 'wx' });
   return target;
 }
-
-export function resolveVendorPath(root: string, rest: string): string | null {
-  let rel: string;
-  try {
-    rel = decodeURIComponent(rest);
-  } catch {
-    return null;
-  }
-  // ':' covers drive-relative paths (C:x) and NTFS alternate data streams (file:stream), which path.isAbsolute misses.
-  if (!rel || /[\\\0:]/.test(rel) || path.isAbsolute(rel) || rel.split('/').includes('..')) return null;
-  return containedRealPath(root, rel, { mustExist: true });
-}

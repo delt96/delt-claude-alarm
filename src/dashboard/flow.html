@@ -4,17 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>claude-alarm flow</title>
-<link rel="stylesheet" href="/flow/vendor/drawflow/drawflow.min.css">
 <style>
   :root, [data-theme="dark"] {
     --bg: #0f1117; --surface: #1a1d27; --surface-2: #222634; --border: #2a2d3a; --text: #e1e4ed; --text-dim: #8b8fa3;
     --accent: #e0a86d; --green: #3dd68c; --yellow: #f59e0b; --red: #ef4444; --blue: #60a5fa;
     --green-text: #3dd68c; --yellow-text: #f5b942; --red-text: #f87171;
+    --step: #252a39; --step-review: #1d212d; --step-review-2: #222735; --step-dim: #9a9eb2;
+    --gate: #e6e3da; --gate-text: #16181f; --gate-dim: #4d4a42;
+    --st-done: #1c3a2c; --st-running: #1b3350; --st-wait: #f5b942; --st-fail: #4a2025; --st-todo: #1b1e29;
+    --st-info: #7db4fb;
   }
   [data-theme="light"] {
     --bg: #f5f5f7; --surface: #ffffff; --surface-2: #f0f1f4; --border: #d1d5db; --text: #1f2937; --text-dim: #6b7280;
     --accent: #c48d52; --green: #22c55e; --yellow: #d97706; --red: #ef4444; --blue: #3b82f6;
     --green-text: #15803d; --yellow-text: #b45309; --red-text: #b91c1c;
+    --step: #dfe3ec; --step-review: #eceef3; --step-review-2: #e2e5ec; --step-dim: #5b6270;
+    --gate: #2b2f3a; --gate-text: #f5f3ec; --gate-dim: #c9c5b8;
+    --st-done: #cdebd9; --st-running: #cfe1fb; --st-wait: #f5b942; --st-fail: #f8d3d3; --st-todo: #eceef2;
+    --st-info: #1d4ed8;
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; font-size: 13px; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
@@ -34,15 +41,18 @@
   pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 
   /* Explicit rows: a hidden notice or run bar must not shift main and footer into other rows. */
-  .app { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto minmax(0, 1fr) auto 30vh; grid-template-areas: "top" "notice" "runbar" "editbar" "main" "issues" "bottom"; height: 100vh; }
+  .app { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto minmax(0, 1fr) auto 30vh; grid-template-areas: "top" "notice" "runbar" "main" "issues" "bottom"; height: 100vh; }
+  .app[data-view="edit"] { grid-template-rows: auto auto 0 minmax(0, 1fr) auto 0; }
+  [hidden] { display: none !important; }
   .topbar { grid-area: top; }
   #notice { grid-area: notice; }
   #runBar { grid-area: runbar; }
-  #editBar { grid-area: editbar; }
   main { grid-area: main; }
   #editIssues { grid-area: issues; }
   footer { grid-area: bottom; }
   .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  .view-tabs { display: flex; gap: 6px; }
+  .view-tabs [aria-pressed="true"] { border-color: var(--accent); background: var(--surface-2); font-weight: 600; }
   .start { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 100%; min-width: 0; }
   .start label { display: flex; align-items: center; gap: 6px; color: var(--text-dim); }
   .start select { max-width: 220px; color: var(--text); }
@@ -65,11 +75,21 @@
 
   .runbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
   .runbar[hidden] { display: none; }
-  .flow-tools { display: inline-flex; gap: 6px; }
-  .flow-tools button[hidden] { display: none; }
-  .editbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
-  .editbar[hidden], .editbar [hidden] { display: none; }
-  .editbar .grow { flex: 1; min-width: 0; }
+  .flow-sidebar { border-right: 1px solid var(--border); }
+  .flow-list-head, .flow-row-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .flow-list-head { justify-content: space-between; margin-bottom: 8px; }
+  .flow-list-head h2 { margin: 0; }
+  .flow-group { display: grid; gap: 6px; margin-bottom: 12px; }
+  .flow-group h3 { font-size: 12px; font-weight: 500; color: var(--text-dim); }
+  .flow-choice { display: grid; gap: 3px; width: 100%; padding: 7px 9px; text-align: left; overflow-wrap: anywhere; }
+  .flow-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--surface-2); }
+  .flow-row-tools, .flow-name { margin: 5px 0 2px; }
+  .flow-row-tools button { padding-inline: 7px; }
+  .flow-name input { width: 100%; }
+  .flow-name .err { display: block; }
+  #conductor { padding-top: 12px; border-top: 1px solid var(--border); }
+  .editbar { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+  #editMsg { min-width: 0; overflow-wrap: anywhere; }
   .issues { max-height: 132px; overflow-y: auto; padding: 6px 12px; border-top: 1px solid var(--border); background: var(--surface-2); font-size: 12px; }
   .issues[hidden] { display: none; }
   .issues h3 { margin: 2px 0; font-size: 12px; font-weight: 600; }
@@ -89,6 +109,7 @@
   .badge.s-failed, .badge.s-aborted, .badge.s-cancelled { border-color: var(--red); color: var(--red-text); }
 
   main { display: grid; grid-template-columns: 28% minmax(0, 1fr) 24%; min-height: 0; }
+  #editMain { grid-template-columns: 230px minmax(0, 1fr) 330px; }
   .panel { min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 10px 12px; }
   .panel h2 { margin-bottom: 8px; font-size: 12px; font-weight: 600; letter-spacing: 0.4px; color: var(--text-dim); }
   .chat { display: flex; flex-direction: column; border-right: 1px solid var(--border); padding: 0; }
@@ -104,61 +125,59 @@
   .composer .row { display: flex; gap: 6px; align-items: center; }
   .composer .row .note { flex: 1; font-size: 12px; color: var(--text-dim); }
 
-  .graph { position: relative; min-width: 0; min-height: 0; }
-  #drawflow { position: absolute; inset: 0; background: var(--bg); background-image: radial-gradient(var(--border) 1px, transparent 1px); background-size: 20px 20px; }
-  .legend { position: absolute; left: 10px; bottom: 8px; display: flex; gap: 12px; font-size: 11px; color: var(--text-dim); pointer-events: none; }
-  .legend i { display: inline-block; width: 18px; height: 0; margin-right: 4px; vertical-align: middle; border-top: 2px solid var(--text-dim); }
-  .legend i.pass { border-top-color: var(--green); }
-  .legend i.reject { border-top: 2px dashed var(--red-text); }
-  .graph-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-dim); }
-  .graph-empty[hidden] { display: none; }
-  .graph-tools { position: absolute; right: 10px; top: 8px; z-index: 5; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
-  .graph-tools[hidden] { display: none; }
-  .palette { display: flex; flex-direction: column; gap: 6px; padding: 4px 12px; }
-  .palette[hidden] { display: none; }
-  .palette button { text-align: left; }
-  .palette .note { font-size: 12px; color: var(--text-dim); }
-
-  .drawflow .drawflow-node { width: 196px; min-height: 0; padding: 8px 10px; border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px; background: var(--surface); color: var(--text); box-shadow: none; cursor: pointer; }
-  .drawflow .drawflow-node:hover { box-shadow: 0 0 0 1px var(--accent); }
-  .drawflow .drawflow-node.sel { box-shadow: 0 0 0 2px var(--accent); }
-  .drawflow .drawflow-node.selected { background: var(--surface); }
-  /* Outline, not border: a wider border would move the ports out from under lines already drawn. */
-  .drawflow .drawflow-node.issue-error { outline: 2px solid var(--red); outline-offset: 3px; }
-  .drawflow .drawflow-node.issue-warning { outline: 2px dashed var(--yellow); outline-offset: 3px; }
-  .drawflow .drawflow-node.issue-error::after, .drawflow .drawflow-node.issue-warning::after { position: absolute; top: -10px; right: 8px; padding: 0 6px; border-radius: 8px; font-size: 11px; font-weight: 600; line-height: 16px; color: #111; }
-  .drawflow .drawflow-node.issue-error::after { content: '오류'; background: var(--red); }
-  .drawflow .drawflow-node.issue-warning::after { content: '경고'; background: var(--yellow); }
-  .drawflow .drawflow-node .input, .drawflow .drawflow-node .output { width: 10px; height: 10px; border: 1px solid var(--text-dim); background: var(--surface); pointer-events: none; }
-  .drawflow .drawflow-node .input { left: -16px; }
-  .drawflow .drawflow-node .output { right: -16px; }
-  .drawflow .drawflow-node .output_2 { border-color: var(--red-text); }
-  #drawflow.editing .drawflow-node .input, #drawflow.editing .drawflow-node .output { pointer-events: auto; cursor: crosshair; }
-  #drawflow.editing .drawflow-node .output:hover, #drawflow.editing .drawflow-node .input:hover { background: var(--accent); }
-  /* Kept in the layout so the line from it is still placed; invisible elements take no clicks. */
-  .drawflow .drawflow-node .output.extra-port { visibility: hidden; }
-  #drawflow.editing .connection .main-path.selected { stroke: var(--accent); opacity: 1; }
-  .node-title { font-size: 14px; font-weight: 600; }
-  .node-line { margin-top: 2px; font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .node-status { margin-top: 4px; font-size: 12px; font-weight: 600; }
-  .st-pending { border-left-color: var(--border); }
-  .st-running { border-left-color: var(--blue); }
-  .st-running .node-status { color: var(--blue); }
-  .st-awaiting, .st-limit_wait { border-left-color: var(--yellow); }
-  .st-awaiting .node-status, .st-limit_wait .node-status { color: var(--yellow-text); }
-  .st-done { border-left-color: var(--green); }
-  .st-done .node-status { color: var(--green-text); }
-  .st-failed, .st-aborted, .st-cancelled { border-left-color: var(--red); }
-  .st-failed .node-status, .st-aborted .node-status, .st-cancelled .node-status { color: var(--red-text); }
-  .st-skipped { border-left-style: dashed; border-left-color: var(--text-dim); }
-  .drawflow .connection .main-path { stroke: var(--text-dim); stroke-width: 2px; opacity: 0.7; }
-  .drawflow .connection.edge-pass .main-path { stroke: var(--green); }
-  .drawflow .connection.edge-reject .main-path { stroke: var(--red-text); stroke-dasharray: 6 4; opacity: 0.55; }
-  .drawflow .connection.edge-passed .main-path { stroke-width: 3.5px; opacity: 1; }
-  .drawflow .connection.edge-last .main-path { stroke-width: 3px; opacity: 1; }
-  .edge-label { font-size: 12px; fill: var(--text-dim); text-anchor: middle; }
-  .edge-reject .edge-label { fill: var(--red-text); }
-  .edge-pass .edge-label { fill: var(--green-text); }
+  main:where(:has(.chat[hidden])) { grid-template-columns: minmax(0, 1fr) 30%; }
+  .chat[hidden] { display: none; }
+  .flow-panel { min-width: 0; padding: 14px 18px; }
+  .lane { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 0 8px; margin: 0 0 10px; }
+  .lane h3 { font-size: 14px; font-weight: 600; padding-top: 9px; overflow-wrap: anywhere; }
+  .lane ol { display: flex; flex-wrap: wrap; gap: 2px; row-gap: 6px; list-style: none; }
+  .lane ol > li { min-width: 0; max-width: 100%; }
+  .lane li:has(> .step:not(.k-approve)) { min-width: min(128px, 100%); }
+  .step { display: flex; flex-direction: column; justify-content: flex-start; width: 100%; height: 100%; max-width: 100%; padding: 9px 14px 10px; background: var(--step); border: 0; border-radius: 0; text-align: left; overflow-wrap: anywhere; }
+  .lane li:first-child .step { border-start-start-radius: 4px; border-end-start-radius: 4px; }
+  .lane li:last-child .step, .lane li:has(+ .step-add) .step { border-start-end-radius: 4px; border-end-end-radius: 4px; }
+  .step .name { display: block; font-size: 14px; font-weight: 600; }
+  .step .meta, .step .back, .step .stt, .step .step-detail, .step .step-issue { display: block; }
+  .step .kind, .step .back, .step .step-detail { color: var(--step-dim); }
+  .k-review { background: repeating-linear-gradient(135deg, var(--step-review) 0 6px, var(--step-review-2) 6px 12px); }
+  .k-approve { background: var(--gate); color: var(--gate-text); min-width: 0; }
+  .k-approve .kind, .k-approve .back { color: var(--gate-dim); }
+  .step.sel { box-shadow: inset 0 0 0 2px var(--accent); }
+  .step:hover { outline: 1px solid var(--accent); outline-offset: -1px; }
+  .step:focus-visible { outline: 2px solid var(--text); outline-offset: -4px; }
+  .k-approve:focus-visible { outline-color: var(--gate-text); }
+  .run .step { color: var(--text); }
+  .run .step .kind, .run .step .back { color: var(--step-dim); }
+  .run .done { background: var(--st-done); }
+  .run .running { background: var(--st-running); }
+  .run .fail { background: var(--st-fail); }
+  [data-theme="light"] .run .fail { --step-dim: #5a616f; }
+  .run .todo, .run .skip { background: var(--st-todo); color: var(--text-dim); }
+  .run .skip .name { text-decoration: line-through; }
+  .run .wait { background: var(--st-wait); }
+  .run .wait, .run .wait .kind, .run .wait .back, .run .wait .step-detail { color: #16181f; }
+  .run .wait:focus-visible { outline-color: #16181f; }
+  .step .stt, .step .step-issue { font-weight: 600; }
+  .done .stt { color: var(--green-text); }
+  .running .stt { color: var(--st-info); }
+  .fail .stt, .step.issue-error:not(.k-approve) .step-issue { color: var(--red-text); }
+  .step.issue-warning:not(.k-approve) .step-issue { color: var(--yellow-text); }
+  .step.issue-error { border-bottom: 2px solid var(--red); }
+  .step.issue-warning { border-bottom: 2px solid var(--yellow); }
+  .step[draggable] { cursor: grab; }
+  .step.dragging { opacity: 0.5; }
+  .drop-target { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .step.drop-target { outline-width: 0; box-shadow: inset 3px 0 var(--accent); }
+  .step-add { align-self: center; margin-left: 8px; border-radius: 4px; }
+  .step-add summary { display: inline-block; padding: 5px 10px; border: 1px dashed var(--border); border-radius: 6px; color: var(--text-dim); cursor: pointer; }
+  .step-add summary:hover { border-color: var(--accent); }
+  .step-kinds { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  .lane-name { padding: 0; border: 0; min-height: 0; font-weight: inherit; text-align: left; background: none; overflow-wrap: anywhere; }
+  .lane-rename { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  .lane-rename + ol { grid-column: 2; }
+  .lane-rename input { width: min(180px, 100%); }
+  .flow-empty { color: var(--text-dim); text-align: center; }
+  .step-tools { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 
   .side { border-left: 1px solid var(--border); }
   .side dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 6px 0 10px; }
@@ -171,7 +190,7 @@
   .node-form textarea { min-height: 72px; }
   .node-form .pair { display: flex; gap: 6px; }
   .node-form .pair > * { flex: 1; min-width: 0; }
-  .node-form fieldset { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
+  .node-form fieldset { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
   .node-form fieldset[disabled] { opacity: 0.6; }
   .node-form .ro { display: flex; flex-direction: column; gap: 2px; }
   .node-form .ro span:first-child { color: var(--text-dim); }
@@ -190,21 +209,30 @@
   .implement-limit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .implement-limit input[type="number"] { width: 65px; }
   .role-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
-  .role-chips .chip { display: inline-flex; align-items: center; gap: 3px; padding: 0 3px 0 8px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); cursor: grab; }
+  .role-chips .chip { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; padding: 0 3px 0 8px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); cursor: grab; overflow-wrap: anywhere; }
   .role-chips .chip.c, .task-table .chip.c { border-color: #d97757; }
   .role-chips .chip.x, .task-table .chip.x { border-color: #10a37f; }
   .role-chips .chip.g, .task-table .chip.g { border-color: #4285f4; }
+  .role-chips .chip.warning { border-color: var(--yellow); color: var(--yellow-text); }
   .role-chips .chip button { min-height: 24px; min-width: 24px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-dim); }
   .role-chips .chip button:hover { color: var(--text); background: var(--surface); }
   .role-chips .arrow { color: var(--text-dim); }
+  .role-picker { min-width: 0; }
   .role-picker[open] { flex-basis: 100%; }
   .role-add { display: inline-block; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); cursor: pointer; }
   .role-add::-webkit-details-marker { display: none; }
   .role-add:hover, .role-picker[open] .role-add { border-color: var(--accent); }
-  .role-choices { display: grid; gap: 4px; max-height: 200px; overflow-y: auto; padding: 4px; margin-top: 4px; border: 1px solid var(--border); border-radius: 6px; }
-  .role-choices button { text-align: left; }
-  .role-choices button:disabled { opacity: 1; color: var(--text-dim); }
-  .role-choices button .why { display: block; }
+  .role-choices { max-height: 320px; overflow: auto; padding: 6px; margin-top: 4px; border: 1px solid var(--border); border-radius: 6px; }
+  .model-group + .model-group { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .model-group h3 { font-size: 13px; }
+  .model-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 0; }
+  .model-name { flex: 1 1 88px; min-width: 0; overflow-wrap: anywhere; }
+  .model-efforts, .model-refresh { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+  .model-efforts button { min-height: 26px; padding: 2px 6px; font-size: 12px; overflow-wrap: anywhere; }
+  .model-efforts button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: #111; opacity: 1; }
+  .model-refresh { margin-top: 6px; }
+  .model-refresh button[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+  .model-error { font-size: 12px; overflow-wrap: anywhere; }
   .box { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
   .box.attn { border-color: var(--yellow); }
   .box.bad { border-color: var(--red); }
@@ -266,47 +294,58 @@
   .hist button { min-height: 0; padding: 0 6px; margin-left: 6px; font-size: 11px; }
 
   @media (max-width: 900px) {
-    .app { grid-template-rows: auto auto auto auto auto auto auto; height: auto; min-height: 100vh; overflow: auto; }
+    .app { grid-template-rows: auto auto auto auto auto auto; height: auto; min-height: 100vh; overflow: auto; }
+    .app[data-view="edit"] { grid-template-rows: auto auto 0 auto auto 0; }
     body { overflow: auto; }
     main { grid-template-columns: minmax(0, 1fr); }
-    .graph { height: 360px; }
-    .chat, .side { border: none; border-bottom: 1px solid var(--border); }
+    #editMain { grid-template-columns: minmax(0, 1fr); }
+    .chat, .side, .flow-sidebar { border: none; border-bottom: 1px solid var(--border); }
     footer { grid-template-columns: minmax(0, 1fr); }
     .limit { white-space: normal; }
   }
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app" id="flowApp" data-view="edit">
   <header class="topbar">
-    <div class="start">
+    <nav class="view-tabs" aria-label="Flow 화면">
+      <button id="viewEdit" type="button" aria-pressed="true">흐름 편집</button>
+      <button id="viewRuns" type="button" aria-pressed="false">실행 기록</button>
+    </nav>
+    <div class="editbar" id="editBar" hidden>
+      <span id="editMsg" role="status"></span>
+      <span id="editDirty" class="warn" hidden>저장 안 됨 ●</span>
+      <button id="editCancel" type="button">되돌리기</button>
+      <button id="editSave" type="button" class="primary">저장</button>
+    </div>
+    <div class="start" id="runStart" hidden>
       <label>흐름 <select id="flowSelect" aria-label="흐름"></select></label>
-      <span class="flow-tools" id="flowTools">
-        <button id="flowEdit" type="button" hidden>편집</button>
-        <button id="flowCopy" type="button" hidden>복제</button>
-        <button id="flowDelete" type="button" class="danger" hidden>삭제</button>
-      </span>
       <label>저장소 <select id="repoSelect" aria-label="대상 저장소"></select></label>
       <label>문서 폴더 <select id="docSelect" aria-label="문서 저장 폴더"></select></label>
       <textarea id="instruction" rows="1" placeholder="작업 지시" aria-label="작업 지시"></textarea>
       <button id="runBtn" class="primary" type="button">실행</button>
     </div>
-    <div class="limits" id="limits" aria-label="AI별 한도"></div>
+    <div class="limits" id="limits" aria-label="AI별 한도" hidden></div>
     <span class="conn"><span class="dot" id="connDot"></span><span id="connLabel">연결 중</span></span>
   </header>
   <div class="notice" id="notice" hidden></div>
   <div class="runbar" id="runBar" hidden></div>
-  <div class="editbar" id="editBar" hidden>
-    <button id="editSave" type="button" class="primary">저장</button>
-    <button id="editCancel" type="button">취소</button>
-    <span id="editDirty" class="warn" hidden>저장 안 됨 ●</span>
-    <span id="editMsg" class="grow"></span>
-  </div>
-  <main>
-    <section class="panel chat" aria-label="대화">
+  <main id="editMain">
+    <section class="panel flow-sidebar" aria-label="흐름 목록과 지휘자">
+      <div class="flow-list-head"><h2>흐름 목록</h2><button type="button" id="flowNew">새 흐름</button></div>
+      <div id="flowList"></div>
+      <section id="conductor" hidden></section>
+    </section>
+    <section class="panel flow-panel" aria-label="흐름 단계">
+      <div id="editRows"></div>
+      <div class="flow-empty" id="editGraphEmpty">흐름을 고르면 단계가 보입니다</div>
+    </section>
+    <aside class="panel side" id="editSide" aria-label="선택한 단계"></aside>
+  </main>
+  <main id="runMain" hidden>
+    <section class="panel chat" id="flowChat" aria-label="대화">
       <h2 id="chatTitle">대화</h2>
       <div class="chat-list" id="chatList"></div>
-      <div class="palette" id="palette" hidden></div>
       <div class="composer" id="composer" hidden>
         <textarea id="chatInput" placeholder="메시지 입력" aria-label="메시지"></textarea>
         <div class="row">
@@ -316,16 +355,14 @@
         </div>
       </div>
     </section>
-    <section class="graph" aria-label="흐름 도식">
-      <div id="drawflow"></div>
-      <div class="graph-empty" id="graphEmpty">흐름을 고르면 도식이 보입니다</div>
-      <div class="graph-tools" id="graphTools" hidden></div>
-      <div class="legend"><span><i></i>다음</span><span><i class="pass"></i>통과</span><span><i class="reject"></i>반려(되돌림)</span><span>끌어서 이동 · Ctrl+휠 확대</span></div>
+    <section class="panel flow-panel" aria-label="흐름 단계">
+      <div id="flowRows"></div>
+      <div class="flow-empty" id="graphEmpty">흐름을 고르면 단계가 보입니다</div>
     </section>
     <aside class="panel side" id="side" aria-label="선택한 단계"></aside>
   </main>
   <div class="issues" id="editIssues" aria-label="오류·경고 목록" hidden></div>
-  <footer>
+  <footer id="runFooter" hidden>
     <section class="panel" aria-label="실행 목록">
       <h2>실행 목록</h2>
       <div id="runs"></div>
@@ -336,13 +373,12 @@
     </section>
   </footer>
 </div>
-<script src="/flow/vendor/drawflow/drawflow.min.js"></script>
 <script>
 (() => {
   // --- flow helpers ---
   const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
   const AI_NAMES = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
-  const KIND_NAMES = { chat: '대화', write: '작성', implement: '구현', review: '리뷰', approve: '사람 확인', report: '보고' };
+  const KIND_NAMES = { chat: '대화', write: '작성', implement: '구현', review: '검토', approve: '사람 확인', report: '보고' };
   const ROLE_NAMES = { implement: '구현', review: '리뷰', fix: '수정', conductor: '지휘', helper: '도움', judge: '판정' };
   const OUTCOME_NAMES = { completed: '완료', failed: '실패', interrupted: '중단됨', timedOut: '시간 초과', stale: '무효' };
   const STEP_STATUS = {
@@ -357,7 +393,7 @@
   const RUN_STATUS = { running: '진행', awaiting: '대기', done: '완료', failed: '실패', cancelled: '취소됨', aborted: '중단됨' };
   const ACTION_NAMES = {
     approve: '승인', reject: '반려', proceed: '진행', extra_rework: '한 번 더', continue: '계속', release: '해제',
-    confirm: '대화 확정', abort: '중단', review_reject: '리뷰 반려', rework_task: 'AI 재작업',
+    confirm: '대화 확정', abort: '중단', review_reject: '검토 반려', rework_task: 'AI 재작업',
     rule_findings: '지적 판정', loop_more: '더 돌림', loop_next_model: '다음 모델로', retry: '다시 시도',
     tier_up: '등급 올려 다시', ask: '사람에게',
   };
@@ -546,7 +582,7 @@
       if (!feeds) return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
     }
     if (next && next.kind === 'review' && !order.slice(0, at).some((id) => (nodeOf(def, id) || {}).kind === 'implement' && run.steps[id] && run.steps[id].status === 'done')) {
-      return '건너뛰면 다음 리뷰 단계 앞에 완료된 구현이 없어짐';
+      return '건너뛰면 다음 검토 단계 앞에 완료된 구현이 없어짐';
     }
     return null;
   }
@@ -650,12 +686,12 @@
 
   function runBlockedReasons(metaFlow) {
     if (!metaFlow) return ['흐름을 고르세요'];
-    const seenOffReasons = new Set();
+    const seenAiReasons = new Set();
     const keepReason = (line) => {
-      const reason = line.match(/: ((?:Codex\(GPT\)|Gemini)가 꺼져 있음\(설정 화면의 Models in Flow에서 켬\))$/)?.[1];
+      const reason = line.match(/: ((?:Codex\(GPT\)|Gemini)가 꺼져 있음\(설정 화면의 Models in Flow에서 켬\)|Claude 조합이 없음\(config\.json의 flow\.combos\))$/)?.[1];
       if (!reason) return true;
-      if (seenOffReasons.has(reason)) return false;
-      seenOffReasons.add(reason);
+      if (seenAiReasons.has(reason)) return false;
+      seenAiReasons.add(reason);
       return true;
     };
     const preflight = (metaFlow.preflight || []).filter(keepReason);
@@ -697,20 +733,6 @@
     if (step.status === 'running') return locked((AI_NAMES[nodeAiOf(node)] || 'AI') + '가 답하는 중… (보내기 잠김)');
     if (step.pause && step.pause.kind === 'chat') return { nodeId: node.id, canSend: true, canConfirm: true, note: '' };
     return locked('대화를 기다리는 중이 아님');
-  }
-
-  function edgeStates(def, run) {
-    const lastRework = run ? [...(run.decisions || [])].reverse().find((d) => d.reworkTo) : undefined;
-    return ((def && def.edges) || []).map((e) => {
-      let state = 'idle';
-      if (run && run.steps) {
-        const a = run.steps[e.from];
-        const b = run.steps[e.to];
-        if (e.kind === 'next' && a && b && (a.status === 'done' || a.status === 'skipped') && b.status !== 'pending') state = 'passed';
-        if (e.kind === 'reject' && lastRework && lastRework.nodeId === e.from && lastRework.reworkTo === e.to) state = 'last';
-      }
-      return { ...e, state };
-    });
   }
 
   function taskList(step) {
@@ -770,7 +792,7 @@
       if (impl.loop) rows.push(['반복', '최대 ' + (impl.loop.maxRounds ?? 5) + '바퀴']);
     }
     if (def.conductor) rows.push(['지휘자', roleListText(def.conductor.roles)]);
-    if (n.review) rows.push(['반려 시 되돌림', n.review.reworkTo ? label(n.review.reworkTo) : '없음 — 반려 선을 그으세요'], ['최대 되돌림', (n.review.maxRework ?? 2) + '회']);
+    if (n.review) rows.push(['반려 시 되돌림', n.review.reworkTo ? label(n.review.reworkTo) : '없음 — 되돌릴 단계를 고르세요'], ['최대 되돌림', (n.review.maxRework ?? 2) + '회']);
     if (n.approve && n.approve.reworkTo) rows.push(['반려 시 기본 되돌림', label(n.approve.reworkTo)]);
     if (n.kind !== 'approve' && n.kind !== 'report') rows.push(['실패 시', onFailText(n.onFail)]);
     rows.push(['지시문', n.instruction || '기본 지시문']);
@@ -873,16 +895,36 @@
 
   const ROLE_EFFORT = /^(minimal|low|medium|high|xhigh|max)$/;
   const MAX_ROLES = 5;
+  let knownModels = null;
+
+  function setKnownModels(models) {
+    knownModels = models;
+  }
+
+  function modelFamily(ai, model) {
+    const parts = model.split('-');
+    return ai === 'gemini' && ROLE_EFFORT.test(parts.at(-1)) ? parts.slice(0, -1).join('-') : model;
+  }
 
   function shortModel(model) {
     const name = model.split('-').filter((part) => part && !/^(gemini|gpt|claude|[0-9.]+)$/.test(part) && !ROLE_EFFORT.test(part)).at(-1);
     return name ? name[0].toUpperCase() + name.slice(1) : model;
   }
 
+  function roleModelText(a) {
+    const family = modelFamily(a.ai, a.model);
+    const name = shortModel(a.model);
+    const first = knownModels?.[a.ai]?.list.flatMap((entry) => entry.options)
+      .find(({ model }) => shortModel(model) === name);
+    if (!first || modelFamily(a.ai, first.model) === family) return name;
+    const version = family.split('-').filter((part) => /^\d+(?:\.\d+)*$/.test(part)).join('.');
+    return version ? name + ' ' + version : family;
+  }
+
   function roleText(a) {
     if (!a.model) return AI_NAMES[a.ai] || a.ai;
     const embedded = a.ai === 'gemini' && a.model.split('-').find((part) => ROLE_EFFORT.test(part));
-    return [shortModel(a.model), embedded || a.effort].filter(Boolean).join(' ');
+    return [roleModelText(a), embedded || a.effort].filter(Boolean).join(' ');
   }
 
   function roleListText(list) {
@@ -912,32 +954,102 @@
     return copy;
   }
 
-  function comboChoices(combos, opts) {
-    return Object.entries(combos || {}).flatMap(([ai, list]) => {
-      if (!isAiName(ai) || !Array.isArray(list)) return [];
+  function modelRows(meta, opts) {
+    return Object.keys(AI_NAMES).flatMap((ai) => {
+      if (meta?.disabledAis?.includes(ai)) return [];
+      const book = meta?.models?.[ai];
+      const rows = new Map();
       let why = '';
       if (opts.writes && !opts.allowFullAccess) why = '구현 전체 권한이 꺼져 있음';
       else if (opts.writes && ai === 'gemini' && !opts.geminiWrite) why = 'Gemini 구현 쓰기를 실측으로 확인하지 못함';
-      return list.map(({ model, effort }) => ({ ai, model, effort, text: roleText({ ai, model, effort }), disabled: !!why, why }));
+      const row = (name) => ({ ai, name, ...(book?.error && { error: book.error }), options: [] });
+      const offer = (key, name, { model, effort }) => {
+        if (!rows.has(key)) rows.set(key, row(name));
+        const options = rows.get(key).options;
+        if (!options.some((option) => option.model === model && option.effort === effort)) {
+          options.push({ model, effort, disabled: !!why, why });
+        }
+      };
+      for (const entry of book?.list || []) {
+        for (const option of entry.options) offer(modelFamily(ai, option.model), entry.name, option);
+      }
+      const listed = new Set(rows.keys());
+      for (const combo of meta?.combos?.[ai] || []) {
+        const family = modelFamily(ai, combo.model);
+        offer(listed.has(family) ? family : combo.model, combo.model, combo);
+      }
+      if (rows.size) return [...rows.values()];
+      return book?.error || book?.readAt != null ? [row('')] : [];
     });
+  }
+
+  function modelReadReason(error) {
+    const firstLine = error.trim().split(/\r?\n/, 1)[0].trim();
+    const chars = Array.from(firstLine);
+    return chars.length > 160 ? chars.slice(0, 160).join('') + '…' : firstLine;
+  }
+
+  function unknownModel(role, opts) {
+    const book = opts.models?.[role.ai];
+    return !!role.model && book?.readAt != null
+      && !book.list.some((entry) => entry.options.some(({ model }) => model === role.model))
+      && !opts.combos?.[role.ai]?.some(({ model }) => model === role.model);
   }
 
   const CHIP_BORDERS = { claude: 'c', codex: 'x', gemini: 'g' };
 
   function roleChipsHtml(list, field, opts) {
-    const chips = list.map((a, i) => '<span class="chip ' + (CHIP_BORDERS[a.ai] || '') + '" draggable="true" data-role-index="' + i + '">'
-      + esc(roleText(a)) + '<button type="button" data-role-remove="' + i + '" aria-label="' + esc(roleText(a) + ' 제거') + '">✕</button></span>');
-    const choices = comboChoices(opts.combos, opts).map(({ ai, model, effort, text, disabled, why }) => {
-      const role = { ai, model, effort };
-      const unavailable = disabled || list.some((a) => sameRole(a, role)) || list.length >= MAX_ROLES;
-      return '<button type="button" data-role-add="' + esc(JSON.stringify(role)) + '"' + (unavailable ? ' disabled' : '') + '>'
-        + esc(text) + ' <span class="dim">' + esc(AI_NAMES[ai]) + '</span>'
-        + (why ? ' <span class="why">' + esc(why) + '</span>' : '') + '</button>';
+    return '<div class="role-chips" data-role-field="' + esc(field) + '">' + rolePickerContentsHtml(list, opts) + '</div>';
+  }
+
+  function rolePickerContentsHtml(list, opts) {
+    const chips = list.map((a, i) => {
+      const warning = unknownModel(a, opts);
+      const full = a.model ? [a.model, a.effort].filter(Boolean).join(' ') : roleText(a);
+      const title = full + (warning ? '\n이 PC의 모델 목록에 없는 모델' : '');
+      return '<span class="chip ' + (CHIP_BORDERS[a.ai] || '') + (warning ? ' warning' : '') + '" draggable="true" data-role-index="' + i
+        + '" title="' + esc(title) + '"><span>' + esc(roleText(a)) + '</span><button type="button" data-role-remove="' + i
+        + '" aria-label="' + esc(roleText(a) + ' 제거') + '">✕</button></span>';
     });
-    return '<div class="role-chips" data-role-field="' + esc(field) + '">' + chips.join('<span class="arrow" aria-hidden="true">→</span>')
+    const rows = modelRows(opts, opts);
+    const ais = [...new Set(rows.map(({ ai }) => ai))];
+    const groups = ais.map((ai) => {
+      const group = rows.filter((row) => row.ai === ai);
+      const error = group[0].error;
+      const errorText = opts.models?.[ai]?.list.length
+        ? '목록을 읽지 못해 마지막 목록을 보여 줍니다: ' : '목록을 읽지 못했습니다: ';
+      const why = group.find(({ options }) => options.length)?.options[0].why;
+      const models = group.filter(({ options }) => options.length).map(({ name, options }) => {
+        const buttons = options.map(({ model, effort, disabled }) => {
+          const role = { ai, model, effort };
+          const selected = list.some((a) => sameRole(a, role));
+          const unavailable = disabled || selected || list.length >= MAX_ROLES;
+          const full = [model, effort].filter(Boolean).join(' ');
+          return '<button type="button" data-role-add="' + esc(JSON.stringify(role)) + '" aria-pressed="' + selected
+            + '" title="' + esc(full) + '" aria-label="' + esc(name + ' ' + effort) + '"' + (unavailable ? ' disabled' : '')
+            + '>' + esc(effort) + '</button>';
+        });
+        return '<div class="model-row"><span class="model-name">' + esc(name) + '</span><div class="model-efforts">' + buttons.join('') + '</div></div>';
+      });
+      return '<section class="model-group"><h3>' + AI_NAMES[ai] + '</h3>' + models.join('')
+        + (why ? '<div class="why">' + esc(why) + '</div>' : '')
+        + (error ? '<div class="model-error warn" title="' + esc(error) + '">' + errorText
+          + esc(modelReadReason(error)) + '</div>' : '') + '</section>';
+    });
+    const times = ais.map((ai) => {
+      const at = opts.models?.[ai]?.readAt;
+      return AI_NAMES[ai] + ' ' + (at == null ? '아직 읽지 않음' : new Date(at).toLocaleString('ko-KR'));
+    });
+    return chips.join('<span class="arrow" aria-hidden="true">→</span>')
       + '<details class="role-picker"><summary class="role-add">+ 모델</summary><div class="role-choices">'
       + (list.length >= MAX_ROLES ? '<span class="why">모델은 최대 5개까지 고를 수 있습니다.</span>' : '')
-      + (choices.join('') || '<span class="why">허용된 모델 조합이 없습니다.</span>') + '</div></details></div>';
+      + (groups.join('') || '<span class="why">허용된 모델 조합이 없습니다.</span>') + '</div>'
+      + '<div class="model-refresh"><button type="button" data-model-refresh' + (opts.refreshDisabled ? ' disabled' : '')
+      + (opts.refreshing ? ' aria-disabled="true"' : '') + '>'
+      + (opts.refreshing ? '목록 읽는 중…' : '목록 다시 읽기') + '</button>'
+      + '<span class="why">읽은 시각: ' + esc(times.join(' · ') || '아직 읽지 않음') + '</span></div>'
+      + (opts.refreshError ? '<div class="model-error err" title="' + esc(opts.refreshError) + '">목록을 다시 읽지 못했습니다</div>' : '')
+      + '</details>';
   }
 
   function setOptionalRoles(target, key, list) {
@@ -998,25 +1110,73 @@
     return (KIND_NAMES[n.kind] || n.kind) + ' · ' + nodeRoleText(n);
   }
 
-  // Main-path steps first, then the rest in list order, so every node gets its own number even mid-edit.
-  function nodeNumbers(def) {
-    const nums = Object.create(null);
-    const order = mainPathOf(def);
-    order.forEach((id, i) => { nums[id] = i + 1; });
-    let n = order.length;
-    for (const node of (def && def.nodes) || []) {
-      if (!(node.id in nums)) nums[node.id] = ++n;
-    }
-    return nums;
+  function stepRoleText(node) {
+    const tiers = node.kind === 'implement' && node.implement?.tiers;
+    if (!tiers) return nodeRoleText(node);
+    const defaults = rolesOfNode(node);
+    return tiers.order.slice().reverse().map((tier) => {
+      const role = tiers.roles?.[tier]?.[0] || defaults[0];
+      return tier + ' ' + (role ? (role.model ? roleModelText(role) : roleText(role)) : 'AI 없음');
+    }).join(' · ');
   }
 
-  function nodeHtml(node, index, step) {
-    const extra = node.kind === 'implement' ? implementText(node)
-      : node.kind === 'write' && node.write && node.write.plan ? '구현계획' : '';
-    return '<div class="node-title">' + esc((index + 1) + ' ' + node.label) + '</div>'
-      + '<div class="node-line">' + esc(comboText(node)) + '</div>'
-      + (extra ? '<div class="node-line">' + esc(extra) + '</div>' : '')
-      + (step ? '<div class="node-status">' + esc(stepStatusText(step)) + '</div>' : '');
+  const STEP_FILL = {
+    done: 'done', running: 'running', awaiting: 'wait', limit_wait: 'wait',
+    failed: 'fail', aborted: 'fail', cancelled: 'fail', skipped: 'skip', pending: 'todo',
+  };
+
+  function stepHtml(def, node, step, opts = {}) {
+    const extra = node.kind === 'implement' ? implementText(node) : '';
+    const problem = opts.edit ? reworkProblem(def, node) : '';
+    const issue = problem ? 'error' : opts.issue;
+    const run = opts.run;
+    let back = '';
+    if (run) {
+      const counts = new Map();
+      for (const d of run.decisions || []) {
+        if (d.nodeId === node.id && d.reworkTo) counts.set(d.reworkTo, (counts.get(d.reworkTo) || 0) + 1);
+      }
+      back = [...counts].map(([id, count]) => withDirection(nodeOf(def, id)?.label || id) + ' ' + count + '회 되돌림').join(' · ');
+    } else if (!step) {
+      back = reworkNote(def, node);
+    }
+    const who = node.kind === 'approve' ? '' : stepRoleText(node);
+    const fill = run || step ? ' ' + (STEP_FILL[graphStatus(step)] || 'todo') : '';
+    return '<button type="button" class="step k-' + esc(node.kind) + fill + (opts.selected ? ' sel' : '')
+      + (issue === 'error' || issue === 'warning' ? ' issue-' + issue : '') + '" data-step="' + esc(node.id)
+      + '" aria-pressed="' + !!opts.selected + '"' + (opts.edit ? ' draggable="true" aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight Delete"' : '') + '>'
+      + '<span class="name">' + esc(node.label) + '</span><span class="meta"><span class="kind">'
+      + esc(KIND_NAMES[node.kind] || node.kind) + '</span>' + (who ? ' · ' + esc(who) : '') + '</span>'
+      + (extra ? '<span class="step-detail">' + esc(extra) + '</span>' : '')
+      + (back ? '<span class="back">' + esc(back) + '</span>' : '')
+      + (step ? '<span class="stt">' + esc(stepStatusText(step)) + '</span>' : '')
+      + (issue === 'error' || issue === 'warning' ? '<span class="step-issue">' + (issue === 'error' ? '오류' : '경고')
+        + (problem ? ' · ' + esc(problem) : '') + '</span>' : '') + '</button>';
+  }
+
+  function addStepHtml(label, afterId) {
+    return '<details><summary>' + label + '</summary><div class="step-kinds">'
+      + Object.entries(KIND_NAMES).map(([kind, name]) => '<button type="button" data-add-kind="' + kind
+        + '" data-after="' + esc(afterId ?? '') + '">' + name + '</button>').join('') + '</div></details>';
+  }
+
+  function lanesHtml(def, run, opts = {}) {
+    const nodes = new Map(orderedNodes(def).map((n) => [n.id, n]));
+    const rows = lanesOf(def).map(({ name, ids }, index) => {
+      const heading = opts.edit && opts.rename === index
+        ? '<div class="lane-rename"><input id="laneNameInput" aria-label="큰 단계 이름" aria-describedby="laneNameError" value="' + esc(name)
+          + '"><button type="button" id="laneNameApply">적용</button><button type="button" id="laneNameCancel">취소</button>'
+          + '<span class="err" id="laneNameError" role="alert"></span></div>'
+        : '<h3>' + (opts.edit ? '<button type="button" class="lane-name" data-lane-name="' + index + '">'
+          + esc(name || '이름 붙이기') + '</button>' : esc(name)) + '</h3>';
+      const steps = ids.map((id) => '<li>' + stepHtml(def, nodes.get(id), run && run.steps?.[id], {
+        run, edit: opts.edit, selected: opts.selected === id, issue: opts.issues?.[id],
+      }) + '</li>').join('');
+      return '<section class="lane">' + heading + '<ol>' + steps + (opts.edit ? '<li class="step-add" data-lane-end="' + index
+        + '">' + addStepHtml('+ 단계', ids.at(-1)) + '</li>' : '') + '</ol></section>';
+    });
+    return '<div class="flow' + (run ? ' run' : '') + '">' + rows.join('')
+      + (opts.edit ? '<div class="step-add">' + addStepHtml('+ 큰 단계', null) + '</div>' : '') + '</div>';
   }
 
   function conductorRows(run, nodeId) {
@@ -1087,6 +1247,7 @@
 
   const DEF_ERROR_TEXT = {
     duplicate_id: '노드 id가 겹칩니다',
+    duplicate_name: '같은 이름의 흐름이 있습니다',
     unknown_endpoint: '없는 노드에 연결된 선이 있습니다',
     no_start: '시작 노드가 없습니다',
     multiple_start: '시작 노드가 여러 개입니다',
@@ -1096,13 +1257,13 @@
     cycle: '다음 선이 고리를 만듭니다',
     branch: '다음 선은 하나만 나가야 합니다',
     merge: '다음 선은 하나만 들어와야 합니다',
-    reject_not_allowed: '반려 선은 리뷰와 사람 확인에만 둘 수 있습니다',
+    reject_not_allowed: '되돌릴 단계는 검토와 사람 확인에서만 고를 수 있습니다',
     bad_reject: '반려 대상이 올바르지 않습니다(앞 단계의 구현, 사람 확인은 대화·문서 작성도 가능)',
-    reject_mismatch: '반려 선과 반려 대상이 맞지 않습니다',
-    review_without_implement: '리뷰 앞에 구현 단계가 있어야 합니다',
+    reject_mismatch: '되돌릴 단계 설정이 맞지 않습니다',
+    review_without_implement: '검토 앞에 구현 단계가 있어야 합니다',
     plan_without_implement: '계획 뒤에 구현 단계가 있어야 합니다',
     combo_not_allowed: '허용된 모델·effort 조합이 아닙니다(경고)',
-    missing_field: '필수 값이 비었습니다(예: 리뷰의 반려 선)',
+    missing_field: '필수 값이 비었습니다(예: 검토의 되돌릴 단계)',
     bad_value: '값이 허용 범위를 벗어났습니다',
     skip_not_allowed: '사람 확인은 실패 시 건너뛸 수 없습니다',
   };
@@ -1126,62 +1287,114 @@
     return node;
   }
 
-  // Returns the new edge list and the edges it dropped, so the canvas can remove a replaced reject line.
-  function connectEdge(edges, from, to, kind) {
-    const list = edges || [];
-    if (from === to || (kind !== 'next' && kind !== 'reject')) return { edges: list, added: false, removed: [] };
-    if (list.some((e) => e.from === from && e.to === to && e.kind === kind)) return { edges: list, added: false, removed: [] };
-    const removed = kind === 'reject' ? list.filter((e) => e.from === from && e.kind === 'reject') : [];
-    const kept = list.filter((e) => !removed.includes(e));
-    return { edges: [...kept, { from, to, kind }], added: true, removed };
+  function orderedNodes(def) {
+    const nodes = def?.nodes || [];
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const path = mainPathOf(def);
+    const onPath = new Set(path);
+    return [...path.map((id) => byId.get(id)), ...nodes.filter((n) => !onPath.has(n.id))];
   }
 
-  function removeNodeEdges(edges, id) {
-    return (edges || []).filter((e) => e.from !== id && e.to !== id);
-  }
-
-  // Report keeps its next output: the validator accepts a report that is not last (report -> chat), so the editor must too.
-  function outputsFor(kind) {
-    if (kind === 'review' || kind === 'approve') return 2;
-    return 1;
-  }
-
-  // Drawflow places a node at its stored x/y plus this offset; node moves are read back through the same offset.
-  const DRAW_OFFSET = { x: 30, y: 40 };
-  const NODE_GAP_X = 240;
-
-  // Drawflow reports numbered nodes and output_1/output_2; the flow's lines use node ids and next/reject.
-  function edgeFromConnection(drawIds, conn) {
-    if (!drawIds || !conn) return null;
-    const from = drawIds.get('node-' + conn.output_id);
-    const to = drawIds.get('node-' + conn.input_id);
-    const kind = conn.output_class === 'output_1' ? 'next' : conn.output_class === 'output_2' ? 'reject' : null;
-    if (from === undefined || to === undefined || !kind || conn.input_class !== 'input_1') return null;
-    return { from, to, kind };
-  }
-
-  function connectionOf(drawIds, edge) {
-    let out;
-    let inp;
-    for (const [key, id] of drawIds || []) {
-      if (id === edge.from) out = key.slice('node-'.length);
-      if (id === edge.to) inp = key.slice('node-'.length);
+  function lanesOf(def) {
+    const lanes = [];
+    for (const node of orderedNodes(def)) {
+      const name = trimBlank(node.phase || '');
+      const last = lanes.at(-1);
+      if (last && last.name === name) last.ids.push(node.id);
+      else lanes.push({ name, ids: [node.id] });
     }
-    if (out === undefined || inp === undefined) return null;
-    return { output_id: out, input_id: inp, output_class: edge.kind === 'reject' ? 'output_2' : 'output_1', input_class: 'input_1' };
+    return lanes;
   }
 
-  // A line the definition already has keeps its port even on a kind that should not have one, so the line stays
-  // visible and removable; ports past `usable` are only for such lines and take no new connection.
-  function drawOutputs(node, edges) {
-    const outs = (edges || []).filter((e) => e.from === node.id);
-    const needed = outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0;
-    const usable = outputsFor(node.kind);
-    return { count: Math.max(usable, needed), usable };
+  function chainEdges(nodes, edges) {
+    const ids = new Set(nodes.map((n) => n.id));
+    const next = nodes.slice(1).map((n, i) => ({ from: nodes[i].id, to: n.id, kind: 'next' }));
+    return [...next, ...(edges || []).filter((e) => e.kind === 'reject' && ids.has(e.from) && ids.has(e.to))];
   }
 
-  function portAllowed(kind, edgeKind) {
-    return (edgeKind === 'reject' ? 2 : 1) <= outputsFor(kind);
+  function withPhase(node, phase) {
+    if (trimBlank(node.phase || '') === phase) return node;
+    const copy = { ...node };
+    if (phase) copy.phase = phase;
+    else delete copy.phase;
+    return copy;
+  }
+
+  function newPhaseName(nodes) {
+    const taken = new Set(nodes.map((n) => trimBlank(n.phase || '')));
+    let i = 1;
+    while (taken.has('큰 단계 ' + i)) i++;
+    return '큰 단계 ' + i;
+  }
+
+  function insertStep(edit, node, afterId) {
+    const nodes = orderedNodes(edit);
+    const after = afterId === null ? nodes.length - 1 : nodes.findIndex((n) => n.id === afterId);
+    if (afterId !== null && after < 0) return { nodes, edges: chainEdges(nodes, edit.edges) };
+    const phase = afterId === null ? newPhaseName(nodes) : trimBlank(nodes[after].phase || '');
+    nodes.splice(after + 1, 0, withPhase(node, phase));
+    const edges = chainEdges(nodes, edit.edges);
+    if (node.kind === 'review') {
+      const target = reworkTargets({ nodes, edges }, node).at(-1);
+      if (target) edges.push({ from: node.id, to: target.id, kind: 'reject' });
+    }
+    return { nodes, edges };
+  }
+
+  function moveStep(edit, id, target) {
+    const nodes = orderedNodes(edit);
+    const lanes = lanesOf(edit);
+    const lane = target.before !== undefined ? lanes.find((row) => row.ids.includes(target.before)) : lanes[target.endOf];
+    const from = nodes.findIndex((n) => n.id === id);
+    const anchor = target.before ?? lane?.ids.at(-1);
+    if (lane && from >= 0 && id !== anchor) {
+      const [node] = nodes.splice(from, 1);
+      const at = nodes.findIndex((n) => n.id === anchor);
+      nodes.splice(at + (target.before === undefined ? 1 : 0), 0, withPhase(node, lane.name));
+    }
+    return { nodes, edges: chainEdges(nodes, edit.edges) };
+  }
+
+  function shiftStep(edit, id, dir) {
+    const nodes = orderedNodes(edit);
+    const at = nodes.findIndex((n) => n.id === id);
+    const other = nodes[at + dir];
+    if (at >= 0 && other) {
+      const phase = trimBlank(other.phase || '');
+      if (trimBlank(nodes[at].phase || '') === phase) [nodes[at], nodes[at + dir]] = [other, nodes[at]];
+      else nodes[at] = withPhase(nodes[at], phase);
+    }
+    return { nodes, edges: chainEdges(nodes, edit.edges) };
+  }
+
+  function removeStep(edit, id) {
+    const ordered = orderedNodes(edit);
+    const nodes = ordered.length > 1 ? ordered.filter((n) => n.id !== id) : ordered;
+    return { nodes, edges: chainEdges(nodes, edit.edges) };
+  }
+
+  function splitLane(edit, id) {
+    const nodes = orderedNodes(edit);
+    const lane = lanesOf(edit).find((row) => row.ids.includes(id));
+    const tail = new Set(lane ? lane.ids.slice(lane.ids.indexOf(id)) : []);
+    const name = newPhaseName(nodes);
+    const result = nodes.map((n) => tail.has(n.id) ? withPhase(n, name) : n);
+    return { nodes: result, edges: chainEdges(result, edit.edges) };
+  }
+
+  function renameLane(edit, laneIndex, value) {
+    const lanes = lanesOf(edit);
+    const lane = lanes[laneIndex];
+    const name = trimBlank(value);
+    if (lanes[laneIndex - 1]?.name === name || lanes[laneIndex + 1]?.name === name) {
+      return { error: '바로 옆 큰 단계와 이름이 같습니다' };
+    }
+    const ids = new Set(lane?.ids);
+    return { nodes: orderedNodes(edit).map((n) => {
+      if (!ids.has(n.id)) return n;
+      const { phase, ...node } = n;
+      return name ? { ...node, phase: name } : node;
+    }) };
   }
 
   // The hub fills reworkTo from the reject line on save, so while editing the line is what the panel must show.
@@ -1198,32 +1411,54 @@
     return copy;
   }
 
-  function canvasSpot(nodes) {
-    const list = (nodes || []).filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y));
-    if (!list.length) return { x: 0, y: 0 };
-    const right = list.reduce((a, b) => (b.x > a.x ? b : a));
-    return { x: right.x + NODE_GAP_X, y: right.y };
+  function reworkTargets(def, node) {
+    const nodes = orderedNodes(def);
+    const at = nodes.findIndex((n) => n.id === node.id);
+    if (at < 0 || (node.kind !== 'review' && node.kind !== 'approve')) return [];
+    return nodes.slice(0, at).filter((n) => n.kind === 'implement'
+      || (node.kind === 'approve' && (n.kind === 'chat' || n.kind === 'write')))
+      .map(({ id, label }) => ({ id, label }));
   }
 
-  function isCanvasClick(down, up) {
-    return !!down && Math.hypot(up.x - down.x, up.y - down.y) <= 4;
+  function setRework(edges, nodeId, targetId) {
+    const isRework = (edge) => edge.kind === 'reject' && edge.from === nodeId;
+    const at = edges.findIndex(isRework);
+    const next = edges.filter((edge) => !isRework(edge));
+    if (targetId !== null) next.splice(at < 0 ? next.length : at, 0, { from: nodeId, to: targetId, kind: 'reject' });
+    return next;
   }
 
-  // What the Delete key does on the edit canvas. A held key repeats, and after the first delete the selection falls
-  // to the next node, so repeats do nothing; one press removes one thing.
-  function deleteKeyAction(e, editing, lineSelected) {
-    const isDelete = !!e && (e.key === 'Delete' || (e.key === 'Backspace' && e.metaKey));
-    if (!editing || !isDelete) return 'drawflow';
-    if (e.repeat) return 'ignore';
-    return lineSelected ? 'line' : 'node';
+  // The hub picks the closest one of these when an approval names no step to go back to.
+  function hasWorkBefore(def, node) {
+    return reworkTargets(def, node).some(({ id }) => ['write', 'implement'].includes(nodeOf(def, id).kind));
   }
 
-  // Read from the node element's style: Drawflow's own pos_x/pos_y apply each drag step twice.
-  function nodePosition(left, top) {
-    const x = Number.parseFloat(left);
-    const y = Number.parseFloat(top);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-    return { x: Math.round(x - DRAW_OFFSET.x), y: Math.round(y - DRAW_OFFSET.y) };
+  function reworkProblem(def, node) {
+    if (node.kind !== 'review' && node.kind !== 'approve') return '';
+    const current = withLineRework(node, def.edges);
+    const id = current.review?.reworkTo || current.approve?.reworkTo;
+    if (!id) return node.kind === 'review' || !hasWorkBefore(def, node) ? '되돌릴 단계를 고르세요' : '';
+    const nodes = orderedNodes(def);
+    if (nodes.findIndex((n) => n.id === id) > nodes.findIndex((n) => n.id === node.id)) {
+      return '되돌릴 단계가 이 단계보다 뒤에 있습니다';
+    }
+    return reworkTargets(def, node).some((n) => n.id === id) ? ''
+      : node.kind === 'review' ? '되돌릴 단계를 고르세요' : '';
+  }
+
+  function withDirection(name) {
+    const syllable = name.charCodeAt(name.length - 1) - 0xac00;
+    const final = syllable >= 0 && syllable < 11172 ? syllable % 28 : -1;
+    // 0 is no final consonant and 8 is ㄹ.
+    return name + (final === 0 || final === 8 ? '로' : '으로');
+  }
+
+  function reworkNote(def, node) {
+    if (node.kind !== 'review' && node.kind !== 'approve') return '';
+    const current = withLineRework(node, def.edges);
+    const target = nodeOf(def, current.review?.reworkTo || current.approve?.reworkTo);
+    if (!target) return '';
+    return withDirection(target.label) + (node.kind === 'review' ? ', 최대 ' + (node.review?.maxRework ?? 2) + '회' : '');
   }
 
   // Key order is not stable after form edits, so compare with sorted keys.
@@ -1248,11 +1483,16 @@
   }
 
   function editSnapshot(edit) {
-    return stableJson({ name: edit.name, nodes: (edit.nodes || []).map(snapshotNode), edges: edit.edges, conductor: edit.conductor });
+    const nodes = (edit.nodes || []).map((node) => {
+      const { phase, ...rest } = snapshotNode(node);
+      const name = trimBlank(phase || '');
+      return name ? { ...rest, phase: name } : rest;
+    });
+    return stableJson({ name: edit.name, nodes, edges: edit.edges, conductor: edit.conductor });
   }
 
   function isDirty(edit) {
-    return !!edit && editSnapshot(edit) !== edit.base;
+    return !!edit && (edit.origin === 'new' || editSnapshot(edit) !== edit.base);
   }
 
   // Node ids such as "__proto__" are valid, so the map has no prototype.
@@ -1280,8 +1520,10 @@
       const node = id === null ? null : (nodes || []).find((n) => n.id === id) || null;
       const code = typeof issue.code === 'string' ? issue.code : '';
       // aiOffReason in src/flow/policy.ts words this one; the general text would hide which switch to turn on.
+      const combo = code === 'combo_not_allowed' && issue.combo?.reason;
       const aiOff = code === 'combo_not_allowed' && /(?:Codex\(GPT\)|Gemini)가 꺼져 있음/.test(issue.message);
-      const text = (!aiOff && Object.prototype.hasOwnProperty.call(DEF_ERROR_TEXT, code) && DEF_ERROR_TEXT[code]) || issue.message || code || '알 수 없는 문제';
+      const text = combo || (aiOff && issue.message) || (Object.hasOwn(DEF_ERROR_TEXT, code) && DEF_ERROR_TEXT[code])
+        || issue.message || code || '알 수 없는 문제';
       rows.push({
         level, code, nodeId: node ? node.id : null,
         where: id === null ? '흐름 전체' : node ? node.label || node.id : id + ' (지운 노드)',
@@ -1310,22 +1552,7 @@
     return [...edit.nodes, ...[...ids].map((id) => ({ id }))];
   }
 
-  // Warnings of a save that went back to view mode hold only while that flow's file is unchanged and no run is shown.
-  function viewWarnings(saved, view) {
-    if (!saved || view.editing || view.runSelected) return null;
-    if (view.flowId !== saved.flowId || view.defsHash !== saved.hash) return null;
-    return saved.warnings;
-  }
-
-  function warningNotice(warnings, nodes, max) {
-    const rows = issueRows([], warnings, nodes);
-    if (!rows.length) return '';
-    const shown = rows.slice(0, max || 2).map((r) => r.where + ': ' + r.text);
-    const rest = rows.length - shown.length;
-    return ' — 경고 ' + rows.length + '건(실행 전에 확인하세요): ' + shown.join(' / ') + (rest > 0 ? ' 외 ' + rest + '건' : '');
-  }
-
-  // A deep copy in the stored shape, so canvas and form edits never reach the loaded definitions list.
+  // Convert the legacy role fields before taking the edit's baseline.
   function toEditShape(def) {
     const copy = JSON.parse(JSON.stringify(def || {}));
     copy.nodes = (copy.nodes || []).map((node) => {
@@ -1341,20 +1568,32 @@
     return copy;
   }
 
+  function warningNotice(warnings, nodes, max) {
+    const rows = issueRows([], warnings, nodes);
+    if (!rows.length) return '';
+    const shown = rows.slice(0, max || 2).map((r) => r.where + ': ' + r.text);
+    const rest = rows.length - shown.length;
+    return ' — 경고 ' + rows.length + '건(실행 전에 확인하세요): ' + shown.join(' / ') + (rest > 0 ? ' 외 ' + rest + '건' : '');
+  }
+
   function startEdit(source, opts) {
     const copy = toEditShape(source);
+    const nodes = orderedNodes(copy);
     const edit = {
-      sourceId: copy.id, id: opts.id || null, name: String(opts.name ?? ''), nodes: copy.nodes, edges: copy.edges,
+      origin: opts.origin || (opts.id ? 'own' : 'new'), sourceId: copy.id, id: opts.id || null,
+      name: String(opts.name ?? ''), nodes, edges: chainEdges(nodes, copy.edges),
       ...(copy.conductor !== undefined && { conductor: copy.conductor }),
       hash: opts.hash, base: '', errors: [], warnings: {},
     };
     edit.base = editSnapshot(edit);
+    edit.baseName = edit.name;
     return edit;
   }
 
   function editSaveBody(edit) {
     const { name, nodes, edges, conductor, hash: baseHash } = edit;
-    return JSON.parse(JSON.stringify({ name, nodes, edges, conductor, baseHash }));
+    const positioned = nodes.map((node, i) => ({ ...node, x: i * 240, y: 0 }));
+    return JSON.parse(JSON.stringify({ name, nodes: positioned, edges, conductor, baseHash }));
   }
 
   function applyConductor(edit, list, autoProceed) {
@@ -1366,66 +1605,69 @@
     return edit && edit.nodes.some((n) => n.id === selectedNode) ? selectedNode : null;
   }
 
-  function rawDefOf(defs, id) {
-    return ((defs && defs.defs) || []).find((d) => d && d.id === id) || null;
+  function sourceFor(defs, edit) {
+    if (edit.origin === 'new') return null;
+    const preset = edit.origin === 'preset';
+    return (preset ? defs?.presets : defs?.defs)?.find((d) => d.id === (preset ? edit.sourceId : edit.id)) || null;
   }
 
-  // Both sides are meta entries built by the hub the same way, so any change to the stored flow shows up here.
-  // The shown flow is built from the normalised definition, so two different stored files can look equal there
-  // (a model written out as the policy default, say); the stored entry the screen loaded must still be the one on disk.
-  function sameStoredDef(shownDefs, freshDefs, id) {
-    const shown = rawDefOf(shownDefs, id);
-    const fresh = rawDefOf(freshDefs, id);
-    return !!shown && !!fresh && JSON.stringify(shown) === JSON.stringify(fresh);
+  function flowListRows(defs, edit) {
+    const selected = edit && sourceFor(defs, edit);
+    const row = (def, preset, active) => ({
+      id: def.id, name: active ? edit.name : def.name, preset,
+      steps: (active ? edit.nodes : def.nodes).length, selected: active, dirty: active && isDirty(edit),
+    });
+    const own = (defs?.defs || []).map((def) => row(def, false, selected === def));
+    const presets = (defs?.presets || []).map((def) => row(def, true, selected === def));
+    if (edit && !selected) own.unshift(row({ id: edit.id || (edit.origin === 'preset' ? edit.sourceId : null) }, edit.origin === 'preset', true));
+    return [...own, ...presets];
   }
 
-  function sameShownFlow(shown, fresh) {
-    if (!shown || !fresh) return false;
-    return JSON.stringify({ name: shown.name, def: shown.def }) === JSON.stringify({ name: fresh.name, def: fresh.def });
+  function nameKey(name) {
+    return trimBlank(name).toLowerCase();
   }
 
-  // A delete must send the hash of the file the shown meta was built from. Meta carries no hash, so it is read
-  // between two definition reads; equal hashes mean the file did not change in between and the pair belongs together.
-  function pairMetaWithHash(before, meta, after) {
-    if (!before || !meta || !after || before.hash !== after.hash) return null;
-    return { meta, hash: after.hash };
+  function availableFlowName(base, names) {
+    const keys = new Set(names.map(nameKey));
+    let name = base;
+    for (let i = 2; keys.has(nameKey(name)); i++) name = base + ' ' + i;
+    return name;
   }
 
-  function editSourceOf(defs, flow) {
-    if (!flow) return null;
-    if (flow.preset) return ((defs && defs.presets) || []).find((p) => p.id === flow.id) || null;
-    return rawDefOf(defs, flow.id);
+  function newFlowSource(names, combos) {
+    const nodes = ['chat', 'implement', 'report'].map((kind, i) => newNode(kind, [], combos, i * 240));
+    const ai = Object.keys(combos || {}).find(isAiName);
+    if (ai && !Object.values(combos).some((list) => list?.length)) {
+      for (const node of nodes) if (node.roles) node.roles = [{ ai }];
+    }
+    return { name: availableFlowName('새 흐름', names), nodes, edges: chainEdges(nodes, []) };
   }
 
-  // Which of edit/copy/delete the toolbar shows; a selected run or an open edit hides all three.
-  function flowTools(flow, defs, runSelected, editing) {
-    if (!flow || !defs || runSelected || editing) return { edit: false, copy: false, remove: false };
-    const own = !flow.preset && !!rawDefOf(defs, flow.id);
-    return { edit: own, copy: !!editSourceOf(defs, flow), remove: own };
+  function nameProblem(name, edit, defs) {
+    const key = nameKey(name);
+    if (!key) return '이름을 적으세요';
+    const own = edit?.origin === 'own';
+    if (own && nameKey(sourceFor(defs, edit)?.name ?? edit.baseName ?? '') === key) return '';
+    const used = [...(defs?.defs || []), ...(defs?.presets || [])]
+      .some((def) => (!own || def.id !== edit.id) && nameKey(def.name) === key);
+    return used ? '같은 이름의 흐름이 있습니다' : '';
   }
 
-  // While editing, the key is fixed per edit session, so run events and meta reloads never redraw the canvas.
-  function shouldRedraw(editActive, srcKey, graphKey) {
-    if (!srcKey) return false;
-    if (editActive && !String(srcKey).startsWith('edit:')) return false;
-    return srcKey !== graphKey;
+  function reopenPlan(edit, defs) {
+    if (edit.origin === 'new' || isDirty(edit) || edit.hash === defs.hash) return 'keep';
+    if (sourceFor(defs, edit)) return 'reopen';
+    return edit.origin === 'preset' ? 'keep' : 'gone';
   }
 
   function needsLeaveConfirm(edit) {
     return isDirty(edit);
   }
 
-  // A reloaded meta changes the flow the side panel describes only when it shows a flow, not a run; a run's panel
-  // keeps its own definition and may hold a half-typed answer that a redraw would wipe.
-  function sideFollowsMeta(editActive, runShown) {
-    return !editActive && !runShown;
-  }
-
   // While a save or reload is out, leaving is refused: the hub may still apply the save, and its answer must land.
-  function leaveCheck(edit, busy) {
+  function leaveCheck(edit, busy, laneDirty = false) {
     if (!edit) return 'free';
     if (busy) return 'busy';
-    return needsLeaveConfirm(edit) ? 'confirm' : 'free';
+    return needsLeaveConfirm(edit) || laneDirty ? 'confirm' : 'free';
   }
 
   function flowOffChange(wasOff, features) {
@@ -1441,13 +1683,6 @@
       hints.push('구현 단계가 있는 흐름을 실행하려면 설정 화면의 Allow implementation (full access)을 켜세요.');
     }
     return hints;
-  }
-
-  // Edit/copy read the definitions first; by the time the answer arrives the user may have moved on.
-  // `seq` changes when the Flow tab is closed, so a read started before that never opens an edit in the hidden tab.
-  function canOpenEdit(request, now) {
-    return !!request && !!now && !now.editing && !now.runSelected && typeof request.flowId === 'string'
-      && now.flowId === request.flowId && now.seq === request.seq;
   }
 
   function isAiName(value) {
@@ -1799,7 +2034,7 @@
       + '<fieldset>' + (tiers ? '<legend>등급별 구현 담당</legend>' + tiers.order.map((tier) =>
         '<span>' + esc(tier) + '</span>' + chips(Object.hasOwn(tiers.roles || {}, tier) ? tiers.roles[tier] : [], 'implement.tiers.roles.' + tier, true)).join('') : '')
       + '<span>' + (tiers ? '기본 담당 (목록 없는 등급)' : '기본 담당') + '</span>' + chips(rolesOfNode(node), 'roles', true)
-      + '<div class="why">칩은 끌어서 순서 바꿈. 고를 수 있는 모델은 허브 설정의 허용 조합 전체. Gemini 칩은 "구현 전체 권한"이 켜져 있을 때만 쓸 수 있음</div></fieldset>';
+      + '<div class="why">칩은 끌어서 순서 바꿈. 이 PC에서 쓸 수 있는 모델을 모두 고를 수 있음. Gemini 칩은 "구현 전체 권한"이 켜져 있을 때만 쓸 수 있음</div></fieldset>';
   }
 
   function fixRoundsHtml(review, chips) {
@@ -2180,13 +2415,21 @@
   }
 
   // Same as isBlank in src/flow/text.ts: the engine counts U+200B and U+2060 as blank, so a closing fence followed by them still closes.
-  function mdBlank(s) {
+  function isBlank(s) {
     return !/[^\s\u200B\u2060]/u.test(s);
+  }
+
+  function trimBlank(s) {
+    let start = 0;
+    let end = s.length;
+    while (start < end && isBlank(s[start])) start++;
+    while (end > start && isBlank(s[end - 1])) end--;
+    return s.slice(start, end);
   }
 
   function mdClosesFence(opener, line) {
     const close = mdFence(line.trim());
-    return !!close && close.marker.startsWith(opener.marker) && mdBlank(close.info);
+    return !!close && close.marker.startsWith(opener.marker) && isBlank(close.info);
   }
 
   function mdIndent(line) {
@@ -2208,14 +2451,14 @@
   // Same wrapper rule as parsePlanTasks in src/flow/tasks.ts: the engine parses a plan without its outer fence but stores the text as is.
   function unwrapPlanFence(text) {
     const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
-    const first = lines.findIndex((l) => !mdBlank(l));
+    const first = lines.findIndex((l) => !isBlank(l));
     if (first === -1) return String(text ?? '');
     let last = lines.length - 1;
-    while (last > first && mdBlank(lines[last])) last--;
+    while (last > first && isBlank(lines[last])) last--;
     const opening = mdFence(lines[first].trim());
     const closing = mdFence(lines[last].trim());
     if (first < last && opening && opening.marker[0] === '`' && closing && ['', 'markdown', 'md'].includes(opening.info.toLowerCase())
-      && closing.marker.startsWith(opening.marker) && mdBlank(closing.info)) {
+      && closing.marker.startsWith(opening.marker) && isBlank(closing.info)) {
       return lines.slice(first + 1, last).join('\n');
     }
     return String(text ?? '');
@@ -2416,15 +2659,16 @@
   const CONFIG_EXAMPLE = '"flow": { "enabled": true, "combos": [{ "ai": "codex", "model": "…", "effort": "high" }], "repos": [{ "id": "alarm", "path": "C:/workspace/claude-alarm" }], "docDirs": [{ "id": "vault-alarm", "path": "…" }], "allowFullAccessImplement": true }';
   const state = {
     meta: null, metaError: '', startError: '', rejectComment: '', rejectTo: null, runs: {}, limits: null, selectedNode: null, chatPending: null,
-    flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), graphKey: '', connected: false,
-    defs: null, defsError: '', defNotice: null, savedIssues: null, edit: null, editSeq: 0, editBusy: false, editMsg: null, wantFlow: null,
+    flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), connected: false,
+    defs: null, defsError: '', defNotice: null, edit: null, editNode: null, editBusy: false, editMsg: null,
+    view: localStorage.getItem('claude-alarm-flow-view') === 'runs' ? 'runs' : 'edit',
     implementTab: null, rulingPicks: new Map(), flowOff: false, readFlash: null,
   };
   let socket = null;
-  let editor = null;
-  let drawIds = new Map();
-  // True while the page itself draws or removes lines, so Drawflow's events for those are not taken as user edits.
-  let canvasQuiet = false;
+  const rowMarkup = new WeakMap();
+  let stepDrag = null;
+  let laneRename = null;
+  let flowRename = null;
 
   function initTheme() {
     document.documentElement.setAttribute('data-theme', localStorage.getItem('claude-alarm-theme') || 'dark');
@@ -2485,6 +2729,7 @@
     if (!change) return;
     state.flowOff = change === 'off';
     flowEpoch++;
+    modelRefreshError = '';
     state.metaError = '';
     state.defsError = '';
     state.decisionBusy = null;
@@ -2497,9 +2742,18 @@
   }
 
   let metaSeq = 0;
-  async function loadMeta() {
+  let latestRead;
+  let modelsRevision = 0;
+  let refreshingModels = null;
+  let modelRefreshError = '';
+
+  function loadMeta() {
     const seq = ++metaSeq;
-    const epoch = flowEpoch;
+    latestRead = readMeta(seq, flowEpoch, modelsRevision);
+    return latestRead;
+  }
+
+  async function readMeta(seq, epoch, revision) {
     let meta = null;
     let error = '';
     try {
@@ -2507,31 +2761,67 @@
     } catch (err) {
       error = err.message;
     }
-    if (seq !== metaSeq || staleRead(epoch, !meta)) return;
-    if (meta) state.meta = meta;
+    if (seq !== metaSeq || staleRead(epoch, !meta)) return null;
+    if (meta) {
+      // A meta request already in flight may contain the list from before a manual refresh.
+      if (revision !== modelsRevision) meta.models = state.meta.models;
+      state.meta = meta;
+      setKnownModels(meta.models);
+      renderEditPolicy();
+    }
     state.metaError = error;
     renderStart();
-    renderGraph();
-    if (sideFollowsMeta(!!state.edit, !!currentRun())) renderSide();
-    loadDefs();
-  }
-
-  // Returns this call's own answer (null on failure) so callers never mistake the cached list for a fresh read.
-  let defsSeq = 0;
-  async function loadDefs() {
-    const seq = ++defsSeq;
-    const epoch = flowEpoch;
-    let defs = null;
+    if (state.view === 'runs' && !currentRun()) { renderGraph(); renderSide(); }
+    let defs;
     try {
       defs = await api('GET', '/api/flows/definitions');
-      if (staleRead(epoch, false)) return null;
-      if (seq === defsSeq) { state.defs = defs; state.defsError = ''; }
     } catch (err) {
-      if (staleRead(epoch, true)) return null;
-      if (seq === defsSeq) state.defsError = err.message;
+      if (seq === metaSeq && !staleRead(epoch, true)) {
+        state.defsError = err.message;
+        renderStart();
+      }
+      return null;
     }
+    if (seq !== metaSeq || staleRead(epoch, false)) return null;
+    const first = !state.defs;
+    state.defs = defs;
+    state.defsError = '';
+    if (first && !state.edit) {
+      const source = defs.defs[0] || defs.presets[0];
+      if (source) openEdit(editFrom(source, !defs.defs.length));
+    }
+    syncEdit();
+    renderEditPolicy();
     renderStart();
     return defs;
+  }
+
+  async function readLatestDefs() {
+    let read = loadMeta();
+    for (;;) {
+      const defs = await read;
+      if (read === latestRead) return defs;
+      read = latestRead;
+    }
+  }
+
+  async function refreshModels() {
+    const epoch = flowEpoch;
+    refreshingModels = epoch;
+    modelRefreshError = '';
+    try {
+      const { models } = await api('POST', '/api/flows/models/refresh', {});
+      if (staleRead(epoch, false)) return;
+      state.meta.models = models;
+      modelsRevision++;
+      setKnownModels(models);
+      renderGraph(true);
+    } catch (err) {
+      if (staleRead(epoch, true)) return;
+      modelRefreshError = err.message;
+    } finally {
+      if (refreshingModels === epoch) refreshingModels = null;
+    }
   }
 
   async function loadRuns() {
@@ -2572,7 +2862,6 @@
   }
 
   function selectRun(runId) {
-    if (!leaveEdit()) return;
     beginSelection(runId);
     state.selectedNode = null;
     state.preview = null;
@@ -2691,7 +2980,7 @@
   // --- actions ---
   async function startRun() {
     const flow = metaFlow();
-    if (state.flowOff || runBlockedReasons(flow).length > 0) return;
+    if (state.flowOff || runBlockedReasons(flow).length > 0 || hasChangedFlow(flow)) return;
     const body = {
       defId: flow.id, instruction: $('#instruction').value, repoId: $('#repoSelect').value, docDirId: $('#docSelect').value,
     };
@@ -2776,217 +3065,267 @@
   }
 
   // --- definition editing ---
-  function leaveEdit() {
-    const check = leaveCheck(state.edit, state.editBusy);
+  function confirmLeavingEdit(question = '저장하지 않은 흐름 편집이 있습니다. 버리고 나갈까요?') {
+    const check = leaveCheck(state.edit, state.editBusy, laneRenameDirty());
     if (check === 'busy') {
       alert('흐름 정의를 저장하거나 다시 읽는 중입니다. 끝난 뒤 다시 시도하세요.');
       return false;
     }
-    if (check === 'confirm' && !confirm('저장하지 않은 흐름 편집이 있습니다. 버리고 나갈까요?')) return false;
-    if (state.edit) closeEdit();
-    return true;
+    return check !== 'confirm' || confirm(question);
   }
 
-  function openEdit(edit) {
+  function editFrom(source, preset) {
+    return startEdit(source, {
+      origin: preset ? 'preset' : 'own', id: preset ? null : source.id, name: source.name, hash: state.defs.hash,
+    });
+  }
+
+  function openEdit(edit, selected = null) {
+    stepDrag = null;
+    laneRename = null;
+    flowRename = null;
     state.edit = edit;
-    state.editSeq++;
     state.editMsg = null;
-    state.editBusy = false;
-    state.defNotice = null;
-    state.selectedNode = null;
-    state.preview = null;
-    renderAll();
-    renderSide(true);
+    state.editNode = editSelection(edit, selected) || edit?.nodes[0]?.id || null;
+    renderStart();
+    renderConductor();
+    renderEditSide();
   }
 
-  function closeEdit() {
-    state.edit = null;
-    state.editMsg = null;
-    state.editBusy = false;
-    state.selectedNode = null;
-    state.graphKey = '';
-    state.graphFocus = '';
-  }
-
-  let editRequestSeq = 0;
-  function editNow() {
-    return { flowId: $('#flowSelect').value, seq: editRequestSeq, editing: !!state.edit, runSelected: !!selectedRunId() };
-  }
-
-  async function editFlow(focus) {
-    const flow = metaFlow();
-    if (!flow || flow.preset) return;
-    const request = { flowId: flow.id, seq: editRequestSeq };
-    const defs = await loadDefs();
-    if (!canOpenEdit(request, editNow())) return;
-    if (!defs) return;
-    const raw = rawDefOf(defs, flow.id);
-    if (!raw) { state.defNotice = { text: '이 흐름의 정의를 파일에서 찾지 못함 — 다시 읽어 보세요', ok: false }; renderStart(); return; }
-    const edit = startEdit(raw, { id: raw.id, name: raw.name, hash: defs.hash });
-    const warnings = viewWarnings(state.savedIssues, { flowId: raw.id, defsHash: defs.hash, editing: false, runSelected: false });
-    if (warnings) edit.warnings = warnings;
-    openEdit(edit);
-    if (typeof focus === 'string' && editSelection(edit, focus)) {
-      selectIssueNode(focus);
-      fitGraph();
+  function syncEdit() {
+    const { edit, defs } = state;
+    if (!edit || !defs || state.editBusy || stepDrag || laneRename !== null || flowRename !== null || actionPress?.area === 'flowList') return;
+    const active = document.activeElement;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(active?.tagName) && $('#editSide').contains(active)) return;
+    const plan = reopenPlan(edit, defs);
+    if (plan === 'keep') return;
+    if (plan === 'gone') {
+      state.defNotice = { text: '흐름 "' + edit.name + '"이 파일에서 사라졌습니다', ok: false };
+      openEdit(null);
+    } else if (edit.origin === 'preset') {
+      edit.hash = defs.hash;
+    } else {
+      const source = sourceFor(defs, edit);
+      const next = editFrom(source, false);
+      if (edit.deleteTarget) next.deleteTarget = { name: source.name, hash: defs.hash };
+      openEdit(next, state.editNode);
     }
   }
 
-  async function copyFlow() {
-    const flow = metaFlow();
-    if (!flow) return;
-    const request = { flowId: flow.id, seq: editRequestSeq };
-    const defs = await loadDefs();
-    if (!canOpenEdit(request, editNow())) return;
-    if (!defs) return;
-    const source = editSourceOf(defs, flow);
-    if (!source) { state.defNotice = { text: '복제할 정의를 찾지 못함 — 다시 읽어 보세요', ok: false }; renderStart(); return; }
-    const name = prompt('새 흐름 이름', source.name + ' 복사본');
-    if (name === null || !canOpenEdit(request, editNow())) return;
-    openEdit(startEdit(source, { id: null, name, hash: defs.hash }));
+  function selectFlow(id, preset) {
+    const edit = state.edit;
+    if (edit && sourceFor(state.defs, edit)?.id === id && (edit.origin === 'preset') === preset) return;
+    const source = (preset ? state.defs?.presets : state.defs?.defs)?.find((def) => def.id === id);
+    if (!source || !confirmLeavingEdit()) return;
+    state.defNotice = null;
+    openEdit(editFrom(source, preset));
+  }
+
+  function flowNames() {
+    return [...(state.defs?.defs || []), ...(state.defs?.presets || [])].map((def) => def.name);
+  }
+
+  function newFlow() {
+    if (state.flowOff || !state.defs || !confirmLeavingEdit()) return;
+    const disabled = state.meta?.disabledAis || [];
+    const combos = Object.fromEntries(Object.keys(AI_NAMES).filter((ai) => !disabled.includes(ai))
+      .map((ai) => [ai, state.meta?.combos?.[ai] || []]));
+    const source = newFlowSource(flowNames(), combos);
+    state.defNotice = null;
+    openEdit(startEdit(source, { origin: 'new', name: source.name, hash: state.defs.hash }));
+  }
+
+  function copyFlow() {
+    const edit = state.edit;
+    if (!edit || edit.origin === 'new' || state.flowOff
+      || !confirmLeavingEdit('저장하지 않은 변경은 사본으로 옮기고, 원래 흐름은 저장된 내용 그대로 둡니다. 복제할까요?')
+      || !applyOpenLaneRename()) return;
+    const name = availableFlowName(edit.name + ' 사본', flowNames());
+    state.defNotice = null;
+    openEdit(startEdit(edit, { origin: 'new', name, hash: state.defs.hash }));
+  }
+
+  function warnChangedDelete(edit, source, hash) {
+    edit.deleteTarget = { name: source.name, hash };
+    state.defNotice = { text: '다른 곳에서 바뀌었습니다. 확인 뒤 다시 지우세요', ok: false };
   }
 
   async function deleteFlow() {
-    const flow = metaFlow();
-    if (!flow || flow.preset || !state.defs) return;
-    let pair;
-    let after;
-    try {
-      const before = await api('GET', '/api/flows/definitions');
-      const meta = await api('GET', '/api/flows/meta');
-      after = await api('GET', '/api/flows/definitions');
-      pair = pairMetaWithHash(before, meta, after);
-    } catch (err) {
-      state.defNotice = { text: '지우지 못함: 정의를 다시 읽지 못했습니다(' + err.message + ')', ok: false };
+    if (state.edit?.deleteTarget && !hasUnsavedEdit()) {
+      flowRename = null;
+      laneRename = null;
+      syncEdit();
+      renderEditBar();
+    }
+    const edit = state.edit;
+    if (!edit || edit.origin !== 'own' || state.editBusy || state.flowOff) return;
+    if (!edit.deleteTarget && !hasUnsavedEdit() && edit.hash !== state.defs.hash) {
+      const source = sourceFor(state.defs, edit);
+      if (source) {
+        warnChangedDelete(edit, source, state.defs.hash);
+        syncEdit();
+        renderStart();
+        return;
+      }
+    }
+    // A focused field can defer reopening a clean edit. Wait until it shows the content named in the retry.
+    if (edit.deleteTarget && !hasUnsavedEdit() && edit.hash !== state.defs.hash) {
+      state.defNotice = { text: '고치던 칸에 커서가 있어 바뀐 내용을 아직 보여 주지 못했습니다. 칸 밖을 누른 뒤 다시 지우세요', ok: false };
       renderStart();
       return;
     }
-    if (!pair) {
-      state.defNotice = { text: '지우지 못함: 정의를 읽는 사이 파일이 바뀌었습니다 — 화면을 새로 읽었습니다. 확인 뒤 다시 지우세요', ok: false };
-      await loadMeta();
-      return;
-    }
-    const fresh = pair.meta.flows.find((f) => f.id === flow.id);
-    if (!sameShownFlow(flow, fresh) || !sameStoredDef(state.defs, after, flow.id)) {
-      state.defNotice = { text: '지우지 않음: 흐름 "' + flow.name + '"이 다른 곳에서 바뀌었거나 사라졌습니다 — 화면을 새로 읽었습니다. 확인 뒤 다시 지우세요', ok: false };
-      await loadMeta();
-      return;
-    }
-    if (!confirm('흐름 "' + fresh.name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.')) return;
+    const { name, hash } = edit.deleteTarget || { name: edit.baseName, hash: edit.hash };
+    const extra = edit.deleteTarget ? ' 다른 곳에서 바뀐 내용까지 지웁니다.' : '';
+    if (!confirm('흐름 "' + name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.' + extra)) return;
+    state.editBusy = true;
+    renderEditBar();
     try {
-      await api('POST', '/api/flows/definitions/' + encodeURIComponent(flow.id) + '/delete', { baseHash: pair.hash });
-      state.defNotice = { text: '흐름 "' + flow.name + '"을 지웠습니다', ok: true };
-      if (state.savedIssues && state.savedIssues.flowId === flow.id) state.savedIssues = null;
-      state.selectedNode = null;
+      const deleted = await api('POST', '/api/flows/definitions/' + encodeURIComponent(edit.id) + '/delete', { baseHash: hash });
+      ++metaSeq;
+      state.defs = {
+        ...state.defs, hash: state.defs.hash === hash ? deleted.hash : state.defs.hash,
+        defs: state.defs.defs.filter((def) => def.id !== edit.id),
+      };
+      state.defNotice = { text: '흐름 "' + name + '"을 지웠습니다', ok: true };
+      openEdit(null);
     } catch (err) {
-      state.defNotice = { text: '지우지 못함: ' + err.message + (err.status === 409 ? ' — 정의를 다시 읽었습니다. 확인 뒤 다시 시도하세요' : ''), ok: false };
+      if (err.status === 409 || err.status === 404) {
+        const defs = await readLatestDefs();
+        const fresh = defs && sourceFor(defs, edit);
+        if (fresh && defs.hash !== hash) {
+          warnChangedDelete(edit, fresh, defs.hash);
+        } else if (fresh) {
+          state.defNotice = { text: '지우지 못함: ' + err.message, ok: false };
+        } else if (defs) {
+          state.defNotice = { text: '흐름 "' + name + '"은 이미 지워졌습니다', ok: true };
+          openEdit(null);
+        } else {
+          state.defNotice = { text: '지우지 못함: 흐름 정의를 확인할 수 없습니다', ok: false };
+        }
+        return;
+      }
+      state.defNotice = { text: '지우지 못함: ' + err.message, ok: false };
+    } finally {
+      state.editBusy = false;
+      syncEdit();
+      renderStart();
     }
     await loadMeta();
   }
 
   async function saveEdit() {
     const edit = state.edit;
-    if (!edit || state.flowOff || state.editBusy || !edit.name.trim()) return;
+    if (!edit || state.flowOff || state.editBusy) return;
+    let name = edit.name;
+    if (edit.origin === 'preset') {
+      name = edit.name + ' 사본';
+      let message = '새 흐름 이름';
+      for (;;) {
+        name = prompt(message, name);
+        if (name === null) return;
+        const problem = nameProblem(name, edit, state.defs);
+        if (!problem) break;
+        message = problem;
+      }
+    } else if (nameProblem(name, edit, state.defs)) return;
+    if (!applyOpenLaneRename()) return;
+    if (flowRename !== null && document.activeElement !== $('#editName')) flowRename = null;
     state.editBusy = true;
     state.editMsg = { text: '저장하는 중…', ok: true };
     renderEditBar();
-    // Send a copy: canvas edits made while the request is out must not change what the hub is told was saved.
-    const sent = editSnapshot(edit);
-    const body = editSaveBody(edit);
+    const originalName = edit.name;
+    const body = editSaveBody({ ...edit, name });
+    const sent = editSnapshot({ ...edit, name: body.name });
     edit.pendingIds = body.nodes.map((n) => n.id);
     try {
-      const saved = await api('POST', '/api/flows/definitions' + (edit.id ? '/' + encodeURIComponent(edit.id) : ''), body);
-      if (state.edit !== edit) return;
-      const warnings = Object.values((saved && saved.warnings) || {}).reduce((n, list) => n + (Array.isArray(list) ? list.length : 0), 0);
-      state.savedIssues = warnings ? { flowId: saved.id, hash: saved.hash, warnings: saved.warnings } : null;
-      if (editSnapshot(edit) !== sent) {
-        edit.id = saved.id;
-        edit.hash = saved.hash;
-        edit.base = sent;
-        edit.errors = [];
-        edit.warnings = (saved && saved.warnings) || {};
-        state.editBusy = false;
-        state.editMsg = { text: '"' + body.name + '"(으)로 저장함 — 그 뒤에 고친 내용은 아직 저장 안 됨' + (warnings ? ' · 경고 ' + warnings + '건' : ''), ok: true };
-        renderEditBar();
-        loadMeta();
-        return;
+      const saved = await api('POST', '/api/flows/definitions' + (edit.origin === 'own' ? '/' + encodeURIComponent(edit.id) : ''), body);
+      ++metaSeq;
+      if (edit.name === originalName) edit.name = body.name;
+      Object.assign(edit, { origin: 'own', id: saved.id, sourceId: saved.id, hash: saved.hash, base: sent,
+        baseName: body.name, errors: [], warnings: saved.warnings || {} });
+      delete edit.deleteTarget;
+      if (flowRename !== null) flowRename = body.name;
+      if (state.defs.hash === body.baseHash) {
+        const { baseHash, ...source } = body;
+        const stored = { ...source, id: saved.id };
+        const entries = state.defs.defs;
+        const defs = entries.some((def) => def.id === saved.id)
+          ? entries.map((def) => def.id === saved.id ? stored : def) : [...entries, stored];
+        state.defs = { ...state.defs, hash: saved.hash, defs };
       }
-      closeEdit();
-      state.wantFlow = saved && saved.id;
-      state.defNotice = { text: '흐름 "' + body.name + '"을 저장했습니다' + warningNotice(saved && saved.warnings, body.nodes), ok: true, warn: warnings > 0 };
-      renderAll();
-      await loadMeta();
+      state.editMsg = {
+        text: '"' + body.name + '"(으)로 저장함' + (hasUnsavedEdit() ? ' — 그 뒤에 고친 내용은 아직 저장 안 됨' : '')
+          + warningNotice(edit.warnings, body.nodes), ok: true,
+      };
+      state.defNotice = null;
     } catch (err) {
-      if (state.edit !== edit) return;
-      state.editBusy = false;
-      edit.errors = err.status === 400 && err.data && Array.isArray(err.data.errors) ? err.data.errors : [];
-      // Warnings belong to an earlier save; listed beside a refused one they would read as this content's.
+      edit.errors = err.status === 400 && Array.isArray(err.data?.errors) ? err.data.errors : [];
+      // Warnings belong to the last successful save.
       if (err.status === 400) edit.warnings = {};
-      if (err.status === 409) state.editMsg = { text: '다른 곳에서 파일이 바뀌었습니다(' + err.message + ') — 다시 불러오기', ok: false, reload: true };
-      else if (err.status === 400 && edit.errors.length) state.editMsg = { text: '저장하지 못함: ' + err.message + ' (' + edit.errors.length + '건)', ok: false };
-      else state.editMsg = { text: '저장하지 못함: ' + err.message, ok: false };
-      renderEditBar();
+      if (err.status === 409) {
+        state.editMsg = { text: '다른 곳에서 파일이 바뀌었습니다(' + err.message + ') — 다시 불러오기', ok: false, reload: true };
+      } else {
+        state.editMsg = { text: '저장하지 못함: ' + err.message + (edit.errors.length ? ' (' + edit.errors.length + '건)' : ''), ok: false };
+      }
     } finally {
-      // The answer's own ids are reserved from here on through its errors and warnings.
       edit.pendingIds = [];
+      state.editBusy = false;
+      renderStart();
     }
+    await loadMeta();
   }
 
-  // A new flow is appended, so a fresh hash is all it needs; an existing one would overwrite the other change,
-  // so it reopens from the file after the user agrees to drop their edits.
-  async function reloadEdit() {
+  async function reloadEdit(revert = false) {
     const edit = state.edit;
-    if (!edit || state.editBusy) return;
-    if (edit.id && isDirty(edit) && !confirm('고친 내용을 버리고 파일에서 다시 불러올까요?')) return;
+    if (!edit || state.editBusy || (!revert && state.flowOff)) return;
+    if ((revert || edit.origin === 'own') && hasUnsavedEdit()
+      && !confirm(revert ? '고친 내용을 버리고 되돌릴까요?' : '고친 내용을 버리고 파일에서 다시 불러올까요?')) return;
+    if (revert && edit.origin === 'new') { openEdit(null); return; }
     const agreed = editSnapshot(edit);
+    const agreedLane = $('#laneNameInput')?.value;
     state.editBusy = true;
     state.editMsg = { text: '정의를 다시 읽는 중…', ok: true };
     renderEditBar();
-    const defs = await loadDefs();
-    if (state.edit !== edit) return;
+    const defs = await readLatestDefs();
     state.editBusy = false;
-    if (edit.id && editSnapshot(edit) !== agreed) {
-      state.editMsg = { text: '다시 읽는 동안 고친 내용이 있어 바꾸지 않았습니다 — 다시 불러오기', ok: false, reload: true };
-      renderEditBar();
-      return;
-    }
     if (!defs) {
       state.editMsg = { text: '정의를 다시 읽지 못함(' + (state.defsError || (state.flowOff ? 'Flow가 꺼져 있음' : '알 수 없는 오류')) + ') — 편집 내용은 그대로입니다', ok: false, reload: true };
-      renderEditBar();
-      return;
-    }
-    if (!edit.id) {
+    } else if (!revert && edit.origin !== 'own') {
       edit.hash = defs.hash;
       state.editMsg = { text: '파일을 다시 읽었습니다 — 다시 저장하세요', ok: true };
-      renderEditBar();
-      return;
+    } else if (editSnapshot(edit) !== agreed || $('#laneNameInput')?.value !== agreedLane) {
+      state.editMsg = { text: '다시 읽는 동안 고친 내용이 있어 바꾸지 않았습니다 — 다시 불러오기', ok: false, reload: true };
+    } else {
+      const source = sourceFor(defs, edit);
+      if (source) {
+        state.defNotice = null;
+        openEdit(editFrom(source, edit.origin === 'preset'), state.editNode);
+      } else {
+        state.defNotice = { text: '흐름 "' + edit.name + '"이 파일에서 사라졌습니다', ok: false };
+        openEdit(null);
+      }
     }
-    const raw = rawDefOf(defs, edit.id);
-    if (!raw) {
-      closeEdit();
-      state.defNotice = { text: '흐름 "' + edit.name + '"이 파일에서 사라졌습니다', ok: false };
-      renderAll();
-      loadMeta();
-      return;
-    }
-    openEdit(startEdit(raw, { id: raw.id, name: raw.name, hash: defs.hash }));
-  }
-
-  function cancelEdit() {
-    if (!leaveEdit()) return;
-    renderAll();
+    renderStart();
   }
 
   // --- render ---
   function renderAll() {
     renderStart();
-    renderRunBar();
-    renderChat();
-    renderGraph();
-    renderSide();
-    renderRuns();
-    renderHistory();
+    if (state.view === 'runs') {
+      renderRunBar();
+      renderChat();
+      renderGraph();
+      renderSide();
+      renderRuns();
+      renderHistory();
+    }
     renderLimits();
+  }
+
+  function showView(view) {
+    state.view = view;
+    localStorage.setItem('claude-alarm-flow-view', view);
+    renderAll();
   }
 
   function renderConn() {
@@ -3011,13 +3350,48 @@
     }
   }
 
+  let actionPress = null;
+  function endActionPress(press) {
+    actionPress = null;
+    if (press.area === 'flowList') syncEdit();
+    renderStart();
+  }
+
+  function releaseActionPress(e) {
+    const press = actionPress;
+    if (!press || (e.type !== 'blur' && (press.pointerId !== e.pointerId || press.key !== e.key))) return;
+    // Native activation can dispatch click after pointerup or keyup.
+    setTimeout(() => { if (actionPress === press) endActionPress(press); }, 0);
+  }
+
+  function wireAction(button, area, action) {
+    button.onpointerdown = (e) => {
+      if (e.button === 0) actionPress = { button, area, pointerId: e.pointerId };
+    };
+    button.onkeydown = (e) => {
+      if (e.isComposing || (e.key !== 'Enter' && e.key !== ' ')) return;
+      if (e.repeat) e.preventDefault();
+      else actionPress = { button, area, key: e.key };
+    };
+    button.onblur = (e) => {
+      if (actionPress?.button === button && actionPress.key) releaseActionPress(e);
+    };
+    button.onclick = () => {
+      const press = actionPress?.button === button ? actionPress : null;
+      if (press) actionPress = null;
+      action();
+      if (press) endActionPress(press);
+    };
+  }
+
+  let noticeMarkup = '';
   function renderStart() {
     const meta = state.meta;
     const notice = $('#notice');
     const parts = [];
     if (state.flowOff) {
       parts.push('<div class="warn">Flow가 꺼졌습니다. 대시보드의 Settings &gt; Features에서 다시 켤 수 있습니다.'
-        + '<span id="offKept"' + (needsLeaveConfirm(state.edit) ? '' : ' hidden') + '> 저장하지 않은 편집은 이 화면에 남아 있습니다.</span></div>');
+        + '<span id="offKept"' + (hasUnsavedEdit() ? '' : ' hidden') + '> 저장하지 않은 편집은 이 화면에 남아 있습니다.</span></div>');
     }
     if (state.metaError) parts.push('<div class="err">흐름 정보를 읽지 못함: ' + esc(state.metaError) + '</div>');
     if (meta) {
@@ -3025,11 +3399,6 @@
         const why = runBlockedReasons(f);
         return { value: f.id, text: f.name + (f.preset ? ' [프리셋]' : '') + (why.length ? ' — 쓸 수 없음' : ''), skip: why.length > 0, title: why.join('\n') };
       }));
-      if (state.wantFlow && meta.flows.some((f) => f.id === state.wantFlow)) {
-        $('#flowSelect').value = state.wantFlow;
-        state.wantFlow = null;
-      }
-      state.flowId = $('#flowSelect').value;
       fillSelect($('#repoSelect'), meta.repos.map((id) => ({ value: id, text: id })));
       fillSelect($('#docSelect'), meta.docDirs.map((id) => ({ value: id, text: id })));
       if (meta.empty) {
@@ -3043,107 +3412,176 @@
         parts.push('<div class="blocked-flows" role="region" tabindex="0" aria-label="쓸 수 없는 흐름"><div>쓸 수 없는 흐름</div><ul>'
           + blockedFlows.map((f) => '<li>' + esc(f.name) + ': ' + esc(f.reasons.join(' / ')) + '</li>').join('') + '</ul></div>');
       }
-      if (meta.problems.length) parts.push('<div class="warn">설정 문제</div><ul>' + meta.problems.map((p) => '<li>' + esc(p) + '</li>').join('') + '</ul>');
     }
+    const problems = [...new Set([...(meta?.problems || []), ...(state.defs?.problems || [])])];
+    if (problems.length) parts.push('<div class="warn">설정 문제</div><ul>' + problems.map((p) => '<li>' + esc(p) + '</li>').join('') + '</ul>');
     if (state.defsError) parts.push('<div class="err">흐름 정의를 읽지 못함: ' + esc(state.defsError) + '</div>');
     if (state.defNotice) parts.push('<div class="' + (!state.defNotice.ok ? 'err' : state.defNotice.warn ? 'warn' : 'dim') + '">' + esc(state.defNotice.text) + '</div>');
+    if (state.view === 'runs' && state.editMsg) parts.push('<div class="' + (state.editMsg.ok ? 'dim' : 'err') + '">' + esc(state.editMsg.text) + '</div>');
     if (state.startError) parts.push('<div class="err">실행을 시작하지 못함: ' + esc(state.startError) + '</div>');
-    notice.innerHTML = parts.join('');
-    notice.hidden = parts.length === 0;
-    const reload = $('#reloadMeta');
-    if (reload) reload.onclick = () => loadMeta();
-    const openSettings = $('#openSettings');
-    if (openSettings) openSettings.onclick = () => window.parent.openFeatureSettings();
-    const why = runBlockedReasons(metaFlow());
-    const missing = !$('#repoSelect').value || !$('#docSelect').value || !$('#instruction').value.trim();
-    $('#runBtn').disabled = state.flowOff || !meta || meta.empty || why.length > 0 || missing || !!state.edit;
-    $('#runBtn').title = state.flowOff ? 'Flow가 꺼져 있습니다' : state.edit ? '편집을 마친 뒤 실행하세요' : why.length ? why.join('\n') : missing ? '저장소·문서 폴더·작업 지시를 채우세요' : '';
-    renderFlowTools();
+    const markup = parts.join('');
+    if (markup !== noticeMarkup && !actionPress) {
+      const focused = document.activeElement && ['#reloadMeta', '#openSettings'].find((id) => $(id) === document.activeElement);
+      noticeMarkup = markup;
+      notice.innerHTML = markup;
+      notice.hidden = !markup;
+      const reload = $('#reloadMeta');
+      if (reload) wireAction(reload, 'notice', loadMeta);
+      const openSettings = $('#openSettings');
+      if (openSettings) wireAction(openSettings, 'notice', () => window.parent.openFeatureSettings());
+      if (focused) $(focused)?.focus({ preventScroll: true });
+    }
+    const editing = state.view === 'edit';
+    $('#flowApp').dataset.view = state.view;
+    for (const id of ['#runStart', '#limits', '#runMain', '#runFooter']) $(id).hidden = editing;
+    if (editing) $('#runBar').hidden = true;
+    $('#editMain').hidden = !editing;
+    $('#viewEdit').setAttribute('aria-pressed', String(editing));
+    $('#viewRuns').setAttribute('aria-pressed', String(!editing));
     renderEditBar();
   }
 
-  function renderFlowTools() {
+  function hasChangedFlow(flow) {
+    const edit = state.edit;
+    if (!flow || !edit || edit.origin === 'new' || !hasUnsavedEdit()) return false;
+    return edit.origin === 'preset' ? flow.preset && flow.id === edit.sourceId : !flow.preset && flow.id === edit.id;
+  }
+
+  function renderRunButton() {
     const flow = metaFlow();
-    const tools = flowTools(flow, state.defs, !!selectedRunId(), !!state.edit);
-    $('#flowEdit').hidden = !tools.edit;
-    $('#flowCopy').hidden = !tools.copy;
-    $('#flowDelete').hidden = !tools.remove;
-    for (const id of ['#flowEdit', '#flowCopy', '#flowDelete']) $(id).disabled = state.flowOff;
-    $('#flowCopy').title = flow && flow.preset ? '프리셋은 복제해서 고치세요' : '';
+    const changed = hasChangedFlow(flow);
+    const why = runBlockedReasons(flow);
+    const missing = !$('#repoSelect').value || !$('#docSelect').value || !$('#instruction').value.trim();
+    $('#runBtn').disabled = state.flowOff || !state.meta || state.meta.empty || why.length > 0 || missing || changed;
+    $('#runBtn').title = state.flowOff ? 'Flow가 꺼져 있습니다' : changed ? '고친 내용을 저장한 뒤 실행하세요'
+      : why.length ? why.join('\n') : missing ? '저장소·문서 폴더·작업 지시를 채우세요' : '';
+  }
+
+  let listMarkup = '';
+  function renderFlowList(dirty, problem) {
+    const { edit, flowOff, editBusy } = state;
+    const locked = flowOff || editBusy;
+    $('#flowNew').disabled = locked || !state.defs;
+    const box = $('#flowList');
+    const renaming = flowRename !== null;
+    if (actionPress?.area !== 'flowList' && (!renaming || !$('#editName'))) {
+      const rows = flowListRows(state.defs, edit);
+      const group = (preset, label) => {
+        const list = rows.filter((row) => row.preset === preset);
+        if (!list.length) return '';
+        return '<div class="flow-group"><h3>' + label + '</h3>' + list.map((row) => {
+          const selected = row.selected;
+          const draft = row.id === null;
+          const select = '<button type="button" class="flow-choice" aria-pressed="' + selected + '" data-flow-id="' + esc(row.id ?? '')
+            + '" data-preset="' + row.preset + '"><b>' + esc(row.name) + '</b><span class="dim">' + row.steps + '단계'
+            + (selected ? '<span id="activeFlowDirty" class="warn"></span>' : '') + '</span></button>';
+          const input = renaming ? '<div class="flow-name"><input id="editName" type="text" aria-label="흐름 이름" aria-describedby="editNameProblem" value="'
+            + esc(edit.name) + '"><span id="editNameProblem" class="err" aria-live="polite"></span></div>' : '';
+          const actions = (preset ? '' : '<button id="flowRename" type="button">이름 바꾸기</button>')
+            + (draft ? '' : '<button id="flowCopy" type="button">복제</button>')
+            + (!preset && !draft ? '<button id="flowDelete" type="button" class="danger">삭제</button>' : '');
+          return '<div>' + select + (selected ? input + '<div class="flow-row-tools">' + actions + '</div>' : '') + '</div>';
+        }).join('') + '</div>';
+      };
+      const html = group(false, '내 흐름') + group(true, '기본 흐름');
+      if (html !== listMarkup) {
+        listMarkup = html;
+        box.innerHTML = html;
+        box.querySelectorAll('[data-flow-id]').forEach((button) => {
+          button.onclick = () => selectFlow(button.dataset.flowId, button.dataset.preset === 'true');
+        });
+      }
+    }
+    const mark = $('#activeFlowDirty');
+    if (mark) mark.textContent = dirty ? ' · 저장 안 됨' : '';
+    const rename = $('#flowRename');
+    if (rename) {
+      rename.disabled = flowOff || renaming;
+      rename.onclick = openFlowRename;
+    }
+    const copy = $('#flowCopy');
+    if (copy) { copy.disabled = locked; copy.onclick = copyFlow; }
+    const remove = $('#flowDelete');
+    if (remove) { remove.disabled = locked; wireAction(remove, 'flowList', deleteFlow); }
+    const input = $('#editName');
+    if (input) {
+      input.setAttribute('aria-invalid', String(!!problem));
+      $('#editNameProblem').textContent = problem;
+    }
+  }
+
+  function openFlowRename() {
+    const edit = state.edit;
+    if (state.flowOff || !edit || edit.origin === 'preset' || flowRename !== null) return;
+    flowRename = edit.name;
+    renderEditBar();
+    const input = $('#editName');
+    input.focus();
+    input.select();
+    input.oninput = () => {
+      edit.name = input.value;
+      renderEditBar();
+    };
+    input.onkeydown = (e) => {
+      if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return;
+      e.preventDefault();
+      if (e.key === 'Enter' && nameProblem(edit.name, edit, state.defs)) return;
+      if (e.key === 'Escape') edit.name = flowRename;
+      flowRename = null;
+      syncEdit();
+      renderEditBar();
+      $('#flowRename')?.focus({ preventScroll: true });
+    };
   }
 
   function renderEditBar() {
     const edit = state.edit;
-    $('#editBar').hidden = !edit;
-    renderIssues();
-    if (!edit) return;
-    const name = $('#editName');
-    if (name) name.disabled = state.editBusy;
-    $('#editSave').disabled = state.flowOff || state.editBusy || !edit.name.trim();
-    $('#editCancel').disabled = state.editBusy;
-    $('#editSave').title = edit.name.trim() ? '' : '이름을 적으세요';
-    $('#editDirty').hidden = !isDirty(edit);
+    $('#editBar').hidden = state.view !== 'edit' || !edit;
+    const dirty = hasUnsavedEdit();
+    const problem = edit && edit.origin !== 'preset' ? nameProblem(edit.name, edit, state.defs) : '';
+    $('#editSave').disabled = !edit || state.flowOff || state.editBusy || !!problem;
+    $('#editSave').title = problem;
+    $('#editCancel').disabled = state.editBusy || !dirty;
+    $('#editDirty').hidden = !dirty;
+    $('#viewEdit').textContent = '흐름 편집' + (dirty ? ' ●' : '');
     const kept = $('#offKept');
-    if (kept) kept.hidden = !isDirty(edit);
+    if (kept) kept.hidden = !dirty;
     const msg = state.editMsg;
-    $('#editMsg').innerHTML = msg
+    const message = msg
       ? '<span class="' + (msg.ok ? 'dim' : 'err') + '">' + esc(msg.text) + '</span>' + (msg.reload ? ' <button type="button" id="editReload"' + (state.flowOff ? ' disabled' : '') + '>다시 불러오기</button>' : '')
-      : '<span class="dim">' + (edit.id ? '사용자 흐름 고치는 중' : '새 흐름 — 저장하면 파일에 추가됩니다') + '</span>';
+      : '';
+    if ($('#editMsg').innerHTML !== message) $('#editMsg').innerHTML = message;
     const reload = $('#editReload');
-    if (reload) reload.onclick = reloadEdit;
-  }
-
-  // Issues come from the last save answer and stay until the next one, even if the nodes have changed since.
-  function issueSource() {
-    if (state.edit) return { errors: state.edit.errors, warnings: state.edit.warnings, nodes: state.edit.nodes, editing: true };
-    const flow = metaFlow();
-    const warnings = viewWarnings(state.savedIssues, {
-      flowId: flow && flow.id, defsHash: state.defs && state.defs.hash, editing: false, runSelected: !!selectedRunId(),
-    });
-    return warnings && flow && flow.def ? { errors: [], warnings, nodes: flow.def.nodes, editing: false } : null;
+    if (reload) reload.onclick = () => reloadEdit();
+    renderFlowList(dirty, problem);
+    renderRunButton();
+    renderIssues();
   }
 
   function renderIssues() {
     const box = $('#editIssues');
-    const src = issueSource();
-    const rows = src ? issueRows(src.errors, src.warnings, src.nodes) : [];
-    markIssues();
+    const edit = state.edit;
+    const rows = edit ? issueRows(edit.errors, edit.warnings, edit.nodes) : [];
+    renderGraph(true);
     renderNodeIssues();
     box.hidden = rows.length === 0;
     if (!rows.length) { box.innerHTML = ''; return; }
-    // Outside an edit a row opens one, which needs Flow on.
-    const locked = state.flowOff && !src.editing;
     const group = (level, title) => {
       const list = rows.filter((r) => r.level === level);
       if (!list.length) return '';
       return '<h3 class="' + (level === 'error' ? 'err' : 'warn') + '">' + title + ' ' + list.length + '건</h3><ul>'
-        + list.map((r) => '<li><button type="button" class="issue-row ' + level + '"' + (r.nodeId === null || locked ? ' disabled' : ' data-issue="' + rows.indexOf(r) + '" title="이 노드 고르기"')
+        + list.map((r) => '<li><button type="button" class="issue-row ' + level + '"' + (r.nodeId === null ? ' disabled' : ' data-issue="' + rows.indexOf(r) + '" title="이 노드 고르기"')
           + '><span class="where">' + esc(r.where) + '</span><span>' + esc(r.text) + '</span></button></li>').join('') + '</ul>';
     };
     box.innerHTML = group('error', '저장 막힘') + group('warning', '경고(저장됨)')
-      + '<div class="dim">' + (src.editing ? '마지막 저장 시도 기준입니다. 고친 뒤 다시 저장하면 새로 확인합니다.'
-        : '방금 저장한 흐름의 경고입니다.' + (locked ? '' : ' 항목을 누르면 편집을 열고 그 노드를 고릅니다.')) + '</div>';
-    box.querySelectorAll('[data-issue]').forEach((b) => { b.onclick = () => selectIssueNode(rows[Number(b.dataset.issue)].nodeId); });
-  }
-
-  function selectIssueNode(nodeId) {
-    if (!state.edit) { editFlow(nodeId); return; }
-    if (!state.edit.nodes.some((n) => n.id === nodeId)) return;
-    clearLineSelection();
-    state.selectedNode = nodeId;
-    state.preview = null;
-    markSelected();
-    renderSide(true);
-  }
-
-  function markIssues() {
-    const src = issueSource();
-    const map = src ? nodeErrorMap(src.errors, src.warnings) : Object.create(null);
-    $('#drawflow').querySelectorAll('.drawflow-node').forEach((el) => {
-      const id = drawIds.get(el.id);
-      const level = id === undefined ? undefined : map[id];
-      el.classList.toggle('issue-error', level === 'error');
-      el.classList.toggle('issue-warning', level === 'warning');
+      + '<div class="dim">마지막 저장 시도 기준입니다. 고친 뒤 다시 저장하면 새로 확인합니다.</div>';
+    box.querySelectorAll('[data-issue]').forEach((b) => {
+      b.onclick = () => {
+        const id = rows[Number(b.dataset.issue)].nodeId;
+        if (!editSelection(state.edit, id)) return;
+        if (state.view !== 'edit') showView('edit');
+        selectStep(id, true);
+      };
     });
   }
 
@@ -3206,19 +3644,6 @@
     const run = currentRun();
     const list = $('#chatList');
     const composer = $('#composer');
-    const palette = $('#palette');
-    list.hidden = !!state.edit;
-    palette.hidden = !state.edit;
-    if (state.edit) {
-      $('#chatTitle').textContent = '노드 추가';
-      composer.hidden = true;
-      if (!palette.childElementCount) {
-        palette.innerHTML = Object.keys(KIND_NAMES).map((kind) => '<button type="button" data-add-kind="' + esc(kind) + '">' + esc(KIND_NAMES[kind]) + '</button>').join('')
-          + '<div class="note">누르면 도식 오른쪽 끝에 놓입니다. 오른쪽 단자에서 다른 노드의 왼쪽 단자로 끌어 선을 잇습니다. 리뷰·사람 확인의 아래(빨간) 단자는 반려 선입니다. 선이나 노드를 고르고 Delete로 지웁니다.</div>';
-        palette.querySelectorAll('[data-add-kind]').forEach((b) => { b.onclick = () => addEditNode(b.dataset.addKind); });
-      }
-      return;
-    }
     if (!run || !run.steps) {
       $('#chatTitle').textContent = '대화';
       list.innerHTML = '<div class="dim">위에서 흐름을 골라 실행하거나, 아래 목록에서 실행을 고르세요.</div>';
@@ -3244,384 +3669,211 @@
     $('#chatNote').textContent = c.note;
   }
 
-  function ensureEditor() {
-    if (editor || typeof Drawflow === 'undefined') return editor;
-    editor = new Drawflow($('#drawflow'));
-    editor.reroute = false;
-    editor.editor_mode = 'view';
-    const forward = editor.createCurvature.bind(editor);
-    // Reject edges point back to an earlier node; loop them under the row instead of cutting through the boxes.
-    editor.createCurvature = (sx, sy, ex, ey, curvature, type) => {
-      if (ex >= sx) return forward(sx, sy, ex, ey, curvature, type);
-      const drop = 90 + Math.min(120, (sx - ex) / 6);
-      return ' M ' + sx + ' ' + sy + ' C ' + (sx + 60) + ' ' + (sy + drop) + ' ' + (ex - 60) + ' ' + (ey + drop) + ' ' + ex + ' ' + ey;
-    };
-    // Drawflow deletes its own keyboard selection, which a click on a port leaves behind; the Delete key must remove
-    // the node the page shows as selected. Assigned before start(), which binds this.key.
-    const drawflowKey = editor.key.bind(editor);
-    editor.key = (e) => {
-      const action = deleteKeyAction(e, !!state.edit, !!editor.connection_selected);
-      if (action === 'drawflow') return drawflowKey(e);
-      if (action === 'ignore') return false;
-      editor.node_selected = null;
-      if (action === 'line') return drawflowKey(e);
-      const nodeId = selectedEditNode();
-      if (nodeId) removeEditNode(nodeId);
-      return false;
-    };
-    editor.start();
-    const takeCanvasClick = watchDragEnd();
-    editor.on('connectionCreated', onConnectionCreated);
-    editor.on('connectionRemoved', onConnectionRemoved);
-    editor.on('nodeRemoved', onNodeRemoved);
-    editor.on('nodeMoved', onNodeMoved);
-    editor.on('connectionSelected', focusCanvasForKeys);
-    $('#drawflow').addEventListener('click', (e) => {
-      const clicked = takeCanvasClick(e);
-      const el = e.target.closest('.drawflow-node');
-      if (el && drawIds.has(el.id)) state.selectedNode = drawIds.get(el.id);
-      else if (state.edit && clicked && (e.target === e.currentTarget || e.target === editor.precanvas)) state.selectedNode = null;
-      else return;
-      state.preview = null;
-      markSelected();
-      renderSide(true);
-      focusCanvasForKeys();
-    });
-    let timer;
-    window.addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(fitGraph, 150); });
-    // Drawflow computes edge paths from the canvas size, which is 0 while the dashboard hides this iframe; the
-    // iframe keeps its size so no resize fires on reopen. Redraw whenever the canvas gets a size again.
-    let shown = $('#drawflow').clientWidth > 0;
-    new ResizeObserver(() => {
-      const visible = $('#drawflow').clientWidth > 0;
-      if (visible && !shown) {
-        state.graphKey = '';
-        // Refitting would undo the pan and zoom the user set while editing.
-        if (!state.edit) state.graphFocus = '';
-        renderGraph();
-      }
-      shown = visible;
-    }).observe($('#drawflow'));
-    return editor;
-  }
-
   function graphSource() {
-    const edit = state.edit;
-    if (edit) return { def: { id: edit.id, name: edit.name, nodes: edit.nodes, edges: edit.edges }, run: null, key: 'edit:' + state.editSeq, edit: true };
     const run = currentRun();
-    if (run && run.definition) return { def: run.definition, run: run.steps ? run : null, key: 'run:' + run.id + ':' + run.rev };
+    if (run && run.definition) return { def: run.definition, run: run.steps ? run : null };
     const flow = metaFlow();
-    if (flow && flow.def) return { def: flow.def, run: null, key: 'def:' + flow.id + ':' + JSON.stringify(flow.def) };
-    return null;
+    return flow?.def ? { def: flow.def, run: null } : null;
   }
 
-  function renderGraph() {
-    const src = graphSource();
-    $('#graphEmpty').hidden = !!src;
-    const ed = ensureEditor();
-    if (!ed) return;
-    ed.editor_mode = state.edit ? 'edit' : 'view';
-    $('#drawflow').classList.toggle('editing', !!state.edit);
-    if (!src) { ed.clear(); state.graphKey = ''; drawIds = new Map(); renderGraphTools(); return; }
-    if (!shouldRedraw(!!state.edit, src.key, state.graphKey)) { markSelected(); return; }
-    if ($('#drawflow').clientWidth === 0) return;
-    const focus = src.key.split(':').slice(0, 2).join(':') + ':' + (src.run ? src.run.current : '');
-    const refit = focus !== state.graphFocus;
-    state.graphFocus = focus;
-    state.graphKey = src.key;
-    // Drawflow keeps the selected node and line across clear(); a Delete on that stale element would throw.
-    ed.node_selected = null;
-    ed.connection_selected = null;
-    canvasQuiet = true;
-    try {
-      ed.clear();
-      drawIds = new Map();
-      const nums = nodeNumbers(src.def);
-      const byStep = new Map();
-      const index = (id) => nums[id] - 1;
-      for (const n of src.def.nodes) {
-        const outs = src.def.edges.filter((e) => e.from === n.id);
-        const ports = src.edit ? drawOutputs(n, src.def.edges) : { count: outs.some((e) => e.kind === 'reject') ? 2 : outs.length ? 1 : 0 };
-        const step = src.run ? src.run.steps[n.id] : null;
-        const status = graphStatus(step);
-        byStep.set(n.id, drawNode(ed, n, index(n.id), step, status, ports));
-      }
-      for (const e of edgeStates(src.def, src.run)) {
-        const from = byStep.get(e.from);
-        const to = byStep.get(e.to);
-        if (from === undefined || to === undefined) continue;
-        const conn = { output_id: from, input_id: to, output_class: e.kind === 'reject' ? 'output_2' : 'output_1', input_class: 'input_1' };
-        ed.addConnection(from, to, conn.output_class, conn.input_class);
-        styleEdge(src.def, e, conn);
-      }
-    } finally {
-      canvasQuiet = false;
+  function renderGraph(editing = false, openingRename = false) {
+    if (editing && (stepDrag || (laneRename !== null && !openingRename))) return;
+    const edit = state.edit;
+    const src = editing ? (edit && { def: edit, run: null }) : graphSource();
+    const box = $(editing ? '#editRows' : '#flowRows');
+    $(editing ? '#editGraphEmpty' : '#graphEmpty').hidden = !!src;
+    const selected = editing ? selectedEditNode() : state.selectedNode || defaultNode();
+    const html = src ? lanesHtml(src.def, src.run, {
+      edit: editing, selected, rename: editing ? laneRename : null,
+      issues: editing ? nodeErrorMap(edit.errors, edit.warnings) : null,
+    }) : '';
+    if (html === rowMarkup.get(box)) return;
+    const focus = document.activeElement?.dataset?.step;
+    const keepFocus = focus !== undefined && [...box.querySelectorAll('[data-step]')].includes(document.activeElement);
+    rowMarkup.set(box, html);
+    box.innerHTML = html;
+    wireRows(box, editing);
+    if (keepFocus && !openingRename) focusStep(box, focus);
+  }
+
+  function selectedEditNode() {
+    return editSelection(state.edit, state.editNode);
+  }
+
+  function selectStep(id, editing) {
+    if (editing) {
+      state.editNode = id;
+      renderGraph(true);
+      renderEditSide();
+    } else {
+      state.selectedNode = id;
+      state.preview = null;
+      renderGraph();
+      renderSide();
     }
-    markSelected();
-    if (refit) fitGraph();
   }
 
-  function drawNode(ed, n, index, step, status, ports) {
-    const id = ed.addNode(n.id, 1, ports.count, n.x + DRAW_OFFSET.x, n.y + DRAW_OFFSET.y, 'st-' + status, {}, nodeHtml(n, index, step));
-    drawIds.set('node-' + id, n.id);
-    if (ports.usable !== undefined) {
-      for (let i = ports.usable + 1; i <= ports.count; i++) {
-        const port = $('#drawflow').querySelector('#node-' + id + ' .outputs .output_' + i);
-        if (port) port.classList.add('extra-port');
+  function focusStep(box, id) {
+    [...box.querySelectorAll('[data-step]')].find((el) => el.dataset.step === id)?.focus({ preventScroll: true });
+  }
+
+  function updateSteps(change, selected) {
+    if (!state.edit) return;
+    Object.assign(state.edit, change);
+    state.editNode = selected;
+    renderEditBar();
+    renderEditSide();
+    if (selected !== null) focusStep($('#editRows'), selected);
+  }
+
+  function addEditNode(kind, afterId) {
+    const edit = state.edit;
+    if (!edit || !applyOpenLaneRename()) return;
+    const node = newNode(kind, reservedNodes(edit), state.meta?.combos);
+    updateSteps(insertStep(edit, node, afterId), node.id);
+  }
+
+  function removeEditNode(id) {
+    const edit = state.edit;
+    if (!edit || edit.nodes.length <= 1) return;
+    const at = edit.nodes.findIndex((n) => n.id === id);
+    if (at === -1) return;
+    if (!applyOpenLaneRename()) return;
+    const next = edit.nodes[at + 1] || edit.nodes[at - 1];
+    updateSteps(removeStep(edit, id), next.id);
+  }
+
+  function laneRenameDirty() {
+    const input = laneRename === null ? null : $('#laneNameInput');
+    return !!input && trimBlank(input.value) !== lanesOf(state.edit)[laneRename]?.name;
+  }
+
+  function hasUnsavedEdit() {
+    return needsLeaveConfirm(state.edit) || laneRenameDirty();
+  }
+
+  function finishLaneRename(apply, reconcile = true) {
+    const input = $('#laneNameInput');
+    const index = laneRename;
+    if (index === null || !input || !state.edit) return true;
+    if (apply) {
+      const result = renameLane(state.edit, index, input.value);
+      if (result.error) {
+        $('#laneNameError').textContent = result.error;
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+        return false;
       }
+      state.edit.nodes = result.nodes;
     }
-    return id;
+    laneRename = null;
+    if (reconcile) syncEdit();
+    renderEditBar();
+    $('#editRows').querySelector('[data-lane-name="' + index + '"]')?.focus();
+    return true;
   }
 
-  function styleEdge(def, e, conn) {
-    const svg = $('#drawflow').querySelector('.connection.node_in_node-' + conn.input_id + '.node_out_node-' + conn.output_id + '.' + conn.output_class);
-    if (!svg) return;
-    const fromNode = nodeOf(def, e.from);
-    const pass = e.kind === 'next' && fromNode && (fromNode.kind === 'review' || fromNode.kind === 'approve');
-    svg.classList.add(e.kind === 'reject' ? 'edge-reject' : pass ? 'edge-pass' : 'edge-next', 'edge-' + (e.state || 'idle'));
-    if (e.kind === 'reject' || pass) labelEdge(svg, e.kind === 'reject' ? '반려 → ' + (nodeOf(def, e.to) || {}).label : '통과');
+  // Leaves out syncEdit, which could replace the edit that the caller is about to change.
+  function applyOpenLaneRename() {
+    return laneRename === null || finishLaneRename(true, false);
   }
 
-  function labelEdge(svg, text) {
-    const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-    t.setAttribute('class', 'edge-label');
-    t.textContent = text;
-    svg.appendChild(t);
-    placeLabel(t);
-  }
-
-  function placeLabel(t) {
-    const path = t.parentNode && t.parentNode.querySelector('.main-path');
-    if (!path || !path.getTotalLength) return;
-    const p = path.getPointAtLength(path.getTotalLength() / 2);
-    t.setAttribute('x', String(p.x));
-    t.setAttribute('y', String(p.y - 8));
-  }
-
-  // --- canvas editing ---
-  // Drawflow ends a node drag, a line draw or a pan only on a mouseup inside the canvas. Released over another panel
-  // or outside the frame, the drag would stay on and the node would follow the pointer once it came back. Drawflow
-  // records the pointer only for touch, so the last canvas position is kept here and handed to its dragEnd.
-  function watchDragEnd() {
-    const box = $('#drawflow');
-    let last = { x: 0, y: 0 };
-    let down = null;
-    const keep = (e) => { last = { x: e.clientX, y: e.clientY }; };
-    const dragging = () => editor.drag || editor.connection || editor.editor_selected || editor.drag_point;
-    const finish = () => {
-      if (!dragging()) return;
-      editor.dragEnd({ type: 'mouseup', clientX: last.x, clientY: last.y, target: document.body });
+  function openLaneRename(index) {
+    if (!state.edit || stepDrag || !applyOpenLaneRename()) return;
+    laneRename = index;
+    renderGraph(true, true);
+    const input = $('#laneNameInput');
+    input.focus();
+    input.select();
+    input.oninput = () => {
+      input.setAttribute('aria-invalid', 'false');
+      $('#laneNameError').textContent = '';
+      renderEditBar();
     };
-    box.addEventListener('mousedown', (e) => {
-      keep(e);
-      down = last;
-    }, true);
-    // Capture runs before Drawflow's own move handler, so a pointer that comes back with no button held moves nothing.
-    box.addEventListener('mousemove', (e) => {
-      if (e.buttons === 0) finish();
-      else {
-        keep(e);
-        if (!isCanvasClick(down, last)) down = null;
+    $('#laneNameApply').onclick = () => finishLaneRename(true);
+    $('#laneNameCancel').onclick = () => finishLaneRename(false);
+    input.onkeydown = (e) => {
+      if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return;
+      e.preventDefault();
+      finishLaneRename(e.key === 'Enter');
+    };
+  }
+
+  function finishStepDrag(target) {
+    if (!stepDrag) return;
+    const { id, element, drop } = stepDrag;
+    stepDrag = null;
+    element.classList.remove('dragging');
+    drop?.classList.remove('drop-target');
+    if (target && state.edit) updateSteps(moveStep(state.edit, id, target), id);
+    syncEdit();
+    renderGraph(true);
+  }
+
+  function wireStepDrop(el, target) {
+    el.addEventListener('dragover', (e) => {
+      if (!stepDrag || stepDrag.id === target.before) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      if (stepDrag.drop !== el) {
+        stepDrag.drop?.classList.remove('drop-target');
+        stepDrag.drop = el;
+        el.classList.add('drop-target');
       }
-    }, true);
-    const cancel = () => {
-      down = null;
-      finish();
-    };
-    window.addEventListener('mouseup', (e) => { if (!box.contains(e.target)) cancel(); });
-    window.addEventListener('blur', cancel);
-    return (e) => {
-      const clicked = isCanvasClick(down, { x: e.clientX, y: e.clientY });
-      down = null;
-      return clicked;
-    };
-  }
-
-  function editCanvasLive() {
-    return !!state.edit && !canvasQuiet && state.graphKey === 'edit:' + state.editSeq;
-  }
-
-  function removeCanvasConnection(conn) {
-    const was = canvasQuiet;
-    canvasQuiet = true;
-    try {
-      editor.removeSingleConnection(conn.output_id, conn.input_id, conn.output_class, conn.input_class);
-    } finally {
-      canvasQuiet = was;
-    }
-    dropStaleSelection();
-  }
-
-  // Drawflow keeps pointing at a removed node or line; the next Delete key would then throw inside Drawflow.
-  function dropStaleSelection() {
-    if (editor.node_selected && !editor.node_selected.isConnected) editor.node_selected = null;
-    if (editor.connection_selected && !editor.connection_selected.isConnected) editor.connection_selected = null;
-  }
-
-  function sameEdge(a, b) {
-    return a.from === b.from && a.to === b.to && a.kind === b.kind;
-  }
-
-  function renumberNodes() {
-    const nums = nodeNumbers(state.edit);
-    $('#drawflow').querySelectorAll('.drawflow-node').forEach((el) => {
-      const id = drawIds.get(el.id);
-      const node = id !== undefined && state.edit.nodes.find((n) => n.id === id);
-      const title = node && el.querySelector('.node-title');
-      if (title) title.textContent = nums[id] + ' ' + node.label;
+    });
+    el.addEventListener('dragleave', (e) => {
+      if (!stepDrag || stepDrag.drop !== el || (e.relatedTarget && el.contains(e.relatedTarget))) return;
+      stepDrag.drop = null;
+      el.classList.remove('drop-target');
+    });
+    el.addEventListener('drop', (e) => {
+      if (!stepDrag) return;
+      e.preventDefault();
+      finishStepDrag(target);
     });
   }
 
-  function editChanged(side) {
-    if (editCanvasLive()) renumberNodes();
-    renderEditBar();
-    markSelected();
-    if (side) renderSide(true);
-  }
-
-  function onConnectionCreated(conn) {
-    if (!editCanvasLive()) return;
-    const edit = state.edit;
-    const edge = edgeFromConnection(drawIds, conn);
-    const fromNode = edge && edit.nodes.find((n) => n.id === edge.from);
-    if (!edge || !fromNode || !portAllowed(fromNode.kind, edge.kind)) { removeCanvasConnection(conn); return; }
-    const result = connectEdge(edit.edges, edge.from, edge.to, edge.kind);
-    edit.edges = result.edges;
-    for (const old of result.removed) {
-      const c = connectionOf(drawIds, old);
-      if (c) removeCanvasConnection(c);
-    }
-    if (!edit.edges.some((e) => sameEdge(e, edge))) removeCanvasConnection(conn);
-    else styleEdge({ nodes: edit.nodes }, edge, conn);
-    editChanged(true);
-  }
-
-  function onConnectionRemoved(conn) {
-    if (!editCanvasLive()) return;
-    const edit = state.edit;
-    const edge = edgeFromConnection(drawIds, conn);
-    if (!edge) return;
-    const left = edit.edges.filter((e) => !sameEdge(e, edge));
-    if (left.length === edit.edges.length) return;
-    edit.edges = left;
-    editChanged(true);
-  }
-
-  // Drawflow drops the node's lines first (each fires connectionRemoved), then fires this.
-  function onNodeRemoved(drawId) {
-    if (!editCanvasLive()) return;
-    const edit = state.edit;
-    const key = 'node-' + drawId;
-    const nodeId = drawIds.get(key);
-    dropStaleSelection();
-    if (nodeId === undefined) return;
-    drawIds.delete(key);
-    edit.nodes = edit.nodes.filter((n) => n.id !== nodeId);
-    edit.edges = removeNodeEdges(edit.edges, nodeId);
-    if (state.selectedNode === nodeId) state.selectedNode = null;
-    editChanged(true);
-  }
-
-  function onNodeMoved(drawId) {
-    if (!editCanvasLive()) return;
-    const nodeId = drawIds.get('node-' + drawId);
-    const node = state.edit.nodes.find((n) => n.id === nodeId);
-    const el = $('#drawflow').querySelector('#node-' + drawId);
-    const pos = el && nodePosition(el.style.left, el.style.top);
-    if (!node || !pos) return;
-    Object.assign(node, pos);
-    $('#drawflow').querySelectorAll('.edge-label').forEach(placeLabel);
-    editChanged(false);
-  }
-
-  function addEditNode(kind) {
-    const edit = state.edit;
-    if (!edit) return;
-    const spot = canvasSpot(edit.nodes);
-    const node = newNode(kind, reservedNodes(edit), state.meta && state.meta.combos, spot.x);
-    node.y = spot.y;
-    edit.nodes = [...edit.nodes, node];
-    state.selectedNode = node.id;
-    clearLineSelection();
-    if (editCanvasLive()) drawNode(editor, node, edit.nodes.length - 1, null, 'pending', drawOutputs(node, edit.edges));
-    else renderGraph();
-    editChanged(true);
-    focusCanvasForKeys();
-  }
-
-  // The Delete key is heard on the canvas. Drawflow cancels the mousedown that selects a line, so the browser never
-  // moves focus there itself; a click from the name box or the node form would leave Delete typing in that box.
-  function focusCanvasForKeys() {
-    if (state.edit) $('#drawflow').focus({ preventScroll: true });
-  }
-
-  // The Delete key prefers a selected line; one picked before a node is chosen elsewhere must not be what it removes.
-  function clearLineSelection() {
-    if (!editor || !editor.connection_selected) return;
-    editor.connection_selected.classList.remove('selected');
-    editor.connection_selected = null;
-  }
-
-  function removeEditNode(nodeId) {
-    const edit = state.edit;
-    if (!edit) return;
-    const entry = [...drawIds].find(([, id]) => id === nodeId);
-    if (editCanvasLive() && entry) {
-      editor.removeNodeId(entry[0]);
-      return;
-    }
-    edit.nodes = edit.nodes.filter((n) => n.id !== nodeId);
-    edit.edges = removeNodeEdges(edit.edges, nodeId);
-    if (state.selectedNode === nodeId) state.selectedNode = null;
-    state.graphKey = '';
-    renderGraph();
-    editChanged(true);
-  }
-
-  // The delete button and the Delete key both act on this node.
-  function selectedEditNode() {
-    return editSelection(state.edit, state.selectedNode);
-  }
-
-  function renderGraphTools() {
-    const tools = $('#graphTools');
-    const id = selectedEditNode();
-    const node = id ? state.edit.nodes.find((n) => n.id === id) : null;
-    tools.hidden = !node;
-    if (!node) { tools.innerHTML = ''; return; }
-    tools.innerHTML = '<span>선택: <b>' + esc(node.label) + '</b> <span class="dim">' + esc(node.id) + '</span></span><button type="button" class="danger" id="nodeDelete">노드 삭제</button>';
-    $('#nodeDelete').onclick = () => removeEditNode(node.id);
-  }
-
-  function markSelected() {
-    const selected = state.edit ? selectedEditNode() : state.selectedNode || defaultNode();
-    $('#drawflow').querySelectorAll('.drawflow-node').forEach((el) => el.classList.toggle('sel', drawIds.get(el.id) === selected));
-    markIssues();
-    renderGraphTools();
-  }
-
-  function fitGraph() {
-    if (!editor) return;
-    const nodes = [...$('#drawflow').querySelectorAll('.drawflow-node')];
-    const box = $('#drawflow');
-    if (!nodes.length || !box.clientWidth) return;
-    const right = Math.max(...nodes.map((n) => n.offsetLeft + n.offsetWidth)) + 60;
-    const bottom = Math.max(...nodes.map((n) => n.offsetTop + n.offsetHeight)) + 170;
-    // Below this the step text is unreadable; a wider flow is shown at this size, panned to the focused step.
-    const MIN_SCALE = 0.8;
-    const scale = Math.max(MIN_SCALE, Math.min(1, box.clientWidth / right, box.clientHeight / bottom));
-    let x = 0;
-    if (right * scale > box.clientWidth) {
-      const focus = nodes.find((n) => drawIds.get(n.id) === (state.selectedNode || defaultNode())) || nodes[0];
-      const center = (focus.offsetLeft + focus.offsetWidth / 2) * scale;
-      x = Math.round(Math.min(0, Math.max(box.clientWidth - right * scale, box.clientWidth / 2 - center)));
-    }
-    editor.zoom = scale;
-    editor.zoom_last_value = scale;
-    editor.canvas_x = x;
-    editor.canvas_y = 0;
-    editor.precanvas.style.transformOrigin = '0 0';
-    editor.precanvas.style.transform = 'translate(' + x + 'px, 0px) scale(' + scale + ')';
+  function wireRows(box, editing) {
+    box.querySelectorAll('[data-step]').forEach((el) => {
+      const id = el.dataset.step;
+      el.onclick = () => { if (!editing || !stepDrag) selectStep(id, editing); };
+      if (!editing) return;
+      el.addEventListener('keydown', (e) => {
+        if (!state.edit || stepDrag) return;
+        const dir = e.altKey && e.key === 'ArrowLeft' ? -1 : e.altKey && e.key === 'ArrowRight' ? 1 : 0;
+        if (dir) {
+          e.preventDefault();
+          if (applyOpenLaneRename()) updateSteps(shiftStep(state.edit, id, dir), id);
+        } else if (e.key === 'Delete') {
+          e.preventDefault();
+          if (!e.repeat) removeEditNode(id);
+        }
+      });
+      el.addEventListener('dragstart', (e) => {
+        if (!state.edit) { e.preventDefault(); return; }
+        if (laneRename !== null) {
+          // Applying the name replaces the dragged element, so only the next drag can go on.
+          e.preventDefault();
+          finishLaneRename(true);
+          return;
+        }
+        stepDrag = { id, element: el, drop: null };
+        el.classList.add('dragging');
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', id);
+        }
+      });
+      el.addEventListener('dragend', () => finishStepDrag());
+      wireStepDrop(el, { before: id });
+    });
+    box.querySelectorAll('[data-lane-end]').forEach((el) => wireStepDrop(el, { endOf: Number(el.dataset.laneEnd) }));
+    box.querySelectorAll('[data-lane-name]').forEach((el) => {
+      el.onclick = () => openLaneRename(Number(el.dataset.laneName));
+    });
+    box.querySelectorAll('[data-add-kind]').forEach((el) => {
+      el.onclick = () => addEditNode(el.dataset.addKind, el.dataset.after || null);
+    });
   }
 
   function defaultNode() {
@@ -3896,12 +4148,7 @@
     if (el) el.scrollTop = saved.top;
   }
 
-  // Run events re-render the side panel; while editing only edit actions may, so the form keeps its input.
-  function renderSide(force) {
-    if (state.edit) {
-      if (force) renderEditSide();
-      return;
-    }
+  function renderSide() {
     const side = $('#side');
     const saved = savePanelState(side);
     side.dataset.selectionSeq = String(selection.seq);
@@ -3933,26 +4180,83 @@
   }
 
   function rolePickerOptions(writes) {
-    return { combos: state.meta?.combos, writes, allowFullAccess: state.defs?.allowFullAccess, geminiWrite: state.meta?.geminiWrite };
+    return {
+      models: state.meta?.models, combos: state.meta?.combos, disabledAis: state.meta?.disabledAis,
+      writes, allowFullAccess: state.defs?.allowFullAccess, geminiWrite: state.meta?.geminiWrite,
+      refreshDisabled: state.flowOff || !state.meta,
+      refreshing: refreshingModels === flowEpoch, refreshError: modelRefreshError,
+    };
   }
 
-  function wireRoleChips(box, list, update) {
+  const roleBoxRenders = new WeakMap();
+
+  function fullAccessText() {
+    const allowed = state.defs?.allowFullAccess;
+    return (allowed === true ? '켜짐' : allowed === false ? '꺼짐' : '알 수 없음') + ' (전역 설정)';
+  }
+
+  function renderEditPolicy() {
+    for (const panel of [$('#conductor'), $('#editSide')]) {
+      panel.querySelectorAll('[data-role-field]').forEach((box) => roleBoxRenders.get(box)?.());
+    }
+    const access = $('#editFullAccess');
+    const text = fullAccessText();
+    if (access && access.textContent !== text) access.textContent = text;
+  }
+
+  function wireRoleChips(root, box, list, writes, update, render, markup = rolePickerContentsHtml(list, rolePickerOptions(writes))) {
     const field = box.dataset.roleField;
-    const change = (next, focusPicker) => {
-      update(next);
-      renderSide(true);
-      if (focusPicker) {
-        const chips = [...$('#side').querySelectorAll('[data-role-field]')].find((el) => el.dataset.roleField === field);
-        chips?.querySelector('summary').focus();
+    const findBox = () => [...root.querySelectorAll('[data-role-field]')].find((el) => el.dataset.roleField === field);
+    const redraw = (focus, keepOpen) => {
+      const open = keepOpen && box.querySelector('details')?.open;
+      const scroll = open ? box.querySelector('.role-choices').scrollTop : 0;
+      render();
+      const next = findBox();
+      if (open && next) {
+        next.querySelector('details').open = true;
+        next.querySelector('.role-choices').scrollTop = scroll;
       }
+      if (focus) next?.querySelector(focus)?.focus();
     };
     box.querySelectorAll('[data-role-add]:not([disabled])').forEach((button) => {
-      button.onclick = () => change(addRole(list, JSON.parse(button.dataset.roleAdd)), true);
+      button.onclick = () => {
+        update(addRole(list, JSON.parse(button.dataset.roleAdd)));
+        redraw('summary', true);
+      };
     });
     box.querySelectorAll('[data-role-remove]').forEach((button) => {
-      button.onclick = () => change(removeRole(list, Number(button.dataset.roleRemove)), true);
+      button.onclick = () => {
+        update(removeRole(list, Number(button.dataset.roleRemove)));
+        redraw('summary', true);
+      };
     });
+    const refresh = box.querySelector('[data-model-refresh]');
     let from = null;
+    roleBoxRenders.set(box, () => {
+      if (from !== null) return;
+      const html = rolePickerContentsHtml(list, rolePickerOptions(writes));
+      if (html === markup) return;
+      const open = box.querySelector('details').open;
+      const scroll = box.querySelector('.role-choices').scrollTop;
+      const active = document.activeElement;
+      const focused = box.contains(active);
+      box.innerHTML = html;
+      box.querySelector('details').open = open;
+      box.querySelector('.role-choices').scrollTop = scroll;
+      wireRoleChips(root, box, list, writes, update, render, html);
+      if (!focused) return;
+      const same = [['roleAdd', '[data-role-add]'], ['roleRemove', '[data-role-remove]'], ['modelRefresh', '[data-model-refresh]']]
+        .filter(([key]) => key in active.dataset)
+        .flatMap(([key, selector]) => [...box.querySelectorAll(selector)].filter((el) => el.dataset[key] === active.dataset[key]))[0];
+      (same && !same.disabled ? same : box.querySelector('summary')).focus({ preventScroll: true });
+    });
+    refresh.onclick = async () => {
+      if (state.flowOff || !state.meta || refreshingModels === flowEpoch) return;
+      const read = refreshModels();
+      renderEditPolicy();
+      await read;
+      renderEditPolicy();
+    };
     box.querySelectorAll('[data-role-index]').forEach((chip) => {
       const to = Number(chip.dataset.roleIndex);
       chip.ondragstart = (e) => {
@@ -3968,24 +4272,29 @@
       chip.ondrop = (e) => {
         if (from === null) return;
         e.preventDefault();
-        if (from !== to) change(moveRole(list, from, to), false);
+        if (from !== to) {
+          update(moveRole(list, from, to));
+          redraw(null, false);
+        }
         from = null;
       };
-      chip.ondragend = () => { from = null; };
+      chip.ondragend = () => {
+        from = null;
+        roleBoxRenders.get(box)?.();
+      };
     });
   }
 
   function nodeFormHtml(node, edit, chips, tab, commands) {
     const fields = formFieldsFor(node.kind, node);
     const has = (f) => fields.includes(f);
-    const labelOf = (id) => (edit.nodes.find((n) => n.id === id) || { label: id }).label;
     const parts = ['<label>이름<input type="text" data-field="label" data-live value="' + esc(node.label) + '"></label>'];
     if (has('roles') && node.kind !== 'implement') {
       parts.push('<fieldset><span>담당</span>' + chips(rolesOfNode(node), 'roles', false) + '</fieldset>');
     }
-    if (has('instruction')) {
-      parts.push('<label>지시문<textarea data-field="instruction" data-live placeholder="비우면 기본 지시문">' + esc(node.instruction || '') + '</textarea></label>');
-    }
+    const instruction = has('instruction')
+      ? '<label>지시문<textarea data-field="instruction" data-live placeholder="비우면 기본 지시문">' + esc(node.instruction || '') + '</textarea></label>' : '';
+    if (instruction && node.kind !== 'review') parts.push(instruction);
     const onFail = node.onFail || { mode: 'ask' };
     const modeNames = { ask: '멈추고 묻기', retry: '다시 시도 뒤 묻기', skip: '건너뛰기' };
     parts.push('<div class="pair"><label>실패 시<select data-field="onFail.mode">'
@@ -4013,49 +4322,52 @@
       };
       parts.push('<section class="implement-panel" aria-label="' + (IMPLEMENT_TAB_NAMES[tab] || '반복') + '">' + panels[tab]() + '</section>');
     }
-    if (has('review.maxRework')) parts.push(numberHtml('review.maxRework', node.review && node.review.maxRework, '되돌림 횟수(0~5)', '기본 2'));
     if (has('reworkTo')) {
-      const target = node.kind === 'review' ? node.review && node.review.reworkTo : node.approve && node.approve.reworkTo;
-      const none = node.kind === 'review' ? '없음 — 반려 선을 그으세요' : '없음 — 실행할 때는 바로 앞 작성·구현 단계가 기본 반려 대상이 되고, 보기 화면에 그 선이 나옵니다';
-      parts.push('<div class="ro"><span>반려 대상</span><span>' + esc(target ? labelOf(target) : none) + '</span><span class="why">도식의 반려 선으로 정합니다.</span></div>');
+      const target = node.review?.reworkTo || node.approve?.reworkTo || '';
+      const targets = reworkTargets(edit, node).map(({ id, label }) => ({ value: id, text: (label || id) + ' 단계로 되돌리기' }));
+      const none = node.kind === 'review' || !hasWorkBefore(edit, node) ? '되돌릴 단계를 고르세요' : '바로 앞 작성·구현 단계로 되돌리기';
+      const problem = reworkProblem(edit, node);
+      if (target && !targets.some((item) => item.value === target)) {
+        targets.push({ value: target, text: (nodeOf(edit, target)?.label || target) + ' 단계로 되돌리기' });
+      }
+      parts.push('<label>고칠 것이 있으면<select id="editReworkTo">' + optionsHtml([{ value: '', text: none }, ...targets], target)
+        + '</select></label>' + (problem ? '<div class="err">' + esc(problem) + '</div>' : ''));
     }
+    if (has('review.maxRework')) parts.push(numberHtml('review.maxRework', node.review && node.review.maxRework, '되돌림 횟수(0~5)', '기본 2'));
+    if (instruction && node.kind === 'review') parts.push(instruction);
     if (has('fullAccess')) {
-      const access = state.defs && typeof state.defs.allowFullAccess === 'boolean' ? (state.defs.allowFullAccess ? '켜짐' : '꺼짐') : '알 수 없음';
-      parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span>' + esc(access) + ' (전역 설정)</span><span class="why">설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.</span></div>');
+      parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span id="editFullAccess">' + fullAccessText() + '</span><span class="why">설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.</span></div>');
     }
     return '<div class="node-form">' + parts.join('') + '</div>';
   }
 
-  function renderFlowSettings(side, edit) {
+  function renderConductor() {
+    const box = $('#conductor');
+    const edit = state.edit;
+    box.hidden = !edit;
+    if (!edit) { box.innerHTML = ''; return; }
     const list = edit.conductor?.roles || [];
     const autoProceed = edit.conductor?.autoProceed;
-    side.innerHTML = '<h2>흐름 설정</h2><div class="node-form">'
-      + '<label>이름<input id="editName" type="text" value="' + esc(edit.name) + '"' + (state.editBusy ? ' disabled' : '') + '></label>'
-      + '<fieldset><div><b>지휘자</b> <span class="why">— 판단할 자리마다 부르는 AI. 실행 내내 같은 대화</span></div>'
+    box.innerHTML = '<h2>지휘자</h2><div class="node-form">'
       + roleChipsHtml(list, 'conductor.roles', rolePickerOptions(false))
-      + '<div class="why">맡는 일: 작업 브리프 보강 · 리뷰 지적 판정 · 실패·소진 때 다음 수 · 합치기 충돌 · 구현 AI의 질문</div>'
       + '<label class="check"><input id="conductorAutoProceed" type="checkbox"' + (autoProceed !== false ? ' checked' : '')
-      + (list.length ? '' : ' disabled') + '>결정하고 바로 진행 <span class="why">(확신 없을 때만 사람에게)</span></label></fieldset></div>';
-    $('#editName').oninput = (e) => {
-      edit.name = e.currentTarget.value;
-      renderEditBar();
-    };
+      + (list.length ? '' : ' disabled') + '>결정하고 바로 진행 <span class="why">(확신 없을 때만 사람에게)</span></label></div>';
     $('#conductorAutoProceed').onchange = (e) => {
       applyConductor(edit, list, e.currentTarget.checked);
       renderEditBar();
     };
-    wireRoleChips(side.querySelector('[data-role-field]'), list, (next) => {
+    wireRoleChips(box, box.querySelector('[data-role-field]'), list, false, (next) => {
       applyConductor(edit, next, edit.conductor?.autoProceed);
       renderEditBar();
-    });
+    }, renderConductor);
   }
 
   function renderEditSide() {
-    const side = $('#side');
+    const side = $('#editSide');
     const edit = state.edit;
     const id = selectedEditNode();
-    const raw = id ? edit.nodes.find((n) => n.id === id) : null;
-    if (!raw) { state.implementTab = null; renderFlowSettings(side, edit); return; }
+    const raw = id ? nodeOf(edit, id) : null;
+    if (!raw) { state.implementTab = null; side.innerHTML = ''; return; }
     const node = withLineRework(raw, edit.edges);
     const tabs = node.kind === 'implement' ? implementTabs(node) : [];
     const previous = state.implementTab;
@@ -4064,22 +4376,47 @@
     const commands = state.meta?.commands;
     const roleLists = new Map();
     const chips = (list, path, writes) => {
-      roleLists.set(path, list);
+      roleLists.set(path, { list, writes });
       return roleChipsHtml(list, path, rolePickerOptions(writes));
     };
     const wireRoles = (root) => root.querySelectorAll('[data-role-field]').forEach((box) => {
       const path = box.dataset.roleField;
-      wireRoleChips(box, roleLists.get(path), (list) => updateEditNode(id, (n) => applyRoles(n, path, list)));
+      const { list, writes } = roleLists.get(path);
+      wireRoleChips(side, box, list, writes, (next) => updateEditNode(id, (n) => applyRoles(n, path, next)), () => renderEditSide());
     });
+    const position = orderedNodes(edit).findIndex((n) => n.id === id);
+    const canSplit = lanesOf(edit).some((lane) => lane.ids.indexOf(id) > 0);
     side.innerHTML = '<h2>선택한 단계</h2><div><b>' + esc(KIND_NAMES[node.kind] || node.kind) + '</b> <span class="dim">' + esc(node.id) + '</span></div>'
-      + '<div id="nodeIssues"></div>' + nodeFormHtml(node, edit, chips, tab, commands);
+      + '<div id="nodeIssues"></div>' + nodeFormHtml(node, edit, chips, tab, commands)
+      + '<div class="step-tools">'
+      + '<button type="button" id="stepBack"' + (position === 0 ? ' disabled' : '') + '>← 앞으로</button>'
+      + '<button type="button" id="stepForward"' + (position === edit.nodes.length - 1 ? ' disabled' : '') + '>뒤로 →</button>'
+      + '<button type="button" id="stepSplit"' + (canSplit ? '' : ' disabled') + '>여기부터 새 큰 단계</button>'
+      + '<button type="button" id="nodeDelete" class="danger"' + (edit.nodes.length <= 1 ? ' disabled' : '') + '>단계 삭제</button></div>';
+    const target = $('#editReworkTo');
+    if (target) target.onchange = () => {
+      if (target.value && !reworkTargets(edit, node).some((n) => n.id === target.value)) return;
+      updateSteps({ edges: setRework(edit.edges, id, target.value || null) }, id);
+      $('#editReworkTo')?.focus();
+    };
+    for (const [selector, dir] of [['#stepBack', -1], ['#stepForward', 1]]) {
+      $(selector).onclick = () => {
+        if (stepDrag || !applyOpenLaneRename()) return;
+        updateSteps(shiftStep(state.edit, id, dir), id);
+        const button = $(selector);
+        if (!button.disabled) button.focus();
+      };
+    }
+    const split = $('#stepSplit');
+    if (split) split.onclick = () => { if (applyOpenLaneRename()) updateSteps(splitLane(state.edit, id), id); };
+    $('#nodeDelete').onclick = () => removeEditNode(id);
     renderNodeIssues();
     wireRoles(side);
     wireImplementControls(side, side, id, commands);
     side.querySelectorAll('[data-implement-tab]').forEach((button) => {
       button.onclick = () => {
         state.implementTab.tab = button.dataset.implementTab;
-        renderSide(true);
+        renderEditSide();
         side.querySelector('[data-implement-tab][aria-pressed="true"]')?.focus();
       };
     });
@@ -4113,7 +4450,7 @@
         el.onchange = () => {
           updateEditNode(id, (n) => applyFormValue(n, field, read(), state.meta && state.meta.combos));
           // Other rows depend on these choices, and the click that changed the select is over.
-          renderSide(true);
+          renderEditSide();
         };
       }
     });
@@ -4125,7 +4462,7 @@
       const field = el.dataset.implementEdit;
       const read = () => el.type === 'checkbox' ? el.checked : el.value;
       const apply = () => updateEditNode(id, (n) => applyImplementEdit(n, field, read(), commands));
-      const redraw = () => { apply(); renderSide(true); };
+      const redraw = () => { apply(); renderEditSide(); };
       if (el.tagName === 'BUTTON') el.onclick = redraw;
       else if (field === 'tierOrder') {
         const validate = () => {
@@ -4170,9 +4507,7 @@
     const next = change(edit.nodes[index]);
     if (stableJson(next) === stableJson(edit.nodes[index])) return;
     edit.nodes = edit.nodes.map((n, i) => (i === index ? next : n));
-    refreshCanvasNode(nodeId);
     renderEditBar();
-    renderGraphTools();
   }
 
   function fitNumberBox(el, nodeId, field) {
@@ -4180,24 +4515,10 @@
     if (!node) return;
     el.value = formNumberValue(node, field);
     if (field !== 'onFail.times' || (node.onFail && node.onFail.mode === 'retry')) return;
-    const mode = $('#side').querySelector('[data-field="onFail.mode"]');
+    const mode = $('#editSide').querySelector('[data-field="onFail.mode"]');
     if (mode) mode.value = node.onFail ? node.onFail.mode : 'ask';
     const box = el.closest('label');
     if (box) box.remove();
-  }
-
-  function refreshCanvasNode(nodeId) {
-    if (!editCanvasLive()) return;
-    const node = state.edit.nodes.find((n) => n.id === nodeId);
-    const entry = [...drawIds].find(([, id]) => id === nodeId);
-    const content = node && entry && $('#drawflow').querySelector('#' + entry[0] + ' .drawflow_content_node');
-    if (!content) return;
-    content.innerHTML = nodeHtml(node, nodeNumbers(state.edit)[nodeId] - 1, null);
-    // A node can grow a line (plan, per-task review); its lines must follow the moved ports.
-    editor.updateConnectionNodes(entry[0]);
-    const box = $('#drawflow');
-    box.querySelectorAll('.connection.node_in_' + entry[0] + '.edge-reject .edge-label').forEach((t) => { t.textContent = '반려 → ' + node.label; });
-    box.querySelectorAll('.connection.node_in_' + entry[0] + ' .edge-label, .connection.node_out_' + entry[0] + ' .edge-label').forEach(placeLabel);
   }
 
   function wireSide(run, step) {
@@ -4282,32 +4603,37 @@
   }
 
   $('#flowSelect').onchange = () => {
-    if (!leaveEdit()) {
-      $('#flowSelect').value = state.flowId;
-      return;
-    }
     state.selectedNode = null;
-    state.defNotice = null;
-    state.savedIssues = null;
     renderAll();
-    loadDefs();
   };
-  $('#flowEdit').onclick = () => editFlow();
-  $('#flowCopy').onclick = copyFlow;
-  $('#flowDelete').onclick = deleteFlow;
+  $('#viewEdit').onclick = () => showView('edit');
+  $('#viewRuns').onclick = () => showView('runs');
+  $('#flowNew').onclick = newFlow;
   $('#editSave').onclick = saveEdit;
-  $('#editCancel').onclick = cancelEdit;
-  // The dashboard asks this before it hides the Flow tab; hiding fires no beforeunload.
+  $('#editCancel').onclick = () => { if (hasUnsavedEdit()) reloadEdit(true); };
+  // Hiding the dashboard tab fires no beforeunload.
   window.flowCanLeave = () => {
-    if (!leaveEdit()) return false;
-    editRequestSeq++;
-    renderAll();
+    if (!confirmLeavingEdit()) return false;
+    const edit = state.edit;
+    if (edit && (hasUnsavedEdit() || flowRename !== null || laneRename !== null)) {
+      const source = sourceFor(state.defs, edit);
+      openEdit(source ? editFrom(source, edit.origin === 'preset') : null, state.editNode);
+    }
     return true;
   };
   // Asked when Flow goes off under the open tab: the answer decides whether the page is kept, so it must not prompt.
-  window.flowHasUnsaved = () => needsLeaveConfirm(state.edit);
+  window.flowHasUnsaved = hasUnsavedEdit;
+  window.addEventListener('blur', () => finishStepDrag());
+  for (const event of ['pointerup', 'pointercancel', 'keyup', 'blur']) {
+    window.addEventListener(event, releaseActionPress);
+  }
+  window.addEventListener('focus', () => { if (!state.flowOff) loadMeta(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!state.flowOff && document.visibilityState === 'visible') loadMeta();
+  });
+  $('#editSide').addEventListener('focusout', () => setTimeout(syncEdit, 0));
   window.addEventListener('beforeunload', (e) => {
-    if (!needsLeaveConfirm(state.edit)) return;
+    if (!hasUnsavedEdit()) return;
     e.preventDefault();
     e.returnValue = '';
   });

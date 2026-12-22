@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { confirmEnded, endHandle, type AgentRequest, type AgentResult } from '../src/flow/agents.js';
 import { resolveDefinition } from '../src/flow/catalog.js';
-import { FlowPolicy } from '../src/flow/policy.js';
+import { aiOffReason, FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, EXECUTORS, commitBase, reworkNotes } from '../src/flow/steps.js';
@@ -369,7 +369,7 @@ test('preflight allows a Claude implementation only with full access and still r
     node.roles = [{ ai, model: combo.model, effort: combo.effort }];
     return def;
   };
-  const claudeProblems = fx.engine.preflight(withAi('claude'), 'implement').filter((r) => r.includes('(claude)') && r.includes('"implement"'));
+  const claudeProblems = fx.engine.preflight(withAi('claude'), 'implement').filter((r) => r.includes('(claude)') && r.includes('단계 "Implement"'));
   assert.deepEqual(claudeProblems, []);
   assert.ok(fx.engine.preflight(withAi('gemini'), 'implement').some((r) => r.includes('(gemini)')));
   fx.setPolicy({ allowFullAccessImplement: false });
@@ -400,10 +400,10 @@ test('(i) a step start rechecks the policy, and preflight reports combinations a
   const resolved = fx.catalog.resolve('sdd');
   assert.ok(resolved.ok);
   const reasons = fx.engine.preflight(resolved.def, 'chat');
-  assert.ok(reasons.some((r) => r.includes('"chat"') && r.includes('claude')), reasons.join('\n'));
-  assert.ok(reasons.some((r) => r.includes('"plan"')), reasons.join('\n'));
+  assert.ok(reasons.some((r) => r.includes('단계 "Design"') && r.includes('claude')), reasons.join('\n'));
+  assert.ok(reasons.some((r) => r.includes('단계 "Write plan"')), reasons.join('\n'));
   assert.deepEqual(fx.engine.preflight(resolved.def, 'implement'), []);
-  await rejectsWith(fx.start({ defId: 'sdd' }), 'bad_request', /chat/);
+  await rejectsWith(fx.start({ defId: 'sdd' }), 'bad_request', /단계 "Design"/);
 
   const fx2 = setup(t);
   const hold = deferred<Partial<AgentResult>>();
@@ -437,8 +437,8 @@ test('a run stops with the reason when its AI was turned off meanwhile', async (
 
   const template = PRESETS.find((p) => p.id === 'design-then-implement')!;
   const reasons = fx.engine.preflight(template, 'implement');
-  assert.deepEqual(reasons, ['implement', 'review'].map((node) =>
-    `노드 "${node}" roles(codex): Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)`));
+  assert.deepEqual(reasons, ['Implement', 'Review'].map((name) =>
+    `단계 "${name}" roles(codex): Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)`));
 });
 
 test('a permission turned off while the call is being prepared stops it', async (t) => {
@@ -1249,7 +1249,7 @@ test('a withdrawn reviewer or retry combination is checked immediately before di
     held.resolve(retry ? FAIL('retry me') : {});
     await fx.pauseOf(id, 'failure');
     const pause = fx.pause(id);
-    assert.ok(pause.kind === 'failure' && pause.permission && /허용 목록에 없는 조합/.test(pause.error));
+    assert.ok(pause.kind === 'failure' && pause.permission && pause.error.includes(retry ? aiOffReason('codex') : aiOffReason('claude')), JSON.stringify(pause));
     assert.deepEqual(fx.agent.roles(), ['implement']);
     await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /권한/);
   }
@@ -1469,19 +1469,19 @@ test('a fallback thread goes on while the fallback runs and ends when the first 
   assert.deepEqual(run.steps.chat.attempts.map((a) => [a.roleIndex, a.fellBack?.length ?? 0]), [[0, 0], [1, 1], [1, 1], [0, 0]]);
 });
 
-test('a combo outside the allowed list anywhere in the definition refuses the start', async (t) => {
+test('a combo outside the allowed list anywhere in the definition refuses a new start but not the run already going', async (t) => {
   const outside = { ai: 'claude', model: 'claude-x', effort: 'low' } as const;
   const tiers = {
-    order: ['상', '하'], rest: '하',
-    rules: [{ tier: '상', when: [[{ kind: 'files' as const, op: 'gte' as const, value: 3 }]] }],
+    order: ['상', '하'], rest: '상',
+    rules: [{ tier: '하', when: [[{ kind: 'files' as const, op: 'gte' as const, value: 3 }]] }],
     roles: { 상: [{ ...CODEX_M }, { ...outside }], 하: [{ ...CODEX_M }] },
   };
   const def = linearDef('tiered', [
     { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'sequential', tiers } },
     { id: 'report', kind: 'report' },
   ]);
-  let codexBusy = true;
-  const fx = setup(t, { defs: [def], combos: [...COMBOS, outside], limitsFor: (ai) => (ai === 'codex' && codexBusy ? busy(90) : null) });
+  let claudeBusy = true;
+  const fx = setup(t, { defs: [def], combos: [...COMBOS, outside], limitsFor: (ai) => (ai === 'codex' || claudeBusy ? busy(90) : null) });
   const resolved = fx.catalog.resolve(def.id);
   assert.ok(resolved.ok);
   assert.deepEqual(fx.engine.preflight(resolved.def, 'implement'), []);
@@ -1490,15 +1490,101 @@ test('a combo outside the allowed list anywhere in the definition refuses the st
 
   fx.setPolicy({ combos: COMBOS.map((c) => ({ ...c })) });
   const problems = fx.engine.preflight(resolved.def, 'implement');
-  assert.deepEqual(problems, ['노드 "implement" implement.tiers.roles.상(claude): 허용 목록에 없는 조합 (claude, claude-x, low)']);
-  await rejectsWith(fx.start({ defId: def.id }), 'bad_request', /implement\.tiers\.roles\.상/);
+  assert.deepEqual(problems, ['단계 "implement" implement.tiers.roles.상(claude): 모델 목록을 아직 읽지 못해 claude-x low를 확인할 수 없음']);
+  await rejectsWith(fx.start({ defId: def.id }), 'bad_request', /단계 "implement"\(claude\): 모델 목록을 아직 읽지 못해 claude-x low를 확인할 수 없음/);
 
-  codexBusy = false;
+  claudeBusy = false;
   await fx.engine.resolve(id, 'implement', 'recheck');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.calls.map(({ ai, model, effort }) => ({ ai, model, effort })), [outside]);
+});
+
+function listedPolicy(fx: ReturnType<typeof setup>, listed: ReadonlyArray<{ ai: string; model: string; effort: string }>, over: Record<string, unknown> = {}) {
+  const models = {
+    has: (ai: string, model: string, effort: string) => listed.some((c) => c.ai === ai && c.model === model && c.effort === effort),
+    view: () => ({ list: [], readAt: 1 }),
+  };
+  return new FlowPolicy({ ...fx.config, ...over }, { models });
+}
+
+test('a start names the step and the model that left the list', async (t) => {
+  const astra = { ai: 'codex', model: 'gpt-6.1-astra', effort: 'high' } as const;
+  const def = linearDef('left-list', [
+    { id: 'plan-step', label: '계획 쓰기', kind: 'write', roles: [{ ...astra }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.policyBox.current = listedPolicy(fx, [astra]);
+  const resolved = fx.catalog.resolve(def.id);
+  assert.ok(resolved.ok);
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'plan-step'), []);
+
+  fx.policyBox.current = listedPolicy(fx, []);
+  const refused = await rejectsWith(fx.start({ defId: def.id }), 'bad_request');
+  assert.ok(refused.message.includes('단계 "계획 쓰기"'), refused.message);
+  assert.ok(refused.message.includes('이 PC의 모델 목록에 없는 모델: gpt-6.1-astra high'), refused.message);
+  assert.deepEqual(fx.engine.preflight(resolved.def, 'plan-step'),
+    ['단계 "계획 쓰기" roles(codex): 이 PC의 모델 목록에 없는 모델: gpt-6.1-astra high']);
+  assert.equal(fx.store.list().length, 0);
+});
+
+test('a run already going is not stopped by the model list', async (t) => {
+  const astra = { ai: 'codex', model: 'gpt-6.3-astra', effort: 'high' } as const;
+  const def = linearDef('list-changes', [
+    { id: 'implement', kind: 'implement', roles: [{ ...astra }], implement: { mode: 'sequential' } },
+    { id: 'review', kind: 'review', roles: [{ ...astra }], review: { reworkTo: 'implement' } },
+    { id: 'report', kind: 'report' },
+  ], [['review', 'implement']]);
+  const fx = setup(t, { defs: [def] });
+  fx.policyBox.current = listedPolicy(fx, [astra]);
+  const held = deferred<Partial<AgentResult>>();
+  fx.agent.script = () => (fx.agent.calls.length === 1 ? held.promise : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => fx.agent.calls.length === 1);
+
+  fx.policyBox.current = listedPolicy(fx, []);
+  held.resolve(FAIL('한 번 실패'));
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && !pause.permission, JSON.stringify(pause));
+  await fx.engine.resolve(id, 'implement', 'retry');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['implement', 'implement', 'review']);
+  for (const { ai, model, effort } of fx.agent.calls) assert.deepEqual({ ai, model, effort }, astra);
+});
+
+test('an AI without a combination is reported as off', async (t) => {
+  for (const [ai, reason] of [['gemini', aiOffReason('gemini')], ['claude', 'Claude 조합이 없음(config.json의 flow.combos)']] as const) {
+    const def = linearDef('no-combination', [
+      { id: 'talk', label: '이야기', kind: 'chat', roles: [{ ai }, { ai, model: 'some-model', effort: 'high' }] },
+      { id: 'report', kind: 'report' },
+    ]);
+    const fx = setup(t, { defs: [def], combos: COMBOS.filter((c) => c.ai !== ai) });
+    const refused = await rejectsWith(fx.start({ defId: def.id }), 'bad_request');
+    assert.equal(refused.message, `흐름을 쓸 수 없음: 단계 "이야기"(${ai}): ${reason}`);
+    assert.deepEqual(fx.engine.preflight(def, 'talk'), Array(2).fill(`단계 "이야기" roles(${ai}): ${reason}`));
+  }
+});
+
+test('a run already going stops when its AI is turned off', async (t) => {
+  const astra = { ai: 'codex', model: 'gpt-6.3-astra', effort: 'high' } as const;
+  const def = linearDef('turned-off', [
+    { id: 'plan-step', label: '계획 쓰기', kind: 'write', roles: [{ ...astra }] },
+    { id: 'chat', label: '이야기', kind: 'chat', roles: [{ ...astra }] },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.policyBox.current = listedPolicy(fx, [astra]);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'chat');
+  const calls = fx.agent.calls.length;
+  fx.policyBox.current = listedPolicy(fx, [astra], { disabledAis: ['codex'] });
+  await fx.engine.chatSend(id, 'chat', '안녕');
+  await fx.pauseOf(id, 'failure');
   const pause = fx.pause(id);
   assert.ok(pause.kind === 'failure' && pause.permission === true, JSON.stringify(pause));
-  assert.match(pause.error, /implement\.tiers\.roles\.상/);
-  assert.deepEqual(fx.agent.calls, []);
+  assert.equal(pause.error, `단계 "이야기" roles(codex): ${aiOffReason('codex')}`);
+  assert.equal(fx.agent.calls.length, calls);
 });
 
 test('an old run file whose nodes carry ai, model and effort still runs', async (t) => {
@@ -1581,7 +1667,7 @@ test('a loop check command must be an allowed worktree command without a person 
   const fx = setup(t, { defs: [def] });
   const resolved = fx.catalog.resolve(def.id);
   assert.ok(resolved.ok, resolved.ok ? '' : resolved.reasons.join(' '));
-  const refusal = '노드 "loop": 반복의 확인 명령 check를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)';
+  const refusal = '단계 "loop": 반복의 확인 명령 check를 쓸 수 없음(허용 목록에 없거나 worktree 명령이 아니거나 사람 확인이 필요함)';
   const command = (over: Record<string, unknown>) => ({ commands: [{ id: 'check', label: '검사', run: ['node', '-v'], cwd: 'worktree', needsApprove: false, ...over }] });
   assert.deepEqual(fx.engine.preflight(resolved.def, 'loop'), [refusal]);
   fx.setPolicy(command({ cwd: 'repo' }));
@@ -3042,7 +3128,7 @@ test('a helper failure keeps the count and a permission refusal gives it back', 
   fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex').map((c) => ({ ...c })) });
   const refused = await ask('design');
   assert.ok(!refused.ok && refused.error.startsWith('권한 문제로 부를 수 없음: '), JSON.stringify(refused));
-  assert.match(refused.ok ? '' : refused.error, /허용 목록에 없는 조합 \(codex, codex-m, high\)/);
+  assert.ok(!refused.ok && refused.error.endsWith(`(codex): ${aiOffReason('codex')}`), JSON.stringify(refused));
   assert.equal(callsOfRole(fx, 'helper').length, 1);
   assert.deepEqual(fx.get(id).steps.implement.asks, { T1: 1 });
   fx.setPolicy({});

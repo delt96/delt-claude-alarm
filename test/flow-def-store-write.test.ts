@@ -72,6 +72,12 @@ function assertFlowError(code: FlowError['code'], message?: string) {
   };
 }
 
+function assertDuplicateName(error: unknown): boolean {
+  assert.ok(error instanceof InvalidDefinitionError, String(error));
+  assert.deepEqual(error.errors, [{ code: 'duplicate_name', message: 'Another flow has this name.' }]);
+  return true;
+}
+
 test('the first save creates the folder and file and stores only the input values', (t) => {
   const file = tempFile(t);
   const result = saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH }, { policy });
@@ -90,6 +96,65 @@ test('the first save creates the folder and file and stores only the input value
   assert.deepEqual(errors, []);
   assert.deepEqual(defs.map(({ id }) => id), [result.id]);
   assert.deepEqual(leftovers(file), []);
+});
+
+test('a step keeps its phase through a save and a reload', (t) => {
+  const file = tempFile(t);
+  const input = flow();
+  const nodes = input.nodes as Array<Record<string, unknown>>;
+  nodes[0].phase = '설계';
+  nodes[1].phase = '  ';
+  saveDefinition(file, { ...input, baseHash: NO_FILE_HASH });
+
+  const [stored] = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(stored.nodes[0].phase, '설계');
+  const { defs, errors } = loadDefinitions(file);
+  assert.deepEqual(errors, []);
+  assert.equal(defs[0].nodes[0].phase, '설계');
+  assert.equal(Object.hasOwn(stored.nodes[1], 'phase'), false);
+  assert.equal(Object.hasOwn(defs[0].nodes[1], 'phase'), false);
+});
+
+test('a flow without phases is written without them', (t) => {
+  const file = tempFile(t);
+  saveDefinition(file, { ...flow(), baseHash: NO_FILE_HASH });
+  assert.equal(fs.readFileSync(file, 'utf8').includes('"phase"'), false);
+});
+
+test('a new flow cannot take a used name', async (t) => {
+  for (const name of [' mine ', 'SDD', '\u00A0\u3000\u200BMiNe\u200B\u3000\u00A0', '\u2060école\u2060']) {
+    await t.test(JSON.stringify(name), (caseTest) => {
+      const file = tempFile(caseTest);
+      const hash = writeFile(file, JSON.stringify([userEntry('mine', 'Mine'), userEntry('school', 'École')]));
+      const bytes = fs.readFileSync(file);
+      assert.throws(() => saveDefinition(file, { ...flow(name), baseHash: hash }), assertDuplicateName);
+      assert.deepEqual(fs.readFileSync(file), bytes);
+    });
+  }
+});
+
+test('a flow keeps a name that was already doubled, but cannot move to one', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([
+    userEntry('first', 'Mine'), userEntry('second', 'Mine'), userEntry('third', 'Other'),
+  ]));
+  const kept = saveDefinition(file, { ...flow('Mine'), id: 'first', baseHash: hash });
+  const name = '\u00A0\u3000\u200BmINE\u2060';
+  const restyled = saveDefinition(file, { ...flow(name), id: 'first', baseHash: kept.hash });
+  assert.deepEqual(loadDefinitions(file).defs.map(({ name }) => name), [name, 'Mine', 'Other']);
+  const bytes = fs.readFileSync(file);
+
+  assert.throws(() => saveDefinition(file, { ...flow('Mine'), id: 'third', baseHash: restyled.hash }), assertDuplicateName);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
+test('a new flow may take a name held only by entries the catalog skips', (t) => {
+  const file = tempFile(t);
+  const hash = writeFile(file, JSON.stringify([
+    userEntry('first', 'Old'), userEntry('first', 'Mine'), { ...userEntry('broken', 'Mine'), edges: null },
+  ]));
+  const created = saveDefinition(file, { ...flow('Mine'), baseHash: hash });
+  assert.deepEqual(loadDefinitions(file).defs.map(({ id, name }) => [id, name]), [['first', 'Old'], [created.id, 'Mine']]);
 });
 
 test('saving with a stale hash is a conflict and leaves the file unchanged', (t) => {
@@ -164,25 +229,27 @@ test('any other rename failure is rethrown as is and still removes the temp file
   assert.equal(fs.existsSync(file), false);
 });
 
-test('preset ids are forbidden for overwrite and delete, ignoring case', (t) => {
+test('preset ids are forbidden for overwrite and delete', (t) => {
   const file = tempFile(t);
   const hash = writeFile(file, '[]');
-  for (const id of ['sdd', 'SDD', 'design-then-implement']) {
+  for (const id of ['sdd', 'design-then-implement']) {
     assert.throws(() => saveDefinition(file, { ...flow(), id, baseHash: hash }, { policy }), assertFlowError('forbidden'));
     assert.throws(() => deleteDefinition(file, id, hash), assertFlowError('forbidden'));
   }
   assert.throws(() => deleteDefinition(file, 'sdd', 'stale-hash'), assertFlowError('forbidden'));
 });
 
-test('a case variant of a preset id is forbidden even when the file holds it, and the file stays unchanged', (t) => {
+test('a user flow whose id differs from a preset only in case can be changed and deleted', (t) => {
   const file = tempFile(t);
-  const text = JSON.stringify([userEntry('SDD'), userEntry('Design-Then-Implement')]);
-  const hash = writeFile(file, text);
-  for (const id of ['SDD', 'Design-Then-Implement']) {
-    assert.throws(() => saveDefinition(file, { ...flow('Renamed'), id, baseHash: hash }, { policy }), assertFlowError('forbidden'));
-    assert.throws(() => deleteDefinition(file, id, hash), assertFlowError('forbidden'));
-  }
-  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  const hash = writeFile(file, JSON.stringify([userEntry('SDD')]));
+  assert.deepEqual(loadDefinitions(file).defs.map(({ id }) => id), ['SDD']);
+  assert.throws(() => saveDefinition(file, { ...flow('Renamed'), id: 'sdd', baseHash: hash }, { policy }), assertFlowError('forbidden'));
+  assert.throws(() => deleteDefinition(file, 'sdd', hash), assertFlowError('forbidden'));
+
+  const saved = saveDefinition(file, { ...flow('Renamed'), id: 'SDD', baseHash: hash }, { policy });
+  assert.deepEqual(loadDefinitions(file).defs.map(({ id, name }) => [id, name]), [['SDD', 'Renamed']]);
+  deleteDefinition(file, 'SDD', saved.hash);
+  assert.deepEqual(loadDefinitions(file).defs, []);
 });
 
 test('an id missing from the file is not found for overwrite and delete', (t) => {
@@ -379,7 +446,7 @@ test('a legacy node is saved in the new shape and a conductor is kept', (t) => {
   const { defs, errors } = loadDefinitions(file);
   assert.deepEqual(errors, []);
   assert.deepEqual(defs[0].conductor, { roles: [{ ai: 'claude' }], autoProceed: true });
-  saveDefinition(file, { ...flow(), baseHash: hashBytes(fs.readFileSync(file)) });
+  saveDefinition(file, { ...flow('Without conductor'), baseHash: hashBytes(fs.readFileSync(file)) });
   assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(file, 'utf8'))[1], 'conductor'), false);
 });
 

@@ -1,0 +1,66 @@
+<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>Flow 전체 목업</title><style>
+*{box-sizing:border-box;margin:0}body{background:#0b0d12;color:#e1e4ed;font:13px/1.5 'Segoe UI','Malgun Gothic',system-ui,sans-serif;padding:24px}
+.wrap{max-width:1380px;margin:auto}h1{font-size:21px}h2{font-size:16px;margin:36px 0 4px}p{color:#a5a9ba}
+.scr{background:#0f1117;border:1px solid #2a2d3a;border-radius:8px;margin:12px 0;overflow:hidden}
+.top{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #2a2d3a}.top b{font-size:15px;margin-right:auto}
+.g3{display:grid;grid-template-columns:300px minmax(0,1fr) 270px}.g3>div,.g2>div{padding:14px;min-width:0}.g3>div+div,.g2>div+div{border-left:1px solid #2a2d3a}
+.g2{display:grid;grid-template-columns:230px minmax(0,1fr) 330px}
+.btn{display:inline-block;border:1px solid #3a3e4e;border-radius:6px;padding:3px 10px;background:#1a1d27;white-space:nowrap}.btn.p{background:#e0a86d;color:#111;border-color:#e0a86d;font-weight:600}.btn.ok{border-color:#3dd68c;color:#3dd68c}.btn.on{border-color:#e0a86d;color:#e0a86d}
+.card{background:#1a1d27;border:1px solid #2a2d3a;border-radius:8px;padding:9px 11px;margin:8px 0}.card.sel{border-color:#e0a86d}
+.d{color:#8b8fa3;font-size:12px}.f{display:block;margin:9px 0 3px;color:#8b8fa3;font-size:12px}.in{background:#0f1117;border:1px solid #3a3e4e;border-radius:6px;padding:5px 9px;min-height:31px}
+.new,.chg{position:relative;outline:2px dashed #f5b942;outline-offset:3px;border-radius:6px}.chg{outline-color:#60a5fa}
+.no{position:absolute;top:-13px;left:-13px;width:21px;height:21px;border-radius:50%;background:#f5b942;color:#111;font:700 12px/21px 'Segoe UI';text-align:center;z-index:2}.chg>.no{background:#60a5fa}
+ol{margin:10px 0 0 22px;color:#c6c9d6}ol li{margin:4px 0}ol b{color:#fff}
+.chip{display:inline-block;border:1px solid #d97757;border-radius:12px;padding:0 8px;margin:2px 1px;font-size:12px;background:#222634;white-space:nowrap}.x{border-color:#10a37f}.g{border-color:#4285f4}
+.steps{display:flex;gap:4px;margin:4px 0 16px}.steps span{flex:1;border-top:4px solid #3a3e4e;padding-top:4px;font-size:12px;color:#8b8fa3}.steps .dn{border-color:#3dd68c}.steps .rn{border-color:#60a5fa;color:#fff}
+.msg{background:#1a1d27;border:1px solid #2a2d3a;border-radius:8px;padding:8px 11px;margin:9px 0;max-width:88%}.msg.u{margin-left:auto;background:#2a2620}.ev{border-left:3px solid #3dd68c;padding:3px 10px;margin:9px 0;color:#c6c9d6}
+.lane{display:grid;grid-template-columns:62px 1fr;gap:8px;align-items:center;margin:9px 0}.lane>i{font-style:normal;color:#8b8fa3}.nodes{display:flex;flex-wrap:wrap;gap:8px}
+.n{min-width:158px;width:auto!important;border:1px solid #3a3e4e;border-left:4px solid #60a5fa;border-radius:7px;background:#1a1d27;padding:6px 9px;width:158px}.n b{display:block}.n.h{border-left-color:#f5b942}.n.r{border-left-color:#a78bfa}.n.m{border-left-color:#3dd68c}.n.sel{outline:2px solid #e0a86d}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:7px 8px;border-bottom:1px solid #2a2d3a}th{color:#8b8fa3;font-weight:400}
+.e{display:inline-block;border:1px solid #3a3e4e;border-radius:5px;padding:0 8px;margin-right:4px;color:#8b8fa3}.e{padding:0 5px!important;margin-right:2px!important;font-size:12px}td:last-child{white-space:nowrap}.g2 td{padding:7px 3px}.e.on{background:#e0a86d;border-color:#e0a86d;color:#111}
+</style></head><body><div class="wrap">
+<h1>원하는 작업 방식을 웹에서 짜고, 세션 화면에서 요청하기</h1>
+<p>12월 21일에 예로 든 흐름을 기준으로 그렸습니다. <b style="color:#f5b942">노란 점선</b>은 새로 생기는 것, <b style="color:#60a5fa">파란 점선</b>은 바뀌는 것, 나머지는 지금 화면 그대로입니다. 모델 색: <span class="chip">Claude</span><span class="chip x">Codex</span><span class="chip g">Gemini</span></p>
+
+<h2>A. 흐름 만들기: Flow 화면</h2><p>Flow 화면은 흐름을 만들고 관리하는 곳입니다. 요청은 세션 화면에서 하고, 지난 실행은 "실행 기록"에서 봅니다.</p>
+<div class="scr"><div class="top"><b style="margin-right:14px">Flow</b><span class="btn on">흐름 편집</span><span class="btn" style="margin-right:auto">실행 기록</span><span class="d">저장 안 됨</span><span class="btn p">저장</span></div><div class="g2">
+<div><div class="chg" style="padding:8px"><span class="no">1</span><div class="d">흐름 목록</div>
+<div class="card sel"><b>내 작업 방식</b><div class="d">14단계 · 편집 중</div></div>
+<div class="card">Design then implement<div class="d">기본 · 4단계</div></div><div class="card">SDD<div class="d">기본 · 6단계</div></div><div class="card">Flow<div class="d">기본 · 6단계</div></div><span class="btn">+ 새 흐름</span></div>
+<div style="margin-top:26px;padding:8px" class="chg"><span class="no">2</span><div class="d">지휘자</div><span class="chip g">Neon medium</span><div class="d">판단하고 바로 진행. 확신이 없을 때만 나에게 묻기</div></div></div>
+<div><div class="d" style="margin-bottom:6px">단계 추가: <span class="btn">대화</span> <span class="btn">작성</span> <span class="btn">구현</span> <span class="btn">검토</span> <span class="btn">사람 확인</span> <span class="btn">명령</span> <span class="btn">도구 작업</span> <span class="btn">보고</span></div>
+<div class="new" style="padding:2px 4px;margin-top:20px"><span class="no">3</span>
+<div class="lane"><i>1 설계</i><div class="nodes"><div class="n"><b>설계 계획</b><span class="d">대화 · Neon xhigh</span></div><div class="n r sel"><b>설계 검토</b><span class="d">검토 · Astra high</span></div><div class="n"><b>설계 확정</b><span class="d">대화 · Neon high</span></div></div></div>
+<div class="lane"><i>2 계획</i><div class="nodes"><div class="n"><b>구현 계획</b><span class="d">작성 · Opus xhigh</span></div><div class="n r"><b>계획 검토</b><span class="d">검토 · Sol xhigh</span></div><div class="n h"><b>계획 승인</b><span class="d">사람 확인</span></div></div></div>
+<div class="lane"><i>3 구현</i><div class="nodes"><div class="n"><b>구현</b><span class="d">동시에 · 상/중/하별 모델</span></div><div class="n r"><b>최종 검토</b><span class="d">검토 · 4명 동시</span></div></div></div>
+<div class="lane"><i>4 테스트</i><div class="nodes"><div class="n m"><b>화면 테스트</b><span class="d">도구 작업 · Opus medium</span></div><div class="n h"><b>테스트·반영 승인</b><span class="d">사람 확인</span></div></div></div>
+<div class="lane"><i>5 반영</i><div class="nodes"><div class="n m"><b>병합·푸시</b><span class="d">명령</span></div></div></div>
+<div class="lane"><i>6 마무리</i><div class="nodes"><div class="n h"><b>등록 승인</b><span class="d">사람 확인</span></div><div class="n m"><b>배포 등록</b><span class="d">명령 · deploy-hub</span></div><div class="n m"><b>마무리 문서</b><span class="d">도구 작업 · Opus medium</span></div></div></div></div></div>
+<div><div class="d">선택한 단계</div><b style="font-size:15px">설계 검토</b>
+<span class="f">담당 모델 (앞에서부터, 한도가 차면 다음 모델)</span><span class="chip x">Astra high</span> → <span class="chip">Opus high</span> <span class="btn on">+ 모델</span>
+<div class="new card" style="margin-top:18px"><span class="no">4</span><b>모델 고르기</b><div class="d">이 PC에서 쓸 수 있는 모델 전체</div>
+<table><tr><td>Claude Opus</td><td><span class="e">medium</span><span class="e">high</span><span class="e">xhigh</span></td></tr><tr><td>GPT Astra</td><td><span class="e">medium</span><span class="e on">high</span><span class="e">xhigh</span></td></tr><tr><td>Gemini Neon</td><td><span class="e">medium</span><span class="e">high</span><span class="e">xhigh</span></td></tr></table><div class="d" style="margin-top:6px">Sonnet, Haiku, Sol, Terra, Helium 더 보기</div></div>
+<span class="f">검토할 것</span><div class="in">앞 단계 결과 (설계 계획)</div><span class="f">고칠 것이 있으면</span><div class="in">다음 단계에 검토 결과 넘기기</div><span class="f">지시문</span><div class="in">빠진 내용을 찾고 필요한 자료를 정리해 줘</div></div>
+</div></div>
+<ol><li><b>모든 흐름을 눌러서 바로 편집합니다.</b> 기본 흐름을 고치면 내 흐름으로 따로 저장되고 원본은 남습니다.</li><li>지휘자는 흐름마다 하나입니다. 기능은 이미 있고 자리만 왼쪽으로 옮깁니다.</li><li>예로 든 흐름을 이 PC에 "내 작업 방식"으로 만들어 둡니다. 설계·계획 뒤의 검토, 명령, 도구 작업이 새로 됩니다. 승인 단계 세 개는 제가 넣었고, <b>테스트를 병합 앞으로 옮기는 안</b>입니다. 단계는 지금의 노드 그래프 대신 큰 단계별로 줄을 나눠 왼쪽에서 오른쪽으로 보여 줍니다.</li><li><b>모델과 effort를 편집하던 자리에서 바로 고릅니다.</b> config.json을 고치거나 허용 목록에 먼저 등록할 필요가 없습니다.</li></ol>
+
+<h2>B. 요청하기: 세션 화면</h2><p>지금 세션을 추가하는 "+"에서 흐름을 골라 시작합니다.</p>
+<div class="scr"><div class="top"><b>Claude Alarm</b><span class="btn">Flow</span><span class="btn">Settings</span></div><div class="g3">
+<div><div style="display:flex"><b style="flex:1">Sessions</b><span class="btn on">+</span></div>
+<div class="new card" style="margin-top:18px"><span class="no">5</span><b>New flow</b><span class="f">Flow</span><div class="in">내 작업 방식</div><span class="f">Repository</span><div class="in">claude-alarm</div><span class="f">Request</span><div class="in" style="height:76px">세션 카드에 마지막 작업 시간을 보여 줘</div><div style="margin-top:10px"><span class="btn p">Start</span></div></div>
+<div class="d">Claude·Codex 세션 추가는 아래에 그대로 있음</div></div>
+<div class="d" style="display:grid;place-items:center">Select a session to view messages</div><div><b>Notifications</b></div></div></div>
+<ol start="5"><li>흐름, 저장소, 요청 내용만 정하면 시작합니다. 시작하면 세션 목록에 카드가 하나 생깁니다.</li></ol>
+
+<h2>C. 진행하기: 같은 세션 화면</h2><p>설계 대화, 승인, 진행 확인을 모두 이 대화창에서 합니다.</p>
+<div class="scr"><div class="top"><b>Claude Alarm</b><span class="btn">Flow</span><span class="btn">Settings</span></div><div class="g3">
+<div><b>Sessions</b><div class="new" style="margin-top:18px"><span class="no">6</span><div class="card sel"><b>마지막 작업 시간 표시</b><div class="d">Flow · 내 작업 방식 · claude-alarm</div><div style="color:#f5b942">계획 승인을 기다림 (6/14)</div></div></div>
+<div class="card">weekly-report<div class="d">Claude · working</div></div><div class="card">deploy-hub<div class="d">Codex · idle</div></div></div>
+<div><div class="new" style="padding:4px 8px 0;margin-bottom:14px"><span class="no">7</span><div class="steps"><span class="dn">설계</span><span class="rn">계획</span><span>구현</span><span>테스트</span><span>반영</span><span>마무리</span></div></div>
+<div class="msg"><div class="d">설계 계획 · Neon xhigh</div>시간은 "3분 전"처럼 보여 줄까요, 시각으로 보여 줄까요?</div><div class="msg u">3분 전처럼</div>
+<div class="ev">설계 검토 완료 · Astra high · 빠진 내용 2건을 설계에 반영함</div><div class="ev">계획 검토 완료 · Sol xhigh · 지휘자가 지적 3건 중 2건을 고치게 함 <span class="d">이유 보기</span></div>
+<div class="new card" style="margin-top:20px"><span class="no">8</span><b>구현 계획을 승인할까요?</b><p>작업 4개: 상 1, 중 2, 하 1. 파일 6개를 바꿉니다.</p><div style="margin-top:8px"><span class="btn ok">승인</span> <span class="btn">고칠 점 쓰기</span> <span class="btn">계획 전체 보기</span></div></div>
+<div class="in d" style="margin-top:14px">Send a message to this flow...</div></div>
+<div><div class="new" style="padding:8px"><span class="no">9</span><b>지금까지 일한 모델</b><table><tr><td>설계 계획</td><td><span class="chip g">Neon xhigh</span></td></tr><tr><td>설계 검토</td><td><span class="chip x">Astra high</span></td></tr><tr><td>설계 확정</td><td><span class="chip g">Neon high</span></td></tr><tr><td>구현 계획</td><td><span class="chip">Opus xhigh</span></td></tr><tr><td>계획 검토</td><td><span class="chip x">Sol xhigh</span></td></tr></table><div style="margin-top:8px"><span class="btn">Flow에서 자세히 보기</span></div></div><div style="margin-top:18px"><b>Notifications</b><div class="card">계획 승인을 기다림<div class="d">내 작업 방식 · claude-alarm</div></div></div></div></div></div>
+<ol start="6"><li>흐름 하나가 세션 카드 하나입니다. 지금 단계와 내 답을 기다리는지가 보입니다.</li><li>전체 중 어디까지 왔는지 보여 줍니다.</li><li>승인과 반려도 대화 안에서 합니다. 답이 필요하면 지금 세션처럼 알림도 옵니다.</li><li>정한 모델이 실제로 일했는지 확인합니다. 한도 때문에 다른 모델로 넘어갔으면 여기에 적습니다.</li></ol>
+</div></body></html>

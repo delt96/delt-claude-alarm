@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkRunnable, FlowCatalog, isStoredNode, loadDefinitions, resolveDefinition } from '../src/flow/catalog.js';
-import { FlowPolicy } from '../src/flow/policy.js';
+import { aiOffReason, FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { toStoredShape } from '../src/flow/roles.js';
 import type { FlowDefinition } from '../src/flow/types.js';
@@ -166,6 +166,19 @@ test('reports both a broken saved flow and a preset ID collision', (t) => {
   assert.deepEqual(catalog.problems(), errors);
 });
 
+test('loads a step with a string phase and skips a step with a numeric phase', (t) => {
+  const file = definitionsFile(t);
+  const saved = savedDefinition();
+  const node = { ...saved.nodes[0], phase: '설계' };
+  const withPhase = { ...saved, nodes: [node] };
+  const invalidPhase = { ...saved, id: 'bad-phase', nodes: [{ ...node, phase: 1 }] };
+  fs.writeFileSync(file, JSON.stringify([withPhase, invalidPhase]));
+
+  const { defs, errors } = loadDefinitions(file);
+  assert.deepEqual(defs, [{ ...withPhase, nodes: [toStoredShape(node)] }]);
+  assert.deepEqual(errors, ['Definition "bad-phase" has invalid fields.']);
+});
+
 test('uses only presets when the saved file is missing, malformed or not an array', (t) => {
   const file = definitionsFile(t);
   const catalog = new FlowCatalog({ policy: () => policy, file });
@@ -211,7 +224,7 @@ test('defaults are filled on every list of a legacy node', () => {
   assert.deepEqual(def.nodes[0].implement?.reviewEach, { ai: 'codex' });
 });
 
-test('every role list gets defaults and its own AI in the issue prefix', () => {
+test('every role list gets defaults and its own AI in the reason', () => {
   const def = savedDefinition();
   def.nodes[0] = {
     ...def.nodes[0], kind: 'implement', ai: undefined,
@@ -222,8 +235,8 @@ test('every role list gets defaults and its own AI in the issue prefix', () => {
   const result = resolveDefinition(def, policy);
   assert.equal(result.ok, false);
   assert.deepEqual(result.ok ? [] : result.reasons, [
-    'Node "design" (codex). implement.tiers.roles.상[1].combination is not allowed (codex, off-list, medium).',
-    'Conductor (codex). conductor.roles[1].combination is not allowed (codex, gpt-5.4, nope).',
+    '단계 "Design"(codex): 모델 목록을 아직 읽지 못해 off-list medium를 확인할 수 없음',
+    '지휘자(codex): 모델 목록을 아직 읽지 못해 gpt-5.4 nope를 확인할 수 없음',
   ]);
   assert.deepEqual(result.def?.nodes[0].implement?.tiers?.roles.상[0], claude);
   assert.deepEqual(result.def?.conductor?.roles[0], claude);
@@ -232,10 +245,11 @@ test('every role list gets defaults and its own AI in the issue prefix', () => {
 test('a flow that uses a disabled AI gives that one reason per role', () => {
   const codexOff = new FlowPolicy({ combos: [claude, codex], disabledAis: ['codex'] });
   const off = 'Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
+  const unread = '모델 목록을 아직 읽지 못해 off-list high를 확인할 수 없음';
   const preset = resolveDefinition(PRESETS.find(({ id }) => id === 'design-then-implement')!, codexOff);
   assert.deepEqual(preset.ok ? [] : preset.reasons, [
-    `Node "implement" (codex). roles[0]: ${off}`,
-    `Node "review" (codex). roles[0]: ${off}`,
+    `단계 "Implement"(codex): ${off}`,
+    `단계 "Review"(codex): ${off}`,
   ]);
 
   const def = savedDefinition();
@@ -243,11 +257,53 @@ test('a flow that uses a disabled AI gives that one reason per role', () => {
   def.conductor = { roles: [{ ai: 'claude', model: 'off-list' }, { ai: 'codex' }] };
   const fallback = checkRunnable(def, codexOff);
   assert.deepEqual(fallback.ok ? [] : fallback.issues, [
-    { code: 'combo_not_allowed', nodeId: 'design', message: `Node "design" (codex). roles[1]: ${off}` },
-    { code: 'combo_not_allowed', message: 'Conductor (claude). conductor.roles[0].combination is not allowed (claude, off-list, high).' },
-    { code: 'combo_not_allowed', message: `Conductor (codex). conductor.roles[1]: ${off}` },
+    { code: 'combo_not_allowed', nodeId: 'design', message: `단계 "Design"(codex): ${off}`, combo: { ...codex, reason: off } },
+    { code: 'combo_not_allowed', message: `지휘자(claude): ${unread}`, combo: { ai: 'claude', model: 'off-list', effort: 'high', reason: unread } },
+    { code: 'combo_not_allowed', message: `지휘자(codex): ${off}`, combo: { ai: 'codex', model: '', effort: '', reason: off } },
   ]);
   assert.deepEqual(fallback.def.nodes[0].roles?.[0], claude);
+});
+
+test('a model outside the list is named with its step once and carries the combination', () => {
+  const models = {
+    has: (_ai: string, model: string) => model === 'gpt-6.3-astra',
+    view: () => ({ list: [], readAt: 1 }),
+  };
+  const withList = new FlowPolicy({ combos: [claude, codex] }, { models });
+  const gone = { ai: 'codex', model: 'gpt-6.1-astra', effort: 'high' } as const;
+  const listed = { ...gone, model: 'gpt-6.3-astra' };
+  const def = savedDefinition();
+  const step = { kind: 'implement', label: '계획 쓰기', x: 0, y: 0 } as const;
+  def.nodes = [
+    { ...step, id: 'first', roles: [gone, listed, gone], implement: { mode: 'sequential', taskReview: { reviewers: [[gone]], maxRework: 2 } } },
+    { ...step, id: 'second', roles: [gone] },
+    { ...step, id: 'third', label: ' ', roles: [gone] },
+  ];
+  def.edges = [{ from: 'first', to: 'second', kind: 'next' }, { from: 'second', to: 'third', kind: 'next' }];
+  const reason = '이 PC의 모델 목록에 없는 모델: gpt-6.1-astra high';
+  const result = checkRunnable(def, withList);
+  assert.deepEqual(result.ok ? [] : result.issues, [
+    { code: 'combo_not_allowed', nodeId: 'first', message: `단계 "계획 쓰기"(codex): ${reason}`, combo: { ...gone, reason } },
+    { code: 'combo_not_allowed', nodeId: 'second', message: `단계 "계획 쓰기"(codex): ${reason}`, combo: { ...gone, reason } },
+    { code: 'combo_not_allowed', nodeId: 'third', message: `단계 "third"(codex): ${reason}`, combo: { ...gone, reason } },
+  ]);
+  def.nodes = [{ ...step, id: 'only', roles: [listed] }];
+  def.edges = [];
+  assert.equal(checkRunnable(def, withList).ok, true);
+});
+
+test('an AI without a combination is reported as off', () => {
+  for (const [ai, on, reason] of [
+    ['gemini', codex, aiOffReason('gemini')],
+    ['claude', codex, 'Claude 조합이 없음(config.json의 flow.combos)'],
+  ] as const) {
+    const def = savedDefinition();
+    def.nodes[0] = { ...def.nodes[0], ai: undefined, roles: [{ ai }, { ai, model: 'some-model', effort: 'high' }] };
+    const result = checkRunnable(def, new FlowPolicy({ combos: [on] }));
+    assert.deepEqual(result.ok ? [] : result.issues, [
+      { code: 'combo_not_allowed', nodeId: 'design', message: `단계 "Design"(${ai}): ${reason}`, combo: { ai, model: '', effort: '', reason } },
+    ]);
+  }
 });
 
 test('a saved entry whose reviewEach extras make a bad taskReview is skipped and the others still load', (t) => {

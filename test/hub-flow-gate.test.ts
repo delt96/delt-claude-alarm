@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
-import { HubServer } from '../src/hub/server.js';
+import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { HUB_FEATURES } from '../src/shared/constants.js';
 import { dashboardCookieValue, isCookieOnlyAuth } from '../src/hub/auth.js';
 
@@ -21,19 +21,15 @@ const META = 7964;
 const TOKEN = 'flow-gate-test';
 const AUTH = { Authorization: `Bearer ${TOKEN}` };
 const COOKIE = { Cookie: `ca_session=${dashboardCookieValue(TOKEN)}` };
-const LIB_JS = '/flow/vendor/drawflow/drawflow.min.js';
-const LIB_CSS = '/flow/vendor/drawflow/drawflow.min.css';
-
 let tmp: string;
-let junction: string;
 const hubs: HubServer[] = [];
 
 function hubConfig(port: number, flow?: object) {
   return { hub: { host: '127.0.0.1', port, token: TOKEN }, notifications: { desktop: false, sound: false }, ...(flow ? { flow } : {}) } as any;
 }
 
-async function startHub(port: number, flow?: object, options: object = {}): Promise<HubServer> {
-  const hub = new HubServer(hubConfig(port, flow), options);
+async function startHub(port: number, flow?: object, options: { flow?: HubFlowOptions } = {}): Promise<HubServer> {
+  const hub = new HubServer(hubConfig(port, flow), { ...options, flow: { models: { codex: async () => [], gemini: async () => [] }, ...options.flow } });
   await hub.start();
   hubs.push(hub);
   return hub;
@@ -42,16 +38,8 @@ async function startHub(port: number, flow?: object, options: object = {}): Prom
 before(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-flow-gate-'));
   const assets = path.join(tmp, 'assets');
-  const outside = path.join(tmp, 'outside');
-  fs.mkdirSync(path.join(assets, 'vendor'), { recursive: true });
-  fs.mkdirSync(outside);
+  fs.mkdirSync(assets);
   fs.writeFileSync(path.join(assets, 'flow.html'), '<!doctype html><title>temp flow page</title>');
-  fs.writeFileSync(path.join(assets, 'vendor', 'ok.js'), 'window.ok = true;');
-  fs.writeFileSync(path.join(outside, 'secret.js'), 'window.secret = true;');
-  fs.writeFileSync(path.join(tmp, 'config.json'), '{"secret":true}');
-  junction = path.join(assets, 'vendor', 'link');
-  fs.symlinkSync(outside, junction, 'junction');
-
   await startHub(OFF);
   await startHub(ON, { enabled: true });
   await startHub(REMOTE, { enabled: true }, { flow: { isLocalRequest: () => false } });
@@ -60,7 +48,6 @@ before(async () => {
 
 after(async () => {
   await Promise.all(hubs.map((h) => h.stop()));
-  fs.unlinkSync(junction);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -68,7 +55,6 @@ const settle = () => new Promise((r) => setTimeout(r, 200));
 
 type Reply = { status: number; headers: http.IncomingHttpHeaders; body: string };
 
-// http.get sends the path as written; fetch and new URL() would normalize ../ and %2e%2e before the hub sees them.
 function get(port: number, rawPath: string, headers: Record<string, string> = AUTH): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const req = http.get({ host: '127.0.0.1', port, path: rawPath, headers, agent: false }, (res) => {
@@ -108,30 +94,20 @@ async function dashboardFeatures(port: number): Promise<string[] | undefined> {
   return infos[0].features;
 }
 
-test('a hub without flow.enabled answers 404 for the tab, its files and the flow API, and tells dashboards no flow feature', async () => {
+test('a hub without flow.enabled answers 404 for the tab and the flow API, and tells dashboards no flow feature', async () => {
   assert.equal((await get(OFF, '/flow')).status, 404);
-  assert.equal((await get(OFF, LIB_JS)).status, 404);
   assert.equal((await get(OFF, '/api/flows/runs')).status, 404);
   assert.deepEqual(await dashboardFeatures(OFF), [...HUB_FEATURES]);
 });
 
-test('a flow-enabled hub serves a local dashboard the tab page and library files with their own content types', async () => {
+test('a flow-enabled hub serves a local dashboard the tab page with its content type', async () => {
   const page = await get(ON, '/flow');
   assert.equal(page.status, 200);
   assert.match(String(page.headers['content-type']), /^text\/html/);
   assert.equal(page.headers['x-content-type-options'], 'nosniff');
   assert.equal(page.body, fs.readFileSync(fileURLToPath(new URL('../src/dashboard/flow.html', import.meta.url)), 'utf8'));
 
-  const js = await get(ON, LIB_JS);
-  assert.equal(js.status, 200);
-  assert.match(String(js.headers['content-type']), /^text\/javascript/);
-  assert.equal(js.headers['x-content-type-options'], 'nosniff');
-  const css = await get(ON, LIB_CSS);
-  assert.equal(css.status, 200);
-  assert.match(String(css.headers['content-type']), /^text\/css/);
-
-  assert.equal((await get(ON, '/flow/vendor/drawflow/LICENSE')).status, 404, 'a file type outside the table is not served');
-  assert.equal((await get(ON, '/flow/vendor/drawflow')).status, 404, 'a folder is not served');
+  assert.equal((await get(ON, '/flow/vendor/drawflow/drawflow.min.js')).status, 404);
 });
 
 test('on a flow-enabled hub only the local dashboard socket gets the flow feature; channel sockets keep the old list', async () => {
@@ -146,7 +122,7 @@ test('on a flow-enabled hub only the local dashboard socket gets the flow featur
 
 test('an unauthenticated flow request gets 401 before the flag or locality is looked at', async () => {
   for (const port of [OFF, ON, REMOTE]) {
-    for (const p of ['/flow', LIB_JS, '/api/flows/runs']) {
+    for (const p of ['/flow', '/api/flows/meta', '/api/flows/runs']) {
       assert.equal((await get(port, p, {})).status, 401, `${port} ${p}`);
     }
   }
@@ -154,31 +130,14 @@ test('an unauthenticated flow request gets 401 before the flag or locality is lo
 
 test('a flow-enabled hub treats a request it does not see as local like a hub with the flag off', async () => {
   assert.equal((await get(REMOTE, '/flow')).status, 404);
-  assert.equal((await get(REMOTE, LIB_JS)).status, 404);
   assert.equal((await get(REMOTE, '/api/flows/runs')).status, 404);
   assert.deepEqual(await dashboardFeatures(REMOTE), [...HUB_FEATURES]);
 });
 
-test('options.flow.assetDir is the only place the hub serves flow files from', async () => {
+test('options.flow.assetDir is where the hub reads the Flow page', async () => {
   const page = await get(ASSETS, '/flow');
   assert.equal(page.status, 200);
   assert.equal(page.body, '<!doctype html><title>temp flow page</title>');
-  assert.equal((await get(ASSETS, '/flow/vendor/ok.js')).status, 200);
-  assert.equal((await get(ASSETS, LIB_JS)).status, 404);
-});
-
-test('vendor requests that reach the handler cannot leave the vendor folder', async () => {
-  for (const raw of [
-    '/flow/vendor/..%5c..%5cconfig.json',
-    '/flow/vendor/%2e%2e%5cflow.html',
-    '/flow/vendor/..%2fflow.html',
-    '/flow/vendor/link/secret.js',
-  ]) {
-    const reply = await get(ASSETS, raw);
-    assert.equal(reply.status, 404, raw);
-    assert.doesNotMatch(reply.body, /secret|temp flow page/, raw);
-  }
-  assert.equal((await get(ASSETS, '/flow/vendor/%E0%A4%A')).status, 404, 'a broken percent-encoding is a 404, not a 500');
 });
 
 test('a dashboard socket gets hub_info after the existing initial messages, which keep their order', async () => {

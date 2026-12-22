@@ -14,6 +14,7 @@ import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../src/flow/engine.js';
+import type { ModelEntry, ModelSources } from '../src/flow/models.js';
 import { toStoredShape } from '../src/flow/roles.js';
 import type { FlowRun, StepNode } from '../src/flow/types.js';
 import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
@@ -34,6 +35,7 @@ const META = '/api/flows/meta';
 const ASK = '/api/flows/ask';
 const ASK_INPUT = { ticket: 'ticket', helper: 'reviewer', brief: '질문\n본문' };
 const INPUT = { defId: 'sdd', instruction: '작업 지시', repoId: 'repo', docDirId: 'docs' };
+const NO_MODELS: ModelSources = { codex: async () => [], gemini: async () => [] };
 const TERMINATION = { confirmEnded: async () => 'ended' as const, endHandle: async () => {} };
 
 function fixture(t: TestContext, opts: { clone?: boolean } = {}) {
@@ -525,7 +527,10 @@ test('meta carries geminiWrite from the caps', async (t) => {
 test('meta lists the disabled AIs', async (t) => {
   const fx = fixture(t);
   await fx.start();
-  assert.deepEqual((await (await get(META)).json()).disabledAis, []);
+  const initial = await (await get(META)).json();
+  assert.deepEqual(initial.disabledAis, []);
+  const unread = { list: [], readAt: null };
+  assert.deepEqual(initial.models, { claude: unread, codex: unread, gemini: unread }, 'a hub with a stand-in agent reads no real list');
   fx.save({ ...fx.flow, disabledAis: ['codex', 'claude'] });
   // Two saves within a millisecond can share a time, and the hub reads the file again only when the time has changed.
   fs.utimesSync(CONFIG_FILE, new Date(), new Date(Date.now() + 5000));
@@ -727,7 +732,7 @@ test('a hub that cannot bind leaves a live run file and its handles alone, inclu
   }, { flow: { dir: fx.dir, termination: {
     confirmEnded: async () => 'running',
     endHandle: async () => { ends++; },
-  } }, readGeminiLimits: async () => null });
+  }, models: NO_MODELS }, readGeminiLimits: async () => null });
   t.after(() => fs.rmSync(fx.dir, { recursive: true, force: true }));
   await assert.rejects(hub.start(), { code: 'EADDRINUSE' });
   await hub.stop();
@@ -767,14 +772,14 @@ test('a failed recovery reports the error and exits the temporary write gate', a
 test('flow assets and feature advertising require a hub token', async (t) => {
   const fx = fixture(t);
   const hub = new HubServer({ hub: { host: '::1', port: PORT }, flow: fx.flow, notifications: { desktop: false, sound: false } },
-    { flow: { dir: fx.dir }, readGeminiLimits: async () => null });
+    { flow: { dir: fx.dir, models: NO_MODELS }, readGeminiLimits: async () => null });
   t.after(async () => {
     await hub.stop();
     fs.rmSync(fx.dir, { recursive: true, force: true });
   });
   await hub.start();
   assert.equal((await get('/flow', {})).status, 401);
-  assert.equal((await get('/flow/vendor/drawflow/drawflow.min.js', {})).status, 401);
+  assert.equal((await get(META, {})).status, 401);
   const dash = await socket(t, {});
   const info = await until(() => dash.inbox.find((m) => m.type === 'hub_info'), Boolean);
   assert.equal(info.features.includes('flow'), false);
@@ -848,12 +853,12 @@ test('definition routes create, overwrite and delete user flows with the file ha
   const stale = await saveDef(url, { name: '옛 해시', ...editable(), baseHash: created.hash }, 409);
   assert.ok(stale.error);
   assert.equal((await saveDef(`${url}/delete`, { baseHash: created.hash }, 409)).error, stale.error);
-  for (const preset of ['sdd', 'SDD']) {
-    await saveDef(`${DEFS}/${preset}`, { name: 'x', ...editable(), baseHash: updated.hash }, 403);
-    await saveDef(`${DEFS}/${preset}/delete`, { baseHash: updated.hash }, 403);
+  await saveDef(`${DEFS}/sdd`, { name: 'x', ...editable(), baseHash: updated.hash }, 403);
+  await saveDef(`${DEFS}/sdd/delete`, { baseHash: updated.hash }, 403);
+  for (const missing of ['missing', 'SDD']) {
+    await saveDef(`${DEFS}/${missing}`, { name: 'x', ...editable(), baseHash: updated.hash }, 404);
+    await saveDef(`${DEFS}/${missing}/delete`, { baseHash: updated.hash }, 404);
   }
-  await saveDef(`${DEFS}/missing`, { name: 'x', ...editable(), baseHash: updated.hash }, 404);
-  await saveDef(`${DEFS}/missing/delete`, { baseHash: updated.hash }, 404);
   assert.deepEqual(fs.readFileSync(file), before);
 
   const deleted = await saveDef(`${url}/delete`, { baseHash: updated.hash }, 200);
@@ -1008,4 +1013,195 @@ test('a definition with a number JSON cannot write back is listed with a problem
   assert.equal(fs.readFileSync(file, 'utf8'), text);
   await saveDef(`${DEFS}/mine/delete`, { baseHash: listed.hash }, 200);
   assert.deepEqual((await readDefs()).defs, []);
+});
+
+const REFRESH = '/api/flows/models/refresh';
+const codexModels = (model: string): ModelEntry[] => [{ name: model, options: [{ model, effort: 'high' }] }];
+const LISTED = codexModels('codex-listed');
+const GEMINI_LIST: ModelEntry[] = [{ name: 'Gemini Neon', options: [{ model: 'gemini-4-neon-high', effort: 'high' }] }];
+
+function fakeModels(overrides: Partial<ModelSources> = {}) {
+  const reads = { codex: 0, gemini: 0 };
+  const sources = { codex: async () => LISTED, gemini: async () => GEMINI_LIST, ...overrides };
+  const models: ModelSources = {
+    codex: () => { reads.codex++; return sources.codex(); },
+    gemini: () => { reads.gemini++; return sources.gemini(); },
+  };
+  return { reads, models };
+}
+
+const readMeta = async () => (await get(META)).json();
+const whenRead = (...ais: Array<'codex' | 'gemini'>) =>
+  until(readMeta, (meta) => ais.every((ai) => meta.models[ai].readAt !== null));
+
+function withListedChat() {
+  const { nodes, edges } = editable();
+  Object.assign(nodes[0], { ai: 'codex', model: 'codex-listed', effort: 'high' });
+  return { nodes, edges };
+}
+
+// The answer to a decision comes after every message the hub sent before it.
+async function configNews(sock: Awaited<ReturnType<typeof socket>>): Promise<number> {
+  await decide(sock, {});
+  return sock.inbox.filter((m) => m.type === 'flow_config').length;
+}
+
+test('meta lists the models of the AIs that are on', async (t) => {
+  const fx = fixture(t);
+  const { models, reads } = fakeModels();
+  await fx.start({ ...fx.flow, disabledAis: ['gemini'] }, { models });
+  const meta = await whenRead('codex');
+  assert.deepEqual(meta.models.codex.list, LISTED);
+  assert.ok(meta.models.claude.list.length > 0);
+  assert.deepEqual(meta.models.gemini, { list: [], readAt: null });
+  assert.deepEqual(reads, { codex: 1, gemini: 0 });
+});
+
+test('an AI turned off keeps its list out of meta, and one turned on is read', async (t) => {
+  const fx = fixture(t);
+  const { models, reads } = fakeModels();
+  await fx.start({ ...fx.flow, disabledAis: ['codex'] }, { models });
+  await whenRead('gemini');
+  assert.deepEqual(reads, { codex: 0, gemini: 1 });
+  fx.save({ ...fx.flow, disabledAis: ['gemini'] });
+  fs.utimesSync(CONFIG_FILE, new Date(), new Date(Date.now() + 5000));
+  assert.equal((await get(DEFS)).status, 200);
+  assert.deepEqual(reads, { codex: 1, gemini: 1 });
+  const meta = await whenRead('codex');
+  assert.deepEqual(meta.models.gemini, { list: [], readAt: null });
+});
+
+test('manual refresh reports an enabled missing AI and keeps its last model list', async (t) => {
+  const fx = fixture(t);
+  const { models, reads } = fakeModels();
+  const saved = { list: GEMINI_LIST, readAt: 1 };
+  fs.writeFileSync(path.join(fx.dir, 'models.json'), JSON.stringify({ version: 1, gemini: saved }));
+  let installed = false;
+  await fx.start({ ...fx.flow, disabledAis: ['codex'] }, { models, aiInstalled: () => installed });
+  const before = await readMeta();
+  assert.deepEqual(before.models.gemini, saved);
+  assert.deepEqual(reads, { codex: 0, gemini: 0 });
+
+  const response = await post(REFRESH);
+  assert.equal(response.status, 200);
+  const missing = { ...saved, error: '이 PC에 설치되어 있지 않음' };
+  const { models: refreshed } = await response.json();
+  assert.deepEqual(refreshed.gemini, missing);
+  assert.deepEqual(refreshed.codex, { list: [], readAt: null });
+  assert.deepEqual((await readMeta()).models.gemini, missing);
+  assert.deepEqual(reads, { codex: 0, gemini: 0 });
+
+  installed = true;
+  const retry = await post(REFRESH);
+  assert.equal(retry.status, 200);
+  const { models: recovered } = await retry.json();
+  assert.ok(recovered.gemini.readAt > saved.readAt);
+  assert.deepEqual(recovered.gemini, { list: GEMINI_LIST, readAt: recovered.gemini.readAt });
+  assert.deepEqual(reads, { codex: 0, gemini: 1 });
+});
+
+test('a finished read tells local dashboards to load again', async (t) => {
+  const fx = fixture(t);
+  const first = deferred<ModelEntry[]>();
+  let read = () => first.promise;
+  const { models } = fakeModels({ codex: () => read() });
+  await fx.start({ ...fx.flow, disabledAis: ['gemini'] }, { models });
+  const local = await socket(t);
+  const remote = await socket(t, REMOTE);
+  assert.equal(await configNews(local), 0);
+  first.resolve(LISTED);
+  await until(() => local.inbox, (messages) => messages.some((m) => m.type === 'flow_config'));
+  assert.equal(await configNews(local), 1);
+
+  read = async () => structuredClone(LISTED);
+  assert.equal((await post(REFRESH)).status, 200);
+  assert.equal(await configNews(local), 1);
+  read = async () => codexModels('codex-newer');
+  assert.equal((await post(REFRESH)).status, 200);
+  assert.equal(await configNews(local), 2);
+  assert.equal(await configNews(remote), 0);
+});
+
+test('refresh answers with the lists and the failure', async (t) => {
+  const fx = fixture(t);
+  seedInterrupted(fx.dir);
+  const recover = deferred<'ended'>();
+  const { models } = fakeModels({ gemini: async () => { throw new Error('agy 실패'); } });
+  try {
+    await fx.start(fx.flow, { models, termination: { ...TERMINATION, confirmEnded: async () => recover.promise } });
+    assert.equal((await post(RUNS, INPUT)).status, 409, 'runs are still gated by recovery');
+    const res = await post(REFRESH);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(Object.keys(body), ['models']);
+    assert.deepEqual(body.models.codex.list, LISTED);
+    assert.deepEqual(body.models.gemini, { list: [], readAt: null, error: 'agy 실패' });
+    assert.ok(body.models.claude.list.length > 0);
+  } finally {
+    recover.resolve('ended');
+  }
+});
+
+test('a flow saved with a listed model starts without editing the config', async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start(fx.flow, { models: fakeModels().models });
+  await whenRead('codex');
+  const config = fs.readFileSync(CONFIG_FILE);
+  const saved = await saveDef(DEFS, { name: '목록 모델', ...withListedChat(), baseHash: 'none' }, 201);
+  assert.deepEqual(saved.warnings, {});
+  const run = await startRun({ ...INPUT, defId: saved.id });
+  assert.equal(run.definition.nodes[0].roles![0].model, 'codex-listed');
+  assert.deepEqual(fs.readFileSync(CONFIG_FILE), config);
+});
+
+test('a config change keeps the model list', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const { models, reads } = fakeModels();
+  await fx.start(fx.flow, { models });
+  const before = await whenRead('codex', 'gemini');
+  fx.save({ ...fx.flow, docDirs: [...fx.flow.docDirs!, { id: 'more', path: fx.dir }] });
+  fs.utimesSync(CONFIG_FILE, new Date(), new Date(Date.now() + 5000));
+  const meta = await readMeta();
+  assert.deepEqual(meta.docDirs, ['docs', 'more']);
+  assert.deepEqual(meta.models, before.models);
+  const saved = await saveDef(DEFS, { name: '목록 모델', ...withListedChat(), baseHash: 'none' }, 201);
+  assert.deepEqual(saved.warnings, {});
+  await startRun({ ...INPUT, defId: saved.id });
+  assert.deepEqual(reads, { codex: 1, gemini: 1 });
+});
+
+test('a refused refresh reads nothing', async (t) => {
+  const fx = fixture(t);
+  const { models, reads } = fakeModels();
+  const hub = await fx.start(fx.flow, { models });
+  await whenRead('codex', 'gemini');
+  for (const body of ['{"ai":"codex"}', '[]', 'null', '{', JSON.stringify({ x: 'x'.repeat(1024 * 1024) })]) {
+    assert.equal((await postRaw(REFRESH, body)).status, 400, body.slice(0, 40));
+  }
+  assert.equal((await postRaw(REFRESH, '{}', {})).status, 401);
+  assert.equal((await postRaw(REFRESH, '{}', REMOTE)).status, 404);
+  assert.deepEqual(reads, { codex: 1, gemini: 1 });
+  await hub.stop();
+
+  const off = fixture(t);
+  const unused = fakeModels();
+  await off.start({ ...off.flow, enabled: false }, { models: unused.models });
+  assert.equal((await post(REFRESH)).status, 404);
+  assert.deepEqual(unused.reads, { codex: 0, gemini: 0 });
+});
+
+test('saving or deleting a flow tells the other local dashboards', async (t) => {
+  await fixture(t).start();
+  const local = await socket(t);
+  const remote = await socket(t, REMOTE);
+  await saveDef(DEFS, { name: '옛 해시', ...editable(), baseHash: 'stale' }, 409);
+  await saveDef(DEFS, { name: '빈 흐름', nodes: [], edges: [], baseHash: 'none' }, 400);
+  assert.equal(await configNews(local), 0);
+  const created = await saveDef(DEFS, { name: '새 흐름', ...editable(), baseHash: 'none' }, 201);
+  assert.equal(await configNews(local), 1);
+  const updated = await saveDef(`${DEFS}/${created.id}`, { name: '고침', ...editable(), baseHash: created.hash }, 200);
+  assert.equal(await configNews(local), 2);
+  await saveDef(`${DEFS}/${created.id}/delete`, { baseHash: updated.hash }, 200);
+  assert.equal(await configNews(local), 3);
+  assert.equal(await configNews(remote), 0);
 });
