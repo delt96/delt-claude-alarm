@@ -848,12 +848,12 @@ test('definition routes create, overwrite and delete user flows with the file ha
   const stale = await saveDef(url, { name: '옛 해시', ...editable(), baseHash: created.hash }, 409);
   assert.ok(stale.error);
   assert.equal((await saveDef(`${url}/delete`, { baseHash: created.hash }, 409)).error, stale.error);
-  for (const preset of ['sdd', 'SDD']) {
-    await saveDef(`${DEFS}/${preset}`, { name: 'x', ...editable(), baseHash: updated.hash }, 403);
-    await saveDef(`${DEFS}/${preset}/delete`, { baseHash: updated.hash }, 403);
+  await saveDef(`${DEFS}/sdd`, { name: 'x', ...editable(), baseHash: updated.hash }, 403);
+  await saveDef(`${DEFS}/sdd/delete`, { baseHash: updated.hash }, 403);
+  for (const missing of ['missing', 'SDD']) {
+    await saveDef(`${DEFS}/${missing}`, { name: 'x', ...editable(), baseHash: updated.hash }, 404);
+    await saveDef(`${DEFS}/${missing}/delete`, { baseHash: updated.hash }, 404);
   }
-  await saveDef(`${DEFS}/missing`, { name: 'x', ...editable(), baseHash: updated.hash }, 404);
-  await saveDef(`${DEFS}/missing/delete`, { baseHash: updated.hash }, 404);
   assert.deepEqual(fs.readFileSync(file), before);
 
   const deleted = await saveDef(`${url}/delete`, { baseHash: updated.hash }, 200);

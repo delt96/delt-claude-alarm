@@ -8,7 +8,7 @@ import type {
 } from './types.js';
 
 export type DefErrorCode =
-  | 'duplicate_id' | 'unknown_endpoint' | 'no_start' | 'multiple_start' | 'no_end' | 'multiple_end'
+  | 'duplicate_id' | 'duplicate_name' | 'unknown_endpoint' | 'no_start' | 'multiple_start' | 'no_end' | 'multiple_end'
   | 'orphan' | 'cycle' | 'branch' | 'merge' | 'reject_not_allowed' | 'bad_reject' | 'reject_mismatch'
   | 'review_without_implement' | 'plan_without_implement' | 'combo_not_allowed' | 'missing_field'
   | 'bad_value' | 'skip_not_allowed';

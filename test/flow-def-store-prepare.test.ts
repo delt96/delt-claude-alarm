@@ -115,6 +115,21 @@ test('empty model, effort and instruction keys are removed, including on reviewE
   assert.deepEqual(entry.nodes.find(({ id }) => id === 'implement')!.implement!.taskReview, { reviewers: [[{ ai: 'codex' }]] });
 });
 
+test('a step phase must be a string', () => {
+  const input = implementReview();
+  nodeOf(input, 'implement').phase = 1;
+  assert.deepEqual(errorsOf(input), [{ code: 'bad_value', nodeId: 'implement' }]);
+});
+
+test('phase trimming removes blank values and keeps the spaces inside a phase', () => {
+  const input = implementReview();
+  nodeOf(input, 'implement').phase = '\u00A0\u3000\u200B\u2060';
+  nodeOf(input, 'review').phase = '\u2060\u00A0\u3000 검토 준비 \u200B';
+  const entry = prepared(input);
+  assert.equal(Object.hasOwn(nodeOf(entry, 'implement'), 'phase'), false);
+  assert.equal(nodeOf(entry, 'review').phase, '검토 준비');
+});
+
 test('the review rework target comes from the reject edge, not from the sent reworkTo', () => {
   const input = implementReview();
   nodeOf(input, 'review').review = { reworkTo: 'report', maxRework: 3 };

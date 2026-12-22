@@ -77,10 +77,11 @@ function isStoredImplement(implement: unknown): boolean {
 // Check the JSON shape before passing it to the graph validator, which expects typed nodes and edges.
 export function isStoredNode(value: unknown): value is StepNode {
   if (!isRecord(value)) return false;
-  const { id, kind, label, x, y, ai, model, effort, roles, instruction, onFail, write, implement, review, approve } = value;
+  const { id, kind, label, phase, x, y, ai, model, effort, roles, instruction, onFail, write, implement, review, approve } = value;
   if (!isSafeId(id) || typeof kind !== 'string' || !stepKinds.has(kind) || typeof label !== 'string'
     || !Number.isFinite(x) || !Number.isFinite(y)) return false;
-  if (!optionalString(ai) || !optionalString(model) || !optionalString(effort) || !optionalString(instruction)) return false;
+  if (!optionalString(phase) || !optionalString(ai) || !optionalString(model) || !optionalString(effort)
+    || !optionalString(instruction)) return false;
   if (roles !== undefined && !isStoredRoleList(roles)) return false;
   if (onFail !== undefined) {
     if (!isRecord(onFail)) return false;

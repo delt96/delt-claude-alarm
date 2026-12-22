@@ -166,6 +166,19 @@ test('reports both a broken saved flow and a preset ID collision', (t) => {
   assert.deepEqual(catalog.problems(), errors);
 });
 
+test('loads a step with a string phase and skips a step with a numeric phase', (t) => {
+  const file = definitionsFile(t);
+  const saved = savedDefinition();
+  const node = { ...saved.nodes[0], phase: '설계' };
+  const withPhase = { ...saved, nodes: [node] };
+  const invalidPhase = { ...saved, id: 'bad-phase', nodes: [{ ...node, phase: 1 }] };
+  fs.writeFileSync(file, JSON.stringify([withPhase, invalidPhase]));
+
+  const { defs, errors } = loadDefinitions(file);
+  assert.deepEqual(defs, [{ ...withPhase, nodes: [toStoredShape(node)] }]);
+  assert.deepEqual(errors, ['Definition "bad-phase" has invalid fields.']);
+});
+
 test('uses only presets when the saved file is missing, malformed or not an array', (t) => {
   const file = definitionsFile(t);
   const catalog = new FlowCatalog({ policy: () => policy, file });
