@@ -8,12 +8,13 @@ import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition 
 import { mainPath } from '../flow/definition.js';
 import { FlowEngine, type FlowEngineDeps } from '../flow/engine.js';
 import { FlowError } from '../flow/errors.js';
+import { defaultModelSources, emptyModels, ModelBook, type AiModels, type ModelSources } from '../flow/models.js';
 import { writeContainedDoc } from '../flow/paths.js';
 import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
 import { RunStore } from '../flow/run-store.js';
 import { isBlank } from '../flow/text.js';
-import type { FlowRun } from '../flow/types.js';
+import type { Ai, FlowRun } from '../flow/types.js';
 import { readSavedFlow } from '../shared/config.js';
 import { CONFIG_FILE, FLOW_DIR } from '../shared/constants.js';
 import { isSafeId } from '../shared/control-protocol.js';
@@ -29,6 +30,8 @@ type Body = Record<string, unknown>;
 export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'aiInstalled' | 'termination' | 'askCommand'>> & {
   dir?: string;
   askKeepaliveMs?: number;
+  models?: ModelSources;
+  onChange?: () => void;
 };
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
@@ -40,6 +43,7 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
 const DEFINITIONS = '/api/flows/definitions';
 const DEFINITION_ROUTE = /^\/api\/flows\/definitions\/([^/]+?)(\/delete)?$/;
+const REFRESH_MODELS = '/api/flows/models/refresh';
 const SAVE_FIELDS = ['name', 'nodes', 'edges', 'conductor', 'baseHash'] as const;
 
 const bad = (error: string) => new FlowError('bad_request', error);
@@ -143,6 +147,8 @@ export class FlowManager {
   private readonly caps: typeof AGENT_CAPS;
   private readonly defFile: string;
   private readonly askKeepaliveMs: number;
+  private readonly models: ModelBook;
+  private readonly onChange: () => void;
   private readonly pending = new Map<string, { run: FlowRun; timer: ReturnType<typeof setTimeout> }>();
   private policy: FlowPolicy;
   private policyMtime?: number;
@@ -155,7 +161,16 @@ export class FlowManager {
   constructor(config: FlowConfigInput | undefined, options: FlowManagerOptions & { limits: FlowEngineDeps['limits'] },
     private readonly broadcast: (msg: FlowUpdate) => void) {
     const dir = options.dir ?? FLOW_DIR;
-    this.policy = new FlowPolicy(config);
+    // A stand-in agent needs no CLI on this PC.
+    const installed = options.aiInstalled ?? (options.agent ? undefined : aiInstalled);
+    this.onChange = options.onChange ?? (() => {});
+    this.models = new ModelBook({
+      file: path.join(dir, 'models.json'),
+      sources: options.models ?? (options.agent || options.aiInstalled ? undefined : defaultModelSources),
+      wanted: (ai) => this.policy.aiOn(ai) && (installed?.(ai) ?? true),
+      onChange: this.onChange,
+    });
+    this.policy = new FlowPolicy(config, { models: this.models });
     this.store = new RunStore(path.join(dir, 'runs'));
     const policy = () => this.readPolicy();
     this.defFile = path.join(dir, 'definitions.json');
@@ -167,8 +182,7 @@ export class FlowManager {
       store: this.store, policy, catalog: this.catalog,
       agent: options.agent ?? makeAgentRunner(),
       caps: this.caps,
-      // A stand-in agent needs no CLI on this PC.
-      aiInstalled: options.aiInstalled ?? (options.agent ? undefined : aiInstalled),
+      aiInstalled: installed,
       limits: options.limits,
       termination: options.termination ?? { confirmEnded, endHandle },
       docsWriter: writeContainedDoc,
@@ -177,6 +191,7 @@ export class FlowManager {
       runDir: path.join(dir, 'loop'),
     });
     this.engine.on('run', this.queueRun);
+    this.models.refreshIfStale();
   }
 
   recover(): void {
@@ -191,6 +206,7 @@ export class FlowManager {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.models.stop();
     if (this.recoveryStarted) await this.engine.stop();
     this.engine.off('run', this.queueRun);
     for (const { timer } of this.pending.values()) clearTimeout(timer);
@@ -230,6 +246,14 @@ export class FlowManager {
       // Saving a definition does not touch runs (each run keeps its own copy), so it stays open during recovery and stop.
       if (pathname === DEFINITIONS || pathname.startsWith(`${DEFINITIONS}/`)) {
         await this.handleDefinitionWrite(req, res, pathname);
+        return;
+      }
+      if (pathname === REFRESH_MODELS) {
+        await readFlowBody(req, []);
+        // Loads a changed config.json first: the model book picks the AIs to read from this.policy.
+        this.readPolicy();
+        await this.models.refresh();
+        json(res, 200, { models: this.modelLists(this.readPolicy()) });
         return;
       }
       this.requireWritable();
@@ -348,6 +372,7 @@ export class FlowManager {
       if (defId !== undefined && match?.[2]) {
         const { baseHash } = await readFlowBody(req, ['baseHash']);
         const { hash } = deleteDefinition(this.defFile, defId, text(baseHash, 'baseHash'));
+        this.onChange();
         json(res, 200, { hash });
         return;
       }
@@ -355,6 +380,7 @@ export class FlowManager {
       const saved = saveDefinition(this.defFile, {
         id: defId, name: nonblank(name, 'name'), nodes, edges, conductor, baseHash: text(baseHash, 'baseHash'),
       }, { policy: this.readPolicy() });
+      this.onChange();
       json(res, defId === undefined ? 201 : 200, saved);
     } catch (err) {
       if (!(err instanceof InvalidDefinitionError)) throw err;
@@ -370,6 +396,7 @@ export class FlowManager {
     }
     if (pathname === '/api/flows/meta') {
       const policy = this.readPolicy();
+      this.models.refreshIfStale();
       const empty = policy.isEmpty();
       const flows = this.catalog.list().map((entry) => ({
         ...entry,
@@ -383,6 +410,7 @@ export class FlowManager {
         geminiWrite: this.caps.gemini.fullWrite,
         disabledAis: policy.disabledAis(),
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
+        models: this.modelLists(policy),
         repos: policy.repoIds(), docDirs: policy.docDirIds(),
         commands: policy.commandList().map(({ id, label, cwd, needsApprove }) => ({ id, label, cwd, needsApprove })),
       });
@@ -407,6 +435,11 @@ export class FlowManager {
     res.end(text);
   }
 
+  private modelLists(policy: FlowPolicy): Record<Ai, AiModels> {
+    const list = (ai: Ai) => policy.aiOn(ai) ? this.models.view(ai) : emptyModels();
+    return { claude: list('claude'), codex: list('codex'), gemini: list('gemini') };
+  }
+
   private requireWritable(): void {
     if (this.recovering) throw new FlowError('conflict', '복구 중');
     if (this.stopping) throw new FlowError('conflict', '흐름 엔진이 멈춰 있음');
@@ -421,8 +454,10 @@ export class FlowManager {
       if (!saved.ok) {
         this.policyProblem = `config.json을 읽지 못해 마지막 정책을 씀: ${saved.error}`;
       } else {
-        this.policy = new FlowPolicy(saved.flow);
+        const previous = this.policy;
+        this.policy = new FlowPolicy(saved.flow, { models: this.models });
         this.policyProblem = undefined;
+        if ((['codex', 'gemini'] as const).some((ai) => this.policy.aiOn(ai) && !previous.aiOn(ai))) this.models.refreshIfStale();
       }
     } catch (err) {
       this.policyMtime = undefined;

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
-import { defaultModelSources, ModelBook, parseAgyModels, parseCodexModels, type ModelEntry, type ModelSources } from '../src/flow/models.js';
+import { makeModelSources, ModelBook, parseAgyModels, parseCodexModels, type ModelEntry, type ModelSources } from '../src/flow/models.js';
 import { logger } from '../src/shared/logger.js';
 
 const CODEX = { models: [
@@ -64,17 +64,35 @@ test('agy models are grouped by name with efforts from low to max', () => {
   ]);
 });
 
-test('the Codex source reads models_cache.json under CODEX_HOME', async (t) => {
+test('the default sources read the Codex cache and the agy command', async (t) => {
   const dir = path.dirname(modelsFile(t));
-  const previous = process.env.CODEX_HOME;
+  const { CODEX_HOME, CLAUDE_ALARM_AGY_COMMAND } = process.env;
   t.after(() => {
-    if (previous === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = previous;
+    for (const [key, value] of Object.entries({ CODEX_HOME, CLAUDE_ALARM_AGY_COMMAND })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
-  process.env.CODEX_HOME = dir;
-  await assert.rejects(defaultModelSources.codex(), { message: 'Codex 모델 목록 파일이 없음' });
+  Object.assign(process.env, { CODEX_HOME: dir, CLAUDE_ALARM_AGY_COMMAND: path.join(dir, 'agy-stand-in') });
+  const exec = t.mock.fn(async (_file: string, _args: string[], _timeoutMs: number) => AGY);
+  const read = makeModelSources(exec);
+  await assert.rejects(read.codex(), { message: 'Codex 모델 목록 파일이 없음' });
   fs.writeFileSync(path.join(dir, 'models_cache.json'), JSON.stringify(CODEX));
-  assert.deepEqual(await defaultModelSources.codex(), codexList);
+  assert.deepEqual(await read.codex(), codexList);
+  assert.equal(exec.mock.callCount(), 0);
+  assert.deepEqual(await read.gemini(), geminiList);
+  assert.deepEqual(exec.mock.calls.map((call) => call.arguments.slice(0, 2)), [[path.join(dir, 'agy-stand-in'), ['models']]]);
+});
+
+test('a callback that throws does not fail a read', async (t) => {
+  const error = t.mock.method(logger, 'error', () => {});
+  const failure = new Error('broken callback');
+  const book = openBook(modelsFile(t), { onChange: () => { throw failure; } });
+  await book.refresh();
+  assert.ok(book.has('codex', 'gpt-6.3-astra', 'high'));
+  assert.ok(book.has('gemini', 'gemini-4-neon-high', 'high'));
+  assert.equal(error.mock.callCount(), 2);
+  assert.ok(error.mock.calls.every((call) => (call.arguments as unknown[]).includes(failure)));
 });
 
 test('a failed or empty read keeps the last list and says so', async (t) => {

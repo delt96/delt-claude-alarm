@@ -72,23 +72,27 @@ export function parseAgyModels(text: string): ModelEntry[] {
   });
 }
 
-export const defaultModelSources: ModelSources = {
-  async codex() {
-    let text: string;
-    try {
-      text = await readFile(path.join(codexHome(), 'models_cache.json'), 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('Codex 모델 목록 파일이 없음');
-      throw err;
-    }
-    return parseCodexModels(JSON.parse(text));
-  },
-  async gemini() {
-    return parseAgyModels(await execFileText(agyCommand(), ['models'], 30_000));
-  },
-};
+export function makeModelSources(exec: typeof execFileText = execFileText): ModelSources {
+  return {
+    async codex() {
+      let text: string;
+      try {
+        text = await readFile(path.join(codexHome(), 'models_cache.json'), 'utf8');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('Codex 모델 목록 파일이 없음');
+        throw err;
+      }
+      return parseCodexModels(JSON.parse(text));
+    },
+    async gemini() {
+      return parseAgyModels(await exec(agyCommand(), ['models'], 30_000));
+    },
+  };
+}
 
-function emptyModels(): AiModels {
+export const defaultModelSources: ModelSources = makeModelSources();
+
+export function emptyModels(): AiModels {
   return { list: [], readAt: null };
 }
 
@@ -191,7 +195,15 @@ export class ModelBook {
       this.save();
     }
     const current = this.models[ai];
-    if (previous.error !== current.error || !isDeepStrictEqual(previous.list, current.list)) this.opts.onChange();
+    if (previous.error !== current.error || !isDeepStrictEqual(previous.list, current.list)) this.notifyChange();
+  }
+
+  private notifyChange(): void {
+    try {
+      this.opts.onChange();
+    } catch (err) {
+      logger.error('Flow model change callback failed:', err);
+    }
   }
 
   private save(): void {

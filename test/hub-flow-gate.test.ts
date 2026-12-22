@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
-import { HubServer } from '../src/hub/server.js';
+import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { HUB_FEATURES } from '../src/shared/constants.js';
 import { dashboardCookieValue, isCookieOnlyAuth } from '../src/hub/auth.js';
 
@@ -32,8 +32,8 @@ function hubConfig(port: number, flow?: object) {
   return { hub: { host: '127.0.0.1', port, token: TOKEN }, notifications: { desktop: false, sound: false }, ...(flow ? { flow } : {}) } as any;
 }
 
-async function startHub(port: number, flow?: object, options: object = {}): Promise<HubServer> {
-  const hub = new HubServer(hubConfig(port, flow), options);
+async function startHub(port: number, flow?: object, options: { flow?: HubFlowOptions } = {}): Promise<HubServer> {
+  const hub = new HubServer(hubConfig(port, flow), { ...options, flow: { models: { codex: async () => [], gemini: async () => [] }, ...options.flow } });
   await hub.start();
   hubs.push(hub);
   return hub;

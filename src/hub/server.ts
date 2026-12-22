@@ -482,6 +482,7 @@ export class HubServer {
           return { ai, model, readAt, limits: null, error: err instanceof Error ? err.message : String(err) };
         }
       }),
+      onChange: () => this.sendToLocalDashboards({ type: 'flow_config' }),
     }, (msg) => this.sendToLocalDashboards(msg));
   }
 
