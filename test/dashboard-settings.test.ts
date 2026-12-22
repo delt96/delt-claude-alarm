@@ -542,6 +542,83 @@ test('Telegram Cancel puts the saved values, the typed token and the step back',
   assert.equal(ctx.currentView(), 'settings');
 });
 
+test('focus retries the visible failed pane and leaves healthy panes and their drafts alone', async () => {
+  const { $, page, replies, open, reads, urls } = load();
+  const webhook = '/api/webhooks';
+  const telegram = '/api/telegram';
+  replies['GET ' + webhook] = broken;
+  replies['GET ' + telegram] = broken;
+  const focus = async () => { page.fire('focus'); await settle(); };
+  await open();
+  $('#settingsToggle').click();
+  await focus();
+  assert.deepEqual([reads(webhook), reads(telegram)], [1, 1]);
+  await open();
+
+  const retry = deferred();
+  replies['GET ' + webhook] = () => retry.promise;
+  await focus();
+  await focus();
+  assert.deepEqual([reads(webhook), reads(telegram)], [3, 2]);
+  assert.equal($('#webhookSave').disabled, true);
+  retry.resolve({ body: { webhooks: [{ url: 'https://hooks.test/repaired' }] } });
+  await settle();
+  assert.equal($('#webhookStatus').style.display, 'none');
+  assert.equal($('#webhookSave').disabled, false);
+  assert.equal($('#webhookAdd').disabled, false);
+  assert.deepEqual(urls(), ['https://hooks.test/repaired']);
+  const draft = $('#webhookList').querySelectorAll('input')[0];
+  draft.value = 'https://hooks.test/draft';
+  draft.fire('input');
+  await focus();
+  assert.deepEqual([reads(webhook), reads(telegram)], [3, 2]);
+  assert.deepEqual(urls(), ['https://hooks.test/draft']);
+});
+
+test('Telegram focus recovery preserves edits from before and during the retry', async () => {
+  const { $, page, replies, open, reads, posts, server } = load();
+  const telegram = '/api/telegram';
+  replies['GET ' + telegram] = broken;
+  await open();
+  $('#navTelegram').click();
+  assert.equal($('#tgSave').disabled, true);
+  $('#tgBotToken').value = '99999999:typed';
+  $('#tgNextStep2').click();
+  $('#tgChatId').value = '7';
+  $('#tgNextStep3').click();
+  $('#tgEnabled').checked = true;
+
+  page.fire('focus');
+  await settle();
+  assert.equal(reads(telegram), 2);
+  assert.equal($('#tgSave').disabled, true);
+  assert.equal($('#tgStep3').style.display, 'block');
+  const retry = deferred();
+  replies['GET ' + telegram] = () => retry.promise;
+  page.fire('focus');
+  await settle();
+  $('#tgBackStep2').click();
+  $('#tgChatId').value = '8';
+  $('#tgNextStep3').click();
+  retry.resolve({ body: { telegram: { ...server.telegram, enabled: false } } });
+  await settle();
+  assert.equal($('#tgLoadError').style.display, 'none');
+  assert.equal($('#tgSave').disabled, false);
+  assert.equal($('#tgStep3').style.display, 'block');
+  assert.equal($('#tgSummaryChatId').textContent, '8');
+  assert.equal($('#tgSummaryToken').textContent, '99999999...');
+  assert.deepEqual([$('#tgBotToken').value, $('#tgChatId').value, $('#tgEnabled').checked], ['99999999:typed', '8', true]);
+
+  $('#tgBackStep2').click();
+  $('#tgChatId').value = '9';
+  page.fire('focus');
+  await settle();
+  assert.deepEqual([reads(telegram), reads('/api/webhooks')], [3, 1]);
+  assert.equal($('#tgChatId').value, '9');
+  assert.equal($('#tgStep2').style.display, 'block');
+  assert.deepEqual(posts(), []);
+});
+
 function loadFeatureView() {
   const ctx: Record<string, any> = {};
   vm.createContext(ctx);

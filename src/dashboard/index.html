@@ -179,7 +179,8 @@
   .settings-body { max-width: 600px; }
   .settings-body h2 { margin-bottom: 12px; font-size: 16px; }
   .feature-row { display: flex; align-items: center; gap: 10px; padding: 13px 0; }
-  .feature-item + .feature-item { border-top: 1px solid var(--border); }
+  .feature-item:not(.feature-repos) + .feature-item { border-top: 1px solid var(--border); }
+  .feature-item:has(+ .feature-sub:not([hidden])) { border-bottom: 1px solid var(--border); }
   .feature-text { flex: 1; min-width: 0; }
   .feature-text b { display: block; font-size: 14px; }
   .feature-note { color: var(--text-dim); font-size: 12px; overflow-wrap: anywhere; }
@@ -1115,7 +1116,9 @@
       grid-template-columns: 1fr;
       height: calc(100vh - 97px);
     }
-    header { flex-wrap: wrap; }
+    header { flex-wrap: wrap; padding-inline: 12px; }
+    .header-right { gap: 8px; }
+    #themeToggle { width: 36px; padding-inline: 0; }
     .usage-strip {
       order: 3;
       flex-basis: 100%;
@@ -3623,9 +3626,11 @@
   // --- Settings screen ---
   let webhookData = [];
   let webhookRead = 0;
+  let webhookLoadFailed = false;
   let webhookSaving = false;
   let webhookEdits = 0;
   let telegramRead = 0;
+  let telegramLoadFailure = null;
   let telegramSaving = false;
 
   const FEATURES_URL = '/api/settings/features';
@@ -3768,7 +3773,12 @@
   $('#repoPath').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) $('#repoAdd').click();
   });
-  window.addEventListener('focus', () => { if (featuresShown()) loadFeatures(); });
+  window.addEventListener('focus', () => {
+    if (currentView() !== 'settings') return;
+    if (featuresShown()) loadFeatures();
+    if (state.settingsPane === 'webhook' && webhookLoadFailed) loadWebhooks();
+    if (state.settingsPane === 'telegram' && telegramLoadFailure) loadTelegram(true);
+  });
   renderFeatures();
 
   // Save stays disabled until a read succeeds: saving a list that was never read would erase the stored one.
@@ -3776,12 +3786,14 @@
     // During a save the hub may still answer with the old values; the screen already holds the new ones.
     if (webhookSaving) return;
     const read = ++webhookRead;
+    webhookLoadFailed = false;
     $('#webhookSave').disabled = true;
     $('#webhookAdd').disabled = true;
     const data = await requestSettings('/api/webhooks');
     if (read !== webhookRead) return;
     const error = data.error || (Array.isArray(data.webhooks) ? '' : 'The saved webhooks could not be read.');
     if (error) {
+      webhookLoadFailed = true;
       webhookData = [];
       $('#webhookList').innerHTML = '';
       showSettingsStatus($('#webhookStatus'), error, false);
@@ -3794,28 +3806,40 @@
     $('#webhookAdd').disabled = false;
   }
 
-  async function loadTelegram() {
+  async function loadTelegram(keepEdits = false) {
     if (telegramSaving) return;
     const read = ++telegramRead;
+    const failedValues = keepEdits ? telegramLoadFailure : null;
+    telegramLoadFailure = null;
+    const token = $('#tgBotToken');
+    const chatId = $('#tgChatId');
+    const enabled = $('#tgEnabled');
+    const before = { token: token.value, chatId: chatId.value, enabled: enabled.checked };
     $('#tgSave').disabled = true;
     const data = await requestSettings('/api/telegram');
     if (read !== telegramRead) return;
     $('#tgStatus').style.display = 'none';
     if (data.error) {
+      telegramLoadFailure = failedValues || before;
       showSettingsStatus($('#tgLoadError'), data.error, false);
-      showTgStep(1);
+      if (!failedValues) showTgStep(1);
       return;
     }
     $('#tgLoadError').style.display = 'none';
     const tg = data.telegram || {};
-    if (!$('#tgBotToken').value || $('#tgBotToken').value.includes('...')) {
-      $('#tgBotToken').value = tg.botToken || '';
+    const keepToken = failedValues && token.value !== failedValues.token;
+    const keepChatId = failedValues && chatId.value !== failedValues.chatId;
+    const keepEnabled = failedValues && enabled.checked !== failedValues.enabled;
+    if (!keepToken && (!token.value || token.value.includes('...'))) {
+      token.value = tg.botToken || '';
     }
-    $('#tgChatId').value = tg.chatId || '';
-    $('#tgEnabled').checked = !!tg.enabled;
-    // Jump to appropriate step
-    if (tg.chatId && tg.botToken) {
-      $('#tgSummaryToken').textContent = (tg.botToken || '').slice(0, 8) + '...';
+    if (!keepChatId) chatId.value = tg.chatId || '';
+    if (!keepEnabled) enabled.checked = !!tg.enabled;
+    if (keepToken || keepChatId || keepEnabled) {
+      $('#tgSummaryToken').textContent = token.value.trim().slice(0, 8) + '...';
+      $('#tgSummaryChatId').textContent = chatId.value.trim();
+    } else if (tg.chatId && tg.botToken) {
+      $('#tgSummaryToken').textContent = tg.botToken.slice(0, 8) + '...';
       $('#tgSummaryChatId').textContent = tg.chatId;
       showTgStep(3);
     } else if (tg.botToken) {

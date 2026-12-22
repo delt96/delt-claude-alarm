@@ -2516,3 +2516,44 @@ test('the implement form says where full access is set', () => {
   assert.ok(FLOW_HTML.includes('설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.'), 'the new text');
   assert.ok(!FLOW_HTML.includes('config.json의 flow.allowFullAccessImplement'), 'the old text');
 });
+
+test('the Flow notice shows each switched-off AI once per flow and keeps other reasons', async () => {
+  const gptOff = 'Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
+  const geminiOff = 'Gemini가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
+  const catalogGpt = 'Node "implement" (codex). roles[0]: ' + gptOff;
+  const catalogGemini = 'Conductor (gemini). conductor.roles[0]: ' + geminiOff;
+  const preflightGpt = '노드 "implement" roles(codex): ' + gptOff;
+  const other = '노드 "plan" roles(claude): 담당 AI·모델·effort가 없음';
+  const meta = flowMeta();
+  Object.assign(meta.flows[0], {
+    reasons: [catalogGpt, catalogGemini, '허용 조합 없음'],
+    preflight: [preflightGpt, '노드 "review" roles(codex): ' + gptOff, other],
+  });
+  const another = { ...meta.flows[0], id: 'another', name: 'Another', reasons: [catalogGpt], preflight: [] };
+  const page = await openFlowPage({ meta: { ...meta, flows: [...meta.flows, another] } });
+  const markup = page.notice();
+  assert.equal(markup.split(gptOff).length - 1, 2);
+  assert.equal(markup.split(geminiOff).length - 1, 1);
+  assert.match(markup, /노드 &quot;implement&quot; roles\(codex\)/);
+  assert.match(markup, /Another: Node &quot;implement&quot; \(codex\)/);
+  assert.match(markup, /Conductor \(gemini\)/);
+  assert.match(markup, /허용 조합 없음/);
+  assert.match(markup, /담당 AI·모델·effort가 없음/);
+});
+
+test('saved warnings offer to open the edit only while Flow is on', async () => {
+  const page = await openFlowPage();
+  const { $, pending, info } = page;
+  await editFlowPage(page);
+  $('#editSave').onclick();
+  await pending(DEFS + '/mine').reply(200, {
+    id: 'mine', hash: 'h1', warnings: { implement: [{ code: 'combo_not_allowed', nodeId: 'implement', message: 'z' }] },
+  });
+  await pending(META).reply(200, flowMeta());
+  await pending(DEFS).reply(200, flowDefs());
+  const box = $('#editIssues');
+  assert.match(box.innerHTML, /항목을 누르면 편집을 열고 그 노드를 고릅니다/);
+  info('codex');
+  assert.match(box.innerHTML, /방금 저장한 흐름의 경고입니다/);
+  assert.doesNotMatch(box.innerHTML, /항목을 누르면 편집을 열고 그 노드를 고릅니다/);
+});
