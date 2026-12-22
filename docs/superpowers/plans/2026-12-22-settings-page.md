@@ -116,15 +116,15 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
 - 규칙:
   - `disabledAis`가 배열이 아니면 문제 `disabledAis must be an array.`, 항목이 `codex`·`gemini`가 아니면 `disabledAis[<i>] must be codex or gemini.`로 보고하고 그 항목을 무시한다. Claude는 끌 수 없다
   - 끈 AI에 대해 `comboAllowed`는 false, `combosFor`는 `[]`, `defaultsFor`는 null이다. `isEmpty()`는 지금의 세 조건(조합·저장소·문서 폴더가 모두 없음)을 유지하고, 조합 수는 끄기를 적용하기 전의 유효한 조합으로 센다
-  - `checkRunnable`: 꺼진 AI가 든 역할마다 문제를 하나만 만든다. 문구는 `<path>[<i>]: ` + `aiOffReason`, 코드는 `combo_not_allowed`이고, 지금의 `Node "<id>" (<ai>). ` 앞머리가 붙는다. 같은 역할에서 나온 다른 오류(`<path>[<i>].`로 시작하는 model·effort 누락, 조합 거부)는 뺀다. 프리셋은 모델 없이 `ai`만 적혀 있어, 그대로 두면 "model is required"로 보인다
+  - `checkRunnable`: 꺼진 AI가 든 역할마다 문제를 하나만 만든다. 문구는 `<path>[<i>]: ` + `aiOffReason`, 코드는 `combo_not_allowed`이고, 지금의 `Node "<id>" (<ai>). ` 앞머리가 붙는다. 같은 역할에서 나온 다른 오류(`<path>[<i>].`로 시작하는 model·effort 누락, 조합 거부)는 뺀다. 프리셋은 모델 없이 `ai`만 적혀 있어, 그대로 두면 "model is required"로 보인다. 앞머리의 `<ai>`는 `issueAi`가 아니라 그 역할 항목의 `ai`로 만들고(`issueAi`는 `<path>[<i>].` 모양만 알아본다), 지휘자 역할은 `Conductor (<ai>). `를 쓴다
   - 엔진 `callProblems`: 모델 누락 검사보다 먼저 꺼진 AI를 확인해 `<label>(<ai>): ` + `aiOffReason`을 돌려준다
   - 엔진 `startCall`: 쓰기 호출은 `headOf`를 기다리는 동안 설정이 바뀔 수 있다. `headOf`가 끝난 뒤 `this.deps.policy()`를 다시 읽어 `callProblems`를 한 번 더 확인하고(문제가 있으면 같은 권한 정지), `runAttempt`에는 다시 읽은 정책의 `allowFullAccess()`를 넘긴다. 확인과 시도 기록 사이에 `await`를 두지 않는다
   - 같은 함수(`callProblems`)의 전체 권한 거부 문구를 `구현 단계 전체 권한이 꺼져 있음(설정 화면의 Allow implementation에서 켬)`으로 바꾼다. `src/flow/agents.ts`의 같은 문구는 기존 테스트가 전문을 비교하므로 그대로 둔다
 
 - [ ] **Step 1: 실패하는 테스트 작성**
   - `flow-policy.test.ts`: `'a disabled AI has no combos but stays in the file settings'`(`disabledAis: ['codex']` → 위 세 메서드 결과, claude·gemini는 그대로, `isEmpty()` false), `'bad disabledAis entries are reported and ignored'`(`['claude', 'x']`와 `'codex'`)
-  - `flow-catalog.test.ts`: `'a flow that uses a disabled AI gives that one reason per role'`: `disabledAis: ['codex']`로 푼 `design-then-implement`의 `reasons`가 `implement`·`review` 노드에 하나씩 정확히 2개이고 모두 `Codex(GPT)가 꺼져 있음`을 포함하며 `model is required`가 없다. 대체 모델 목록 `[claude, codex]`에서도 codex 항목만 문제로 나온다
-  - `flow-engine.test.ts`: `'a run stops with the reason when its AI was turned off meanwhile'`: 대화 대기에서 `setPolicy({ disabledAis: ['codex'] })` 뒤 `chatConfirm` → `permission: true`인 실패 정지이고 오류에 `Codex(GPT)가 꺼져 있음`이 있다. `'a permission turned off while the call is being prepared stops it'`: 쓰기 호출의 `headOf`를 막은 동안 `allowFullAccessImplement: false`(다른 경우로 `disabledAis`)로 바꾸고 풀면 AI가 불리지 않고 권한 정지가 된다. `'turning an AI off leaves a call in progress alone'`: 호출 중 정책을 바꿔도 `signal.aborted`가 false이고 그 호출의 결과가 기록된다
+  - `flow-catalog.test.ts`: `'a flow that uses a disabled AI gives that one reason per role'`: `disabledAis: ['codex']`로 푼 `design-then-implement`의 `reasons`가 `implement`·`review` 노드에 하나씩 정확히 2개이고 모두 `Codex(GPT)가 꺼져 있음`을 포함하며 `model is required`가 없다. 대체 모델 목록 `[claude, codex]`에서도 codex 항목만 문제로 나오고 앞머리가 `(codex)`다
+  - `flow-engine.test.ts`: `'a run stops with the reason when its AI was turned off meanwhile'`: 대화 대기에서 `setPolicy({ disabledAis: ['codex'] })` 뒤 `chatConfirm` → `permission: true`인 실패 정지이고 오류에 `Codex(GPT)가 꺼져 있음`이 있다. `'a permission turned off while the call is being prepared stops it'`: 쓰기 호출의 `headOf`를 막은 동안 `allowFullAccessImplement: false`(다른 경우로 `disabledAis`)로 바꾸고 풀면 AI가 불리지 않고 권한 정지가 된다. 막는 것은 `startCall` 안의 `headOf`다: `setup`의 `limitsFor`가 구현 AI의 한도를 물을 때 `wt.headGate`를 걸어 앞선 `runTask`의 `headOf`는 지나가게 한다. 재확인 코드를 빼면 실패해야 하는 테스트다. `'turning an AI off leaves a call in progress alone'`: 호출 중 정책을 바꿔도 `signal.aborted`가 false이고 그 호출의 결과가 기록된다
   - `hub-flow.test.ts`: `'meta lists the disabled AIs'`
 - [ ] **Step 2: 실행해 실패 확인** — 네 파일 실행, 새 테스트 FAIL
 - [ ] **Step 3: 구현** — 위 규칙대로
@@ -205,7 +205,7 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
   - `stopFlow()`: `flowManager`를 먼저 비우고(새 요청은 404) `hub_info`를 다시 보낸 뒤 `manager.stop()`을 기다린다
   - `flowConfigChanged()`: `manager.configChanged()` 뒤 로컬 소켓에 `flow_config`. `changed()`: `settingsSockets`에 `features_changed`
 - Flow 켜기: 이미 켜져 있으면 저장하지 않고 `{ ok: true }`. `flow` 키가 없으면 문서 폴더를 만든 뒤 기본값을 쓰고, 객체이면 `enabled`만 true로 바꾼다. 객체가 아니면 409 `flow in config.json must be an object`. 저장이 끝난 값으로 `startFlow`
-- Flow 끄기: `offProblem()`이 있으면 409. 그다음 `enabled: false` 저장, `stopFlow()` 순서다. `offProblem()`부터 `flowManager`를 비울 때까지 `await`를 두지 않는다(그 사이 실행이 시작될 수 있음)
+- Flow 끄기: `offProblem()`이 있으면 409. 그다음 `enabled: false` 저장, `stopFlow()` 순서다. 켜기와 끄기 모두 끝나면 `changed()`를 불러 다른 설정 화면이 다시 읽게 한다. `offProblem()`부터 `flowManager`를 비울 때까지 `await`를 두지 않는다(그 사이 실행이 시작될 수 있음)
 - `stopping()`은 `HubServer.stop()`이 불린 순간부터 true다. true면 모든 POST는 409 `The hub is stopping`이고, `await`(본문 읽기, git 조회, 줄 서기)가 끝난 뒤 저장 직전에 다시 확인한다
 
 - [ ] **Step 1: 실패하는 테스트 작성** — `hub-features-fixture.ts`는 `hub-flow.test.ts`의 `fixture`처럼 격리된 HOME에 설정을 쓰고 허브를 띄운다(`port`, `config`, `features` 옵션을 인자로 받고 `FakeAgent`·`ALL_CAPS`·`x-test-remote` 판정을 쓴다). `Host`와 프록시 헤더를 바꾸는 요청은 `http.request`로 보낸다
@@ -249,7 +249,7 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
   - 모델 끄기는 `disabledAis`에 넣기만 하고 조합을 지우지 않는다. 켜기는 `disabledAis`에서 빼고, `combos`에 그 AI의 조합이 하나도 없으면 `DEFAULT_COMBOS`의 것을 더한다. "그 AI의 조합이 있음"은 정책이 받아들이는 유효한 조합으로 센다(`FlowPolicy`의 판정을 쓴다). 키가 없는 `disabledAis`·`combos`·`repos`는 빈 목록으로 보고 처음 더할 때 만든다. 배열이 아닌 `disabledAis`는 새 배열로 바꾸고, 값이 있는데 배열이 아닌 `combos`·`repos`는 건드리지 않고 409 `flow.<key> in config.json must be an array`
   - 설치되지 않은 AI를 켜면 409 `Codex is not installed on this PC` / `agy is not installed on this PC`. 끄기는 허용한다(D5)
   - 전체 권한은 `{ enabled: true }`에 `confirmed: true`가 없으면 400 `Confirm full access first`. 끄기는 확인이 필요 없다
-  - 저장소 경로: 앞뒤 공백(`String.prototype.trim` 기준, 유니코드 공백 포함)과 양끝 큰따옴표 한 쌍을 떼고 다시 공백을 뗀다. 절대 경로가 아니면 400 `Enter a full path`(Windows에서는 드라이브나 UNC로 시작해야 함). 폴더가 없으면 400 `Folder not found: <path>`. git 저장소가 아니면 400 `Not a git repository: <path>`. bare 저장소처럼 작업 폴더가 없으면 400 `This repository has no working tree: <path>`. 그 밖의 git 오류는 409와 stderr 첫 줄. 하위 폴더는 저장소 루트로 저장한다
+  - 저장소 경로: 앞뒤 공백(`String.prototype.trim` 기준, 유니코드 공백 포함)과 양끝 큰따옴표 한 쌍을 떼고 다시 공백을 뗀다. 절대 경로가 아니면 400 `Enter a full path`(Windows에서는 드라이브나 UNC로 시작해야 함). 폴더가 없으면 400 `Folder not found: <path>`. git 저장소가 아니면 400 `Not a git repository: <path>`. bare 저장소처럼 작업 폴더가 없으면 400 `This repository has no working tree: <path>`. 그 밖의 git 오류는 409와 stderr 첫 줄(비어 있으면 오류의 `message`). git이 없으면(`ENOENT`) 409 `Git was not found on this PC`. 하위 폴더는 저장소 루트로 저장한다
   - 중복: `repositoryKey`가 같은 저장소가 이미 있으면 409 `Already added: <path>`(D3). 등록된 저장소의 폴더가 없어져 키를 읽지 못하면 그 항목은 비교에서 뺀다. `await`가 끝난 뒤 허브가 종료 중이 아닌지, Flow가 켜져 있는지, 중복인지를 다시 확인하고 바로 저장한다
   - id: 폴더 이름에서 `[A-Za-z0-9_-]` 밖의 글자를 `-`로 바꾸고, 이어진 `-`는 하나로 줄이고, 양끝 `-`를 뗀 뒤 100자로 자른다. 비면 `repo`. 겹치면 `-2`, `-3`을 붙인다. 겹침은 정책이 거부한 항목을 포함해 파일에 적힌 모든 id로 확인한다
   - 삭제: 없는 id는 404 `Repository not found`, `repoUsers`가 있으면 409 `Used by a run that is not finished: <defName, …>`. 설정에서 id가 같고 `path.resolve`한 경로가 정책의 경로와 같은 첫 항목 하나만 지우고 폴더는 건드리지 않는다. 정책이 거부한 항목(잘못된 경로, 가려진 중복 id)은 파일에 남긴다
@@ -285,7 +285,7 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
 **Interfaces:**
 - Consumes: `updateConfig`(Task 1), `FeatureSettings`(Task 4), `codexInstalled`(Task 5), `queryOwner`·`controlEndpoint`(`src/codex/instance-lock.ts`)
 - Produces:
-  - `CodexSupervisor`: `get pid(): number | undefined`, `get ended(): boolean`(허브가 멈추지 않았는데 코드 0으로 끝남 = `codex stop`. 다시 띄우면 false), 옵션 `onChange?: () => void`(시작·종료 때 부름). `stop()`은 제한 시간이 지나 `kill()`한 뒤에도 바로 끝내지 않고 자식의 `exit`를 최대 2초 더 기다린다. 그래도 오지 않으면 경고를 남기고 끝낸다(새 어댑터는 제어 파이프 잠금을 기다리므로 둘이 함께 일하지 않는다). `pid`는 `exit`가 올 때까지 그 자식을 가리킨다
+  - `CodexSupervisor`: `get pid(): number | undefined`, `get ended(): boolean`(허브가 멈추지 않았는데 코드 0으로 끝남 = `codex stop`. 다시 띄우면 false), 옵션 `onChange?: () => void`(시작·종료 때 부름). `stop()`은 지금처럼 `kill()` 직후 끝난다(`test/codex-shutdown.test.ts`가 고정한다). 새 `waitForExit(ms: number): Promise<void>`가 멈춘 자식의 `exit`를 `ms`까지 기다리고, `CodexControl`이 `stop()` 다음에 `waitForExit(2000)`을 부른다. 그래도 오지 않으면 경고를 남기고 넘어간다(새 어댑터는 제어 파이프 잠금을 기다리므로 둘이 함께 일하지 않는다). `pid`는 `exit`가 올 때까지 그 자식을 가리킨다
   - `types.ts`: `type CodexStatus = 'off' | 'running' | 'waiting' | 'stopping' | 'stopped' | 'external' | 'not_found'`, `FeatureState.codex: { enabled: boolean; status: CodexStatus }`
   - `codex-control.ts`:
     ```ts
@@ -296,6 +296,7 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
       installed: () => boolean;
       ready: () => boolean;
       stopping: () => boolean;
+      changed: () => void;
     }
     export class CodexControl {
       start(): void;
@@ -308,18 +309,20 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
 - 규칙:
   - 상태는 위에서부터 확인해 처음 만족하는 것으로 정한다: 허브가 종료를 기다리는 중 → `stopping`. 제어 파이프의 주인 PID가 허브가 띄운 자식과 다름 → `external`. 꺼짐 → `off`. 감시자가 없거나 `ended` → `stopped`. `ready()` → `running`. `installed()`가 false → `not_found`. 나머지 → `waiting`
   - `ready()`: 준비된(`ready`) 어댑터 중 `isLocal`이거나 `host`가 `os.hostname()`인 것이 있음. 허브를 Tailscale IP에 묶으면 같은 PC의 어댑터도 `isLocal`이 false다
-  - `setEnabled`는 앞 요청이 끝난 뒤 차례로 실행한다. 켜기: `makeSupervisor()`가 undefined면 저장 전에 409 `The Codex adapter files were not found next to the hub`. 저장 뒤 감시자가 없거나 `ended`면 새로 띄운다. 끄기: 저장 뒤 `supervisor.stop()`을 기다리고, 끝나면 그 감시자를 버린다(다음 켜기가 새로 만든다). 줄에서 차례가 된 요청은 저장 직전에 `stopping()`을 다시 확인해 true면 409로 끝낸다. 저장은 `codex.enabled`만 바꾸고 `command`를 보존한다
+  - `setEnabled`는 앞 요청이 끝난 뒤 차례로 실행한다. 켜기: `makeSupervisor()`가 undefined면 저장 전에 409 `The Codex adapter files were not found next to the hub`. 저장 뒤 감시자가 없거나 `ended`면 새로 띄운다. 끄기: 저장 뒤 `supervisor.stop()`과 `waitForExit(2000)`을 기다리고, 끝나면 그 감시자를 버린다(다음 켜기가 새로 만든다). 줄에서 차례가 된 요청은 저장 직전에 `stopping()`을 다시 확인해 true면 409로 끝낸다. 저장은 `codex.enabled`만 바꾸고 `command`를 보존한다
   - 외부 어댑터(`external`)는 끄지 않는다. 스위치는 그대로 켜고 끌 수 있다. 켜면 허브의 어댑터가 잠금을 기다렸다가 이어받는다(지금 동작)
-  - `stop()`(허브 종료)은 진행 중인 `setEnabled`가 끝나기를 기다리고, 그 뒤 줄 서 있던 요청은 409 `The hub is stopping`으로 끝낸다. `HubServer.stop()`은 `codexSupervisor` 대신 이것을 기다린다
-  - 어댑터의 연결·끊김·준비 상태 변화와 감시자의 `onChange` 때 `changed()`를 방송한다
+  - `stop()`(허브 종료)은 진행 중인 `setEnabled`가 끝나기를 기다리고, 그 뒤 줄 서 있던 요청은 409 `The hub is stopping`으로 끝낸다. `HubServer`의 필드 이름은 `codexSupervisor`로 두고 타입만 `CodexControl`로 바꿔 `HubServer.stop()`이 지금처럼 그 `stop()`을 기다린다(`test/codex-shutdown.test.ts`가 이 이름으로 부른다)
+  - 어댑터의 연결·끊김·준비 상태 변화와 감시자의 `onChange` 때 `changed()`를 방송한다. `CodexControlDeps`의 `changed: () => void`로 받아 `setEnabled`가 저장 직후(종료를 기다리기 전)와 끝났을 때도 부른다
+  - `config.json`의 `codex`가 있는데 객체가 아니면 409 `codex in config.json must be an object`. 문자열이 아닌 `command`는 없는 것으로 보고, 파일을 읽지 못하면 마지막으로 읽은 명령을 쓴다. 어느 경우에도 `GET /api/settings/features`는 200이다
 
 - [ ] **Step 1: 실패하는 테스트 작성**
-  - `codex-supervisor.test.ts`: `'a clean exit is reported as ended until the next start'`, `'pid follows the current child'`, `'stop waits for the exit of a killed child'`(`kill()` 뒤 늦게 `exit`를 내는 가짜 자식)
+  - `codex-supervisor.test.ts`: `'a clean exit is reported as ended until the next start'`, `'pid follows the current child'`, `'waitForExit resolves when a killed child exits'`(`kill()` 뒤 늦게 `exit`를 내는 가짜 자식, 이미 끝난 자식은 바로 끝남)
   - `codex-control.test.ts`(가짜 감시자): 상태 일곱 가지마다 하나씩. `'off then on while the adapter is stopping leaves exactly one adapter'`: `stop()`을 막은 채 `setEnabled(false)`, `setEnabled(true)`를 부르고 풀면 새로 시작된 감시자가 정확히 1개 살아 있고 `codex.enabled`가 true. `'the hub waits for an adapter that is stopping'`: 끄는 중 `stop()`을 부르면 종료 뒤에만 끝난다. `'a request queued behind the hub stop starts nothing'`: `stopping()`이 true가 된 뒤 차례가 온 켜기는 저장도 시작도 하지 않는다
-  - `hub-features-codex.test.ts`: `'Codex turns on and off without a restart'`: `config.json`의 `codex`가 `{ command: 'C:/x/codex.exe', enabled: true }`로 바뀌고 가짜 감시자가 시작됨. 끄면 `enabled: false`이고 멈춤. `'a broken config starts nothing'`. `'an adapter connection tells the settings screen'`: `/ws/codex`로 `adapter_hello`(`ready: true`)를 보내면 `features_changed`가 오고 상태가 `running`
+  - `codex-control.test.ts`에 이어서: `stop()`을 막은 동안 `changed`가 불리고 상태가 `stopping`, 어댑터가 이미 끝난 상태에서 꺼도 `changed`가 불린다
+  - `hub-features-codex.test.ts`: `'a malformed codex block is refused and still readable'`(`"codex": true` 켜기 409와 GET 200, `command: 5` GET 200), `'Codex turns on and off without a restart'`: `config.json`의 `codex`가 `{ command: 'C:/x/codex.exe', enabled: true }`로 바뀌고 가짜 감시자가 시작됨. 끄면 `enabled: false`이고 멈춤. `'a broken config starts nothing'`. `'an adapter connection tells the settings screen'`: `/ws/codex`로 `adapter_hello`(`ready: true`)를 보내면 `features_changed`가 오고 상태가 `running`
 - [ ] **Step 2: 실행해 실패 확인** — 세 파일 실행, 새 테스트 FAIL
 - [ ] **Step 3: 구현** — `HubServer.startCodexAdapter`의 감시자 생성을 `makeSupervisor` 기본값으로 옮긴다
-- [ ] **Step 4: 실행해 통과 확인** — 세 파일과 `test/hub-codex.test.ts`, `test/hub-stop.test.ts`, `test/codex-main-lock.test.ts` PASS, `npx tsc --noEmit` 0
+- [ ] **Step 4: 실행해 통과 확인** — 세 파일과 `test/codex-shutdown.test.ts`, `test/hub-codex.test.ts`, `test/hub-stop.test.ts`, `test/codex-main-lock.test.ts` PASS, `npx tsc --noEmit` 0
 - [ ] **Step 5: 커밋** — `git commit -m "feat(hub): start and stop the Codex adapter from the settings API"`
 
 ### Task 7: agy 연동 켜고 끄기
@@ -425,7 +428,7 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
 
 **Interfaces:**
 - Consumes: `FeatureState`·`LoginStates`와 Task 4~8의 경로, `features_changed`
-- Produces: 도우미 블록의 `featureView(features, logins, busy)`: 행마다 `{ on, disabled, note }`를 돌려주는 순수 함수. `busy`는 응답을 기다리는 행 이름의 `Set`
+- Produces: 도우미 블록의 `featureView(features, logins, busy)`: 행마다 `{ on, disabled, note }`를 돌려주는 순수 함수. `busy`는 응답을 기다리는 행의 `Map<행 이름, 누른 값(boolean)>`이고, 그 안에 있는 행의 `on`은 읽은 상태와 상관없이 누른 값이다
 - 문구(설명 뒤에 ` · `로 상태를 잇는다):
 
 | 행 | 설명 | 상태·이유 |
@@ -443,13 +446,13 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
   - 행 구조와 입력칸은 HTML에 고정해 두고 상태는 속성·글자만 바꾼다. `innerHTML`로 다시 그리는 것은 저장소 목록뿐이다. 경로는 `esc`를 거치고, 목록 항목의 `title`에 id를 보인다
   - 누르면: 행을 `busy`로 → POST → 성공이든 실패든 `GET /api/settings/features`를 다시 읽고 → 그 GET이나 그보다 나중에 보낸 GET의 응답이 화면에 반영됐을 때 `busy` 해제(내 GET이 더 나중 GET에 밀려 버려졌으면 나중 것이 올 때까지 유지한다). 가장 나중에 보낸 GET이 실패하면 `busy`를 풀고 `Connection error`를 보이며 마지막으로 읽은 상태를 남긴다. 실패하면 행 아래에 서버의 `error`를 보이고(연결 실패는 `Connection error`), 같은 행을 다시 누르면 지운다. GET은 보낸 순서의 번호를 붙여 가장 나중에 보낸 것만 반영하고, `busy`인 행은 해제될 때까지 누른 값으로 보인다
   - 전체 권한을 켤 때만 `confirm('Allow implementation with full access?\n\nImplementation agents run commands without asking and can change files outside the worktree.')`. 취소하면 요청하지 않는다. 승인하면 `confirmed: true`를 보낸다
-  - 저장소는 Add 버튼이나 Enter(`isComposing`이 아닐 때)로 추가하고, 성공했을 때만 입력칸을 비운다
+  - 저장소는 Add 버튼이나 Enter(`isComposing`이 아닐 때)로 추가하고, 성공했을 때만, 그리고 입력칸의 값이 보낸 값과 같을 때만 비운다. 저장소 요청이 진행 중이면 Add·Remove를 비활성으로 두고 Enter를 무시한다
   - Flow를 끌 때, 숨은 Flow 화면에 저장하지 않은 편집이 있으면 `flowCanClose`로 먼저 확인한다
-  - Features를 열 때와 창이 다시 포커스를 받을 때 로그인 상태를 읽는다. `features_changed`는 Features가 보일 때만 상태를 다시 읽는다. 다시 연결되면 둘 다 읽는다
+  - Features를 열 때, 창이 다시 포커스를 받을 때, 다시 연결될 때 `GET /api/settings/features`와 로그인 상태를 둘 다 읽는다. `features_changed`는 Features가 보일 때만 상태를 다시 읽는다. 숨은 동안 알림이 온 뒤 다시 열면 새 상태가 보이는지 테스트한다
 
 - [ ] **Step 1: 실패하는 테스트 작성**
   - `featureView`: 표의 Codex 상태 일곱 가지, 로그아웃 문구, agy 네 상태와 미설치(켜져 있으면 끌 수 있음), 미설치 모델(꺼짐이면 비활성, 켜져 있으면 활성), `configProblem`이면 전부 비활성, Flow가 꺼져 있으면 하위 행 없음
-  - 가짜 `fetch`로 흐름 확인: `'an older read never replaces a newer one'`(먼저 보낸 GET이 늦게 도착), `'a switch does not flip back while a newer read is pending'`(POST 뒤의 GET이 더 나중 GET에 밀려 버려져도 나중 GET이 올 때까지 누른 값 유지), `'a refused switch goes back and shows the reason'`(409), `'a push while typing keeps the path in the box'`(`features_changed` 뒤 입력칸 값과 요소가 같음), `'full access asks first'`(`confirm` false → 요청 0번, true → 본문 `{ enabled: true, confirmed: true }`), `'a refused repository stays in the box'`
+  - 가짜 `fetch`로 흐름 확인: `'an older read never replaces a newer one'`(먼저 보낸 GET이 늦게 도착), `'a switch does not flip back while a newer read is pending'`(POST 뒤의 GET이 더 나중 GET에 밀려 버려져도 나중 GET이 올 때까지 누른 값 유지), `'a push during the request keeps the pressed value'`(POST가 끝나기 전에 `features_changed`로 읽은 새 상태가 반영돼도 누른 값 유지), `'a refused switch goes back and shows the reason'`(409), `'a push while typing keeps the path in the box'`(`features_changed` 뒤 입력칸 값과 요소가 같음), `'full access asks first'`(`confirm` false → 요청 0번, true → 본문 `{ enabled: true, confirmed: true }`), `'a refused repository stays in the box'`
   - `<img onerror>`가 든 경로가 목록에 글자로 나온다
 - [ ] **Step 2: 실행해 실패 확인** — `test/dashboard-settings.test.ts`의 새 테스트 FAIL
 - [ ] **Step 3: 구현** — 위 규칙대로
@@ -465,14 +468,14 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
 - Test: `test/dashboard-flow.test.ts`, `test/dashboard-settings.test.ts` (추가)
 
 **Interfaces:**
-- Consumes: `hub_info`, `flow_config`(Task 4·5), `meta.disabledAis`(Task 2), `showView`(Task 9)
+- Consumes: `hub_info`, `flow_config`(Task 4·5), `showView`(Task 9). 꺼진 AI의 이유는 Task 2의 `reasons`·`preflight`로 이미 보이므로 새로 그리지 않는다
 - Produces:
   - `flow.html` 도우미: `flowOffChange(wasOff, features)` → `'off' | 'on' | null`, `settingsHints(meta, defs)` → 문구 배열. `window.flowHasUnsaved()` → boolean(묻지 않고 답만 한다)
   - `index.html`: `window.openFeatureSettings()`: 설정 화면의 Features로 옮긴다. `window.canOpenFeatureSettings()`: `state.canConfigure`를 돌려준다
 - 규칙:
-  - `flow_config`를 받으면 `loadMeta()`로 다시 읽는다. `loadMeta`에 `loadDefs`의 `defsSeq` 같은 순서 번호를 두어 가장 나중에 보낸 요청의 응답과 오류만 반영하고, Flow가 꺼지거나 켜지면 번호를 올려 그 전 요청의 결과를 버린다. 편집 중이어도 도식과 입력은 지금 규칙대로 그대로 남는다
-  - `flow`가 빠진 `hub_info`를 받으면 알림 줄 맨 앞에 `Flow가 꺼졌습니다. 대시보드의 Settings > Features에서 다시 켤 수 있습니다.`를 보이고, 저장하지 않은 편집이 있으면 `저장하지 않은 편집은 이 화면에 남아 있습니다.`를 덧붙인다. 실행·저장·삭제·대화 버튼은 비활성으로 둔다. 다시 켜지면 알림을 지우고 meta·실행 목록·고른 실행을 다시 읽는다. 알림은 지금의 `#notice`에 넣는다(`.app`의 행 구성이 고정돼 있어 새 줄을 넣으면 다른 칸이 밀림)
-  - 대시보드에서 Flow가 꺼졌을 때: 보고 있는 화면이 Flow이고 `flowHasUnsaved()`가 true면 iframe과 Flow 버튼을 남기고, 사용자가 Flow에서 나갈 때 지운다. 아니면 지금처럼 바로 지우고, Flow를 보던 중이면 대시보드로 옮긴다
+  - `flow_config`를 받으면 `loadMeta()`로 다시 읽는다. `loadMeta`에 `loadDefs`의 `defsSeq` 같은 순서 번호를 두어 가장 나중에 보낸 요청의 응답과 오류만 반영하고, Flow가 꺼지거나 켜지면 번호를 올려 그 전 요청의 결과를 버린다. 켜짐·꺼짐 때 올리는 번호는 `loadDefs`·`loadRuns`·`loadDetail`도 함께 확인하고, 꺼진 동안 난 실패는 버린다(꺼진 허브에 다시 연결된 `/flow` 탭이 꺼짐 알림 옆에 `Not found`를 보이지 않게). 편집 중이어도 도식과 입력은 지금 규칙대로 그대로 남는다
+  - `flow`가 빠진 `hub_info`를 받으면 알림 줄 맨 앞에 `Flow가 꺼졌습니다. 대시보드의 Settings > Features에서 다시 켤 수 있습니다.`를 보이고, 저장하지 않은 편집이 있으면 `저장하지 않은 편집은 이 화면에 남아 있습니다.`를 덧붙인다. 실행·저장·삭제·대화 버튼과 승인·반려, 정지 처리(다시 시도·건너뛰기 등), 실행 취소, worktree 정리 버튼은 비활성으로 둔다. 다시 켜지면 알림을 지우고 meta·실행 목록·고른 실행을 다시 읽는다. 알림은 지금의 `#notice`에 넣는다(`.app`의 행 구성이 고정돼 있어 새 줄을 넣으면 다른 칸이 밀림)
+  - 대시보드에서 Flow가 꺼졌을 때: 보고 있는 화면이 Flow이고 `flowHasUnsaved()`가 true면 iframe과 Flow 버튼을 남기고, 사용자가 Flow에서 나갈 때 마지막 `hub_info`에 `flow`가 없으면 지운다(그 사이 다시 켜졌으면 남긴다). 아니면 지금처럼 바로 지우고, Flow를 보던 중이면 대시보드로 옮긴다
   - `settingsHints`: 저장소가 없으면 `등록된 저장소가 없습니다. 설정 화면의 Repositories에서 추가하세요.` `defs.allowFullAccess`가 false이고 구현 단계가 있는 흐름이 있으면 `구현 단계가 있는 흐름을 실행하려면 설정 화면의 Allow implementation (full access)을 켜세요.`
   - 안내가 있거나 막힌 흐름이 있으면 `설정 열기` 버튼을 보인다. 부모 창의 `canOpenFeatureSettings()`가 true일 때만이고(같은 PC의 터널로 연 대시보드는 `flow`가 있어도 Features 권한이 없다)(`/flow`를 따로 연 탭에서는 글만), 부모 접근 예외는 버튼 없음으로 본다
   - 구현 노드의 "작업폴더 전체 권한" 설명을 `설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.`로 바꾼다
@@ -480,8 +483,8 @@ Task 1·2·3은 서로 독립이다. 나머지는 각 작업의 `의존:` 줄을
 - [ ] **Step 1: 실패하는 테스트 작성**
   - `flowOffChange`: 켜짐 유지 null, 켜짐 → 없음 `off`, 꺼짐 → 있음 `on`, 꺼짐 유지 null
   - `settingsHints`: 저장소 없음, 전체 권한 꺼짐, 구현 단계가 없는 흐름만 있을 때 전체 권한 안내 없음, 둘 다 해당 없음이면 `[]`
-  - `handleMessage`: `flow_config`가 `loadMeta`를 한 번 부름. 두 번의 읽기가 뒤바뀐 순서로 도착해도 나중 요청의 값이 남음. 꺼지기 전에 보낸 요청의 늦은 실패가 다시 켠 뒤 오류로 보이지 않음. `off` 뒤 실행 버튼이 비활성이고 편집 상태가 그대로
-  - `index.html`: Flow를 보는 중 꺼짐 + 편집 있음 → iframe 유지, 이어서 나가면 제거. 편집 없음 → 바로 제거하고 `dashboard`. 설정 화면에서 껐으면 화면이 `settings`로 남음
+  - `handleMessage`: `flow_config`가 `loadMeta`를 한 번 부름. 두 번의 읽기가 뒤바뀐 순서로 도착해도 나중 요청의 값이 남음. 꺼지기 전에 보낸 요청의 늦은 실패가 다시 켠 뒤 오류로 보이지 않음. `off` 뒤 실행 버튼과 승인 대기 화면의 승인·반려 버튼이 비활성이고, 꺼진 허브에 다시 연결돼 난 404가 오류로 보이지 않고 편집 상태가 그대로
+  - `index.html`: Flow를 보는 중 꺼짐 + 편집 있음 → iframe 유지, 이어서 나가면 제거. 꺼짐 → 켜짐 → 나가기이면 버튼과 iframe이 남음. 편집 없음 → 바로 제거하고 `dashboard`. 설정 화면에서 껐으면 화면이 `settings`로 남음
 - [ ] **Step 2: 실행해 실패 확인** — 두 파일의 새 테스트 FAIL
 - [ ] **Step 3: 구현** — 위 규칙대로
 - [ ] **Step 4: 실행해 통과 확인** — `test/dashboard-*.test.ts` PASS
