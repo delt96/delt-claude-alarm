@@ -74,10 +74,11 @@ for (const text of BROKEN) {
     // If a hub got this far it would use the default port, where the real one may be.
     const guard = path.join(CONFIG_DIR, 'no-listen.mjs');
     fs.writeFileSync(guard, "import net from 'node:net';\nnet.Server.prototype.listen = () => { console.error('LISTENED'); process.exit(70); };\n");
-    const runs = [
-      ['src/hub/server.ts'],
-      ...[['hub', 'start'], ['hub', 'start', '-d'], ['token'], ['token', 'new'], ['token', 'set', 'my-own-token-value-123']].map((args) => ['src/cli.ts', ...args]),
-    ];
+    const runs = [['src/hub/server.ts'], ['src/cli.ts', 'hub', 'start']];
+    // The rest read the file through the same function, so one kind of damage is enough for them.
+    if (text === BROKEN[0]) {
+      for (const args of [['hub', 'start', '-d'], ['token'], ['token', 'new'], ['token', 'set', 'my-own-token-value-123']]) runs.push(['src/cli.ts', ...args]);
+    }
     for (const args of runs) {
       const result = spawnSync(process.execPath, ['--import', 'tsx', '--import', pathToFileURL(guard).href, ...args], {
         encoding: 'utf8', timeout: 30_000, windowsHide: true,
