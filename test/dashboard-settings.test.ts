@@ -134,6 +134,16 @@ test('the settings dialog is gone and the gear opens Settings', () => {
   assert.ok(!/setFlowOpen/.test(html));
 });
 
+test('the gear and the Flow button both look active while their view is open', () => {
+  const rule = html.match(/^ *([^\n{}]*\.active) \{ border-color: var\(--accent\); color: var\(--accent\); \}$/m);
+  assert.ok(rule, 'no accent rule for an active header button');
+  const needed = rule[1].split('.').filter((name) => name && name !== 'active');
+  for (const id of ['settingsToggle', 'flowTab']) {
+    const classes = html.match(new RegExp('<button class="([^"]*)" id="' + id + '"'))![1].split(' ');
+    assert.ok(needed.every((name) => classes.includes(name)), rule[1] + ' does not apply to #' + id);
+  }
+});
+
 test('settingsPane shows Features only where it may be used', () => {
   const ctx: Record<string, any> = {};
   vm.createContext(ctx);
