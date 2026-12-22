@@ -34,7 +34,7 @@
   pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 
   /* Explicit rows: a hidden notice or run bar must not shift main and footer into other rows. */
-  .app { display: grid; grid-template-rows: auto auto auto auto minmax(0, 1fr) auto 30vh; grid-template-areas: "top" "notice" "runbar" "editbar" "main" "issues" "bottom"; height: 100vh; }
+  .app { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto minmax(0, 1fr) auto 30vh; grid-template-areas: "top" "notice" "runbar" "editbar" "main" "issues" "bottom"; height: 100vh; }
   .topbar { grid-area: top; }
   #notice { grid-area: notice; }
   #runBar { grid-area: runbar; }
@@ -188,9 +188,9 @@
   .implement-limit input[type="number"] { width: 65px; }
   .role-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
   .role-chips .chip { display: inline-flex; align-items: center; gap: 3px; padding: 0 3px 0 8px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); cursor: grab; }
-  .role-chips .chip.c { border-color: #d97757; }
-  .role-chips .chip.x { border-color: #10a37f; }
-  .role-chips .chip.g { border-color: #4285f4; }
+  .role-chips .chip.c, .task-table .chip.c { border-color: #d97757; }
+  .role-chips .chip.x, .task-table .chip.x { border-color: #10a37f; }
+  .role-chips .chip.g, .task-table .chip.g { border-color: #4285f4; }
   .role-chips .chip button { min-height: 24px; min-width: 24px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-dim); }
   .role-chips .chip button:hover { color: var(--text); background: var(--surface); }
   .role-chips .arrow { color: var(--text-dim); }
@@ -246,6 +246,7 @@
   th { font-weight: 500; color: var(--text-dim); }
   .task-table-wrap { overflow-x: auto; }
   .task-table td:nth-child(2) { white-space: normal; }
+  .task-table .chip { display: inline-block; padding: 1px 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); font-size: 12px; white-space: nowrap; }
   .task-table td.task-notes { white-space: normal; min-width: 8em; }
   .loop-table td:last-child { white-space: pre-line; overflow-wrap: anywhere; }
   .conductor-log summary { cursor: pointer; }
@@ -264,10 +265,11 @@
   @media (max-width: 900px) {
     .app { grid-template-rows: auto auto auto auto auto auto auto; height: auto; min-height: 100vh; overflow: auto; }
     body { overflow: auto; }
-    main { grid-template-columns: 1fr; }
+    main { grid-template-columns: minmax(0, 1fr); }
     .graph { height: 360px; }
     .chat, .side { border: none; border-bottom: 1px solid var(--border); }
-    footer { grid-template-columns: 1fr; }
+    footer { grid-template-columns: minmax(0, 1fr); }
+    .limit { white-space: normal; }
   }
 </style>
 </head>
@@ -792,7 +794,7 @@
     }
     const asks = step?.asks?.[taskId];
     if (asks) notes.push('묻기 ' + asks + '회(B)');
-    return { main: last ? roleText(last) || '' : '', notes };
+    return { main: last ? roleText(last) || '' : '', ...(last && { ai: last.ai }), notes };
   }
 
   function taskRows(run, nodeId) {
@@ -907,9 +909,10 @@
     });
   }
 
+  const CHIP_BORDERS = { claude: 'c', codex: 'x', gemini: 'g' };
+
   function roleChipsHtml(list, field, opts) {
-    const borders = { claude: 'c', codex: 'x', gemini: 'g' };
-    const chips = list.map((a, i) => '<span class="chip ' + (borders[a.ai] || '') + '" draggable="true" data-role-index="' + i + '">'
+    const chips = list.map((a, i) => '<span class="chip ' + (CHIP_BORDERS[a.ai] || '') + '" draggable="true" data-role-index="' + i + '">'
       + esc(roleText(a)) + '<button type="button" data-role-remove="' + i + '" aria-label="' + esc(roleText(a) + ' 제거') + '">✕</button></span>');
     const choices = comboChoices(opts.combos, opts).map(({ ai, model, effort, text, disabled, why }) => {
       const role = { ai, model, effort };
@@ -3712,7 +3715,7 @@
     const cards = ordered.filter((id) => step.tasks && step.tasks[id] && step.tasks[id].pause).map((id) => taskCardHtml(run, step, id, busy)).join('');
     const table = '<div class="task-table-wrap"><table class="task-table"><thead><tr><th>작업</th><th>제목</th><th>등급</th><th>담당</th><th>상태</th><th>AI 호출</th></tr></thead><tbody>'
       + rows.map((r) => '<tr><td>' + esc(r.id) + '</td><td>' + esc(r.title) + '</td><td>' + esc(r.tier || '–') + '</td>'
-        + '<td class="task-notes">' + (r.who.main ? '<span class="badge">' + esc(r.who.main) + '</span>' : '<span class="dim">–</span>')
+        + '<td class="task-notes">' + (r.who.main ? '<span class="chip ' + (CHIP_BORDERS[r.who.ai] || '') + '">' + esc(r.who.main) + '</span>' : '<span class="dim">–</span>')
         + r.who.notes.map((note) => '<div class="dim">' + esc(note) + '</div>').join('')
         + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.attempts || '–') + '</td></tr>').join('')
       + '</tbody></table></div>';
@@ -4173,7 +4176,7 @@
     $('#historyTitle').textContent = run ? '기록 — ' + run.id : '기록';
     const rows = runHistory(run);
     if (!run) { $('#history').innerHTML = '<li class="dim">실행을 고르면 기록이 보입니다.</li>'; return; }
-    $('#history').innerHTML = rows.map((r, i) => '<li class="' + (r.active ? '' : 'off') + '"><time>' + esc(new Date(r.at).toLocaleTimeString()) + '</time>' + esc(r.text)
+    $('#history').innerHTML = rows.map((r, i) => '<li class="' + (r.active ? '' : 'off') + '"><time>' + esc(clock(r.at)) + '</time>' + esc(r.text)
       + (r.artifactId ? '<button type="button" data-artifact="' + i + '">보기</button>' : '') + '</li>').join('') || '<li class="dim">기록 없음</li>';
     $('#history').querySelectorAll('[data-artifact]').forEach((b) => { b.onclick = () => openArtifact(run.id, rows[Number(b.dataset.artifact)].artifactId); });
   }
