@@ -128,6 +128,8 @@ export type ArtifactRecord = {
   kind: 'doc' | 'plan' | 'report' | 'prior';
   active: boolean;
   tasks?: PlanTask[];
+  // Review documents only, absent in old runs; by names the models that answered.
+  review?: { verdict: 'pass' | 'reject'; findings: number; by: string[] };
   createdAt: number;
 };
 
@@ -199,7 +201,7 @@ export type StepState = {
   briefNotes?: Record<string, string>;
   helperNotes?: Record<string, string[]>;
   asks?: Record<string, number>;
-  reviewRounds?: Record<string, ReviewRound>; // Keyed by task id.
+  reviewRounds?: Record<string, ReviewRound>; // Keyed by task id; a review step's own round is under ''.
   // Keyed by task id: the latest thread of each model (ai, model, effort) that implemented or fixed the task.
   taskThreads?: Record<string, ThreadRef[]>;
   loop?: LoopState;

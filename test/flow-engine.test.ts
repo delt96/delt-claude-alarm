@@ -234,7 +234,7 @@ test('(d) limits are read for each attempt, retry and per-task review with that 
   const run = await fx.until(id, (r) => r.status === 'done');
   const attempts = Object.values(run.steps).flatMap((s) => s.attempts).sort((a, b) => a.startedAt - b.startedAt);
   assert.deepEqual(attempts.map((a) => roleOfAttempt(run, a.id)), ['summary', 'plan', 'implement', 'implement', 'review', 'implement', 'review', 'review']);
-  assert.deepEqual(attempts.map((a) => a.role ?? '-'), ['-', '-', 'implement', 'implement', 'review', 'implement', 'review', '-']);
+  assert.deepEqual(attempts.map((a) => a.role ?? '-'), ['-', '-', 'implement', 'implement', 'review', 'implement', 'review', 'review']);
   assert.deepEqual(fx.limitCalls, attempts.flatMap((a) => [[a.ai, a.model], [a.ai, a.model]]));
   const reviewEach = run.definition.nodes.find((n) => n.id === 'implement')!.implement!.taskReview!.reviewers[0][0];
   const taskReview = run.steps.implement.attempts.find((a) => a.ai === reviewEach.ai && a.taskId === 'T1' && !a.checkpoint.headBefore)!;

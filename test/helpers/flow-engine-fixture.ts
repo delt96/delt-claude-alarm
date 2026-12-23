@@ -131,6 +131,7 @@ export class FakeWorktree {
   taskCommits = new Map<string, Array<{ hash: string; subject: string }>>();
   conflicts = new Map<string, string[]>();
   emptyTasks = new Set<string>();
+  refused = new Set<'headOf' | 'diffSince' | 'commitsSince'>();
   leftoverMerge = false;
   conflictLeavesMerge = false;
   headErrors = new Set<string>();
@@ -165,6 +166,10 @@ export class FakeWorktree {
     return { worktree: path.join(this.root, `wt-${runId}-${taskId}`), branch: `flow/${runId}-${taskId}` };
   }
 
+  private refuse(name: 'headOf' | 'diffSince' | 'commitsSince'): void {
+    if (this.refused.has(name)) throw new Error(`${name} must not be read here`);
+  }
+
   private headAt(worktree: string): string {
     return this.taskHeads.get(worktree) ?? this.head;
   }
@@ -191,6 +196,7 @@ export class FakeWorktree {
       },
       snapshotRepo: async () => this.snapshot(),
       headOf: async (wt) => {
+        this.refuse('headOf');
         if (this.headGate && !this.taskHeads.has(wt)) {
           this.headWaiting = true;
           await this.headGate;
@@ -220,10 +226,12 @@ export class FakeWorktree {
       diffRange: (...args) => this.diffRange(...args),
       diffSummary: async () => ({ stat: "git stat", files: "file-one.txt\nfile-two.txt" }),
       diffSince: async (wt, base) => {
+        this.refuse('diffSince');
         const head = this.headAt(wt);
         return `${base === head ? '' : `DIFF ${base}..${head}`}${this.dirty ? '\nUNCOMMITTED' : ''}`;
       },
       commitsSince: async (wt, base) => {
+        this.refuse('commitsSince');
         const own = this.taskCommits.get(wt);
         if (!own) return this.commits.map((c) => ({ ...c }));
         return own.slice(own.findIndex((c) => c.hash === base) + 1).map((c) => ({ ...c }));
