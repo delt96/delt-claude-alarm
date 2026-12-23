@@ -332,7 +332,7 @@ test('handlers of one message run in the order they were added and unknown messa
   const seen: string[] = [];
   on('notification', (m: any) => seen.push('first ' + m.title));
   on('notification', (m: any) => seen.push('second ' + m.title));
-  await page.receive({ type: 'notification', title: 'x' });
+  await page.receive({ type: 'notification', sessionId: 's1', title: 'x', message: '', timestamp: 1 });
   await page.receive({ type: 'nobody_listens' });
   await page.receive({ type: 'constructor' });
   assert.deepEqual(seen, ['first x', 'second x']);

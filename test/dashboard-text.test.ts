@@ -74,7 +74,8 @@ test('durations and ages are written in the current language', () => {
   const now = new Date(2026, 11, 23, 14, 0).getTime();
   setLanguageSetting('ko');
   assert.deepEqual([5000, 60_000, 3_900_000].map(formatDuration), ['5초', '1분', '1시간 5분']);
-  assert.equal(formatDuration(-1), '');
+  assert.deepEqual([0, 4600, 59_499, 59_500, 750_000, 6_566_009].map(formatDuration), ['0초', '5초', '59초', '1분', '12분', '1시간 49분']);
+  assert.deepEqual([undefined, null, -1, '5', NaN].map(formatDuration), ['', '', '', '', '']);
   assert.equal(waitingText(now - 120_000, now), '2분째');
   assert.deepEqual([1000, 30_000, 120_000, 7_200_000].map((d) => agoText(now - d, now)), ['방금', '30초 전', '2분 전', '2시간 전']);
   assert.equal(agoText(undefined, now), '시각 모름');
@@ -84,9 +85,10 @@ test('durations and ages are written in the current language', () => {
 });
 
 test('tokens and clock keep the old form', () => {
-  assert.deepEqual([0, 999, 1500, 999_500].map(formatTokens), ['', '999', '2k', '1.0M']);
+  assert.deepEqual([0, 850, 999, 1500, 132_854, 999_499, 999_500, 1_234_567].map(formatTokens), ['', '850', '999', '2k', '133k', '999k', '1.0M', '1.2M']);
+  assert.deepEqual([undefined, null, -5, '12', NaN].map(formatTokens), ['', '', '', '', '']);
   assert.equal(formatClock(new Date(2026, 0, 1, 7, 3).getTime()), '07:03');
-  assert.equal(formatClock(undefined), '');
+  assert.deepEqual([undefined, '5', NaN].map(formatClock), ['', '', '']);
 });
 
 test('esc is safe in text and attributes and stripMarkdown leaves plain text', () => {

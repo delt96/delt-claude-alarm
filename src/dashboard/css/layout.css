@@ -19,8 +19,10 @@
 .group:first-child { margin-top: 4px; }
 .app .usage:empty { display: none; }
 .side .usage { display: none; padding: 10px 16px; border-top: 1px solid var(--rule); }
-.foot { display: flex; align-items: center; gap: 2px; padding: 6px 8px 0; border-top: 1px solid var(--rule); }
-.foot button { padding: 6px 8px; border: 0; border-radius: var(--r-ctl); background: none; color: var(--muted); }
+/* Where the names do not fit into one line, the notifications and the theme go to the next one together. */
+.foot { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 6px 8px 0; border-top: 1px solid var(--rule); }
+.foot-end { flex: 1 0 auto; display: flex; align-items: center; }
+.foot button { padding: 6px 8px; border: 0; border-radius: var(--r-ctl); background: none; color: var(--muted); white-space: nowrap; }
 .foot button:hover { background: var(--raised); color: var(--text); }
 .foot .icon { margin-left: auto; }
 .brand .btn[aria-current="page"], .foot button[aria-current="page"] { background: var(--active); color: var(--text); }

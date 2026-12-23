@@ -2,6 +2,7 @@ import { showAnswerNotSent, showBoxError, showNotDelivered } from './composer.js
 import { addMessage, readingHtml, settleMessagesScroll } from './conversation.js';
 import { $ } from './dom.js';
 import { t } from './i18n.js';
+import { flashTitle, notify } from './notifications.js';
 import { refresh } from './render.js';
 import { on, send } from './socket.js';
 import { saveMessages, state } from './state.js';
@@ -138,8 +139,8 @@ const firstLine = ({ questions }) => {
 };
 
 function tell(sessionId, title, message) {
-  state.notifications.unshift({ sessionId, title, message, level: 'warning', time: Date.now() });
-  refresh('notifications');
+  notify({ sessionId, title, message, level: 'warning', time: Date.now() });
+  flashTitle(title);
 }
 
 function take({ sessionId, requestId, context, questions, timestamp }) {

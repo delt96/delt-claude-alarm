@@ -1,4 +1,5 @@
 import { $ } from './dom.js';
+import { refresh } from './render.js';
 import { state } from './state.js';
 
 const VIEWS = ['chat', 'new', 'routines', 'settings'];
@@ -8,6 +9,7 @@ const isFolded = () => matchMedia('(max-width: 1180px)').matches;
 export const isPhone = () => matchMedia('(max-width: 720px)').matches;
 
 const openers = () => (state.viewOpeners ??= new Map());
+const railButtons = () => [$('#railOpen'), $('#notesButton')];
 
 export function onView(name, opened) {
   openers().set(name, [...(openers().get(name) ?? []), opened]);
@@ -16,6 +18,8 @@ export function onView(name, opened) {
 export function conversationVisible() {
   return state.view === 'chat' && !(isPhone() && state.pane === 'list') && !(isFolded() && state.railOpen);
 }
+
+export const railVisible = () => !isFolded() || state.railOpen;
 
 // null while the conversation is chosen but hidden
 const visibleView = () => (state.view === 'chat' && !conversationVisible() ? null : state.view);
@@ -27,7 +31,7 @@ function show(change) {
 
   $('#app').dataset.pane = state.pane;
   $('#app').dataset.rail = state.railOpen ? 'open' : 'closed';
-  $('#railOpen').setAttribute('aria-expanded', String(state.railOpen));
+  for (const button of railButtons()) button.setAttribute('aria-expanded', String(state.railOpen));
   // Where the list is on screen its logo tells of a lost connection, and two would tell it twice.
   $('#lostRegion').setAttribute('aria-live', isPhone() ? 'polite' : 'off');
   for (const name of VIEWS) $(`#${name}View`).hidden = state.view !== name;
@@ -35,6 +39,7 @@ function show(change) {
     if (state.view === name) $(`#${name}Button`).setAttribute('aria-current', 'page');
     else $(`#${name}Button`).removeAttribute('aria-current');
   }
+  refresh('context', 'unseen');
 
   const visible = visibleView();
   if (visible === state.visibleView) return;
@@ -92,8 +97,19 @@ export function initViews() {
   }
   for (const button of document.querySelectorAll('[data-close]')) button.addEventListener('click', closeView);
   $('#back').addEventListener('click', () => show({ pane: 'list' }));
-  $('#railOpen').addEventListener('click', () => { setRail(true); $('#railClose').focus(); });
-  $('#railClose').addEventListener('click', () => { setRail(false); $('#railOpen').focus(); });
+  for (const button of railButtons()) {
+    button.addEventListener('click', () => {
+      state.railOpener = button;
+      setRail(true);
+      // Not where the column was left: the new notifications count as seen now.
+      $('#railBody').scrollTop = button.id === 'notesButton' ? $('#notes').offsetTop - $('#railBody').offsetTop : 0;
+      $('#railClose').focus();
+    });
+  }
+  $('#railClose').addEventListener('click', () => {
+    setRail(false);
+    state.railOpener?.focus();
+  });
   addEventListener('resize', () => show({}));
   state.visibleView = visibleView();
   show({});

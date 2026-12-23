@@ -1,6 +1,7 @@
 import { showAnswerNotSent } from './composer.js';
 import { readingHtml } from './conversation.js';
 import { t } from './i18n.js';
+import { flashTitle, notify } from './notifications.js';
 import { refresh } from './render.js';
 import { on, send } from './socket.js';
 import { state } from './state.js';
@@ -113,7 +114,7 @@ export function permissionHtml(sessionId, { requestId, toolName, description, in
     + `<div class="acts">${acts()}</div>`;
 }
 
-const find = ({ sessionId, requestId }) => state.permissionRequests[sessionId]?.find((r) => r.requestId === requestId);
+export const findPermission = ({ sessionId, requestId }) => state.permissionRequests[sessionId]?.find((r) => r.requestId === requestId);
 
 // The hub may send a request again that looked answered here: the answer never arrived, so it waits once more.
 function take({ sessionId, requestId, toolName, description, inputPreview, timestamp, choices }) {
@@ -121,17 +122,17 @@ function take({ sessionId, requestId, toolName, description, inputPreview, times
     requestId, toolName, description, inputPreview, timestamp, choices: choices ?? null,
     resolved: false, behavior: null, sent: null, outcome: null,
   };
-  const known = find({ sessionId, requestId });
+  const known = findPermission({ sessionId, requestId });
   if (known) Object.assign(known, request);
   else (state.permissionRequests[sessionId] ??= []).push(request);
 }
 
 function settle(message, result) {
-  const request = find(message);
+  const request = findPermission(message);
   if (request) Object.assign(request, { resolved: true, behavior: null, outcome: null, ...result });
 }
 
-const redraw = () => refresh('sessions', 'dock');
+const redraw = () => refresh('sessions', 'dock', 'notifications');
 
 function answer(message, taken) {
   if (!send(message)) return showAnswerNotSent();
@@ -144,7 +145,7 @@ export function answerPermission(sessionId, requestId, behavior) {
 }
 
 export function choosePermission(sessionId, requestId, choiceId) {
-  answer({ type: 'permission_response', sessionId, requestId, choiceId }, (message) => { find(message).sent = choiceId; });
+  answer({ type: 'permission_response', sessionId, requestId, choiceId }, (message) => { findPermission(message).sent = choiceId; });
 }
 
 export function dismissPermission(sessionId, requestId) {
@@ -153,9 +154,9 @@ export function dismissPermission(sessionId, requestId) {
 
 const summary = ({ toolName, description }) => writeOut(`${toolName}: ${description}`);
 
-function tell(notice) {
-  state.notifications.unshift({ level: 'warning', ...notice });
-  refresh('notifications');
+function tell(note) {
+  notify({ level: 'warning', ...note });
+  flashTitle(note.title);
 }
 
 function tellFound(requests) {
@@ -170,7 +171,7 @@ function chooseIfNone({ sessionId }) {
   state.selectedSession = sessionId;
   state.scrollToEnd = true;
   if (conversationVisible()) state.unread[sessionId] = 0;
-  refresh('conversation', 'commands', 'composer');
+  refresh('conversation', 'commands', 'composer', 'context');
 }
 
 export function initPermissions() {
@@ -191,7 +192,7 @@ export function initPermissions() {
     redraw();
   });
   on('permission_pending', ({ requests }) => {
-    const found = requests.filter((request) => !find(request));
+    const found = requests.filter((request) => !findPermission(request));
     for (const sessionId of Object.keys(state.permissionRequests)) {
       for (const { requestId } of openPermissions(sessionId)) settle({ sessionId, requestId }, { outcome: 'expired' });
     }

@@ -1,10 +1,12 @@
 import { initCommands } from './commands.js';
 import { initComposer } from './composer.js';
+import { initContext } from './context.js';
 import { initConversation } from './conversation.js';
 import { initDock } from './dock.js';
 import { $, refreshTimes, setText } from './dom.js';
 import { applyLanguage, setLanguageSetting, t } from './i18n.js';
 import { checkAuth, initLogin, showLogin } from './login.js';
+import { initNotifications } from './notifications.js';
 import { initPermissions } from './permissions.js';
 import { initQuestions } from './questions.js';
 import { refresh, refreshAll, register } from './render.js';
@@ -12,7 +14,9 @@ import { initSessions } from './sessions.js';
 import { connect, on, send } from './socket.js';
 import { loadStored, state } from './state.js';
 import { initTheme } from './theme.js';
+import { initUsage } from './usage.js';
 import { initViews, offerRoutines } from './views.js';
+import { initWorkflows } from './workflows.js';
 
 const QUIET_MS = 1000;
 const TIMES_MS = 30_000;
@@ -30,7 +34,7 @@ function initConnection() {
     setText($('#logoStatus'), told);
     $('#lost').hidden = !lost;
     $('#lostLine').hidden = !lost;
-    refresh('commands', 'composer', 'dock');
+    refresh('commands', 'composer', 'dock', 'notifications');
   });
   return () => {
     quiet = true;
@@ -55,7 +59,7 @@ export function start() {
   beginQuiet();
   initLogin(() => { beginQuiet(); connect(); });
   register('times', () => refreshTimes(document, Date.now()));
-  setInterval(() => refresh('times'), TIMES_MS);
+  setInterval(() => refresh('times', 'usage', 'workflows'), TIMES_MS);
 
   initSessions();
   initPermissions();
@@ -64,6 +68,10 @@ export function start() {
   initCommands();
   initComposer();
   initDock();
+  initContext();
+  initWorkflows();
+  initNotifications();
+  initUsage();
   on('language', takeLanguage);
   on('hub_info', ({ features }) => offerRoutines(Array.isArray(features) && features.includes('flow')));
 

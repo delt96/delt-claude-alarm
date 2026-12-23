@@ -1,0 +1,67 @@
+.rail section { min-width: 0; }
+.rail section:not([hidden]) ~ section { margin-top: 26px; }
+.rail ul { list-style: none; }
+#railBody:focus { outline: none; }
+.rh { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.rh h2 { font-size: 14px; font-weight: 650; }
+.bar { height: 6px; margin: 8px 0 5px; background: var(--todo); }
+.bar i { display: block; height: 100%; background: var(--run); }
+.bar i.near { background: var(--note); }
+
+#context p { color: var(--muted); }
+#context p.near { color: var(--note); font-weight: 600; }
+
+:is(.note, .wf) { padding: 8px 0; }
+:is(.note, .wf) + li { border-top: 1px solid var(--rule); }
+.opens { cursor: pointer; }
+:is(.note-title, .wf-name) { padding: 0; border: 0; background: none; text-align: left; font-weight: 550; }
+.opens:hover :is(.note-title, .wf-name) { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
+
+.wf-name { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-session { overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.wf-target { color: var(--text); }
+:is(.wf-line, .wf-done) { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.wf-line > span:first-child { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-side { flex: none; color: var(--muted); font-size: var(--fs-s); }
+.wf-labels { color: var(--run); }
+.wf-done .wf-name { flex: 0 1 auto; min-width: 0; font-weight: 400; }
+.wf-mark { color: var(--muted); }
+.wf-mark.failed { color: var(--bad-text); }
+
+.note-top { display: flex; align-items: center; gap: 10px; }
+.note-title { flex: 1; min-width: 0; }
+.note[data-level="warning"] .note-title { color: var(--note); }
+.note[data-level="error"] .note-title { color: var(--bad-text); }
+.note time { flex: none; color: var(--muted); }
+/* In the space right of the text, as the handle of a row is left of it. */
+.note { position: relative; }
+.note-dismiss { position: absolute; top: 8px; right: -20px; display: grid; place-items: center; width: 20px; height: 20px; border: 0; border-radius: var(--r-ctl); background: none; color: var(--muted); }
+.note-dismiss:hover { color: var(--text); }
+.note-text { color: var(--muted); }
+.note-acts { display: flex; gap: 8px; margin-top: 6px; }
+.note-acts [aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+.note-outcome { color: var(--muted); font-size: var(--fs-s); }
+
+.usage table { width: 100%; border-collapse: collapse; }
+.usage :is(th, td) { padding: 2px 0; font-size: var(--fs-s); font-weight: 400; text-align: right; }
+.usage thead th { padding: 0 0 3px; color: var(--muted); }
+.usage th:first-child { text-align: left; }
+.usage td.hot { color: var(--bad-text); font-weight: 650; }
+.usage p { margin-top: 6px; font-size: var(--fs-s); }
+
+#notesButton { display: none; }
+#notesCount { margin-left: 2px; padding: 0 4px; border: 1px solid var(--control); border-radius: var(--r-ctl); color: var(--text); font-weight: 600; }
+
+@media (hover: hover) and (min-width: 721px) {
+  .note:not(:hover, :focus-within) .note-dismiss { opacity: 0; }
+}
+@media (hover: none), (max-width: 720px) {
+  .note-dismiss { position: static; flex: none; width: 44px; height: 44px; margin: -12px -16px -12px -10px; }
+}
+@media (max-width: 1180px) {
+  #notesButton { display: block; }
+}
+@media (max-width: 720px) {
+  .rh .txt { min-height: 44px; }
+  :is(.note, .wf) { padding-block: 12px; }
+}

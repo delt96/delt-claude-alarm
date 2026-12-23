@@ -22,10 +22,9 @@ function fresh() {
     clearArmed: null,
     questionDrafts: {},  // requestId -> { questionId: { choice, other } }
     composing: null,  // the answer field with text that is still being composed
-    mousePress: false,  // a button in the dock is being pressed with the mouse
-    clickRest: null,  // the timer that is running while the dock takes no clicks
-    pressOutdated: false,  // the cards rested when the mouse or finger went down, or have changed since
-    keyRest: null,  // the same for Enter and Esc
+    mousePress: false,  // a button in the dock or a notification is being pressed with the mouse
+    rests: {},  // the timers that run while the clicks of a place ('dock', 'notes') or the 'keys' are not taken
+    outdatedPresses: {},  // place -> it rested when the mouse or finger went down, or has changed since
     keyRequest: null,  // the request that Enter and Esc answer once they are taken
     lostField: null,  // the answer field that had the focus when it went: { key, act, caret }
     readingImages: {},  // sessionId -> FileReader
@@ -39,7 +38,10 @@ function fresh() {
     view: 'chat',  // 'chat' | 'new' | 'routines' | 'settings'
     pane: 'list',  // 'list' | 'main'
     railOpen: false,
+    railOpener: null,  // the button that opened the right column
     unseenNotifications: 0,
+    lastNotification: 0,  // the id of the newest one
+    flash: null,  // what flashes in the title: { text, stop }
     drafts: {},  // sessionId -> { text, image }
     boxSession: null,  // whose draft is in the message box
     boxImage: null,

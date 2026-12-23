@@ -38,7 +38,7 @@ const updated = (over: object) => ({ type: 'session_updated', session: session(o
 // assert.equal would print the whole page when it fails, which takes minutes.
 const same = (a: unknown, b: unknown, why = 'not the same element') => assert.ok(a === b, why);
 const settle = async () => { for (let i = 0; i < 3; i++) await new Promise((done) => setImmediate(done)); };
-const running = (over: object = {}) => ({ runId: 'wf_1', name: 'build', status: 'running', sessionId: 's1', agentsStarted: 21, agentsFinished: 19, ...over });
+const running = (over: object = {}) => ({ runId: 'wf_1', name: 'build', status: 'running', sessionId: 's1', session: 'one', phases: [], runningLabels: [], agentsStarted: 21, agentsFinished: 19, ...over });
 
 test('a waiting session says what it waits for, in place', async () => {
   const page = await openDashboard({ language: 'ko', sessions: [session({ id: 's1', name: 'one' }), session({ id: 's2', name: 'two' })] });

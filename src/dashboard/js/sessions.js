@@ -46,7 +46,7 @@ export function closeStep(armedAt, now) {
   return now - armedAt < DOUBLE_TAP_MS ? 'wait' : 'close';
 }
 
-const redraw = () => refresh('sessions', 'conversation', 'commands', 'composer');
+const redraw = () => refresh('sessions', 'conversation', 'commands', 'composer', 'context', 'workflows', 'notifications');
 
 export function selectSession(id) {
   const before = state.selectedSession;
@@ -68,9 +68,11 @@ export function selectSession(id) {
 // Includes sessions that are away for less than a minute, which keep their place.
 const savedOrder = () => [...new Set([...state.sessionMeta.order, ...Object.keys(state.sessions)])];
 
+export const percentLeft = (tokens, compactAt) => Math.max(0, Math.round(((compactAt - tokens) / compactAt) * 100));
+
 function noteOf({ contextTokens, control = {} }) {
   if (tokenLevel(contextTokens, control) === 'red' && control.compactAt > 0) {
-    return t('row.left', { n: Math.max(0, Math.round(((control.compactAt - contextTokens) / control.compactAt) * 100)) });
+    return t('row.left', { n: percentLeft(contextTokens, control.compactAt) });
   }
   return control.advice ? t('row.advice', { command: control.advice }) : '';
 }
@@ -377,8 +379,4 @@ export function initSessions() {
   on('session_connected', takeSession);
   on('session_updated', takeSession);
   on('session_disconnected', dropSession);
-  on('workflows_list', ({ workflows }) => {
-    state.workflows = workflows;
-    refresh('sessions');
-  });
 }

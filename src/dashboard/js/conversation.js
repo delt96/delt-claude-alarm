@@ -142,7 +142,7 @@ function endTitle({ save, leaving = false }) {
   const problem = save ? saveName(id, $('#titleInput').value) : null;
   if (problem && !leaving) return titleProblem(t(problem));
   state.renamingTitle = null;
-  refresh('sessions', 'conversation', 'composer');
+  refresh('sessions', 'conversation', 'composer', 'workflows', 'notifications');
 }
 
 function initTitle() {

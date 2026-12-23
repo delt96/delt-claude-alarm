@@ -1,6 +1,7 @@
 import { showNotDelivered } from './composer.js';
 import { $, setText } from './dom.js';
 import { t } from './i18n.js';
+import { notify } from './notifications.js';
 import { refresh, register } from './render.js';
 import { closeStep } from './sessions.js';
 import { on, send } from './socket.js';
@@ -63,8 +64,7 @@ function takeResult({ sessionId, requestId, ok, reason }) {
   refresh('commands');
   const command = pending.kind;
   if (!ok) return showNotDelivered(sessionId, t('fail.command', { command }), reason || t('fail.unknown'));
-  state.notifications.unshift({ sessionId, title: t('command.done', { command }), message: t('command.doneText', { command }), level: 'success', time: Date.now() });
-  refresh('notifications');
+  notify({ sessionId, title: t('command.done', { command }), message: t('command.doneText', { command }), level: 'success', time: Date.now() });
 }
 
 export function initCommands() {

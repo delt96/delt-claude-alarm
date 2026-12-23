@@ -2,6 +2,7 @@ import { $, setText } from './dom.js';
 import { addMessage } from './conversation.js';
 import { t } from './i18n.js';
 import { buildRouting, closeMentions, initMentions, refreshMentions, takeMentionKey, updateMentions } from './mentions.js';
+import { notify } from './notifications.js';
 import { refresh, register } from './render.js';
 import { chosenSession, displayName } from './sessions.js';
 import { on, send } from './socket.js';
@@ -37,8 +38,7 @@ export function showNotDelivered(sessionId, label, reason) {
   state.waitingReply[sessionId] = false;
   refresh('conversation');
   if (state.selectedSession === sessionId) showBoxError(`${label}: ${reason}`);
-  state.notifications.unshift({ sessionId, title: label, message: reason, level: 'warning', time: Date.now() });
-  refresh('notifications');
+  notify({ sessionId, title: label, message: reason, level: 'warning', time: Date.now() });
 }
 
 const failure = (image, text) => t(!image ? 'fail.message' : text ? 'fail.both' : 'fail.image');

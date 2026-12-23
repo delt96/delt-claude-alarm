@@ -3,6 +3,7 @@ import { settleMessagesScroll } from './conversation.js';
 import { $, keyed, refreshTimes, setText } from './dom.js';
 import { t } from './i18n.js';
 import { answerPermission, choosePermission, dismissPermission, formatToolName, openPermissions, permissionHtml } from './permissions.js';
+import { guardClicks, isResting, rest, restClicks } from './presses.js';
 import { dismissQuestion, fillQuestion, openQuestions, pickOption, questionHtml, sendAnswers, typeAnswer } from './questions.js';
 import { refresh, register } from './render.js';
 import { state } from './state.js';
@@ -10,29 +11,16 @@ import { esc } from './text.js';
 import { conversationVisible, onView } from './views.js';
 import { waitingOf, waitingTitle } from './waiting.js';
 
-// What is pressed right after something has changed was meant for what was there before.
-const REST_MS = 400;
 // Enter and Esc belong to these while they have the focus, to an answer field also while it is empty: there Enter sends
 // what was picked. The dock itself gets the focus when the control that had it goes: see holdFocus(). The browser gives
-// it to the scroller of the cards when Tab finds no control in there.
-const OWN_KEYS = 'a, button, input, select, #dock, #asks';
+// it to the scroller of the cards when Tab finds no control in there. The right column gets it in the same way.
+const OWN_KEYS = 'a, button, input, select, #dock, #asks, #railBody';
 
 // Clicks and keys rest apart: a card that comes in below moves the buttons but not the request that Enter allows.
-function rest(name) {
-  clearTimeout(state[name]);
-  state[name] = setTimeout(() => {
-    state[name] = null;
-    drawShortcut();
-  }, REST_MS);
-}
-
-function restClicks() {
-  state.pressOutdated = true;
-  rest('clickRest');
-}
+const restCards = () => restClicks('dock', drawShortcut);
 
 function restKeys() {
-  rest('keyRest');
+  rest('keys', drawShortcut);
   drawShortcut();
 }
 
@@ -57,7 +45,7 @@ function requestFor(target) {
 
 // The request that Enter allows and Esc denies. In doubt there is none: a wrong one runs a command nobody wanted.
 export function shortcutTarget({ target, isComposing, repeat, shiftKey, ctrlKey, altKey, metaKey }) {
-  if (isComposing || repeat || shiftKey || ctrlKey || altKey || metaKey || state.keyRest !== null) return null;
+  if (isComposing || repeat || shiftKey || ctrlKey || altKey || metaKey || isResting('keys')) return null;
   return requestFor(target);
 }
 
@@ -145,7 +133,7 @@ function drawDock() {
   asks.querySelectorAll('.perm-allow, .ask-send').forEach((button, at) => button.classList.toggle('go', at === 0));
 
   // The dock stands on the bottom of the screen: whatever comes, goes or changes its height moves the buttons above it.
-  if (before.length !== asks.children.length || before.some((card, at) => card !== asks.children[at])) restClicks();
+  if (before.length !== asks.children.length || before.some((card, at) => card !== asks.children[at])) restCards();
   drawDrafts();
   if (held && document.activeElement !== held.el) holdFocus(held);
   // Without a card the scroller is hidden, and the page would get its focus.
@@ -157,7 +145,10 @@ function drawDock() {
   if ($('#dock').offsetHeight > height) settleMessagesScroll($('#stream'));
 }
 
-function press({ dataset: { act, sessionId, reqId: requestId, choiceId, q: questionId, i } }) {
+function press(target) {
+  const button = target.closest('button');
+  if (!button) return;
+  const { act, sessionId, reqId: requestId, choiceId, q: questionId, i } = button.dataset;
   const at = { sessionId, requestId, questionId };
   if (choiceId !== undefined) choosePermission(sessionId, requestId, choiceId);
   else if (i !== undefined) pickOption(at, i);
@@ -174,11 +165,11 @@ export function initDock() {
   register('shortcut', drawShortcut);
   // null: the list of a phone or the opened right column hides the conversation.
   onView(null, drawShortcut);
-  onView('chat', () => { restClicks(); drawShortcut(); });
+  onView('chat', () => { restCards(); drawShortcut(); });
   for (const type of ['focusin', 'focusout']) document.addEventListener(type, drawShortcut);
   asks.addEventListener('scroll', drawShortcut);
   // The message box below the cards grows with its text, an image or an error, and the window can change its size.
-  const moved = new ResizeObserver(() => { restClicks(); drawShortcut(); });
+  const moved = new ResizeObserver(() => { restCards(); drawShortcut(); });
   for (const el of [$('#chatView'), $('.dock-body')]) moved.observe(el);
   // The second of two quick presses that closed a window lying over this one.
   addEventListener('focus', restKeys);
@@ -193,23 +184,7 @@ export function initDock() {
     answerPermission(state.selectedSession, request.requestId, event.key === 'Enter' ? 'allow' : 'deny');
   }, true);
 
-  // A finger tells of its press only here: mousedown and click both come when it is lifted, for what is under it by then.
-  document.addEventListener('pointerdown', () => { state.pressOutdated = state.clickRest !== null; }, true);
-  // The focus on Allow would let the next Enter allow, and after the mouse the browser shows no sign of it. A click that is
-  // not taken leaves it there, and so does a press with the right button or one that is called off. Only buttons: whoever
-  // presses an answer field goes on writing, and without the focus the text and its Enter would go somewhere else.
-  asks.addEventListener('mousedown', (event) => {
-    const button = event.target.closest('button');
-    if (button && (state.pressOutdated || button.matches('[class*="perm-"]'))) event.preventDefault();
-  });
-  asks.addEventListener('click', ({ target, detail }) => {
-    const button = target.closest('button');
-    // A button that is pressed with the keyboard sends a click without a count, also while the mouse is held down.
-    const byMouse = detail > 0;
-    if (!button || (byMouse ? state.pressOutdated : state.clickRest !== null)) return;
-    state.mousePress = byMouse;
-    try { press(button); } finally { state.mousePress = false; }
-  });
+  guardClicks('dock', asks, press);
   asks.addEventListener('input', ({ target }) => {
     const { sessionId, reqId: requestId, q: questionId } = target.dataset;
     typeAnswer({ sessionId, requestId, questionId }, target.value);
