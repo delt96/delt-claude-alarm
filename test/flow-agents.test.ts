@@ -22,7 +22,7 @@ const docs2 = path.join(tmp, 'docs2');
 for (const dir of [worktree, docs, docs2]) fs.mkdirSync(dir);
 const CT = '2026-12-18T01:00:00.0000000Z';
 // Measured with agy on 2026-12-18 (plan decision record): --mode plan alone still lets write_file through.
-const GEMINI_DENY_WRITES = '{"permissions":{"deny":["write_file(*)","edit_file(*)"],"allow":["read_file(*)"]}}';
+const GEMINI_DENY_WRITES = '{"permissions":{"deny":["write_file(*)","edit_file(*)","command(*)"],"allow":["read_file(*)"]}}';
 const GEMINI_DENY_OUTWARD = '{"permissions":{"deny":["mcp(*)","read_url(*)","execute_url(*)"]}}';
 
 type Probe = { handles: AgentHandle[]; progress: string[] };
@@ -337,6 +337,10 @@ test('a writing Gemini call that reports denied tools ends as failed; a reading 
   assert.equal(read.status, 'completed');
   assert.equal(read.error, null);
   assert.deepEqual(read.denied, denied);
+  const ended = fakeGemini(async () => geminiResult({ status: 'failed', error: 'agy status ERROR', finalText: null, deniedTools: denied }));
+  const cut = await makeAgentRunner({ runGemini: ended.fn })(request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high' })[0]);
+  assert.equal(cut.status, 'failed');
+  assert.equal(cut.error, '거부된 도구를 쓰려 함: mcp_claude-alarm_status, ? (agy status ERROR)');
 });
 
 test('a non-writing Claude call runs in the worktree with the brief on stdin and only the read tools', async () => {
