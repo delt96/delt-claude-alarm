@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { prepareEntry, warningsFor, type EntryInput } from '../src/flow/def-store.js';
+import { reviewTargetOf, validateDefinition } from '../src/flow/definition.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
+import { reviewersOf } from '../src/flow/roles.js';
 import { nameKey } from '../src/flow/text.js';
-import type { FlowRun, StepState } from '../src/flow/types.js';
+import type { FlowDefinition, FlowRun, RoleList, StepState } from '../src/flow/types.js';
 
 const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
 const INDEX_HTML = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
@@ -146,12 +148,44 @@ test('a rework target moved behind its review stays and is explained', () => {
   assert.equal(reworkProblem(restored, restored.nodes[2]), '');
 });
 
-test('removing the target of a review asks for a new one', () => {
-  const { removeStep, reworkProblem } = loadHelpers(FLOW_HTML);
-  const def = reviewChain();
-  const edit = removeStep(def, 'implement');
-  assert.equal(edit.edges.some((e: any) => e.kind === 'reject'), false);
-  assert.equal(reworkProblem(edit, edit.nodes[1]), '되돌릴 단계를 고르세요');
+test('removing the step a review goes back to keeps asking until one is picked', () => {
+  const { insertStep, moveStep, newNode, removeStep, reservedNodes, reworkProblem, setRework, startEdit, editSaveBody } = loadHelpers(FLOW_HTML);
+  const source = reviewChain();
+  const edit = startEdit(source, { id: source.id, name: source.name });
+  const problem = () => reworkProblem(edit, edit.nodes.find((n: any) => n.kind === 'review'));
+  const save = () => prepareEntry({ ...plain(editSaveBody(edit)), id: source.id });
+  const codes = (result: ReturnType<typeof save>) => (result.ok ? [] : result.errors.map((e) => e.code));
+
+  Object.assign(edit, removeStep(edit, 'implement'));
+  assert.deepEqual(plain(edit.edges.at(-1)), { from: 'review', to: 'implement', kind: 'reject' });
+  assert.equal(problem(), '되돌릴 단계를 고르세요');
+  assert.deepEqual(codes(save()), ['unknown_endpoint']);
+
+  const again = newNode('implement', reservedNodes(edit), {});
+  assert.equal(again.id, 'implement-2', 'a new step must not be picked up by the broken line');
+  Object.assign(edit, insertStep(edit, again, 'chat'));
+  assert.equal(problem(), '되돌릴 단계를 고르세요');
+  Object.assign(edit, moveStep(edit, 'review', { before: 'report' }));
+  assert.equal(problem(), '되돌릴 단계를 고르세요', 'moving steps keeps the broken line');
+  assert.deepEqual(codes(save()), ['unknown_endpoint']);
+
+  const picked = { ...edit, edges: setRework(edit.edges, 'review', again.id) };
+  assert.equal(reworkProblem(picked, edit.nodes.find((n: any) => n.kind === 'review')), '');
+  edit.edges = setRework(edit.edges, 'review', null);
+  assert.equal(problem(), '');
+  const saved = save();
+  assert.ok(saved.ok, JSON.stringify(saved));
+  assert.equal(saved.entry.nodes.find((n) => n.id === 'review')!.review?.reworkTo, undefined);
+
+  const checked = chain(['chat'], ['write'], ['approve']);
+  checked.nodes[1].kind = 'write';
+  checked.nodes[2].kind = 'approve';
+  checked.edges.push({ from: 'approve', to: 'chat', kind: 'reject' });
+  assert.equal(removeStep(checked, 'chat').edges.some((e: any) => e.kind === 'reject'), false, 'a person check falls back to the work before it');
+});
+
+test('a flow keeps at least one step', () => {
+  const { removeStep } = loadHelpers(FLOW_HTML);
   const only = chain(['last']);
   assert.deepEqual(plain(removeStep(only, 'last')), { nodes: plain(only.nodes), edges: only.edges });
 });
@@ -204,6 +238,30 @@ test('splitting a row names the rest with the first free number', () => {
   ]);
 });
 
+test('a new review fits what comes before it', () => {
+  const { insertStep, newNode, reworkNote, reworkProblem } = loadHelpers(FLOW_HTML);
+  const cases: [kinds: string[], target: string, back: string | undefined][] = [
+    [['chat'], 'artifact', undefined],
+    [['implement', 'chat'], 'artifact', undefined],
+    [['chat', 'write'], 'artifact', 'write'],
+    [['chat', 'implement'], 'diff', 'implement'],
+    [['write', 'approve'], 'artifact', 'write'],
+  ];
+  for (const [kinds, target, back] of cases) {
+    const def = chain(...kinds.map((kind): [string] => [kind]));
+    kinds.forEach((kind, i) => { def.nodes[i].kind = kind; });
+    const edit = { ...def, ...insertStep(def, newNode('review', def.nodes, {}), kinds.at(-1)) };
+    const node = edit.nodes.at(-1);
+    assert.deepEqual(plain(node.review), { target }, kinds.join());
+    assert.deepEqual(plain(edit.edges.filter((e: any) => e.kind === 'reject')),
+      back ? [{ from: 'review', to: back, kind: 'reject' }] : [], kinds.join());
+    assert.equal(reworkProblem(edit, node), '');
+    assert.equal(reworkNote(edit, node), back ? back + '으로, 최대 2회' : '결과를 다음 단계로');
+    const saved = prepareEntry(plain(edit));
+    assert.ok(saved.ok, kinds.join() + JSON.stringify(saved));
+  }
+});
+
 test('a new review goes back to the implementation before it', () => {
   const { insertStep, newNode, reworkTargets } = loadHelpers(FLOW_HTML);
   const def = reviewChain();
@@ -212,8 +270,92 @@ test('a new review goes back to the implementation before it', () => {
   const edit = insertStep(def, node, 'implement');
   assert.equal(edit.nodes[2].phase, '구현');
   assert.deepEqual(plain(edit.edges.at(-1)), { from: node.id, to: 'implement', kind: 'reject' });
-  assert.deepEqual(plain(reworkTargets(edit, node)), [{ id: 'implement', label: 'implement' }]);
+  assert.deepEqual(plain(reworkTargets(edit, node)), [{ id: 'chat', label: 'chat' }, { id: 'implement', label: 'implement' }]);
   assert.equal(insertStep(def, node, null).nodes.at(-1).phase, '큰 단계 1');
+});
+
+test('the page reads reviewers and what they read the way the engine does', () => {
+  const page = loadHelpers(FLOW_HTML);
+  const defs: FlowDefinition[] = structuredClone(PRESETS);
+  const roles = (model: string): RoleList => [{ ai: 'codex', model }];
+  for (const target of [undefined, 'artifact', 'diff'] as const) {
+    for (const kinds of [['chat', 'review', 'implement'], ['implement', 'review'], ['write', 'approve', 'review']] as const) {
+      defs.push({
+        id: 'made', name: 'made', preset: false,
+        nodes: kinds.map((kind) => ({
+          id: kind, kind, label: kind, x: 0, y: 0, roles: roles('a'),
+          ...(kind === 'review' && { review: { more: [roles('b'), roles('c')], ...(target && { target }) } }),
+        })),
+        edges: kinds.slice(1).map((to, i) => ({ from: kinds[i], to, kind: 'next' as const })),
+      });
+    }
+  }
+  for (const def of defs) {
+    for (const node of def.nodes.filter((n) => n.kind === 'review')) {
+      assert.equal(page.reviewTargetOf(def, node), reviewTargetOf(def, node), def.nodes.map((n) => n.id).join());
+      assert.deepEqual(plain(page.reviewersOf(node)), reviewersOf(node));
+    }
+  }
+});
+
+test('the first reviewer can be removed while others remain', () => {
+  const { addReviewer, applyRoles, removeReviewer, reviewersOf, reviewersHtml } = loadHelpers(FLOW_HTML);
+  const list = (model: string) => [{ ai: 'codex', model }];
+  const one = { id: 'review', kind: 'review', label: '검토', roles: list('a'), review: { target: 'diff' } };
+  const three = applyRoles(applyRoles(addReviewer(addReviewer(one)), 'review.more[0]', list('b')), 'review.more[1]', list('c'));
+  assert.deepEqual(plain(three), { ...one, review: { target: 'diff', more: [list('b'), list('c')] } });
+  assert.equal(applyRoles(three, 'review.more[2]', list('d')), three, 'no such reviewer');
+  const rest = removeReviewer(three, 0);
+  assert.deepEqual(plain(rest), { ...one, roles: list('b'), review: { target: 'diff', more: [list('c')] } });
+  assert.deepEqual(plain(removeReviewer(three, 1).review.more), [list('c')]);
+  const last = removeReviewer(rest, 1);
+  assert.deepEqual(plain(last), { ...one, roles: list('b') });
+  assert.equal(removeReviewer(last, 0), last);
+  assert.deepEqual(plain(reviewersOf(last)), [list('b')]);
+  const { review: _review, ...bare } = one;
+  assert.deepEqual(plain(removeReviewer(addReviewer(bare), 1)), bare, 'adding and removing leaves the step as it was');
+  const removable = (node: unknown) => [...reviewersHtml(node, false, () => '').matchAll(/reviewerRemove\.\d"[^>]*>/g)].map(([tag]) => !tag.includes('disabled'));
+  assert.deepEqual(removable(last), [false]);
+  assert.deepEqual(removable(rest), [true, true]);
+});
+
+test('a fifth reviewer cannot be added', () => {
+  const { addReviewer, reviewersOf, reviewersHtml } = loadHelpers(FLOW_HTML);
+  let node = { id: 'review', kind: 'review', label: '검토', roles: [{ ai: 'codex' }] };
+  const locked = () => /data-implement-edit="reviewerAdd"[^>]* disabled>/.test(reviewersHtml(node, false, () => ''));
+  for (let count = 1; count < 4; count++) {
+    assert.equal(locked(), false);
+    node = addReviewer(node);
+  }
+  assert.equal(reviewersOf(node).length, 4);
+  assert.equal(locked(), true);
+  assert.equal(addReviewer(node), node);
+});
+
+test('a step with several reviewers names them all', () => {
+  const { stepRoleText, reviewersHtml } = loadHelpers(FLOW_HTML);
+  const list = (ai: string, model: string) => [{ ai, model, effort: 'high' }, { ai: 'claude', model: 'claude-sonnet-4-6' }];
+  const more = [list('gemini', 'gemini-4-neon-high'), list('codex', 'gpt-6.2-sol'), list('codex', 'gpt-6.3-astra')];
+  const node = { id: 'review', kind: 'review', label: '검토', roles: list('claude', 'claude-opus-5-5'), review: { more } };
+  assert.equal(stepRoleText(node), 'Opus, Neon, Sol, Astra 동시');
+  assert.equal(stepRoleText({ ...node, review: {} }), 'Opus high 외 1');
+  assert.equal(stepRoleText({ ...node, roles: [{ ai: 'codex' }], review: { more: [[]] } }), 'Codex, AI 없음 동시');
+  const note = (review: unknown, conductor: boolean) =>
+    reviewersHtml({ ...node, review }, conductor, () => '').match(/<div class="why">([^<]*)</)?.[1];
+  assert.equal(note({ more, reworkTo: 'plan' }, true), '지적은 지휘자가 모아 판정합니다');
+  assert.equal(note({ more, reworkTo: 'plan' }, false), '한 명이라도 반려하면 되돌립니다');
+  assert.equal(note({ more, reworkTo: '' }, true), undefined, 'nothing is judged when nothing goes back');
+  assert.equal(note({ reworkTo: 'plan' }, true), undefined);
+});
+
+test('a review that only hands on says so', () => {
+  const { setRework, stepHtml } = loadHelpers(FLOW_HTML);
+  const def = reviewChain();
+  const back = (view: any) => stepHtml(view, view.nodes[2], undefined, { edit: true }).match(/<span class="back">([^<]*)</)?.[1];
+  assert.equal(back(def), 'implement으로, 최대 2회');
+  const handsOn = { ...def, edges: setRework(def.edges, 'review', null) };
+  assert.equal(back(handsOn), '결과를 다음 단계로');
+  assert.doesNotMatch(stepHtml(handsOn, handsOn.nodes[2], undefined, { edit: true }), /step-issue/);
 });
 
 test('steps escape names and phases', () => {
@@ -645,6 +787,7 @@ test('a new node takes the first AI that has a combo, falls back to claude, and 
     assert.equal('roles' in n || 'ai' in n, false, kind);
     assert.equal('model' in n || 'effort' in n, false, kind);
   }
+  assert.deepEqual(plain(newNode('chat', [], combos, 0).chat), { aiStarts: true });
   assert.equal(newNode('review', [], combos, Number.NaN).x, 0);
 });
 
@@ -1025,17 +1168,29 @@ function refused(input: EntryInput) {
   return plain((result as { errors: unknown[] }).errors);
 }
 
-test('a review with no reject line is a blocking error on that node, in Korean', () => {
-  const { nodeErrorMap, issueRows } = loadHelpers(FLOW_HTML);
+test('a review with no reject line saves, and one with a broken line is a blocking error, in Korean', () => {
+  const { issueRows } = loadHelpers(FLOW_HTML);
   const input = sddInput();
   input.edges = (input.edges as any[]).filter((e) => !(e.from === 'final-review' && e.kind === 'reject'));
+  const saved = prepareEntry(input);
+  assert.ok(saved.ok, JSON.stringify(saved));
+  (input.edges as any[]).push({ from: 'final-review', to: 'implement-2', kind: 'reject' });
+  assert.deepEqual(plain(issueRows(refused(input), {}, input.nodes)), [{
+    level: 'error', code: 'unknown_endpoint', nodeId: null, where: '흐름 전체', text: '되돌릴 단계가 지워졌습니다. 다시 고르세요',
+  }]);
+});
+
+test('a person check with nothing to go back to is a blocking error on that node, in Korean', () => {
+  const { nodeErrorMap, issueRows } = loadHelpers(FLOW_HTML);
+  const input: EntryInput = chain(['chat'], ['final-review']);
+  Object.assign((input.nodes as any[])[1], { kind: 'approve', label: 'Final review' });
   const errors = refused(input);
   const map = plain(nodeErrorMap(errors, {}));
   assert.equal(map['final-review'], 'error');
   const rows = plain(issueRows(errors, {}, input.nodes));
   const row = rows.find((r: any) => r.code === 'missing_field' && r.nodeId === 'final-review');
   assert.deepEqual(row, {
-    level: 'error', code: 'missing_field', nodeId: 'final-review', where: 'Final review', text: '필수 값이 비었습니다(예: 검토의 되돌릴 단계)',
+    level: 'error', code: 'missing_field', nodeId: 'final-review', where: 'Final review', text: '필수 값이 비었습니다(예: 사람 확인의 되돌릴 단계)',
   });
   assert.ok(rows.every((r: any) => r.level === 'error'));
 });
@@ -1222,10 +1377,12 @@ test('leaving is refused while a save or reload is out, asks with changes, and i
 test('the node form shows the rows each kind takes', () => {
   const { formFieldsFor, onFailModes } = loadHelpers(FLOW_HTML);
   const fields = (kind: string) => plain(formFieldsFor(kind));
-  assert.deepEqual(fields('chat'), ['label', 'roles', 'instruction', 'onFail']);
+  assert.deepEqual(fields('chat'), ['label', 'roles', 'instruction', 'onFail', 'chat.aiStarts']);
   assert.deepEqual(fields('write'), ['label', 'roles', 'instruction', 'onFail', 'write.plan']);
   assert.deepEqual(fields('implement'), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'fullAccess']);
-  assert.deepEqual(fields('review'), ['label', 'roles', 'instruction', 'onFail', 'review.maxRework', 'reworkTo']);
+  assert.deepEqual(fields('review'), ['label', 'roles', 'instruction', 'onFail', 'review.target', 'reworkTo']);
+  assert.deepEqual(plain(formFieldsFor('review', { review: { reworkTo: 'plan' } })),
+    ['label', 'roles', 'instruction', 'onFail', 'review.target', 'review.maxRework', 'reworkTo'], 'a count only when work goes back');
   assert.deepEqual(fields('approve'), ['label', 'onFail', 'reworkTo'], 'no AI row on a person step');
   assert.deepEqual(fields('report'), ['label', 'onFail'], 'the hub writes the report');
   assert.deepEqual(plain(onFailModes('approve')), ['ask', 'retry'], 'approval cannot be skipped');
@@ -1317,12 +1474,19 @@ test('form values go into the node; an emptied field loses its key', () => {
 
   // Review rework count; the reject line, not the form, sets reworkTo.
   const review = { id: 'review', kind: 'review', label: 'Review', x: 0, y: 0, ai: 'codex' };
-  assert.deepEqual(set(review, ['review.maxRework', '3']).review, { reworkTo: '', maxRework: 3 });
+  assert.deepEqual(set(review, ['review.maxRework', '3']).review, { maxRework: 3 });
   assert.deepEqual(set({ ...review, review: { reworkTo: 'implement', maxRework: 3 } }, ['review.maxRework', '']).review, { reworkTo: 'implement' });
   assert.deepEqual(set(review, ['review.maxRework', '3'], ['review.maxRework', '']), review, 'a count typed and cleared leaves no placeholder');
   assert.deepEqual(set(review, ['review.maxRework', '10']).review.maxRework, 5);
   assert.equal(set(review, ['review.maxRework', 'x']).review, undefined);
   assert.equal(applyFormValue(chat, 'review.maxRework', '3'), chat);
+  assert.deepEqual(set({ ...review, review: { target: 'diff' } }, ['review.maxRework', '3'], ['review.maxRework', '']).review, { target: 'diff' });
+
+  assert.deepEqual(set(review, ['review.target', 'diff']).review, { target: 'diff' });
+  assert.equal(applyFormValue(review, 'review.target', 'other'), review);
+  assert.equal(applyFormValue(chat, 'review.target', 'diff'), chat);
+  assert.deepEqual(set(chat, ['chat.aiStarts', false]).chat, { aiStarts: false });
+  assert.equal(applyFormValue(review, 'chat.aiStarts', true), review);
 });
 
 test('a node edited through the form still passes the hub shape check', async () => {
@@ -1332,7 +1496,7 @@ test('a node edited through the form still passes the hub shape check', async ()
     let n = newNode(kind, [], { codex: [{ model: 'gpt-5', effort: 'high' }] }, 0);
     for (const [field, value] of [
       ['label', 'L'], ['model', 'gpt-5'], ['effort', 'high'], ['instruction', 'do it'], ['onFail.mode', 'retry'], ['onFail.times', '2'],
-      ['write.plan', true], ['reviewEach', true], ['reviewEach.maxRework', '1'], ['review.maxRework', '4'],
+      ['write.plan', true], ['reviewEach', true], ['reviewEach.maxRework', '1'], ['review.maxRework', '4'], ['review.target', 'artifact'], ['chat.aiStarts', false],
     ] as const) n = applyFormValue(n, field, value);
     const node = plain(n);
     assert.equal(isStoredNode(node), true, `${kind}: ${JSON.stringify(node)}`);
@@ -2838,7 +3002,9 @@ test('the rework choice writes and clears the reject line', async () => {
   const { setRework, reworkTargets } = loadHelpers(FLOW_HTML);
   const def = myFlow();
   const review = def.nodes.find((n) => n.id === 'final-review');
-  assert.deepEqual(plain(reworkTargets(def, review)), [{ id: 'implement', label: 'Implement' }]);
+  assert.deepEqual(plain(reworkTargets(def, review)), [
+    { id: 'chat', label: 'Design' }, { id: 'plan', label: 'Write plan' }, { id: 'implement', label: 'Implement' },
+  ]);
   const edges = setRework(def.edges, 'final-review', null);
   assert.deepEqual(plain(setRework(edges, 'final-review', 'implement')), def.edges);
   assert.ok(def.edges.some((e) => e.from === 'approve' && e.kind === 'reject'));
@@ -2851,7 +3017,8 @@ test('the rework choice writes and clears the reject line', async () => {
   select('final-review');
   assert.match($('#editSide').innerHTML, /고칠 것이 있으면<select id="editReworkTo">/);
   assert.match(choices()!, /<option value="implement" selected>Implement 단계로 되돌리기<\/option>/);
-  assert.doesNotMatch(choices()!, /value="plan"/);
+  assert.match(choices()!, /^<option value="">되돌리지 않고 다음 단계에 결과 넘기기<\/option>/);
+  assert.match(choices()!, /<option value="plan">Write plan 단계로 되돌리기<\/option>/);
   select('approve');
   assert.match(choices()!, /^<option value="">바로 앞 작성·구현 단계로 되돌리기<\/option>/);
   $('#editReworkTo').value = '';
@@ -3580,4 +3747,252 @@ test('the Flow notice folds AI availability reasons within each flow and keeps o
   assert.match(markup, /Conductor \(gemini\)/);
   assert.match(markup, /허용 조합 없음/);
   assert.match(markup, /담당 AI·모델·effort가 없음/);
+});
+
+function flowOf(...steps: [kind: string, over?: Record<string, unknown>][]) {
+  const seen = new Map<string, number>();
+  const nodes = steps.map(([kind, over], i) => {
+    const count = (seen.get(kind) ?? 0) + 1;
+    seen.set(kind, count);
+    const id = count === 1 ? kind : kind + '-' + count;
+    return { id, kind, label: id, x: i * 240, y: 0, ...(kind !== 'approve' && kind !== 'report' && { roles: [{ ai: 'claude' }] }), ...over };
+  });
+  return {
+    ...myFlow(), nodes, edges: nodes.slice(1).map((n, i) => ({ from: nodes[i].id, to: n.id, kind: 'next' })),
+  } as unknown as ReturnType<typeof myFlow>;
+}
+
+const openWith = (def: ReturnType<typeof myFlow>, meta: Record<string, unknown> = {}) =>
+  openFlowPage({ meta: flowMeta(meta), defs: { ...flowDefs(), defs: [def] } });
+
+function setField(page: FlowPage, field: string, value: string | boolean, attr = 'data-field') {
+  const el = page.$('#editSide').querySelector('[' + attr + '="' + field + '"]');
+  assert.ok(el, field);
+  if (el.tagName === 'BUTTON') return void el.fire('click');
+  if (typeof value === 'boolean') el.checked = value;
+  else el.value = value;
+  el.fire('input');
+  el.fire('change');
+}
+
+const setSetup = (page: FlowPage, action: string, value: string | boolean = '') => setField(page, action, value, 'data-implement-edit');
+
+function setReworkTo(page: FlowPage, id: string) {
+  page.$('#editReworkTo').value = id;
+  page.$('#editReworkTo').onchange();
+}
+
+const reworkChoices = (page: FlowPage) => page.$('#editSide').innerHTML.match(/<select id="editReworkTo">([^]*?)<\/select>/)?.[1] ?? '';
+const targetChoices = (page: FlowPage) => page.$('#editSide').innerHTML.match(/<select data-field="review\.target">([^]*?)<\/select>/)?.[1] ?? '';
+
+test('an old chat step opens clean and shows the start it will use', async () => {
+  const page = await openWith(flowOf(['chat'], ['chat'], ['report'], ['chat'], ['chat', { chat: { aiStarts: false } }]));
+  const unset = '정하지 않음: 앞 단계의 결과가 있으면 AI가 먼저 시작합니다';
+  const shown = (id: string) => {
+    chooseStep(page, id);
+    const html = page.$('#editSide').innerHTML;
+    return [/data-field="chat\.aiStarts" checked>AI가 먼저 시작</.test(html), html.includes(unset)];
+  };
+  assert.deepEqual(shown('chat'), [false, true]);
+  assert.deepEqual(shown('chat-2'), [true, true]);
+  assert.deepEqual(shown('chat-3'), [true, true], 'a report is a result too');
+  assert.deepEqual(shown('chat-4'), [false, false]);
+  assert.equal(page.window.flowHasUnsaved(), false);
+
+  chooseStep(page, 'chat-2');
+  setField(page, 'chat.aiStarts', false);
+  assert.deepEqual(shown('chat-2'), [false, false]);
+  assert.equal(page.window.flowHasUnsaved(), true);
+  page.$('#editSave').fire('click');
+  const { nodes } = page.pending(DEFS + '/mine').body as FlowDefinition;
+  assert.deepEqual(nodes.map((n) => n.chat), [undefined, { aiStarts: false }, undefined, undefined, { aiStarts: false }]);
+});
+
+test('a person check before a chat step is not a result to start from', async () => {
+  const page = await openWith(flowOf(['approve'], ['chat']));
+  chooseStep(page, 'chat');
+  assert.match(page.$('#editSide').innerHTML, /data-field="chat\.aiStarts">AI가 먼저 시작</);
+});
+
+test('the count is hidden when nothing goes back', async () => {
+  const page = await openFlowPage();
+  chooseStep(page, 'final-review');
+  const side = () => page.$('#editSide').innerHTML;
+  const order = ['이름<', '검토자<', '검토할 것<', '고칠 것이 있으면<', '되돌림 횟수(0~5)<', '지시문<', '실패 시<'];
+  const at = order.map((text) => side().indexOf(text));
+  assert.ok(at.every((position, i) => position > (at[i - 1] ?? -1)), at.join());
+  setReworkTo(page, '');
+  assert.doesNotMatch(side(), /되돌림 횟수/);
+  assert.match(reworkChoices(page), /^<option value="" selected>되돌리지 않고 다음 단계에 결과 넘기기</);
+  assert.doesNotMatch(side(), /class="err"/);
+  setReworkTo(page, 'plan');
+  assert.match(side(), /되돌림 횟수/);
+  page.$('#editSave').fire('click');
+  const saved = prepareEntry({ ...page.pending(DEFS + '/mine').body as EntryInput, id: 'mine' });
+  assert.ok(saved.ok, JSON.stringify(saved));
+  assert.equal(saved.entry.nodes.find((n) => n.id === 'final-review')!.review!.reworkTo, 'plan');
+});
+
+test('a review whose step to go back to was removed shows it as removed', async () => {
+  const page = await openFlowPage();
+  page.$('#editRows').querySelector('[data-step="implement"]').fire('keydown', { key: 'Delete' });
+  chooseStep(page, 'final-review');
+  assert.match(reworkChoices(page), /<option value="implement" selected>지운 단계<\/option>/);
+  assert.match(page.$('#editSide').innerHTML, /<div class="err">되돌릴 단계를 고르세요</);
+  assert.match(page.$('#editRows').innerHTML, /step-issue">오류 · 되돌릴 단계를 고르세요</);
+  setReworkTo(page, 'implement');
+  assert.match(reworkChoices(page), /지운 단계/, 'the removed step cannot be picked');
+  setReworkTo(page, 'plan');
+  assert.doesNotMatch(reworkChoices(page), /지운 단계/);
+  assert.doesNotMatch(page.$('#editRows').innerHTML, /step-issue/);
+});
+
+test('code changes cannot be picked before an implementation', async () => {
+  const page = await openWith(flowOf(['chat', { label: '설계 <계획>' }], ['approve'], ['review'], ['implement'], ['review']));
+  chooseStep(page, 'review');
+  assert.equal(targetChoices(page), '<option value="artifact" selected>앞 단계 결과 (설계 &lt;계획&gt;)</option>'
+    + '<option value="diff" disabled>이 실행의 코드 변경 전체</option>');
+  chooseStep(page, 'review-2');
+  assert.equal(targetChoices(page), '<option value="artifact">앞 단계 결과 (implement)</option>'
+    + '<option value="diff" selected>이 실행의 코드 변경 전체</option>');
+  assert.equal(page.window.flowHasUnsaved(), false, 'the default of an old review is only shown');
+  setField(page, 'review.target', 'artifact');
+  assert.match(targetChoices(page), /value="artifact" selected/);
+  assert.equal(page.window.flowHasUnsaved(), true);
+});
+
+const PC_MODELS = {
+  claude: ['opus', 'sonnet', 'haiku'], codex: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-terra'], gemini: ['gemini-4-neon', 'gemini-3.8-helium'],
+} as const;
+
+function roleOf(text: string) {
+  const [name, effort] = text.split(' ');
+  for (const [ai, models] of Object.entries(PC_MODELS)) {
+    const model = models.find((m) => m.endsWith(name.toLowerCase()));
+    if (model) return { ai, model: ai === 'gemini' ? model + '-' + effort : model, effort };
+  }
+  return assert.fail(text);
+}
+const rolesOf = (text: string) => text.split(' → ').map(roleOf);
+
+function pickModels(page: FlowPage, field: string, text: string, panel = '#editSide') {
+  const box = () => page.$(panel).querySelector('[data-role-field="' + field + '"]');
+  assert.ok(box(), field);
+  while (box().querySelector('[data-role-remove]')) box().querySelector('[data-role-remove]').fire('click');
+  for (const role of rolesOf(text)) {
+    const button = box().querySelectorAll('[data-role-add]:not([disabled])')
+      .find((el: any) => JSON.stringify(JSON.parse(el.dataset.roleAdd)) === JSON.stringify({ ai: role.ai, model: role.model, effort: role.effort }));
+    assert.ok(button, field + ' ' + JSON.stringify(role));
+    button.fire('click');
+  }
+}
+
+test('the whole working style can be built by clicking', async () => {
+  const efforts = ['medium', 'high', 'xhigh'];
+  const models = Object.fromEntries(Object.entries(PC_MODELS).map(([ai, names]) => [ai, {
+    list: names.map((name) => ({ name, options: efforts.map((effort) => ({ model: ai === 'gemini' ? name + '-' + effort : name, effort })) })),
+    readAt: NOW,
+  }]));
+  const page = await openFlowPage({ meta: flowMeta({ models, geminiWrite: true }) });
+  const { $ } = page;
+  const rows = () => $('#editRows');
+  const add = (kind: string, after: string, label: string) => {
+    rows().querySelectorAll('[data-add-kind]').find((el: any) => el.dataset.addKind === kind && el.dataset.after === after).fire('click');
+    setField(page, 'label', label);
+  };
+  const nameRow = (index: number, name: string) => openRowName(page, index, name).fire('keydown', { key: 'Enter' });
+
+  $('#flowNew').fire('click');
+  renameFlow(page, '내 작업 방식');
+  for (const id of ['report', 'implement']) rows().querySelector('[data-step="' + id + '"]').fire('keydown', { key: 'Delete' });
+  nameRow(0, '설계');
+  chooseStep(page, 'chat');
+  setField(page, 'label', '설계 계획');
+  pickModels(page, 'roles', 'Neon xhigh');
+  add('review', 'chat', '설계 검토');
+  assert.match(targetChoices(page), /selected>앞 단계 결과 \(설계 계획\)</);
+  pickModels(page, 'roles', 'Astra high');
+  add('chat', 'review', '설계 확정');
+  pickModels(page, 'roles', 'Neon high');
+
+  add('write', '', '구현 계획');
+  nameRow(1, '계획');
+  setField(page, 'write.plan', true);
+  pickModels(page, 'roles', 'Opus xhigh');
+  add('review', 'write', '계획 검토');
+  setField(page, 'review.maxRework', '2');
+  pickModels(page, 'roles', 'Sol xhigh');
+  add('approve', 'review-2', '계획 승인');
+  setReworkTo(page, 'write');
+
+  add('implement', '', '구현');
+  nameRow(2, '구현');
+  setField(page, 'implement.mode', 'parallel');
+  setField(page, 'implement.maxParallel', '3');
+  setSetup(page, 'tiers', true);
+  setSetup(page, 'condition.tiers.0.0.0.value', '3');
+  setSetup(page, 'condition.tiers.0.1.0.value', '2');
+  const tierRoles = {
+    하: 'Haiku medium → Helium medium → Terra medium',
+    중: 'Sonnet high → Opus medium → Sol medium → Helium high',
+    상: 'Opus high → Sol high → Neon high',
+  };
+  for (const [tier, text] of Object.entries(tierRoles)) pickModels(page, 'implement.tiers.roles.' + tier, text);
+  $('#editSide').querySelector('[data-implement-tab="review"]').fire('click');
+  setSetup(page, 'reviewerAdd');
+  setSetup(page, 'reviewerAdd');
+  pickModels(page, 'implement.taskReview.reviewers[0]', 'Opus high');
+  pickModels(page, 'implement.taskReview.reviewers[1]', 'Sol high');
+  setSetup(page, 'fixBy.1', 'direct');
+  pickModels(page, 'implement.taskReview.fixRounds[1]', tierRoles.하);
+  pickModels(page, 'implement.taskReview.recheck', 'Opus medium → Sonnet high');
+
+  add('review', 'implement', '최종 검토');
+  for (let i = 0; i < 3; i++) setSetup(page, 'reviewerAdd');
+  ['Opus high', 'Neon high', 'Sol high', 'Astra high']
+    .forEach((text, i) => pickModels(page, i ? 'review.more[' + (i - 1) + ']' : 'roles', text));
+  assert.match($('#editSide').innerHTML, /한 명이라도 반려하면 되돌립니다/);
+  pickModels(page, 'conductor.roles', 'Neon medium', '#conductor');
+  assert.match($('#editSide').innerHTML, /지적은 지휘자가 모아 판정합니다/);
+  assert.match(rows().innerHTML, /Opus, Neon, Sol, Astra 동시/);
+  assert.doesNotMatch(rows().innerHTML, /step-issue/);
+
+  $('#editSave').fire('click');
+  const saved = prepareEntry({ ...page.pending(DEFS).body as EntryInput, id: 'flow-mine' });
+  assert.ok(saved.ok, JSON.stringify(saved));
+  const checked = validateDefinition({ ...saved.entry, preset: false }, { mode: 'runnable', comboAllowed: () => true });
+  assert.ok(!checked.ok && checked.errors.every((e) => /^roles\[0\]\.(model|effort) is required/.test(e.message) && e.nodeId === 'implement'),
+    'only the default list of the implementation is left to the hub: ' + JSON.stringify(checked));
+  const filled = validateDefinition({ ...saved.entry, preset: false }, { mode: 'template' });
+  assert.ok(filled.ok);
+  const { nodes, conductor } = filled.def;
+  assert.equal(saved.entry.name, '내 작업 방식');
+  assert.deepEqual(conductor, { roles: rolesOf('Neon medium'), autoProceed: true });
+  const more = ['Neon high', 'Sol high', 'Astra high'].map(rolesOf);
+  assert.deepEqual(nodes.map(({ phase, label, kind, roles, chat, write, review, approve }) =>
+    plain({ phase, label, kind, roles: kind === 'implement' ? undefined : roles, chat, write, review, approve })), [
+    { phase: '설계', label: '설계 계획', kind: 'chat', roles: rolesOf('Neon xhigh'), chat: { aiStarts: true } },
+    { phase: '설계', label: '설계 검토', kind: 'review', roles: rolesOf('Astra high'), review: { target: 'artifact', maxRework: 2 } },
+    { phase: '설계', label: '설계 확정', kind: 'chat', roles: rolesOf('Neon high'), chat: { aiStarts: true } },
+    { phase: '계획', label: '구현 계획', kind: 'write', roles: rolesOf('Opus xhigh'), write: { plan: true } },
+    { phase: '계획', label: '계획 검토', kind: 'review', roles: rolesOf('Sol xhigh'), review: { target: 'artifact', maxRework: 2, reworkTo: 'write' } },
+    { phase: '계획', label: '계획 승인', kind: 'approve', approve: { reworkTo: 'write' } },
+    { phase: '구현', label: '구현', kind: 'implement' },
+    { phase: '구현', label: '최종 검토', kind: 'review', roles: rolesOf('Opus high'), review: { target: 'diff', maxRework: 2, reworkTo: 'implement', more } },
+  ]);
+  assert.deepEqual(plain(nodes.find((n) => n.id === 'implement')!.implement), {
+    mode: 'parallel', maxParallel: 3,
+    tiers: {
+      order: ['하', '중', '상'], rest: '중',
+      rules: [
+        { tier: '상', when: [[{ kind: 'files', op: 'gte', value: 3 }], [{ kind: 'deps', op: 'gte', value: 2 }]] },
+        { tier: '하', when: [[{ kind: 'files', op: 'eq', value: 1 }, { kind: 'deps', op: 'eq', value: 0 }]] },
+      ],
+      roles: Object.fromEntries(Object.entries(tierRoles).map(([tier, text]) => [tier, rolesOf(text)])),
+    },
+    taskReview: {
+      reviewers: [rolesOf('Opus high'), rolesOf('Sol high')], maxRework: 5, recheck: rolesOf('Opus medium → Sonnet high'),
+      fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: rolesOf(tierRoles.하) }],
+    },
+  });
 });
