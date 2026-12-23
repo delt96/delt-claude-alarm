@@ -11,11 +11,31 @@ const execFileAsync = promisify(execFile);
 const diffOptions = ['--binary', '--no-ext-diff', '--no-textconv'];
 export const WORKTREE_IN_USE = 'worktree 폴더를 다른 프로세스가 쓰고 있어 지우지 못함 — 잠시 뒤 다시 정리';
 
-async function git(cwd: string, ...args: string[]): Promise<string> {
+// Another Git process can be in the middle of writing a file every Git reads first: Windows refuses to open .git/config
+// while it is being replaced (git branch -D and -m replace it even with nothing to change), and a new entry of
+// .git/worktrees has an empty commondir for a moment.
+const HALF_WRITTEN = /unknown error occurred while reading the configuration files|failed to read .*commondir/;
+
+async function retryHalfWritten<T>(run: () => Promise<T>): Promise<T> {
+  for (let left = 10; ; left--) {
+    try {
+      return await run();
+    } catch (error) {
+      if (left === 0 || !HALF_WRITTEN.test(String((error as Error).message))) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
+async function gitOnce(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
   });
   return stdout;
+}
+
+function git(cwd: string, ...args: string[]): Promise<string> {
+  return retryHalfWritten(() => gitOnce(cwd, args));
 }
 
 function diffPrefix(cwd: string, args: string[], maxChars: number): Promise<string> {
@@ -39,7 +59,7 @@ function diffPrefix(cwd: string, args: string[], maxChars: number): Promise<stri
 }
 
 async function gitDiff(cwd: string, args: string[], maxChars?: number): Promise<string> {
-  if (maxChars !== undefined) return diffPrefix(cwd, args, maxChars);
+  if (maxChars !== undefined) return retryHalfWritten(() => diffPrefix(cwd, args, maxChars));
   try {
     return await git(cwd, ...args);
   } catch (error) {
@@ -83,6 +103,50 @@ export async function readRepositoryKey(repoPath: string): Promise<string> {
   return commonDirKey(repoPath, await git(repoPath, 'rev-parse', '--git-common-dir'));
 }
 
+const registryQueues = new Map<string, Promise<unknown>>();
+
+// Every worktree command reads all entries of .git/worktrees and fails on one that another add is still writing,
+// so commands that touch the entries take turns within a repository. Branch deletes and renames read them too.
+async function inRegistryTurn<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
+  const key = await readRepositoryKey(repoPath);
+  const turn = (registryQueues.get(key) ?? Promise.resolve()).then(run);
+  const settled = turn.catch(() => {});
+  registryQueues.set(key, settled);
+  try {
+    return await turn;
+  } finally {
+    if (registryQueues.get(key) === settled) registryQueues.delete(key);
+  }
+}
+
+function registryGit(repoPath: string, ...args: string[]): Promise<string> {
+  return inRegistryTurn(repoPath, () => git(repoPath, ...args));
+}
+
+async function branchExists(repoPath: string, branch: string): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  return (await git(repoPath, 'for-each-ref', '--format=%(refname)', ref)).split('\n').includes(ref);
+}
+
+function addWorktree(repoPath: string, worktree: string, branch: string, from: string): Promise<void> {
+  return inRegistryTurn(repoPath, async () => {
+    const existed = await branchExists(repoPath, branch);
+    await retryHalfWritten(async () => {
+      try {
+        await gitOnce(repoPath, ['worktree', 'add', '-b', branch, '--', worktree, from]);
+      } catch (error) {
+        // Git makes the branch before it fills the worktree and leaves it when that fails, which would refuse every
+        // later add. A branch from before this call can hold commits and stays, as does one a finished worktree uses.
+        // git branch -D would fail on the same half-written entry; update-ref does not read the entries.
+        if (!existed && !fs.existsSync(path.join(worktree, '.git'))) {
+          await git(repoPath, 'update-ref', '-d', `refs/heads/${branch}`, from).catch(() => {});
+        }
+        throw error;
+      }
+    });
+  });
+}
+
 export async function repositoryRoot(dir: string): Promise<string> {
   const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
     // Callers tell the failures apart by Git's messages, which are translated in other locales.
@@ -98,7 +162,7 @@ export async function createRunWorktree(repoPath: string, runId: string): Promis
   const { worktree, branch } = runLocation(runId);
   const baseCommit = await headOf(repoPath);
   fs.mkdirSync(path.dirname(worktree), { recursive: true });
-  await git(repoPath, 'worktree', 'add', '-b', branch, '--', worktree, baseCommit);
+  await addWorktree(repoPath, worktree, branch, baseCommit);
   return { worktree, branch, baseCommit };
 }
 
@@ -210,7 +274,7 @@ async function removeWorktreeAt(
   repoPath: string, worktree: string, branch: string | null, opts: { mainCheck?: boolean } = {},
 ): Promise<void> {
   const name = path.basename(worktree);
-  const list = await git(repoPath, 'worktree', 'list', '--porcelain', '-z');
+  const list = await registryGit(repoPath, 'worktree', 'list', '--porcelain', '-z');
   const [main, ...linked] = list.split('\0')
     .filter((field) => field.startsWith('worktree '))
     .map((field) => field.slice('worktree '.length));
@@ -226,7 +290,7 @@ async function removeWorktreeAt(
     await unlinkWorktreeLinks(worktree);
     if (registered) {
       // An interrupted worktree add can leave the registration locked during initialization.
-      await git(repoPath, 'worktree', 'remove', '--force', '--force', '--', registered);
+      await registryGit(repoPath, 'worktree', 'remove', '--force', '--force', '--', registered);
     } else {
       await fs.promises.rm(worktree, { recursive: true, force: true });
     }
@@ -236,15 +300,13 @@ async function removeWorktreeAt(
     if (folderInUse(error)) throw new FlowError('conflict', WORKTREE_IN_USE);
     throw error;
   }
-  if (registered) await git(repoPath, 'worktree', 'prune');
+  if (registered) await registryGit(repoPath, 'worktree', 'prune');
 
   if (branch !== null) await deleteBranch(repoPath, branch);
 }
 
 async function deleteBranch(repoPath: string, branch: string): Promise<void> {
-  const ref = `refs/heads/${branch}`;
-  const refs = await git(repoPath, 'for-each-ref', '--format=%(refname)', ref);
-  if (refs.split('\n').includes(ref)) await git(repoPath, 'branch', '-D', '--', branch);
+  if (await branchExists(repoPath, branch)) await registryGit(repoPath, 'branch', '-D', '--', branch);
 }
 
 function escapeRegExp(text: string): string {
@@ -259,7 +321,7 @@ export async function removeRunWorktree(repoPath: string, runId: string): Promis
   const taskBranch = new RegExp(`^flow/${escapeRegExp(runId)}-T[0-9]+(-r[0-9]+)?$`);
   const parent = path.dirname(worktree);
   const folders = fs.existsSync(parent) ? fs.readdirSync(parent).filter((entry) => taskName.test(entry)) : [];
-  const registered = (await git(repoPath, 'worktree', 'list', '--porcelain', '-z')).split('\0')
+  const registered = (await registryGit(repoPath, 'worktree', 'list', '--porcelain', '-z')).split('\0')
     .filter((field) => field.startsWith('worktree '))
     .map((field) => path.basename(field.slice('worktree '.length)))
     .filter((entry) => taskName.test(entry));
@@ -275,7 +337,7 @@ export async function createTaskWorktree(
 ): Promise<{ worktree: string; branch: string }> {
   const { worktree, branch } = taskLocation(runId, taskId);
   fs.mkdirSync(path.dirname(worktree), { recursive: true });
-  await git(repoPath, 'worktree', 'add', '-b', branch, '--', worktree, from);
+  await addWorktree(repoPath, worktree, branch, from);
   return { worktree, branch };
 }
 
@@ -300,7 +362,7 @@ export async function keepTaskBranch(repoPath: string, runId: string, taskId: st
   let n = round;
   while (taken.includes(n)) n += 1;
   const kept = `${branch}-r${n}`;
-  await git(repoPath, 'branch', '-m', '--', branch, kept);
+  await registryGit(repoPath, 'branch', '-m', '--', branch, kept);
   return kept;
 }
 
