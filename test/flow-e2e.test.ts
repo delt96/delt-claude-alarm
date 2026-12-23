@@ -11,7 +11,7 @@ import type { AgentRequest } from '../src/flow/agents.js';
 import { runFlowCli } from '../src/flow-cli.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { RunStore } from '../src/flow/run-store.js';
-import type { FlowRun, StepNode } from '../src/flow/types.js';
+import type { Ai, FlowRun, StepNode } from '../src/flow/types.js';
 import { snapshotRepo } from '../src/flow/worktree.js';
 import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer } from '../src/hub/server.js';
@@ -684,5 +684,181 @@ test('a loop flow runs a real check command until it passes', async (t) => {
   assert.deepEqual(git(fx.repo, 'log', '--reverse', '--format=%s', `${done.baseCommit}..flow/${id}`).trim().split('\n'),
     ['flow: loop round 1', 'flow: loop round 2']);
   assert.equal(git(fx.repo, 'show', `flow/${id}:done.txt`), 'round 2\n');
+  assert.equal(await snapshotRepo(fx.repo), original);
+});
+
+const REVIEWED_PLAN = (note: string) => [
+  '# 계획',
+  note,
+  '### T1: 첫 작업',
+  '첫 작업 본문',
+  '완료 조건: 첫 작업이 끝남',
+  '의존: 없음',
+  '파일: t1.txt',
+  '### T2: 둘째 작업',
+  '둘째 작업 본문',
+  '완료 조건: 둘째 작업이 끝남',
+  '의존: 없음',
+  '파일: t2.txt, t2-extra.txt',
+  '### T3: 셋째 작업',
+  '셋째 작업 본문',
+  '완료 조건: 셋째 작업이 끝남',
+  '의존: T1, T2',
+  '파일: t3.txt',
+].join('\n');
+
+const combo = (ai: Ai, model: string, effort: string) => ({ ai, model, effort });
+const HAIKU = combo('claude', 'haiku', 'medium');
+const SONNET = combo('claude', 'sonnet', 'high');
+const OPUS_MEDIUM = combo('claude', 'opus', 'medium');
+const OPUS_HIGH = combo('claude', 'opus', 'high');
+const OPUS_XHIGH = combo('claude', 'opus', 'xhigh');
+const TERRA = combo('codex', 'gpt-6.1-terra', 'medium');
+const SOL_MEDIUM = combo('codex', 'gpt-6.2-sol', 'medium');
+const SOL_HIGH = combo('codex', 'gpt-6.2-sol', 'high');
+const SOL_XHIGH = combo('codex', 'gpt-6.2-sol', 'xhigh');
+const ASTRA = combo('codex', 'gpt-6.3-astra', 'high');
+const NEON_MEDIUM = combo('gemini', 'gemini-4-neon-medium', 'medium');
+const NEON_HIGH = combo('gemini', 'gemini-4-neon-high', 'high');
+const NEON_XHIGH = combo('gemini', 'gemini-4-neon-xhigh', 'xhigh');
+const HELIUM_MEDIUM = combo('gemini', 'gemini-3.8-helium-medium', 'medium');
+const HELIUM_HIGH = combo('gemini', 'gemini-3.8-helium-high', 'high');
+const LOW_TIER = [HAIKU, HELIUM_MEDIUM, TERRA];
+
+test('a design and a plan are reviewed before anything is built', async (t) => {
+  const planBriefs: string[] = [];
+  const openings: string[] = [];
+  const finalBriefs: string[] = [];
+  let planReviews = 0;
+
+  const agent = new FakeAgent();
+  agent.script = (req, role) => {
+    if (role === 'chat') openings.push(req.brief);
+    if (role === 'plan') {
+      planBriefs.push(req.brief);
+      return { text: REVIEWED_PLAN(`계획 ${planBriefs.length}판`) };
+    }
+    if (role === 'conductor' && req.brief.includes('# 물음: 리뷰 지적 판정')) {
+      return { text: JSON.stringify({ rulings: [{ id: 'F1', action: 'fix', reason: '계획에 넣는다', dupOf: '' }], summary: '하나를 고친다' }) };
+    }
+    if (role === 'review') {
+      if (req.brief.includes('# 최종 리뷰')) finalBriefs.push(req.brief);
+      const design = req.ai === 'codex' && req.model === ASTRA.model && !req.brief.includes('# 최종 리뷰');
+      const firstPlan = req.ai === 'codex' && req.effort === SOL_XHIGH.effort && ++planReviews === 1;
+      const title = design ? '설계에 빠진 것' : firstPlan ? '계획에 빠진 것' : null;
+      if (title) {
+        const json = { verdict: 'reject', findings: [{ severity: 'important', title, detail: '적어야 한다', file: null }] };
+        return { text: JSON.stringify(json), structured: json };
+      }
+      return undefined;
+    }
+    if (role === 'implement') {
+      const taskId = taskOf(req.brief);
+      assert.ok(taskId, 'implementation brief names its task');
+      fs.writeFileSync(path.join(req.cwd, `${taskId.toLowerCase()}.txt`), `${taskId} change\n`);
+    }
+    return undefined;
+  };
+  const fx = await startHub(t, agent, {
+    combos: [
+      HAIKU, SONNET, OPUS_MEDIUM, OPUS_HIGH, OPUS_XHIGH, TERRA, SOL_MEDIUM, SOL_HIGH, SOL_XHIGH, ASTRA,
+      NEON_MEDIUM, NEON_HIGH, NEON_XHIGH, HELIUM_MEDIUM, HELIUM_HIGH,
+    ],
+  });
+  const original = await snapshotRepo(fx.repo);
+  const cookie = await socket(t, COOKIE);
+
+  const step = (id: string, kind: StepNode['kind'], phase: string, x: number, over: Partial<StepNode> = {}) =>
+    node(id, kind, x, { phase, ...over });
+  const defId = await saveDefinition({
+    name: '내 작업 방식',
+    nodes: [
+      step('design-draft', 'chat', '설계', 0, { roles: [NEON_XHIGH], chat: { aiStarts: true } }),
+      step('design-check', 'review', '설계', 100, { roles: [ASTRA], review: { target: 'artifact' } }),
+      step('design-confirm', 'chat', '설계', 200, { roles: [NEON_HIGH], chat: { aiStarts: true } }),
+      step('plan', 'write', '계획', 300, { roles: [OPUS_XHIGH], write: { plan: true } }),
+      step('plan-check', 'review', '계획', 400, { roles: [SOL_XHIGH], review: { target: 'artifact', reworkTo: 'plan', maxRework: 2 } }),
+      step('approve', 'approve', '계획', 500, { approve: { reworkTo: 'plan' } }),
+      step('implement', 'implement', '구현', 600, {
+        roles: [SONNET],
+        implement: {
+          mode: 'parallel', maxParallel: 3,
+          tiers: {
+            order: ['상', '중', '하'],
+            rules: [
+              { tier: '상', when: [[{ kind: 'files', op: 'gte', value: 3 }], [{ kind: 'deps', op: 'gte', value: 2 }]] },
+              { tier: '하', when: [[{ kind: 'files', op: 'eq', value: 1 }, { kind: 'deps', op: 'eq', value: 0 }]] },
+            ],
+            rest: '중',
+            roles: { 상: [OPUS_HIGH, SOL_HIGH, NEON_HIGH], 중: [SONNET, OPUS_MEDIUM, SOL_MEDIUM, HELIUM_HIGH], 하: LOW_TIER },
+          },
+          taskReview: {
+            reviewers: [[OPUS_HIGH], [SOL_HIGH]], maxRework: 5,
+            fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: LOW_TIER }],
+            recheck: [OPUS_MEDIUM, SONNET],
+          },
+        },
+      }),
+      step('final-review', 'review', '구현', 700, {
+        roles: [OPUS_HIGH],
+        review: { target: 'diff', reworkTo: 'implement', maxRework: 2, more: [[NEON_HIGH], [SOL_HIGH], [ASTRA]] },
+      }),
+    ],
+    edges: [
+      { from: 'design-draft', to: 'design-check', kind: 'next' },
+      { from: 'design-check', to: 'design-confirm', kind: 'next' },
+      { from: 'design-confirm', to: 'plan', kind: 'next' },
+      { from: 'plan', to: 'plan-check', kind: 'next' },
+      { from: 'plan-check', to: 'approve', kind: 'next' },
+      { from: 'approve', to: 'implement', kind: 'next' },
+      { from: 'implement', to: 'final-review', kind: 'next' },
+      { from: 'plan-check', to: 'plan', kind: 'reject' },
+      { from: 'approve', to: 'plan', kind: 'reject' },
+      { from: 'final-review', to: 'implement', kind: 'reject' },
+    ],
+    conductor: { roles: [NEON_MEDIUM], autoProceed: true },
+  });
+
+  const id = await startRun(fx, defId, '설계와 계획을 검토하며 만든다');
+  for (const nodeId of ['design-draft', 'design-confirm']) {
+    await until(() => detail(id), (r) => r.steps[nodeId]?.pause?.kind === 'chat', `${nodeId} pause`);
+    assert.equal((await post(`${RUNS}/${id}/chat/confirm`, { nodeId })).status, 200);
+  }
+
+  const awaiting = await until(() => detail(id),
+    (r) => r.steps.approve?.pause?.kind === 'approve' || ['done', 'failed', 'aborted'].includes(r.status), 'approval pause');
+  const pause = awaiting.steps.approve.pause;
+  if (pause?.kind !== 'approve') return assert.fail(JSON.stringify(Object.values(awaiting.steps).map((s) => [s.nodeId, s.status, s.pause])));
+  assert.deepEqual(agent.roles(), ['chat', 'summary', 'review', 'chat', 'summary', 'plan', 'review', 'conductor', 'plan', 'review']);
+  assert.equal(agent.calls.filter((c) => c.writes).length, 0);
+
+  assert.equal(openings.length, 2);
+  assert.match(openings[1], /설계에 빠진 것/);
+  assert.match(planBriefs[1], /계획에 빠진 것/);
+  const documents = (nodeId: string) => awaiting.artifacts.filter((a) => a.nodeId === nodeId);
+  assert.deepEqual(documents('plan').map((a) => [a.version, a.active]), [[1, false], [2, true]]);
+  assert.deepEqual([pause.artifactId, pause.artifactVersion], [documents('plan')[1].id, 2]);
+  assert.deepEqual(documents('plan-check').map((a) => [a.version, a.review?.verdict]), [[1, 'reject'], [2, 'pass']]);
+  assert.deepEqual(pause.reviews, [documents('plan-check')[1].id]);
+  assert.equal(await snapshotRepo(fx.repo), original);
+
+  const approved = await cookie.decide({ runId: id, nodeId: 'approve', visit: pause.visit, action: 'approve', artifactVersion: pause.artifactVersion });
+  assert.equal(approved.ok, true, approved.error);
+  const done = await until(() => detail(id), (r) => !['running', 'awaiting'].includes(r.status), 'run end');
+  assert.equal(done.status, 'done', JSON.stringify(Object.values(done.steps).map((s) => [s.nodeId, s.status, s.pause, s.tasks])));
+
+  const builds = done.steps.implement.attempts.filter((a) => a.role === 'implement');
+  assert.deepEqual(builds.map((a) => [a.taskId, a.tier, a.model, a.effort]).sort(), [
+    ['T1', '하', 'haiku', 'medium'], ['T2', '중', 'sonnet', 'high'], ['T3', '상', 'opus', 'high'],
+  ]);
+  const final = done.steps['final-review'].attempts.filter((a) => a.role === 'review');
+  assert.deepEqual(final.map((a) => [a.reviewer, a.model, a.effort]).sort(), [
+    [0, 'opus', 'high'], [1, 'gemini-4-neon-high', 'high'], [2, 'gpt-6.2-sol', 'high'], [3, 'gpt-6.3-astra', 'high'],
+  ]);
+  assert.equal(finalBriefs.length, 4);
+  for (const file of ['t1.txt', 't2.txt', 't3.txt']) assert.ok(finalBriefs[0].includes(`+++ b/${file}`), `final review lacks ${file}`);
+  assert.deepEqual(done.chat.map((m) => [m.nodeId, m.role]), [['design-draft', 'ai'], ['design-confirm', 'ai']]);
+  assert.deepEqual((done.conductor?.log ?? []).filter((e) => e.kind === 'findings').map((e) => [e.nodeId, e.decision, e.applied]),
+    [['plan-check', '고침 1 · 둠 0 · 사람에게 0', 'auto']]);
   assert.equal(await snapshotRepo(fx.repo), original);
 });
