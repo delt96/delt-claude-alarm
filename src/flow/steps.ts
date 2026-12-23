@@ -345,22 +345,47 @@ function answerText(ctx: StepContext, c: Extract<CallResult, { type: 'ok' }>): s
   return text && !isBlank(text) ? text : failAttempt(ctx, c.attemptId, 'AI 답이 비어 있음');
 }
 
+export function aiStarts(run: FlowRun, node: StepNode): boolean {
+  return node.chat?.aiStarts
+    ?? (activeBefore(run, node.id).length > 0 || reworkNotes(run, node.id).some((d) => d.action !== 'reject'));
+}
+
+const CHAT_OPENING = '# 첫 말\n앞 산출물, 검토 결과, 반려 의견을 읽고 먼저 말한다. 사용자가 정해야 할 것을 묻고, 이미 정해진 것은 다시 묻지 않는다.';
+
+// What the step itself wrote before being sent back; only a conversation that did not write it needs it.
+function previousDocument(ctx: StepContext, run: FlowRun): string {
+  const own = run.artifacts.filter((a) => a.kind !== 'prior' && a.nodeId === ctx.node.id).at(-1);
+  return own ? `# 이 단계에서 지난번에 쓴 문서\n${ctx.readArtifact(own)}` : '';
+}
+
 async function chatStep(ctx: StepContext): Promise<StepOutcome> {
-  if (ctx.fresh) return { type: 'pause', pause: { kind: 'chat' } };
   const run = ctx.run();
   const node = ctx.node;
   const step = run.steps[node.id];
   const mine = run.chat.filter((m) => m.nodeId === node.id);
-  const last = mine[mine.length - 1];
-  if (last?.role === 'user') {
-    const turnsThisPass = mine.filter((m) => m.role === 'user' && m.at >= (step.startedAt ?? 0)).length;
+  // Messages of an earlier visit are history: they are neither answered nor taken as this visit's opening.
+  const visit = mine.filter((m) => m.at >= (step.startedAt ?? 0));
+  const last = visit.at(-1);
+  const confirmed = run.decisions.some((d) => d.active && d.nodeId === node.id && d.action === 'confirm');
+  const opening = visit.length === 0 && !confirmed && aiStarts(run, node);
+  if (opening || last?.role === 'user') {
+    const turns = visit.filter((m) => m.role === 'user').length;
     const brief = ({ resumed }: BriefPick) => {
-      const withContext = !resumed || turnsThisPass <= 1;
+      if (opening) {
+        return join([
+          BRIEF_HEAD.chat,
+          inputText(ctx, run, false),
+          !resumed && mine.length > 0 ? transcript(mine) : '',
+          resumed ? '' : previousDocument(ctx, run),
+          CHAT_OPENING,
+        ]);
+      }
+      const withContext = !resumed || (turns <= 1 && visit[0].role !== 'ai');
       return join([
         withContext ? BRIEF_HEAD.chat : '',
         withContext ? inputText(ctx, run, false) : '',
         !resumed && mine.length > 1 ? transcript(mine.slice(0, -1)) : '',
-        withContext ? `# 사용자 메시지\n${last.text}` : last.text,
+        withContext ? `# 사용자 메시지\n${last!.text}` : last!.text,
       ]);
     };
     const c = await ctx.callAgent({ roles: nodeRoles(node), limitKind: 'chat', brief, writes: false, threadRef: sameThread(step), keepThread: true });
@@ -373,10 +398,14 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
     }, c.attemptId);
     return recorded ? { type: 'pause', pause: { kind: 'chat' } } : STALE;
   }
-  if (!run.decisions.some((d) => d.active && d.nodeId === node.id && d.action === 'confirm')) return { type: 'pause', pause: { kind: 'chat' } };
+  if (!confirmed) return { type: 'pause', pause: { kind: 'chat' } };
 
-  const brief = ({ resumed }: BriefPick) =>
-    join([BRIEF_HEAD.summary, resumed ? '' : inputText(ctx, run, false), !resumed && mine.length > 0 ? transcript(mine) : '']);
+  const brief = ({ resumed }: BriefPick) => join([
+    BRIEF_HEAD.summary,
+    resumed ? '' : inputText(ctx, run, false),
+    !resumed && mine.length > 0 ? transcript(mine) : '',
+    resumed ? '' : previousDocument(ctx, run),
+  ]);
   const c = await ctx.callAgent({ roles: nodeRoles(node), limitKind: 'chat', brief, writes: false, threadRef: sameThread(step), keepThread: true });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -399,7 +428,8 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
     }))];
     format = ['# 계획 형식', ...(words.length ? [markFormatLine(words)] : []), PLAN_TASK_FORMAT].join('\n');
   }
-  const brief = join([BRIEF_HEAD.write, inputText(ctx, run, false), format]);
+  const brief = ({ resumed }: BriefPick) =>
+    join([BRIEF_HEAD.write, inputText(ctx, run, false), resumed ? '' : previousDocument(ctx, run), format]);
   const c = await ctx.callAgent({
     roles: nodeRoles(node), limitKind: 'write', brief, writes: false,
     threadRef: sameThread(run.steps[node.id]), keepThread: true,
