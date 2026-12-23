@@ -1708,6 +1708,25 @@ test('skipping a review that waits on a limit keeps the answers and tells the ap
   assert.deepEqual(new RunStore(fx.runsDir).get(id), fx.get(id));
 });
 
+test('the step after a skipped review reads the answers it has', async (t) => {
+  const def = linearDef('review-then-write', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'claude' }]] } },
+    { id: 'revise', kind: 'write', ai: 'gemini' },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.limitValues.codex = BUSY;
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT('빠진 작업') : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'limit_wait');
+  await fx.engine.resolve(id, 'check', 'skip');
+  await fx.until(id, (r) => r.status === 'done');
+  const { ai, brief } = fx.agent.calls.at(-1)!;
+  assert.equal(ai, 'gemini');
+  assert.match(brief, /# 검토 결과: check v1\n[\s\S]*판정: 건너뜀\(일부 검토\)[\s\S]*- F1 \[important\] 빠진 작업 — claude-m low: 이 부분을 고쳐라/);
+});
+
 test('a skipped review without an answer leaves only the reason', async (t) => {
   const fx = setup(t, { defs: [SKIPPABLE] });
   fx.limitValues.codex = BUSY;

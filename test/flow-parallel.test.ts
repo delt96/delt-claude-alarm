@@ -1844,6 +1844,56 @@ test('a task that was turned off is not started when another finishes', async (t
   assert.deepEqual(builtTasks(fx), ['T1', 'T2']);
 });
 
+test('three checks in a row without an answer turn a waiting task off', async (t) => {
+  let reset = RESET;
+  const { fx, id } = await startParallel(t, T1_T2, { limitsFor: (ai) => (ai === 'codex' ? { fiveHour: { usedPercent: 90, resetsAt: reset }, updatedAt: 0 } : null) });
+  let run = await limitWaiting(fx, id);
+  let at = RESET + 60_000;
+  for (const checks of [1, 2, 3]) {
+    reset = at + 10_000;
+    const { pauseSeq } = run;
+    fx.passTime(at);
+    run = await fx.until(id, (r) => r.steps.implement.status === 'limit_wait' && ['T1', 'T2'].every((taskId) => (r.steps.implement.tasks![taskId].pause?.visit ?? 0) > pauseSeq));
+    for (const taskId of ['T1', 'T2']) {
+      const { limitAuto } = run.steps.implement.tasks![taskId];
+      const stop = taskPause(run, taskId);
+      assert.deepEqual([limitAuto?.checks, limitAuto?.off, stop.kind === 'limit_wait' && stop.autoResume], [checks, checks === 3 ? true : undefined, checks < 3], taskId);
+    }
+    at += 301_000;
+  }
+  assert.equal(fx.timerMs(), null);
+  assert.equal(autoResumes(run).length, 6);
+  assert.deepEqual(builtTasks(fx), []);
+});
+
+test('a task whose check keeps breaking off is turned off after three', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], { before: (f) => { f.limitValues.codex = until5M; } });
+  const waiting = taskPause(await limitWaiting(fx, id), 'T1');
+  t.mock.method(fx.policyBox.current, 'repoPath', () => { throw new Error('policy broken'); });
+  for (let n = 0, at = RESET + 60_000; n < 4; n++, at += 301_000) fx.passTime(at);
+  const run = fx.get(id);
+  assert.deepEqual(taskPause(run, 'T1'), { ...waiting, autoResume: false });
+  const { limitAuto } = run.steps.implement.tasks!.T1;
+  assert.deepEqual([limitAuto?.checks, limitAuto?.off, autoResumes(run).length, fx.timerMs()], [3, true, 3, null]);
+});
+
+test('a task that was turned off stays off when a recheck is blocked again', async (t) => {
+  const { fx, id } = await startParallel(t, T1_T2, { before: (f) => { f.limitValues.codex = until5M; } });
+  const waiting = await limitWaiting(fx, id);
+  const { visit } = taskPause(waiting, 'T1');
+  await fx.engine.chooseLimit(id, 'implement', { taskId: 'T1', visit, action: 'auto', on: false });
+  await fx.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit });
+  const again = await fx.until(id, (r) => r.steps.implement.status === 'limit_wait' && taskPause(r, 'T1').visit > visit);
+  const [T1, T2] = ['T1', 'T2'].map((taskId) => taskPause(again, taskId));
+  assert.ok(T1.kind === 'limit_wait' && T1.autoResume === false, JSON.stringify(T1));
+  assert.ok(T2.kind === 'limit_wait' && T2.autoResume === true, JSON.stringify(T2));
+
+  fx.passTime(RESET + 60_000);
+  const later = await fx.until(id, (r) => r.steps.implement.status === 'limit_wait' && r.steps.implement.tasks!.T2.status === 'merged');
+  assert.deepEqual(taskPause(later, 'T1'), T1);
+  assert.deepEqual(builtTasks(fx), ['T2']);
+});
+
 test('an unknown reset is retried when another task finishes', async (t) => {
   for (const freed of [true, false]) {
     const building = deferred();

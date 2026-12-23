@@ -667,7 +667,8 @@ async function reviewRound(
     }, c.attemptId) ? null : STALE;
   }));
   const first = firstStop(outcomes.filter((o): o is StepOutcome => o !== null));
-  // A review step must not wait on a limit then: its recheck starts calls without the check for an unconfirmed end that a retry makes.
+  // An unconfirmed end is told before any other stop: a person has to clear it before anything here goes on. The engine would add it to a
+  // limit wait by itself, though not why that call failed, and it adds nothing to a permission problem or a failure past the limit.
   if (first && first.type !== 'stale' && key === '' && unended.size > 0) {
     const own = outcomes.find((o, at) => unended.has(missing[at]) && o?.type === 'fail');
     return { outcome: own ?? fail('이전 AI 호출의 종료를 확인하지 못함') };
