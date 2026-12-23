@@ -26,7 +26,10 @@ function rest(name) {
   }, REST_MS);
 }
 
-const restClicks = () => rest('clickRest');
+function restClicks() {
+  state.pressOutdated = true;
+  rest('clickRest');
+}
 
 function restKeys() {
   rest('keyRest');
@@ -190,16 +193,21 @@ export function initDock() {
     answerPermission(state.selectedSession, request.requestId, event.key === 'Enter' ? 'allow' : 'deny');
   }, true);
 
+  // A finger tells of its press only here: mousedown and click both come when it is lifted, for what is under it by then.
+  document.addEventListener('pointerdown', () => { state.pressOutdated = state.clickRest !== null; }, true);
   // The focus on Allow would let the next Enter allow, and after the mouse the browser shows no sign of it. A click that is
-  // not taken leaves it there, and so does a press with the right button or one that is called off.
+  // not taken leaves it there, and so does a press with the right button or one that is called off. Only buttons: whoever
+  // presses an answer field goes on writing, and without the focus the text and its Enter would go somewhere else.
   asks.addEventListener('mousedown', (event) => {
-    if (state.clickRest !== null || event.target.closest('[class*="perm-"]')) event.preventDefault();
+    const button = event.target.closest('button');
+    if (button && (state.pressOutdated || button.matches('[class*="perm-"]'))) event.preventDefault();
   });
   asks.addEventListener('click', ({ target, detail }) => {
     const button = target.closest('button');
-    if (!button || state.clickRest !== null) return;
-    // A button that is pressed with the keyboard sends a click without a count.
-    state.mousePress = detail > 0;
+    // A button that is pressed with the keyboard sends a click without a count, also while the mouse is held down.
+    const byMouse = detail > 0;
+    if (!button || (byMouse ? state.pressOutdated : state.clickRest !== null)) return;
+    state.mousePress = byMouse;
     try { press(button); } finally { state.mousePress = false; }
   });
   asks.addEventListener('input', ({ target }) => {

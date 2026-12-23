@@ -24,6 +24,7 @@ function fresh() {
     composing: null,  // the answer field with text that is still being composed
     mousePress: false,  // a button in the dock is being pressed with the mouse
     clickRest: null,  // the timer that is running while the dock takes no clicks
+    pressOutdated: false,  // the cards rested when the mouse or finger went down, or have changed since
     keyRest: null,  // the same for Enter and Esc
     keyRequest: null,  // the request that Enter and Esc answer once they are taken
     lostField: null,  // the answer field that had the focus when it went: { key, act, caret }

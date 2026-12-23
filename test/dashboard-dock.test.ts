@@ -47,12 +47,17 @@ const talk = (page: any) => page.text('#messagesList');
 const same = (a: unknown, b: unknown, why = 'not the same element') => assert.ok(a === b, why);
 const fire = (page: any, target: any, type: string) => target.dispatchEvent(new page.window.Event(type, { bubbles: true }));
 
-// The browser gives the focus to a button with the mousedown, unless that is prevented, and presses the focused one with Enter.
-const mouse = (page: any, target: any, which = 0) => {
-  const event = (type: string) => new page.window.MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, button: which });
-  if (target.dispatchEvent(event('mousedown'))) target.focus();
-  if (which === 0) target.dispatchEvent(event('click'));
+// The browser gives the focus with the mousedown, unless that is prevented, and presses the focused button with Enter.
+const mouseEvent = (page: any, type: string, which = 0) => new page.window.MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, button: which });
+const down = (page: any, target: any, which = 0) => {
+  target.dispatchEvent(mouseEvent(page, 'pointerdown', which));
+  if (!target.dispatchEvent(mouseEvent(page, 'mousedown', which))) return;
+  const takes = target.closest('button, input, textarea, a, [tabindex]');
+  if (takes) takes.focus();
+  else page.document.activeElement.blur();
 };
+const up = (page: any, target: any) => target.dispatchEvent(mouseEvent(page, 'click'));
+const mouse = (page: any, target: any) => { down(page, target); up(page, target); };
 async function enter(page: any) {
   const focused = page.document.activeElement;
   if (!(await page.key('Enter')) && focused.matches('button')) focused.dispatchEvent(new page.window.MouseEvent('click', { bubbles: true, detail: 0 }));
@@ -69,9 +74,9 @@ const wait = (ms = REST) => mock.timers.tick(ms);
 const press = (page: any, target: any) => { wait(); return page.click(target); };
 const key = (page: any, name: string, init?: object) => { wait(); return page.key(name, init); };
 // The browser sends the press of a button with the keyboard as a click without a count.
-const pushed = (page: any, target: any, detail: number) => {
+const pushed = (page: any, target: any) => {
   target.focus();
-  target.dispatchEvent(new page.window.MouseEvent('click', { bubbles: true, detail }));
+  target.dispatchEvent(new page.window.MouseEvent('click', { bubbles: true, detail: 0 }));
 };
 
 test('Enter answers a request only when nothing is being written', async () => {
@@ -305,8 +310,7 @@ test('a click that is not taken does not leave the focus on the button', async (
     await page.receive(command('c1'));
     wait();
     for (const control of [button(page, 'r1', 'allow'), page.$('[data-choice-id="0"]')]) {
-      if (calledOff === 'right button') mouse(page, control, 2);
-      else if (control.dispatchEvent(new page.window.MouseEvent('mousedown', { bubbles: true, cancelable: true }))) control.focus();
+      down(page, control, calledOff === 'right button' ? 2 : 0);
       same(page.document.activeElement, page.$('#msgInput'), calledOff);
     }
   }
@@ -327,6 +331,86 @@ test('a click that is not taken does not leave the focus on the button', async (
   wait();
   await enter(page);
   assert.deepEqual(verdicts(page), [['r1', 'deny']]);
+});
+
+test('an answer field takes the focus also while the clicks rest', async () => {
+  const answer = async (page: any, why: string) => {
+    mouse(page, field(page, 'q', 'q2'));
+    same(page.document.activeElement, field(page, 'q', 'q2'), why);
+    page.type(page.document.activeElement, 'yes');
+    wait(700);
+    await enter(page);
+    assert.deepEqual(page.sent.at(-1), { type: 'question_answer', sessionId: 's1', requestId: 'q', answers: { q2: 'yes' } }, why);
+    assert.equal(page.sent.some((m: any) => m.type === 'message_to_session'), false, why);
+  };
+  for (const place of ['body', '#msgInput']) for (const ms of [0, 150, 300]) {
+    const page = await open();
+    await page.receive(question('q', [naming]));
+    page.document.activeElement.blur();
+    page.$(place).focus();
+    wait();
+    await page.receive(ask('r1'));
+    wait(ms);
+    await answer(page, place + ' ' + ms);
+    assert.equal(answers(page).length, 1);
+  }
+  const page = await open();
+  await page.receive(question('q', [naming]));
+  await page.receive(ask('r1'));
+  wait();
+  mouse(page, button(page, 'r1', 'allow'));
+  wait(150);
+  await answer(page, 'after Allow');
+  assert.deepEqual(answers(page).map((m: any) => m.requestId), ['r1', 'q']);
+
+  await page.receive(ask('r2'));
+  mouse(page, cards(page)[0].querySelector('pre'));
+  same(page.document.activeElement, page.$('#dock'), 'the text of a card');
+});
+
+test('a press that began while the clicks rest is not taken after it', async () => {
+  const page = await open();
+  await page.receive(ask('r1'));
+  await page.receive(command('c1'));
+  await page.receive(question('q', [colour]));
+  for (const control of [button(page, 'r1', 'allow'), page.$('[data-choice-id="0"]'), option(page, 'q', 'q1', 0)]) {
+    await page.receive(korean);
+    await page.receive({ type: 'language', setting: 'en' });
+    const now = [...page.document.querySelectorAll('#asks button')].find((b: any) => b.dataset.act === control.dataset.act && b.dataset.reqId === control.dataset.reqId);
+    wait(REST - 70);
+    down(page, now);
+    wait(120);
+    up(page, now);
+    assert.deepEqual(answers(page), [], control.dataset.act);
+  }
+  mouse(page, button(page, 'r1', 'allow'));
+  assert.deepEqual(verdicts(page), [['r1', 'allow']], 'a new press is taken');
+});
+
+test('a press that began before the cards changed is not taken after the rest', async () => {
+  const page = await open();
+  // A finger lies on the conversation, and the browser looks what is under it only when it is lifted.
+  down(page, page.$('#stream'));
+  await page.receive(ask('r1'));
+  wait(REST + 30);
+  up(page, button(page, 'r1', 'allow'));
+  assert.deepEqual(answers(page), []);
+  mouse(page, button(page, 'r1', 'allow'));
+  assert.deepEqual(verdicts(page), [['r1', 'allow']]);
+});
+
+test('the keyboard presses a button whatever the mouse is doing', async () => {
+  const page = await open();
+  await page.receive(ask('r1'));
+  await page.receive(ask('r2'));
+  down(page, button(page, 'r2', 'allow'));
+  wait();
+  button(page, 'r1', 'deny').focus();
+  await enter(page);
+  assert.deepEqual(verdicts(page), [['r1', 'deny']]);
+  wait();
+  up(page, button(page, 'r2', 'allow'));
+  assert.deepEqual(verdicts(page), [['r1', 'deny']], 'the press of the mouse is still the old one');
 });
 
 test('the second tap on a row does not press what comes up under the finger', async () => {
@@ -509,7 +593,7 @@ test('whoever denies with the keyboard does not allow the next request with it',
   wait();
   button(page, 'r1', 'deny').focus();
   assert.equal(await page.key('Enter'), false, 'the browser presses the button');
-  pushed(page, button(page, 'r1', 'deny'), 0);
+  pushed(page, button(page, 'r1', 'deny'));
   assert.deepEqual(verdicts(page), [['r1', 'deny']]);
   same(page.document.activeElement, page.$('#dock'));
   for (const name of ['Enter', 'Escape', 'Enter']) await key(page, name);
@@ -521,7 +605,8 @@ test('the keys go on after a button was pressed with the mouse', async () => {
   await page.receive(ask('r1'));
   await page.receive(ask('r2'));
   wait();
-  pushed(page, button(page, 'r1', 'deny'), 1);
+  button(page, 'r1', 'deny').focus();
+  mouse(page, button(page, 'r1', 'deny'));
   same(page.document.activeElement, page.document.body);
   await page.key('Enter');
   assert.deepEqual(verdicts(page), [['r1', 'deny']]);
