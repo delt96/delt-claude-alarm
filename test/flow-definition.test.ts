@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mainPath, validateDefinition } from '../src/flow/definition.js';
+import { mainPath, reviewTargetOf, validateDefinition } from '../src/flow/definition.js';
 import type { DefErrorCode } from '../src/flow/definition.js';
 import { isStoredNode } from '../src/flow/catalog.js';
 import { FlowError } from '../src/flow/errors.js';
@@ -102,8 +102,8 @@ test('rejects a forward reject edge even when its target is an implementation', 
   expectError(def, 'bad_reject');
 });
 
-test('rejects a review that targets an earlier chat', () => {
-  const def = definition([step('chat', 'chat'), step('implement', 'implement'), reviewTo('chat')], [reject('review', 'chat')]);
+test('rejects a review that targets an earlier report', () => {
+  const def = definition([step('implement', 'implement'), step('report', 'report'), reviewTo('report')], [reject('review', 'report')]);
   expectError(def, 'bad_reject');
 });
 
@@ -129,13 +129,39 @@ test('rejects when review has an edge without reworkTo', () => {
   expectError(def, 'missing_field');
 });
 
-test('a review without reworkTo or a reject edge still needs reworkTo', () => {
-  expectError(definition([step('implement', 'implement'), step('review', 'review')]), 'missing_field');
+test('a review may follow a chat or a plan and may go back to it', () => {
+  for (const kind of ['chat', 'write'] as const) {
+    const def = definition([step('work', kind), reviewTo('work')], [reject('review', 'work')]);
+    assert.equal(validateDefinition(def, template).ok, true);
+  }
 });
 
-test('review must follow an implementation', () => {
-  const def = definition([reviewTo('implement'), step('implement', 'implement')], [reject('review', 'implement')]);
-  expectError(def, 'review_without_implement');
+test('a review without a step to go back to is accepted', () => {
+  const def = definition([step('chat', 'chat'), step('review', 'review')]);
+  assert.equal(validateDefinition(def, template).ok, true);
+});
+
+test('a blank reworkTo is still a missing target', () => {
+  expectError(definition([step('chat', 'chat'), reviewTo('  ')]), 'missing_field');
+});
+
+test('what a review looks at decides what must come before it', () => {
+  const looking = (target: 'artifact' | 'diff'): StepNode => ({ ...step('review', 'review'), review: { target } });
+  expectError(definition([step('review', 'review'), step('chat', 'chat')]), 'review_without_work');
+  expectError(definition([looking('artifact'), step('chat', 'chat')]), 'review_without_work');
+  expectError(definition([step('report', 'report'), step('review', 'review')]), 'review_without_work');
+  expectError(definition([step('chat', 'chat'), looking('diff')]), 'review_without_implement');
+  normalized(definition([step('chat', 'chat'), looking('artifact')]));
+  normalized(definition([step('implement', 'implement'), looking('artifact')]));
+});
+
+test('a review without a target reads the changes only after an implementation', () => {
+  const early = definition([step('chat', 'chat'), step('review', 'review'), step('implement', 'implement')]);
+  assert.equal(reviewTargetOf(early, early.nodes[1]), 'artifact');
+  const late = definition([step('chat', 'chat'), step('implement', 'implement'), step('write', 'write'), step('review', 'review')]);
+  assert.equal(reviewTargetOf(late, late.nodes[3]), 'diff');
+  assert.equal(reviewTargetOf(late, { ...late.nodes[3], review: { target: 'artifact' } }), 'artifact');
+  assert.equal(reviewTargetOf(early, { ...early.nodes[1], review: { target: 'diff' } }), 'diff');
 });
 
 test('a plan-writing step needs a later implementation', () => {

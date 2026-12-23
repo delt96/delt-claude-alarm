@@ -30,6 +30,7 @@ export type ImplementSetup = {
   askLimit?: number;
   loop?: LoopSetup;
 };
+export type ReviewTarget = 'artifact' | 'diff';
 export type ConductorSetup = { roles: RoleList; autoProceed?: boolean };
 
 export type StepNode = {
@@ -47,7 +48,9 @@ export type StepNode = {
   onFail?: OnFail;
   write?: { plan: boolean };
   implement?: ImplementSetup;
-  review?: { maxRework?: number; reworkTo: string };
+  chat?: { aiStarts?: boolean };
+  // roles is the first reviewer and more holds the rest. Without reworkTo the findings are only handed on.
+  review?: { maxRework?: number; reworkTo?: string; target?: ReviewTarget; more?: RoleList[] };
   approve?: { reworkTo?: string };
 };
 
@@ -107,7 +110,7 @@ export type Opinion = { decision: string; reason: string; by: string };
 
 export type Pause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'chat' }
-  | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[] }
+  | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[] }
   | { kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null }
   | { kind: 'repo_changed'; before: string; after: string }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }
@@ -125,6 +128,8 @@ export type ArtifactRecord = {
   kind: 'doc' | 'plan' | 'report' | 'prior';
   active: boolean;
   tasks?: PlanTask[];
+  // Review documents only, absent in old runs; by names the models that answered.
+  review?: { verdict: 'pass' | 'reject'; findings: number; by: string[] };
   createdAt: number;
 };
 
@@ -196,7 +201,7 @@ export type StepState = {
   briefNotes?: Record<string, string>;
   helperNotes?: Record<string, string[]>;
   asks?: Record<string, number>;
-  reviewRounds?: Record<string, ReviewRound>; // Keyed by task id.
+  reviewRounds?: Record<string, ReviewRound>; // Keyed by task id; a review step's own round is under ''.
   // Keyed by task id: the latest thread of each model (ai, model, effort) that implemented or fixed the task.
   taskThreads?: Record<string, ThreadRef[]>;
   loop?: LoopState;

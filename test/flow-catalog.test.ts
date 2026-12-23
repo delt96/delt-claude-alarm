@@ -320,3 +320,26 @@ test('a saved entry whose reviewEach extras make a bad taskReview is skipped and
   const catalog = new FlowCatalog({ policy: () => policy, file });
   assert.deepEqual(catalog.list().map(({ id }) => id), [...presetIds, saved.id]);
 });
+
+test('every reviewer is checked', () => {
+  const flow = (more: Array<Array<{ ai: 'codex'; model: string; effort: string }>>): FlowDefinition => ({
+    id: 'reviewed', name: 'Reviewed', preset: false,
+    nodes: [
+      { id: 'design', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },
+      { id: 'review', kind: 'review', label: 'Review', x: 240, y: 0, ai: 'codex', review: { more } },
+    ],
+    edges: [{ from: 'design', to: 'review', kind: 'next' }],
+  });
+  const reviewer = [{ ...codex, ai: 'codex' as const }];
+  const codesOf = (def: FlowDefinition) => {
+    const result = checkRunnable(def, policy);
+    return result.ok ? [] : result.issues.map(({ code }) => code);
+  };
+  assert.deepEqual(codesOf(flow([reviewer, reviewer, reviewer])), []);
+  assert.deepEqual(codesOf(flow([reviewer, reviewer, reviewer, reviewer])), ['bad_value']);
+  assert.deepEqual(codesOf(flow([[]])), ['bad_value']);
+
+  const result = checkRunnable(flow([reviewer, [{ ...reviewer[0], model: 'gone' }]]), policy);
+  assert.ok(!result.ok);
+  assert.deepEqual(result.issues.map(({ code, nodeId, combo }) => [code, nodeId, combo?.model]), [['combo_not_allowed', 'review', 'gone']]);
+});

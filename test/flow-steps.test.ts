@@ -7,8 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AgentResult } from '../src/flow/agents.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
+import { BRIEF_HEAD, REVIEW_DIFF_LIMIT, workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
-import { FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, setup } from './helpers/flow-engine-fixture.js';
+import { FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup } from './helpers/flow-engine-fixture.js';
 
 const FAIL = (error: string): Partial<AgentResult> => ({ status: 'failed', text: null, error });
 const finding = (title: string, detail: string) => ({ severity: 'important', title, detail, file: null });
@@ -605,4 +606,844 @@ test('review briefs keep short diffs and provide the complete range and metadata
   assert.doesNotMatch(reviews[0], /end-of-diff/);
   assert.match(reviews[1], /\nshort-diff\n/);
   assert.doesNotMatch(reviews[1], /git diff/);
+});
+
+test('a review with no step to go back to hands its findings on', async (t) => {
+  const def = {
+    ...linearDef('review-only', [{ id: 'write', kind: 'write' }, { id: 'review', kind: 'review' }, { id: 'report', kind: 'report' }]),
+    conductor: { roles: [{ ai: 'claude' as const }] },
+  };
+  for (const node of def.nodes) if (node.kind !== 'report') node.ai = 'claude';
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT() : undefined);
+  const { id } = await fx.start({ defId: 'review-only' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(run.steps.review.status, 'done');
+  assert.equal(run.steps.review.reworkCount, 0);
+  assert.deepEqual(fx.agent.roles(), ['write', 'review']);
+  assert.deepEqual(run.decisions, []);
+  const doc = run.artifacts.find((a) => a.nodeId === 'review')!;
+  assert.match(fx.readDoc(doc.file), /이 부분을 고쳐라/);
+});
+
+const afterDesign = (id: string, rest: Parameters<typeof linearDef>[1], rejects?: Parameters<typeof linearDef>[2]) =>
+  linearDef(id, [{ id: 'design', kind: 'write', ai: 'claude' }, ...rest], rejects);
+const DESIGN = '# 설계 본문\n파랗게 만든다';
+
+test('approve: the plan is what a person approves, with the review next to it', async (t) => {
+  const fx = setup(t, { defs: [linearDef('reviewed', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'check', kind: 'review', ai: 'codex' },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+    { id: 'implement', kind: 'implement', ai: 'codex' },
+  ], [['approve', 'plan']])] });
+  const run = await fx.start({ defId: 'reviewed' });
+  await fx.pauseOf(run.id, 'approve');
+  const pause = fx.pause(run.id);
+  assert.ok(pause.kind === 'approve');
+  assert.equal(pause.artifactId, 'plan-v1');
+  assert.deepEqual(pause.reviews, ['check-v1']);
+  assert.deepEqual(pause.tasks?.map((x) => x.id), ['T1', 'T2']);
+});
+
+test('approve: without a review nothing else is shown', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'approve');
+  assert.equal('reviews' in fx.pause(id), false);
+});
+
+test('the step after a review gets the work and every review of it', async (t) => {
+  const fx = setup(t, { defs: [afterDesign('two-reviews', [
+    { id: 'first', kind: 'review', ai: 'codex' },
+    { id: 'second', kind: 'review', ai: 'codex' },
+    { id: 'draft', kind: 'write', ai: 'claude' },
+  ])] });
+  let reviews = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'review') return REJECT(`검토 지적 ${++reviews}`);
+    return role === 'write' && reviews === 0 ? { text: DESIGN } : undefined;
+  };
+  const { id } = await fx.start({ defId: 'two-reviews' });
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['write', 'review', 'review', 'write']);
+  const [, , second, draft] = fx.agent.calls;
+  assert.ok(second.brief.includes(`# 직전 산출물: design v1\n${DESIGN}`), second.brief);
+  assert.ok(second.brief.includes('# 검토 결과: first v1\n'), second.brief);
+  assert.ok(draft.brief.includes(`# 직전 산출물: design v1\n${DESIGN}\n\n# 검토 결과: first v1\n`), draft.brief);
+  assert.ok(draft.brief.includes('# 검토 결과: second v1\n'), draft.brief);
+  assert.match(draft.brief, /검토 지적 1[\s\S]*# 검토 결과: second v1[\s\S]*검토 지적 2/);
+});
+
+test('without a plan the design is built, not its review', async (t) => {
+  const fx = setup(t, { defs: [afterDesign('review-then-build', [
+    { id: 'check', kind: 'review', ai: 'codex' },
+    { id: 'implement', kind: 'implement', ai: 'codex' },
+  ])] });
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT('검토에서만 나오는 말') : role === 'write' ? { text: DESIGN } : undefined);
+  const { id } = await fx.start({ defId: 'review-then-build' });
+  await fx.until(id, (r) => r.status === 'done');
+  const brief = fx.agent.calls.find((c) => roleOf(c) === 'implement')!.brief;
+  const task = brief.slice(brief.indexOf('# 작업 T1'));
+  assert.ok(task.startsWith(`# 작업 T1: 전체 작업\n${DESIGN}`), task);
+  assert.equal(task.includes('검토에서만 나오는 말'), false, task);
+});
+
+test('review results alone are not work', async (t) => {
+  const fx = setup(t, { defs: [afterDesign('review-only-left', [
+    { id: 'check', kind: 'review', ai: 'codex' },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'design' } },
+  ], [['approve', 'design']])] });
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'review' ? hold.promise : undefined);
+  const { id } = await fx.start({ defId: 'review-only-left' });
+  await fx.waitFor(() => fx.agent.roles().includes('review'));
+  fx.store.update(id, (r) => { r.artifacts.find((a) => a.nodeId === 'design')!.active = false; });
+  hold.resolve({});
+  const run = await fx.pauseOf(id, 'failure');
+  assert.equal(run.artifacts.some((a) => a.active && a.nodeId === 'check'), true);
+  assert.equal(workBefore(run, 'approve'), null);
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.error === '승인할 산출물이 없음', JSON.stringify(pause));
+});
+
+const PLAN_REVIEW = linearDef('plan-review', [
+  { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+  { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan', more: [[{ ai: 'claude' }]] } },
+  { id: 'implement', kind: 'implement', ai: 'codex' },
+], [['check', 'plan']]);
+const BUSY = { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 };
+const PASS = { structured: { verdict: 'pass', findings: [] } };
+const reviewsBy = (fx: { agent: FakeAgent }) => fx.agent.calls.filter((c) => roleOf(c) === 'review').map((c) => c.ai).toSorted();
+const ruling = (...rulings: Array<[string, 'fix' | 'keep' | 'ask']>) => ({
+  text: JSON.stringify({ rulings: rulings.map(([id, action]) => ({ id, action, reason: `${id} 이유`, dupOf: '' })), summary: '판정 요약' }),
+});
+const conducted = (def: ReturnType<typeof linearDef>, id: string) => ({ ...structuredClone(def), id, conductor: { roles: [{ ai: 'claude' as const }] } });
+
+test('review: a rejected plan is written again with the findings, then reviewed again', async (t) => {
+  const fx = setup(t, { defs: [PLAN_REVIEW] });
+  let reviews = 0;
+  fx.agent.script = (_req, role) => {
+    if (role !== 'review') return undefined;
+    reviews += 1;
+    return reviews === 1 ? REJECT('빠진 작업', 'd') : PASS;
+  };
+  const run = await fx.start({ defId: 'plan-review' });
+  const done = await fx.until(run.id, (r) => r.status === 'done');
+  assert.equal(reviews, 4);
+  assert.equal(done.steps.check.reworkCount, 1);
+  const plans = fx.agent.calls.filter((c) => roleOf(c) === 'plan');
+  assert.equal(plans.length, 2);
+  assert.match(plans[1].brief, /빠진 작업/);
+  assert.deepEqual(done.artifacts.filter((a) => a.nodeId === 'plan').map((a) => a.active), [false, true]);
+  assert.deepEqual(done.artifacts.filter((a) => a.nodeId === 'check').map((a) => [a.version, a.active]), [[1, false], [2, true]]);
+});
+
+test('review: reviewers run at the same time and all must answer', async (t) => {
+  const fx = setup(t, { defs: [PLAN_REVIEW] });
+  const holds = { codex: deferred<Partial<AgentResult>>(), claude: deferred<Partial<AgentResult>>() };
+  fx.agent.script = (req, role) => (role === 'review' ? holds[req.ai as 'codex' | 'claude'].promise : undefined);
+  const { id } = await fx.start({ defId: 'plan-review' });
+  await fx.waitFor(() => reviewsBy(fx).length === 2);
+  holds.codex.resolve(PASS);
+  const waiting = await fx.until(id, (r) => r.steps.check.reviewRounds?.['']?.results[0] != null);
+  await settle();
+  assert.equal(fx.get(id).steps.check.status, 'running');
+  assert.equal(waiting.steps.check.reviewRounds?.[''].results[1], null);
+  assert.equal(waiting.artifacts.some((a) => a.nodeId === 'check'), false);
+  holds.claude.resolve(PASS);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(reviewsBy(fx), ['claude', 'codex']);
+  assert.deepEqual(run.steps.check.attempts.map((a) => [a.role, a.reviewer]), [['review', 0], ['review', 1]]);
+});
+
+test('review: a retry calls only the reviewer that failed', async (t) => {
+  const failing = (fx: ReturnType<typeof setup>) => {
+    let failed = false;
+    fx.agent.script = (req, role) => {
+      if (role !== 'review' || req.ai !== 'claude' || failed) return undefined;
+      failed = true;
+      return FAIL('끊김');
+    };
+  };
+  const retried = setup(t, { defs: [PLAN_REVIEW] });
+  failing(retried);
+  const a = await retried.start({ defId: 'plan-review' });
+  await retried.pauseOf(a.id, 'failure');
+  await retried.engine.resolve(a.id, 'check', 'retry');
+  await retried.until(a.id, (r) => r.status === 'done');
+  assert.deepEqual(reviewsBy(retried), ['claude', 'claude', 'codex']);
+
+  const limited = setup(t, { defs: [PLAN_REVIEW] });
+  limited.agent.script = (_req, role) => {
+    if (role === 'plan') limited.limitValues.claude = BUSY;
+    return undefined;
+  };
+  const b = await limited.start({ defId: 'plan-review' });
+  await limited.pauseOf(b.id, 'limit_wait');
+  assert.deepEqual(reviewsBy(limited), ['codex']);
+  limited.limitValues.claude = null;
+  await limited.engine.resolve(b.id, 'check', 'recheck');
+  await limited.until(b.id, (r) => r.status === 'done');
+  assert.deepEqual(reviewsBy(limited), ['claude', 'codex']);
+
+  const stopped = setup(t, { defs: [PLAN_REVIEW] });
+  failing(stopped);
+  const c = await stopped.start({ defId: 'plan-review' });
+  await stopped.pauseOf(c.id, 'failure');
+  await stopped.engine.stop();
+  const again = stopped.restart();
+  await again.engine.recover();
+  await again.engine.resolve(c.id, 'check', 'retry');
+  await again.until(c.id, (r) => r.status === 'done');
+  assert.deepEqual(reviewsBy(again), ['claude']);
+});
+
+test('review: a retry after the worktree changed asks every reviewer again', async (t) => {
+  for (const [changed, expected] of [[false, ['claude', 'claude', 'codex']], [true, ['claude', 'claude', 'codex', 'codex']]] as const) {
+    const fx = setup(t, { defs: [linearDef('code-review', [
+      { id: 'implement', kind: 'implement', ai: 'codex' },
+      { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'claude' }]] } },
+    ])] });
+    let failed = false;
+    fx.agent.script = (req, role) => {
+      if (role !== 'review' || req.ai !== 'claude' || failed) return undefined;
+      failed = true;
+      return FAIL('끊김');
+    };
+    const { id } = await fx.start({ defId: 'code-review' });
+    await fx.pauseOf(id, 'failure');
+    const head = fx.wt.head;
+    fx.wt.dirty = changed;
+    await fx.engine.resolve(id, 'check', 'retry');
+    await fx.until(id, (r) => r.status === 'done');
+    assert.equal(fx.wt.head, head);
+    assert.deepEqual(reviewsBy(fx), expected);
+  }
+});
+
+test('review: a change beyond the shown part of the diff asks every reviewer again', async (t) => {
+  const fx = setup(t, { defs: [linearDef('long-review', [
+    { id: 'implement', kind: 'implement', ai: 'codex' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'claude' }]] } },
+  ])] });
+  let failed = false;
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') fx.wt.uncommitted = `${'x'.repeat(REVIEW_DIFF_LIMIT + 100)}old`;
+    if (role !== 'review' || req.ai !== 'claude' || failed) return undefined;
+    failed = true;
+    return FAIL('끊김');
+  };
+  const { id } = await fx.start({ defId: 'long-review' });
+  await fx.pauseOf(id, 'failure');
+  fx.wt.uncommitted = fx.wt.uncommitted.replace('old', 'new');
+  await fx.engine.resolve(id, 'check', 'retry');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(reviewsBy(fx), ['claude', 'claude', 'codex', 'codex']);
+  const [first, , again] = fx.agent.calls.filter((c) => roleOf(c) === 'review').map((c) => c.brief);
+  assert.equal(again, first, 'the brief itself does not show the change');
+});
+
+test('review: a rework that changes nothing is still reviewed again', async (t) => {
+  const fx = setup(t, { defs: [linearDef('code-rework', [
+    { id: 'implement', kind: 'implement', ai: 'codex' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'implement' } },
+  ], [['check', 'implement']])] });
+  fx.wt.nothingToCommit = true;
+  fx.agent.script = (_req, role) => (role === 'review' && reviewsBy(fx).length === 1 ? REJECT() : undefined);
+  const { id } = await fx.start({ defId: 'code-rework' });
+  await fx.until(id, (r) => r.status === 'done');
+  assert.equal(reviewsBy(fx).length, 2);
+});
+
+const THREE_REVIEWERS = linearDef('three-reviewers', [
+  { id: 'plan', kind: 'write', ai: 'claude' },
+  { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'gemini' }], [{ ai: 'claude' }]] } },
+]);
+
+// One reviewer answers, one is over its limit and the first call of the last one ends without its end being confirmed.
+async function mixedRound(t: Parameters<typeof setup>[0], first: Partial<AgentResult>, onFail?: { mode: 'skip' } | { mode: 'retry'; times: number }) {
+  const def = structuredClone(THREE_REVIEWERS);
+  if (onFail) def.nodes[1].onFail = onFail;
+  const fx = setup(t, { defs: [def], confirmEnded: async () => 'unknown' });
+  fx.limitValues.gemini = BUSY;
+  let called = false;
+  fx.agent.script = (req, role) => {
+    if (role !== 'review' || req.ai !== 'claude' || called) return undefined;
+    called = true;
+    req.onHandle({ kind: 'process', pid: 7, parentPid: 1, creationTime: 'c' });
+    return { ...first, terminationConfirmed: false };
+  };
+  const { id } = await fx.start({ defId: 'three-reviewers' });
+  await fx.until(id, (r) => r.steps.check.pause !== undefined);
+  return { fx, id };
+}
+
+test('review: a reviewer whose last call may still run stops the step as a failure, not a limit wait', async (t) => {
+  for (const onFail of [undefined, { mode: 'retry', times: 2 }, { mode: 'skip' }] as const) {
+    const { fx, id } = await mixedRound(t, FAIL('끊김'), onFail);
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'failure' && /끊김/.test(pause.error), JSON.stringify(pause));
+    assert.equal(fx.get(id).steps.check.status, 'failed');
+    fx.limitValues.gemini = null;
+    const refused = /이전 AI 호출의 종료를 확인하지 못함\(check 호출 \d\)/;
+    await rejectsWith(fx.engine.resolve(id, 'check', 'retry'), 'conflict', refused);
+    await rejectsWith(fx.engine.resolve(id, 'check', 'skip'), 'conflict', refused);
+    await fx.engine.resolve(id, 'check', 'recheck');
+    await rejectsWith(fx.engine.resolve(id, 'check', 'retry'), 'conflict', refused);
+    await settle();
+    assert.deepEqual(reviewsBy(fx), ['claude', 'codex']);
+    assert.deepEqual(fx.get(id).steps.check.reviewRounds?.[''].results.map((r) => r?.by), ['codex-m high', undefined, undefined]);
+
+    fx.termination.confirmEnded = async () => 'ended';
+    await fx.engine.resolve(id, 'check', 'recheck');
+    await fx.engine.resolve(id, 'check', 'retry');
+    await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(reviewsBy(fx), ['claude', 'claude', 'codex', 'gemini']);
+  }
+});
+
+test('review: an answer whose call may still run also stops a limited round as a failure', async (t) => {
+  const { fx, id } = await mixedRound(t, {});
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.error === '이전 AI 호출의 종료를 확인하지 못함', JSON.stringify(pause));
+  fx.limitValues.gemini = null;
+  fx.termination.confirmEnded = async () => 'ended';
+  await fx.engine.resolve(id, 'check', 'recheck');
+  await fx.engine.resolve(id, 'check', 'retry');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(reviewsBy(fx), ['claude', 'codex', 'gemini']);
+});
+
+const CONDUCTED_APPROVAL = conducted(linearDef('conducted-approval', [
+  { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+  { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan', more: [[{ ai: 'claude' }]] } },
+  { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  { id: 'implement', kind: 'implement', ai: 'codex' },
+], [['check', 'plan'], ['approve', 'plan']]), 'conducted-approval');
+
+test('review: a restart while the conductor rules keeps one review document', async (t) => {
+  const fx = setup(t, { defs: [CONDUCTED_APPROVAL] });
+  fx.agent.script = (req, role) => {
+    if (role === 'conductor') return FakeAgent.untilAborted(req);
+    return role === 'review' ? REJECT('지적') : undefined;
+  };
+  const { id } = await fx.start({ defId: 'conducted-approval' });
+  await fx.waitFor(() => fx.agent.roles().includes('conductor'));
+  await fx.engine.stop();
+  const again = fx.restart();
+  again.agent.script = (_req, role) => (role === 'conductor' ? ruling(['F1', 'keep'], ['F2', 'keep']) : undefined);
+  await again.engine.recover();
+  await again.engine.resolve(id, 'check', 'retry');
+  const run = await again.pauseOf(id, 'approve');
+  assert.deepEqual(again.agent.roles(), ['conductor']);
+  assert.deepEqual(run.artifacts.filter((a) => a.nodeId === 'check').map((a) => [a.id, a.active]), [['check-v1', true]]);
+  const pause = again.pause(id);
+  assert.ok(pause.kind === 'approve');
+  assert.deepEqual(pause.reviews, ['check-v1']);
+});
+
+test('review: another result in the same visit replaces the review document', async (t) => {
+  const def = conducted(linearDef('conducted-code', [
+    { id: 'implement', kind: 'implement', ai: 'codex' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'implement' } },
+  ], [['check', 'implement']]), 'conducted-code');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => {
+    if (role === 'conductor') return req.brief.includes('리뷰 지적 판정') ? FakeAgent.untilAborted(req) : undefined;
+    return role === 'review' ? REJECT('첫 지적') : undefined;
+  };
+  const { id } = await fx.start({ defId: 'conducted-code' });
+  await fx.waitFor(() => fx.get(id).artifacts.some((a) => a.nodeId === 'check'));
+  await fx.engine.stop();
+  // The restarted fake worktree is at another HEAD, so the reviewer is asked again.
+  const again = fx.restart();
+  again.agent.script = (_req, role) => (role === 'conductor' ? ruling(['F1', 'keep']) : role === 'review' ? REJECT('다른 지적') : undefined);
+  await again.engine.recover();
+  await again.engine.resolve(id, 'check', 'retry');
+  const run = await again.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.artifacts.filter((a) => a.nodeId === 'check').map((a) => [a.id, a.active]), [['check-v1', false], ['check-v2', true]]);
+});
+
+test('review: a new round that fails leaves no document of the old one', async (t) => {
+  for (const changed of [true, false]) {
+    const fx = setup(t, { defs: [conducted(linearDef('superseded', [
+      { id: 'implement', kind: 'implement', ai: 'codex' },
+      { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'implement' } },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'implement' } },
+    ], [['check', 'implement'], ['approve', 'implement']]), 'superseded')] });
+    fx.agent.script = (req, role) => {
+      if (role === 'conductor') return req.brief.includes('리뷰 지적 판정') ? FakeAgent.untilAborted(req) : undefined;
+      return role === 'review' ? REJECT('첫 지적') : undefined;
+    };
+    const { id } = await fx.start({ defId: 'superseded' });
+    await fx.waitFor(() => fx.get(id).artifacts.some((a) => a.nodeId === 'check'));
+    await fx.engine.stop();
+    const again = fx.restart();
+    again.wt.head = fx.wt.head;
+    again.wt.dirty = changed;
+    again.agent.script = (_req, role) => (role === 'review' ? FAIL('끊김') : role === 'conductor' ? ruling(['F1', 'keep']) : undefined);
+    await again.engine.recover();
+    await again.engine.resolve(id, 'check', 'retry');
+    if (changed) {
+      await again.pauseOf(id, 'failure');
+      await again.engine.resolve(id, 'check', 'skip');
+    }
+    const run = await again.pauseOf(id, 'approve');
+    const pause = again.pause(id);
+    assert.ok(pause.kind === 'approve');
+    assert.deepEqual(pause.reviews, changed ? undefined : ['check-v1']);
+    assert.deepEqual(run.artifacts.filter((a) => a.nodeId === 'check').map((a) => [a.id, a.active]), [['check-v1', !changed]]);
+  }
+});
+
+const REFUSED = [{ tool: 'run_command', detail: 'permission check failed' }];
+
+test('an unusable answer after a refused tool names the tool, a usable one passes', async (t) => {
+  const def = (id: string) => linearDef(id, [{ id: 'design', kind: 'write', ai: 'claude' }, { id: 'check', kind: 'review', ai: 'codex' }]);
+  const stderr = { tool: null, detail: 'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.' };
+  for (const [at, reply, error] of [
+    ['write', { text: '', denied: REFUSED }, '거부된 도구를 쓰려 함: run_command (AI 답이 비어 있음)'],
+    ['review', { text: null, structured: null, denied: [...REFUSED, ...REFUSED] }, '거부된 도구를 쓰려 함: run_command (리뷰 응답이 {verdict, findings} 형식이 아님)'],
+    ['review', { text: null, structured: null, denied: [stderr] }, '거부된 도구를 쓰려 함: command (리뷰 응답이 {verdict, findings} 형식이 아님)'],
+  ] as const) {
+    const fx = setup(t, { defs: [conducted(def('refused'), 'refused')] });
+    fx.agent.script = (_req, role) => (role === at ? { ...reply, denied: [...reply.denied] } : undefined);
+    const { id } = await fx.start({ defId: 'refused' });
+    const run = await fx.until(id, (r) => Object.values(r.steps).some((s) => s.pause?.kind === 'failure' && s.pause.opinion !== undefined));
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'failure');
+    assert.equal(pause.error, error);
+    assert.equal(run.steps[run.current!].attempts.find((a) => a.role !== 'conductor')!.error, error);
+    const question = fx.agent.calls.find((c) => roleOf(c) === 'conductor')!.brief;
+    assert.ok(question.includes(error), question);
+  }
+
+  const usable = setup(t, { defs: [def('usable')] });
+  usable.agent.script = () => ({ denied: REFUSED });
+  const { id } = await usable.start({ defId: 'usable' });
+  const run = await usable.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.check.attempts.map((a) => [a.outcome, a.error, a.denied]), [['completed', undefined, REFUSED]]);
+});
+
+test('review: a reviewer is told not to reject for what it could not check', async (t) => {
+  const fx = setup(t, { defs: [PLAN_REVIEW] });
+  const { id } = await fx.start({ defId: 'plan-review' });
+  await fx.until(id, (r) => r.status === 'done');
+  const { brief } = fx.agent.calls.find((c) => roleOf(c) === 'review')!;
+  assert.ok(brief.includes('\n도구나 명령이 막혀 확인하지 못했다는 사실만으로 reject하지 않는다. 읽을 수 있는 내용으로 판단하고, 확인하지 못한 것은 minor 지적으로 적는다.'), brief);
+});
+
+test('review: a document review reads the document and no changes', async (t) => {
+  const fx = setup(t, { defs: [linearDef('doc-review', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex' },
+  ])] });
+  fx.wt.refused = new Set(['headOf', 'diffSince', 'commitsSince']);
+  fx.agent.script = (_req, role) => (role === 'write' ? { text: PLAN_TEXT } : undefined);
+  const { id } = await fx.start({ defId: 'doc-review' });
+  await fx.until(id, (r) => r.status === 'done');
+  const call = fx.agent.calls.find((c) => roleOf(c) === 'review')!;
+  assert.ok(call.brief.startsWith(`${BRIEF_HEAD.reviewDoc}\n\n# 작업 지시\n`), call.brief);
+  assert.ok(call.brief.includes(PLAN_TEXT), call.brief);
+  assert.ok(call.brief.endsWith('\n\n다음 단계에 필요한 자료를 찾았으면 detail에 내용과 출처를 적는다.'), call.brief);
+  assert.doesNotMatch(call.brief, /DIFF|# 커밋/);
+  assert.equal(call.writes, false);
+});
+
+test('review: a document review without a document fails', async (t) => {
+  const fx = setup(t, { defs: [linearDef('no-doc', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'first', kind: 'review', ai: 'codex' },
+    { id: 'second', kind: 'review', ai: 'codex' },
+  ])] });
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'review' ? hold.promise : undefined);
+  const { id } = await fx.start({ defId: 'no-doc' });
+  await fx.waitFor(() => fx.agent.roles().includes('review'));
+  fx.store.update(id, (r) => { r.artifacts[0].active = false; });
+  hold.resolve({});
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.error === '검토할 산출물이 없음', JSON.stringify(pause));
+});
+
+test('review: the conductor rules the findings of every reviewer', async (t) => {
+  const byReviewer = (fx: ReturnType<typeof setup>, answer: ReturnType<typeof ruling>) => {
+    fx.agent.script = (req, role) => {
+      if (role === 'conductor') return req.brief.includes('리뷰 지적 판정') ? answer : undefined;
+      if (role !== 'review' || fx.agent.roles().filter((r) => r === 'plan').length > 1) return undefined;
+      return req.ai === 'codex' ? REJECT('첫째') : { structured: { verdict: 'pass', findings: [finding('둘째', 'd')] } };
+    };
+  };
+  const plansOf = (fx: ReturnType<typeof setup>) => fx.agent.calls.filter((c) => roleOf(c) === 'plan').map((c) => c.brief);
+
+  const auto = setup(t, { defs: [CONDUCTED_APPROVAL] });
+  byReviewer(auto, ruling(['F1', 'fix'], ['F2', 'keep']));
+  const a = await auto.start({ defId: 'conducted-approval' });
+  const ruled = await auto.pauseOf(a.id, 'approve');
+  const question = auto.agent.calls.find((c) => roleOf(c) === 'conductor')!.brief;
+  assert.match(question, /- F1 \[important\] 첫째 — codex-m high: .*\n- F2 \[important\] 둘째 — claude-m low: d/);
+  assert.ok(question.includes(`# 단계: check\n검토 대상: ${ruled.artifacts.find((x) => x.id === 'plan-v1')!.file}`), question);
+  assert.equal(plansOf(auto).length, 2);
+  assert.match(plansOf(auto)[1], /- F1 \[important\] 첫째/);
+  assert.doesNotMatch(plansOf(auto)[1], /둘째 —/);
+
+  const asked = setup(t, { defs: [CONDUCTED_APPROVAL] });
+  byReviewer(asked, ruling(['F1', 'keep'], ['F2', 'ask']));
+  const b = await asked.start({ defId: 'conducted-approval' });
+  await asked.pauseOf(b.id, 'conductor_ask');
+  await asked.engine.decide(b.id, { nodeId: 'check', visit: asked.pause(b.id).visit, action: 'rule_findings', rulings: { F1: 'keep', F2: 'fix' } });
+  const run = await asked.pauseOf(b.id, 'approve');
+  assert.equal(run.steps.check.reworkCount, 1);
+  assert.equal(plansOf(asked).length, 2);
+  assert.match(plansOf(asked)[1], /- F2 \[important\] 둘째 — claude-m low: d/);
+});
+
+test('review: past the limit a person can send a plan back once more or go on', async (t) => {
+  const def = structuredClone(PLAN_REVIEW);
+  def.nodes[1].review!.maxRework = 0;
+  const exhausted = async () => {
+    const fx = setup(t, { defs: [def] });
+    fx.agent.script = (_req, role) => (role === 'review' && reviewsBy(fx).length <= 2 ? REJECT('빠진 작업') : undefined);
+    const { id } = await fx.start({ defId: 'plan-review' });
+    await fx.pauseOf(id, 'review_exhausted');
+    return { fx, id, visit: fx.pause(id).visit };
+  };
+  const more = await exhausted();
+  await more.fx.engine.decide(more.id, { nodeId: 'check', visit: more.visit, action: 'extra_rework' });
+  await more.fx.until(more.id, (r) => r.status === 'done');
+  assert.deepEqual(more.fx.agent.roles().filter((r) => r !== 'review'), ['plan', 'plan', 'implement', 'implement']);
+  assert.equal(reviewsBy(more.fx).length, 4);
+
+  const on = await exhausted();
+  await on.fx.engine.decide(on.id, { nodeId: 'check', visit: on.visit, action: 'proceed' });
+  await on.fx.until(on.id, (r) => r.status === 'done');
+  assert.deepEqual(on.fx.agent.roles().filter((r) => r !== 'review'), ['plan', 'implement', 'implement']);
+  assert.equal(reviewsBy(on.fx).length, 2);
+});
+
+test('review: a design review can go back to the chat', async (t) => {
+  const fx = setup(t, { defs: [linearDef('design-review', [
+    { id: 'chat', kind: 'chat', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'chat' } },
+  ], [['check', 'chat']])] });
+  fx.agent.script = (_req, role) => (role === 'review' && reviewsBy(fx).length === 1 ? REJECT('빠진 결정') : undefined);
+  const { id } = await fx.start({ defId: 'design-review' });
+  await fx.confirmChat(id);
+  const back = await fx.until(id, (r) => r.steps.check.reworkCount === 1 && r.steps.chat.pause?.kind === 'chat');
+  assert.equal(back.current, 'chat');
+  assert.equal(back.steps.check.status, 'pending');
+  await fx.confirmChat(id);
+  await fx.until(id, (r) => r.status === 'done');
+});
+
+test('review: the record says who reviewed and how it ended', async (t) => {
+  const fx = setup(t, { defs: [PLAN_REVIEW] });
+  fx.agent.script = (req, role) => (role === 'review' && req.ai === 'codex' && reviewsBy(fx).length <= 2 ? REJECT('빠진 작업', 'd') : undefined);
+  const { id } = await fx.start({ defId: 'plan-review' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [first, second] = run.artifacts.filter((a) => a.nodeId === 'check');
+  assert.deepEqual(first.review, { verdict: 'reject', findings: 1, by: ['codex-m high', 'claude-m low'] });
+  assert.deepEqual(second.review, { verdict: 'pass', findings: 0, by: ['codex-m high', 'claude-m low'] });
+  assert.equal(run.artifacts.some((a) => a.nodeId !== 'check' && a.review !== undefined), false);
+  assert.equal(fx.readDoc(first.file), [
+    '# 리뷰: check', '', '판정: 반려', '- codex-m high: 반려', '- claude-m low: 통과', '', '## 지적', '', '- F1 [important] 빠진 작업 — codex-m high: d',
+  ].join('\n'));
+
+  const single = structuredClone(PLAN_REVIEW);
+  delete single.nodes[1].review!.more;
+  const alone = setup(t, { defs: [single] });
+  alone.agent.script = (_req, role) => (role === 'review' && reviewsBy(alone).length === 1 ? REJECT('빠진 작업', 'd') : undefined);
+  const other = await alone.start({ defId: 'plan-review' });
+  const [doc] = (await alone.until(other.id, (r) => r.status === 'done')).artifacts.filter((a) => a.nodeId === 'check');
+  assert.deepEqual(doc.review, { verdict: 'reject', findings: 1, by: ['codex-m high'] });
+  assert.equal(alone.readDoc(doc.file), ['# 리뷰: check', '', '판정: 반려', '', '## 지적', '', '- [important] 빠진 작업: d'].join('\n'));
+});
+
+const talkAfterWrite = (id: string, chat?: { aiStarts: boolean }) => linearDef(id, [
+  { id: 'design', kind: 'write', ai: 'claude' },
+  { id: 'settle', kind: 'chat', ai: 'claude', ...(chat && { chat }) },
+]);
+const talkOf = (run: { chat: Array<{ nodeId: string; role: string; text: string }> }, nodeId: string) =>
+  run.chat.filter((m) => m.nodeId === nodeId).map((m) => m.role);
+const OPENING = '# 첫 말\n앞 산출물, 검토 결과, 반려 의견을 읽고 먼저 말한다. 사용자가 정해야 할 것을 묻고, 이미 정해진 것은 다시 묻지 않는다.';
+const PREVIOUS = '# 이 단계에서 지난번에 쓴 문서\n';
+
+test('chat: after a design review the AI speaks first, with the design and the findings', async (t) => {
+  const fx = setup(t, { defs: [linearDef('design', [
+    { id: 'chat', kind: 'chat', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex' },
+    { id: 'settle', kind: 'chat', ai: 'claude' },
+  ])] });
+  fx.agent.script = (_req, role) => role === 'review'
+    ? { structured: { verdict: 'reject', findings: [{ severity: 'minor', title: '저장 위치가 없음', detail: 'd', file: null }] } } : undefined;
+  const run = await fx.start({ defId: 'design' });
+  await fx.confirmChat(run.id);
+  const waiting = await fx.until(run.id, (r) => r.steps.settle.pause?.kind === 'chat');
+  assert.deepEqual(talkOf(waiting, 'settle'), ['ai']);
+  const brief = fx.agent.calls.at(-1)!.brief;
+  assert.match(brief, /대화 요약/);
+  assert.match(brief, /저장 위치가 없음/);
+  assert.ok(brief.startsWith(BRIEF_HEAD.chat) && brief.endsWith(OPENING), brief);
+});
+
+test('chat: the first step of an old flow still waits for the user', async (t) => {
+  const old = setup(t);
+  const { id } = await old.start();
+  await old.pauseOf(id, 'chat');
+  assert.equal(old.agent.calls.length, 0);
+
+  const eager = setup(t, { defs: [linearDef('eager', [{ id: 'chat', kind: 'chat', ai: 'claude', chat: { aiStarts: true } }])] });
+  const a = await eager.start({ defId: 'eager' });
+  await eager.pauseOf(a.id, 'chat');
+  assert.equal(eager.agent.calls.length, 1);
+  assert.deepEqual(talkOf(eager.get(a.id), 'chat'), ['ai']);
+
+  const quiet = setup(t, { defs: [talkAfterWrite('quiet', { aiStarts: false })] });
+  const q = await quiet.start({ defId: 'quiet' });
+  await quiet.pauseOf(q.id, 'chat');
+  assert.deepEqual(quiet.agent.roles(), ['write']);
+});
+
+test('chat: a failed first message is tried again and kept once', async (t) => {
+  const failed = setup(t, { defs: [talkAfterWrite('retried')] });
+  let tries = 0;
+  failed.agent.script = (_req, role) => (role === 'chat' && ++tries === 1 ? FAIL('끊김') : undefined);
+  const a = await failed.start({ defId: 'retried' });
+  await failed.pauseOf(a.id, 'failure');
+  await failed.engine.resolve(a.id, 'settle', 'retry');
+  await failed.pauseOf(a.id, 'chat');
+  assert.deepEqual(talkOf(failed.get(a.id), 'settle'), ['ai']);
+  assert.deepEqual(failed.agent.roles(), ['write', 'chat', 'chat']);
+
+  const cut = setup(t, { defs: [talkAfterWrite('cut')] });
+  cut.agent.script = (req, role) => (role === 'chat' ? FakeAgent.untilAborted(req, { terminationConfirmed: true }) : undefined);
+  const b = await cut.start({ defId: 'cut' });
+  await cut.waitFor(() => cut.agent.roles().includes('chat'));
+  await cut.engine.stop();
+  const next = cut.restart();
+  await next.engine.recover();
+  assert.equal(next.get(b.id).steps.settle.pause?.kind, 'recovery');
+  await next.engine.resolve(b.id, 'settle', 'retry');
+  await next.pauseOf(b.id, 'chat');
+  assert.deepEqual(talkOf(next.get(b.id), 'settle'), ['ai']);
+  assert.equal(next.agent.calls.length, 1);
+});
+
+test('chat: a review that sends the design back makes the AI open the talk', async (t) => {
+  const fx = setup(t, { defs: [linearDef('sent-back', [
+    { id: 'chat', kind: 'chat', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'chat' } },
+  ], [['check', 'chat']])] });
+  fx.agent.script = (_req, role) => (role === 'review' && reviewsBy(fx).length === 1 ? REJECT('빠진 결정') : undefined);
+  const { id } = await fx.start({ defId: 'sent-back' });
+  await fx.confirmChat(id);
+  const back = await fx.until(id, (r) => r.steps.check.reworkCount === 1 && r.steps.chat.pause?.kind === 'chat');
+  assert.deepEqual(talkOf(back, 'chat'), ['ai']);
+  assert.match(fx.agent.calls.at(-1)!.brief, /빠진 결정/);
+
+  const person = setup(t, { defs: [linearDef('rejected', [
+    { id: 'chat', kind: 'chat', ai: 'claude' },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'chat' } },
+  ], [['approve', 'chat']])] });
+  const b = await person.start({ defId: 'rejected' });
+  await person.confirmChat(b.id);
+  await person.pauseOf(b.id, 'approve');
+  await person.engine.decide(b.id, { nodeId: 'approve', visit: person.pause(b.id).visit, action: 'reject', comment: '다시' });
+  await person.pauseOf(b.id, 'chat');
+  assert.deepEqual(person.agent.roles(), ['summary']);
+});
+
+test('chat: another model opens a sent-back talk and closes it with the last talk and document', async (t) => {
+  const fx = setup(t, { defs: [linearDef('other-model', [
+    { id: 'chat', kind: 'chat', roles: [{ ai: 'claude' }, { ai: 'codex' }] },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'chat' } },
+  ], [['check', 'chat']])] });
+  fx.agent.script = (_req, role) => {
+    if (role !== 'review' || reviewsBy(fx).length > 1) return undefined;
+    fx.limitValues.claude = BUSY;
+    return REJECT('빠진 결정');
+  };
+  const { id } = await fx.start({ defId: 'other-model' });
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'chat', '파랗게 하자');
+  await fx.until(id, (r) => r.chat.length === 2 && r.steps.chat.status === 'awaiting');
+  await fx.confirmChat(id);
+  await fx.until(id, (r) => r.steps.check.reworkCount === 1 && r.steps.chat.pause?.kind === 'chat');
+  const opening = fx.agent.calls.at(-1)!;
+  assert.equal(opening.ai, 'codex');
+  assert.ok(opening.brief.includes('# 지금까지의 대화\n## 사용자\n파랗게 하자'), opening.brief);
+  assert.ok(opening.brief.includes(`${PREVIOUS}# 설계\n대화 요약`), opening.brief);
+  assert.ok(opening.brief.endsWith(OPENING), opening.brief);
+
+  fx.limitValues.claude = null;
+  await fx.confirmChat(id);
+  await fx.until(id, (r) => r.status === 'done');
+  const summary = fx.agent.calls.filter((c) => roleOf(c) === 'summary').at(-1)!;
+  assert.equal(summary.ai, 'claude');
+  assert.ok(summary.brief.includes(`${PREVIOUS}# 설계\n대화 요약`), summary.brief);
+});
+
+test('chat: an old unanswered message is not answered on a later visit', async (t) => {
+  const fx = setup(t, { defs: [linearDef('unanswered', [
+    { id: 'design', kind: 'write', ai: 'claude' },
+    { id: 'settle', kind: 'chat', ai: 'claude', chat: { aiStarts: false } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'settle' } },
+  ], [['approve', 'settle']])] });
+  fx.agent.script = (_req, role) => (role === 'chat' ? FAIL('끊김') : undefined);
+  const { id } = await fx.start({ defId: 'unanswered' });
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'settle', '답 못 받은 말');
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.resolve(id, 'settle', 'skip');
+  await fx.pauseOf(id, 'approve');
+  await fx.engine.decide(id, { nodeId: 'approve', visit: fx.pause(id).visit, action: 'reject', comment: '다시' });
+  await fx.pauseOf(id, 'chat');
+  const before = fx.agent.calls.length;
+  await fx.engine.chatConfirm(id, 'settle');
+  await fx.pauseOf(id, 'approve');
+  assert.deepEqual(fx.agent.calls.slice(before).map(roleOf), ['summary']);
+});
+
+test('chat: the input is not sent twice in one conversation', async (t) => {
+  const fx = setup(t, { defs: [talkAfterWrite('once')] });
+  const { id } = await fx.start({ defId: 'once' });
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'settle', '파랗게 하자');
+  await fx.until(id, (r) => r.chat.length === 3);
+  assert.equal(fx.agent.calls.at(-1)!.brief, '파랗게 하자');
+});
+
+test('chat: a reopened talk confirmed without a word still gets what came back', async (t) => {
+  const lastSummary = (fx: ReturnType<typeof setup>) => fx.agent.calls.filter((c) => roleOf(c) === 'summary').at(-1)!;
+
+  const reviewed = setup(t, { defs: [linearDef('reviewed-talk', [
+    { id: 'chat', kind: 'chat', ai: 'claude', chat: { aiStarts: false } },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'chat' } },
+  ], [['check', 'chat']])] });
+  reviewed.agent.script = (_req, role) => (role === 'review' && reviewsBy(reviewed).length === 1 ? REJECT('빠진 결정') : undefined);
+  const a = await reviewed.start({ defId: 'reviewed-talk' });
+  await reviewed.confirmChat(a.id);
+  await reviewed.until(a.id, (r) => r.steps.check.reworkCount === 1 && r.steps.chat.pause?.kind === 'chat');
+  await reviewed.confirmChat(a.id);
+  await reviewed.until(a.id, (r) => r.status === 'done');
+  assert.ok(lastSummary(reviewed).threadRef, 'the conversation goes on');
+  assert.match(lastSummary(reviewed).brief, /빠진 결정/);
+
+  const talked = async (say: boolean) => {
+    const fx = setup(t, { defs: [linearDef('second-talk', [
+      { id: 'design', kind: 'write', ai: 'claude' },
+      { id: 'settle', kind: 'chat', ai: 'claude', chat: { aiStarts: false } },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'design' } },
+    ], [['approve', 'design']])] });
+    fx.agent.script = (_req, role) => (role === 'write' ? { text: `설계 ${fx.agent.roles().filter((r) => r === 'write').length}판` } : undefined);
+    const { id } = await fx.start({ defId: 'second-talk' });
+    const reject = async (reworkTo: string, comment: string) => {
+      await fx.pauseOf(id, 'approve');
+      const pause = fx.pause(id);
+      assert.ok(pause.kind === 'approve');
+      await fx.engine.decide(id, { nodeId: 'approve', visit: pause.visit, artifactVersion: pause.artifactVersion, action: 'reject', comment, reworkTo });
+      await fx.pauseOf(id, 'chat');
+    };
+    await fx.pauseOf(id, 'chat');
+    await fx.engine.chatConfirm(id, 'settle');
+    await reject('design', '설계를 다시');
+    if (say) {
+      await fx.engine.chatSend(id, 'settle', '파랗게 하자');
+      await fx.until(id, (r) => r.chat.length === 2 && r.steps.settle.status === 'awaiting');
+    }
+    await fx.engine.chatConfirm(id, 'settle');
+    await fx.pauseOf(id, 'approve');
+    const redone = lastSummary(fx);
+    if (!say) {
+      await reject('settle', '색을 정하라');
+      await fx.engine.chatConfirm(id, 'settle');
+      await fx.pauseOf(id, 'approve');
+    }
+    return { redone, last: lastSummary(fx) };
+  };
+  const quiet = await talked(false);
+  assert.ok(quiet.redone.threadRef && quiet.last.threadRef);
+  assert.match(quiet.redone.brief, /설계 2판/);
+  assert.match(quiet.last.brief, /색을 정하라/);
+  const spoken = await talked(true);
+  assert.equal(spoken.redone.brief, BRIEF_HEAD.summary);
+});
+
+test('write: a last version that cannot be read is left out', async (t) => {
+  const fx = setup(t, { defs: [linearDef('lost-document', [
+    { id: 'plan', kind: 'write', roles: [{ ai: 'claude' }, { ai: 'codex' }] },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan' } },
+  ], [['check', 'plan']])] });
+  let id = '';
+  fx.agent.script = (_req, role) => {
+    if (role !== 'review' || reviewsBy(fx).length > 1) return undefined;
+    fx.limitValues.claude = BUSY;
+    fs.rmSync(fx.get(id).artifacts.find((a) => a.nodeId === 'plan')!.file);
+    return REJECT('빠진 작업');
+  };
+  ({ id } = await fx.start({ defId: 'lost-document' }));
+  await fx.until(id, (r) => r.status === 'done');
+  const again = fx.agent.calls.filter((c) => roleOf(c) === 'write')[1];
+  assert.equal(again.ai, 'codex');
+  assert.doesNotMatch(again.brief, /지난번에 쓴 문서/);
+  assert.match(again.brief, /빠진 작업/);
+});
+
+test('write: another model gets the last version to fix', async (t) => {
+  const rewritten = async (busy: boolean) => {
+    const fx = setup(t, { defs: [linearDef('rewritten', [
+      { id: 'plan', kind: 'write', roles: [{ ai: 'claude' }, { ai: 'codex' }], write: { plan: true } },
+      { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan' } },
+      { id: 'implement', kind: 'implement', ai: 'codex' },
+    ], [['check', 'plan']])] });
+    fx.agent.script = (_req, role) => {
+      if (role !== 'review' || reviewsBy(fx).length > 1) return undefined;
+      if (busy) fx.limitValues.claude = BUSY;
+      return REJECT('빠진 작업');
+    };
+    const { id } = await fx.start({ defId: 'rewritten' });
+    await fx.until(id, (r) => r.status === 'done');
+    return fx.agent.calls.filter((c) => roleOf(c) === 'plan')[1];
+  };
+  const other = await rewritten(true);
+  assert.equal(other.ai, 'codex');
+  assert.ok(other.brief.includes(`${PREVIOUS}${PLAN_TEXT}`), other.brief);
+  assert.match(other.brief, /빠진 작업/);
+  assert.ok(other.brief.endsWith(PLAN_TASK_FORMAT), other.brief);
+
+  const same = await rewritten(false);
+  assert.equal(same.ai, 'claude');
+  assert.equal(same.brief.includes(PREVIOUS), false, same.brief);
+  assert.match(same.brief, /빠진 작업/);
+});
+
+test('chat: a reopened talk that moves to another model gets the document it is redoing', async (t) => {
+  const reopened = async (busy: boolean) => {
+    const fx = setup(t, { defs: [linearDef('reopened', [
+      { id: 'chat', kind: 'chat', roles: [{ ai: 'claude' }, { ai: 'codex' }], chat: { aiStarts: false } },
+      { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'chat' } },
+    ], [['check', 'chat']])] });
+    fx.agent.script = (_req, role) => {
+      if (role !== 'review' || reviewsBy(fx).length > 1) return undefined;
+      if (busy) fx.limitValues.claude = BUSY;
+      return REJECT('빠진 결정');
+    };
+    const { id } = await fx.start({ defId: 'reopened' });
+    await fx.confirmChat(id);
+    await fx.until(id, (r) => r.steps.check.reworkCount === 1 && r.steps.chat.pause?.kind === 'chat');
+    await fx.engine.chatSend(id, 'chat', '파랗게 하자');
+    await fx.until(id, (r) => r.chat.length === 2 && r.steps.chat.status === 'awaiting');
+    return fx.agent.calls.at(-1)!;
+  };
+  const other = await reopened(true);
+  assert.equal(other.ai, 'codex');
+  assert.ok(other.brief.includes(`${PREVIOUS}# 설계\n대화 요약`), other.brief);
+  assert.ok(other.brief.endsWith('# 사용자 메시지\n파랗게 하자'), other.brief);
+
+  const same = await reopened(false);
+  assert.equal(same.ai, 'claude');
+  assert.equal(same.brief.includes(PREVIOUS), false, same.brief);
 });

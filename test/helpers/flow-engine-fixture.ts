@@ -119,6 +119,7 @@ export class FakeWorktree {
   head = 'base0';
   commits: Array<{ hash: string; subject: string }> = [];
   dirty = false;
+  uncommitted = '';
   snapshot: () => string = () => 'snap';
   createGate: Promise<void> | null = null;
   createError: Error | null = null;
@@ -131,6 +132,7 @@ export class FakeWorktree {
   taskCommits = new Map<string, Array<{ hash: string; subject: string }>>();
   conflicts = new Map<string, string[]>();
   emptyTasks = new Set<string>();
+  refused = new Set<'headOf' | 'diffSince' | 'commitsSince'>();
   leftoverMerge = false;
   conflictLeavesMerge = false;
   headErrors = new Set<string>();
@@ -165,6 +167,10 @@ export class FakeWorktree {
     return { worktree: path.join(this.root, `wt-${runId}-${taskId}`), branch: `flow/${runId}-${taskId}` };
   }
 
+  private refuse(name: 'headOf' | 'diffSince' | 'commitsSince'): void {
+    if (this.refused.has(name)) throw new Error(`${name} must not be read here`);
+  }
+
   private headAt(worktree: string): string {
     return this.taskHeads.get(worktree) ?? this.head;
   }
@@ -189,8 +195,9 @@ export class FakeWorktree {
         this.created.push(runId);
         return { worktree, branch: `flow/${runId}`, baseCommit: 'base0' };
       },
-      snapshotRepo: async () => this.snapshot(),
+      snapshotRepo: async (at) => (path.basename(at).startsWith('wt-') ? `${this.headAt(at)}:${this.dirty}:${this.uncommitted}` : this.snapshot()),
       headOf: async (wt) => {
+        this.refuse('headOf');
         if (this.headGate && !this.taskHeads.has(wt)) {
           this.headWaiting = true;
           await this.headGate;
@@ -219,11 +226,13 @@ export class FakeWorktree {
       },
       diffRange: (...args) => this.diffRange(...args),
       diffSummary: async () => ({ stat: "git stat", files: "file-one.txt\nfile-two.txt" }),
-      diffSince: async (wt, base) => {
+      diffSince: async (wt, base, maxChars) => {
+        this.refuse('diffSince');
         const head = this.headAt(wt);
-        return `${base === head ? '' : `DIFF ${base}..${head}`}${this.dirty ? '\nUNCOMMITTED' : ''}`;
+        return `${base === head ? '' : `DIFF ${base}..${head}`}${this.dirty ? '\nUNCOMMITTED' : ''}${this.uncommitted}`.slice(0, maxChars);
       },
       commitsSince: async (wt, base) => {
+        this.refuse('commitsSince');
         const own = this.taskCommits.get(wt);
         if (!own) return this.commits.map((c) => ({ ...c }));
         return own.slice(own.findIndex((c) => c.hash === base) + 1).map((c) => ({ ...c }));

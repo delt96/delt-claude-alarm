@@ -1,12 +1,12 @@
 import { isRecord } from '../shared/usage-limits.js';
-import { jsonFromText, type AgentResult } from './agents.js';
+import { jsonFromText, refusedError, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
-import { mainPath } from './definition.js';
+import { mainPath, reviewTargetOf } from './definition.js';
 import { loopStep, roundSummaryLine } from './loop.js';
 import { runParallel } from './parallel.js';
 import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
-import { fixAssignee, nodeRoles, roleLabel, taskReviewOf } from './roles.js';
+import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
@@ -86,7 +86,10 @@ export interface StepContext {
   liveSideIds(): ReadonlySet<string>;
   settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[] }): boolean;
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
-  writeArtifact(attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[] }): ArtifactRecord | null;
+  // A review document also takes the place of the step's live one.
+  writeArtifact(
+    attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[]; review?: ArtifactRecord['review'] },
+  ): ArtifactRecord | null;
   readArtifact(record: ArtifactRecord): string;
   // A file of this run kept beside the run files, outside the worktree; its folder is made by the first write.
   runFile(name: string): string;
@@ -112,6 +115,7 @@ export const BRIEF_HEAD = {
   implement: '구현 단계다. 지금 폴더(이 실행의 worktree)에서 아래 작업 하나를 구현한다. 커밋은 하지 않는다(허브가 작업마다 커밋한다).',
   fix: '수정 단계다. 지금 폴더(이 실행의 worktree)에서 아래 지적을 고친다. 커밋은 하지 않는다(허브가 커밋한다).',
   review: '리뷰 단계다. 아래 변경을 검토한다. 파일을 만들거나 고치지 않는다.',
+  reviewDoc: '검토 단계다. 아래 문서를 검토한다. 필요하면 저장소를 읽어 빠진 것, 틀린 것, 서로 맞지 않는 것을 찾는다. 파일을 만들거나 고치지 않는다.',
   conductor: '지휘 단계다. 이 흐름 실행의 판단을 맡는다. 파일을 만들거나 고치지 않는다. 묻는 것에 정해진 형식으로만 답한다.',
   helper: '도움 요청이다. 다른 AI가 작업 중에 의견을 묻는다. 파일을 만들거나 고치지 않고 답만 한다.',
   loop: '반복 구현 단계다. 지금 폴더(이 실행의 worktree)에서 아래 성공 목표를 향해 한 바퀴 작업한다. 커밋은 하지 않는다(허브가 바퀴마다 커밋한다).',
@@ -148,6 +152,7 @@ const REVIEW_FORMAT = [
   '# 답 형식',
   'JSON 객체 하나로만 답한다: {"verdict":"pass"|"reject","findings":[{"severity":"critical"|"important"|"minor","title":"...","detail":"...","file":"경로 또는 null"}]}',
   '고쳐야 할 것이 있으면 verdict를 reject로 하고 findings에 적는다.',
+  '도구나 명령이 막혀 확인하지 못했다는 사실만으로 reject하지 않는다. 읽을 수 있는 내용으로 판단하고, 확인하지 못한 것은 minor 지적으로 적는다.',
 ].join('\n');
 export const REVIEW_DIFF_LIMIT = 32_768;
 
@@ -238,8 +243,17 @@ export function activeBefore(run: FlowRun, nodeId: string): ArtifactRecord[] {
     .sort((a, b) => positionIn(order, a) - positionIn(order, b) || a.version - b.version);
 }
 
-export function latestActiveBefore(run: FlowRun, nodeId: string): ArtifactRecord | null {
-  return activeBefore(run, nodeId).at(-1) ?? null;
+const isReviewResult = (run: FlowRun, a: ArtifactRecord) =>
+  a.kind !== 'prior' && run.definition.nodes.some(({ id, kind }) => id === a.nodeId && kind === 'review');
+
+export function workBefore(run: FlowRun, nodeId: string): ArtifactRecord | null {
+  return activeBefore(run, nodeId).filter((a) => !isReviewResult(run, a)).at(-1) ?? null;
+}
+
+export function reviewsSince(run: FlowRun, nodeId: string): ArtifactRecord[] {
+  const earlier = activeBefore(run, nodeId);
+  const work = workBefore(run, nodeId);
+  return earlier.slice(work ? earlier.indexOf(work) + 1 : 0);
 }
 
 export function reworkNotes(run: FlowRun, nodeId: string) {
@@ -263,9 +277,10 @@ function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean): string {
   const earlier = activeBefore(run, ctx.node.id);
   if (allBodies) {
     for (const a of earlier) parts.push(`# 앞 단계 산출물: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
-  } else if (earlier.length > 0) {
-    const latest = earlier[earlier.length - 1];
-    parts.push(`# 직전 산출물: ${labelOf(latest)} v${latest.version}\n${ctx.readArtifact(latest)}`);
+  } else {
+    const work = workBefore(run, ctx.node.id);
+    if (work) parts.push(`# 직전 산출물: ${labelOf(work)} v${work.version}\n${ctx.readArtifact(work)}`);
+    for (const a of reviewsSince(run, ctx.node.id)) parts.push(`# 검토 결과: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
   }
   if (earlier.length > 0) parts.push(`# 앞선 산출물\n${earlier.map((a) => `- ${labelOf(a)} v${a.version}: ${a.file}`).join('\n')}`);
   const notes = reworkNotes(run, ctx.node.id);
@@ -327,25 +342,57 @@ function save(ctx: StepContext, attemptId: string | null, artifact: Parameters<S
 
 function answerText(ctx: StepContext, c: Extract<CallResult, { type: 'ok' }>): string | StepOutcome {
   const text = c.result.text;
-  return text && !isBlank(text) ? text : failAttempt(ctx, c.attemptId, 'AI 답이 비어 있음');
+  return text && !isBlank(text) ? text : failAttempt(ctx, c.attemptId, refusedError(c.result.denied, 'AI 답이 비어 있음'));
+}
+
+export function aiStarts(run: FlowRun, node: StepNode): boolean {
+  return node.chat?.aiStarts
+    ?? (activeBefore(run, node.id).length > 0 || reworkNotes(run, node.id).some((d) => d.action !== 'reject'));
+}
+
+const CHAT_OPENING = '# 첫 말\n앞 산출물, 검토 결과, 반려 의견을 읽고 먼저 말한다. 사용자가 정해야 할 것을 묻고, 이미 정해진 것은 다시 묻지 않는다.';
+
+// What the step itself wrote before being sent back; only a conversation that did not write it needs it.
+function previousDocument(ctx: StepContext, run: FlowRun): string {
+  const own = run.artifacts.filter((a) => a.kind !== 'prior' && a.nodeId === ctx.node.id).at(-1);
+  if (!own) return '';
+  try {
+    return `# 이 단계에서 지난번에 쓴 문서\n${ctx.readArtifact(own)}`;
+  } catch {
+    // Someone may have moved the old document; every retry would fail on it.
+    return '';
+  }
 }
 
 async function chatStep(ctx: StepContext): Promise<StepOutcome> {
-  if (ctx.fresh) return { type: 'pause', pause: { kind: 'chat' } };
   const run = ctx.run();
   const node = ctx.node;
   const step = run.steps[node.id];
   const mine = run.chat.filter((m) => m.nodeId === node.id);
-  const last = mine[mine.length - 1];
-  if (last?.role === 'user') {
-    const turnsThisPass = mine.filter((m) => m.role === 'user' && m.at >= (step.startedAt ?? 0)).length;
+  // Messages of an earlier visit are history: they are neither answered nor taken as this visit's opening.
+  const visit = mine.filter((m) => m.at >= (step.startedAt ?? 0));
+  const last = visit.at(-1);
+  const confirmed = run.decisions.some((d) => d.active && d.nodeId === node.id && d.action === 'confirm');
+  const opening = visit.length === 0 && !confirmed && aiStarts(run, node);
+  if (opening || last?.role === 'user') {
+    const turns = visit.filter((m) => m.role === 'user').length;
     const brief = ({ resumed }: BriefPick) => {
-      const withContext = !resumed || turnsThisPass <= 1;
+      if (opening) {
+        return join([
+          BRIEF_HEAD.chat,
+          inputText(ctx, run, false),
+          !resumed && mine.length > 0 ? transcript(mine) : '',
+          resumed ? '' : previousDocument(ctx, run),
+          CHAT_OPENING,
+        ]);
+      }
+      const withContext = !resumed || (turns <= 1 && visit[0].role !== 'ai');
       return join([
         withContext ? BRIEF_HEAD.chat : '',
         withContext ? inputText(ctx, run, false) : '',
         !resumed && mine.length > 1 ? transcript(mine.slice(0, -1)) : '',
-        withContext ? `# 사용자 메시지\n${last.text}` : last.text,
+        resumed ? '' : previousDocument(ctx, run),
+        withContext ? `# 사용자 메시지\n${last!.text}` : last!.text,
       ]);
     };
     const c = await ctx.callAgent({ roles: nodeRoles(node), limitKind: 'chat', brief, writes: false, threadRef: sameThread(step), keepThread: true });
@@ -358,10 +405,15 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
     }, c.attemptId);
     return recorded ? { type: 'pause', pause: { kind: 'chat' } } : STALE;
   }
-  if (!run.decisions.some((d) => d.active && d.nodeId === node.id && d.action === 'confirm')) return { type: 'pause', pause: { kind: 'chat' } };
+  if (!confirmed) return { type: 'pause', pause: { kind: 'chat' } };
 
-  const brief = ({ resumed }: BriefPick) =>
-    join([BRIEF_HEAD.summary, resumed ? '' : inputText(ctx, run, false), !resumed && mine.length > 0 ? transcript(mine) : '']);
+  const brief = ({ resumed }: BriefPick) => join([
+    BRIEF_HEAD.summary,
+    // Nothing said in this visit means the conversation has not been given what came back with it.
+    resumed && visit.length > 0 ? '' : inputText(ctx, run, false),
+    !resumed && mine.length > 0 ? transcript(mine) : '',
+    resumed ? '' : previousDocument(ctx, run),
+  ]);
   const c = await ctx.callAgent({ roles: nodeRoles(node), limitKind: 'chat', brief, writes: false, threadRef: sameThread(step), keepThread: true });
   const bad = notCompleted(c);
   if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -384,7 +436,8 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
     }))];
     format = ['# 계획 형식', ...(words.length ? [markFormatLine(words)] : []), PLAN_TASK_FORMAT].join('\n');
   }
-  const brief = join([BRIEF_HEAD.write, inputText(ctx, run, false), format]);
+  const brief = ({ resumed }: BriefPick) =>
+    join([BRIEF_HEAD.write, inputText(ctx, run, false), resumed ? '' : previousDocument(ctx, run), format]);
   const c = await ctx.callAgent({
     roles: nodeRoles(node), limitKind: 'write', brief, writes: false,
     threadRef: sameThread(run.steps[node.id]), keepThread: true,
@@ -396,18 +449,26 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
   let tasks: PlanTask[] | undefined;
   if (plan) {
     const parsed = parsePlanTasks(text);
-    if (!parsed.ok) return failAttempt(ctx, c.attemptId, `계획 형식 오류: ${parsed.errors.map((e) => `${e.line}행: ${e.message}`).join('; ')}`);
+    if (!parsed.ok) {
+      const error = `계획 형식 오류: ${parsed.errors.map((e) => `${e.line}행: ${e.message}`).join('; ')}`;
+      return failAttempt(ctx, c.attemptId, refusedError(c.result.denied, error));
+    }
     tasks = parsed.tasks;
   }
   return save(ctx, c.attemptId, { kind: plan ? 'plan' : 'doc', text, ...(tasks && { tasks }) }) ?? DONE;
 }
 
 async function approveStep(ctx: StepContext): Promise<StepOutcome> {
-  const artifact = latestActiveBefore(ctx.run(), ctx.node.id);
+  const run = ctx.run();
+  const artifact = workBefore(run, ctx.node.id);
   if (!artifact) return fail('승인할 산출물이 없음');
+  const reviews = reviewsSince(run, ctx.node.id).map((a) => a.id);
   return {
     type: 'pause',
-    pause: { kind: 'approve', artifactId: artifact.id, artifactVersion: artifact.version, ...(artifact.tasks && { tasks: artifact.tasks }) },
+    pause: {
+      kind: 'approve', artifactId: artifact.id, artifactVersion: artifact.version,
+      ...(artifact.tasks && { tasks: artifact.tasks }), ...(reviews.length > 0 && { reviews }),
+    },
   };
 }
 
@@ -543,36 +604,47 @@ const STOP_ORDER: Array<StepOutcome['type']> = ['stale', 'pause', 'fail'];
 // Results already in the round for this HEAD, scope and reviewer lists are kept, so a retry or a limit recheck calls only the
 // reviewers without one; a recheck's results never stand in for a full review's.
 async function reviewRound(
-  ctx: StepContext, task: PlanTask, reviewers: RoleList[], scope: NonNullable<ReviewRound['scope']>, head: string, brief: string, place: Place,
+  ctx: StepContext, key: string, reviewers: RoleList[], scope: NonNullable<ReviewRound['scope']>, head: string, brief: string, place: Place, taskId?: string,
 ): Promise<{ results: ReviewResult[] } | { outcome: StepOutcome }> {
   const nodeId = ctx.node.id;
-  const saved = ctx.run().steps[nodeId].reviewRounds?.[task.id];
+  const saved = ctx.run().steps[nodeId].reviewRounds?.[key];
   const same = saved !== undefined && saved.head === head && saved.scope === scope && JSON.stringify(saved.reviewers) === JSON.stringify(reviewers);
   if (!same) {
     const round: ReviewRound = { head, scope, reviewers, results: reviewers.map(() => null) };
-    if (!ctx.progress((s) => { (s.reviewRounds ??= {})[task.id] = round; })) return { outcome: STALE };
+    if (!ctx.progress((s, r) => {
+      (s.reviewRounds ??= {})[key] = round;
+      // The step's document tells of the round this one replaces; if this one fails and the step is skipped, it must not be shown.
+      if (key === '') for (const a of r.artifacts) if (a.kind !== 'prior' && a.nodeId === nodeId) a.active = false;
+    })) return { outcome: STALE };
   }
-  const missing = ctx.run().steps[nodeId].reviewRounds![task.id].results.flatMap((r, i) => (r === null ? [i] : []));
+  const missing = ctx.run().steps[nodeId].reviewRounds![key].results.flatMap((r, i) => (r === null ? [i] : []));
+  const unended = new Set<number>();
   const outcomes = await Promise.all(missing.map(async (i): Promise<StepOutcome | null> => {
     const c = await ctx.callAgent({
       roles: reviewers[i], limitKind: 'review', brief, writes: false,
-      taskId: task.id, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), slot: `r${i}`, reviewer: i,
+      ...(taskId !== undefined && { taskId }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), slot: `r${i}`, reviewer: i,
       outputSchema: REVIEW_SCHEMA, keepThread: false, role: 'review',
     });
     const bad = notCompleted(c);
+    if (c.type === 'ok' && !c.result.terminationConfirmed) unended.add(i);
     if (bad || c.type !== 'ok') return bad ?? STALE;
     const verdict = readVerdict(c.result);
-    if (!verdict) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
+    if (!verdict) return failAttempt(ctx, c.attemptId, refusedError(c.result.denied, REVIEW_SHAPE_ERROR));
     const result: ReviewResult = { ...verdict, by: roleLabel(c.used) };
     return ctx.progress((s) => {
-      const round = s.reviewRounds?.[task.id];
+      const round = s.reviewRounds?.[key];
       if (round?.head === head) round.results[i] = result;
     }, c.attemptId) ? null : STALE;
   }));
   const stopped = outcomes.filter((o): o is StepOutcome => o !== null);
   const first = STOP_ORDER.map((type) => stopped.find((o) => o.type === type)).find((o) => o !== undefined) ?? stopped[0];
+  // A review step must not wait on a limit then: its recheck starts calls without the check for an unconfirmed end that a retry makes.
+  if (first && first.type !== 'stale' && key === '' && unended.size > 0) {
+    const own = outcomes.find((o, at) => unended.has(missing[at]) && o?.type === 'fail');
+    return { outcome: own ?? fail('이전 AI 호출의 종료를 확인하지 못함') };
+  }
   if (first) return { outcome: first };
-  const results = ctx.run().steps[nodeId].reviewRounds?.[task.id]?.results;
+  const results = ctx.run().steps[nodeId].reviewRounds?.[key]?.results;
   if (!results || results.some((r) => r === null)) return { outcome: STALE };
   return { results: results as ReviewResult[] };
 }
@@ -616,7 +688,7 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
     } catch (err) {
       return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
     }
-    const round = await reviewRound(ctx, task, reviewers, scoped ? 'recheck' : 'full', head, brief, place);
+    const round = await reviewRound(ctx, task.id, reviewers, scoped ? 'recheck' : 'full', head, brief, place, task.id);
     if ('outcome' in round) return round.outcome;
     const verdict = mergeVerdicts(round.results);
     let fix = verdict.verdict === 'pass' ? null : verdict.findings;
@@ -679,7 +751,7 @@ function helperAnswer(c: Exclude<CallResult, { type: 'stale' }>): string {
   let reason: string;
   if (c.type === 'pause') reason = c.pause.kind === 'limit_wait' ? c.pause.reason : c.pause.kind === 'failure' ? c.pause.error : c.pause.kind;
   else if (c.result.status === 'completed' && c.result.text && !isBlank(c.result.text)) return c.result.text;
-  else reason = c.result.error ?? (c.result.status === 'completed' ? 'AI 답이 비어 있음' : CALL_FAILURE[c.result.status]);
+  else reason = c.result.error ?? (c.result.status === 'completed' ? refusedError(c.result.denied, 'AI 답이 비어 있음') : CALL_FAILURE[c.result.status]);
   return `(도움 호출 실패: ${reason})`;
 }
 
@@ -756,10 +828,9 @@ async function leftoverNote(ctx: StepContext, run: FlowRun): Promise<string> {
 
 // Without a plan the whole input is one task; its body needs the artifact text, which only a reader can give.
 export function planTasksOf(run: FlowRun, nodeId: string, read: (record: ArtifactRecord) => string = () => ''): PlanTask[] {
-  const earlier = activeBefore(run, nodeId);
-  const plan = [...earlier].reverse().find((a) => a.kind === 'plan');
-  const latest = earlier[earlier.length - 1];
-  return plan?.tasks ?? wholeAsOneTask(latest ? read(latest) : run.instruction);
+  const plan = activeBefore(run, nodeId).reverse().find((a) => a.kind === 'plan');
+  const work = workBefore(run, nodeId);
+  return plan?.tasks ?? wholeAsOneTask(work ? read(work) : run.instruction);
 }
 
 function fixMessage(run: FlowRun, nodeId: string, notes: ReturnType<typeof reworkNotes>): string {
@@ -865,44 +936,84 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   return after === before ? DONE : { type: 'pause', pause: { kind: 'repo_changed', before, after } };
 }
 
-function reviewDoc(node: StepNode, verdict: { verdict: 'pass' | 'reject'; findings: ReviewFinding[] }): string {
-  return [`# 리뷰: ${node.label}`, '', `판정: ${verdict.verdict === 'pass' ? '통과' : '반려'}`, '', '## 지적', '', findingsText(verdict.findings)].join('\n');
+const VERDICT_NAME = { pass: '통과', reject: '반려' };
+
+function reviewDoc(node: StepNode, verdict: { verdict: 'pass' | 'reject'; findings: ReviewFinding[] }, results: ReviewResult[]): string {
+  const each = results.length > 1 ? results.map((r) => `- ${r.by}: ${VERDICT_NAME[r.verdict]}`) : [];
+  return [`# 리뷰: ${node.label}`, '', `판정: ${VERDICT_NAME[verdict.verdict]}`, ...each, '', '## 지적', '', findingsText(verdict.findings)].join('\n');
 }
 
-async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
-  const node = ctx.node;
+// head identifies what is reviewed: answers are kept across a retry only while it stays the same.
+type ReviewInput = { head: string; brief: string; where: string };
+
+function documentInput(ctx: StepContext): ReviewInput | StepOutcome {
+  const run = ctx.run();
+  const work = workBefore(run, ctx.node.id);
+  if (!work) return fail('검토할 산출물이 없음');
+  return {
+    head: `artifact:${work.id}`,
+    brief: join([BRIEF_HEAD.reviewDoc, inputText(ctx, run, false), REVIEW_FORMAT, '다음 단계에 필요한 자료를 찾았으면 detail에 내용과 출처를 적는다.']),
+    where: `# 단계: ${ctx.node.label}\n검토 대상: ${work.file}`,
+  };
+}
+
+async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome> {
+  let head: string;
   let diff: string;
   let commits: Array<{ hash: string; subject: string }>;
   try {
+    // Covers uncommitted and untracked changes whole, which HEAD does not show and the brief may cut.
+    head = await ctx.wt.snapshotRepo(ctx.worktree);
     diff = await reviewDiff(ctx, await ctx.wt.diffSince(ctx.worktree, ctx.baseCommit, REVIEW_DIFF_LIMIT + 1), ctx.baseCommit);
     commits = await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit);
   } catch (err) {
     return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);
   }
-  const run = ctx.run();
-  const brief = join([
-    BRIEF_HEAD.review,
-    `# 최종 리뷰\n기준 커밋 ${short(ctx.baseCommit)}부터 이 실행의 전체 변경을 본다.`,
-    inputText(ctx, run, false),
-    `# 커밋\n${commits.map((c) => `- ${short(c.hash)} ${c.subject}`).join('\n') || '(없음)'}`,
-    `# 전체 변경\n${diff || '(변경 없음)'}`,
-    REVIEW_FORMAT,
-  ]);
-  const c = await ctx.callAgent({
-    roles: nodeRoles(node), limitKind: 'review', brief, writes: false,
-    outputSchema: REVIEW_SCHEMA, keepThread: false,
+  return {
+    head,
+    brief: join([
+      BRIEF_HEAD.review,
+      `# 최종 리뷰\n기준 커밋 ${short(ctx.baseCommit)}부터 이 실행의 전체 변경을 본다.`,
+      inputText(ctx, ctx.run(), false),
+      `# 커밋\n${commits.map((c) => `- ${short(c.hash)} ${c.subject}`).join('\n') || '(없음)'}`,
+      `# 전체 변경\n${diff || '(변경 없음)'}`,
+      REVIEW_FORMAT,
+    ]),
+    where: `# 단계: ${ctx.node.label}`,
+  };
+}
+
+// A step entered again after its document was saved (a restart or retry while the conductor ruled) keeps that document.
+function publishReview(ctx: StepContext, text: string, review: NonNullable<ArtifactRecord['review']>): StepOutcome | null {
+  const live = ctx.run().artifacts.find((a) => a.active && a.kind !== 'prior' && a.nodeId === ctx.node.id);
+  if (live && JSON.stringify(live.review) === JSON.stringify(review)) {
+    try {
+      if (ctx.readArtifact(live) === text) return null;
+    } catch { /* A document that cannot be read is written again. */ }
+  }
+  return save(ctx, null, { kind: 'doc', text, review });
+}
+
+async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
+  const node = ctx.node;
+  const definition = ctx.run().definition;
+  const input = reviewTargetOf(definition, node) === 'artifact' ? documentInput(ctx) : await changesInput(ctx);
+  if ('type' in input) return input;
+  const reviewers = reviewersOf(node);
+  const round = await reviewRound(ctx, '', reviewers, 'full', input.head, input.brief, { worktree: ctx.worktree });
+  if ('outcome' in round) return round.outcome;
+  const { results } = round;
+  const conducted = definition.conductor !== undefined;
+  const verdict = conducted || results.length > 1 ? mergeVerdicts(results) : { verdict: results[0].verdict, findings: results[0].findings };
+  const published = publishReview(ctx, reviewDoc(node, verdict, results), {
+    verdict: verdict.verdict, findings: verdict.findings.length, by: results.map((r) => r.by),
   });
-  const bad = notCompleted(c);
-  if (bad || c.type !== 'ok') return bad ?? STALE;
-  const read = readVerdict(c.result);
-  if (!read) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
-  const conducted = run.definition.conductor !== undefined;
-  const verdict = conducted ? mergeVerdicts([{ ...read, by: roleLabel(c.used) }]) : read;
-  const saved = save(ctx, c.attemptId, { kind: 'doc', text: reviewDoc(node, verdict) });
-  if (saved) return saved;
+  if (published) return published;
+  const reworkTo = node.review?.reworkTo;
+  if (reworkTo === undefined) return DONE;
   let fix = verdict.verdict === 'pass' ? null : verdict.findings;
   if (conducted && verdict.findings.length > 0) {
-    const judged = await judgeFindings(ctx, verdict.findings, `# 단계: ${node.label}`);
+    const judged = await judgeFindings(ctx, verdict.findings, input.where);
     if (!judged) return STALE;
     if (judged.ask) return { type: 'pause', pause: { kind: 'conductor_ask', findings: verdict.findings, rulings: judged.rulings, summary: judged.summary } };
     fix = judged.fix.length > 0 ? judged.fix : null;
@@ -913,7 +1024,7 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   if (step.reworkCount >= max + step.reworkExtra) {
     return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: step.reworkCount, maxRework: max + step.reworkExtra } };
   }
-  return { type: 'rework', to: node.review!.reworkTo, findings: fix };
+  return { type: 'rework', to: reworkTo, findings: fix };
 }
 
 const cell = (value: unknown) => String(value ?? '-').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');

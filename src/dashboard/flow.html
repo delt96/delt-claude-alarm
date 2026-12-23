@@ -238,6 +238,7 @@
   .box.bad { border-color: var(--red); }
   .box h3 { margin-bottom: 6px; font-size: 13px; }
   .box .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .box .dim { overflow-wrap: anywhere; }
   .box .why { margin-top: 4px; font-size: 12px; color: var(--text-dim); }
   .box textarea, .box select { width: 100%; margin-top: 4px; }
   .preview { max-height: 400px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
@@ -572,16 +573,18 @@
     if (node && node.kind === 'implement' && node.implement && node.implement.mode === 'parallel') return '동시에 구현 단계는 건너뛸 수 없음';
     if ((step.attempts || []).some((a) => a.pendingCommit)) return '완료된 AI 작업의 커밋이 남아 있음';
     if (pause && pause.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
+    if (pause && pause.kind === 'limit_wait') return '한도 대기는 건너뛸 수 없음';
     if (pause && pause.kind === 'recovery' && !run.worktree) return 'worktree가 없어 건너뛸 수 없음(중단·정리만 가능)';
     const order = mainPathOf(def);
     const at = order.indexOf(step.nodeId);
     const next = nodeOf(def, order[at + 1]);
-    if (next && next.kind === 'approve') {
-      const nextAt = order.indexOf(next.id);
-      const feeds = (run.artifacts || []).some((a) => a.active && (a.kind === 'prior' || (order.indexOf(a.nodeId) >= 0 && order.indexOf(a.nodeId) < nextAt && a.nodeId !== step.nodeId)));
-      if (!feeds) return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
-    }
-    if (next && next.kind === 'review' && !order.slice(0, at).some((id) => (nodeOf(def, id) || {}).kind === 'implement' && run.steps[id] && run.steps[id].status === 'done')) {
+    const hasOtherWork = (before) => (run.artifacts || []).some((a) => a.active && (a.kind === 'prior'
+      || (a.nodeId !== step.nodeId && order.indexOf(a.nodeId) >= 0 && order.indexOf(a.nodeId) < order.indexOf(before)
+        && (nodeOf(def, a.nodeId) || {}).kind !== 'review')));
+    if (next && next.kind === 'approve' && !hasOtherWork(next.id)) return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
+    if (!next || next.kind !== 'review') return null;
+    if (reviewTargetOf(def, next) === 'artifact') return hasOtherWork(next.id) ? null : '건너뛰면 다음 검토 단계가 볼 산출물이 없어짐';
+    if (!order.slice(0, at).some((id) => (nodeOf(def, id) || {}).kind === 'implement' && run.steps[id] && run.steps[id].status === 'done')) {
       return '건너뛰면 다음 검토 단계 앞에 완료된 구현이 없어짐';
     }
     return null;
@@ -706,12 +709,16 @@
     return ai ? [{ ai, ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) }] : [];
   }
 
+  function reviewersOf(node) {
+    return [rolesOfNode(node), ...(node.review?.more || [])];
+  }
+
   function nodeAiOf(node) {
     return (rolesOfNode(node)[0] || {}).ai;
   }
 
   function limitKindFor(node, ai) {
-    return rolesOfNode(node).some((role) => role.ai === ai) ? node.kind : undefined;
+    return node && reviewersOf(node).flat().some((role) => role.ai === ai) ? node.kind : undefined;
   }
 
   function taskReviewOf(implement) {
@@ -775,11 +782,17 @@
     return '건너뛰기';
   }
 
-  function settingsRows(def, n) {
+  function settingsRows(def, n, run) {
     const rows = [['종류', KIND_NAMES[n.kind] || n.kind]];
-    const roles = rolesOfNode(n);
-    rows.push(['담당', roles.length ? roleListText(roles) : n.kind === 'report' ? '없음 — 허브가 정해진 틀로 작성' : '없음']);
     const label = (id) => (nodeOf(def, id) || { label: id }).label;
+    if (n.kind === 'review') {
+      const reviewers = reviewersOf(n);
+      reviewers.forEach((list, i) => rows.push([reviewers.length > 1 ? '검토자 ' + (i + 1) : '검토자', list.length ? roleListText(list) : '없음']));
+      rows.push(['검토할 것', reviewTargetText(def, n, reviewTargetOf(def, n), run)]);
+    } else {
+      const roles = rolesOfNode(n);
+      rows.push(['담당', roles.length ? roleListText(roles) : n.kind === 'report' ? '없음 — 허브가 정해진 틀로 작성' : '없음']);
+    }
     if (n.write && n.write.plan) rows.push(['산출물', '구현계획(작업 목록)']);
     const impl = n.implement;
     if (impl) {
@@ -792,8 +805,16 @@
       if (impl.loop) rows.push(['반복', '최대 ' + (impl.loop.maxRounds ?? 5) + '바퀴']);
     }
     if (def.conductor) rows.push(['지휘자', roleListText(def.conductor.roles)]);
-    if (n.review) rows.push(['반려 시 되돌림', n.review.reworkTo ? label(n.review.reworkTo) : '없음 — 되돌릴 단계를 고르세요'], ['최대 되돌림', (n.review.maxRework ?? 2) + '회']);
+    if (n.kind === 'review') {
+      const reworkTo = n.review?.reworkTo;
+      rows.push(['반려 시 되돌림', reworkTo ? label(reworkTo) : '없음(결과를 다음 단계로)']);
+      if (reworkTo) rows.push(['최대 되돌림', (n.review.maxRework ?? 2) + '회']);
+    }
     if (n.approve && n.approve.reworkTo) rows.push(['반려 시 기본 되돌림', label(n.approve.reworkTo)]);
+    if (n.kind === 'chat') {
+      const starts = n.chat?.aiStarts;
+      rows.push(['AI가 먼저 시작', starts === undefined ? '앞 단계의 결과가 있으면' : starts ? '켜짐' : '꺼짐']);
+    }
     if (n.kind !== 'approve' && n.kind !== 'report') rows.push(['실패 시', onFailText(n.onFail)]);
     rows.push(['지시문', n.instruction || '기본 지시문']);
     return rows;
@@ -1059,6 +1080,12 @@
 
   function applyRoles(node, path, list) {
     if (path === 'roles') return { ...node, roles: list };
+    const reviewer = /^review\.more\[(\d+)\]$/.exec(path);
+    if (reviewer) {
+      const index = Number(reviewer[1]);
+      if (index >= reviewersOf(node).length - 1) return node;
+      return { ...node, review: { ...node.review, more: node.review.more.map((roles, i) => i === index ? list : roles) } };
+    }
     if (!node.implement) {
       if (node.kind === 'implement' && path === 'implement.fixAll' && list.length) {
         return { ...node, implement: { mode: 'sequential', fixAll: list } };
@@ -1107,17 +1134,21 @@
   }
 
   function comboText(n) {
-    return (KIND_NAMES[n.kind] || n.kind) + ' · ' + nodeRoleText(n);
+    return (KIND_NAMES[n.kind] || n.kind) + ' · ' + (reviewersOf(n).length > 1 ? stepRoleText(n) : nodeRoleText(n));
+  }
+
+  function roleName(role) {
+    return role ? (role.model ? roleModelText(role) : roleText(role)) : 'AI 없음';
   }
 
   function stepRoleText(node) {
+    const reviewers = reviewersOf(node);
+    if (reviewers.length > 1) return reviewers.map(([role]) => roleName(role)).join(', ') + ' 동시';
     const tiers = node.kind === 'implement' && node.implement?.tiers;
     if (!tiers) return nodeRoleText(node);
     const defaults = rolesOfNode(node);
-    return tiers.order.slice().reverse().map((tier) => {
-      const role = tiers.roles?.[tier]?.[0] || defaults[0];
-      return tier + ' ' + (role ? (role.model ? roleModelText(role) : roleText(role)) : 'AI 없음');
-    }).join(' · ');
+    return tiers.order.slice().reverse()
+      .map((tier) => tier + ' ' + roleName(tiers.roles?.[tier]?.[0] || defaults[0])).join(' · ');
   }
 
   const STEP_FILL = {
@@ -1248,7 +1279,7 @@
   const DEF_ERROR_TEXT = {
     duplicate_id: '노드 id가 겹칩니다',
     duplicate_name: '같은 이름의 흐름이 있습니다',
-    unknown_endpoint: '없는 노드에 연결된 선이 있습니다',
+    unknown_endpoint: '되돌릴 단계가 지워졌습니다. 다시 고르세요',
     no_start: '시작 노드가 없습니다',
     multiple_start: '시작 노드가 여러 개입니다',
     no_end: '끝 노드가 없습니다',
@@ -1258,12 +1289,13 @@
     branch: '다음 선은 하나만 나가야 합니다',
     merge: '다음 선은 하나만 들어와야 합니다',
     reject_not_allowed: '되돌릴 단계는 검토와 사람 확인에서만 고를 수 있습니다',
-    bad_reject: '반려 대상이 올바르지 않습니다(앞 단계의 구현, 사람 확인은 대화·문서 작성도 가능)',
+    bad_reject: '앞에 있는 대화, 작성, 구현 단계만 고를 수 있습니다',
     reject_mismatch: '되돌릴 단계 설정이 맞지 않습니다',
-    review_without_implement: '검토 앞에 구현 단계가 있어야 합니다',
+    review_without_implement: '코드 변경을 검토하려면 앞에 구현 단계가 있어야 합니다',
+    review_without_work: '검토 앞에 대화, 작성, 구현 단계가 있어야 합니다',
     plan_without_implement: '계획 뒤에 구현 단계가 있어야 합니다',
     combo_not_allowed: '허용된 모델·effort 조합이 아닙니다(경고)',
-    missing_field: '필수 값이 비었습니다(예: 검토의 되돌릴 단계)',
+    missing_field: '필수 값이 비었습니다(예: 사람 확인의 되돌릴 단계)',
     bad_value: '값이 허용 범위를 벗어났습니다',
     skip_not_allowed: '사람 확인은 실패 시 건너뛸 수 없습니다',
   };
@@ -1284,6 +1316,7 @@
       const ai = Object.keys(combos || {}).find((ai) => isAiName(ai) && Array.isArray(combos[ai]) && combos[ai].length > 0) || 'claude';
       node.roles = [{ ai }];
     }
+    if (kind === 'chat') node.chat = { aiStarts: true };
     return node;
   }
 
@@ -1307,9 +1340,12 @@
   }
 
   function chainEdges(nodes, edges) {
-    const ids = new Set(nodes.map((n) => n.id));
+    const kinds = new Map(nodes.map((n) => [n.id, n.kind]));
     const next = nodes.slice(1).map((n, i) => ({ from: nodes[i].id, to: n.id, kind: 'next' }));
-    return [...next, ...(edges || []).filter((e) => e.kind === 'reject' && ids.has(e.from) && ids.has(e.to))];
+    // A review without a line only hands its findings on, so a line whose target was removed stays: it stops the save
+    // until the user picks a step or says that nothing goes back.
+    return [...next, ...(edges || []).filter((e) => e.kind === 'reject' && kinds.has(e.from)
+      && (kinds.has(e.to) || kinds.get(e.from) === 'review'))];
   }
 
   function withPhase(node, phase) {
@@ -1335,8 +1371,9 @@
     nodes.splice(after + 1, 0, withPhase(node, phase));
     const edges = chainEdges(nodes, edit.edges);
     if (node.kind === 'review') {
-      const target = reworkTargets({ nodes, edges }, node).at(-1);
-      if (target) edges.push({ from: node.id, to: target.id, kind: 'reject' });
+      const work = nodes.slice(0, after + 1).findLast(isWork);
+      nodes[after + 1] = { ...nodes[after + 1], review: { ...node.review, target: work?.kind === 'implement' ? 'diff' : 'artifact' } };
+      if (work && work.kind !== 'chat') edges.push({ from: node.id, to: work.id, kind: 'reject' });
     }
     return { nodes, edges };
   }
@@ -1411,13 +1448,42 @@
     return copy;
   }
 
-  function reworkTargets(def, node) {
+  function isWork(node) {
+    return ['chat', 'write', 'implement'].includes(node.kind);
+  }
+
+  function stepsBefore(def, node) {
     const nodes = orderedNodes(def);
-    const at = nodes.findIndex((n) => n.id === node.id);
-    if (at < 0 || (node.kind !== 'review' && node.kind !== 'approve')) return [];
-    return nodes.slice(0, at).filter((n) => n.kind === 'implement'
-      || (node.kind === 'approve' && (n.kind === 'chat' || n.kind === 'write')))
-      .map(({ id, label }) => ({ id, label }));
+    return nodes.slice(0, Math.max(nodes.findIndex((n) => n.id === node.id), 0));
+  }
+
+  function reworkTargets(def, node) {
+    if (node.kind !== 'review' && node.kind !== 'approve') return [];
+    return stepsBefore(def, node).filter(isWork).map(({ id, label }) => ({ id, label }));
+  }
+
+  // Same rule as reviewTargetOf in src/flow/definition.ts.
+  function reviewTargetOf(def, node) {
+    return node.review?.target ?? (stepsBefore(def, node).some((n) => n.kind === 'implement') ? 'diff' : 'artifact');
+  }
+
+  function artifactName(run, artifact) {
+    return artifact.kind === 'prior' ? '이전 산출물' : (nodeOf(run.definition, artifact.nodeId) || {}).label || artifact.nodeId;
+  }
+
+  // The round's head is written by documentInput in src/flow/steps.ts; before a round, the nearest step workBefore there would read.
+  function reviewTargetText(def, node, target, run) {
+    if (target === 'diff') return '이 실행의 코드 변경 전체';
+    const head = run?.steps?.[node.id]?.reviewRounds?.['']?.head;
+    const read = head && (run.artifacts || []).find((a) => 'artifact:' + a.id === head);
+    const work = stepsBefore(def, node).findLast((n) => isWork(n) || n.kind === 'report');
+    const name = read ? artifactName(run, read) : work && (work.label || work.id);
+    return '앞 단계 결과' + (name ? ' (' + name + ')' : '');
+  }
+
+  // What aiStarts in src/flow/steps.ts decides when no step is skipped and the run starts without an earlier result.
+  function aiStarts(def, node) {
+    return node.chat?.aiStarts ?? stepsBefore(def, node).some((n) => n.kind !== 'approve');
   }
 
   function setRework(edges, nodeId, targetId) {
@@ -1437,7 +1503,7 @@
     if (node.kind !== 'review' && node.kind !== 'approve') return '';
     const current = withLineRework(node, def.edges);
     const id = current.review?.reworkTo || current.approve?.reworkTo;
-    if (!id) return node.kind === 'review' || !hasWorkBefore(def, node) ? '되돌릴 단계를 고르세요' : '';
+    if (!id) return node.kind === 'review' || hasWorkBefore(def, node) ? '' : '되돌릴 단계를 고르세요';
     const nodes = orderedNodes(def);
     if (nodes.findIndex((n) => n.id === id) > nodes.findIndex((n) => n.id === node.id)) {
       return '되돌릴 단계가 이 단계보다 뒤에 있습니다';
@@ -1456,7 +1522,9 @@
   function reworkNote(def, node) {
     if (node.kind !== 'review' && node.kind !== 'approve') return '';
     const current = withLineRework(node, def.edges);
-    const target = nodeOf(def, current.review?.reworkTo || current.approve?.reworkTo);
+    const id = current.review?.reworkTo || current.approve?.reworkTo;
+    if (!id && node.kind === 'review') return '결과를 다음 단계로';
+    const target = nodeOf(def, id);
     if (!target) return '';
     return withDirection(target.label) + (node.kind === 'review' ? ', 최대 ' + (node.review?.maxRework ?? 2) + '회' : '');
   }
@@ -1538,10 +1606,12 @@
   }
 
   // Ids the last save answer points at stay taken: a node added under a removed node's id would inherit its marks.
-  // So do the ids of a save still waiting for its answer, which will point at the nodes as they were sent.
+  // So do the ids of a save still waiting for its answer, which will point at the nodes as they were sent, and the
+  // removed step a review still goes back to: a new step under that id would become its target unasked.
   function reservedNodes(edit) {
     if (!edit) return [];
     const ids = new Set(Array.isArray(edit.pendingIds) ? edit.pendingIds : []);
+    for (const e of edit.edges || []) if (e.kind === 'reject') ids.add(e.to);
     for (const e of edit.errors || []) if (e && typeof e.nodeId === 'string') ids.add(e.nodeId);
     for (const [key, list] of Object.entries(edit.warnings || {})) {
       for (const w of Array.isArray(list) ? list : []) {
@@ -1700,7 +1770,9 @@
       if (isParallel(node)) fields.push('implement.maxParallel');
       fields.push('fullAccess');
     }
-    if (kind === 'review') fields.push('review.maxRework');
+    if (kind === 'chat') fields.push('chat.aiStarts');
+    if (kind === 'review') fields.push('review.target');
+    if (kind === 'review' && node?.review?.reworkTo) fields.push('review.maxRework');
     if (kind === 'review' || kind === 'approve') fields.push('reworkTo');
     return fields;
   }
@@ -1808,11 +1880,31 @@
     return { ...tiers, order, roles: Object.fromEntries(Object.entries(tiers.roles || {}).filter(([tier]) => order.includes(tier))) };
   }
 
+  const MAX_REVIEWERS = 4;
+
+  function withReviewers(node, [roles, ...more]) {
+    const { more: _more, ...review } = node.review || {};
+    if (more.length) review.more = more;
+    const next = { ...node, roles, review };
+    if (!Object.keys(review).length) delete next.review;
+    return next;
+  }
+
+  function addReviewer(node) {
+    const reviewers = reviewersOf(node);
+    return reviewers.length < MAX_REVIEWERS ? withReviewers(node, [...reviewers, []]) : node;
+  }
+
+  function removeReviewer(node, i) {
+    const reviewers = reviewersOf(node);
+    return reviewers.length > 1 ? withReviewers(node, reviewers.filter((_, index) => index !== i)) : node;
+  }
+
   function addTaskReviewer(node) {
     const review = node.implement?.taskReview ?? {
       reviewers: [], maxRework: 5, fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: 'tierUp' }],
     };
-    if (review.reviewers.length >= 4) return node;
+    if (review.reviewers.length >= MAX_REVIEWERS) return node;
     return setImplementSetting(node, 'taskReview', { ...review, reviewers: [...review.reviewers, []] });
   }
 
@@ -1935,8 +2027,8 @@
         const [row, group, condition, change] = parts;
         return changeCondition(node, index, Number(row), Number(group), Number(condition), change, value);
       }
-      case 'reviewerAdd': return addTaskReviewer(node);
-      case 'reviewerRemove': return removeTaskReviewer(node, i);
+      case 'reviewerAdd': return node.kind === 'review' ? addReviewer(node) : addTaskReviewer(node);
+      case 'reviewerRemove': return node.kind === 'review' ? removeReviewer(node, i) : removeTaskReviewer(node, i);
       case 'fixTo':
         return value === '' ? node : setImplementSetting(node, 'taskReview', setFixRound(review, i, { upTo: Math.round(Number(value)) }));
       case 'fixBy': return setImplementSetting(node, 'taskReview', setFixRound(review, i, { by: value === 'direct' ? [] : value }));
@@ -1966,7 +2058,7 @@
   }
 
   function optionsHtml(items, selected) {
-    return items.map((it) => '<option value="' + esc(it.value) + '"' + (it.value === selected ? ' selected' : '') + '>' + esc(it.text) + '</option>').join('');
+    return items.map((it) => '<option value="' + esc(it.value) + '"' + (it.value === selected ? ' selected' : '') + (it.disabled ? ' disabled' : '') + '>' + esc(it.text) + '</option>').join('');
   }
 
   function numberHtml(field, value, title, placeholder) {
@@ -2047,14 +2139,26 @@
       + '<div class="implement-row">' + implementButton('fixAdd', '+ 회차', '+ 회차', (review.fixRounds?.length ?? 0) >= 10) + '</div>';
   }
 
+  function reviewerRowsHtml(reviewers, pathAt, chips, least) {
+    return reviewers.map((list, i) => (i ? '<span class="dim">와 동시에</span>' : '')
+        + '<div class="implement-row"><span>검토자</span>'
+        + implementButton('reviewerRemove.' + i, '✕', '검토자 제거', reviewers.length <= least) + '</div>'
+        + chips(list, pathAt(i), false)).join('')
+      + '<div class="implement-row">' + implementButton('reviewerAdd', '+ 검토자', '+ 검토자', reviewers.length >= MAX_REVIEWERS) + '</div>';
+  }
+
+  function reviewersHtml(node, hasConductor, chips) {
+    const reviewers = reviewersOf(node);
+    return '<fieldset>' + reviewerRowsHtml(reviewers, (i) => i ? 'review.more[' + (i - 1) + ']' : 'roles', chips, 1)
+      + (reviewers.length > 1 && node.review.reworkTo ? '<div class="why">'
+        + (hasConductor ? '지적은 지휘자가 모아 판정합니다' : '한 명이라도 반려하면 되돌립니다') + '</div>' : '') + '</fieldset>';
+  }
+
   function reviewTabHtml(node, hasConductor, chips) {
     const review = node.implement?.taskReview;
     const reviewers = review?.reviewers || [];
     return '<fieldset><legend>작업 리뷰</legend>'
-      + reviewers.map((list, i) => (i ? '<span class="dim">와 동시에</span>' : '')
-        + '<div class="implement-row"><span>검토자</span>' + implementButton('reviewerRemove.' + i, '✕', '검토자 제거') + '</div>'
-        + chips(list, 'implement.taskReview.reviewers[' + i + ']', false)).join('')
-      + '<div class="implement-row">' + implementButton('reviewerAdd', '+ 검토자', '+ 검토자', reviewers.length >= 4) + '</div>'
+      + reviewerRowsHtml(reviewers, (i) => 'implement.taskReview.reviewers[' + i + ']', chips, 0)
       + (reviewers.length > 1 ? '<div class="why">검토자가 둘 이상이면 지적은 지휘자가 모아 판정</div>' : '') + '</fieldset>'
       + (review ? '<fieldset><legend>수정 — 회차별</legend>'
         + numberHtml('implement.taskReview.maxRework', review.maxRework, '최대 수정 횟수(0~10)', '기본 2')
@@ -2204,6 +2308,14 @@
         if (value) n.write = { ...(n.write || {}), plan: true };
         else delete n.write;
         return n;
+      case 'chat.aiStarts':
+        if (n.kind !== 'chat' || typeof value !== 'boolean') return node;
+        n.chat = { aiStarts: value };
+        return n;
+      case 'review.target':
+        if (n.kind !== 'review' || !['artifact', 'diff'].includes(value)) return node;
+        n.review = { ...n.review, target: value };
+        return n;
       case 'reviewEach':
         if (n.kind !== 'implement' || typeof value !== 'boolean') return node;
         if (value) {
@@ -2296,14 +2408,12 @@
           target = each;
         } else {
           if (n.kind !== 'review') return node;
-          // The file shape needs reworkTo; the hub overwrites it from the reject line on save.
-          n.review = { reworkTo: '', ...(n.review || {}) };
+          n.review = n.review || {};
           target = n.review;
         }
         if (count === undefined) delete target.maxRework;
         else target.maxRework = count;
-        // An empty target is only the placeholder added above; the hub fills it from the reject line either way.
-        if (n.review && Object.keys(n.review).every((k) => k === 'reworkTo') && n.review.reworkTo === '') delete n.review;
+        if (n.review && !Object.keys(n.review).length) delete n.review;
         return n;
       }
       default:
@@ -3883,8 +3993,8 @@
     return mainPathOf(src.def)[0] || (src.def.nodes[0] && src.def.nodes[0].id) || null;
   }
 
-  function settingsHtml(def, n) {
-    return '<dl>' + settingsRows(def, n).map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>';
+  function settingsHtml(def, n, run) {
+    return '<dl>' + settingsRows(def, n, run).map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>';
   }
 
   function attemptsHtml(step) {
@@ -3934,6 +4044,19 @@
     }).join('') + '</div>' + actions.filter((a) => a.blocked).map((a) => '<div class="why">' + esc(a.label) + ' 불가: ' + esc(a.blocked) + '</div>').join('');
   }
 
+  function reviewResultsHtml(run, ids) {
+    const rows = (ids || []).map((id, i) => {
+      const doc = (run.artifacts || []).find((a) => a.id === id);
+      if (!doc) return '';
+      const name = artifactName(run, doc);
+      const r = doc.review;
+      const text = r ? [name, r.verdict === 'pass' ? '통과' : '반려', '지적 ' + r.findings + '건', r.by.join(', ')].join(' · ') : name + ' v' + doc.version;
+      return '<li>' + esc(text) + ' <button type="button" data-review="' + i + '">보기</button>'
+        + (state.preview?.artifactId === id ? '<div><b>' + esc(name + ' v' + doc.version) + '</b></div>' + artifactPreviewHtml(run) : '') + '</li>';
+    }).join('');
+    return rows ? '<div>검토 결과</div><ul class="tasks">' + rows + '</ul>' : '';
+  }
+
   function pauseHtml(run, step, node) {
     const p = step.pause;
     const busy = state.flowOff || state.decisionBusy?.runId === run.id;
@@ -3947,11 +4070,13 @@
         const chosen = state.rejectTo && targets.some((t) => t.id === state.rejectTo) ? state.rejectTo : (node.approve && node.approve.reworkTo) || (targets.at(-1) || {}).id;
         const range = reworkRange(order, node.id, chosen).map((id) => (nodeOf(run.definition, id) || { label: id }).label);
         const artifact = (run.artifacts || []).find((a) => a.id === p.artifactId);
-        body = '<h3>사람 확인 — 산출물 v' + esc(p.artifactVersion) + '</h3>'
+        const workName = artifact ? artifactName(run, artifact) : '산출물';
+        body = '<h3>사람 확인 — ' + esc(workName) + ' v' + esc(p.artifactVersion) + '</h3>'
           + (artifact ? '<div class="dim">' + esc(artifact.file) + '</div>' : '')
           + (p.tasks && p.tasks.length ? '<div>작업 목록</div>' + tasksHtml(p.artifactId, p.tasks, state.openTasks) : '')
           + '<div class="actions"><button type="button" id="showArtifact">산출물 보기</button></div>'
           + (state.preview && state.preview.artifactId === p.artifactId ? artifactPreviewHtml(run) : '')
+          + reviewResultsHtml(run, p.reviews)
           + '<div class="actions"><button type="button" class="ok" id="approveBtn"' + (busy ? ' disabled' : '') + '>승인</button></div>'
           + '<label>반려 의견(필수)<textarea id="rejectComment" rows="3">' + esc(state.rejectComment || '') + '</textarea></label>'
           + '<label>되돌릴 단계<select id="rejectTo">' + targets.map((t) => '<option value="' + esc(t.id) + '"' + (t.id === chosen ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('') + '</select></label>'
@@ -4164,14 +4289,15 @@
     if (state.flash && run && state.flash.runId === run.id) html += '<div class="flash' + (state.flash.ok ? ' ok' : '') + '">' + esc(state.flash.text) + '</div>';
     if (state.confirmRelease && run && state.confirmRelease.runId === run.id) html += releaseHtml();
     html += '<h2>선택한 단계</h2><div><b>' + esc((order.indexOf(node.id) + 1) + ' ' + node.label) + '</b>' + (step ? ' <span class="badge">' + esc(stepStatusText(step)) + '</span>' : '') + '</div>';
-    html += settingsHtml(src.def, node);
+    html += settingsHtml(src.def, node, src.run);
     if (step) {
       html += taskPanelHtml(run, step, node);
       if (step.pause && step.pause.kind !== 'chat') html += pauseHtml(run, step, node);
       if (step.pause && step.pause.kind === 'chat') html += '<div class="box attn">왼쪽 대화 패널에서 답하거나 대화를 확정하세요.</div>';
       html += attemptsHtml(step);
     }
-    if (state.preview && !(step && step.pause && step.pause.kind === 'approve' && step.pause.artifactId === state.preview.artifactId)) {
+    const approval = step?.pause?.kind === 'approve' ? step.pause : null;
+    if (state.preview && ![approval?.artifactId, ...(approval?.reviews || [])].includes(state.preview.artifactId)) {
       html += '<div class="box"><h3>산출물 ' + esc(state.preview.artifactId) + '</h3>' + artifactPreviewHtml(run) + '</div>';
     }
     side.innerHTML = html;
@@ -4289,7 +4415,8 @@
     const fields = formFieldsFor(node.kind, node);
     const has = (f) => fields.includes(f);
     const parts = ['<label>이름<input type="text" data-field="label" data-live value="' + esc(node.label) + '"></label>'];
-    if (has('roles') && node.kind !== 'implement') {
+    if (node.kind === 'review') parts.push(reviewersHtml(node, !!edit.conductor, chips));
+    else if (has('roles') && node.kind !== 'implement') {
       parts.push('<fieldset><span>담당</span>' + chips(rolesOfNode(node), 'roles', false) + '</fieldset>');
     }
     const instruction = has('instruction')
@@ -4297,9 +4424,14 @@
     if (instruction && node.kind !== 'review') parts.push(instruction);
     const onFail = node.onFail || { mode: 'ask' };
     const modeNames = { ask: '멈추고 묻기', retry: '다시 시도 뒤 묻기', skip: '건너뛰기' };
-    parts.push('<div class="pair"><label>실패 시<select data-field="onFail.mode">'
+    const failure = '<div class="pair"><label>실패 시<select data-field="onFail.mode">'
       + optionsHtml(onFailModes(node.kind, node).map((m) => ({ value: m, text: modeNames[m] })), onFail.mode) + '</select></label>'
-      + (onFail.mode === 'retry' ? numberHtml('onFail.times', onFail.times, '다시 시도 횟수(1~5)', '1') : '') + '</div>');
+      + (onFail.mode === 'retry' ? numberHtml('onFail.times', onFail.times, '다시 시도 횟수(1~5)', '1') : '') + '</div>';
+    if (node.kind !== 'review') parts.push(failure);
+    if (has('chat.aiStarts')) {
+      parts.push('<label class="check"><input type="checkbox" data-field="chat.aiStarts"' + (aiStarts(edit, node) ? ' checked' : '') + '>AI가 먼저 시작</label>'
+        + (node.chat?.aiStarts === undefined ? '<div class="why">정하지 않음: 앞 단계의 결과가 있으면 AI가 먼저 시작합니다</div>' : ''));
+    }
     if (has('write.plan')) {
       parts.push('<label class="check"><input type="checkbox" data-field="write.plan"' + (node.write && node.write.plan ? ' checked' : '') + '>구현계획(작업 목록)으로 쓰기</label>');
     }
@@ -4322,19 +4454,27 @@
       };
       parts.push('<section class="implement-panel" aria-label="' + (IMPLEMENT_TAB_NAMES[tab] || '반복') + '">' + panels[tab]() + '</section>');
     }
+    if (has('review.target')) {
+      parts.push('<label>검토할 것<select data-field="review.target">' + optionsHtml([
+        { value: 'artifact', text: reviewTargetText(edit, node, 'artifact') },
+        { value: 'diff', text: reviewTargetText(edit, node, 'diff'), disabled: !stepsBefore(edit, node).some((n) => n.kind === 'implement') },
+      ], reviewTargetOf(edit, node)) + '</select></label>');
+    }
     if (has('reworkTo')) {
       const target = node.review?.reworkTo || node.approve?.reworkTo || '';
       const targets = reworkTargets(edit, node).map(({ id, label }) => ({ value: id, text: (label || id) + ' 단계로 되돌리기' }));
-      const none = node.kind === 'review' || !hasWorkBefore(edit, node) ? '되돌릴 단계를 고르세요' : '바로 앞 작성·구현 단계로 되돌리기';
+      const none = node.kind === 'review' ? '되돌리지 않고 다음 단계에 결과 넘기기'
+        : hasWorkBefore(edit, node) ? '바로 앞 작성·구현 단계로 되돌리기' : '되돌릴 단계를 고르세요';
       const problem = reworkProblem(edit, node);
       if (target && !targets.some((item) => item.value === target)) {
-        targets.push({ value: target, text: (nodeOf(edit, target)?.label || target) + ' 단계로 되돌리기' });
+        const step = nodeOf(edit, target);
+        targets.push({ value: target, text: step ? (step.label || target) + ' 단계로 되돌리기' : '지운 단계' });
       }
       parts.push('<label>고칠 것이 있으면<select id="editReworkTo">' + optionsHtml([{ value: '', text: none }, ...targets], target)
         + '</select></label>' + (problem ? '<div class="err">' + esc(problem) + '</div>' : ''));
     }
     if (has('review.maxRework')) parts.push(numberHtml('review.maxRework', node.review && node.review.maxRework, '되돌림 횟수(0~5)', '기본 2'));
-    if (instruction && node.kind === 'review') parts.push(instruction);
+    if (node.kind === 'review') parts.push(instruction, failure);
     if (has('fullAccess')) {
       parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span id="editFullAccess">' + fullAccessText() + '</span><span class="why">설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.</span></div>');
     }
@@ -4359,6 +4499,8 @@
     wireRoleChips(box, box.querySelector('[data-role-field]'), list, false, (next) => {
       applyConductor(edit, next, edit.conductor?.autoProceed);
       renderEditBar();
+      // The review settings say who decides on the findings.
+      if (!!next.length !== !!list.length) renderEditSide();
     }, renderConductor);
   }
 
@@ -4456,6 +4598,15 @@
     });
   }
 
+  // renderEditSide replaces the buttons, so keyboard focus would fall back to the page body.
+  function focusReviewerControl(side, field) {
+    const add = side.querySelector('[data-implement-edit="reviewerAdd"]');
+    const removes = [...side.querySelectorAll('[data-implement-edit]')].filter((el) => el.dataset.implementEdit.startsWith('reviewerRemove.'));
+    const remove = removes[Math.min(field === 'reviewerAdd' ? removes.length : Number(field.split('.')[1]), removes.length - 1)];
+    const [first, second] = field === 'reviewerAdd' ? [add, remove] : [remove, add];
+    (first && !first.disabled ? first : second)?.focus();
+  }
+
   function wireImplementControls(root, side, id, commands) {
     const current = () => nodeOf(state.edit, id);
     root.querySelectorAll('[data-implement-edit]').forEach((el) => {
@@ -4463,7 +4614,10 @@
       const read = () => el.type === 'checkbox' ? el.checked : el.value;
       const apply = () => updateEditNode(id, (n) => applyImplementEdit(n, field, read(), commands));
       const redraw = () => { apply(); renderEditSide(); };
-      if (el.tagName === 'BUTTON') el.onclick = redraw;
+      if (el.tagName === 'BUTTON') el.onclick = () => {
+        redraw();
+        if (/^reviewer(Add|Remove)/.test(field)) focusReviewerControl(side, field);
+      };
       else if (field === 'tierOrder') {
         const validate = () => {
           const result = parseTierOrder(el.value, current().implement.tiers);
@@ -4557,6 +4711,9 @@
     if (!step || !step.pause) return;
     const p = step.pause;
     on('#showArtifact', () => openArtifact(run.id, p.artifactId));
+    $('#side').querySelectorAll('[data-review]').forEach((b) => {
+      b.onclick = () => openArtifact(run.id, p.reviews[Number(b.dataset.review)]);
+    });
     on('#approveBtn', () => sendDecision(run.id, step.nodeId, p.visit, 'approve', { artifactVersion: p.artifactVersion }));
     on('#rejectBtn', () => {
       const comment = $('#rejectComment').value;

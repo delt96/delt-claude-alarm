@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fixAssignee, nodeRoles, roleLabel, roleLists, taskReviewOf, toStoredShape } from '../src/flow/roles.js';
+import { fixAssignee, nodeRoles, reviewersOf, roleLabel, roleLists, taskReviewOf, toStoredShape } from '../src/flow/roles.js';
 import type { ConductorSetup, FlowDefinition, RoleList, StepNode, TaskReview } from '../src/flow/types.js';
 
 function definition(node: StepNode): FlowDefinition {
@@ -114,6 +114,23 @@ test('roleLists lists every list with its path and writes flag', () => {
     assert.equal(list.roles, expected[index].roles);
     assert.equal(list.nodeId, list.path === 'conductor.roles' ? undefined : node.id);
   }
+});
+
+test('a review node lists its first reviewer and then the others', () => {
+  const more: RoleList[] = [[{ ai: 'claude' }], [{ ai: 'gemini' }]];
+  const node: StepNode = { id: 'review', kind: 'review', label: 'Review', x: 0, y: 0, ai: 'codex', review: { more } };
+  assert.deepEqual(reviewersOf(node), [[{ ai: 'codex' }], ...more]);
+  assert.deepEqual(reviewersOf({ ...node, review: undefined }), [[{ ai: 'codex' }]]);
+  assert.deepEqual(roleLists(definition(node)), [
+    { nodeId: 'review', path: 'roles', roles: [{ ai: 'codex' }], writes: false },
+    { nodeId: 'review', path: 'review.more[0]', roles: more[0], writes: false },
+    { nodeId: 'review', path: 'review.more[1]', roles: more[1], writes: false },
+  ]);
+});
+
+test('reviewers left on a node that is not a review are not listed', () => {
+  const node: StepNode = { id: 'plan', kind: 'write', label: 'Plan', x: 0, y: 0, roles: [{ ai: 'codex' }], review: { more: [[{ ai: 'claude' }]] } };
+  assert.deepEqual(roleLists(definition(node)).map(({ path }) => path), ['roles']);
 });
 
 test('roleLists reads a legacy node with the same paths', () => {

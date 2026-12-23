@@ -216,6 +216,17 @@ test('an unreadable judge answer fails the round', async (t) => {
   assert.equal(run.steps.loop.loop!.rounds[0].outcome, undefined);
 });
 
+test('a judge without an answer after a refused tool names the tool', async (t) => {
+  const def = textLoopDef('loop-refused-judge', { command: undefined });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (_req, role) => (role === 'judge' ? { text: null, structured: null, denied: [{ tool: 'run_command', detail: 'x' }] } : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure');
+  assert.equal(pause.error, '거부된 도구를 쓰려 함: run_command (판정 응답이 {achieved, remaining} 형식이 아님)');
+});
+
 test('the goal comes from the 성공 목표 section of the earlier artifact', async (t) => {
   const def = linearDef('loop-section', [{ id: 'design', kind: 'write', roles: [{ ...CODEX_M }] }, loopNode({ command: undefined }), { id: 'report', kind: 'report' }]);
   const fx = setup(t, { defs: [def] });
@@ -596,4 +607,21 @@ test('stop waits for a running check command until its process is gone', async (
   assert.equal(alive(), false, 'stop resolved while the check command was still running');
   assert.equal(fs.existsSync(path.join(worktree, 'late.txt')), false);
   assert.equal(fx.get(id).steps.loop.loop!.rounds[0].check, undefined);
+});
+
+test('a loop takes its goal from the design behind a review', async (t) => {
+  const def = linearDef('loop-reviewed', [
+    { id: 'design', kind: 'write', roles: [{ ...CODEX_M }] },
+    { id: 'check', kind: 'review', roles: [{ ...CODEX_M }] },
+    loopNode({ command: undefined }),
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  const review = { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '\n## 성공 목표\n검토의 목표', file: null }] };
+  fx.agent.script = (_req, role) =>
+    (role === 'write' ? { text: '# 설계\n## 성공 목표\n설계의 목표' } : role === 'review' ? { structured: review } : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const brief = callsOf(fx, 'loop')[0].brief;
+  assert.ok(brief.startsWith(BRIEF_HEAD.loop + '\n\n# 성공 목표\n설계의 목표\n\n# 진행 기록'), brief);
 });

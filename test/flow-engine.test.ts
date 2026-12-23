@@ -110,7 +110,7 @@ test('(b) a failure with onFail ask stops at a failure pause', async (t) => {
   assert.ok(pause.kind === 'failure' && /boom/.test(pause.error) && !pause.permission);
   assert.equal(run.steps.implement.attempts.at(-1)!.outcome, 'failed');
   // Skipping the only implementation would leave the review with nothing done before it.
-  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /구현/);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /건너뛰면 다음 검토 단계 앞에 완료된 구현이 없어짐/);
 });
 
 test('(b) onFail skip hands the skipped step input to the next step', async (t) => {
@@ -234,7 +234,7 @@ test('(d) limits are read for each attempt, retry and per-task review with that 
   const run = await fx.until(id, (r) => r.status === 'done');
   const attempts = Object.values(run.steps).flatMap((s) => s.attempts).sort((a, b) => a.startedAt - b.startedAt);
   assert.deepEqual(attempts.map((a) => roleOfAttempt(run, a.id)), ['summary', 'plan', 'implement', 'implement', 'review', 'implement', 'review', 'review']);
-  assert.deepEqual(attempts.map((a) => a.role ?? '-'), ['-', '-', 'implement', 'implement', 'review', 'implement', 'review', '-']);
+  assert.deepEqual(attempts.map((a) => a.role ?? '-'), ['-', '-', 'implement', 'implement', 'review', 'implement', 'review', 'review']);
   assert.deepEqual(fx.limitCalls, attempts.flatMap((a) => [[a.ai, a.model], [a.ai, a.model]]));
   const reviewEach = run.definition.nodes.find((n) => n.id === 'implement')!.implement!.taskReview!.reviewers[0][0];
   const taskReview = run.steps.implement.attempts.find((a) => a.ai === reviewEach.ai && a.taskId === 'T1' && !a.checkpoint.headBefore)!;
@@ -3121,6 +3121,23 @@ test('all models limited refuses the ask and gives the count back', async (t) =>
   await fx.until(id, (r) => r.status === 'done');
 });
 
+test('a helper or conductor without an answer after a refused tool names the tool', async (t) => {
+  const denied = [{ tool: 'run_command', detail: 'x' }];
+  const { fx, id, release, ask } = await heldImplementation(t, askDef('ask-refused', {}, { roles: [{ ...CLAUDE_M }] }), {},
+    (_req, role) => (role === 'helper' || role === 'conductor' ? { text: '', structured: null, denied } : undefined));
+  assert.deepEqual(await ask('design'), { ok: false, error: '도움 호출 실패: 거부된 도구를 쓰려 함: run_command (AI 답이 비어 있음)' });
+  assert.match((await ask('conductor') as { error: string }).error, /거부된 도구를 쓰려 함: run_command \(지휘자 응답 형식 오류\)/);
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
+
+  const def = helpedDef('helper-refused', [SCREEN_HELP]);
+  const noted = setup(t, { defs: [def] });
+  noted.agent.script = (_req, role) => (role === 'plan' ? { text: MARKED_PLAN } : role === 'helper' ? { text: '', denied } : undefined);
+  const run = await noted.start({ defId: def.id });
+  const done = await noted.until(run.id, (r) => r.status === 'done');
+  assert.match(done.steps.implement.helperNotes!.T1[0], /\(도움 호출 실패: 거부된 도구를 쓰려 함: run_command \(AI 답이 비어 있음\)\)$/);
+});
+
 test('a helper failure keeps the count and a permission refusal gives it back', async (t) => {
   const { fx, id, release, ask } = await heldImplementation(t, askDef('ask-failures'), {}, (_req, role) => (role === 'helper' ? FAIL('도움 모델 오류') : undefined));
   assert.deepEqual(await ask('design'), { ok: false, error: '도움 호출 실패: 도움 모델 오류' });
@@ -3311,4 +3328,45 @@ test('a conductor ask whose deadline passes during the limit lookup answers at t
   assert.equal(sideAttempts(run).length, before);
   assert.equal(fx.agent.calls.filter((req) => req.brief.includes('# 물음: 구현 AI의 질문')).length, 0);
   assert.equal(run.steps.implement.asks, undefined);
+});
+
+test('a step cannot be skipped when the next review would have nothing to read', async (t) => {
+  const fx = setup(t, { defs: [
+    linearDef('first-draft', [{ id: 'draft', kind: 'write', ai: 'claude' }, { id: 'check', kind: 'review', ai: 'codex' }]),
+    linearDef('second-draft', [
+      { id: 'design', kind: 'write', ai: 'claude' },
+      { id: 'draft', kind: 'write', ai: 'claude' },
+      { id: 'check', kind: 'review', ai: 'codex' },
+    ]),
+    linearDef('only-review-left', [
+      { id: 'design', kind: 'write', ai: 'claude' },
+      { id: 'check', kind: 'review', ai: 'codex' },
+      { id: 'draft', kind: 'write', ai: 'claude' },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'design' } },
+    ], [['approve', 'design']]),
+  ] });
+  let writes = 0;
+  const failFrom = (first: number) => {
+    writes = 0;
+    fx.agent.script = (_req, role) => (role === 'write' && ++writes >= first ? FAIL('draft broke') : undefined);
+  };
+
+  failFrom(1);
+  const first = (await fx.start({ defId: 'first-draft' })).id;
+  await fx.pauseOf(first, 'failure');
+  await rejectsWith(fx.engine.resolve(first, 'draft', 'skip'), 'bad_request', /건너뛰면 다음 검토 단계가 볼 산출물이 없어짐/);
+  await fx.engine.cancel(first);
+
+  failFrom(2);
+  const second = (await fx.start({ defId: 'second-draft' })).id;
+  await fx.pauseOf(second, 'failure');
+  await fx.engine.resolve(second, 'draft', 'skip');
+  const done = await fx.until(second, (r) => r.status === 'done');
+  assert.equal(done.steps.draft.status, 'skipped');
+
+  failFrom(2);
+  const third = (await fx.start({ defId: 'only-review-left' })).id;
+  await fx.pauseOf(third, 'failure');
+  fx.store.update(third, (r) => { r.artifacts.find((a) => a.nodeId === 'design')!.active = false; });
+  await rejectsWith(fx.engine.resolve(third, 'draft', 'skip'), 'bad_request', /다음 사람 확인 단계가 보여 줄 산출물이 없어짐/);
 });

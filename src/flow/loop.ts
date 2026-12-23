@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRecord } from '../shared/usage-limits.js';
-import { jsonFromText } from './agents.js';
+import { jsonFromText, refusedError } from './agents.js';
 import { stepName } from './definition.js';
 import type { AllowedCommand } from './policy.js';
 import { nodeRoles } from './roles.js';
 import {
-  BRIEF_HEAD, STALE, commitAttempt, fail, failAttempt, join, latestActiveBefore, messageOf, notCompleted, reworkNotes, short,
+  BRIEF_HEAD, STALE, commitAttempt, fail, failAttempt, join, messageOf, notCompleted, reworkNotes, short, workBefore,
   type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
@@ -123,7 +123,7 @@ function readProgress(file: string): string {
 function goalOf(ctx: StepContext): string | null {
   const goal = ctx.node.implement!.loop!.goal;
   if ('text' in goal) return isBlank(goal.text) ? null : goal.text.trim();
-  const artifact = latestActiveBefore(ctx.run(), ctx.node.id);
+  const artifact = workBefore(ctx.run(), ctx.node.id);
   if (!artifact) return null;
   const text = ctx.readArtifact(artifact);
   const goalText = goalSection(text) ?? text.trim();
@@ -218,7 +218,7 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
     const judged = parseJudge(c.result.structured ?? (c.result.text ? jsonFromText(c.result.text) : null));
-    if (!judged) return failAttempt(ctx, c.attemptId, JUDGE_SHAPE_ERROR);
+    if (!judged) return failAttempt(ctx, c.attemptId, refusedError(c.result.denied, JUDGE_SHAPE_ERROR));
     if (!ctx.progress((s) => { roundIn(s, no).judge = judged; }, c.attemptId)) return STALE;
   }
 

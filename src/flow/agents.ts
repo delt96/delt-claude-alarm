@@ -97,9 +97,21 @@ const DETAIL_MAX = 200;
 const NAMING = new FlowPolicy(undefined);
 // --mode plan alone let write_file through (measured 2026-12-18); these rules are what stop writes. read_file stays allowed:
 // a read agy would otherwise ask about is auto-denied headless, and that kind of denial ends its turn with an empty answer.
-const GEMINI_DENY_WRITES = JSON.stringify({ permissions: { deny: ['write_file(*)', 'edit_file(*)'], allow: ['read_file(*)'] } });
+// command(*) is denied for the same reason: measured 2026-12-23 with gemini-helium-low, with the rule the model is told of the
+// refusal and still answers (3 of 3), without it the answer is empty (1 of 1).
+const GEMINI_DENY_WRITES = JSON.stringify({ permissions: { deny: ['write_file(*)', 'edit_file(*)', 'command(*)'], allow: ['read_file(*)'] } });
 // agy 1.6.1, measured 2026-12-21: deny rules still refuse mcp(...) under --dangerously-skip-permissions; a search_web(*) rule did not stop search_web.
 const GEMINI_DENY_OUTWARD = JSON.stringify({ permissions: { deny: ['mcp(*)', 'read_url(*)', 'execute_url(*)'] } });
+
+// An answer that cannot be used is mostly the refusal's doing, so the tool comes first. agy's stderr line names only the permission.
+export function refusedError(denied: AgentResult['denied'], error: string): string;
+export function refusedError(denied: AgentResult['denied'], error?: string | null): string | null;
+export function refusedError(denied: AgentResult['denied'], error?: string | null): string | null {
+  if (denied.length === 0) return error ?? null;
+  const tools = denied.map(({ tool, detail }) => tool ?? /the "([^"]+)" permission/.exec(detail)?.[1] ?? '?');
+  return `거부된 도구를 쓰려 함: ${[...new Set(tools)].join(', ')}${error ? ` (${error})` : ''}`;
+}
+
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const clip = (text: string) => (text.length > DETAIL_MAX ? `${text.slice(0, DETAIL_MAX)}…` : text);
 
@@ -380,7 +392,7 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
       status: refused ? 'failed' : r.status,
       text: r.finalText,
       structured: r.result,
-      error: refused ? `거부된 도구를 쓰려 함: ${[...new Set(r.deniedTools.map((d) => d.tool ?? '?'))].join(', ')}` : r.error,
+      error: refused ? refusedError(r.deniedTools) : r.status === 'failed' ? refusedError(r.deniedTools, r.error) : r.error,
       threadRef: r.conversationId ? { ai: 'gemini', id: r.conversationId } : null,
       durationMs: Date.now() - started,
       terminationConfirmed: await allEnded(handles, d),

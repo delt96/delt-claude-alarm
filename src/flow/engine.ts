@@ -5,11 +5,11 @@ import path from 'node:path';
 import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { AGENT_CAPS, jsonFromText, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
+import { AGENT_CAPS, jsonFromText, refusedError, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
 import type { FlowCatalog } from './catalog.js';
 import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
-import { mainPath, stepName } from './definition.js';
+import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
@@ -761,7 +761,7 @@ export class FlowEngine extends EventEmitter {
           });
         } else {
           const target = d.reworkTo ?? node.review?.reworkTo;
-          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['implement']);
+          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['chat', 'write', 'implement']);
           if (problem) throw bad(problem);
           if (resumeBlocked()) return;
           this.write(runId, (r) => {
@@ -799,7 +799,7 @@ export class FlowEngine extends EventEmitter {
           });
         } else if (fixes.length > 0) {
           const target = node.review?.reworkTo;
-          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['implement']);
+          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['chat', 'write', 'implement']);
           if (problem) throw bad(problem);
           if (resumeBlocked()) return;
           const exhausted = step.reworkCount >= (node.review?.maxRework ?? 2) + step.reworkExtra;
@@ -1183,11 +1183,13 @@ export class FlowEngine extends EventEmitter {
     const order = mainPath(def);
     const at = order.indexOf(nodeId);
     const next = order[at + 1] === undefined ? undefined : nodeOf(def, order[at + 1]);
-    if (next?.kind === 'approve' && !activeBefore(run, next.id).some((a) => a.kind === 'prior' || a.nodeId !== nodeId)) {
-      return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
-    }
-    if (next?.kind === 'review' && !order.slice(0, at).some((id) => nodeOf(def, id)?.kind === 'implement' && run.steps[id]?.status === 'done')) {
-      return '건너뛰면 다음 리뷰 단계 앞에 완료된 구현이 없어짐';
+    const hasOtherWork = (before: string) => activeBefore(run, before)
+      .some((a) => a.kind === 'prior' || (a.nodeId !== nodeId && nodeOf(def, a.nodeId)?.kind !== 'review'));
+    if (next?.kind === 'approve' && !hasOtherWork(next.id)) return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
+    if (next?.kind !== 'review') return null;
+    if (reviewTargetOf(def, next) === 'artifact') return hasOtherWork(next.id) ? null : '건너뛰면 다음 검토 단계가 볼 산출물이 없어짐';
+    if (!order.slice(0, at).some((id) => nodeOf(def, id)?.kind === 'implement' && run.steps[id]?.status === 'done')) {
+      return '건너뛰면 다음 검토 단계 앞에 완료된 구현이 없어짐';
     }
     return null;
   }
@@ -1212,6 +1214,7 @@ export class FlowEngine extends EventEmitter {
       delete s.currentAttemptIds;
       delete s.startedAt;
       delete s.endedAt;
+      if (nodeOf(r.definition, id)?.kind === 'review') delete s.reviewRounds;
       // Redoing an earlier step changes what this implementation was built from, so it starts over.
       if (id !== target && nodeOf(r.definition, id)?.kind === 'implement') {
         s.tasksDone = [];
@@ -1677,8 +1680,9 @@ export class FlowEngine extends EventEmitter {
         const current = this.deps.store.get(runId);
         if (!current || !(attemptId ? liveAttempt(current, attemptId) : liveStep(current))) return null;
         // The file is written and registered in one synchronous stretch, so nothing can end the attempt in between.
-        const record = this.artifactRecord(current, nodeId, docDir, artifact.kind, artifact.text, artifact.tasks);
+        const record = this.artifactRecord(current, nodeId, docDir, artifact.kind, artifact.text, artifact.tasks, artifact.review);
         this.write(runId, (r) => {
+          if (artifact.review) for (const a of r.artifacts) if (a.kind !== 'prior' && a.nodeId === nodeId) a.active = false;
           r.artifacts.push(record);
           if (attemptId) r.steps[nodeId].attempts.find((a) => a.id === attemptId)?.checkpoint.artifactIds.push(record.id);
         });
@@ -1752,7 +1756,9 @@ export class FlowEngine extends EventEmitter {
       if (bad?.type === 'fail') return { ok: false, reason: bad.error, called: true };
       const text = result.text ?? '';
       const value = result.structured ?? jsonFromText(text);
-      if (!validConductorAnswer(req.kind, value, text, req.schema)) return { ok: false, reason: '지휘자 응답 형식 오류', called: true };
+      if (!validConductorAnswer(req.kind, value, text, req.schema)) {
+        return { ok: false, reason: refusedError(result.denied, '지휘자 응답 형식 오류'), called: true };
+      }
       return { ok: true, value, text, by: roleLabel(used) };
     });
     const clear = () => {
@@ -1786,7 +1792,7 @@ export class FlowEngine extends EventEmitter {
     }
     const { result } = c;
     if (result.status === 'completed' && result.text && !isBlank(result.text)) return { ok: true, answer: result.text };
-    const why = result.status === 'completed' ? 'AI 답이 비어 있음' : CALL_FAILURE[result.status];
+    const why = result.status === 'completed' ? refusedError(result.denied, 'AI 답이 비어 있음') : CALL_FAILURE[result.status];
     const error = how.cutText() ?? (result.status === 'timedOut' ? ASK_CUT.timeout : `도움 호출 실패: ${result.error ?? why}`);
     return { ok: false, error, called: true };
   }
@@ -2195,7 +2201,7 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private artifactRecord(run: FlowRun, nodeId: string, docDir: string, kind: ArtifactRecord['kind'], text: string, tasks?: PlanTask[]): ArtifactRecord {
+  private artifactRecord(run: FlowRun, nodeId: string, docDir: string, kind: ArtifactRecord['kind'], text: string, tasks?: PlanTask[], review?: ArtifactRecord['review']): ArtifactRecord {
     const stem = stemOf(kind, nodeId);
     const key = stem.toLowerCase();
     // Versions count per file stem, so a node named "report" or "prior" never writes over the run's report or prior file.
@@ -2206,7 +2212,7 @@ export class FlowEngine extends EventEmitter {
     } catch (err) {
       throw new Error(`문서를 쓰지 못함(문서 폴더 ${run.docDirId}): ${messageOf(err)}`);
     }
-    return { id: `${stem}-v${version}`, nodeId, version, file, kind, active: true, ...(tasks && { tasks }), createdAt: this.deps.now() };
+    return { id: `${stem}-v${version}`, nodeId, version, file, kind, active: true, ...(tasks && { tasks }), ...(review && { review }), createdAt: this.deps.now() };
   }
 
   private closeStart(runId: string, made?: { worktree: string; branch: string; baseCommit: string }): void {
