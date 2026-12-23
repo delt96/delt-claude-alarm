@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { prepareEntry, warningsFor, type EntryInput } from '../src/flow/def-store.js';
 import { reviewTargetOf, validateDefinition } from '../src/flow/definition.js';
+import { FlowEngine } from '../src/flow/engine.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { reviewersOf } from '../src/flow/roles.js';
@@ -2405,11 +2406,12 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
   const promptAnswers: (string | null)[] = [];
   const confirmAnswers: boolean[] = [];
   const sockets: any[] = [];
+  const messages: any[] = [];
   const timers: (() => void)[] = [];
   class Socket {
     static OPEN = 1;
     readyState = 1;
-    send() {}
+    send(data: string) { messages.push(JSON.parse(data)); }
     constructor() { sockets.push(this); }
   }
   const window: any = eventTarget();
@@ -2454,7 +2456,8 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
   };
   const notice = () => ($('#notice').hidden ? '' : $('#notice').innerHTML);
   const runTimers = () => timers.splice(0).forEach((timer) => timer());
-  return { $, window, document, storage, calls, requests, prompts, promptDefaults, confirms, promptAnswers, confirmAnswers, push, info, pending, reconnect, notice, runTimers };
+  const open = () => socket().onopen();
+  return { $, window, document, storage, calls, requests, prompts, promptDefaults, confirms, promptAnswers, confirmAnswers, messages, open, push, info, pending, reconnect, notice, runTimers };
 }
 
 const tick = async () => { for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve)); };
@@ -3995,4 +3998,169 @@ test('the whole working style can be built by clicking', async () => {
       fixRounds: [{ upTo: 3, by: 'same' }, { upTo: 5, by: rolesOf(tierRoles.하) }],
     },
   });
+});
+
+type ShapedStep = [id: string, kind: string, label: string, over?: Record<string, unknown>];
+
+function runOf(steps: ShapedStep[], artifacts: [nodeId: string, version: number, over?: Record<string, unknown>][] = []): FlowRun {
+  const definition: any = {
+    id: 'shaped', name: 'shaped', preset: false,
+    nodes: steps.map(([id, kind, label, over], i) => ({ id, kind, label, x: i * 240, y: 0, roles: kind === 'approve' ? [] : [{ ai: 'claude' }], ...over })),
+    edges: steps.slice(1).map(([to], i) => ({ from: steps[i][0], to, kind: 'next' })),
+  };
+  return sddRun({
+    definition,
+    current: steps[0][0],
+    steps: Object.fromEntries(steps.map(([id]) => [id, { nodeId: id, status: 'pending', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] } as StepState])),
+    artifacts: artifacts.map(([nodeId, version, over]) => ({
+      id: nodeId + '-v' + version, nodeId, version, file: nodeId + '.md', kind: nodeId === 'prior' ? 'prior' : 'doc', active: true, createdAt: NOW, ...over,
+    })) as any,
+  });
+}
+
+function approvalRun() {
+  const run = runOf([
+    ['plan', 'write', '구현 계획', { write: { plan: true } }],
+    ['check', 'review', '계획 검토', { review: { target: 'artifact' } }],
+    ['second', 'review', '추가 검토', { review: { target: 'artifact' } }],
+    ['ok', 'approve', '계획 승인', { approve: { reworkTo: 'plan' } }],
+  ], [
+    ['plan', 2, { kind: 'plan' }],
+    ['check', 1, { review: { verdict: 'pass', findings: 0, by: ['claude-opus-5-5 high', 'gpt-6.2-sol xhigh'] } }],
+    ['second', 3, { review: { verdict: 'reject', findings: 2, by: ['gemini-4-neon high'] } }],
+  ]);
+  paused(run, 'ok', { kind: 'approve', artifactId: 'plan-v2', artifactVersion: 2, reviews: ['check-v1', 'second-v3'] });
+  return run;
+}
+
+async function openRun(run: FlowRun) {
+  const { steps, ...summary } = run;
+  const page = await openFlowPage({ runs: [summary] });
+  page.open();
+  chooseView(page, 'runs');
+  page.$('#runs').querySelector('[data-run="run1"]').onclick();
+  await page.pending(RUNS + '/run1').reply(200, { run });
+  return page;
+}
+
+test('the approval shows the plan and sums up its reviews', async () => {
+  const page = await openRun(approvalRun());
+  const html = page.$('#side').innerHTML;
+  assert.match(html, /<h3>사람 확인 — 구현 계획 v2<\/h3>/);
+  assert.ok(html.includes('계획 검토 · 통과 · 지적 0건 · claude-opus-5-5 high, gpt-6.2-sol xhigh'), html);
+  assert.ok(html.includes('추가 검토 · 반려 · 지적 2건 · gemini-4-neon high'), html);
+  const at = ['id="showArtifact"', '검토 결과', '계획 검토 · 통과', '추가 검토 · 반려', 'id="approveBtn"'].map((text) => html.indexOf(text));
+  assert.ok(at.every((pos, i) => pos > (i ? at[i - 1] : 0)), 'order ' + at);
+
+  const buttons = page.$('#side').querySelectorAll('[data-review]');
+  assert.equal(buttons.length, 2);
+  buttons[1].onclick();
+  page.pending('/api/flows/artifacts/run1/second-v3');
+  assert.match(page.$('#side').innerHTML, /산출물 second-v3/);
+
+  page.$('#approveBtn').onclick();
+  assert.deepEqual(page.messages, [{ type: 'flow_decision', runId: 'run1', nodeId: 'ok', visit: 1, action: 'approve', artifactVersion: 2 }]);
+});
+
+test('an approval saved before reviews were listed still opens', async () => {
+  const run = approvalRun();
+  for (const artifact of run.artifacts) delete artifact.review;
+  delete (run.steps.ok.pause as { reviews?: string[] }).reviews;
+  let page = await openRun(run);
+  let html = page.$('#side').innerHTML;
+  assert.match(html, /사람 확인 — 구현 계획 v2/);
+  assert.match(html, /id="approveBtn"/);
+  assert.doesNotMatch(html, /검토 결과/);
+
+  // An old review that ended before the upgrade, approved after it.
+  (run.steps.ok.pause as { reviews?: string[] }).reviews = ['check-v1'];
+  page = await openRun(run);
+  html = page.$('#side').innerHTML;
+  assert.match(html, /<li>계획 검토 v1 <button type="button" data-review="0">보기<\/button><\/li>/);
+  page.$('#side').querySelector('[data-review]').onclick();
+  page.pending('/api/flows/artifacts/run1/check-v1');
+});
+
+test('an approval of an earlier result is titled as one', () => {
+  const { pauseHtml, state } = loadRunView();
+  const run = runOf([['ok', 'approve', '확인']], [['prior', 1]]);
+  const step = paused(run, 'ok', { kind: 'approve', artifactId: 'prior-v1', artifactVersion: 1 });
+  Object.assign(state, { runs: { run1: run } });
+  assert.match(pauseHtml(run, step, run.definition.nodes[0]), /사람 확인 — 이전 산출물 v1/);
+});
+
+test('review names and models are escaped', () => {
+  const { pauseHtml, settingsHtml } = loadRunView();
+  const run = approvalRun();
+  run.definition.nodes[0].label = '<b>계획</b>';
+  run.definition.nodes[1].label = '<i>검토</i>';
+  run.definition.nodes[1].roles = [{ ai: 'claude', model: '<img src=x>' }];
+  run.artifacts[1].review = { verdict: 'pass', findings: 0, by: ['<img src=x>'] };
+  const step = run.steps.ok;
+  const html = pauseHtml(run, step, run.definition.nodes[3]) + settingsHtml(run.definition, run.definition.nodes[1]);
+  assert.doesNotMatch(html, /<b>계획|<i>검토|<img/);
+  assert.ok(html.includes('사람 확인 — &lt;b&gt;계획&lt;/b&gt; v2'), html);
+  assert.ok(html.includes('&lt;i&gt;검토&lt;/i&gt; · 통과 · 지적 0건 · &lt;img src=x&gt;'), html);
+  assert.ok(html.includes('<dt>검토자</dt><dd>&lt;img src=x&gt;</dd>'), html);
+});
+
+test('the page refuses a skip for the same reason as the hub', () => {
+  const { skipRefusal } = loadHelpers(FLOW_HTML);
+  const engineRefusal = (FlowEngine.prototype as any).skipRefusal;
+  const both = (run: FlowRun, nodeId: string, expected: string | null, pause: any = { kind: 'failure', error: 'x' }) => {
+    const step = paused(run, nodeId, pause);
+    assert.equal(engineRefusal.call(null, run, nodeId, step.pause), expected, 'engine at ' + nodeId);
+    assert.equal(skipRefusal(run, step), expected, 'page at ' + nodeId);
+  };
+  const artifactReview: ShapedStep[] = [['draft', 'write', '작성'], ['check', 'review', '검토', { review: { target: 'artifact' } }]];
+  both(runOf(artifactReview), 'draft', '건너뛰면 다음 검토 단계가 볼 산출물이 없어짐');
+  both(runOf(artifactReview, [['prior', 1]]), 'draft', null);
+
+  const diffReview: ShapedStep[] = [['first', 'implement', '구현'], ['draft', 'write', '작성'], ['build', 'implement', '구현 2'], ['check', 'review', '검토']];
+  both(runOf(diffReview.slice(2)), 'build', '건너뛰면 다음 검토 단계 앞에 완료된 구현이 없어짐');
+  const built = runOf(diffReview);
+  built.steps.first.status = 'done';
+  both(built, 'build', null);
+
+  const approval: ShapedStep[] = [
+    ['design', 'write', '설계'], ['check', 'review', '검토', { review: { target: 'artifact' } }], ['draft', 'write', '작성'], ['ok', 'approve', '승인'],
+  ];
+  both(runOf(approval, [['check', 1]]), 'draft', '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐');
+  both(runOf(approval, [['design', 1], ['check', 1]]), 'draft', null);
+
+  both(runOf(artifactReview, [['prior', 1]]), 'draft', '한도 대기는 건너뛸 수 없음', { kind: 'limit_wait' });
+});
+
+test('step settings list each reviewer, what they read and where the work goes back', () => {
+  const { settingsRows } = loadHelpers(FLOW_HTML);
+  const run = runOf([
+    ['design', 'chat', '설계'],
+    ['check', 'review', '설계 검토', { roles: [{ ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' }], review: { target: 'artifact', more: [[{ ai: 'claude' }, { ai: 'codex' }]] } }],
+    ['build', 'implement', '구현'],
+    ['final', 'review', '최종 검토', { review: { reworkTo: 'build', maxRework: 1 } }],
+  ]);
+  const rows = (id: string) => Object.fromEntries(plain(settingsRows(run.definition, run.definition.nodes.find((n) => n.id === id))));
+  assert.deepEqual(rows('check'), {
+    종류: '검토', '검토자 1': 'Sol high', '검토자 2': 'Claude → Codex', '검토할 것': '앞 단계 결과 (설계)',
+    '반려 시 되돌림': '없음(결과를 다음 단계로)', '실패 시': '멈추고 묻기', 지시문: '기본 지시문',
+  });
+  assert.deepEqual(rows('final'), {
+    종류: '검토', 검토자: 'Claude', '검토할 것': '이 실행의 코드 변경 전체',
+    '반려 시 되돌림': '구현', '최대 되돌림': '1회', '실패 시': '멈추고 묻기', 지시문: '기본 지시문',
+  });
+  const chat = run.definition.nodes[0];
+  for (const [aiStarts, text] of [[undefined, '앞 단계의 결과가 있으면'], [true, '켜짐'], [false, '꺼짐']] as const) {
+    chat.chat = aiStarts === undefined ? undefined : { aiStarts };
+    assert.equal(rows('design')['AI가 먼저 시작'], text);
+  }
+  assert.equal(rows('build')['AI가 먼저 시작'], undefined);
+});
+
+test('limit cells and the run bar count every reviewer', () => {
+  const { limitKindFor, comboText } = loadHelpers(FLOW_HTML);
+  const node = { kind: 'review', roles: [{ ai: 'claude', model: 'claude-opus-5-5' }], review: { more: [[{ ai: 'codex', model: 'gpt-6.2-sol' }], [{ ai: 'claude' }, { ai: 'gemini' }]] } };
+  for (const ai of ['claude', 'codex', 'gemini']) assert.equal(limitKindFor(node, ai), 'review', ai);
+  assert.equal(limitKindFor({ ...node, review: {} }, 'codex'), undefined);
+  assert.equal(limitKindFor(null, 'codex'), undefined);
+  assert.equal(comboText(node), '검토 · Opus, Sol, Claude 동시');
 });

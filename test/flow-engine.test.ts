@@ -110,7 +110,7 @@ test('(b) a failure with onFail ask stops at a failure pause', async (t) => {
   assert.ok(pause.kind === 'failure' && /boom/.test(pause.error) && !pause.permission);
   assert.equal(run.steps.implement.attempts.at(-1)!.outcome, 'failed');
   // Skipping the only implementation would leave the review with nothing done before it.
-  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /구현/);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'skip'), 'bad_request', /건너뛰면 다음 검토 단계 앞에 완료된 구현이 없어짐/);
 });
 
 test('(b) onFail skip hands the skipped step input to the next step', async (t) => {

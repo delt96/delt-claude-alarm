@@ -1189,7 +1189,7 @@ export class FlowEngine extends EventEmitter {
     if (next?.kind !== 'review') return null;
     if (reviewTargetOf(def, next) === 'artifact') return hasOtherWork(next.id) ? null : '건너뛰면 다음 검토 단계가 볼 산출물이 없어짐';
     if (!order.slice(0, at).some((id) => nodeOf(def, id)?.kind === 'implement' && run.steps[id]?.status === 'done')) {
-      return '건너뛰면 다음 리뷰 단계 앞에 완료된 구현이 없어짐';
+      return '건너뛰면 다음 검토 단계 앞에 완료된 구현이 없어짐';
     }
     return null;
   }
