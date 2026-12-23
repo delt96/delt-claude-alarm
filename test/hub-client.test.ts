@@ -41,6 +41,80 @@ test('registration extras are sent and can be refreshed', async () => {
   }
 });
 
+test('registering again keeps the last status until something answers the session', async () => {
+  const id = 'st1';
+  const client = new HubClient(id, id, '127.0.0.1', PORT, TOKEN);
+  const seen = () => (hub as any).sessions.get(id);
+  // Sent on the channel socket directly, so the hub itself does not end the wait.
+  const deliver = (msg: object) => (hub as any).channelSockets.get(id).send(JSON.stringify(msg));
+  const got: any[] = [];
+  client.onMessage((m) => { got.push(m); });
+  const infos = () => got.filter((m) => m.type === 'hub_info').length;
+  const again = async () => {
+    const before = infos();
+    client.reregister();
+    await until(() => infos() > before);
+    return seen();
+  };
+  client.connect();
+  try {
+    await until(() => infos() === 1);
+    assert.equal(seen().status, 'idle');
+    client.send({ type: 'status', sessionId: id, status: 'waiting_input' });
+    const { status, waitingSince } = await again();
+    assert.equal(status, 'waiting_input');
+    assert.equal(typeof waitingSince, 'number');
+    assert.equal((await again()).waitingSince, waitingSince);
+
+    client.send({ type: 'question_delivery', sessionId: id, requestId: 'q', ok: false });
+    deliver({ type: 'message_to_session', sessionId: 'someone-else', content: 'hi' });
+    await until(() => got.some((m) => m.type === 'message_to_session'));
+    assert.equal((await again()).status, 'waiting_input');
+
+    const ways: Array<[string, () => void]> = [
+      ['message', () => deliver({ type: 'message_to_session', sessionId: id, content: 'hi' })],
+      ['image', () => deliver({ type: 'image_to_session', sessionId: id, imagePath: 'x.png', mimeType: 'image/png' })],
+      ['answer', () => client.send({ type: 'question_delivery', sessionId: id, requestId: 'q', ok: true })],
+      ['terminal', () => client.send({ type: 'terminal_prompt', sessionId: id })],
+      ['away', () => client.endWaiting()],
+    ];
+    for (const [name, act] of ways) {
+      client.send({ type: 'status', sessionId: id, status: 'waiting_input' });
+      const count = got.length;
+      act();
+      if (name === 'message' || name === 'image') await until(() => got.length > count);
+      assert.equal((await again()).status, 'working', name);
+    }
+
+    client.send({ type: 'status', sessionId: id, status: 'idle' });
+    client.endWaiting();
+    client.disconnect();
+    client.connect();
+    const before = infos();
+    await until(() => infos() > before);
+    assert.equal(seen().status, 'idle');
+  } finally {
+    client.disconnect();
+  }
+});
+
+test('a registration with its own status is not changed by the statuses that were sent', async () => {
+  const id = 'codex:st2';
+  const client = new HubClient(id, id, '127.0.0.1', PORT, TOKEN, () => undefined, () => ({ agentKind: 'codex', status: 'idle' }));
+  let infos = 0;
+  client.onMessage((m) => { if (m.type === 'hub_info') infos++; });
+  client.connect();
+  try {
+    await until(() => infos === 1);
+    client.send({ type: 'status', sessionId: id, status: 'waiting_input' });
+    client.reregister();
+    await until(() => infos === 2);
+    assert.equal((hub as any).sessions.get(id).status, 'idle');
+  } finally {
+    client.disconnect();
+  }
+});
+
 test('disconnect does not schedule a reconnect', async () => {
   const client = new HubClient('x2', 'x2', '127.0.0.1', PORT, TOKEN);
   client.connect();
