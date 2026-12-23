@@ -25,7 +25,6 @@ function fresh() {
     composing: false,
     usageLimits: null,
     workflows: [],
-    workflowChips: {},
     canConfigure: false,
     settingsPane: undefined,
     language: 'en',
@@ -36,6 +35,14 @@ function fresh() {
     railOpen: false,
     unseenNotifications: 0,
     drafts: {},  // sessionId -> { text, image }
+    sessionsKnown: false,  // the hub has sent its list
+    forgetTimers: {},  // sessionId -> timer that clears what is kept of a session that is gone
+    renaming: null,
+    dragging: null,
+    drawings: new Map(),
+    handlers: new Map(),
+    viewOpeners: new Map(),
+    visibleView: null,
   };
 }
 

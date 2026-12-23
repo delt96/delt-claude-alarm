@@ -19,6 +19,7 @@
 <link rel="stylesheet" href="/assets/css/tokens.css" onerror="needRestart()">
 <link rel="stylesheet" href="/assets/css/base.css" onerror="needRestart()">
 <link rel="stylesheet" href="/assets/css/layout.css" onerror="needRestart()">
+<link rel="stylesheet" href="/assets/css/list.css" onerror="needRestart()">
 <link rel="stylesheet" href="/assets/css/pages.css" onerror="needRestart()">
 <!-- blocking="render": the first paint already has the chosen theme and language. -->
 <script type="module" src="/assets/js/boot.js" blocking="render" onerror="needRestart()"></script>
@@ -55,6 +56,7 @@ claude-alarm hub start -d</pre>
     <div class="side-list">
       <h2 class="group" data-t="list.sessions"></h2>
       <div id="sessionsList"></div>
+      <p class="muted" id="sessionsEmpty" data-t="list.empty" hidden></p>
     </div>
     <div class="usage"></div>
     <div class="foot">

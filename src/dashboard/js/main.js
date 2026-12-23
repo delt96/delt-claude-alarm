@@ -1,7 +1,10 @@
 import { $, refreshTimes, setText } from './dom.js';
 import { applyLanguage, setLanguageSetting, t } from './i18n.js';
 import { checkAuth, initLogin, showLogin } from './login.js';
+import { initPermissions } from './permissions.js';
+import { initQuestions } from './questions.js';
 import { refresh, refreshAll, register } from './render.js';
+import { initSessions } from './sessions.js';
 import { connect, on, send } from './socket.js';
 import { loadStored, state } from './state.js';
 import { initTheme } from './theme.js';
@@ -49,6 +52,9 @@ export function start() {
   register('times', () => refreshTimes(document, Date.now()));
   setInterval(() => refresh('times'), TIMES_MS);
 
+  initSessions();
+  initPermissions();
+  initQuestions();
   on('language', takeLanguage);
   on('hub_info', ({ features }) => offerRoutines(Array.isArray(features) && features.includes('flow')));
 

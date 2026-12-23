@@ -121,6 +121,9 @@ components:
     hover: "{colors.raised}"
     selected-background: "{colors.active}"
     selected-line: "오른쪽 끝 2px {colors.focus}"
+    note: "{colors.note}, 600"
+    unread: "1px solid {colors.control}, {rounded.control}, 0 4px, 숫자 600"
+    drop-line: "놓을 자리에 2px {colors.focus}"
   row-waiting:
     description: "기다리는 이유에만 노란 바탕을 깐다. 줄 전체는 칠하지 않는다."
     backgroundColor: "{colors.wait}"
@@ -253,7 +256,12 @@ components:
 |---|---|
 | 로고 | 전등 모양. 연결되면 `wait`로 채우고, 끊기면 테두리만 남긴 채 이름 아래에 "연결 끊김"을 적는다. 깜빡이지 않는다 |
 | 목록 줄 | 위에 1px `rule` 선. 이름 550, 오른쪽에 상태나 시각, 둘째 줄은 `muted` 12px. 마우스를 올리면 `raised`, 고르면 `active` 바탕과 오른쪽 끝 2px `focus` 선 |
-| 기다리는 줄 | 이유 글에만 `wait` 바탕, 좌우 6px. 줄의 바탕은 그대로 |
+| 줄의 둘째 줄 | 종류, 폴더, 토큰 수, 워크플로 수, 안내를 ` · `로 잇는다. 안내만 `note` 600이다. 자리가 모자라면 폴더부터 줄이고 안내는 줄이지 않는다 |
+| 기다리는 줄 | 이유 글에만 `wait` 바탕, 좌우 6px. 줄의 바탕은 그대로. 오른쪽 위에는 상태 대신 기다린 시간을 적는다 |
+| 읽지 않은 수 | 상태 앞에 1px `control` 테두리를 두른 숫자. 바탕색은 없다 |
+| 줄의 손잡이와 닫기 | 손잡이는 왼쪽 여백 16px 안의 점 여섯 개, 닫기는 둘째 줄 오른쪽 끝의 ×. 마우스를 올리면 나오고 닫기는 초점이 가도 나온다. 터치 화면과 720px 이하에서는 늘 보인다. 닫기를 한 번 누르면 `bad-text` 600으로 되묻는다 |
+| 줄의 이름 고치기 | 이름 자리에 1px `control` 테두리의 입력칸. 쓸 수 없는 이름이면 테두리와 바로 아래 이유가 `bad-text` |
+| 줄 옮기기 | 끄는 줄은 흐리게(40%), 놓을 자리는 줄 사이의 2px `focus` 선 |
 | 버튼 | 높이 30px, 1px `control` 테두리, 바탕 없음. 마우스를 올리면 `raised` |
 | 주 버튼 | `primary` 바탕에 `primary-ink` 글, 굵기 600. 한 화면이나 한 자리에 하나 |
 | 거절·삭제 버튼 | 보통 버튼에 글만 `bad-text` |

@@ -39,25 +39,6 @@ test('formatTokens shortens counts and hides empty ones', () => {
 
 const chip = (html: string) => html.match(/<span class="token-chip[^"]*"[^>]*>.*?<\/span><\/span>|<span class="token-chip[^"]*"[^>]*>[^<]*<\/span>/)?.[0] ?? '';
 
-test('the count sits in a chip next to the status, not in the folder line', () => {
-  const { ctx, list } = load({ s1: session({ contextTokens: 132854 }) });
-  ctx.renderSessions();
-  assert.doesNotMatch(list.innerHTML, /session-cwd"[^>]*>[^<]*133k/);
-  assert.match(list.innerHTML, /<div class="session-chips"><span class="session-status idle">idle<\/span><span class="token-chip level-plain" title="Context: 132,854 tokens">133k<\/span><\/div>/);
-});
-
-test('a card without a count shows no chip', () => {
-  const { ctx, list } = load({ s1: session({}), s2: { ...session({ contextTokens: 0 }), id: 's2', cwd: undefined } });
-  ctx.renderSessions();
-  assert.doesNotMatch(list.innerHTML, /token-chip/);
-});
-
-test('a card without a folder still shows the chip', () => {
-  const { ctx, list } = load({ s1: session({ cwd: undefined, contextTokens: 2000 }) });
-  ctx.renderSessions();
-  assert.match(chip(list.innerHTML), />2k</);
-});
-
 test('the chip shows the change since the last update, up or down', () => {
   const { ctx, list } = load({
     s1: session({ contextTokens: 312_000, contextTokensDelta: 4_120 }),
@@ -71,31 +52,14 @@ test('the chip shows the change since the last update, up or down', () => {
   assert.match(chip(down), /-180,000 since the last update/);
 });
 
-test('levels follow claude-jev-advisor: red near auto-compact, yellow when it suggests a command, green from minTokens', () => {
+test('the chip title tells where auto-compact starts and what the advisor suggests', () => {
   const card = (contextTokens: number, control?: object) => {
     const { ctx, list } = load({ s1: session({ contextTokens, control }) });
     ctx.renderSessions();
     return chip(list.innerHTML);
   };
-  assert.match(card(249_999), /level-plain/);
-  assert.match(card(250_000), /level-green/);
-  assert.match(card(250_000, { busy: false }), /level-green/);
-  assert.match(card(150_000, { busy: false, greenFrom: 120_000 }), /level-green/);
-  assert.match(card(110_000, { busy: false, greenFrom: 120_000 }), /level-plain/);
-  const yellow = card(100_000, { busy: false, advice: 'compact' });
-  assert.match(yellow, /level-yellow/);
-  assert.match(yellow, /\/compact<\/span>/);
-  assert.match(yellow, /Advisor suggests \/compact/);
+  assert.match(card(100_000, { busy: false, advice: 'compact' }), /Advisor suggests \/compact/);
   const red = card(870_300, { busy: false, advice: 'clear', compactAt: 967_000, redFrom: 773_600 });
-  assert.match(red, /level-red/);
-  assert.match(red, /<span class="token-note">10% left<\/span>/);
   assert.match(red, /auto-compact at 967,000/);
   assert.match(red, /Advisor suggests \/clear/);
-  assert.match(card(773_599, { busy: false, compactAt: 967_000, redFrom: 773_600 }), /level-green/);
-});
-
-test('the advisor dot is gone from the folder line', () => {
-  const { ctx, list } = load({ s1: session({ contextTokens: 2000, control: { busy: false, advice: 'compact' } }) });
-  ctx.renderSessions();
-  assert.doesNotMatch(list.innerHTML, /advice-dot/);
 });

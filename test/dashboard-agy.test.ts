@@ -44,7 +44,7 @@ function load(sessions: Record<string, any>, selected: string | null = null) {
     clearPendingImage: () => {},
   };
   vm.createContext(ctx);
-  const names = ['sessionDisplayName', 'agentName', 'normName', 'folderName', 'sessionNames', 'mentionTargets', 'inputLock', 'applyInputLock', 'updateImageUI', 'canAttachImage', 'selectSession', 'renderSessions'];
+  const names = ['sessionDisplayName', 'normName', 'folderName', 'sessionNames', 'mentionTargets', 'inputLock', 'applyInputLock', 'updateImageUI', 'canAttachImage', 'selectSession', 'renderSessions'];
   vm.runInContext(names.map(fnSource).join('\n'), ctx);
   return { ctx, nodes };
 }
@@ -53,29 +53,12 @@ const sess = (id: string, extra: Record<string, unknown> = {}) => ({
   id, name: id, status: 'idle', connectedAt: 0, isLocal: true, ...extra,
 });
 
-test('agentName calls an agy session agy', () => {
-  const { ctx } = load({});
-  assert.equal(ctx.agentName({ agentKind: 'agy' }), 'agy');
-  assert.equal(ctx.agentName({ agentKind: 'codex' }), 'Codex');
-  assert.equal(ctx.agentName({}), 'Claude');
-});
-
 test('inputLock gives the placeholder for agy and null for the others', () => {
   const { ctx } = load({});
   assert.equal(ctx.inputLock({ agentKind: 'agy' }), PLACEHOLDER);
   assert.equal(ctx.inputLock({ agentKind: 'codex' }), null);
   assert.equal(ctx.inputLock({}), null);
   assert.equal(ctx.inputLock(undefined), null);
-});
-
-test('the session card shows an agy badge only for agy sessions', () => {
-  const { ctx, nodes } = load({ a: sess('a', { agentKind: 'agy' }), c: sess('c', { agentKind: 'claude' }), x: sess('x', { agentKind: 'codex' }) });
-  ctx.renderSessions();
-  const cards = nodes['#sessionsList'].innerHTML.split('<div class="session-card');
-  const card = (id: string) => cards.find((c: string) => c.includes(`data-id="${id}"`)) as string;
-  assert.ok(card('a').includes('<span class="agent-badge">agy</span>'));
-  assert.ok(!card('c').includes('agent-badge'));
-  assert.ok(card('x').includes('<span class="agent-badge">Codex</span>'));
 });
 
 test('selecting an agy session locks input, send and attach; switching back restores them', () => {

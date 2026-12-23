@@ -35,37 +35,25 @@ test('workflow lines truncate left text and reserve space for right-hand values'
   assert.match(panel.innerHTML, /<div class="wf-line"><span><span class="wf-labels">.*?<\/span><\/span><span><span [^>]+>2\.9M out<\/span><\/span><\/div>/);
 });
 
-function load(opts: { sessions?: Record<string, any>; workflows?: any[]; noWorkflowState?: boolean } = {}) {
+function load(opts: { sessions?: Record<string, any>; workflows?: any[] } = {}) {
   const start = html.indexOf('  function formatTokens(n) {');
   const end = html.indexOf('  function bindSessionCards(el) {');
   assert.ok(start > 0 && end > start, 'anchors not found');
   const sessions = opts.sessions ?? {};
-  const list = { innerHTML: '' };
   const panel = { innerHTML: '', hidden: true };
-  const state: Record<string, any> = { sessions, selectedSession: null, unread: {}, closeArmed: null };
-  if (!opts.noWorkflowState) {
-    state.workflows = opts.workflows ?? [];
-    state.workflowChips = {};
-  }
   const ctx: Record<string, any> = {
-    $: (sel: string) => (sel === '#sessionsList' ? list : sel === '#workflowsPanel' ? panel : null),
-    state,
-    getOrderedSessionIds: () => Object.keys(sessions),
+    $: (sel: string) => (sel === '#workflowsPanel' ? panel : null),
+    state: { sessions, workflows: opts.workflows ?? [] },
     sessionDisplayName: (s: any) => s.name,
-    closeStep: () => 'arm',
-    bindSessionCards: () => {},
-    updateImageUI: () => {},
     esc: (s: string) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
   };
   vm.createContext(ctx);
   vm.runInContext(html.slice(start, end), ctx);
-  return { ctx, list, panel };
+  return { ctx, panel };
 }
 
 const text = (s: string) =>
   s.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-
-const card = (id: string, name = id) => ({ id, name, status: 'idle', connectedAt: 0, cwd: 'C:\\w\\app' });
 
 const NOW = new Date(2026, 10, 25, 13, 0).getTime();
 const at = (h: number, m: number) => new Date(2026, 10, 25, h, m).getTime();
@@ -78,36 +66,6 @@ const running = {
 const finished = (o: object) => ({
   runId: 'wf_f-1', name: 'f', status: 'completed', sessionId: 's1', session: 'meeting-notes-b4',
   phases: [], agentsStarted: 3, agentsFinished: 3, runningLabels: [], ...o,
-});
-
-test('a session with a running workflow gets a chip, others do not', () => {
-  const { ctx, list } = load({
-    sessions: { s1: card('s1'), s2: card('s2') },
-    workflows: [running, { ...running, runId: 'wf_b-2', status: 'completed', agentsStarted: 5, agentsFinished: 5 }],
-  });
-  ctx.renderSessions();
-  const [s1, s2] = list.innerHTML.split('data-id="s2"');
-  assert.ok(s1.includes('<span class="workflow-chip" title="law-secretary-demo-build">⚙ 1 · 19/21</span>'), s1);
-  assert.doesNotMatch(s2, /workflow-chip/);
-});
-
-test('cards re-render only when a chip changes', () => {
-  const { ctx } = load({ sessions: { s1: card('s1') } });
-  let calls = 0;
-  ctx.renderSessions = () => { calls++; };
-  ctx.applyWorkflows([running]);
-  assert.equal(calls, 1);
-  ctx.applyWorkflows([{ ...running, outputTokens: 3_000_000 }]);
-  assert.equal(calls, 1);
-  ctx.applyWorkflows([]);
-  assert.equal(calls, 2);
-});
-
-test('the token chip test context without state.workflows still renders', () => {
-  const { ctx, list } = load({ sessions: { s1: card('s1') }, noWorkflowState: true });
-  ctx.renderSessions();
-  assert.match(list.innerHTML, /session-card/);
-  assert.doesNotMatch(list.innerHTML, /workflow-chip/);
 });
 
 test('a running row shows name, target guess, phase, progress, labels and tokens', () => {
@@ -226,18 +184,14 @@ test('names and labels are escaped', () => {
 });
 
 test('quotes in workflow text cannot leave an attribute', () => {
-  const { ctx, panel, list } = load({
-    sessions: { s1: card('s1') },
+  const { ctx, panel } = load({
     workflows: [
       { ...running, name: 'a"b', targetRepo: 'C:\\q"x' },
       finished({ runId: 'wf_e-1', name: 'f', status: 'failed', finishedAt: at(12, 57), durationMs: 4600, error: 'bad "x" onmouseover="alert(1)"' }),
     ],
   });
   ctx.renderWorkflows(NOW);
-  ctx.renderSessions();
   assert.doesNotMatch(panel.innerHTML, /onmouseover="/);
-  assert.doesNotMatch(list.innerHTML, /onmouseover="/);
-  assert.match(list.innerHTML, /<span class="workflow-chip" title="a&quot;b">/);
   assert.match(panel.innerHTML, /title="C:\\q&quot;x"/);
   assert.match(panel.innerHTML, /title="✗ f · 12:57 · 5s · bad &quot;x&quot; onmouseover=&quot;alert\(1\)&quot;"/);
 });

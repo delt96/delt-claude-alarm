@@ -35,12 +35,3 @@ test('adapters on PCs with the same name are told apart by their id', () => {
   ]);
   assert.deepEqual(Array.from(labels), ['pc (abcd)', 'pc (ef56)', 'other']);
 });
-
-test('closing takes a second click between 0.4 and 3 seconds after the first', () => {
-  const { closeStep } = loadCodexHelpers();
-  assert.equal(closeStep(null, 1000), 'arm');
-  assert.equal(closeStep(1000, 1200), 'wait');
-  assert.equal(closeStep(1000, 1400), 'close');
-  assert.equal(closeStep(1000, 3999), 'close');
-  assert.equal(closeStep(1000, 4000), 'arm');
-});
