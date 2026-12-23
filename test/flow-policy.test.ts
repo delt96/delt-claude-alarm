@@ -169,6 +169,29 @@ test('bad disabledAis entries are reported and ignored', () => {
   assert.equal(text.combosFor('codex').length, 1);
 });
 
+test('a wrong pauseAt value keeps the default of that AI and is reported', () => {
+  const mixed = new FlowPolicy({ pauseAt: { claude: '80%', codex: 0, gemini: 40 } });
+  assert.deepEqual(mixed.pauseAt(), { claude: 80, codex: 80, gemini: 40 });
+  assert.deepEqual(mixed.problems(), [
+    'pauseAt.claude must be an integer from 1 to 100.',
+    'pauseAt.codex must be an integer from 1 to 100.',
+  ]);
+
+  const partial = new FlowPolicy({ pauseAt: { codex: 30 } });
+  assert.deepEqual(partial.pauseAt(), { claude: 80, codex: 30, gemini: 85 });
+  assert.deepEqual(partial.problems(), []);
+
+  const list = new FlowPolicy({ pauseAt: [] });
+  assert.deepEqual(list.pauseAt(), { claude: 80, codex: 80, gemini: 85 });
+  assert.deepEqual(list.problems(), ['pauseAt must be an object.']);
+
+  const outside = new FlowPolicy({ pauseAt: { claude: 101, codex: 50.5, gemini: 100 } });
+  assert.deepEqual(outside.pauseAt(), { claude: 80, codex: 80, gemini: 100 });
+  assert.equal(outside.problems().length, 2);
+
+  assert.deepEqual(new FlowPolicy(undefined).pauseAt(), { claude: 80, codex: 80, gemini: 85 });
+});
+
 test('reports non-array lists and treats them as empty', () => {
   const policy = new FlowPolicy({ combos: {}, repos: 'alarm', docDirs: null });
   assert.equal(policy.isEmpty(), true);

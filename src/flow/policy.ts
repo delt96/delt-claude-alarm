@@ -3,9 +3,10 @@ import { findOnPath } from '../codex/transport.js';
 import { isSafeId } from '../shared/control-protocol.js';
 import type { FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
+import { DEFAULT_PAUSE_AT } from './limits.js';
 import type { ModelBook } from './models.js';
 import { isBlank } from './text.js';
-import type { Ai } from './types.js';
+import type { Ai, PauseAt } from './types.js';
 
 type ModelEffort = { model: string; effort: string };
 
@@ -56,6 +57,7 @@ export class FlowPolicy {
   private readonly docDirs: Map<string, string>;
   private readonly commands: Map<string, AllowedCommand>;
   private readonly fullAccess: boolean;
+  private readonly pausePercents: PauseAt;
   private readonly models?: Pick<ModelBook, 'has' | 'view'>;
   private readonly configProblems: string[] = [];
 
@@ -87,11 +89,28 @@ export class FlowPolicy {
     this.repos = this.readPaths('repos', cfg?.repos);
     this.docDirs = this.readPaths('docDirs', cfg?.docDirs);
     this.commands = this.readCommands(cfg?.commands, platform, env);
+    this.pausePercents = this.readPauseAt(cfg?.pauseAt);
     const fullAccess = cfg?.allowFullAccessImplement;
     this.fullAccess = fullAccess === undefined || fullAccess === true;
     if (fullAccess !== undefined && typeof fullAccess !== 'boolean') {
       this.configProblems.push('allowFullAccessImplement must be a boolean.');
     }
+  }
+
+  private readPauseAt(value: unknown): PauseAt {
+    const pauseAt = { ...DEFAULT_PAUSE_AT };
+    if (value === undefined) return pauseAt;
+    if (!isRecord(value)) {
+      this.configProblems.push('pauseAt must be an object.');
+      return pauseAt;
+    }
+    for (const ai of Object.keys(pauseAt) as Ai[]) {
+      const percent = value[ai];
+      if (percent === undefined) continue;
+      if (typeof percent === 'number' && Number.isInteger(percent) && percent >= 1 && percent <= 100) pauseAt[ai] = percent;
+      else this.configProblems.push(`pauseAt.${ai} must be an integer from 1 to 100.`);
+    }
+    return pauseAt;
   }
 
   private readList(field: string, value: unknown): unknown[] {
@@ -186,5 +205,6 @@ export class FlowPolicy {
   }
 
   allowFullAccess(): boolean { return this.fullAccess; }
+  pauseAt(): PauseAt { return { ...this.pausePercents }; }
   problems(): string[] { return [...this.configProblems]; }
 }

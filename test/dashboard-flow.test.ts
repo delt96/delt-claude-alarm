@@ -5,11 +5,12 @@ import vm from 'node:vm';
 import { prepareEntry, warningsFor, type EntryInput } from '../src/flow/def-store.js';
 import { reviewTargetOf, validateDefinition } from '../src/flow/definition.js';
 import { FlowEngine } from '../src/flow/engine.js';
+import { isCopiedWait, servingRoles, waitLists } from '../src/flow/limit-wait.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { reviewersOf } from '../src/flow/roles.js';
 import { nameKey } from '../src/flow/text.js';
-import type { FlowDefinition, FlowRun, RoleList, StepState } from '../src/flow/types.js';
+import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, StepState } from '../src/flow/types.js';
 
 const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
 const INDEX_HTML = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
@@ -28,12 +29,14 @@ function loadHelpers(html: string, expose: string[] = []) {
 
 function loadRunView() {
   const ctx = loadHelpers(FLOW_HTML);
-  const state = { runs: {}, rulingPicks: new Map(), openTasks: new Set<string>(), decisionBusy: null };
+  const state = { runs: {}, rulingPicks: new Map(), limitPicks: new Map(), openTasks: new Set<string>(), decisionBusy: null };
   const sent: unknown[] = [];
+  const posts: unknown[] = [];
   const bar = { innerHTML: '', querySelectorAll: () => [] };
   const side = { innerHTML: '', dataset: {}, querySelector: () => null, querySelectorAll: () => [] };
   Object.assign(ctx, {
     state, WebSocket: { OPEN: 1 }, socket: { readyState: 1, send: (data: string) => sent.push(JSON.parse(data)) },
+    api: async (_method: string, path: string, body: unknown) => { posts.push([path, body]); },
     setFlash() {}, wireSide() {}, currentRun: () => Object.values(state.runs)[0],
     graphSource: () => {
       const run = ctx.currentRun();
@@ -54,7 +57,7 @@ function loadRunView() {
     assert.ok(from > 0 && to > from, start);
     vm.runInContext(FLOW_HTML.slice(from, to), ctx);
   }
-  return { ...ctx, state, sent, bar, side };
+  return { ...ctx, state, sent, posts, bar, side };
 }
 
 // Values made in the sandbox have the sandbox's prototypes; compare them as plain data.
@@ -469,15 +472,15 @@ test('the main path follows next edges and a rework range runs from the target t
   assert.deepEqual(plain(reworkRange(path, 'approve', 'nope')), []);
 });
 
-test('limit view: Gemini blocks under 15% left with its reset time and says it is a group limit', () => {
+test('limit view: Gemini blocks at 85% used with its reset time and says it is a group limit', () => {
   const { limitView } = loadHelpers(FLOW_HTML);
   const resetsAt = NOW + 90 * MIN;
   const v = plain(limitView('gemini', { fiveHour: { usedPercent: 86, resetsAt }, sevenDay: { usedPercent: 10, resetsAt: NOW + 3 * 86_400_000 }, updatedAt: NOW - MIN }, 'write', NOW));
   assert.equal(v.blocked, true);
   assert.equal(v.resetsAt, resetsAt);
-  assert.match(v.reason, /5시간 잔여 14%/);
+  assert.match(v.reason, /5시간 86% 사용/);
   assert.match(v.reason, /그룹 한도/);
-  assert.match(v.threshold, /5시간 잔여 15% 미만/);
+  assert.match(v.threshold, /5시간 사용 85% 이상/);
   const five = v.windows.find((w: any) => w.key === 'fiveHour');
   assert.equal(five.used, 86);
   assert.equal(five.left, 14);
@@ -489,6 +492,28 @@ test('limit view: Gemini blocks under 15% left with its reset time and says it i
   assert.equal(chat.resetsAt, null);
   const notChat = plain(limitView('gemini', { fiveHour: { usedPercent: 10, resetsAt }, sevenDay: { usedPercent: 80, resetsAt: null }, updatedAt: NOW }, 'write', NOW));
   assert.equal(notChat.blocked, false);
+});
+
+test('the page uses the percentages of the hub', () => {
+  const { limitView, limitCellText } = loadHelpers(FLOW_HTML);
+  const at = { claude: 80, codex: 20, gemini: 85 };
+  const snapshot = { fiveHour: { usedPercent: 30, resetsAt: NOW + MIN }, updatedAt: NOW };
+  const lowered = limitView('codex', snapshot, 'write', NOW, at);
+  assert.equal(lowered.blocked, true);
+  assert.match(limitCellText(lowered), /기준 5시간 사용 20% 이상/);
+  assert.equal(limitView('codex', snapshot, 'write', NOW).blocked, false);
+
+  const week = (used: number) => limitView('codex', { fiveHour: { usedPercent: 10, resetsAt: NOW + MIN }, sevenDay: { usedPercent: used, resetsAt: NOW + 5 * MIN }, updatedAt: NOW }, 'write', NOW, at);
+  const full = plain(week(100));
+  assert.equal(full.blocked, true);
+  assert.equal(full.reason, 'Codex 주간 100% 사용');
+  assert.equal(full.threshold, '주간 사용 100%이면 차단');
+  assert.equal(full.resetsAt, NOW + 5 * MIN);
+  assert.match(limitCellText(full), /기준 5시간 사용 20% 이상, 주간 사용 100%/);
+  const open = plain(week(99));
+  assert.equal(open.blocked, false);
+  assert.doesNotMatch(limitCellText(open), /주간 사용 100%/);
+  assert.doesNotMatch(open.threshold, /주간 사용 100%/);
 });
 
 test('limit view: an expired window reads 0%, a missing reading is unknown and never blocks', () => {
@@ -729,7 +754,7 @@ test('limit cells show the blocking threshold, not only in the tooltip', () => {
   assert.match(codex, /기준 5시간 사용 80% 이상/);
   const gemini = limitCellText(limitView('gemini', { fiveHour: { usedPercent: 90, resetsAt: NOW + MIN }, sevenDay: { usedPercent: 10, resetsAt: null }, updatedAt: NOW }, 'chat', NOW));
   assert.match(gemini, /차단/);
-  assert.match(gemini, /기준 5시간 잔여 15% 미만, 대화 단계는 주간 잔여 30% 미만/);
+  assert.match(gemini, /기준 5시간 사용 85% 이상, 대화 단계는 주간 잔여 30% 미만/);
   const unknown = limitCellText(limitView('claude', null, undefined, NOW));
   assert.match(unknown, /확인 불가/);
   assert.match(unknown, /기준 5시간 사용 80% 이상/);
@@ -1056,6 +1081,23 @@ test('old and new node shapes read the same in settings rows, chat and limits', 
   }
   assert.equal(limitKindFor(loop, 'claude'), 'implement', 'fallback AI uses the current node kind too');
   assert.equal(limitKindFor(loop, 'gemini'), undefined);
+});
+
+test('the chat box names the AI that is answering, not the first of the list', () => {
+  const { chatComposer } = loadHelpers(FLOW_HTML);
+  const note = (attempts: unknown[], currentAttemptIds?: string[]) => {
+    const node = { id: 'chat', kind: 'chat', roles: [NEON, OPUS] };
+    const run = { id: 'run', current: 'chat', definition: { nodes: [node] }, steps: { chat: { status: 'running', attempts, currentAttemptIds } } };
+    return chatComposer(run, null).note.split('가 ')[0];
+  };
+  const ended = { ...attempt('confirmed'), ...OPUS, id: 'a1', outcome: 'completed' };
+  const calling = { ...attempt('running'), ...SOL, id: 'a2' };
+  const helper = { ...attempt('running'), ...OPUS, id: 'a3', side: true };
+  assert.equal(note([ended, calling, helper], ['a2']), 'Codex');
+  assert.equal(note([ended, calling, helper]), 'Codex');
+  assert.equal(note([{ ...ended, ...SOL }], ['a1']), 'Codex', 'its answer is being saved');
+  assert.equal(note([ended]), 'Gemini', 'the next call has not been made yet');
+  assert.equal(note([]), 'Gemini');
 });
 
 test('edit selection keeps only a node present in the flow', () => {
@@ -2332,6 +2374,14 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
       },
     };
   }
+  const divEnd = (html: string, from: number) => {
+    let depth = 1;
+    for (const tag of html.slice(from).matchAll(/<(\/?)div\b/g)) {
+      depth += tag[1] ? -1 : 1;
+      if (depth === 0) return from + tag.index;
+    }
+    return html.length;
+  };
   const makeEl = (hidden = false) => {
     let html = '';
     let children = new Map<number, El>();
@@ -2357,8 +2407,14 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
             child.dataset[key.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value.replace(/&quot;/g, '"');
           }
           for (const key of ['type', 'value'] as const) child[key] = markup.match(new RegExp('\\s' + key + '="([^"]*)"'))?.[1] || '';
+          child.checked = /\schecked[\s>]/.test(markup);
+          const after = match.index + markup.length;
+          if (name === 'select') {
+            const chosen = html.slice(after, html.indexOf('</select>', after)).match(/ value="([^"]*)" selected/)?.[1] ?? '';
+            child.value = chosen.replace(/&quot;/g, '"');
+          }
+          if ('limitWait' in child.dataset) child.innerHTML = html.slice(after, divEnd(html, after));
           if ('roleField' in child.dataset) {
-            const after = match.index + markup.length;
             child.innerHTML = html.slice(after, html.indexOf('</details></div>', after) + '</details>'.length);
           }
           children.set(i, child);
@@ -2369,7 +2425,7 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
     const el = {
       ...eventTarget(), writes: 0, get innerHTML() { return html; },
       set innerHTML(value: string) { html = value; this.writes++; children = new Map(); },
-      textContent: '', value: '', title: '', tagName: '', type: '', hidden, disabled: false, dataset: {} as Record<string, string>,
+      textContent: '', value: '', title: '', tagName: '', type: '', hidden, disabled: false, checked: false, dataset: {} as Record<string, string>,
       open: false,
       childElementCount: 0, scrollHeight: 0, scrollTop: 0, clientHeight: 0, onclick: undefined as any, oninput: undefined as any,
       classList: { toggle() {}, add() {}, remove() {} }, focus() { document.activeElement = el; }, select() {}, setAttribute() {},
@@ -4079,9 +4135,9 @@ function approvalRun() {
   return run;
 }
 
-async function openRun(run: FlowRun) {
+async function openRun(run: FlowRun, meta?: unknown) {
   const { steps, ...summary } = run;
-  const page = await openFlowPage({ runs: [summary] });
+  const page = await openFlowPage({ runs: [summary], meta });
   page.open();
   chooseView(page, 'runs');
   page.$('#runs').querySelector('[data-run="run1"]').onclick();
@@ -4137,6 +4193,131 @@ test('an approval saved before reviews were listed still opens', async () => {
   page.pending('/api/flows/artifacts/run1/check-v1');
 });
 
+function skippedRun(partDetail = '한도로 건너뜀(Sol xhigh: Codex 5시간 90% 사용)', noneDetail = '실패해 건너뜀(bad json)') {
+  const run = approvalRun();
+  run.artifacts[1].review = { verdict: 'skipped', findings: 1, by: ['claude-opus-5-5 high'] };
+  run.artifacts.splice(2, 1);
+  const pause = run.steps.ok.pause as Extract<NonNullable<StepState['pause']>, { kind: 'approve' }>;
+  pause.reviews = ['check-v1'];
+  pause.skipped = [{ nodeId: 'check', detail: partDetail }, { nodeId: 'second', detail: noneDetail }];
+  return run;
+}
+
+const PART_SKIP = '계획 검토 · 건너뜀(일부 검토) · 지적 1건 · claude-opus-5-5 high · 한도로 건너뜀(Sol xhigh: Codex 5시간 90% 사용)';
+const NO_SKIP = '추가 검토 · 하지 않음 · 실패해 건너뜀(bad json)';
+
+test('the approval warns about a review that was skipped', async () => {
+  const page = await openRun(skippedRun());
+  const html = page.$('#side').innerHTML;
+  for (const text of [PART_SKIP, NO_SKIP]) assert.ok(html.includes('<span class="warn">' + text + '</span>'), html);
+  assert.doesNotMatch(html, /통과|반려 ·/);
+  assert.ok(html.indexOf(PART_SKIP) < html.indexOf(NO_SKIP));
+
+  const buttons = page.$('#side').querySelectorAll('[data-review]');
+  assert.equal(buttons.length, 1);
+  buttons[0].onclick();
+  await page.pending('/api/flows/artifacts/run1/check-v1').reply(200, '일부 검토 본문');
+  assert.match(page.$('#side').innerHTML, /일부 검토 본문/);
+
+  page.$('#approveBtn').onclick();
+  assert.deepEqual(page.messages, [{ type: 'flow_decision', runId: 'run1', nodeId: 'ok', visit: 1, action: 'approve', artifactVersion: 2 }]);
+});
+
+test('an approval with only a skipped review still shows it', async () => {
+  const run = skippedRun();
+  const pause = run.steps.ok.pause as Extract<NonNullable<StepState['pause']>, { kind: 'approve' }>;
+  delete pause.reviews;
+  pause.skipped = [pause.skipped![1]];
+  const page = await openRun(run);
+  const html = page.$('#side').innerHTML;
+  assert.match(html, /<div>검토 결과<\/div>/);
+  assert.ok(html.includes('<li><span class="warn">' + NO_SKIP + '</span></li>'), html);
+  assert.equal(page.$('#side').querySelectorAll('[data-review]').length, 0);
+});
+
+function overrideRun() {
+  const run = limitRun();
+  const step = run.steps.check;
+  delete step.pause;
+  step.status = 'done';
+  run.status = 'done';
+  step.overrides = [
+    { roles: [SOL, NEON], use: OPUS, by: 'person', at: NOW },
+    { roles: [NEON], ignoreLimit: true, by: 'person', at: NOW },
+  ];
+  step.attempts.push(
+    { ...attempt('confirmed'), ...OPUS, no: 1, role: 'review', outcome: 'completed', insteadOf: SOL, startedAt: NOW },
+    { ...attempt('confirmed'), ...NEON, no: 2, id: 'b', role: 'review', outcome: 'completed', ignoredLimit: true, startedAt: NOW + 1 },
+  );
+  return run;
+}
+
+test('the step settings and history say who worked instead of whom', () => {
+  const { settingsRows, runHistory, taskWho } = loadRunView();
+  const run = overrideRun();
+  const node = run.definition.nodes[1];
+  const rows = plain(settingsRows(run.definition, node, run));
+  assert.deepEqual(rows.filter(([key]: string[]) => key.startsWith('한도')), [
+    ['한도 때문에 바꿈', 'Sol xhigh 대신 Opus xhigh(사용자)'], ['한도 무시', 'Neon high(사용자)'],
+  ]);
+  assert.deepEqual(plain(runHistory(run)).filter((r: any) => r.kind === 'override').map((r: any) => r.text), [
+    '호출 1: 한도 때문에 Sol xhigh 대신 Opus xhigh(사용자)', '호출 2: 한도 기준을 무시하고 부름(사용자)',
+  ]);
+
+  run.steps.check.overrides = [{ roles: [SOL], use: OPUS, ignoreLimit: true, by: 'person', at: NOW }];
+  assert.deepEqual(plain(settingsRows(run.definition, node, run)).filter(([key]: string[]) => key.startsWith('한도')), [
+    ['한도 때문에 바꿈', 'Sol xhigh 대신 Opus xhigh(사용자)'], ['한도 무시', 'Opus xhigh(사용자)'],
+  ]);
+  assert.ok(!plain(settingsRows(run.definition, node)).some(([key]: string[]) => key.startsWith('한도')));
+
+  const write = { ...attempt('confirmed'), ...OPUS, lane: 'T1', role: 'implement' as const, insteadOf: SOL, ignoredLimit: true as const };
+  const step = { ...run.steps.check, attempts: [write, { ...write, no: 2, id: 'b', role: 'fix' as const }] };
+  assert.deepEqual(plain(taskWho(step, 'T1')).notes, ['Sol xhigh 대신(사용자)', '한도 무시(사용자)']);
+});
+
+test('the history tells an automatic resume and a skip apart from a person', () => {
+  const { runHistory } = loadHelpers(FLOW_HTML);
+  const run = limitRun();
+  const base = { nodeId: 'check', visit: 1, active: true };
+  run.decisions.push(
+    { ...base, action: 'use_model', detail: 'Sol xhigh → Opus xhigh', at: NOW + 1 },
+    { ...base, action: 'ignore_limit', detail: 'Sol xhigh', taskId: 'T1', at: NOW + 2 },
+    { ...base, action: 'auto_resume', by: 'auto', at: NOW + 3 },
+    { ...base, action: 'skip', detail: '한도로 건너뜀(Codex 5시간 90% 사용)', at: NOW + 4 },
+    { ...base, action: 'skip', detail: '실패해 자동으로 건너뜀(bad json)', by: 'auto', at: NOW + 5 },
+  );
+  assert.deepEqual(plain(runHistory(run)).filter((r: any) => r.kind === 'decision').map((r: any) => r.text), [
+    '계획 검토 다른 모델로 진행: Sol xhigh → Opus xhigh',
+    '계획 검토 작업 T1 한도 무시하고 진행: Sol xhigh',
+    '계획 검토 초기화되어 자동으로 이음',
+    '계획 검토 건너뜀: 한도로 건너뜀(Codex 5시간 90% 사용)',
+    '계획 검토 건너뜀: 실패해 자동으로 건너뜀(bad json)',
+  ]);
+});
+
+test('a chat answer is signed by the AI that gave it', async () => {
+  const run = runOf([['talk', 'chat', '대화', { roles: [NEON, OPUS] }]]);
+  run.steps.talk.attempts.push({ ...attempt('confirmed'), ...OPUS, id: 'c1', outcome: 'completed' });
+  run.chat = [
+    { nodeId: 'talk', role: 'ai', text: '넘겨받은 답', at: NOW, attemptId: 'c1' },
+    { nodeId: 'talk', role: 'ai', text: '기록 없는 답', at: NOW + 1, attemptId: 'gone' },
+  ];
+  const page = await openRun(run);
+  const html = page.$('#chatList').innerHTML;
+  assert.ok(html.includes('<span class="who">Claude</span>넘겨받은 답'), html);
+  assert.ok(html.includes('<span class="who">Gemini</span>기록 없는 답'), html);
+});
+
+test('reasons in the approval and the history are escaped', async () => {
+  const run = skippedRun('<img src=a>', '<img src=b>');
+  run.decisions.push({ nodeId: 'check', visit: 1, action: 'skip', detail: '<img src=c>', active: true, at: NOW });
+  run.steps.check.attempts.push({ ...attempt('confirmed'), ai: 'claude', model: '<img>', insteadOf: { ai: 'codex', model: '<img>' }, outcome: 'completed' });
+  const page = await openRun(run);
+  for (const sel of ['#side', '#history']) assert.doesNotMatch(page.$(sel).innerHTML, /<img/, sel);
+  assert.match(page.$('#side').innerHTML, /&lt;img src=a&gt;[^]*&lt;img src=b&gt;/);
+  assert.match(page.$('#history').innerHTML, /&lt;img src=c&gt;/);
+});
+
 test('an approval of an earlier result is titled as one', () => {
   const { pauseHtml, state } = loadRunView();
   const run = runOf([['ok', 'approve', '확인']], [['prior', 1]]);
@@ -4185,6 +4366,8 @@ test('the page refuses a skip for the same reason as the hub', () => {
   both(runOf(approval, [['design', 1], ['check', 1]]), 'draft', null);
 
   both(runOf(artifactReview, [['prior', 1]]), 'draft', '한도 대기는 건너뛸 수 없음', { kind: 'limit_wait' });
+  both(runOf(artifactReview, [['draft', 1]]), 'check', null, { kind: 'limit_wait' });
+  both(runOf([...artifactReview, ['ok', 'approve', '승인']]), 'check', '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐', { kind: 'limit_wait' });
 });
 
 test('step settings list each reviewer, what they read and where the work goes back', () => {
@@ -4219,4 +4402,483 @@ test('limit cells and the run bar count every reviewer', () => {
   assert.equal(limitKindFor({ ...node, review: {} }, 'codex'), undefined);
   assert.equal(limitKindFor(null, 'codex'), undefined);
   assert.equal(comboText(node), '검토 · Opus, Sol, Claude 동시');
+});
+
+const SOL = { ai: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' } as const;
+const NEON = { ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high' } as const;
+const OPUS = { ai: 'claude', model: 'opus', effort: 'xhigh' } as const;
+const LIMIT_MODELS = {
+  claude: { list: [{ name: 'Claude Opus', options: [{ model: 'opus', effort: 'high' }, { model: 'opus', effort: 'xhigh' }] }], readAt: NOW },
+  codex: { list: [{ name: 'GPT-6.2-Sol', options: [{ model: 'gpt-6.2-sol', effort: 'xhigh' }] }], readAt: NOW },
+  gemini: { list: [{ name: 'Gemini 4 Neon', options: [{ model: 'gemini-4-neon-high', effort: 'high' }] }], readAt: NOW },
+};
+const usage = (fiveHour: number, sevenDay?: number) => {
+  const at = Date.now();
+  return {
+    fiveHour: { usedPercent: fiveHour, resetsAt: at + 90 * MIN }, ...(sevenDay !== undefined && { sevenDay: { usedPercent: sevenDay, resetsAt: at + 5_000 * MIN } }), updatedAt: at,
+  };
+};
+const LIMIT_URL = RUNS + '/run1/limit';
+const RESOLVE_URL = RUNS + '/run1/resolve';
+
+const limitWait = (over: Partial<LimitWait> = {}): LimitWait => ({
+  kind: 'limit_wait', ai: 'codex', reason: 'gpt-6.2-sol xhigh: Codex 5시간 81% 사용', threshold: '5시간 사용 80% 이상이면 차단',
+  resetsAt: Date.now() + 90 * MIN, blocked: [{ roles: [SOL], writes: false }], autoResume: true, ...over,
+});
+
+function limitRun(over: Partial<LimitWait> = {}, step: Partial<StepState> = {}, reviewers: RoleList[] = [[SOL]]) {
+  const [roles, ...more] = reviewers;
+  const run = runOf([
+    ['draft', 'write', '작성'],
+    ['check', 'review', '계획 검토', { roles, review: { target: 'artifact', more } }],
+    ['ok', 'approve', '계획 승인'],
+  ], [['draft', 1]]);
+  paused(run, 'check', limitWait(over), { status: 'limit_wait', ...step });
+  return run;
+}
+
+function parallelLimitRun(tasks: Record<string, Partial<LimitWait>>) {
+  const { run, nodeId } = parallelRun();
+  run.definition.nodes.find((n) => n.id === nodeId)!.implement = { mode: 'parallel' };
+  run.current = nodeId;
+  const step = run.steps[nodeId];
+  step.status = 'limit_wait';
+  step.tasks = Object.fromEntries(Object.entries(tasks).map(([id, over], i) => [id, {
+    status: 'limit_wait', failures: 0, conflictRounds: 0, keptBranches: [], pause: { visit: 5 + i, ...limitWait(over) },
+  }]));
+  return { run, nodeId, step };
+}
+
+async function openLimitRun(run: FlowRun, limits: Record<string, unknown> = { claude: usage(20, 30), codex: usage(81, 40), gemini: usage(10, 20) }) {
+  const page = await openRun(run, flowMeta({ models: LIMIT_MODELS }));
+  page.push({ type: 'usage_limits', limits });
+  return page;
+}
+const limitBox = (page: FlowPage, taskId = '') => page.$('#side').querySelector('[data-limit-wait="' + taskId + '"]');
+const pickModel = (box: any, list: number, role: unknown) => {
+  const select = box.querySelector('[data-limit-pick="' + list + '"]');
+  select.value = JSON.stringify(role);
+  select.fire('change');
+};
+const viewOf = (run: FlowRun, nodeId: string, over: Record<string, unknown> = {}) => {
+  const { limitWaitView, limitWaitHtml } = loadRunView();
+  const step = run.steps[nodeId];
+  const view = limitWaitView(run, step, step.pause, { meta: flowMeta({ models: LIMIT_MODELS }), limits: null, writesAllowed: true, now: Date.now(), ...over });
+  return { view: plain(view), html: limitWaitHtml(view, false) as string };
+};
+
+test('models of an AI that is not limited come first, and a limited AI says so', () => {
+  const { modelChoices } = loadHelpers(FLOW_HTML);
+  const row = (ai: string, model: string) => ({ ai, name: model, options: [{ model, effort: 'high', disabled: false, why: '' }] });
+  const limitOf = (ai: string) => (ai === 'claude' ? { blocked: true, reason: 'Claude 5시간 85% 사용' } : { blocked: false, reason: '' });
+  const groups = plain(modelChoices([row('claude', 'opus'), row('codex', 'gpt-6.2-sol'), row('gemini', 'gemini-4-neon-high')], limitOf));
+  assert.deepEqual(groups.map((g: any) => [g.ai, g.limited]), [['codex', false], ['gemini', false], ['claude', true]]);
+  assert.match(groups[2].label, /한도 걸림\(5시간 85% 사용\)/);
+  assert.deepEqual(groups.map((g: any) => g.label), ['Codex', 'Gemini', 'Claude · 한도 걸림(5시간 85% 사용)']);
+  assert.deepEqual(groups[0].options, [{ role: { ai: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, text: 'gpt-6.2-sol high', disabled: false, why: '' }]);
+
+  const gemini = plain(modelChoices([row('gemini', 'neon'), { ai: 'codex', name: '', options: [] }], () => ({ blocked: true, reason: 'Gemini 5시간 86% 사용 (그룹 한도)' })));
+  assert.deepEqual(gemini.map((g: any) => g.label), ['Gemini · 한도 걸림(5시간 86% 사용)'], 'an AI without models has no group');
+});
+
+test('the page reads the waiting lists the way the hub does', () => {
+  const page = loadHelpers(FLOW_HTML);
+  const both = (run: FlowRun, nodeId: string, wait: LimitWait, expected: unknown) => {
+    assert.deepEqual(plain(waitLists(run, nodeId, wait)), expected, 'hub');
+    assert.deepEqual(plain(page.waitLists(run, nodeId, wait)), expected, 'page');
+  };
+  const old = limitWait({ blocked: undefined });
+  const review = (...reviewers: RoleList[]) => limitRun({}, {}, reviewers);
+  const saved = [{ roles: [NEON], writes: false }, { roles: [SOL], writes: true }];
+  both(review([SOL], [NEON]), 'check', limitWait({ blocked: saved }), saved);
+  both(review([SOL, NEON]), 'check', old, [{ roles: [SOL, NEON], writes: false }]);
+  both(review([SOL], [NEON]), 'check', old, null);
+  both(review([SOL], [SOL]), 'check', old, [{ roles: [SOL], writes: false }]);
+  both(runOf([['say', 'chat', '대화', { roles: undefined, ...SOL }]]), 'say', old, [{ roles: [SOL], writes: false }]);
+
+  const implement = (setup: Record<string, unknown>) => runOf([['build', 'implement', '구현', { roles: [SOL], implement: setup }]]);
+  const only = [{ roles: [SOL], writes: true }];
+  both(implement({ mode: 'sequential' }), 'build', old, only);
+  both(implement({ mode: 'parallel', taskReview: { reviewers: [[SOL]], fixRounds: [{ upTo: 2, by: 'same' }] } }), 'build', old, only);
+  for (const more of [
+    { tiers: { order: ['상'], rules: [], rest: '상', roles: { 상: [NEON] } } }, { fixAll: [NEON] }, { taskReview: { reviewers: [[NEON]] } },
+    { taskReview: { reviewers: [[SOL]], recheck: [NEON] } }, { taskReview: { reviewers: [[SOL]], fixRounds: [{ upTo: 2, by: [NEON] }] } },
+    { reviewEach: NEON }, { loop: { goal: { from: 'artifact' }, judge: [NEON] } },
+  ]) both(implement({ mode: 'sequential', ...more }), 'build', old, null);
+  both(implement({ mode: 'parallel', helpers: [{ when: [], roles: [NEON], task: '조사' }], askable: [{ name: 'a', roles: [NEON], about: '조사' }] }), 'build', old, only);
+
+  const { step } = parallelLimitRun({ T1: {} });
+  for (const [pause, copied] of [[old, true], [limitWait(), false], [{ kind: 'failure', error: 'x' }, false], [undefined, false]] as const) {
+    step.pause = pause && { visit: 1, ...pause };
+    assert.equal(isCopiedWait(step), copied);
+    assert.equal(page.isCopiedWait(step), copied);
+  }
+});
+
+test('a limit wait offers another model, going past the limit and skipping', async () => {
+  const page = await openLimitRun(limitRun());
+  const box = () => limitBox(page);
+  const html = box().innerHTML;
+  const at = ['한도 대기', 'Codex 5시간 81% 사용', '기준: ', '초기화되면 자동으로 이어서 진행', '기다리지 않고 진행', '다른 모델로', '한도 무시하고', '이번 검토 건너뛰기', '다시 확인', '중단']
+    .map((text) => html.indexOf(text));
+  assert.ok(at.every((pos, i) => pos > (i ? at[i - 1] : -1)), 'order ' + at);
+  assert.match(html, /Sol xhigh · Codex에 19% 남음\. 바닥나면 다시 멈춤/);
+  assert.match(html, /검토하지 않은 채 계획 승인 단계로 넘어감</);
+  const groups = [...html.matchAll(/<optgroup label="([^"]*)"/g)].map(([, label]) => label);
+  assert.deepEqual(groups, ['Claude', 'Gemini', 'Codex · 한도 걸림(5시간 81% 사용)']);
+  assert.match(html, /<option value="">모델 고르기<\/option>/);
+
+  const controls = () => ['auto', 'pick', 'use', 'ignore', 'skip'].map((name) => box().querySelector('[data-limit-' + name + ']'))
+    .concat(page.$('#side').querySelectorAll('[data-pause-action]'));
+  assert.deepEqual(controls().map((el) => el.disabled), [false, false, true, false, false, false, false]);
+  const refused = async (url: string, body: unknown) => {
+    const request = page.pending(url);
+    assert.equal(request.method, 'POST');
+    assert.deepEqual(request.body, body);
+    assert.ok(controls().every((el) => el.disabled), 'locked while the request is out');
+    await request.reply(409, { error: '정지가 바뀌었음' });
+    assert.match(page.$('#side').innerHTML, /class="flash">정지가 바뀌었음</);
+  };
+
+  const auto = box().querySelector('[data-limit-auto]');
+  assert.equal(auto.checked, true);
+  auto.checked = false;
+  auto.fire('change');
+  await refused(LIMIT_URL, { nodeId: 'check', visit: 1, action: 'auto', on: false });
+  assert.equal(box().querySelector('[data-limit-auto]').checked, true, 'a refused change is not shown');
+
+  pickModel(box(), 0, OPUS);
+  assert.equal(box().querySelector('[data-limit-use]').disabled, false);
+  box().querySelector('[data-limit-use]').onclick();
+  await refused(LIMIT_URL, { nodeId: 'check', visit: 1, action: 'use', picks: [{ list: 0, role: OPUS }] });
+  assert.deepEqual(JSON.parse(box().querySelector('[data-limit-pick]').value), OPUS, 'the pick outlives a refusal');
+  assert.equal(box().querySelector('[data-limit-use]').disabled, false);
+
+  box().querySelector('[data-limit-ignore]').onclick();
+  await refused(LIMIT_URL, { nodeId: 'check', visit: 1, action: 'ignore' });
+  box().querySelector('[data-limit-skip]').onclick();
+  await refused(RESOLVE_URL, { nodeId: 'check', visit: 1, action: 'skip' });
+  page.$('#side').querySelectorAll('[data-pause-action]')[0].onclick();
+  await refused(RESOLVE_URL, { nodeId: 'check', visit: 1, action: 'recheck' });
+  page.confirmAnswers.push(true);
+  page.$('#side').querySelectorAll('[data-pause-action]')[1].onclick();
+  await refused(RESOLVE_URL, { nodeId: 'check', action: 'abort' });
+
+  const select = box().querySelector('[data-limit-pick]');
+  select.value = '';
+  select.fire('change');
+  assert.equal(box().querySelector('[data-limit-use]').disabled, true, 'nothing is picked again');
+});
+
+test('a picked model stays while the run is updated', async () => {
+  const run = limitRun();
+  const page = await openLimitRun(run);
+  const picked = () => limitBox(page).querySelector('[data-limit-pick]').value;
+  pickModel(limitBox(page), 0, OPUS);
+  const update = structuredClone(run);
+  update.rev++;
+  page.push({ type: 'flow_run', run: update });
+  assert.deepEqual(JSON.parse(picked()), OPUS);
+  limitBox(page).querySelector('[data-limit-use]').onclick();
+  const request = page.pending(LIMIT_URL);
+  assert.deepEqual((request.body as any).picks, [{ list: 0, role: OPUS }]);
+  await request.reply(400, { error: '모델 목록에 없는 모델' });
+  assert.match(page.$('#side').innerHTML, /class="flash">모델 목록에 없는 모델</);
+  limitBox(page).querySelector('[data-limit-use]').onclick();
+  await page.pending(LIMIT_URL).reply(200, { ok: true });
+  assert.equal(limitBox(page).querySelector('[data-limit-use]').disabled, false, 'the box opens again after the answer');
+  assert.doesNotMatch(page.$('#side').innerHTML, /class="flash"/, 'an accepted answer leaves no earlier refusal');
+
+  const later = structuredClone(update);
+  later.rev++;
+  later.steps.check.pause!.visit++;
+  page.push({ type: 'flow_run', run: later });
+  assert.equal(picked(), '');
+  assert.equal(limitBox(page).querySelector('[data-limit-use]').disabled, true);
+});
+
+test('picks go with the stop they were made for', () => {
+  const { mergeRun, state } = loadRunView();
+  const { run, nodeId, step } = parallelLimitRun({ T1: {}, T2: {} });
+  step.pause = { visit: 4, ...limitWait() };
+  mergeRun(state, run);
+  const keys = (...visits: string[]) => visits.map((at) => `${run.id}:${nodeId}:${at}`);
+  for (const key of [...keys(':4', 'T1:5', 'T2:6'), 'other:check::1']) state.limitPicks.set(key, { 0: 'x' });
+  const update = structuredClone(run);
+  update.rev++;
+  mergeRun(state, update);
+  assert.deepEqual([...state.limitPicks.keys()], [...keys(':4', 'T1:5', 'T2:6'), 'other:check::1']);
+  const later = structuredClone(update);
+  later.rev++;
+  later.steps[nodeId].pause!.visit = 7;
+  later.steps[nodeId].tasks!.T1.pause = { visit: 8, kind: 'failure', error: 'x' };
+  mergeRun(state, later);
+  assert.deepEqual([...state.limitPicks.keys()], [...keys('T2:6'), 'other:check::1']);
+});
+
+test('a recheck and a skip of a step name the stop they answer', async () => {
+  const { pauseAction, posts } = loadRunView();
+  const run = limitRun();
+  const answers = async (step: StepState, ...actions: string[]) => {
+    posts.length = 0;
+    for (const id of actions) await pauseAction(run, step, { id, via: 'resolve', blocked: null });
+    return plain(posts).map(([path, body]: any) => { assert.equal(path, RESOLVE_URL); return body; });
+  };
+  assert.deepEqual(await answers(paused(run, 'check', { visit: 3, kind: 'failure', error: 'x' }), 'recheck', 'skip', 'retry'), [
+    { nodeId: 'check', action: 'recheck', visit: 3 }, { nodeId: 'check', action: 'skip', visit: 3 }, { nodeId: 'check', action: 'retry' },
+  ]);
+  assert.deepEqual(await answers({ ...run.steps.check, pause: undefined }, 'recheck'), [{ nodeId: 'check', action: 'recheck' }]);
+});
+
+test('two waiting reviewers are picked in one box', async () => {
+  const blocked = [{ roles: [SOL, NEON], writes: false }, { roles: [NEON], writes: false }];
+  const page = await openLimitRun(limitRun({ blocked }, {
+    overrides: [{ roles: [NEON], use: { ...OPUS, effort: 'high' }, by: 'person', at: 1 }],
+    reviewRounds: { '': { head: 'h', results: [null, { verdict: 'pass', findings: [], by: 'x' }, null] } },
+  }, [[SOL, NEON], [NEON], [OPUS]]));
+  const box = limitBox(page);
+  assert.equal(box.querySelectorAll('[data-limit-pick]').length, 2);
+  assert.match(box.innerHTML, />Sol xhigh → Neon high<[\s\S]*>Neon high · 지금 Opus high</);
+  assert.match(box.innerHTML, /Sol xhigh · Codex에 19% 남음, Opus high · Claude에 주간 70% 남음\. 바닥나면 다시 멈춤/);
+  assert.match(box.innerHTML, /계획 승인 단계로 넘어감\. 답한 1명의 의견은 남음/);
+  pickModel(box, 1, OPUS);
+  assert.equal(box.querySelector('[data-limit-use]').disabled, false, 'one of the two is enough');
+  box.querySelector('[data-limit-use]').onclick();
+  await page.pending(LIMIT_URL).reply(409, { error: 'x' });
+  assert.equal(limitBox(page).querySelector('[data-limit-pick="0"]').value, '');
+  pickModel(limitBox(page), 0, OPUS);
+  limitBox(page).querySelector('[data-limit-use]').onclick();
+  assert.deepEqual((page.pending(LIMIT_URL).body as any).picks, [{ list: 0, role: OPUS }, { list: 1, role: OPUS }]);
+});
+
+test('a waiting task has the same box without the skip', async () => {
+  const { run, nodeId } = parallelLimitRun({ T1: {}, T2: { autoResume: undefined } });
+  const page = await openLimitRun(run);
+  const box = (id: string) => limitBox(page, id);
+  assert.deepEqual(page.$('#side').querySelectorAll('[data-limit-wait]').map((el: any) => el.dataset.limitWait), ['T1', 'T2']);
+  assert.match(box('T2').innerHTML, /T2 한도 대기/);
+  assert.doesNotMatch(page.$('#side').innerHTML, /건너뛰기/);
+  assert.equal(box('T1').querySelector('[data-limit-auto]').checked, true);
+  const auto = box('T2').querySelector('[data-limit-auto]');
+  assert.equal(auto.checked, false, 'a wait of an older version ends only by hand');
+  auto.checked = true;
+  auto.fire('change');
+  let request = page.pending(LIMIT_URL);
+  assert.deepEqual(request.body, { nodeId, visit: 6, taskId: 'T2', action: 'auto', on: true });
+  await request.reply(200, { ok: true });
+
+  pickModel(box('T2'), 0, OPUS);
+  assert.equal(box('T1').querySelector('[data-limit-use]').disabled, true);
+  box('T2').querySelector('[data-limit-use]').onclick();
+  request = page.pending(LIMIT_URL);
+  assert.deepEqual(request.body, { nodeId, visit: 6, taskId: 'T2', action: 'use', picks: [{ list: 0, role: OPUS }] });
+  assert.equal(box('T1').querySelector('[data-limit-ignore]').disabled, true, 'the hub takes one request of a run at a time');
+  await request.reply(400, { error: 'x' });
+  assert.deepEqual(JSON.parse(box('T2').querySelector('[data-limit-pick]').value), OPUS);
+  assert.equal(box('T1').querySelector('[data-limit-pick]').value, '');
+
+  page.$('#side').querySelector('[data-task-action="T1:0"]').onclick();
+  assert.deepEqual(page.pending(RESOLVE_URL).body, { nodeId, action: 'recheck', taskId: 'T1', visit: 5 });
+});
+
+test('a parallel step does not repeat the wait of its tasks', async () => {
+  const { run, step } = parallelLimitRun({ T1: {}, T2: {} });
+  const boxes = async (pause: StepState['pause']) => {
+    step.pause = pause;
+    const page = await openLimitRun(run);
+    return {
+      waits: page.$('#side').querySelectorAll('[data-limit-wait]').map((el: any) => el.dataset.limitWait),
+      buttons: page.$('#side').querySelectorAll('[data-pause-action]').length,
+    };
+  };
+  assert.deepEqual(await boxes({ visit: 4, ...limitWait({ blocked: undefined, autoResume: undefined }) }), { waits: ['T1', 'T2'], buttons: 0 });
+  assert.deepEqual(await boxes({ visit: 4, ...limitWait() }), { waits: ['T1', 'T2', ''], buttons: 2 }, 'a wait of the step itself');
+  step.tasks = {};
+  assert.deepEqual(await boxes({ visit: 4, ...limitWait() }), { waits: [''], buttons: 2 });
+});
+
+test('a write step has no skip, and a review that cannot be skipped says why', async () => {
+  const run = limitRun();
+  paused(run, 'draft', limitWait(), { status: 'limit_wait' });
+  let page = await openLimitRun(run);
+  assert.doesNotMatch(limitBox(page).innerHTML, /건너뛰기/);
+
+  const alone = limitRun();
+  alone.artifacts = [];
+  page = await openLimitRun(alone);
+  assert.equal(limitBox(page).querySelector('[data-limit-skip]').disabled, true);
+  assert.match(limitBox(page).innerHTML, /건너뛰기 불가: 건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐/);
+
+  page = await openLimitRun(limitRun({}, { attempts: [attempt('unconfirmed')] }));
+  assert.equal(limitBox(page).querySelector('[data-limit-skip]').disabled, true);
+  assert.match(limitBox(page).innerHTML, /건너뛰기 불가: 이전 AI 호출의 종료를 확인하지 못함\(check 호출 1\)/);
+
+  const last = limitRun();
+  last.definition.nodes.pop();
+  last.definition.edges.pop();
+  assert.match(viewOf(last, 'check').html, />검토하지 않은 채 끝남</);
+});
+
+test('an unknown reset has no check box', () => {
+  const { html } = viewOf(limitRun({ resetsAt: null }), 'check');
+  assert.match(html, /초기화 시각을 알 수 없음/);
+  assert.doesNotMatch(html, /type="checkbox"/);
+
+  const label = (resetsAt: number, now: number) => viewOf(limitRun({ resetsAt }), 'check', { now }).html.match(/> ([^<]*자동으로 이어서 진행)</)?.[1];
+  const at = (day: number, hour: number, minute: number) => new Date(2026, 11, day, hour, minute).getTime();
+  assert.equal(label(at(23, 18, 37), at(23, 9, 0)), '오후 6:37에 초기화되면 자동으로 이어서 진행');
+  assert.equal(label(at(24, 6, 5), at(23, 23, 50)), '12월 24일 오전 6:05에 초기화되면 자동으로 이어서 진행');
+});
+
+test('the box tells the pause percentage of now when it is not the one that stopped the call', () => {
+  const now = (over: Partial<LimitWait>, pauseAt: unknown, reviewers?: RoleList[], step?: Partial<StepState>) => {
+    const { html } = viewOf(limitRun(over, step, reviewers), 'check', { meta: flowMeta({ models: LIMIT_MODELS, pauseAt }) });
+    return html.match(/^<div class="why">([^<]*)<\/div>/)?.[1];
+  };
+  const same = { claude: 80, codex: 80, gemini: 85 };
+  assert.equal(now({}, same), undefined);
+  assert.equal(now({}, { ...same, codex: 100 }), '지금 기준: Codex 5시간 사용 100% 이상');
+  assert.equal(now({}, { ...same, codex: 8 }), '지금 기준: Codex 5시간 사용 8% 이상');
+  assert.equal(now({}, { ...same, claude: 50 }), undefined, 'an AI that did not stop');
+  assert.equal(now({}, undefined), undefined, 'not read yet');
+
+  const both = { threshold: '5시간 사용 80% 이상이면 차단 / 5시간 사용 85% 이상이면 차단', blocked: [{ roles: [SOL], writes: false }, { roles: [NEON], writes: false }] };
+  assert.equal(now(both, same, [[SOL], [NEON]]), undefined);
+  assert.equal(now(both, { ...same, codex: 85, gemini: 100 }, [[SOL], [NEON]]), '지금 기준: Codex 5시간 사용 85% 이상 / Gemini 5시간 사용 100% 이상');
+  const once = { ...both, threshold: '5시간 사용 80% 이상이면 차단' };
+  const atOnce = { claude: 80, codex: 80, gemini: 80 };
+  assert.equal(now(once, atOnce, [[SOL], [NEON]]), undefined, 'the same percentage is written once');
+  assert.equal(now(once, { ...atOnce, gemini: 90 }, [[SOL], [NEON]]), '지금 기준: Gemini 5시간 사용 90% 이상');
+
+  // The stop names the percentage of the first model alone, so nothing tells whether the one of the others changed.
+  assert.equal(now({ blocked: [{ roles: [SOL, NEON], writes: false }] }, same, [[SOL, NEON]]), undefined);
+  assert.equal(now({ threshold: '주간 사용 100%이면 차단' }, { ...same, codex: 90 }), undefined, 'stopped by the week');
+  const picked = { overrides: [{ roles: [SOL], use: NEON, by: 'person' as const, at: 1 }] };
+  assert.equal(now({ threshold: '5시간 사용 85% 이상이면 차단' }, { ...same, codex: 100 }, [[SOL]], picked), undefined);
+  assert.equal(now({ threshold: '5시간 사용 85% 이상이면 차단' }, { ...same, gemini: 95 }, [[SOL]], picked), '지금 기준: Gemini 5시간 사용 95% 이상');
+});
+
+test('a changed pause percentage shows on the box of a step and of a task', async () => {
+  const { run: tasks } = parallelLimitRun({ T1: {} });
+  for (const [run, taskId] of [[limitRun(), ''], [tasks, 'T1']] as const) {
+    const page = await openLimitRun(run);
+    assert.doesNotMatch(limitBox(page, taskId).innerHTML, /지금 기준/);
+    page.push({ type: 'flow_config' });
+    await page.pending(META).reply(200, flowMeta({ models: LIMIT_MODELS, pauseAt: { claude: 80, codex: 100, gemini: 85 } }));
+    await page.pending(DEFS).reply(200, flowDefs());
+    assert.match(limitBox(page, taskId).innerHTML, /기준: 5시간 사용 80% 이상이면 차단 · 리셋 [^<]*<\/div><div class="why">지금 기준: Codex 5시간 사용 100% 이상<\/div>/);
+  }
+});
+
+test('an automatic check that turned itself off says why', () => {
+  const why = '3번 다시 확인했지만 계속 막혀 자동으로 잇기를 껐습니다';
+  const step = (limitAuto?: StepState['limitAuto']) => viewOf(limitRun({ autoResume: !limitAuto?.off }, { limitAuto }), 'check').html;
+  assert.match(step({ checks: 3, lastAt: 1, off: true }), new RegExp('자동으로 이어서 진행</label><div class="why">' + why + '</div>'));
+  for (const limitAuto of [undefined, { checks: 2, lastAt: 1 }, { checks: 0, off: true as const }, { checks: 2, lastAt: 1, off: true as const }]) {
+    assert.ok(!step(limitAuto).includes(why), JSON.stringify(limitAuto));
+  }
+
+  const { limitWaitView } = loadRunView();
+  const { run, step: build } = parallelLimitRun({ T1: { autoResume: false }, T2: { autoResume: false } });
+  build.limitAuto = { checks: 3, lastAt: 1, off: true };
+  build.tasks!.T1.limitAuto = { checks: 3, lastAt: 1, off: true };
+  build.tasks!.T2.limitAuto = { checks: 0, off: true };
+  const whyOf = (taskId: string) => limitWaitView(run, build, build.tasks![taskId].pause, { taskId, meta: flowMeta(), limits: null, writesAllowed: true, now: NOW }).auto.why;
+  assert.deepEqual([whyOf('T1'), whyOf('T2')], [why, '']);
+});
+
+test('a wait saved by an older version asks for a recheck', () => {
+  const { html } = viewOf(limitRun({ blocked: undefined, autoResume: undefined }, {}, [[SOL], [NEON]]), 'check');
+  assert.match(html, /이전 버전에서 멈춘 실행이라 막힌 담당을 알 수 없습니다\. 다시 확인을 누르세요/);
+  assert.doesNotMatch(html, /다른 모델로|한도 무시하고|<select/);
+  assert.match(html, /이번 검토 건너뛰기/);
+  assert.match(html, /type="checkbox"/);
+  assert.doesNotMatch(html, / checked/);
+  assert.match(viewOf(limitRun({ blocked: undefined }), 'check').html, /다른 모델로[\s\S]*한도 무시하고/, 'a step with one list needs no saved lists');
+});
+
+test('going past the limit names the called model and the smaller remainder', () => {
+  const text = (limits: unknown, overrides?: RoleOverride[]) => {
+    const run = limitRun({}, { overrides });
+    const [called] = servingRoles([SOL], overrides?.[0]);
+    const { view } = viewOf(run, 'check', { limits });
+    return [called.ai, view.ignore];
+  };
+  assert.deepEqual(text({ codex: usage(81, 40) }), ['codex', 'Sol xhigh · Codex에 19% 남음. 바닥나면 다시 멈춤']);
+  assert.deepEqual(text({ codex: usage(81, 97) }), ['codex', 'Sol xhigh · Codex에 주간 3% 남음. 바닥나면 다시 멈춤']);
+  assert.deepEqual(text({ codex: usage(81) }), ['codex', 'Sol xhigh · Codex에 19% 남음. 바닥나면 다시 멈춤']);
+  assert.deepEqual(text({ codex: null }), ['codex', 'Sol xhigh · 남은 양을 알 수 없음. 바닥나면 다시 멈춤']);
+  assert.deepEqual(text({ codex: { updatedAt: NOW } }), ['codex', 'Sol xhigh · 남은 양을 알 수 없음. 바닥나면 다시 멈춤']);
+  assert.deepEqual(text({ claude: usage(90, 10), codex: usage(81, 40) }, [{ roles: [SOL], use: OPUS, by: 'person', at: 1 }]),
+    ['claude', 'Opus xhigh · Claude에 10% 남음. 바닥나면 다시 멈춤']);
+  const run = limitRun({ blocked: [{ roles: [SOL], writes: false }, { roles: [SOL, NEON], writes: false }] });
+  assert.equal(viewOf(run, 'check', { limits: { codex: usage(81) } }).view.ignore, 'Sol xhigh · Codex에 19% 남음. 바닥나면 다시 멈춤', 'the same model is named once');
+});
+
+test('a model that may not write cannot be picked and says why', () => {
+  const build = (writes: boolean, roles: RoleList = [SOL]) => {
+    const run = runOf([['build', 'implement', '구현', { roles: [OPUS, SOL], implement: { mode: 'sequential', taskReview: { reviewers: [[NEON]] } } }]]);
+    paused(run, 'build', limitWait({ blocked: [{ roles, writes }] }), { status: 'limit_wait' });
+    return run;
+  };
+  const usable = (run: FlowRun, over: Record<string, unknown> = {}) => {
+    const [list] = viewOf(run, 'build', over).view.lists;
+    return { ais: list.groups.filter((g: any) => g.options.some((o: any) => !o.disabled)).map((g: any) => g.ai), whys: list.whys };
+  };
+  const noGemini = { ais: ['claude', 'codex'], whys: ['Gemini 구현 쓰기를 실측으로 확인하지 못함'] };
+  assert.deepEqual(usable(build(true)), noGemini);
+  assert.deepEqual(usable(build(false)), noGemini, 'the rest of a writing list also answers its writing calls');
+  assert.deepEqual(usable(build(false, [NEON])), { ais: ['claude', 'codex', 'gemini'], whys: [] });
+  assert.deepEqual(usable(build(true), { meta: flowMeta({ models: LIMIT_MODELS, geminiWrite: '1.0' }) }), { ais: ['claude', 'codex', 'gemini'], whys: [] });
+  assert.deepEqual(usable(build(true), { writesAllowed: false }), { ais: [], whys: ['구현 전체 권한이 꺼져 있음'] });
+  const { html } = viewOf(build(true), 'build', { picks: { 0: JSON.stringify(NEON) } });
+  assert.match(html, /<option [^>]* disabled>Gemini 4 Neon high</);
+  assert.match(html, /class="why">Gemini 구현 쓰기를 실측으로 확인하지 못함</);
+  assert.doesNotMatch(html, / selected/, 'a pick that is no longer allowed is dropped');
+  assert.match(html, /data-limit-use[^>]* disabled/);
+});
+
+test('models and usage that arrive after the run fill the limit box', async () => {
+  const page = await openRun(limitRun(), flowMeta());
+  const side = page.$('#side');
+  assert.match(limitBox(page).innerHTML, /남은 양을 알 수 없음/);
+  assert.doesNotMatch(limitBox(page).innerHTML, /<optgroup/);
+  page.push({ type: 'usage_limits', limits: { codex: usage(81) } });
+  assert.match(limitBox(page).innerHTML, /Codex에 19% 남음/);
+  const read = async (meta: unknown) => {
+    page.push({ type: 'flow_config' });
+    await page.pending(META).reply(200, meta);
+    await page.pending(DEFS).reply(200, flowDefs());
+  };
+  await read(flowMeta({ models: LIMIT_MODELS }));
+  assert.match(limitBox(page).innerHTML, /<optgroup label="Claude"/);
+
+  pickModel(limitBox(page), 0, OPUS);
+  const { writes } = side;
+  await read(flowMeta({ models: LIMIT_MODELS }));
+  assert.equal(side.writes, writes, 'an open list is not closed when nothing changed');
+  await read(flowMeta({ models: LIMIT_MODELS, disabledAis: ['gemini'] }));
+  assert.doesNotMatch(limitBox(page).innerHTML, /Gemini/);
+  assert.deepEqual(JSON.parse(limitBox(page).querySelector('[data-limit-pick]').value), OPUS);
+});
+
+test('names and reasons in the limit box are escaped', async () => {
+  const bad = { ai: 'codex', model: '<img src=x>', effort: '"><script>' } as const;
+  const run = limitRun({
+    reason: '<img src=x>: Codex', threshold: '<u>80%</u>', blocked: [{ roles: [bad], writes: false }, { roles: [SOL], writes: false }],
+  }, { overrides: [{ roles: [bad], use: { ...bad, model: '<s>now</s>' }, by: 'person', at: 1 }] });
+  run.definition.nodes[2].label = '<b>다음</b>';
+  const models = { codex: { list: [{ name: '<i>Sol</i>', options: [{ model: bad.model, effort: bad.effort }] }], readAt: NOW } };
+  const page = await openRun(run, flowMeta({ models }));
+  const html = limitBox(page).innerHTML;
+  assert.doesNotMatch(html, /<img|<script|<u>|<s>|<b>다음|<i>/);
+  for (const text of ['&lt;img src=x&gt;: Codex', '&lt;u&gt;80%&lt;/u&gt;', '&lt;b&gt;다음&lt;/b&gt; 단계로', '&lt;i&gt;Sol&lt;/i&gt; &quot;&gt;&lt;script&gt;']) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.ok(html.includes('value="' + JSON.stringify(bad).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') + '"'), html);
+
+  const { run: tasks, nodeId } = parallelLimitRun({ T1: {} });
+  tasks.steps[nodeId].tasks!.T1.pause = { visit: 5, ...limitWait({ reason: '<img src=x>' }) };
+  const taskPage = await openLimitRun(tasks);
+  assert.doesNotMatch(taskPage.$('#side').innerHTML, /<img/);
 });

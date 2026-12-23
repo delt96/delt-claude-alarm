@@ -241,6 +241,16 @@
   .box .dim { overflow-wrap: anywhere; }
   .box .why { margin-top: 4px; font-size: 12px; color: var(--text-dim); }
   .box textarea, .box select { width: 100%; margin-top: 4px; }
+  .limit-auto { display: flex; align-items: center; gap: 7px; margin: 12px 0; word-break: keep-all; }
+  .limit-auto input { flex: none; min-height: 0; }
+  .limit-auto + .why { margin: -8px 0 12px; word-break: keep-all; }
+  .limit-choices { margin-top: 16px; }
+  .limit-choices > .why { padding-bottom: 6px; }
+  .limit-choice { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--border); word-break: keep-all; overflow-wrap: anywhere; }
+  .limit-choice b { display: block; }
+  .limit-choice .dim { font-size: 12px; }
+  .limit-choice .primary { align-self: end; }
+  .limit-pick + .limit-pick { margin-top: 8px; }
   .preview { max-height: 400px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
   .preview.md { white-space: normal; }
   .md { line-height: 1.5; overflow-wrap: anywhere; }
@@ -396,7 +406,8 @@
     approve: '승인', reject: '반려', proceed: '진행', extra_rework: '한 번 더', continue: '계속', release: '해제',
     confirm: '대화 확정', abort: '중단', review_reject: '검토 반려', rework_task: 'AI 재작업',
     rule_findings: '지적 판정', loop_more: '더 돌림', loop_next_model: '다음 모델로', retry: '다시 시도',
-    tier_up: '등급 올려 다시', ask: '사람에게',
+    tier_up: '등급 올려 다시', ask: '사람에게', use_model: '다른 모델로 진행', ignore_limit: '한도 무시하고 진행',
+    auto_resume: '초기화되어 자동으로 이음', skip: '건너뜀',
   };
   const TASK_STATUS = {
     queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침',
@@ -405,6 +416,7 @@
   const TASK_WAITING = ['awaiting', 'failed', 'limit_wait'];
   const CLAUDE_STALE_MS = 10 * 60_000;
   const LIMIT_WINDOWS = [['fiveHour', '5시간'], ['sevenDay', '주간']];
+  const DEFAULT_PAUSE_AT = { claude: 80, codex: 80, gemini: 85 };
 
   function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -464,22 +476,23 @@
   }
 
   // Mirrors checkLimit in src/flow/limits.ts: blocking compares the raw percentage, the text shows whole numbers.
-  function limitRules(ai, kind) {
-    if (ai !== 'gemini') {
-      return [{ key: 'fiveHour', blocks: (u) => u >= 80, describe: (w) => '5시간 ' + w.used + '% 사용', threshold: '5시간 사용 80% 이상' }];
-    }
-    const rules = [{ key: 'fiveHour', blocks: (u) => 100 - u < 15, describe: (w) => '5시간 잔여 ' + w.left + '%', threshold: '5시간 잔여 15% 미만' }];
-    if (kind === 'chat') {
+  function limitRules(ai, kind, pauseAt) {
+    const at = (pauseAt || DEFAULT_PAUSE_AT)[ai];
+    const rules = [{ key: 'fiveHour', blocks: (u) => u >= at, describe: (w) => '5시간 ' + w.used + '% 사용', threshold: '5시간 사용 ' + at + '% 이상' }];
+    if (ai === 'gemini' && kind === 'chat') {
       rules.push({ key: 'sevenDay', blocks: (u) => 100 - u < 30, describe: (w) => '주간 잔여 ' + w.left + '%', threshold: '대화 단계는 주간 잔여 30% 미만' });
+    } else {
+      rules.push({ key: 'sevenDay', blocks: (u) => u >= 100, describe: () => '주간 100% 사용', threshold: '주간 사용 100%', onlyWhenHit: true });
     }
     return rules;
   }
 
-  function limitView(ai, snapshot, kind, now) {
+  function limitView(ai, snapshot, kind, now, pauseAt) {
     const name = AI_NAMES[ai] || ai;
     const group = ai === 'gemini' ? ' (그룹 한도)' : '';
-    const rules = limitRules(ai, kind);
-    const basis = rules.map((r) => r.threshold).join(', ');
+    const rules = limitRules(ai, kind, pauseAt);
+    const basisOf = (hit) => rules.filter((r) => !r.onlyWhenHit || hit.includes(r)).map((r) => r.threshold).join(', ');
+    const basis = basisOf([]);
     const allThresholds = basis + '이면 차단';
     if (!snapshot || typeof snapshot !== 'object') {
       return { ai, name, unknown: true, windows: [], blocked: false, reason: '', threshold: allThresholds, basis, resetsAt: null, stale: false, updatedAt: null, text: name + ' 확인 불가' };
@@ -507,7 +520,7 @@
       blocked,
       reason: blocked ? name + ' ' + hits.map(({ rule, w }) => rule.describe(w)).join(', ') + group : '',
       threshold: blocked ? hits.map(({ rule }) => rule.threshold).join(', ') + '이면 차단' : allThresholds,
-      basis,
+      basis: basisOf(hits.map(({ rule }) => rule)),
       resetsAt: blocked ? (hits.some(({ w }) => w.resetsAt === null) ? null : Math.max(...hits.map(({ w }) => w.resetsAt))) : null,
       stale, updatedAt, text,
     };
@@ -523,19 +536,25 @@
     const prev = state.runs[run.id];
     if (prev && run.rev < prev.rev) return false;
     state.runs[run.id] = prev && prev.steps && !run.steps && run.rev === prev.rev ? { ...prev, ...run } : run;
-    if (run.steps && state.rulingPicks?.size) {
-      const active = new Set();
-      for (const step of Object.values(run.steps)) {
-        if (step.pause?.kind === 'conductor_ask') active.add(rulingKey(run.id, step.nodeId, step.pause.visit));
-        for (const [taskId, task] of Object.entries(step.tasks || {})) {
-          if (task?.pause?.kind === 'conductor_ask') active.add(rulingKey(run.id, step.nodeId, task.pause.visit, taskId));
-        }
-      }
-      for (const key of state.rulingPicks.keys()) {
-        if (key.startsWith(run.id + ':') && !active.has(key)) state.rulingPicks.delete(key);
-      }
+    if (run.steps) {
+      dropEndedPicks(state.rulingPicks, run, 'conductor_ask');
+      dropEndedPicks(state.limitPicks, run, 'limit_wait');
     }
     return true;
+  }
+
+  function dropEndedPicks(picks, run, kind) {
+    if (!picks?.size) return;
+    const active = new Set();
+    for (const step of Object.values(run.steps)) {
+      if (step.pause?.kind === kind) active.add(rulingKey(run.id, step.nodeId, step.pause.visit));
+      for (const [taskId, task] of Object.entries(step.tasks || {})) {
+        if (task?.pause?.kind === kind) active.add(rulingKey(run.id, step.nodeId, task.pause.visit, taskId));
+      }
+    }
+    for (const key of picks.keys()) {
+      if (key.startsWith(run.id + ':') && !active.has(key)) picks.delete(key);
+    }
   }
 
   let selection = { runId: null, seq: 0 };
@@ -573,7 +592,7 @@
     if (node && node.kind === 'implement' && node.implement && node.implement.mode === 'parallel') return '동시에 구현 단계는 건너뛸 수 없음';
     if ((step.attempts || []).some((a) => a.pendingCommit)) return '완료된 AI 작업의 커밋이 남아 있음';
     if (pause && pause.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
-    if (pause && pause.kind === 'limit_wait') return '한도 대기는 건너뛸 수 없음';
+    if (pause && pause.kind === 'limit_wait' && !(node && node.kind === 'review')) return '한도 대기는 건너뛸 수 없음';
     if (pause && pause.kind === 'recovery' && !run.worktree) return 'worktree가 없어 건너뛸 수 없음(중단·정리만 가능)';
     const order = mainPathOf(def);
     const at = order.indexOf(step.nodeId);
@@ -729,6 +748,13 @@
     return { ...fields, reviewers: [rolesOfNode({ ai, model, effort })] };
   }
 
+  // A person may have replaced the first model of the list, or the hub fallen back from it.
+  function answeringAi(step) {
+    const calls = (step.attempts || []).filter((a) => !a.side);
+    const call = calls.findLast((a) => step.currentAttemptIds?.includes(a.id)) || calls.findLast((a) => a.termination === 'running');
+    return call?.ai;
+  }
+
   function chatComposer(run, pending) {
     const closed = { nodeId: null, canSend: false, canConfirm: false, note: '' };
     if (!run || !run.steps || run.finishedAt !== undefined) return closed;
@@ -737,7 +763,7 @@
     if (!node || node.kind !== 'chat' || !step) return closed;
     const locked = (note) => ({ nodeId: node.id, canSend: false, canConfirm: false, note });
     if (pending && pending.runId === run.id && run.rev <= pending.rev) return locked('보내는 중…');
-    if (step.status === 'running') return locked((AI_NAMES[nodeAiOf(node)] || 'AI') + '가 답하는 중… (보내기 잠김)');
+    if (step.status === 'running') return locked((AI_NAMES[answeringAi(step) || nodeAiOf(node)] || 'AI') + '가 답하는 중… (보내기 잠김)');
     if (step.pause && step.pause.kind === 'chat') return { nodeId: node.id, canSend: true, canConfirm: true, note: '' };
     return locked('대화를 기다리는 중이 아님');
   }
@@ -816,6 +842,10 @@
       rows.push(['AI가 먼저 시작', starts === undefined ? '앞 단계의 결과가 있으면' : starts ? '켜짐' : '꺼짐']);
     }
     if (n.kind !== 'approve' && n.kind !== 'report') rows.push(['실패 시', onFailText(n.onFail)]);
+    for (const o of run?.steps?.[n.id]?.overrides || []) {
+      if (o.use) rows.push(['한도 때문에 바꿈', roleText(o.roles[0]) + ' 대신 ' + roleText(o.use) + '(사용자)']);
+      if (o.ignoreLimit) rows.push(['한도 무시', roleText(o.use || o.roles[0]) + '(사용자)']);
+    }
     rows.push(['지시문', n.instruction || '기본 지시문']);
     return rows;
   }
@@ -842,6 +872,10 @@
     const writes = calls.filter((a) => a.role === 'implement' || a.role === 'fix');
     const last = writes.at(-1) ?? calls.filter((a) => a.role === undefined && a.checkpoint?.headBefore !== undefined).at(-1);
     const notes = writes.flatMap((a) => (a.fellBack || []).map((from) => roleText(from) + ' 한도 초과로 넘김'));
+    notes.push(...new Set(writes.flatMap((a) => [
+      ...(a.insteadOf ? [roleText(a.insteadOf) + ' 대신(사용자)'] : []),
+      ...(a.ignoredLimit ? ['한도 무시(사용자)'] : []),
+    ])));
     const round = writes.filter((a) => a.role === 'fix' && a.round !== undefined).at(-1)?.round;
     if (round !== undefined) notes.push('수정 ' + round + '회차');
     for (const note of step?.helperNotes?.[taskId] || []) {
@@ -1002,6 +1036,124 @@
       if (rows.size) return [...rows.values()];
       return book?.error || book?.readAt != null ? [row('')] : [];
     });
+  }
+
+  // Same rules as src/flow/limit-wait.ts: the hub refuses a choice that names other lists.
+  const sameRoles = (a, b) => a.length === b.length && a.every((role, i) => sameRole(role, b[i]));
+  const pickedFor = (step, roles) => step.overrides?.find((o) => sameRoles(o.roles, roles))?.use;
+
+  function isCopiedWait(step) {
+    return step.pause?.kind === 'limit_wait' && !step.pause.blocked && taskList(step).some(({ pause }) => pause?.kind === 'limit_wait');
+  }
+
+  function waitLists(run, nodeId, pause) {
+    if (pause.blocked) return pause.blocked;
+    const lists = [];
+    for (const { roles, writes } of stepRoleLists(nodeOf(run.definition, nodeId))) {
+      const same = lists.find((l) => sameRoles(l.roles, roles));
+      if (same) same.writes ||= writes;
+      else lists.push({ roles, writes });
+    }
+    return lists.length === 1 ? lists : null;
+  }
+
+  // Same lists as roleLists in src/flow/roles.ts without the helpers, which a person's choice never changes.
+  function stepRoleLists(node) {
+    const works = node.kind === 'implement';
+    const { implement } = node;
+    const review = taskReviewOf(implement);
+    const lists = [];
+    const add = (roles, writes) => { if (roles !== undefined) lists.push({ roles, writes }); };
+    if (node.roles !== undefined || node.ai !== undefined) add(rolesOfNode(node), works);
+    if (node.kind === 'review') node.review?.more?.forEach((roles) => add(roles, false));
+    for (const roles of Object.values(implement?.tiers?.roles || {})) add(roles, works);
+    add(implement?.fixAll, works);
+    review?.reviewers.forEach((roles) => add(roles, false));
+    add(review?.recheck, false);
+    review?.fixRounds?.forEach(({ by }) => { if (Array.isArray(by)) add(by, works); });
+    add(implement?.loop?.judge, false);
+    return lists;
+  }
+
+  function modelChoices(rows, limitOf) {
+    const groups = [...new Set(rows.map(({ ai }) => ai))].map((ai) => {
+      const { blocked, reason } = limitOf(ai);
+      const used = reason.replace(AI_NAMES[ai] + ' ', '').replace(' (그룹 한도)', '');
+      const options = rows.filter((row) => row.ai === ai).flatMap(({ name, options }) => options.map(({ model, effort, disabled, why }) =>
+        ({ role: { ai, model, effort }, text: name + ' ' + effort, disabled, why })));
+      return { ai, limited: blocked, label: AI_NAMES[ai] + (blocked ? ' · 한도 걸림(' + used + ')' : ''), options };
+    }).filter(({ options }) => options.length);
+    return [...groups.filter(({ limited }) => !limited), ...groups.filter(({ limited }) => limited)];
+  }
+
+  function resetText(at, now) {
+    const day = new Date(at).toDateString() === new Date(now).toDateString() ? {} : { month: 'long', day: 'numeric' };
+    return new Date(at).toLocaleString('ko-KR', { ...day, hour: 'numeric', minute: '2-digit' });
+  }
+
+  function remainderText({ name, windows }) {
+    const read = windows.filter(({ missing }) => !missing);
+    if (!read.length) return '남은 양을 알 수 없음';
+    const least = read.reduce((a, b) => (b.left < a.left ? b : a));
+    return name + '에 ' + (least.key === 'sevenDay' ? '주간 ' : '') + least.left + '% 남음';
+  }
+
+  // The stop names the percentage of the first model of each waiting list, in the order of the lists, and an equal one only once.
+  function changedThresholds(step, pause, lists, kind, pauseAt) {
+    if (!pauseAt) return '';
+    const parts = pause.threshold.split(' / ');
+    const ais = lists ? lists.map(({ roles }) => (pickedFor(step, roles) || roles[0]).ai) : [pause.ai];
+    const changed = ais.filter((ai, i) => {
+      const stopped = [...(parts.length === ais.length ? parts[i] : pause.threshold).matchAll(/5시간 사용 (\d+)% 이상/g)].map(([, at]) => Number(at));
+      return stopped.length && !stopped.includes(pauseAt[ai]);
+    });
+    if (!changed.length) return '';
+    return '지금 기준: ' + [...new Set(changed)].map((ai) => AI_NAMES[ai] + ' ' + limitRules(ai, kind, pauseAt)[0].threshold).join(' / ');
+  }
+
+  // Everything the box of a limit wait shows, for a step or (with taskId) one of its tasks.
+  // picks: the JSON of the picked role by position in waitLists.
+  function limitWaitView(run, step, pause, { taskId, meta, limits, writesAllowed, picks, now }) {
+    const node = nodeOf(run.definition, step.nodeId);
+    const limitOf = (ai) => limitView(ai, limits?.[ai], node.kind, now, meta?.pauseAt);
+    const blocked = waitLists(run, step.nodeId, pause);
+    // As in FlowEngine.pickedModels: a fix or a loop waits with just the rest of a writing list, and the pick answers its writing calls too.
+    const writing = stepRoleLists(node).filter(({ writes }) => writes);
+    const lists = blocked && blocked.map(({ roles, writes }, i) => {
+      const writesToo = writes || writing.some((own) => sameRoles(own.roles.slice(-roles.length), roles));
+      const groups = modelChoices(modelRows(meta, { writes: writesToo, allowFullAccess: writesAllowed, geminiWrite: meta?.geminiWrite }), limitOf);
+      const options = groups.flatMap((g) => g.options);
+      const use = pickedFor(step, roles);
+      return {
+        label: [blocked.length > 1 ? roleListText(roles) : '', use ? '지금 ' + roleText(use) : ''].filter(Boolean).join(' · '),
+        groups,
+        whys: [...new Set(options.filter(({ disabled }) => disabled).map(({ why }) => why))],
+        value: options.some(({ role, disabled }) => !disabled && JSON.stringify(role) === picks?.[i]) ? picks[i] : '',
+      };
+    });
+    const ignore = blocked && blocked.map(({ roles }) => pickedFor(step, roles) || roles[0])
+      .map((role) => roleText(role) + ' · ' + remainderText(limitOf(role.ai)));
+    const { limitAuto } = taskId === undefined ? step : step.tasks[taskId];
+    return {
+      threshold: changedThresholds(step, pause, blocked, node.kind, meta?.pauseAt),
+      auto: pause.resetsAt ? {
+        on: pause.autoResume === true, text: resetText(pause.resetsAt, now) + '에 초기화되면 자동으로 이어서 진행',
+        why: limitAuto?.off && limitAuto.checks >= 3 ? '3번 다시 확인했지만 계속 막혀 자동으로 잇기를 껐습니다' : '',
+      } : null,
+      lists,
+      ignore: ignore && [...new Set(ignore)].join(', ') + '. 바닥나면 다시 멈춤',
+      skip: taskId === undefined && node.kind === 'review' ? skipView(run, step) : null,
+    };
+  }
+
+  function skipView(run, step) {
+    const order = mainPathOf(run.definition);
+    const next = nodeOf(run.definition, order[order.indexOf(step.nodeId) + 1]);
+    const answered = (step.reviewRounds?.['']?.results || []).filter(Boolean).length;
+    return {
+      text: '검토하지 않은 채 ' + (next ? (next.label || next.id) + ' 단계로 넘어감' : '끝남') + (answered ? '. 답한 ' + answered + '명의 의견은 남음' : ''),
+      blocked: retryBlock(run, step.nodeId) || skipRefusal(run, step),
+    };
   }
 
   function modelReadReason(error) {
@@ -1247,6 +1399,11 @@
           const from = a.fellBack.map((role) => roleText(role) + ' 한도 초과').join(' · ');
           rows.push({ kind: 'fallback', at: a.startedAt, nodeId: s.nodeId, active: true, text: '호출 ' + a.no + ': ' + from + ' → ' + roleText(a) });
         }
+        const chosen = [
+          ...(a.insteadOf ? ['한도 때문에 ' + roleText(a.insteadOf) + ' 대신 ' + roleText(a) + '(사용자)'] : []),
+          ...(a.ignoredLimit ? ['한도 기준을 무시하고 부름(사용자)'] : []),
+        ];
+        for (const text of chosen) rows.push({ kind: 'override', at: a.startedAt, nodeId: s.nodeId, active: true, text: '호출 ' + a.no + ': ' + text });
       }
     }
     for (const s of Object.values(run.steps)) {
@@ -1269,8 +1426,10 @@
       if (d.action === 'rework_task' && d.taskId) continue;
       rows.push({
         kind: 'decision', at: d.at, nodeId: d.nodeId, active: d.active,
-        text: label(d.nodeId) + (d.taskId ? ' 작업 ' + d.taskId : '') + ' ' + actionName(d.action) + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
-          + (d.comment ? ': ' + d.comment : '') + (d.active ? '' : ' (비활성)'),
+        text: label(d.nodeId) + (d.taskId ? ' 작업 ' + d.taskId : '') + ' ' + actionName(d.action)
+          // What the engine did by itself, an auto_resume or a skip, says so in its name or detail.
+          + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
+          + (d.detail ? ': ' + d.detail : '') + (d.comment ? ': ' + d.comment : '') + (d.active ? '' : ' (비활성)'),
       });
     }
     return rows.sort((x, y) => x.at - y.at);
@@ -2772,7 +2931,7 @@
     flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), connected: false,
     defs: null, defsError: '', defNotice: null, edit: null, editNode: null, editBusy: false, editMsg: null,
     view: localStorage.getItem('claude-alarm-flow-view') === 'runs' ? 'runs' : 'edit',
-    implementTab: null, rulingPicks: new Map(), flowOff: false, readFlash: null,
+    implementTab: null, rulingPicks: new Map(), limitPicks: new Map(), flowOff: false, readFlash: null,
   };
   let socket = null;
   const rowMarkup = new WeakMap();
@@ -2878,6 +3037,7 @@
       state.meta = meta;
       setKnownModels(meta.models);
       renderEditPolicy();
+      renderLimits();
     }
     state.metaError = error;
     renderStart();
@@ -2902,6 +3062,7 @@
     }
     syncEdit();
     renderEditPolicy();
+    refreshLimitWaits();
     renderStart();
     return defs;
   }
@@ -3083,6 +3244,7 @@
       case 'usage_limits':
         state.limits = msg.limits || null;
         renderLimits();
+        refreshLimitWaits();
         break;
     }
   }
@@ -3135,11 +3297,25 @@
       return;
     }
     if (action.id === 'abort' && !confirm('이 실행을 중단할까요?')) return;
+    const checksVisit = step.pause && (action.id === 'recheck' || action.id === 'skip');
+    await sendAnswer(run, step, 'resolve', { action: action.id, ...(checksVisit && { visit: step.pause.visit }) });
+  }
+
+  // The hub takes one request of a run at a time, so every box of the run waits for the answer.
+  async function sendAnswer(run, step, path, body) {
+    const sending = { runId: run.id, nodeId: step.nodeId };
+    state.decisionBusy = sending;
+    state.flash = null;
+    renderSide();
+    let error = '';
     try {
-      await api('POST', '/api/flows/runs/' + encodeURIComponent(run.id) + '/resolve', { nodeId: step.nodeId, action: action.id });
+      await api('POST', '/api/flows/runs/' + encodeURIComponent(run.id) + '/' + path, { nodeId: step.nodeId, ...body });
     } catch (err) {
-      setFlash(run.id, err.message);
+      error = err.message;
     }
+    if (state.decisionBusy === sending) state.decisionBusy = null;
+    if (error) setFlash(run.id, error);
+    else renderSide();
   }
 
   async function sendChat() {
@@ -3712,7 +3888,7 @@
     const now = Date.now();
     const limits = state.limits || {};
     $('#limits').innerHTML = ['claude', 'codex', 'gemini'].map((ai) => {
-      const v = limitView(ai, limits[ai] || null, limitKindFor(node, ai), now);
+      const v = limitView(ai, limits[ai] || null, limitKindFor(node, ai), now, state.meta?.pauseAt);
       const cls = v.unknown ? ' unknown' : v.blocked ? ' blocked' : v.stale ? ' stale' : '';
       const tip = [v.blocked ? '차단: ' + v.reason : '', '기준: ' + v.threshold, v.resetsAt ? '리셋 ' + new Date(v.resetsAt).toLocaleString() : '', v.updatedAt ? '읽은 시각 ' + new Date(v.updatedAt).toLocaleString() : ''].filter(Boolean).join('\n');
       return '<span class="limit' + cls + '" title="' + esc(tip) + '">' + esc(limitCellText(v)) + '</span>';
@@ -3768,7 +3944,8 @@
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     list.innerHTML = '<div class="msg user"><span class="who">작업 지시</span>' + esc(run.instruction) + '</div>'
       + run.chat.map((m) => {
-        const who = m.role === 'user' ? '나' : (AI_NAMES[nodeAiOf(nodeOf(run.definition, m.nodeId))] || 'AI');
+        const answered = run.steps[m.nodeId]?.attempts.find((a) => a.id === m.attemptId)?.ai;
+        const who = m.role === 'user' ? '나' : (AI_NAMES[answered || nodeAiOf(nodeOf(run.definition, m.nodeId))] || 'AI');
         return '<div class="msg ' + (m.role === 'user' ? 'user' : 'ai') + '"><span class="who">' + esc(who + (nodes.size > 1 ? ' · ' + label(m.nodeId) : '')) + '</span>' + esc(m.text) + '</div>';
       }).join('');
     if (atBottom) list.scrollTop = list.scrollHeight;
@@ -4044,17 +4221,31 @@
     }).join('') + '</div>' + actions.filter((a) => a.blocked).map((a) => '<div class="why">' + esc(a.label) + ' 불가: ' + esc(a.blocked) + '</div>').join('');
   }
 
-  function reviewResultsHtml(run, ids) {
+  function reviewResultsHtml(run, ids, skipped) {
+    const stepName = (nodeId) => (nodeOf(run.definition, nodeId) || {}).label || nodeId;
+    const skips = new Map((skipped || []).map((entry) => [entry.nodeId, entry.detail]));
     const rows = (ids || []).map((id, i) => {
       const doc = (run.artifacts || []).find((a) => a.id === id);
-      if (!doc) return '';
+      if (!doc) return null;
       const name = artifactName(run, doc);
       const r = doc.review;
-      const text = r ? [name, r.verdict === 'pass' ? '통과' : '반려', '지적 ' + r.findings + '건', r.by.join(', ')].join(' · ') : name + ' v' + doc.version;
-      return '<li>' + esc(text) + ' <button type="button" data-review="' + i + '">보기</button>'
-        + (state.preview?.artifactId === id ? '<div><b>' + esc(name + ' v' + doc.version) + '</b></div>' + artifactPreviewHtml(run) : '') + '</li>';
-    }).join('');
-    return rows ? '<div>검토 결과</div><ul class="tasks">' + rows + '</ul>' : '';
+      let line = esc(name + ' v' + doc.version);
+      if (r?.verdict === 'skipped') {
+        const detail = skips.get(doc.nodeId);
+        skips.delete(doc.nodeId);
+        line = '<span class="warn">' + esc([name, '건너뜀(일부 검토)', '지적 ' + r.findings + '건', r.by.join(', '), detail].filter(Boolean).join(' · ')) + '</span>';
+      } else if (r) {
+        line = esc([name, r.verdict === 'pass' ? '통과' : '반려', '지적 ' + r.findings + '건', r.by.join(', ')].join(' · '));
+      }
+      return { nodeId: doc.nodeId, html: '<li>' + line + ' <button type="button" data-review="' + i + '">보기</button>'
+        + (state.preview?.artifactId === id ? '<div><b>' + esc(name + ' v' + doc.version) + '</b></div>' + artifactPreviewHtml(run) : '') + '</li>' };
+    }).filter(Boolean);
+    for (const [nodeId, detail] of skips) {
+      rows.push({ nodeId, html: '<li><span class="warn">' + esc([stepName(nodeId), '하지 않음', detail].join(' · ')) + '</span></li>' });
+    }
+    const order = mainPathOf(run.definition);
+    const html = rows.sort((x, y) => order.indexOf(x.nodeId) - order.indexOf(y.nodeId)).map((row) => row.html).join('');
+    return html ? '<div>검토 결과</div><ul class="tasks">' + html + '</ul>' : '';
   }
 
   function pauseHtml(run, step, node) {
@@ -4076,7 +4267,7 @@
           + (p.tasks && p.tasks.length ? '<div>작업 목록</div>' + tasksHtml(p.artifactId, p.tasks, state.openTasks) : '')
           + '<div class="actions"><button type="button" id="showArtifact">산출물 보기</button></div>'
           + (state.preview && state.preview.artifactId === p.artifactId ? artifactPreviewHtml(run) : '')
-          + reviewResultsHtml(run, p.reviews)
+          + reviewResultsHtml(run, p.reviews, p.skipped)
           + '<div class="actions"><button type="button" class="ok" id="approveBtn"' + (busy ? ' disabled' : '') + '>승인</button></div>'
           + '<label>반려 의견(필수)<textarea id="rejectComment" rows="3">' + esc(state.rejectComment || '') + '</textarea></label>'
           + '<label>되돌릴 단계<select id="rejectTo">' + targets.map((t) => '<option value="' + esc(t.id) + '"' + (t.id === chosen ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('') + '</select></label>'
@@ -4097,7 +4288,8 @@
           + (p.remaining.length ? '<div class="why">남은 것</div><ul class="tasks">' + p.remaining.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>' : '');
         break;
       case 'limit_wait':
-        body = '<h3>한도 대기</h3><div>' + esc(p.reason) + '</div><div class="why">기준: ' + esc(p.threshold) + (p.resetsAt ? ' · 리셋 ' + esc(new Date(p.resetsAt).toLocaleString()) : ' · 리셋 시각 모름') + '</div>';
+        body = '<h3>한도 대기</h3><div>' + esc(p.reason) + '</div><div class="why">기준: ' + esc(p.threshold) + (p.resetsAt ? ' · 리셋 ' + esc(new Date(p.resetsAt).toLocaleString()) : ' · 리셋 시각 모름') + '</div>'
+          + limitWaitHtml(limitWaitOf(run, step, p), busy);
         break;
       case 'repo_changed':
         body = '<h3>원본 저장소가 바뀜</h3><div class="why">구현 단계 동안 원본 저장소의 작업 트리가 바뀌었습니다. 확인한 뒤 계속하거나 중단하세요.</div><pre class="preview">' + esc('전: ' + p.before + '\n후: ' + p.after) + '</pre>';
@@ -4113,8 +4305,61 @@
     }
     const actions = pauseActions(step, run);
     const ready = ruling && rulingsReady(p, picks);
-    return '<div class="box attn"' + (ruling ? ' data-ruling-task=""' : '') + '>' + body + opinionHtml(p)
+    return '<div class="box attn"' + (ruling ? ' data-ruling-task=""' : p.kind === 'limit_wait' ? ' data-limit-wait=""' : '') + '>' + body + opinionHtml(p)
       + pauseButtonsHtml(actions, (i) => 'data-pause-action="' + i + '"', busy, ready) + '</div>';
+  }
+
+  function limitWaitOf(run, step, pause, taskId) {
+    return limitWaitView(run, step, pause, {
+      taskId, meta: state.meta, limits: state.limits, writesAllowed: state.defs?.allowFullAccess,
+      picks: state.limitPicks.get(rulingKey(run.id, step.nodeId, pause.visit, taskId)), now: Date.now(),
+    });
+  }
+
+  function limitWaitHtml({ threshold, auto, lists, ignore, skip }, busy) {
+    const off = busy ? ' disabled' : '';
+    const button = (name, label, title, blocked) => '<button type="button" data-limit-' + name + ' aria-label="' + title + ' ' + label + '"'
+      + (name === 'use' ? ' class="primary"' : '') + (blocked || busy ? ' disabled' : '') + '>' + label + '</button>';
+    const choice = (title, body, action) => '<div class="limit-choice"><div><b>' + title + '</b>' + body + '</div>' + action + '</div>';
+    const option = (value) => ({ role, text, disabled }) => {
+      const key = JSON.stringify(role);
+      return '<option value="' + esc(key) + '"' + (key === value ? ' selected' : '') + (disabled ? ' disabled' : '') + '>' + esc(text) + '</option>';
+    };
+    const pick = ({ label, groups, whys, value }, i) => '<div class="limit-pick">' + (label ? '<span class="dim">' + esc(label) + '</span>' : '')
+      + whys.map((why) => '<div class="why">' + esc(why) + '</div>').join('')
+      + '<select data-limit-pick="' + i + '" aria-label="' + esc(['다른 모델로', label].filter(Boolean).join(' ')) + '"' + off + '><option value="">모델 고르기</option>'
+      + groups.map((g) => '<optgroup label="' + esc(g.label) + '">' + g.options.map(option(value)).join('') + '</optgroup>').join('') + '</select></div>';
+    return (threshold ? '<div class="why">' + esc(threshold) + '</div>' : '') + (auto
+      ? '<label class="limit-auto"><input type="checkbox" data-limit-auto' + (auto.on ? ' checked' : '') + off + '> ' + esc(auto.text) + '</label>'
+        + (auto.why ? '<div class="why">' + esc(auto.why) + '</div>' : '')
+      : '<div class="limit-auto">초기화 시각을 알 수 없음</div>')
+      + '<div class="limit-choices"><div class="why">기다리지 않고 진행</div>'
+      + (lists
+        ? choice('다른 모델로', lists.map(pick).join(''), button('use', '진행', '다른 모델로', !lists.some(({ value }) => value)))
+          + choice('한도 무시하고', '<span class="dim">' + esc(ignore) + '</span>', button('ignore', '진행', '한도 무시하고'))
+        : '<div class="limit-choice">이전 버전에서 멈춘 실행이라 막힌 담당을 알 수 없습니다. 다시 확인을 누르세요</div>')
+      + (skip ? choice('이번 검토 건너뛰기', '<span class="dim">' + esc(skip.text) + '</span>'
+        + (skip.blocked ? '<div class="why">건너뛰기 불가: ' + esc(skip.blocked) + '</div>' : ''), button('skip', '건너뛰기', '이번 검토', skip.blocked)) : '')
+      + '</div>';
+  }
+
+  function wireLimitWait(root, handlers) {
+    const auto = root.querySelector('[data-limit-auto]');
+    if (auto) auto.onchange = () => handlers.auto(auto.checked);
+    const use = root.querySelector('[data-limit-use]');
+    const selects = [...root.querySelectorAll('[data-limit-pick]')];
+    const picks = () => selects.filter((s) => s.value).map((s) => ({ list: Number(s.dataset.limitPick), role: JSON.parse(s.value) }));
+    for (const s of selects) {
+      s.onchange = () => {
+        handlers.pick(Number(s.dataset.limitPick), s.value);
+        use.disabled = !picks().length;
+      };
+    }
+    if (use) use.onclick = () => handlers.use(picks());
+    for (const name of ['ignore', 'skip']) {
+      const button = root.querySelector('[data-limit-' + name + ']');
+      if (button) button.onclick = handlers[name];
+    }
   }
 
   function taskCardHtml(run, step, taskId, busy) {
@@ -4143,14 +4388,16 @@
           + rulingFindingsHtml(p, picks, busy);
         break;
       case 'limit_wait':
-        body = '<h3>' + esc(taskId) + ' 한도 대기</h3><div class="dim">' + esc(name) + '</div><div>' + esc(p.reason) + '</div><div class="why">기준: ' + esc(p.threshold) + (p.resetsAt ? ' · 리셋 ' + esc(new Date(p.resetsAt).toLocaleString()) : ' · 리셋 시각 모름') + '</div>';
+        body = '<h3>' + esc(taskId) + ' 한도 대기</h3><div class="dim">' + esc(name) + '</div><div>' + esc(p.reason) + '</div><div class="why">기준: ' + esc(p.threshold) + (p.resetsAt ? ' · 리셋 ' + esc(new Date(p.resetsAt).toLocaleString()) : ' · 리셋 시각 모름') + '</div>'
+          + limitWaitHtml(limitWaitOf(run, step, p, taskId), busy);
         break;
       default:
         return '';
     }
     const actions = taskPauseActions(run, step, taskId);
     const ready = ruling && rulingsReady(p, picks);
-    return '<div class="box attn"' + (ruling ? ' data-ruling-task="' + esc(taskId) + '"' : '') + '>' + body + opinionHtml(p)
+    const mark = ruling ? 'data-ruling-task' : p.kind === 'limit_wait' ? 'data-limit-wait' : '';
+    return '<div class="box attn"' + (mark ? ' ' + mark + '="' + esc(taskId) + '"' : '') + '>' + body + opinionHtml(p)
       + pauseButtonsHtml(actions, (i) => 'data-task-action="' + esc(taskId) + ':' + i + '"', busy, ready) + '</div>';
   }
 
@@ -4222,6 +4469,39 @@
     });
   }
 
+  const limitWaitDraws = new WeakMap();
+
+  function wireLimitWaits(side, run, step) {
+    side.querySelectorAll('[data-limit-wait]').forEach((box) => {
+      const taskId = box.dataset.limitWait || undefined;
+      const pause = taskId === undefined ? step.pause : step.tasks[taskId].pause;
+      const { visit } = pause;
+      const key = rulingKey(run.id, step.nodeId, visit, taskId);
+      const draw = () => limitWaitHtml(limitWaitOf(run, step, pause, taskId), false);
+      const choose = (choice) => sendAnswer(run, step, 'limit', { visit, ...(taskId !== undefined && { taskId }), ...choice });
+      limitWaitDraws.set(box, { draw, drawn: draw() });
+      wireLimitWait(box, {
+        auto: (on) => choose({ action: 'auto', on }),
+        pick: (list, value) => {
+          state.limitPicks.set(key, { ...state.limitPicks.get(key), [list]: value });
+          limitWaitDraws.set(box, { draw, drawn: draw() });
+        },
+        use: (picks) => choose({ action: 'use', picks }),
+        ignore: () => choose({ action: 'ignore' }),
+        skip: () => sendAnswer(run, step, 'resolve', { action: 'skip', visit }),
+      });
+    });
+  }
+
+  // The models and the usage arrive apart from the run. A redraw closes an open list, so only a real change brings one.
+  function refreshLimitWaits() {
+    const changed = [...$('#side').querySelectorAll('[data-limit-wait]')].some((box) => {
+      const { draw, drawn } = limitWaitDraws.get(box);
+      return draw() !== drawn;
+    });
+    if (changed) renderSide();
+  }
+
   async function taskPauseAction(run, step, action) {
     if (action.blocked) return;
     if (action.id === 'rule_findings') return sendRulings(run, step, step.tasks[action.taskId].pause, action.taskId);
@@ -4230,11 +4510,7 @@
       return;
     }
     if (action.id === 'abort' && !confirm('이 실행을 중단할까요?')) return;
-    try {
-      await api('POST', '/api/flows/runs/' + encodeURIComponent(run.id) + '/resolve', { nodeId: step.nodeId, action: action.id, taskId: action.taskId, visit: action.visit });
-    } catch (err) {
-      setFlash(run.id, err.message);
-    }
+    await sendAnswer(run, step, 'resolve', { action: action.id, taskId: action.taskId, visit: action.visit });
   }
 
   function releaseHtml() {
@@ -4292,7 +4568,7 @@
     html += settingsHtml(src.def, node, src.run);
     if (step) {
       html += taskPanelHtml(run, step, node);
-      if (step.pause && step.pause.kind !== 'chat') html += pauseHtml(run, step, node);
+      if (step.pause && step.pause.kind !== 'chat' && !isCopiedWait(step)) html += pauseHtml(run, step, node);
       if (step.pause && step.pause.kind === 'chat') html += '<div class="box attn">왼쪽 대화 패널에서 답하거나 대화를 확정하세요.</div>';
       html += attemptsHtml(step);
     }
@@ -4700,6 +4976,7 @@
     if (step) {
       const side = $('#side');
       wireRulingPicks(side, run, step);
+      wireLimitWaits(side, run, step);
       side.querySelectorAll('[data-task-action]').forEach((b) => {
         const [taskId, index] = b.dataset.taskAction.split(':');
         b.onclick = () => {

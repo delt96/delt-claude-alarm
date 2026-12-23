@@ -2,7 +2,7 @@ import './isolate-home.js';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
-import { addRepo, removeRepo, repoIdFor, setAiEnabled } from '../src/flow/settings.js';
+import { addRepo, removeRepo, repoIdFor, setAiEnabled, setPauseAt } from '../src/flow/settings.js';
 import { ConfigFileError } from '../src/shared/config.js';
 import { isSafeId } from '../src/shared/control-protocol.js';
 
@@ -42,6 +42,15 @@ test('a very long folder name still makes a usable id', () => {
   const id = repoIdFor(folder, none);
   assert.equal(id, 'a'.repeat(100));
   assert.ok(isSafeId(repoIdFor(folder, new Set([id]))));
+});
+
+test('the pause percentages replace the saved ones and keep every other key', () => {
+  const flow: Flow = { enabled: true, custom: { a: 1 }, pauseAt: '80%' };
+  const at = { claude: 70, codex: 20, gemini: 100 };
+  setPauseAt(flow, at);
+  assert.deepEqual(flow, { enabled: true, custom: { a: 1 }, pauseAt: at });
+  at.claude = 1;
+  assert.deepEqual(flow.pauseAt, { claude: 70, codex: 20, gemini: 100 });
 });
 
 test('turning an AI off and on again keeps the combos and every other key', () => {

@@ -92,6 +92,7 @@ function featureState(): any {
       enabled: true,
       ais: { codex: { on: true, installed: true }, gemini: { on: false, installed: true } },
       fullAccess: false,
+      pauseAt: { claude: 80, codex: 80, gemini: 85 },
       repos: [{ id: 'alarm', path: 'C:\\work\\alarm' }],
     },
   };
@@ -131,7 +132,7 @@ function load() {
     ['GET ' + FEATURES]: () => ({ body: server.features }),
     ['GET ' + LOGINS]: () => ({ body: server.logins }),
   };
-  for (const path of ['codex', 'agy', 'flow', 'flow/ai', 'flow/full-access', 'flow/repos', 'flow/repos/delete']) {
+  for (const path of ['codex', 'agy', 'flow', 'flow/ai', 'flow/full-access', 'flow/pause-at', 'flow/repos', 'flow/repos/delete']) {
     replies[`POST ${FEATURES}/${path}`] = () => ({ body: { ok: true } });
   }
   const page = new FakeElement('window');
@@ -988,6 +989,80 @@ test('full access asks first', async () => {
   ctx.confirm = () => assert.fail('turning it off asks nothing');
   await press('fullAccess');
   assert.deepEqual(posts()[1].body, { enabled: false });
+});
+
+const PERCENTS = ['#pauseAtClaude', '#pauseAtCodex', '#pauseAtGemini'];
+function percentRow($: (selector: string) => any) {
+  return {
+    type(selector: string, value: string) { $(selector).value = value; $(selector).fire('input'); },
+    values: () => PERCENTS.map((selector) => $(selector).value),
+    locked: () => PERCENTS.map((selector) => $(selector).disabled),
+    save: () => !$('#pauseAtSave').disabled,
+  };
+}
+
+test('the percentages show, and Save waits for a valid change', async () => {
+  const { $, server, posts, replies, openFeatures } = load();
+  const row = percentRow($);
+  await openFeatures();
+  assert.deepEqual(row.values(), ['80', '80', '85']);
+  assert.deepEqual(row.locked(), [false, false, false]);
+  assert.equal(row.save(), false);
+  row.type('#pauseAtCodex', '20');
+  assert.equal(row.save(), true);
+  for (const wrong of ['0', '101', '50.5', '']) {
+    row.type('#pauseAtCodex', wrong);
+    assert.equal(row.save(), false, wrong);
+  }
+  row.type('#pauseAtCodex', '80');
+  assert.equal(row.save(), false, 'back to the saved value');
+  row.type('#pauseAtCodex', '20');
+
+  const post = deferred();
+  replies[`POST ${FEATURES}/flow/pause-at`] = () => post.promise;
+  $('#pauseAtSave').click();
+  assert.deepEqual(row.locked(), [true, true, true]);
+  assert.equal(row.save(), false);
+  assert.deepEqual(posts().map(({ url, body }) => [url, body]),
+    [[FEATURES + '/flow/pause-at', { claude: 80, codex: 20, gemini: 85 }]]);
+  server.features.flow.pauseAt = { claude: 80, codex: 20, gemini: 85 };
+  post.resolve({ body: { ok: true } });
+  await settle();
+  assert.deepEqual(row.values(), ['80', '20', '85']);
+  assert.deepEqual(row.locked(), [false, false, false]);
+  assert.equal(row.save(), false);
+
+  server.features.flow.pauseAt = { claude: 60, codex: 50, gemini: 85 };
+  $('#settingsToggle').click();
+  $('#settingsToggle').click();
+  await settle();
+  assert.deepEqual(row.values(), ['60', '50', '85'], 'nothing typed is left over');
+});
+
+test('a push does not overwrite a percentage being typed', async () => {
+  const { $, server, openFeatures, push } = load();
+  const row = percentRow($);
+  await openFeatures();
+  row.type('#pauseAtClaude', '2');
+  $('#pauseAtClaude').focus();
+  server.features.flow.pauseAt = { claude: 90, codex: 70, gemini: 85 };
+  await push();
+  assert.deepEqual(row.values(), ['2', '70', '85']);
+  assert.equal(row.save(), true);
+});
+
+test('a refused save keeps what was typed and says why', async () => {
+  const { $, replies, openFeatures } = load();
+  const row = percentRow($);
+  await openFeatures();
+  row.type('#pauseAtGemini', '30');
+  replies[`POST ${FEATURES}/flow/pause-at`] = () => ({ status: 409, body: { error: 'Turn Flow on first' } });
+  $('#pauseAtSave').click();
+  await settle();
+  assert.equal($('#feature-pauseAt-error').textContent, 'Turn Flow on first');
+  assert.deepEqual(row.values(), ['80', '80', '30']);
+  assert.deepEqual(row.locked(), [false, false, false]);
+  assert.equal(row.save(), true);
 });
 
 test('turning Flow off asks about an unsaved edit first', async () => {

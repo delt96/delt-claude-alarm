@@ -6,7 +6,7 @@ import { AGENT_CAPS, aiInstalled, confirmEnded, endHandle, makeAgentRunner } fro
 import { FlowCatalog } from '../flow/catalog.js';
 import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition } from '../flow/def-store.js';
 import { mainPath } from '../flow/definition.js';
-import { FlowEngine, type FlowEngineDeps } from '../flow/engine.js';
+import { FlowEngine, type FlowEngineDeps, type LimitChoice } from '../flow/engine.js';
 import { FlowError } from '../flow/errors.js';
 import { defaultModelSources, emptyModels, ModelBook, type AiModels, type ModelSources } from '../flow/models.js';
 import { writeContainedDoc } from '../flow/paths.js';
@@ -35,6 +35,8 @@ export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits'
 };
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
+const LIMIT_ACTIONS = ['use', 'ignore', 'auto'] as const;
+const AIS = ['claude', 'codex', 'gemini'] as const;
 const START_KINDS = ['chat', 'write', 'implement'] as const;
 const DECISION_ACTIONS = [
   'approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task', 'rule_findings', 'loop_more', 'loop_next_model',
@@ -109,6 +111,28 @@ function integer(value: unknown, field: string, minimum: number): number {
 
 function isRulings(value: unknown): value is Record<string, 'fix' | 'keep'> {
   return isRecord(value) && Object.values(value).every((v) => v === 'fix' || v === 'keep');
+}
+
+function limitPick(value: unknown): Extract<LimitChoice, { action: 'use' }>['picks'][number] {
+  if (!isRecord(value) || !isRecord(value.role)) throw bad('picks 값이 올바르지 않음');
+  checkFields(value, ['list', 'role']);
+  checkFields(value.role, ['ai', 'model', 'effort']);
+  const { ai, model, effort } = value.role;
+  return { list: integer(value.list, 'list', 0), role: { ai: oneOf(ai, AIS, 'ai'), model: nonblank(model, 'model'), effort: nonblank(effort, 'effort') } };
+}
+
+function limitChoice({ visit, taskId, action: name, picks, on }: Body): LimitChoice {
+  const at = { visit: integer(visit, 'visit', 0), ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }) };
+  const action = oneOf(name, LIMIT_ACTIONS, 'action');
+  if (action !== 'use' && picks !== undefined) throw bad('picks는 use와 함께만 보냄');
+  if (action !== 'auto' && on !== undefined) throw bad('on은 auto와 함께만 보냄');
+  if (action === 'ignore') return { ...at, action };
+  if (action === 'auto') {
+    if (typeof on !== 'boolean') throw bad('on 값이 올바르지 않음');
+    return { ...at, action, on };
+  }
+  if (!Array.isArray(picks)) throw bad('picks 값이 배열이 아님');
+  return { ...at, action, picks: picks.map(limitPick) };
 }
 
 const FLOW_STATUS = { bad_request: 400, not_found: 404, conflict: 409, forbidden: 403 } as const;
@@ -275,12 +299,13 @@ export class FlowManager {
         json(res, 201, { run });
         return;
       }
-      const match = /^\/api\/flows\/runs\/([^/]+)\/(chat\/confirm|chat|resolve|cancel|cleanup)$/.exec(pathname);
+      const match = /^\/api\/flows\/runs\/([^/]+)\/(chat\/confirm|chat|resolve|limit|cancel|cleanup)$/.exec(pathname);
       if (!match) throw notFound();
       const runId = id(match[1], 'runId');
       const action = match[2];
       const fields = action === 'chat' ? ['nodeId', 'text']
-        : action === 'chat/confirm' ? ['nodeId'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit'] : [];
+        : action === 'chat/confirm' ? ['nodeId'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
+          : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on'] : [];
       const body = await readFlowBody(req, fields);
       this.requireWritable();
       switch (action) {
@@ -293,14 +318,18 @@ export class FlowManager {
         case 'resolve': {
           const nodeId = id(body.nodeId, 'nodeId');
           const resolveAction = oneOf(body.action, RESOLVE_ACTIONS, 'action');
-          if (body.taskId === undefined) {
-            if (body.visit !== undefined) throw bad('visit은 taskId와 함께만 보냄');
-            await this.engine.resolve(runId, nodeId, resolveAction);
-          } else {
+          if (body.taskId !== undefined) {
             await this.engine.resolve(runId, nodeId, resolveAction, { taskId: id(body.taskId, 'taskId'), visit: integer(body.visit, 'visit', 0) });
+          } else if (body.visit !== undefined) {
+            await this.engine.resolve(runId, nodeId, resolveAction, { visit: integer(body.visit, 'visit', 0) });
+          } else {
+            await this.engine.resolve(runId, nodeId, resolveAction);
           }
           break;
         }
+        case 'limit':
+          await this.engine.chooseLimit(runId, id(body.nodeId, 'nodeId'), limitChoice(body));
+          break;
         case 'cancel':
           await this.engine.cancel(runId);
           break;
@@ -410,6 +439,7 @@ export class FlowManager {
         flows, empty, problems,
         geminiWrite: this.caps.gemini.fullWrite,
         disabledAis: policy.disabledAis(),
+        pauseAt: policy.pauseAt(),
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         models: this.modelLists(policy),
         repos: policy.repoIds(), docDirs: policy.docDirIds(),

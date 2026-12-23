@@ -2,6 +2,7 @@ import type { AgentLimits } from '../shared/types.js';
 
 export type StepKind = 'chat' | 'write' | 'implement' | 'review' | 'approve' | 'report';
 export type Ai = 'claude' | 'codex' | 'gemini';
+export type PauseAt = Record<Ai, number>;
 export type OnFail = { mode: 'ask' } | { mode: 'retry'; times: number } | { mode: 'skip' };
 
 export type ReviewEach = { ai: Ai; model?: string; effort?: string; maxRework?: number };
@@ -68,6 +69,19 @@ export type AgentHandle =
 
 export type LimitSnapshot = { ai: Ai; model: string; readAt: number; limits: AgentLimits | null; error?: string };
 
+export type LimitBlock = { roles: RoleList; writes: boolean }; // roles: the list as the call named it, before any override
+export type LimitWait = {
+  kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null;
+  // Absent in runs saved before the lists were recorded.
+  blocked?: LimitBlock[];
+  // Absent in runs saved before a wait could end by itself; such a wait stays until a person turns it on.
+  autoResume?: boolean;
+};
+// Kept on the step or task that waits. checks: times in a row the timer went on without a completed call. off outlasts the wait.
+export type LimitAuto = { checks: number; lastAt?: number; off?: true };
+// A person's choice for one role list of a step, kept until the run ends.
+export type RoleOverride = { roles: RoleList; use?: Assignee; ignoreLimit?: true; by: 'person'; at: number };
+
 export type AttemptRole = 'implement' | 'review' | 'fix' | 'conductor' | 'helper' | 'judge';
 
 export type Attempt = {
@@ -87,6 +101,8 @@ export type Attempt = {
   round?: number;
   roleIndex?: number; // Position in the role list that actually ran.
   fellBack?: Array<{ ai: Ai; model: string; effort: string; reason: string }>;
+  insteadOf?: Assignee; // Head of the list a person replaced with this model.
+  ignoredLimit?: true; // Set only when the limit check would have stopped the call.
   startedAt: number;
   endedAt?: number;
   outcome?: 'completed' | 'failed' | 'interrupted' | 'timedOut' | 'stale';
@@ -108,13 +124,14 @@ export type ReviewFinding = { severity: 'critical' | 'important' | 'minor'; titl
 export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string };
 export type Opinion = { decision: string; reason: string; by: string };
 
+// person on a failure: only a person goes on from it, so the conductor is not asked.
 export type Pause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'chat' }
-  | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[] }
-  | { kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null }
+  | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[]; skipped?: Array<{ nodeId: string; detail: string }> }
+  | LimitWait
   | { kind: 'repo_changed'; before: string; after: string }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }
-  | { kind: 'failure'; error: string; permission?: boolean }
+  | { kind: 'failure'; error: string; permission?: boolean; person?: true }
   | { kind: 'recovery'; reason: string }
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
   | { kind: 'loop_max'; rounds: number; remaining: string[] }
@@ -128,8 +145,8 @@ export type ArtifactRecord = {
   kind: 'doc' | 'plan' | 'report' | 'prior';
   active: boolean;
   tasks?: PlanTask[];
-  // Review documents only, absent in old runs; by names the models that answered.
-  review?: { verdict: 'pass' | 'reject'; findings: number; by: string[] };
+  // Review documents only, absent in old runs; by names the models that answered. skipped: the step was skipped, whatever they answered.
+  review?: { verdict: 'pass' | 'reject' | 'skipped'; findings: number; by: string[] };
   createdAt: number;
 };
 
@@ -137,9 +154,9 @@ export type TaskStatus = 'queued' | 'running' | 'reviewing' | 'merge_wait' | 'me
 
 export type TaskPause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'merge_conflict'; files: string[] }
-  | { kind: 'failure'; error: string; permission?: boolean }
+  | { kind: 'failure'; error: string; permission?: boolean; person?: true }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number }
-  | { kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null }
+  | LimitWait
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string }
 );
 
@@ -158,6 +175,7 @@ export type TaskState = {
   conflictRounds: number;
   keptBranches: string[];
   rework?: { files: string[]; keptBranch?: string; keptBase?: string };
+  limitAuto?: LimitAuto;
 };
 
 export type TaskEvent = { at: number; taskId: string; kind: 'merged' | 'merged_empty' | 'conflict' | 'rework'; detail: string };
@@ -204,6 +222,8 @@ export type StepState = {
   reviewRounds?: Record<string, ReviewRound>; // Keyed by task id; a review step's own round is under ''.
   // Keyed by task id: the latest thread of each model (ai, model, effort) that implemented or fixed the task.
   taskThreads?: Record<string, ThreadRef[]>;
+  overrides?: RoleOverride[];
+  limitAuto?: LimitAuto;
   loop?: LoopState;
   tasksDone: string[];
   threadRef?: ThreadRef;
@@ -258,11 +278,12 @@ export type FlowRun = {
     action: string;
     artifactVersion?: number;
     comment?: string;
+    detail?: string;
     reworkTo?: string;
     taskId?: string;
     active: boolean;
     at: number;
-    by?: 'conductor';
+    by?: 'conductor' | 'auto';
     rulings?: Record<string, 'fix' | 'keep'>;
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };
