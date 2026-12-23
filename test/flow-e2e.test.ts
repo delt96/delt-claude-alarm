@@ -74,15 +74,17 @@ function reviewProblems(req: AgentRequest): { kind: string; problems: string[] }
   return { kind: 'final', problems };
 }
 
-async function until<T>(read: () => T | Promise<T>, ready: (value: T) => unknown, what: string): Promise<T> {
-  const end = Date.now() + 15_000;
+async function until<T>(read: () => T | Promise<T>, ready: (value: T) => unknown, what: string, ms = 15_000): Promise<T> {
+  const end = Date.now() + ms;
   let value: T;
   do {
     value = await read();
     if (ready(value)) return value;
     await new Promise((resolve) => setTimeout(resolve, 20));
   } while (Date.now() < end);
-  assert.fail(`timed out waiting for ${what}: ${JSON.stringify(value).slice(0, 2000)}`);
+  const steps = (value as Partial<FlowRun> | undefined)?.steps;
+  const seen = steps ? Object.values(steps).map((s) => [s.nodeId, s.status, s.pause]) : value;
+  assert.fail(`timed out waiting for ${what}: ${JSON.stringify(seen)?.slice(0, 2000)}`);
 }
 
 async function socket(t: TestContext, headers: Record<string, string>) {
@@ -820,13 +822,14 @@ test('a design and a plan are reviewed before anything is built', async (t) => {
   });
 
   const id = await startRun(fx, defId, '설계와 계획을 검토하며 만든다');
+  // Every step runs real git, which is slow while the other test files run beside this one.
+  const wait = (ready: (run: FlowRun) => unknown, what: string) => until(() => detail(id), ready, what, 60_000);
   for (const nodeId of ['design-draft', 'design-confirm']) {
-    await until(() => detail(id), (r) => r.steps[nodeId]?.pause?.kind === 'chat', `${nodeId} pause`);
+    await wait((r) => r.steps[nodeId]?.pause?.kind === 'chat', `${nodeId} pause`);
     assert.equal((await post(`${RUNS}/${id}/chat/confirm`, { nodeId })).status, 200);
   }
 
-  const awaiting = await until(() => detail(id),
-    (r) => r.steps.approve?.pause?.kind === 'approve' || ['done', 'failed', 'aborted'].includes(r.status), 'approval pause');
+  const awaiting = await wait((r) => r.steps.approve?.pause?.kind === 'approve' || ['done', 'failed', 'aborted'].includes(r.status), 'approval pause');
   const pause = awaiting.steps.approve.pause;
   if (pause?.kind !== 'approve') return assert.fail(JSON.stringify(Object.values(awaiting.steps).map((s) => [s.nodeId, s.status, s.pause])));
   assert.deepEqual(agent.roles(), ['chat', 'summary', 'review', 'chat', 'summary', 'plan', 'review', 'conductor', 'plan', 'review']);
@@ -844,7 +847,7 @@ test('a design and a plan are reviewed before anything is built', async (t) => {
 
   const approved = await cookie.decide({ runId: id, nodeId: 'approve', visit: pause.visit, action: 'approve', artifactVersion: pause.artifactVersion });
   assert.equal(approved.ok, true, approved.error);
-  const done = await until(() => detail(id), (r) => !['running', 'awaiting'].includes(r.status), 'run end');
+  const done = await wait((r) => !['running', 'awaiting'].includes(r.status), 'run end');
   assert.equal(done.status, 'done', JSON.stringify(Object.values(done.steps).map((s) => [s.nodeId, s.status, s.pause, s.tasks])));
 
   const builds = done.steps.implement.attempts.filter((a) => a.role === 'implement');
