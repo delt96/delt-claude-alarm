@@ -13,8 +13,9 @@ import { waitingOf, waitingTitle } from './waiting.js';
 // What is pressed right after something has changed was meant for what was there before.
 const REST_MS = 400;
 // Enter and Esc belong to these while they have the focus, to an answer field also while it is empty: there Enter sends
-// what was picked. The dock itself gets the focus when the control that had it goes: see holdFocus().
-const OWN_KEYS = 'a, button, input, select, #dock';
+// what was picked. The dock itself gets the focus when the control that had it goes: see holdFocus(). The browser gives
+// it to the scroller of the cards when Tab finds no control in there.
+const OWN_KEYS = 'a, button, input, select, #dock, #asks';
 
 // Clicks and keys rest apart: a card that comes in below moves the buttons but not the request that Enter allows.
 function rest(name) {
@@ -103,9 +104,10 @@ function drawDrafts() {
 
 function focusedControl() {
   const el = document.activeElement;
-  if (!$('#asks').contains(el)) return null;
+  const card = $('#asks').contains(el) && el.closest('.ask');
+  if (!card) return null;
   return {
-    el, key: el.closest('.ask').dataset.key, act: el.dataset.act, isField: el.matches('input'),
+    el, key: card.dataset.key, act: el.dataset.act, isField: el.matches('input'),
     caret: [el.selectionStart, el.selectionEnd], top: el.getBoundingClientRect().top,
   };
 }
@@ -143,6 +145,8 @@ function drawDock() {
   if (before.length !== asks.children.length || before.some((card, at) => card !== asks.children[at])) restClicks();
   drawDrafts();
   if (held && document.activeElement !== held.el) holdFocus(held);
+  // Without a card the scroller is hidden, and the page would get its focus.
+  else if (document.activeElement === asks && !asks.children.length) $('#dock').focus({ preventScroll: true });
   else if (state.lostField && document.activeElement === $('#dock') && focusAgain(state.lostField)) state.lostField = null;
   // A card that comes in above must not push the field out of sight while it is being written in.
   if (held && asks.contains(document.activeElement)) asks.scrollTop += document.activeElement.getBoundingClientRect().top - held.top;
@@ -186,6 +190,11 @@ export function initDock() {
     answerPermission(state.selectedSession, request.requestId, event.key === 'Enter' ? 'allow' : 'deny');
   }, true);
 
+  // The focus on Allow would let the next Enter allow, and after the mouse the browser shows no sign of it. A click that is
+  // not taken leaves it there, and so does a press with the right button or one that is called off.
+  asks.addEventListener('mousedown', (event) => {
+    if (state.clickRest !== null || event.target.closest('[class*="perm-"]')) event.preventDefault();
+  });
   asks.addEventListener('click', ({ target, detail }) => {
     const button = target.closest('button');
     if (!button || state.clickRest !== null) return;

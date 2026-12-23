@@ -13,8 +13,11 @@ export function openPermissions(sessionId) {
 
 // Characters without a shape of their own, and those that turn the direction of the text: with them a card would show
 // something else than what is allowed. The blank letters of Hangul have no other property than the last one, and the
-// blank Braille pattern and the object replacement character have none.
-const HIDDEN = /(?!\r?\n|[\t ])[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800\ufffc]/gu;
+// blank Braille pattern and the object replacement character have none. What an emoji is made of has its shape there.
+// Digits, # and * have the property too, for the keycaps.
+const EMOJI = '(?![0-9#*])\\p{Emoji}';
+const PART_OF_EMOJI = `\\ufe0f(?<=${EMOJI}\\ufe0f)|\\u200d(?<=${EMOJI}\\ufe0f?\\u200d)(?=${EMOJI})`;
+const HIDDEN = new RegExp(`(?!\\r?\\n|[\\t ]|${PART_OF_EMOJI})[\\p{C}\\p{Z}\\p{Default_Ignorable_Code_Point}\\u2800\\ufffc]`, 'gu');
 
 function writeOut(text) {
   return text.replace(HIDDEN, (character) => {

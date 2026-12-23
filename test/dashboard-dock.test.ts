@@ -47,6 +47,17 @@ const talk = (page: any) => page.text('#messagesList');
 const same = (a: unknown, b: unknown, why = 'not the same element') => assert.ok(a === b, why);
 const fire = (page: any, target: any, type: string) => target.dispatchEvent(new page.window.Event(type, { bubbles: true }));
 
+// The browser gives the focus to a button with the mousedown, unless that is prevented, and presses the focused one with Enter.
+const mouse = (page: any, target: any, which = 0) => {
+  const event = (type: string) => new page.window.MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, button: which });
+  if (target.dispatchEvent(event('mousedown'))) target.focus();
+  if (which === 0) target.dispatchEvent(event('click'));
+};
+async function enter(page: any) {
+  const focused = page.document.activeElement;
+  if (!(await page.key('Enter')) && focused.matches('button')) focused.dispatchEvent(new page.window.MouseEvent('click', { bubbles: true, detail: 0 }));
+}
+
 async function open(over: any = {}) {
   const page = await openDashboard({ language: 'en', sessions: two(), ...over });
   await page.click('[data-id="s1"]');
@@ -272,6 +283,52 @@ test('a click right after the cards have changed in any way answers nothing', as
   assert.deepEqual(verdicts(page).at(-1), ['r1', 'allow']);
 });
 
+test('a click that is not taken does not leave the focus on the button', async () => {
+  for (const place of ['#msgInput', 'body']) {
+    const page = await open();
+    await page.receive(ask('r1'));
+    page.document.activeElement.blur();
+    page.$(place).focus();
+    wait();
+    // The person presses Allow of the first one as the second one comes up under the pointer.
+    await page.receive(ask('r2'));
+    mouse(page, button(page, 'r2', 'allow'));
+    same(page.document.activeElement, page.$(place), place);
+    wait(700);
+    assert.deepEqual(hints(page), [['r1', '(Enter)'], ['r1', '(Esc)']]);
+    await enter(page);
+    assert.deepEqual(verdicts(page), [['r1', 'allow']], place);
+  }
+  for (const calledOff of ['right button', 'released elsewhere']) {
+    const page = await open();
+    await page.receive(ask('r1'));
+    await page.receive(command('c1'));
+    wait();
+    for (const control of [button(page, 'r1', 'allow'), page.$('[data-choice-id="0"]')]) {
+      if (calledOff === 'right button') mouse(page, control, 2);
+      else if (control.dispatchEvent(new page.window.MouseEvent('mousedown', { bubbles: true, cancelable: true }))) control.focus();
+      same(page.document.activeElement, page.$('#msgInput'), calledOff);
+    }
+  }
+  const asked = await open();
+  await asked.receive(question('q'));
+  mouse(asked, option(asked, 'q', 'q1', 0));
+  same(asked.document.activeElement, asked.$('#msgInput'), 'the question has just come');
+  wait();
+  mouse(asked, option(asked, 'q', 'q1', 0));
+  same(asked.document.activeElement, option(asked, 'q', 'q1', 0));
+  assert.deepEqual(pressed(asked), ['Red']);
+
+  const page = await open();
+  await page.receive(ask('r1'));
+  button(page, 'r1', 'deny').focus();
+  mouse(page, button(page, 'r1', 'allow'));
+  same(page.document.activeElement, button(page, 'r1', 'deny'), 'the keyboard keeps its place');
+  wait();
+  await enter(page);
+  assert.deepEqual(verdicts(page), [['r1', 'deny']]);
+});
+
 test('the second tap on a row does not press what comes up under the finger', async () => {
   for (const chosenBefore of ['s1', 's2']) {
     const page = await openDashboard({ width: 390, sessions: two() });
@@ -416,6 +473,33 @@ test('when the card with the focus is answered elsewhere the keys wait until the
   await page.receive(ask('r4'));
   await key(page, 'Enter');
   assert.deepEqual(verdicts(page), [['r2', 'allow']], 'also when no card was left for a while');
+});
+
+test('the cards are drawn while the focus is on their scroller or on the dock', async () => {
+  const page = await open();
+  const asks = page.$('#asks');
+  asks.tabIndex = 0;  // Chrome gives the focus to a scroller without a control, others to every scroller
+  await page.receive(question('q', [naming]));
+  page.type(field(page, 'q', 'q2'), 'Probe');
+  await key(page, 'Enter');
+  asks.focus();
+  await page.receive(settled('q', { answers: { q2: 'Probe' } }));
+  assert.equal(cards(page).length, 0);
+  same(page.document.activeElement, page.$('#dock'), 'an empty scroller is hidden and cannot keep it');
+  await page.receive(ask('r1'));
+  assert.equal(cards(page).length, 1);
+  await key(page, 'Enter');
+
+  asks.focus();
+  await page.receive(ask('r2'));
+  same(page.document.activeElement, asks);
+  assert.equal(cards(page).length, 2);
+  for (const name of ['Enter', 'Escape']) await key(page, name);
+  wait();
+  assert.deepEqual([verdicts(page).filter(([, behavior]: any) => behavior), hints(page)], [[], []]);
+  page.$('#msgInput').focus();
+  await key(page, 'Enter');
+  assert.deepEqual(verdicts(page).at(-1), ['r1', 'allow']);
 });
 
 test('whoever denies with the keyboard does not allow the next request with it', async () => {
@@ -804,7 +888,22 @@ test('what cannot be seen is written out', () => {
   for (const [command, text] of Object.entries(written)) assert.equal(code(command), text);
   for (const same of ['a b\tc\nd', 'a\r\nb', '한글 \u1112\u1161\u11ab ㄱㄴ ñ', 'https://a.test/?q=1&b=%20', '😀 👍🏽 🇰🇷 ✅']) assert.equal(code(same), same);
   assert.equal(code('\u1160\u3164\uffa0'), '\\u1160\\u3164\\uffa0', 'letters of Hangul that are blank');
-  assert.equal(code('👩\u200d💻 ⚠\ufe0f'), '👩\\u200d💻 ⚠\\ufe0f', 'the parts of a joined emoji');
+});
+
+test('what an emoji is made of stays, and only that', () => {
+  const code = (command: string) => preview('Bash', { command }).code.slice(2);
+  for (const same of ['⚠\ufe0f ❤\ufe0f ✔\ufe0f', '👩\u200d💻', '👩🏽\u200d💻', '❤\ufe0f\u200d🔥', '🏳\ufe0f\u200d🌈', '👨\u200d👩\u200d👧']) assert.equal(code(same), same);
+  const written: Record<string, string> = {
+    'a\ufe0f 한\ufe0f': 'a\\ufe0f 한\\ufe0f',
+    '1\ufe0f\u20e3 #\ufe0f *\ufe0f': '1\\ufe0f\u20e3 #\\ufe0f *\\ufe0f',
+    '⚠\ufe0f\ufe0f ⚠\ufe0e': '⚠\ufe0f\\ufe0f ⚠\\ufe0e',
+    'a\u200db': 'a\\u200db',
+    '👩\u200db a\u200d👩': '👩\\u200db a\\u200d👩',
+    '👩\u200d1 1\u200d👩 1\ufe0f\u200d👩': '👩\\u200d1 1\\u200d👩 1\\ufe0f\\u200d👩',
+    '👩\u200d\u200d💻': '👩\\u200d\\u200d💻',
+    '👩\u200b💻 👩\u202e💻': '👩\\u200b💻 👩\\u202e💻',
+  };
+  for (const [command, text] of Object.entries(written)) assert.equal(code(command), text);
 });
 
 test('it is written out in every place of the card that tells what is allowed', async () => {
