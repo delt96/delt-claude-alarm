@@ -24,6 +24,8 @@ export function readSessionActivity(env: NodeJS.ProcessEnv = process.env): Sessi
     (socket ? records.find((r) => r.messagingSocketPath === socket) : undefined) ??
     (id ? records.find((r) => r.sessionId === id) : undefined);
   if (!own) return null;
+  // A conversation opened again in another window has the same id there, and its answers are not this window's.
+  if (socket && typeof own.messagingSocketPath === 'string' && own.messagingSocketPath !== socket) return null;
   const { status, promptedAt } = own;
   return {
     ...(typeof status === 'string' ? { status } : {}),
@@ -35,6 +37,7 @@ interface AnswersHub {
   supports(feature: string): boolean;
   send(msg: ChannelMessage): unknown;
   endWaiting?(): void;
+  askedAt?(): number | undefined;
 }
 
 // Claude Code does not tell the channel when the user answers in the terminal, so that is read from its session file.
@@ -69,8 +72,12 @@ export class TerminalAnswers {
   }
 
   observe(activity: SessionActivity | null): void {
-    if (activity?.status !== undefined) this.readStatus(activity.status);
-    if (activity?.promptedAt !== undefined) this.readPromptedAt(activity.promptedAt);
+    if (!activity) return;
+    if (activity.status !== undefined) this.readStatus(activity.status);
+    // Until something is typed in a session, its file has no promptedAt.
+    const neverTyped = !this.promptedAt;
+    const promptedAt = activity.promptedAt ?? (neverTyped ? 0 : undefined);
+    if (promptedAt !== undefined) this.readPromptedAt(promptedAt);
   }
 
   resend(): void {
@@ -86,6 +93,8 @@ export class TerminalAnswers {
       for (const entry of this.open.values()) entry.shown = true;
       return;
     }
+    // Any other value may hide a prompt that is still open: "shell" is a background shell at work.
+    if (status !== 'idle' && status !== 'busy') return;
     if (++this.readsNotWaiting < READS_TO_SETTLE) return;
     for (const [requestId, { shown }] of this.open) {
       if (!shown) continue;
@@ -100,6 +109,8 @@ export class TerminalAnswers {
     this.promptedAt = promptedAt;
     this.deliveredSinceRead = false;
     if (!typed) return;
+    // The file is read late, so a question can be asked between the typing and this read.
+    if (promptedAt < (this.hub.askedAt?.() ?? 0)) return;
     if (this.hub.supports(TERMINAL_ANSWERS_FEATURE)) this.hub.send({ type: 'terminal_prompt', sessionId: this.sessionId });
     else this.hub.endWaiting?.();
   }

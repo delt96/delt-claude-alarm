@@ -54,11 +54,20 @@ test('a wait that breaks off for one read takes no request down', () => {
   answers.observe({ status: 'waiting' });
   answers.observe({ status: 'busy' });
   answers.observe(null);
-  answers.observe({ promptedAt: 5 });
+  answers.observe({});
   assert.equal(sent.length, 2);
   answers.observe({ status: 'idle' });
   assert.deepEqual(sent.slice(2), [resolved('r1'), resolved('r2')]);
   assert.equal(answers.hasOpen(), false);
+});
+
+test('only idle and busy count as the end of a wait', () => {
+  const { sent, answers } = setup();
+  answers.requested(request('r1'));
+  for (const status of ['waiting', 'shell', 'shell', 'something-new', 'busy', 'shell']) answers.observe({ status });
+  assert.equal(sent.length, 1);
+  answers.observe({ status: 'idle' });
+  assert.deepEqual(sent.slice(1), [resolved('r1')]);
 });
 
 test('a request the hub answered is not reported again', () => {
@@ -91,6 +100,27 @@ test('a message delivered earlier does not hide a later answer typed in the term
   answers.observe({ status: 'busy', promptedAt: 200 });
   answers.observe({ status: 'busy', promptedAt: 200 });
   assert.deepEqual(sent, [{ type: 'terminal_prompt', sessionId: 's1' }]);
+});
+
+test('the first prompt ever typed in a session is an answer too', () => {
+  const { sent, answers } = setup();
+  answers.observe({ status: 'idle' });
+  answers.delivered();
+  answers.observe({ status: 'busy' });
+  answers.observe({ status: 'busy', promptedAt: 100 });
+  assert.deepEqual(sent, [{ type: 'terminal_prompt', sessionId: 's1' }]);
+  answers.observe({ status: 'busy' });
+  answers.observe({ status: 'busy', promptedAt: 100 });
+  assert.equal(sent.length, 1);
+});
+
+test('a prompt typed before the session file was first read is no answer', () => {
+  const { sent, answers } = setup();
+  answers.observe(null);
+  answers.observe({ status: 'busy', promptedAt: 100 });
+  answers.observe({ status: 'busy' });
+  answers.observe({ status: 'busy', promptedAt: 100 });
+  assert.deepEqual(sent, []);
 });
 
 test('after a reconnect only the open requests are sent again, marked as restored', () => {
@@ -167,13 +197,18 @@ const recA = { sessionId: 'sid-a', messagingSocketPath: 'sock-a', status: 'waiti
 const recB = { sessionId: 'sid-b', messagingSocketPath: 'sock-b', status: 'idle', promptedAt: 22 };
 
 test('the activity is read from the record of this session: by messaging socket, then by session id', () => {
-  const dir = configDir({ '1.json': recA, '2.json': recB });
+  const dir = configDir({ '1.json': recA, '2.json': recB, '3.json': { sessionId: 'sid-c', status: 'busy', promptedAt: 33 } });
   const read = (env: Record<string, string>) => readSessionActivity({ CLAUDE_CONFIG_DIR: dir, ...env });
   assert.deepEqual(read({ CLAUDE_CODE_MESSAGING_SOCKET: 'sock-b', CLAUDE_CODE_SESSION_ID: 'sid-a' }), { status: 'idle', promptedAt: 22 });
-  assert.deepEqual(read({ CLAUDE_CODE_MESSAGING_SOCKET: 'gone', CLAUDE_CODE_SESSION_ID: 'sid-a' }), { status: 'waiting', promptedAt: 11 });
+  assert.deepEqual(read({ CLAUDE_CODE_MESSAGING_SOCKET: 'gone', CLAUDE_CODE_SESSION_ID: 'sid-c' }), { status: 'busy', promptedAt: 33 });
   assert.deepEqual(read({ CLAUDE_CODE_SESSION_ID: 'sid-b' }), { status: 'idle', promptedAt: 22 });
   assert.equal(read({ CLAUDE_CODE_MESSAGING_SOCKET: 'gone', CLAUDE_CODE_SESSION_ID: 'gone' }), null);
   assert.equal(read({}), null);
+});
+
+test('a record with this session id but the socket of another window is not read', () => {
+  const env = { CLAUDE_CONFIG_DIR: configDir({ '1.json': '', '2.json': recB }), CLAUDE_CODE_MESSAGING_SOCKET: 'sock-a', CLAUDE_CODE_SESSION_ID: 'sid-b' };
+  assert.equal(readSessionActivity(env), null);
 });
 
 test('a broken session file reads as nothing, and a value of the wrong type is left out', () => {

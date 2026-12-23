@@ -14,6 +14,7 @@ export class HubClient {
   private features: string[] | null = null;
   private featureWaiters = new Set<(features: string[]) => void>();
   private status: SessionStatus = 'idle';
+  private lastAskedAt: number | undefined;
 
   constructor(
     private sessionId: string,
@@ -85,6 +86,7 @@ export class HubClient {
 
   send(msg: ChannelMessage): 'sent' | 'queued' | 'dropped' {
     this.followStatus(msg);
+    if (this.startsWait(msg)) this.lastAskedAt = Date.now();
     if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
       return 'sent';
@@ -139,8 +141,24 @@ export class HubClient {
     this.features = null;
   }
 
+  // When this session last asked the user something, or said it waits for them.
+  askedAt(): number | undefined {
+    return this.lastAskedAt;
+  }
+
+  // For an answer the hub cannot be told about: a queued question or status would start the wait again there.
   endWaiting(): void {
+    this.resumeWork();
+    this.queue = this.queue.filter((msg) => !this.startsWait(msg));
+  }
+
+  private resumeWork(): void {
     if (this.status === 'waiting_input') this.status = 'working';
+  }
+
+  private startsWait(msg: ChannelMessage): boolean {
+    if (msg.type === 'question') return msg.sessionId === this.sessionId;
+    return msg.type === 'status' && msg.sessionId === this.sessionId && msg.status === 'waiting_input';
   }
 
   // The hub ends a wait on the same messages; registering an older status would bring the wait back.
@@ -153,10 +171,10 @@ export class HubClient {
       case 'message_to_session':
       case 'image_to_session':
       case 'terminal_prompt':
-        this.endWaiting();
+        this.resumeWork();
         break;
       case 'question_delivery':
-        if (msg.ok) this.endWaiting();
+        if (msg.ok) this.resumeWork();
         break;
     }
   }
