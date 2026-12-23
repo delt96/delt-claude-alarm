@@ -5,6 +5,9 @@ import { state } from './state.js';
 // What is pressed right after something has changed was meant for what was there before.
 const REST_MS = 400;
 
+// What Enter presses. In a field of one line it presses the button of the form.
+const PRESSED_BY_ENTER = 'button, a[href], input';
+
 export const isResting = (name) => state.rests[name] !== undefined;
 
 export function rest(name, ended) {
@@ -41,6 +44,25 @@ export function guardClicks(place, root, take, atOnce) {
     state.mousePress = byMouse;
     try { take(target); } finally { state.mousePress = false; }
   });
+}
+
+// A browser takes the focus away from a control that gets disabled. It gets it back with the lock gone, unless the person
+// has gone on to another one: see initPresses().
+export function lock(control, locked) {
+  if (locked && control === document.activeElement) state.lockedFocus = control;
+  control.disabled = locked;
+  if (locked || state.lockedFocus !== control) return;
+  state.lockedFocus = null;
+  control.focus();
+}
+
+export function initPresses() {
+  document.addEventListener('focusin', () => { state.lockedFocus = null; });
+  // While Enter is held down a browser presses the focused button again and again, and also the one that gets the focus in
+  // the meantime. Space presses only when it is let go.
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && event.repeat && event.target.matches?.(PRESSED_BY_ENTER)) event.preventDefault();
+  }, true);
 }
 
 const isGone = (control) => !control.isConnected || control.closest('[hidden]') !== null;

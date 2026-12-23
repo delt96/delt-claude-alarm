@@ -202,5 +202,15 @@ export async function openDashboard(options: Options = {}) {
       await settle();
       return event.defaultPrevented as boolean;
     },
+    /** Enter that is held down: each of its keydowns presses the focused button or link, as in a browser, unless it is prevented */
+    async holdEnter(repeats = 5) {
+      for (let i = 0; i <= repeats; i++) {
+        const event = new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat: i > 0 });
+        const target = document.activeElement ?? document.body;
+        target.dispatchEvent(event);
+        if (!event.defaultPrevented && target.matches('button, a[href]')) target.click();
+        await settle();
+      }
+    },
   };
 }

@@ -9,6 +9,7 @@ import { checkAuth, initLogin, showLogin } from './login.js';
 import { initNew } from './new.js';
 import { initNotifications } from './notifications.js';
 import { initPermissions } from './permissions.js';
+import { initPresses } from './presses.js';
 import { initQuestions } from './questions.js';
 import { refresh, refreshAll, register } from './render.js';
 import { initSessions } from './sessions.js';
@@ -68,6 +69,7 @@ function answerRoutinesPage() {
 export function start() {
   loadStored();
   initTheme();
+  initPresses();
   initViews();
   const beginQuiet = initConnection();
   beginQuiet();

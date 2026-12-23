@@ -1307,6 +1307,26 @@ test('Enter in the path box adds, on a switch it turns the switch, and neither a
   assert.deepEqual(posts().at(-1).body, { ai: 'gemini', enabled: true });
 });
 
+test('Enter that is held down turns a switch once and adds a repository once', async () => {
+  const { page, $, posts, openRoutine, shown } = await load();
+  await openRoutine();
+  $('#feature-gemini').focus();
+  await page.holdEnter();
+  assert.deepEqual(posts().map((c: any) => c.body), [{ ai: 'gemini', enabled: true }]);
+  same(page.document.activeElement, $('#feature-gemini'), 'it still gets its focus back');
+  assert.equal(shown('gemini').disabled, false);
+
+  page.type('#repoPath', 'C:\\work\\new');
+  await page.holdEnter();
+  assert.deepEqual(posts().slice(1).map((c: any) => c.body), [{ path: 'C:\\work\\new' }], 'the emptied box is not sent');
+
+  const asked: string[] = [];
+  page.window.confirm = (text: string) => { asked.push(text); return false; };
+  $('#feature-fullAccess').focus();
+  await page.holdEnter();
+  assert.equal(asked.length, 1, 'whoever says no is not asked again');
+});
+
 test('a failed sign-in read keeps the last note', async () => {
   const { page, server, replies, open, reads, focusWindow } = await load();
   server.logins.codex = 'out';

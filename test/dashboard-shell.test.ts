@@ -429,6 +429,40 @@ test('onView is told each time its view opens', async () => {
   assert.deepEqual(seen, ['settings', 'new', 'chat', 'settings', 'chat']);
 });
 
+test('Enter that is held down presses a button or link only once', async () => {
+  const page = await openDashboard({ features: ['flow'], sessions: [session()] });
+  await page.click('[data-id="s1"]');
+  await page.receive({ type: 'reply_from_session', sessionId: 's1', content: '[site](https://a.test)', timestamp: 1 });
+  let pressed = 0;
+  page.document.addEventListener('click', (event: any) => { pressed++; event.preventDefault(); });
+  for (const selector of ['#messagesList a', '#themeButton', '#newButton', '#settingsButton', '#settingsView [data-close]']) {
+    pressed = 0;
+    page.$(selector).focus();
+    await page.holdEnter();
+    assert.equal(pressed, 1, selector);
+  }
+  assert.deepEqual(shown(page), ['chat'], '× gives the focus to the button that opens the page again');
+
+  page.$('#themeButton').focus();
+  assert.equal(await page.key('Enter'), false, 'the next press counts');
+  assert.equal(await page.key(' ', { repeat: true }), false, 'the browser presses with Space only when it is let go');
+});
+
+test('a held key goes on writing and choosing', async () => {
+  const page = await openDashboard({ sessions: [session()] });
+  await page.click('[data-id="s1"]');
+  for (const [selector, key, init] of [
+    ['#msgInput', 'a', {}], ['#msgInput', 'Enter', { shiftKey: true }], ['#msgInput', 'Backspace', {}],
+    ['#codexFolder', 'a', {}], ['#codexFolder', 'ArrowLeft', {}], ['#language', 'ArrowDown', {}], ['#language', 'Enter', {}],
+  ] as const) {
+    page.$(selector).focus();
+    assert.equal(await page.key(key, { ...init, repeat: true }), false, selector + ' ' + key);
+  }
+  page.$('#codexFolder').focus();
+  assert.equal(await page.key('Enter'), false);
+  assert.equal(await page.key('Enter', { repeat: true }), true, 'it would press the button of the form again');
+});
+
 test('only a hub with routines shows their button', async () => {
   const without = await openDashboard();
   assert.equal(without.$('#routinesButton').hidden, true);

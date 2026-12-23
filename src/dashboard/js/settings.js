@@ -1,5 +1,6 @@
-import { $, keyed, lock, setText } from './dom.js';
+import { $, keyed, setText } from './dom.js';
 import { t } from './i18n.js';
+import { lock } from './presses.js';
 import { refresh, register } from './render.js';
 import { request, wordsOf } from './request.js';
 import { initNotifySettings, loadNotifySettings, retryNotifySettings } from './settings-notify.js';
@@ -381,7 +382,6 @@ export function initSettings() {
     if (featuresShown()) loadFeatures();
     if (state.view === 'settings') retryNotifySettings(state.settingsPane);
   });
-  document.addEventListener('focusin', () => { state.lockedFocus = null; });
 
   for (const name of TABS) tabOf(name).addEventListener('click', () => showTab(name));
   $('#settingsTabs').addEventListener('keydown', moveTab);
@@ -397,7 +397,7 @@ export function initSettings() {
   $('#repoAdd').addEventListener('click', addTyped);
   $('#repoPath').addEventListener('input', closePicker);
   $('#repoPath').addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.isComposing) $('#repoAdd').click();
+    if (event.key === 'Enter' && !event.isComposing && !event.repeat) $('#repoAdd').click();
   });
   $('#repoChoices').addEventListener('change', pick);
   $('#repoPickAll').addEventListener('change', pickAll);

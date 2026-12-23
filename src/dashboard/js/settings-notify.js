@@ -1,5 +1,6 @@
-import { $, keyed, lock, setText } from './dom.js';
+import { $, keyed, setText } from './dom.js';
 import { applyLanguage } from './i18n.js';
+import { lock } from './presses.js';
 import { refresh, register } from './render.js';
 import { request, wordsOf } from './request.js';
 import { state } from './state.js';
