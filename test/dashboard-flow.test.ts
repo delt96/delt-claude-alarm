@@ -2046,6 +2046,8 @@ test('the page columns may shrink below their content', () => {
   assert.match(narrow, /main \{ grid-template-columns: minmax\(0, 1fr\); \}/);
   assert.match(narrow, /footer \{ grid-template-columns: minmax\(0, 1fr\); \}/);
   assert.match(narrow, /\.limit \{ white-space: normal; \}/);
+  // A file path has no space to break at.
+  assert.match(FLOW_HTML, /\.box \.dim \{ overflow-wrap: anywhere; \}/);
 });
 
 test('sequential implementation shows the task table too', async () => {
@@ -2435,7 +2437,7 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
       calls.push({
         ...sent,
         reply: (status, body) => {
-          resolve({ ok: status < 400, status, json: async () => structuredClone(body) });
+          resolve({ ok: status < 400, status, json: async () => structuredClone(body), text: async () => String(body) });
           return tick();
         },
       });
@@ -3850,6 +3852,50 @@ test('a review whose step to go back to was removed shows it as removed', async 
   assert.doesNotMatch(page.$('#editRows').innerHTML, /step-issue/);
 });
 
+test('a review after a report names the report but goes back to the work before it', async () => {
+  const page = await openWith(flowOf(['write', { label: '작성' }], ['report', { label: '보고' }], ['review', { review: { target: 'artifact' } }]));
+  chooseStep(page, 'review');
+  assert.match(targetChoices(page), /<option value="artifact" selected>앞 단계 결과 \(보고\)<\/option>/);
+  assert.doesNotMatch(reworkChoices(page), /value="report"/);
+});
+
+test('a run names the result its review read', async () => {
+  const run = runOf([
+    ['plan', 'write', '계획'], ['extra', 'write', '덧붙임'], ['check', 'review', '검토', { review: { target: 'artifact' } }],
+  ], [['plan', 1], ['prior', 1]]);
+  const shown = async () => {
+    const page = await openRun(run);
+    return page.$('#side').innerHTML.match(/<dt>검토할 것<\/dt><dd>([^<]*)</)?.[1];
+  };
+  run.current = 'check';
+  assert.equal(await shown(), '앞 단계 결과 (덧붙임)');
+  run.steps.extra.status = 'skipped';
+  run.steps.check.reviewRounds = { '': { head: 'artifact:plan-v1', scope: 'full', reviewers: [], results: [] } };
+  assert.equal(await shown(), '앞 단계 결과 (계획)');
+  run.steps.check.reviewRounds[''].head = 'artifact:prior-v1';
+  assert.equal(await shown(), '앞 단계 결과 (이전 산출물)');
+});
+
+test('adding and removing a reviewer keeps the keyboard focus on the matching button', async () => {
+  const page = await openWith(flowOf(['write'], ['implement'], ['review']));
+  const press = (action: string) => {
+    setSetup(page, action);
+    const active = page.document.activeElement;
+    const now = active && page.$('#editSide').querySelector('[data-implement-edit="' + active.dataset.implementEdit + '"]');
+    return now === active ? active?.dataset.implementEdit : 'lost';
+  };
+  chooseStep(page, 'review');
+  assert.deepEqual(['reviewerAdd', 'reviewerAdd'].map(press), ['reviewerAdd', 'reviewerAdd']);
+  assert.equal(press('reviewerAdd'), 'reviewerRemove.3', 'the + button is off at four');
+  assert.deepEqual(['reviewerRemove.3', 'reviewerRemove.0', 'reviewerRemove.1'].map(press), ['reviewerRemove.2', 'reviewerRemove.0', 'reviewerAdd']);
+  assert.equal(page.$('#editSide').querySelectorAll('[data-implement-edit="reviewerRemove.1"]').length, 0);
+
+  chooseStep(page, 'implement');
+  page.$('#editSide').querySelector('[data-implement-tab="review"]').onclick();
+  assert.deepEqual(['reviewerAdd', 'reviewerAdd', 'reviewerRemove.1', 'reviewerRemove.0'].map(press),
+    ['reviewerAdd', 'reviewerAdd', 'reviewerRemove.0', 'reviewerAdd']);
+});
+
 test('code changes cannot be picked before an implementation', async () => {
   const page = await openWith(flowOf(['chat', { label: '설계 <계획>' }], ['approve'], ['review'], ['implement'], ['review']));
   chooseStep(page, 'review');
@@ -4055,8 +4101,18 @@ test('the approval shows the plan and sums up its reviews', async () => {
   const buttons = page.$('#side').querySelectorAll('[data-review]');
   assert.equal(buttons.length, 2);
   buttons[1].onclick();
-  page.pending('/api/flows/artifacts/run1/second-v3');
-  assert.match(page.$('#side').innerHTML, /산출물 second-v3/);
+  await page.pending('/api/flows/artifacts/run1/second-v3').reply(200, '둘째 검토 본문');
+  let opened = page.$('#side').innerHTML;
+  assert.equal(opened.split('data-preview-for=').length, 2, 'the review is drawn once');
+  assert.doesNotMatch(opened, /산출물 second-v3/);
+  const places = ['추가 검토 · 반려', '<b>추가 검토 v3</b>', '둘째 검토 본문', 'id="approveBtn"'].map((text) => opened.indexOf(text));
+  assert.ok(places.every((pos, i) => pos > (i ? places[i - 1] : 0)), 'order ' + places);
+
+  page.$('#side').querySelectorAll('[data-review]')[0].onclick();
+  await page.pending('/api/flows/artifacts/run1/check-v1').reply(200, '첫 검토 본문');
+  opened = page.$('#side').innerHTML;
+  const firstPlaces = ['계획 검토 · 통과', '<b>계획 검토 v1</b>', '첫 검토 본문', '추가 검토 · 반려'].map((text) => opened.indexOf(text));
+  assert.ok(firstPlaces.every((pos, i) => pos > (i ? firstPlaces[i - 1] : 0)), 'order ' + firstPlaces);
 
   page.$('#approveBtn').onclick();
   assert.deepEqual(page.messages, [{ type: 'flow_decision', runId: 'run1', nodeId: 'ok', visit: 1, action: 'approve', artifactVersion: 2 }]);

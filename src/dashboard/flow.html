@@ -238,6 +238,7 @@
   .box.bad { border-color: var(--red); }
   .box h3 { margin-bottom: 6px; font-size: 13px; }
   .box .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .box .dim { overflow-wrap: anywhere; }
   .box .why { margin-top: 4px; font-size: 12px; color: var(--text-dim); }
   .box textarea, .box select { width: 100%; margin-top: 4px; }
   .preview { max-height: 400px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
@@ -781,13 +782,13 @@
     return '건너뛰기';
   }
 
-  function settingsRows(def, n) {
+  function settingsRows(def, n, run) {
     const rows = [['종류', KIND_NAMES[n.kind] || n.kind]];
     const label = (id) => (nodeOf(def, id) || { label: id }).label;
     if (n.kind === 'review') {
       const reviewers = reviewersOf(n);
       reviewers.forEach((list, i) => rows.push([reviewers.length > 1 ? '검토자 ' + (i + 1) : '검토자', list.length ? roleListText(list) : '없음']));
-      rows.push(['검토할 것', reviewTargetText(def, n, reviewTargetOf(def, n))]);
+      rows.push(['검토할 것', reviewTargetText(def, n, reviewTargetOf(def, n), run)]);
     } else {
       const roles = rolesOfNode(n);
       rows.push(['담당', roles.length ? roleListText(roles) : n.kind === 'report' ? '없음 — 허브가 정해진 틀로 작성' : '없음']);
@@ -1466,10 +1467,18 @@
     return node.review?.target ?? (stepsBefore(def, node).some((n) => n.kind === 'implement') ? 'diff' : 'artifact');
   }
 
-  function reviewTargetText(def, node, target) {
+  function artifactName(run, artifact) {
+    return artifact.kind === 'prior' ? '이전 산출물' : (nodeOf(run.definition, artifact.nodeId) || {}).label || artifact.nodeId;
+  }
+
+  // The round's head is written by documentInput in src/flow/steps.ts; before a round, the nearest step workBefore there would read.
+  function reviewTargetText(def, node, target, run) {
     if (target === 'diff') return '이 실행의 코드 변경 전체';
-    const work = stepsBefore(def, node).findLast(isWork);
-    return '앞 단계 결과' + (work ? ' (' + (work.label || work.id) + ')' : '');
+    const head = run?.steps?.[node.id]?.reviewRounds?.['']?.head;
+    const read = head && (run.artifacts || []).find((a) => 'artifact:' + a.id === head);
+    const work = stepsBefore(def, node).findLast((n) => isWork(n) || n.kind === 'report');
+    const name = read ? artifactName(run, read) : work && (work.label || work.id);
+    return '앞 단계 결과' + (name ? ' (' + name + ')' : '');
   }
 
   // What aiStarts in src/flow/steps.ts decides when no step is skipped and the run starts without an earlier result.
@@ -3984,8 +3993,8 @@
     return mainPathOf(src.def)[0] || (src.def.nodes[0] && src.def.nodes[0].id) || null;
   }
 
-  function settingsHtml(def, n) {
-    return '<dl>' + settingsRows(def, n).map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>';
+  function settingsHtml(def, n, run) {
+    return '<dl>' + settingsRows(def, n, run).map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>';
   }
 
   function attemptsHtml(step) {
@@ -4039,10 +4048,11 @@
     const rows = (ids || []).map((id, i) => {
       const doc = (run.artifacts || []).find((a) => a.id === id);
       if (!doc) return '';
-      const name = (nodeOf(run.definition, doc.nodeId) || {}).label || doc.nodeId;
+      const name = artifactName(run, doc);
       const r = doc.review;
       const text = r ? [name, r.verdict === 'pass' ? '통과' : '반려', '지적 ' + r.findings + '건', r.by.join(', ')].join(' · ') : name + ' v' + doc.version;
-      return '<li>' + esc(text) + ' <button type="button" data-review="' + i + '">보기</button></li>';
+      return '<li>' + esc(text) + ' <button type="button" data-review="' + i + '">보기</button>'
+        + (state.preview?.artifactId === id ? '<div><b>' + esc(name + ' v' + doc.version) + '</b></div>' + artifactPreviewHtml(run) : '') + '</li>';
     }).join('');
     return rows ? '<div>검토 결과</div><ul class="tasks">' + rows + '</ul>' : '';
   }
@@ -4060,8 +4070,7 @@
         const chosen = state.rejectTo && targets.some((t) => t.id === state.rejectTo) ? state.rejectTo : (node.approve && node.approve.reworkTo) || (targets.at(-1) || {}).id;
         const range = reworkRange(order, node.id, chosen).map((id) => (nodeOf(run.definition, id) || { label: id }).label);
         const artifact = (run.artifacts || []).find((a) => a.id === p.artifactId);
-        const workName = !artifact ? '산출물' : artifact.kind === 'prior' ? '이전 산출물'
-          : (nodeOf(run.definition, artifact.nodeId) || {}).label || artifact.nodeId;
+        const workName = artifact ? artifactName(run, artifact) : '산출물';
         body = '<h3>사람 확인 — ' + esc(workName) + ' v' + esc(p.artifactVersion) + '</h3>'
           + (artifact ? '<div class="dim">' + esc(artifact.file) + '</div>' : '')
           + (p.tasks && p.tasks.length ? '<div>작업 목록</div>' + tasksHtml(p.artifactId, p.tasks, state.openTasks) : '')
@@ -4280,14 +4289,15 @@
     if (state.flash && run && state.flash.runId === run.id) html += '<div class="flash' + (state.flash.ok ? ' ok' : '') + '">' + esc(state.flash.text) + '</div>';
     if (state.confirmRelease && run && state.confirmRelease.runId === run.id) html += releaseHtml();
     html += '<h2>선택한 단계</h2><div><b>' + esc((order.indexOf(node.id) + 1) + ' ' + node.label) + '</b>' + (step ? ' <span class="badge">' + esc(stepStatusText(step)) + '</span>' : '') + '</div>';
-    html += settingsHtml(src.def, node);
+    html += settingsHtml(src.def, node, src.run);
     if (step) {
       html += taskPanelHtml(run, step, node);
       if (step.pause && step.pause.kind !== 'chat') html += pauseHtml(run, step, node);
       if (step.pause && step.pause.kind === 'chat') html += '<div class="box attn">왼쪽 대화 패널에서 답하거나 대화를 확정하세요.</div>';
       html += attemptsHtml(step);
     }
-    if (state.preview && !(step && step.pause && step.pause.kind === 'approve' && step.pause.artifactId === state.preview.artifactId)) {
+    const approval = step?.pause?.kind === 'approve' ? step.pause : null;
+    if (state.preview && ![approval?.artifactId, ...(approval?.reviews || [])].includes(state.preview.artifactId)) {
       html += '<div class="box"><h3>산출물 ' + esc(state.preview.artifactId) + '</h3>' + artifactPreviewHtml(run) + '</div>';
     }
     side.innerHTML = html;
@@ -4588,6 +4598,15 @@
     });
   }
 
+  // renderEditSide replaces the buttons, so keyboard focus would fall back to the page body.
+  function focusReviewerControl(side, field) {
+    const add = side.querySelector('[data-implement-edit="reviewerAdd"]');
+    const removes = [...side.querySelectorAll('[data-implement-edit]')].filter((el) => el.dataset.implementEdit.startsWith('reviewerRemove.'));
+    const remove = removes[Math.min(field === 'reviewerAdd' ? removes.length : Number(field.split('.')[1]), removes.length - 1)];
+    const [first, second] = field === 'reviewerAdd' ? [add, remove] : [remove, add];
+    (first && !first.disabled ? first : second)?.focus();
+  }
+
   function wireImplementControls(root, side, id, commands) {
     const current = () => nodeOf(state.edit, id);
     root.querySelectorAll('[data-implement-edit]').forEach((el) => {
@@ -4595,7 +4614,10 @@
       const read = () => el.type === 'checkbox' ? el.checked : el.value;
       const apply = () => updateEditNode(id, (n) => applyImplementEdit(n, field, read(), commands));
       const redraw = () => { apply(); renderEditSide(); };
-      if (el.tagName === 'BUTTON') el.onclick = redraw;
+      if (el.tagName === 'BUTTON') el.onclick = () => {
+        redraw();
+        if (/^reviewer(Add|Remove)/.test(field)) focusReviewerControl(side, field);
+      };
       else if (field === 'tierOrder') {
         const validate = () => {
           const result = parseTierOrder(el.value, current().implement.tiers);
