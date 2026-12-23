@@ -124,7 +124,7 @@ test('a link that leads outside the folder is a 404', async () => {
 test('the build copies every dashboard file', () => {
   const from = path.join(tmp, 'from');
   const to = path.join(tmp, 'to');
-  writeFiles(from, { 'index.html': 'i', 'old.html': 'o', 'js/a.js': 'a', 'fonts/deep/b.txt': 'b' });
+  writeFiles(from, { 'index.html': 'i', 'js/a.js': 'a', 'fonts/deep/b.txt': 'b' });
   writeFiles(to, { 'stale.js': 's', 'js/stale.js': 's' });
   const script = fileURLToPath(new URL('../scripts/copy-dashboard.mjs', import.meta.url));
   execFileSync(process.execPath, [script, from, to]);
@@ -134,4 +134,9 @@ test('the build copies every dashboard file', () => {
     .sort();
   assert.deepEqual(list(to), ['fonts/deep/b.txt', 'index.html', 'js/a.js']);
   assert.equal(fs.readFileSync(path.join(to, 'fonts/deep/b.txt'), 'utf8'), 'b');
+
+  const pages = fileURLToPath(new URL('../src/dashboard/', import.meta.url));
+  execFileSync(process.execPath, [script, pages, to]);
+  assert.deepEqual(list(to), list(pages));
+  assert.deepEqual(list(pages).filter((name) => name.endsWith('.html')), ['flow.html', 'index.html']);
 });

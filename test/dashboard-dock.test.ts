@@ -886,6 +886,8 @@ test('requests found after a reconnect share one notification', async () => {
   await page.receive({ type: 'permission_pending', requests: some('r1', 'r2', 'r3') });
   await page.receive({ type: 'permission_pending', requests: [] });
   assert.equal(notes().length, 1, 'known ones are not told again');
+  await page.receive({ type: 'permission_pending', requests: some('r4') });
+  assert.deepEqual(notes()[0], ['s1', '1 permission request(s) waiting', 'Command: Run r4?', 'warning'], 'one alone is counted the same way');
   await page.receive({ type: 'permission_pending', requests: some('a', 'b', 'c', 'd', 'e') });
   assert.deepEqual(notes()[0], ['s1', '5 permission request(s) waiting', 'Command: Run a? · Command: Run b? · Command: Run c? · and 2 more', 'warning']);
 });

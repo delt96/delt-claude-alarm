@@ -2621,7 +2621,7 @@
     return [url.slice(0, end), url.slice(end)];
   }
 
-  // Copy of src/shared/links.ts (also copied in index.html); test/dashboard-links.test.ts runs every copy on one case list.
+  // Copy of src/shared/links.ts (also copied in js/text.js); test/dashboard-links.test.ts runs every copy on one case list.
   // Unlike the other copies, keep gets a third argument (true for a bare URL) so inlineMarkdown can tell label sources apart.
   function linkify(text, keep) {
     return text.replace(/\[([^\]\n]{1,300})\]\(([^\s()\u0000\uE000\uE001]*(?:\([^\s()\u0000\uE000\uE001]*\)[^\s()\u0000\uE000\uE001]*)*)\)|(https?:\/\/[^\s<>"'`\u0000\uE000\uE001]+)/gi, (match, title, href, bare) => {

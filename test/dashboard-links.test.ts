@@ -7,9 +7,9 @@ import { LINK_CASES, LINK_CASE_KEEP, SLOW_INPUTS } from './helpers/link-cases.js
 // @ts-expect-error plain browser module without types
 import { linkify } from '../src/dashboard/js/text.js';
 // @ts-expect-error plain browser module without types
+import { readingHtml } from '../src/dashboard/js/conversation.js';
+// @ts-expect-error plain browser module without types
 import { renderMarkdown } from '../src/dashboard/js/markdown.js';
-
-const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
 
 const A = (href: string, label: string) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
 
@@ -58,7 +58,9 @@ for (const [input, output] of REGRESSION) {
 }
 
 test('links get a visible style in message bodies', () => {
-  assert.match(html, /\.message-body a \{[^}]*color: var\(--blue\)/);
+  const css = fs.readFileSync(new URL('../src/dashboard/css/chat.css', import.meta.url), 'utf8');
+  assert.match(readingHtml('http://h/x'), /^<div class="md">/);
+  assert.match(css, /\.md a \{[^}]*color: var\(--link\)/);
 });
 
 for (const s of SLOW_INPUTS) {

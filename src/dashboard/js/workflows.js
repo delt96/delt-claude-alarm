@@ -10,7 +10,7 @@ import { esc } from './text.js';
 
 const KEEP_MS = 12 * 60 * 60_000;
 const FINISHED_ROWS = 5;
-const MARKS = { completed: '✓', failed: '✗', killed: '■', stopped: '■' };
+const MARKS = { completed: '✓', failed: '✗', killed: '■', stopped: '■' };  // taste-skill-ignore: text marks, not emoji
 
 const isRunning = ({ status }) => status === 'running';
 const joined = (...parts) => parts.filter(Boolean).join(' · ');

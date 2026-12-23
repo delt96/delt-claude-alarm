@@ -56,7 +56,7 @@ export function formatDuration(ms: unknown, language: Language = 'en'): string {
   return hubText(language, 'hours', { h: Math.floor(m / 60), m: m % 60 });
 }
 
-// Same rules as formatTokens in src/dashboard/index.html, so the CLI, notices and the token chip agree.
+// Same rules as formatTokens in src/dashboard/js/format.js, so the CLI, notices and the dashboard agree.
 export function formatTokenCount(n: unknown): string {
   if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '';
   if (n < 1000) return String(Math.round(n));

@@ -6,5 +6,4 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [from = path.join(root, 'src', 'dashboard'), to = path.join(root, 'dist', 'dashboard')] = process.argv.slice(2);
 
 fs.rmSync(to, { recursive: true, force: true });
-// old.html stays in the source tree and is never published.
-fs.cpSync(from, to, { recursive: true, filter: (source) => path.basename(source) !== 'old.html' });
+fs.cpSync(from, to, { recursive: true });
