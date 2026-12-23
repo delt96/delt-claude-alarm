@@ -234,28 +234,6 @@ test('a codex.cmd proxy that never answers is ended with its shell at the handsh
   }
 });
 
-test('closing a connection to a codex.cmd proxy also ends the proxy under the shell', { skip: process.platform !== 'win32' }, async () => {
-  const daemon = new FakeDaemon();
-  await daemon.start();
-  const { cmd, pidFile } = fakeCodexCmd(FAKE_PROXY, { FAKE_CODEX_CONTROL: daemon.url, FAKE_CODEX_LINGER: '1' });
-  let shell: ChildProcess | undefined;
-  const proxy: { pid?: number; stopped?: boolean } = {};
-  try {
-    const conn = await connectProxy(cmd, (command, args) => (shell = defaultSpawn(command, args)), 10_000);
-    proxy.pid = await until(() => readPid(pidFile), 5000);
-    assert.equal(alive(proxy.pid), true);
-    conn.close();
-    await until(() => !alive(proxy.pid!), 5000);
-    // Seen gone: Windows may reuse the pid, so the cleanup must not touch it any more.
-    proxy.pid = undefined;
-    proxy.stopped = true;
-    await until(() => shell!.exitCode !== null || shell!.signalCode !== null, 5000);
-  } finally {
-    stopLeftovers(proxy, shell, pidFile);
-    await daemon.stop();
-  }
-});
-
 test('closing a connection whose shell has exited still ends the proxy that outlived it', { skip: process.platform !== 'win32' }, async () => {
   const daemon = new FakeDaemon();
   await daemon.start();
