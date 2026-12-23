@@ -2,7 +2,6 @@ import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TelegramBot } from '../src/hub/telegram.js';
-import { AGY_NO_MESSAGES } from '../src/shared/constants.js';
 
 const base = { status: 'idle' as const, connectedAt: 0, lastActivity: 0 };
 const claude = { ...base, id: 'c', name: 'c', displayName: 'proj' };
@@ -39,5 +38,5 @@ test('a reply to an agy message is answered with the refusal', async (t) => {
   calls.length = 0;
   await incoming(bot, { text: 'hi', reply_to_message: { message_id: messageId } });
   assert.deepEqual(delivered, []);
-  assert.deepEqual(sent(calls).map((c) => c.body.text), [`Not delivered: ${AGY_NO_MESSAGES}`]);
+  assert.deepEqual(sent(calls).map((c) => c.body.text), ["Not delivered: agy sessions can't take messages yet. Answer in the agy terminal"]);
 });

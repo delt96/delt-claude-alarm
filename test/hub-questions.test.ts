@@ -71,6 +71,34 @@ test('a question reaches every dashboard and the desktop, and a new dashboard ge
   ch.ws.close();
 });
 
+test('the question and reply notices and the Telegram test are written in the language of the hub', async (t) => {
+  const original = (hub as any).languageSetting;
+  (hub as any).languageSetting = 'ko';
+  t.after(() => { (hub as any).languageSetting = original; });
+  desktop.length = 0;
+  const ch = await channel('s-ko');
+  ask(ch.ws, 's-ko', 'r-ko');
+  send(ch.ws, { type: 'reply', sessionId: 's-ko', content: 'done' });
+  await settle();
+  assert.deepEqual(desktop.map((args) => args[2]), ['[s-ko] 질문', '[s-ko] 답']);
+
+  const real = globalThis.fetch;
+  const sent: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (!String(url).startsWith('https://api.telegram.org/')) return real(url, init);
+    sent.push(JSON.parse(String(init!.body)).text);
+    return new Response('{"ok":true}');
+  });
+  const res = await real(`http://127.0.0.1:${PORT}/api/telegram/test`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify({ botToken: 'x', chatId: '111' }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(sent, ['Claude Alarm 테스트 알림입니다. 잘 연결되었습니다.']);
+  ch.ws.close();
+});
+
 test('an answer goes to the session with the questions and its source, and is answered only once the session takes it', async () => {
   const ch = await channel('s2');
   const dash = await open('/ws/dashboard');

@@ -1,5 +1,7 @@
 import type { NotifyLevel } from '../shared/types.js';
 import { formatDuration, formatTokenCount, MAX_WORKFLOW_PARTS, WORKFLOWS_PER_MESSAGE } from '../shared/workflows.js';
+import { hubText, type HubTextKey } from '../shared/hub-text.js';
+import type { Language } from '../shared/language.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowPhase, WorkflowStatus } from '../shared/workflows.js';
 
 const MAX_PHASES = 30;
@@ -107,30 +109,32 @@ function joinParts(parts: string[]): string {
   return parts.filter((p) => p !== '').join(' · ');
 }
 
-function durationOf(w: HubWorkflow): string {
-  if (w.durationMs !== undefined) return formatDuration(w.durationMs);
-  if (w.finishedAt !== undefined && w.startedAt !== undefined) return formatDuration(w.finishedAt - w.startedAt);
+function durationOf(w: HubWorkflow, language: Language): string {
+  if (w.durationMs !== undefined) return formatDuration(w.durationMs, language);
+  if (w.finishedAt !== undefined && w.startedAt !== undefined) return formatDuration(w.finishedAt - w.startedAt, language);
   return '';
 }
 
-export function workflowNotice(event: WorkflowEvent): { title: string; message: string; level: NotifyLevel; everywhere: boolean } {
+export function workflowNotice(event: WorkflowEvent, language: Language): { title: string; message: string; level: NotifyLevel; everywhere: boolean } {
   const w = event.workflow;
-  const duration = durationOf(w);
+  const duration = durationOf(w, language);
+  const title = (key: HubTextKey) => hubText(language, key, { name: w.name });
+  const agents = (n: number | string) => hubText(language, 'workflowAgents', { n });
   switch (event.kind) {
     case 'completed': {
       const tokens = formatTokenCount(w.outputTokens);
       return {
-        title: `Workflow done: ${w.name}`,
-        message: joinParts([`${w.agentsStarted} agents`, duration, tokens ? `${tokens} out` : '']),
+        title: title('workflowDone'),
+        message: joinParts([agents(w.agentsStarted), duration, tokens ? hubText(language, 'workflowOut', { n: tokens }) : '']),
         level: 'success',
         everywhere: true,
       };
     }
     case 'failed': {
       const firstLine = w.error?.split(/\r?\n/)[0] ?? '';
-      const head = joinParts([`${w.agentsStarted} agents`, duration]);
+      const head = joinParts([agents(w.agentsStarted), duration]);
       return {
-        title: `Workflow failed: ${w.name}`,
+        title: title('workflowFailed'),
         message: firstLine ? `${head}\n${firstLine}` : head,
         level: 'error',
         everywhere: true,
@@ -138,15 +142,15 @@ export function workflowNotice(event: WorkflowEvent): { title: string; message: 
     }
     case 'killed':
       return {
-        title: `Workflow killed: ${w.name}`,
-        message: joinParts([`${w.agentsFinished}/${w.agentsStarted} agents`, duration]),
+        title: title('workflowKilled'),
+        message: joinParts([agents(`${w.agentsFinished}/${w.agentsStarted}`), duration]),
         level: 'warning',
         everywhere: false,
       };
     case 'stopped':
       return {
-        title: `Workflow stopped: ${w.name}`,
-        message: `${w.session} disconnected while it ran`,
+        title: title('workflowStopped'),
+        message: hubText(language, 'workflowCut', { session: w.session }),
         level: 'warning',
         everywhere: false,
       };

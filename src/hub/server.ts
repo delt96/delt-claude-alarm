@@ -20,6 +20,7 @@ import {
   FLOW_FEATURE,
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
+import { hubText } from '../shared/hub-text.js';
 import { controlEndpoint, queryOwner } from '../codex/instance-lock.js';
 import { codexInstalled } from '../codex/transport.js';
 import { containedRealPath } from '../flow/paths.js';
@@ -35,7 +36,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { hubLanguage, readLanguageSetting, type Language, type LanguageSetting } from '../shared/language.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
-import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexConfig, CodexLinkMessage, FlowConfigInput, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
+import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, NotifyLevel, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexConfig, CodexLinkMessage, FlowConfigInput, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
 import { readAgyLimits } from '../agy/usage.js';
 import { decisionResult, FlowManager, readFlowBody, sendFlowError, type FlowManagerOptions } from './flows.js';
@@ -617,9 +618,9 @@ export class HubServer {
     if (effect.error) {
       const session = this.sessions.get(sessionId);
       const label = this.getSessionLabel(session);
-      const title = 'agy turn ended with an error';
-      if (!session?.quietNotices) this.notifier.notifyWithSession(sessionId, label, `[${label}] ${title}`, effect.error, 'warning');
-      this.broadcastToDashboards({ type: 'notification', sessionId, title, message: effect.error, level: 'warning', timestamp: Date.now() });
+      const message = effect.error;
+      if (!session?.quietNotices) this.notifier.notifyWithSession(sessionId, label, `[${label}] ${hubText(this.language(), 'agyError')}`, message, 'warning');
+      this.broadcastNotice(sessionId, 'warning', (language) => ({ title: hubText(language, 'agyError'), message }));
     }
     this.jsonResponse(res, 200, { ok: true });
   }
@@ -819,7 +820,7 @@ export class HubServer {
         this.sessions.updateActivity(msg.sessionId);
         const replySession = this.sessions.get(msg.sessionId);
         const replyLabel = this.getSessionLabel(replySession);
-        if (!msg.quiet) this.notifier.notifyWithSession(msg.sessionId, replyLabel, `[${replyLabel}] Reply`, msg.content.slice(0, 3000), 'info');
+        if (!msg.quiet) this.notifier.notifyWithSession(msg.sessionId, replyLabel, `[${replyLabel}] ${hubText(this.language(), 'reply')}`, msg.content.slice(0, 3000), 'info');
         this.broadcastToDashboards({
           type: 'reply_from_session',
           sessionId: msg.sessionId,
@@ -887,7 +888,7 @@ export class HubServer {
         this.broadcastToDashboards({ type: 'question', ...request });
         const label = this.getSessionLabel(this.sessions.get(request.sessionId));
         // The bot sends the question with its own buttons, so the desktop notice leaves Telegram out.
-        void this.notifier.notifyWithSession(undefined, undefined, `[${label}] Question`, questionSummary(request), 'warning');
+        void this.notifier.notifyWithSession(undefined, undefined, `[${label}] ${hubText(this.language(), 'question')}`, questionSummary(request), 'warning');
         void this.telegramBot?.sendQuestion(request.sessionId, label, request);
         break;
       }
@@ -1264,18 +1265,21 @@ export class HubServer {
 
   private announceWorkflows(events: WorkflowEvent[]): void {
     for (const e of events) {
-      const notice = workflowNotice(e);
+      const notice = workflowNotice(e, this.language());
       if (notice.everywhere) {
         void this.notifier.notifyWithSession(e.workflow.sessionId, e.workflow.session, `[${e.workflow.session}] ${notice.title}`, notice.message, notice.level);
       }
-      this.broadcastToDashboards({
-        type: 'notification',
-        sessionId: e.workflow.sessionId,
-        title: notice.title,
-        message: notice.message,
-        level: notice.level,
-        timestamp: Date.now(),
+      this.broadcastNotice(e.workflow.sessionId, notice.level, (language) => {
+        const { title, message } = workflowNotice(e, language);
+        return { title, message };
       });
+    }
+  }
+
+  private broadcastNotice(sessionId: string, level: NotifyLevel, text: (language: Language) => { title: string; message: string }): void {
+    const timestamp = Date.now();
+    for (const [ws, info] of this.dashboardSocketInfo) {
+      this.sendToSocket(ws, { type: 'notification', sessionId, ...text(info.language ?? this.language()), level, timestamp });
     }
   }
 
@@ -1393,7 +1397,7 @@ export class HubServer {
   }
 
   private initTelegram(config: TelegramConfig): void {
-    this.telegramBot = new TelegramBot(config);
+    this.telegramBot = new TelegramBot(config, () => this.language());
     this.wireTelegram(this.telegramBot);
     this.telegramBot.startPolling();
     logger.info('Telegram bot initialized');
@@ -1497,7 +1501,7 @@ export class HubServer {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: chatId,
-          text: 'Claude Alarm test message! Connection successful.',
+          text: hubText(this.language(), 'test'),
         }),
       });
 

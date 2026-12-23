@@ -41,6 +41,8 @@ const settle = () => new Promise((r) => setTimeout(r, 150));
 
 test('agy hooks bind to their session, drive status, notify errors and refuse messages', async () => {
   const dash = await open('/ws/dashboard');
+  const korean = await open('/ws/dashboard');
+  korean.ws.send(JSON.stringify({ type: 'dashboard_language', language: 'ko' }));
   const ch = await open('/ws/channel');
   ch.ws.send(JSON.stringify({
     type: 'register',
@@ -66,6 +68,9 @@ test('agy hooks bind to their session, drive status, notify errors and refuse me
   assert.equal(note.title, 'agy turn ended with an error');
   assert.equal(note.message, 'boom');
   assert.equal(note.level, 'warning');
+  const translated = await until(() => korean.inbox.find((m) => m.type === 'notification' && m.sessionId === 'agy-1'));
+  assert.deepEqual([translated.title, translated.message], ['agy가 오류로 멈췄습니다', 'boom']);
+  korean.ws.close();
 
   assert.deepEqual((await post({ event: 'PreInvocation', conversationId: 'conv-2', agyPid: 999 })).json, { ok: false });
   assert.equal((await post(ev('Stop'), false)).status, 401);

@@ -2,6 +2,9 @@
 import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import WebSocket from 'ws';
+import { HubServer } from '../src/hub/server.js';
+import { until } from './helpers/fake-codex-daemon.js';
 import { WorkflowBook, readWorkflowReport, workflowNotice } from '../src/hub/workflows.js';
 import type { WorkflowInfo } from '../src/shared/workflows.js';
 
@@ -16,7 +19,7 @@ test('running then completed fires one completed event', () => {
   assert.equal(ev[0].kind, 'completed');
   assert.equal(ev[0].workflow.sessionId, 's1');
   assert.equal(ev[0].workflow.session, 'app');
-  assert.deepEqual(workflowNotice(ev[0]), { title: 'Workflow done: demo', message: '38 agents · 1h 49m · 4.6M out', level: 'success', everywhere: true });
+  assert.deepEqual(workflowNotice(ev[0], 'en'), { title: 'Workflow done: demo', message: '38 agents · 1h 49m · 4.6M out', level: 'success', everywhere: true });
   assert.deepEqual(b.report('s1', 'app', [wf({ status: 'completed', finishedAt: 2 })], 3), []);
 });
 
@@ -45,8 +48,8 @@ test('failed and killed notices', () => {
     wf({ runId: 'wf_k-1', status: 'killed', durationMs: 4600 }),
   ], 2);
   assert.deepEqual(ev.map((e) => e.kind), ['failed', 'killed']);
-  assert.deepEqual(workflowNotice(ev[0]), { title: 'Workflow failed: demo', message: '3 agents · 5s\nError: boom', level: 'error', everywhere: true });
-  assert.deepEqual(workflowNotice(ev[1]), { title: 'Workflow killed: demo', message: '1/3 agents · 5s', level: 'warning', everywhere: false });
+  assert.deepEqual(workflowNotice(ev[0], 'en'), { title: 'Workflow failed: demo', message: '3 agents · 5s\nError: boom', level: 'error', everywhere: true });
+  assert.deepEqual(workflowNotice(ev[1], 'en'), { title: 'Workflow killed: demo', message: '1/3 agents · 5s', level: 'warning', everywhere: false });
 });
 
 test('notice copy leaves out blank parts and keeps only the first error line', () => {
@@ -56,8 +59,8 @@ test('notice copy leaves out blank parts and keeps only the first error line', (
     wf({ runId: 'wf_x-1', status: 'completed', startedAt: 1000, finishedAt: 61_000 }),
     wf({ runId: 'wf_y-1', status: 'failed', error: 'first\nsecond' }),
   ], 2);
-  assert.equal(workflowNotice(ev[0]).message, '3 agents · 1m');
-  assert.equal(workflowNotice(ev[1]).message, '3 agents\nfirst');
+  assert.equal(workflowNotice(ev[0], 'en').message, '3 agents · 1m');
+  assert.equal(workflowNotice(ev[1], 'en').message, '3 agents\nfirst');
 });
 
 test('disconnect stops running runs and keeps them listed', () => {
@@ -66,7 +69,7 @@ test('disconnect stops running runs and keeps them listed', () => {
   const ev = b.disconnect('s1', 10);
   assert.equal(ev.length, 1);
   assert.equal(ev[0].kind, 'stopped');
-  assert.deepEqual(workflowNotice(ev[0]), { title: 'Workflow stopped: demo', message: 'app disconnected while it ran', level: 'warning', everywhere: false });
+  assert.deepEqual(workflowNotice(ev[0], 'en'), { title: 'Workflow stopped: demo', message: 'app disconnected while it ran', level: 'warning', everywhere: false });
   const all = b.all(10);
   assert.equal(all.length, 2);
   assert.equal(all[0].status, 'stopped');
@@ -196,4 +199,67 @@ test('readWorkflowReport drops malformed entries', () => {
   const dup = readWorkflowReport([wf({ runId: 'wf_d-1', name: 'first' }), wf({ runId: 'wf_d-1', name: 'second' })]);
   assert.equal(dup.length, 1);
   assert.equal(dup[0].name, 'first');
+});
+
+test('each dashboard gets a workflow notice in its own language', async (t) => {
+  const PORT = 7949;
+  const hub = new HubServer({ hub: { host: '127.0.0.1', port: PORT, token: 't' }, language: 'ko', notifications: { desktop: false, sound: false } } as any);
+  const outbound: unknown[][] = [];
+  (hub as any).notifier.notifyWithSession = async (...args: unknown[]) => { outbound.push(args); };
+  await hub.start();
+  const sockets: WebSocket[] = [];
+  t.after(async () => {
+    for (const ws of sockets) ws.terminate();
+    await hub.stop();
+  });
+  const open = async (path: string) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}${path}?token=t`);
+    sockets.push(ws);
+    const inbox: any[] = [];
+    ws.on('message', (d) => inbox.push(JSON.parse(d.toString())));
+    await new Promise<void>((resolve, reject) => { ws.once('open', () => resolve()); ws.once('error', reject); });
+    return { ws, inbox };
+  };
+  const korean = await open('/ws/dashboard');
+  const english = await open('/ws/dashboard');
+  const silent = await open('/ws/dashboard');
+  korean.ws.send(JSON.stringify({ type: 'dashboard_language', language: 'ko' }));
+  english.ws.send(JSON.stringify({ type: 'dashboard_language', language: 'en' }));
+  const spoken = () => [...(hub as any).dashboardSocketInfo.values()].filter((i: any) => i.language).length;
+  await until(() => spoken() === 2);
+
+  const channel = await open('/ws/channel');
+  channel.ws.send(JSON.stringify({ type: 'register', session: { id: 'a', name: 'a', status: 'idle', connectedAt: 0, lastActivity: 0, cwd: '/w/a', channelEnabled: true } }));
+  const report = (run: WorkflowInfo) => channel.ws.send(JSON.stringify({ type: 'workflows', sessionId: 'a', workflows: [run] }));
+  report(wf({ name: 'review' }));
+  report(wf({ name: 'review', status: 'completed', finishedAt: Date.now(), durationMs: 5000 }));
+
+  const titles: Array<[{ inbox: any[] }, string, string]> = [
+    [korean, '워크플로 완료: review', '에이전트 3개 · 5초'],
+    [english, 'Workflow done: review', '3 agents · 5s'],
+    [silent, '워크플로 완료: review', '에이전트 3개 · 5초'],
+  ];
+  for (const [dash, title, message] of titles) {
+    const note = await until(() => dash.inbox.find((m) => m.type === 'notification'));
+    assert.deepEqual([note.title, note.message, note.level, note.sessionId], [title, message, 'success', 'a']);
+  }
+  assert.deepEqual(outbound, [['a', 'a', '[a] 워크플로 완료: review', '에이전트 3개 · 5초', 'success']]);
+});
+
+test('workflow notices have Korean wording for every outcome', () => {
+  const b = new WorkflowBook();
+  b.report('s1', 'app', [wf({ runId: 'wf_c-1' }), wf({ runId: 'wf_f-1' }), wf({ runId: 'wf_k-1' }), wf({ runId: 'wf_s-1' })], 1);
+  const ended = b.report('s1', 'app', [
+    wf({ runId: 'wf_c-1', status: 'completed', durationMs: 4600, outputTokens: 4_612_345 }),
+    wf({ runId: 'wf_f-1', status: 'failed', error: 'boom' }),
+    wf({ runId: 'wf_k-1', status: 'killed' }),
+    wf({ runId: 'wf_s-1' }),
+  ], 2);
+  const notices = [...ended, ...b.disconnect('s1', 3)].map((e) => workflowNotice(e, 'ko'));
+  assert.deepEqual(notices.map((n) => [n.title, n.message]), [
+    ['워크플로 완료: demo', '에이전트 3개 · 5초 · 출력 4.6M'],
+    ['워크플로 실패: demo', '에이전트 3개\nboom'],
+    ['워크플로 강제 종료: demo', '에이전트 1/3개'],
+    ['워크플로 중단: demo', '실행 중에 app 연결이 끊겼습니다'],
+  ]);
 });
