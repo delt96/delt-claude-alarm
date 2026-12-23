@@ -182,7 +182,8 @@ export function initComposer() {
     if (event.isComposing || takeMentionKey(event)) return;
     if (event.key !== 'Enter' || event.shiftKey) return;
     event.preventDefault();
-    sendMessage();
+    // Held down since it chose this session or picked a mention: nobody has asked to send the text.
+    if (!event.repeat) sendMessage();
   });
   box.addEventListener('compositionstart', () => { state.composing = box; });
   box.addEventListener('compositionend', () => { state.composing = null; });

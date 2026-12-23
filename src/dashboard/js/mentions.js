@@ -112,7 +112,7 @@ export function takeMentionKey(event) {
   if (!state.mention) {
     // Meant to pick the session that is gone. Without the list Enter would send the unfinished text.
     if (!state.mentionLost || event.shiftKey || (event.key !== 'Enter' && event.key !== 'Tab')) return false;
-    state.mentionLost = false;
+    if (!event.repeat) state.mentionLost = false;
     event.preventDefault();
     return true;
   }
@@ -123,8 +123,9 @@ export function takeMentionKey(event) {
   };
   if (event.key === 'ArrowDown') move(1);
   else if (event.key === 'ArrowUp') move(-1);
-  else if (event.key === 'Enter' || event.key === 'Tab') pickMention(ids[index]);
-  else if (event.key === 'Escape') closeMentions();
+  else if (event.key === 'Enter' || event.key === 'Tab') {
+    if (!event.repeat) pickMention(ids[index]);
+  } else if (event.key === 'Escape') closeMentions();
   else return false;
   event.preventDefault();
   return true;

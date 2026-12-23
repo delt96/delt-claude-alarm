@@ -140,6 +140,31 @@ test('Enter sends, Shift+Enter breaks the line and Enter while composing does no
   assert.deepEqual(said(page), ['안녕']);
 });
 
+test('Enter that is still held down from a row does not send the text that waits there', async () => {
+  const page = await openDashboard({ sessions: two() });
+  await page.click('[data-id="s2"]');
+  page.type('#msgInput', 'rm -rf build and then');
+  await page.click('[data-id="s1"]');
+  page.$('[data-id="s2"] .row-name').focus();
+  await page.holdEnter();
+  same(page.document.activeElement, page.$('#msgInput'));
+  assert.deepEqual([said(page), page.$('#msgInput').value], [[], 'rm -rf build and then']);
+  await page.letGo('Enter');
+  await page.key('Enter');
+  assert.deepEqual(said(page), ['rm -rf build and then'], 'the next one is meant');
+});
+
+test('Enter that is held down sends once, and with Shift it goes on breaking the line', async () => {
+  const page = await openDashboard({ sessions: two() });
+  await page.click('[data-id="s1"]');
+  page.type('#msgInput', 'hello');
+  assert.equal(await page.key('Enter', { repeat: true }), true, 'nor does it break the line');
+  assert.deepEqual(said(page), []);
+  assert.equal(await page.key('Enter', { repeat: true, shiftKey: true }), false, 'a line break is left to the browser');
+  await page.holdEnter();
+  assert.deepEqual(said(page), ['hello']);
+});
+
 test('what arrives while text is composed does not touch the box', async () => {
   const page = await openDashboard({ sessions: two() });
   await page.click('[data-id="s1"]');
@@ -499,6 +524,21 @@ test('the @ list is worked with the keyboard', async () => {
   assert.equal(await page.key('Escape'), false, 'nothing left to close');
 });
 
+test('a key that is held down neither picks from the @ list nor sends after it has picked', async () => {
+  const page = await talkTo();
+  page.type('#msgInput', 'ask @fro');
+  for (const key of ['Enter', 'Tab']) {
+    assert.equal(await page.key(key, { repeat: true }), true, key);
+    assert.deepEqual([page.$('#msgInput').value, offered(page)], ['ask @fro', [['front', true]]], key);
+  }
+  await page.key('ArrowDown', { repeat: true });
+  await page.holdEnter();
+  assert.deepEqual([page.$('#msgInput').value, said(page)], ['ask @front ', []]);
+  await page.letGo('Enter');
+  await page.key('Enter');
+  assert.equal(said(page).length, 1, 'the next one is meant');
+});
+
 test('the @ list follows the text, is picked with the mouse and closes on leaving', async () => {
   const page = await talkTo();
   page.type('#msgInput', '@zzz');
@@ -561,6 +601,7 @@ test('the @ list closes when the chosen session leaves, and the Enter meant for 
     await page.receive({ type: 'session_updated', session: session({ id: 'app-d', name: 'app-d', displayName: 'app-d', peerName: 'app-d-1', status: 'working' }) });
     assert.equal(await page.key('ArrowDown'), false, 'the list is closed');
     assert.equal(await page.key(key), true, key);
+    if (key === 'Enter') await page.key(key, { repeat: true });
     assert.deepEqual([said(page), page.$('#msgInput').value], [[], 'stop @app']);
     await page.key('Enter');
     assert.deepEqual(said(page), ['stop @app'], 'the next one is meant');
