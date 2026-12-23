@@ -17,6 +17,7 @@ function keepDraft(id, change) {
   const draft = { ...draftOf(id), ...change };
   if (draft.text || draft.image) state.drafts[id] = draft;
   else delete state.drafts[id];
+  refresh('shortcut');
 }
 
 export function composerIsEmpty() {
@@ -27,6 +28,8 @@ export function showBoxError(text) {
   $('#boxError').hidden = !text;
   setText($('#boxError'), text ?? '');
 }
+
+export const showAnswerNotSent = () => showBoxError(`${t('fail.answer')}: ${t('fail.noHub')}`);
 
 export function showNotDelivered(sessionId, label, reason) {
   state.waitingReply[sessionId] = false;
@@ -105,6 +108,7 @@ function drawComposer() {
     state.boxSession = state.selectedSession;
     showDraft();
   } else refreshMentions();
+  refresh('shortcut');
 }
 
 function attach(file) {

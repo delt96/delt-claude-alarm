@@ -24,3 +24,11 @@ export function waitingOf(id) {
   if (!unanswered.length) return null;
   return { ...unanswered[0], since: Math.min(...unanswered.map((w) => w.since)) };
 }
+
+export function waitingTitle(id, { kind, text }) {
+  if (kind === 'question') return t('ask.title');
+  if (kind === 'input') return text;
+  const [first, ...others] = openPermissions(id).filter((r) => r.sent === null);
+  if (others.length) return t('perm.count', { n: others.length + 1 });
+  return t('perm.title', { tool: formatToolName(first.toolName, first.inputPreview) });
+}

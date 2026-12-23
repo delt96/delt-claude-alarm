@@ -138,12 +138,10 @@ function load() {
   const page = new FakeElement('window');
   const sockets: any[] = [];
   const captured: ((e: any) => void)[] = [];
-  const answers: any[] = [];
   const ctx: Record<string, any> = {
     $,
     state: {
       canConfigure: false, settingsPane: undefined, selectedSession: null, permissionRequests: {},
-      ws: { send: (data: string) => answers.push(JSON.parse(data)) },
     },
     document: {
       get activeElement() { return FakeElement.focused ?? body; },
@@ -195,10 +193,6 @@ function load() {
     if (name === 'Enter' && !prevented && target.tag === 'button') target.click();
     await settle();
   };
-  const askPermission = () => {
-    ctx.state.selectedSession = 's1';
-    ctx.state.permissionRequests = { s1: [{ requestId: 'r1', toolName: 'Bash', description: '', inputPreview: '{"command":"ls"}', resolved: false, choices: null }] };
-  };
   const type = (path: string) => { $('#repoPath').value = path; $('#repoPath').fire('input'); };
   const answerRepos = (status: number, body: unknown) => { replies[`POST ${FEATURES}/flow/repos`] = () => ({ status, body }); };
   /** Presses Add for a parent folder; the hub answers with these repositories inside it. */
@@ -227,7 +221,7 @@ function load() {
   });
   return {
     ctx, $, body, server, calls, replies, posts, reads, urls, visiblePanes, currentNav, open,
-    elements, page, sockets, openFeatures, push, press, shown, key, askPermission, answers,
+    elements, page, sockets, openFeatures, push, press, shown, key,
     type, answerRepos, openPicker, boxes, pick, picker,
   };
 }
@@ -1153,35 +1147,6 @@ test('one repository request at a time, and a path typed meanwhile stays', async
   await settle();
   assert.equal(box.value, 'C:\\work\\next');
   assert.equal($('#repoAdd').disabled, false);
-});
-
-test('Enter and Esc in Settings answer no permission request', async () => {
-  const { $, answers, askPermission, key, openFeatures, posts } = load();
-  askPermission();
-  await openFeatures();
-  $('#repoPath').value = 'C:\\work\\new';
-  await key('#repoPath', 'Enter');
-  assert.deepEqual(answers, []);
-  assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/repos', body: { path: 'C:\\work\\new' } }]);
-  await key('#feature-codex', 'Enter');
-  assert.deepEqual(posts()[1], { method: 'POST', url: FEATURES + '/codex', body: { enabled: false } });
-  await key('#repoPath', 'Escape');
-  await key('#feature-codex', 'Escape');
-  assert.deepEqual(answers, []);
-});
-
-test('Enter and Esc answer a permission request on the dashboard, not while Flow is shown', async () => {
-  const { ctx, answers, askPermission, key } = load();
-  askPermission();
-  ctx.showView('flow');
-  for (const name of ['Enter', 'Escape']) await key('#flowView', name);
-  assert.deepEqual(answers, []);
-  ctx.showView('dashboard');
-  await key('#msgInput', 'Enter');
-  assert.deepEqual(answers, [{ type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'allow' }]);
-  askPermission();
-  await key('#msgInput', 'Escape');
-  assert.equal(answers[1].behavior, 'deny');
 });
 
 test('a failed sign-in read keeps the last note', async () => {

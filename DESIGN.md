@@ -172,11 +172,27 @@ components:
   dock:
     divider: "1px solid {colors.border}"
     padding: "14px {spacing.gutter} 16px"
+    maxHeight: "화면 높이의 절반"
   dock-waiting:
     backgroundColor: "{colors.wait}"
     textColor: "{colors.wait-ink}"
     fontWeight: 650
     padding: "6px {spacing.gutter}"
+  ask-card:
+    description: "답하는 자리에 쌓이는 권한 요청과 질문. 상자를 두르지 않고 선으로 나눈다"
+    divider: "1px solid {colors.rule}"
+    padding: "14px {spacing.gutter} 0"
+    code: "{colors.code}, {rounded.control}, 10px 12px, 13px JetBrains Mono, 합자 없음"
+    buttons: "허용과 거절은 최소 폭 116px, 이미 답함은 테두리 없이 오른쪽 끝"
+  choice:
+    description: "질문의 선택지. 한 테두리 안에 이어진 줄"
+    border: "1px solid {colors.control}"
+    rounded: "{rounded.control}"
+    divider: "1px solid {colors.rule}"
+    padding: 8px 12px
+    hover: "{colors.raised}"
+    selected-background: "{colors.active}"
+    selected-line: "오른쪽 끝 2px {colors.focus}"
 ---
 
 # claude-alarm 디자인
@@ -289,7 +305,11 @@ components:
 | 탭 | 아래 1px `border` 선 위에 글자만. 고른 탭은 굵기 600과 2px `text` 밑줄 |
 | 스위치 | 40×22px. 꺼지면 `todo` 바탕에 `muted` 손잡이, 켜지면 `primary` 바탕에 `primary-ink` 손잡이 |
 | 입력칸 | 1px `control` 테두리, `surface` 바탕, 안쪽 여백 9px 12px |
-| 답하는 자리 | 가운데 아래에 고정하고 위에 1px `border` 선을 긋는다. 상자로 띄우지 않는다. 기다리는 것이 있으면 맨 위에 `wait` 띠를 깔고 왼쪽에 무엇을 묻는지, 오른쪽에 기다린 시간을 적는다. 버튼과 입력칸은 그 아래 놓는다 |
+| 답하는 자리 | 가운데 아래에 고정하고 위에 1px `border` 선을 긋는다. 상자로 띄우지 않는다. 기다리는 것이 있으면 맨 위에 `wait` 띠를 깔고 왼쪽에 무엇을 묻는지, 오른쪽에 기다린 시간을 적는다. 버튼과 입력칸은 그 아래 놓는다. 화면 높이의 절반을 넘지 않고, 넘치면 띠와 입력칸 사이만 스크롤한다 |
+| 권한 요청과 질문 | 띠 아래에 권한 요청, 질문 순으로 쌓고 1px `rule` 선으로 나눈다. 둘 이상이면 저마다 600 제목을 단다. 명령은 줄이지 않고 `code` 바탕의 칸 안에서 스크롤하며, 버튼은 카드의 아래쪽에 붙어 늘 보인다. 명령의 글자는 합자로 바꾸지 않는다 |
+| 답하는 버튼 | 맨 위 카드의 허용(또는 답 보내기)만 주 버튼이다. `(Enter)`와 `(Esc)`는 지금 그 키가 듣는 요청에만 적고, 적거나 지워도 버튼 폭이 바뀌지 않는다. 연결이 끊기면 모두 45%로 흐리게 한다 |
+| 질문의 선택지 | 1px `control` 테두리 안에 이어진 줄. 이름 550, 설명은 `muted`로 아래 줄. 고르면 목록 줄처럼 `active` 바탕과 오른쪽 끝 2px `focus` 선 |
+| 대화에 남은 질문 | 질문 아래에 내 답을 `me` 바탕으로, 맨 아래에 어떻게 끝났는지를 `muted`로 적는다 |
 | 초점 | 2px `focus` 테두리, 2px 띄움 |
 
 ## 하지 않는 것

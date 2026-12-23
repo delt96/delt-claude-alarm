@@ -1,6 +1,7 @@
 import { initCommands } from './commands.js';
 import { initComposer } from './composer.js';
 import { initConversation } from './conversation.js';
+import { initDock } from './dock.js';
 import { $, refreshTimes, setText } from './dom.js';
 import { applyLanguage, setLanguageSetting, t } from './i18n.js';
 import { checkAuth, initLogin, showLogin } from './login.js';
@@ -29,7 +30,7 @@ function initConnection() {
     setText($('#logoStatus'), told);
     $('#lost').hidden = !lost;
     $('#lostLine').hidden = !lost;
-    refresh('commands', 'composer');
+    refresh('commands', 'composer', 'dock');
   });
   return () => {
     quiet = true;
@@ -62,6 +63,7 @@ export function start() {
   initConversation();
   initCommands();
   initComposer();
+  initDock();
   on('language', takeLanguage);
   on('hub_info', ({ features }) => offerRoutines(Array.isArray(features) && features.includes('flow')));
 

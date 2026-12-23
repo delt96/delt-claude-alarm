@@ -21,7 +21,9 @@ function fresh() {
     controlPending: {},
     clearArmed: null,
     questionDrafts: {},  // requestId -> { questionId: { choice, other } }
-    composing: false,
+    composing: null,  // the answer field with text that is still being composed
+    answering: false,  // the person has just pressed something in the dock
+    dockRest: null,  // the timer that is running while the dock takes neither keys nor clicks
     usageLimits: null,
     workflows: [],
     canConfigure: false,

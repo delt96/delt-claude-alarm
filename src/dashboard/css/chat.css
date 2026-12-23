@@ -55,6 +55,53 @@
 .md a { color: var(--link); text-underline-offset: 3px; }
 .fref { border-bottom: 1px dotted var(--muted); font: .88em var(--mono); cursor: help; }
 
+/* Half of the screen at most, so that the conversation stays in sight. The cards scroll, the message box does not. */
+#dock { display: flex; flex-direction: column; max-height: 50vh; max-height: 50dvh; }
+#dock:focus { outline: none; }
+.dock-body { flex: none; }
+.dock-wait { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 6px var(--gut); background: var(--wait); color: var(--wait-ink); font-weight: 650; }
+.dock-wait .num { flex: none; color: var(--wait-sub); font-weight: 500; }
+/* Never less than one short card: its buttons matter more than the half. */
+.asks { flex: 0 1 auto; min-height: 96px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--control) transparent; }
+.asks:empty { display: none; }
+.ask { padding: 14px var(--gut) 0; }
+.ask + .ask { margin-top: 14px; border-top: 1px solid var(--rule); }
+.ask > * + * { margin-top: 10px; }
+.ask-title { font-weight: 600; }
+.ask:only-child > .ask-title { display: none; }
+.ask:only-child > .ask-title + * { margin-top: 0; }
+.ask-view { max-height: 160px; overflow: auto; padding: 10px 12px; border-radius: var(--r-ctl); background: var(--code); scrollbar-width: thin; scrollbar-color: var(--control) transparent; }
+/* No ligatures: they would show other characters than the ones that run. */
+pre.ask-view { font: 13px/1.55 var(--mono); font-variant-ligatures: none; white-space: pre-wrap; }
+.ask-view code { font: inherit; }
+/* One card alone gives its text all the room there is and keeps the buttons in place. */
+.asks:has(> .ask:only-child > .ask-view) { display: flex; flex-direction: column; }
+.ask:only-child:has(> .ask-view) { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.ask:only-child > .ask-view { flex: 0 1 auto; max-height: none; min-height: 40px; }
+.acts { position: sticky; bottom: 0; z-index: 1; flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; background: var(--surface); }
+/* The outline of a focused field above needs 4px. */
+.ask > .acts { margin-top: 5px; padding-top: 7px; }
+.acts .btn { padding-block: 4px; white-space: normal; }
+/* As wide with the name of the key as without it: nothing may move under the pointer when it comes and goes. */
+.acts :is(.perm-allow, .perm-deny) { min-width: 116px; }
+.acts .bare { margin: 0 -12px 0 auto; }
+.key { font-weight: 400; }
+.asks[aria-disabled="true"] :is(.btn, .choice) { opacity: .45; cursor: not-allowed; }
+.asked + .asked { padding-top: 10px; border-top: 1px solid var(--rule); }
+.asked > * + * { margin-top: 8px; }
+.choices { border: 1px solid var(--control); border-radius: var(--r-ctl); }
+.choice { position: relative; display: block; width: 100%; padding: 8px 12px; border: 0; background: none; text-align: left; }
+.choice + .choice { border-top: 1px solid var(--rule); }
+.choice:hover { background: var(--raised); }
+.choice[aria-pressed="true"] { background: var(--active); }
+.choice[aria-pressed="true"]::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 2px; background: var(--focus); }
+.choice b { font-weight: 550; }
+.choice span { display: block; }
+.given { width: fit-content; max-width: 82%; padding: 6px 11px; background: var(--me); white-space: pre-wrap; }
+.ask-error { color: var(--bad-text); }
+.ent .asked { margin-top: 10px; }
+.ent .outcome { margin-top: 8px; }
+
 /* One line, cut off, where it says who gets the message; a disabled box says why, in full. */
 .chatbox .field:enabled::placeholder { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attached { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
@@ -77,4 +124,6 @@
   .me { max-width: 92%; }
   .to-bottom { left: auto; right: var(--gut); }
   .mention { min-height: 44px; }
+  .ask { padding-top: 12px; }
+  .choice { min-height: 44px; }
 }

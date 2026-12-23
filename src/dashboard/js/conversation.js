@@ -2,6 +2,7 @@ import { $, keyed, setText } from './dom.js';
 import { messageTime } from './format.js';
 import { t } from './i18n.js';
 import { renderMarkdown } from './markdown.js';
+import { isOpen, questionHtml } from './questions.js';
 import { refresh, register } from './render.js';
 import { agentName, chosenSession, displayName, saveName } from './sessions.js';
 import { on } from './socket.js';
@@ -55,17 +56,22 @@ function mineHtml({ content, imageData, imageName }) {
   return `<span class="sr">${esc(t('chat.you'))}</span><div class="me">${esc(content)}${image}</div>`;
 }
 
-function theirsHtml({ content }, session) {
+export function readingHtml(text) {
   // Framed here so that a wide table scrolls by itself: the renderer has to give the same as the one in flow.html.
-  const html = renderMarkdown(content).replaceAll('<table>', '<div class="tbl"><table>').replaceAll('</table>', '</table></div>');
-  return `<div><div class="who"><b>${esc(displayName(session))}</b><span>${esc(agentName(session))}</span></div><div class="md">${html}</div></div>`;
+  const html = renderMarkdown(text).replaceAll('<table>', '<div class="tbl"><table>').replaceAll('</table>', '</table></div>');
+  return `<div class="md">${html}</div>`;
+}
+
+function theirsHtml(message, session) {
+  const said = message.kind === 'question' ? questionHtml(session.id, message) : readingHtml(message.content);
+  return `<div><div class="who"><b>${esc(displayName(session))}</b><span>${esc(agentName(session))}</span></div>${said}</div>`;
 }
 
 // Kept because every update of a session draws the conversation again, and an image is megabytes of text.
 const drawn = new WeakMap();  // message -> { about, markup }
 
 function entryHtml(message, session) {
-  const about = [displayName(session), agentName(session), state.language].join('\n');
+  const about = [displayName(session), agentName(session), state.language, message.state].join('\n');
   const before = drawn.get(message);
   if (before?.about === about) return before.markup;
   const body = message.from === 'session' ? theirsHtml(message, session) : mineHtml(message);
@@ -80,7 +86,7 @@ function drawMessages(session) {
   if (!session) note('chat.pick');
   else {
     (state.messages[session.id] ?? []).forEach((message, at) => {
-      if (message.kind !== 'question') items.push([`${session.id}:${at}`, () => entryHtml(message, session)]);
+      if (!isOpen(message)) items.push([`${session.id}:${at}`, () => entryHtml(message, session)]);
     });
     if (state.waitingReply[session.id]) {
       items.push(['replying', () => `<div class="ent"><time></time><div class="dots" role="img" aria-label="${esc(t('chat.replying'))}"><i></i><i></i><i></i></div></div>`]);
@@ -106,6 +112,8 @@ function drawConversation() {
   const session = chosenSession();
   drawHead(session);
   drawMessages(session);
+  // It takes its height from the messages, so it comes before the place in them is settled.
+  refresh('dock');
   if (state.scrollToEnd) settleMessagesScroll($('#stream'));
   else offerBottom($('#stream'));
 }
