@@ -16,6 +16,7 @@ function fresh() {
     codexAdapters: [],
     creating: false,  // a Codex chat is being created
     createError: null,  // why it could not be: { text } from the hub, or { key, params }
+    opensCreated: false,  // nobody has chosen a session since Create was pressed
     pendingSelect: null,  // the created chat whose session has not arrived yet
     copied: null,  // the command that was just copied: { id }
     scrollToEnd: false,
@@ -24,7 +25,7 @@ function fresh() {
     controlPending: {},
     clearArmed: null,
     questionDrafts: {},  // requestId -> { questionId: { choice, other } }
-    composing: null,  // the answer field with text that is still being composed
+    composing: null,  // the message box or answer field with text that is still being composed
     mousePress: false,  // a button in the dock or a notification is being pressed with the mouse
     rests: {},  // the timers that run while the clicks of a place ('dock', 'notes') or the 'keys' are not taken
     outdatedPresses: {},  // place -> it rested when the mouse or finger went down, or has changed since

@@ -184,6 +184,8 @@ export function initComposer() {
     event.preventDefault();
     sendMessage();
   });
+  box.addEventListener('compositionstart', () => { state.composing = box; });
+  box.addEventListener('compositionend', () => { state.composing = null; });
   box.addEventListener('input', () => {
     if (state.selectedSession === null) return;
     keepDraft(state.selectedSession, { text: box.value });

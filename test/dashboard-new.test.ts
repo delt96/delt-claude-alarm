@@ -251,6 +251,148 @@ test('what is typed while a chat is being created stays', async () => {
   assert.equal(page.$('#codexFolder').value, 'C:\\next');
 });
 
+// Create is pressed for 'c1'. Its session and the answer that names it arrive in the given order, one with each next().
+async function creating(page: any, first: string) {
+  const hub = deferred();
+  page.reply(THREADS, () => hub.answer);
+  await page.click('#codexCreate');
+  const session = () => page.receive(connected('c1'));
+  const answer = () => { hub.resolve({ body: { sessionId: 'c1' } }); return page.receive({ type: 'nobody_listens' }); };
+  const steps = first === 'session' ? [session, answer] : [answer, session];
+  return { next: () => steps.shift()!() };
+}
+
+test('whoever has chosen another session after Create keeps it', async () => {
+  for (const first of ['session', 'answer']) {
+    for (const when of ['before', 'between']) {
+      for (const view of ['chat', 'new', 'settings']) {
+        const page = await openNew({ sessions: [session()] });
+        const { next } = await creating(page, first);
+        if (when === 'between') await next();
+        await page.click('[data-id="s1"]');
+        if (view !== 'chat') await page.click(`#${view}Button`);
+        if (when === 'before') await next();
+        await next();
+        const why = `the ${first} first, chosen ${when}, then ${view}`;
+        assert.deepEqual([page.state.selectedSession, page.state.view], ['s1', view], why);
+        assert.ok(page.$('[data-id="c1"]'), 'the new chat is in the list');
+      }
+    }
+  }
+});
+
+test('what is written to another session meanwhile does not go to the new chat', async () => {
+  for (const first of ['session', 'answer']) {
+    for (const back of ['[data-id="s1"]', '#newView [data-close]']) {
+      const page = await openDashboard({ language: 'en', sessions: [session()] });
+      await page.receive(adapters(adapter('a1')));
+      await page.click('[data-id="s1"]');
+      await page.click('#newButton');
+      page.type('#codexFolder', 'C:\\work');
+      const { next } = await creating(page, first);
+      await page.click(back);
+      page.type('#msgInput', 'delete the old');
+      await next();
+      await next();
+      assert.equal(focused(page), 'msgInput');
+      page.type('#msgInput', page.$('#msgInput').value + ' build folder');
+      await page.key('Enter');
+      const { sessionId, content } = page.sent.at(-1);
+      assert.deepEqual([sessionId, content], ['s1', 'delete the old build folder'], `${first}, ${back}`);
+      await page.receive({ type: 'session_updated', session: chat('c1') });
+      assert.equal(page.state.selectedSession, 's1', 'nor does the new chat open later by itself');
+    }
+  }
+});
+
+test('a created chat does not interrupt any writing in the conversation', async () => {
+  const question = { type: 'question', sessionId: 's1', requestId: 'q', timestamp: 1, questions: [{ id: 'q1', question: 'What name?', options: null, allowOther: true }] };
+  const starts: Record<string, (page: any) => void> = {
+    'a message left for a moment': (page) => { page.type('#msgInput', 'half'); page.$('#themeButton').focus(); },
+    'a syllable': (page) => {
+      page.$('#msgInput').focus();
+      page.$('#msgInput').dispatchEvent(new page.window.Event('compositionstart', { bubbles: true }));
+    },
+    'an answer': (page) => page.type('.ask-other', 'app'),
+    'a name': (page) => { page.$('#chatTitle').dispatchEvent(new page.window.Event('dblclick', { bubbles: true })); },
+    nothing: () => {},
+  };
+  for (const [what, start] of Object.entries(starts)) {
+    const page = await openDashboard({ language: 'en', sessions: [session()] });
+    await page.receive(adapters(adapter('a1')));
+    await page.receive(question);
+    await page.click('[data-id="s1"]');
+    await page.click('#newButton');
+    page.type('#codexFolder', 'C:\\work');
+    const { next } = await creating(page, 'answer');
+    await page.click('#newView [data-close]');
+    start(page);
+    const focus = page.document.activeElement;
+    await next();
+    await next();
+    assert.equal(page.state.selectedSession, what === 'nothing' ? 'c1' : 's1', what);
+    assert.equal(page.document.activeElement === focus, what !== 'nothing', what);
+  }
+});
+
+test('a syllable that is finished no longer keeps a created chat from opening', async () => {
+  const page = await openDashboard({ language: 'en', sessions: [session()] });
+  await page.receive(adapters(adapter('a1')));
+  await page.click('[data-id="s1"]');
+  for (const type of ['compositionstart', 'compositionend']) page.$('#msgInput').dispatchEvent(new page.window.Event(type, { bubbles: true }));
+  await page.click('#newButton');
+  page.type('#codexFolder', 'C:\\work');
+  const { next } = await creating(page, 'answer');
+  await page.click('#newView [data-close]');
+  await next();
+  await next();
+  assert.equal(page.state.selectedSession, 'c1');
+});
+
+test('a message begun before New does not keep the created chat from opening', async () => {
+  const page = await openDashboard({ language: 'en', sessions: [session()] });
+  await page.receive(adapters(adapter('a1')));
+  await page.click('[data-id="s1"]');
+  page.type('#msgInput', 'half a thought');
+  await page.click('#newButton');
+  page.type('#codexFolder', 'C:\\work');
+  const { next } = await creating(page, 'answer');
+  await next();
+  await next();
+  assert.deepEqual([page.state.selectedSession, page.state.view, page.$('#msgInput').value], ['c1', 'chat', '']);
+  await page.click('[data-id="s1"]');
+  assert.equal(page.$('#msgInput').value, 'half a thought');
+});
+
+test('the second of two chats opens too', async () => {
+  const page = await openNew();
+  page.reply(THREADS, () => ({ body: { sessionId: 'c1' } }));
+  await page.click('#codexCreate');
+  const hub = deferred();
+  page.reply(THREADS, () => hub.answer);
+  page.type('#codexFolder', 'C:\\other');
+  await page.click('#codexCreate');
+  await page.receive(connected('c1'));
+  assert.equal(page.state.selectedSession, 'c1');
+  hub.resolve({ body: { sessionId: 'c2' } });
+  await page.receive(connected('c2'));
+  assert.equal(page.state.selectedSession, 'c2', 'nobody has chosen c1');
+});
+
+test('staying in Routines does not keep the created chat from being chosen', async () => {
+  for (const when of ['before', 'between']) {
+    const page = await openNew({ features: ['flow'], sessions: [session()] });
+    const { next } = await creating(page, 'answer');
+    await page.click('#routinesButton');
+    page.setFlowPage({ flowCanLeave: () => false, flowHasUnsaved: () => true });
+    if (when === 'between') await next();
+    await page.click('[data-id="s1"]');
+    if (when === 'before') await next();
+    await next();
+    assert.deepEqual([page.state.view, page.state.selectedSession], ['routines', 'c1'], when);
+  }
+});
+
 test('a created chat takes nobody out of Settings or Routines', async () => {
   for (const name of ['settings', 'routines']) {
     const hub = deferred();

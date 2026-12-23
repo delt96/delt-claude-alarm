@@ -96,6 +96,7 @@ async function createChat() {
   const adapterId = $('#codexAdapter').value;
   if (!folder || !adapterId || state.creating) return;
   state.creating = true;
+  state.opensCreated = true;
   state.createError = null;
   refresh('new');
   const { sessionId, error = null } = await requestChat(adapterId, folder);

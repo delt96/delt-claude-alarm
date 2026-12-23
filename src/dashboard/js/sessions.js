@@ -1,3 +1,4 @@
+import { composerIsEmpty } from './composer.js';
 import { $, keyed, setText } from './dom.js';
 import { formatTokens } from './format.js';
 import { t } from './i18n.js';
@@ -48,14 +49,14 @@ export function closeStep(armedAt, now) {
 
 const redraw = () => refresh('sessions', 'conversation', 'commands', 'composer', 'context', 'workflows', 'notifications');
 
-export function selectSession(id) {
+// Returns false, and changes nothing, when the Routines page keeps an unsaved edit.
+function openSession(id) {
   const before = state.selectedSession;
-  state.pendingSelect = null;
   // Chosen before the conversation is shown: what runs when it comes into view looks at the chosen session.
   state.selectedSession = id;
   if (!showConversation()) {
     state.selectedSession = before;
-    return;
+    return false;
   }
   state.scrollToEnd = true;
   state.unread[id] = 0;
@@ -63,14 +64,31 @@ export function selectSession(id) {
   redraw();
   // On a phone the focus brings up the keyboard, over the conversation that was just opened.
   if (!isPhone()) $('#msgInput').focus();
+  return true;
+}
+
+export function selectSession(id) {
+  if (!openSession(id)) return;
+  state.pendingSelect = null;
+  state.opensCreated = false;
+}
+
+function isWriting() {
+  const { activeElement } = document;
+  return !composerIsEmpty() || state.composing !== null || (activeElement.matches('input, textarea') && activeElement.value !== '');
 }
 
 function openPending() {
   const id = state.pendingSelect;
   if (!state.sessions[id]) return;
-  if (state.view === 'chat' || state.view === 'new') return selectSession(id);
-  // Whoever has gone on to Routines or Settings meanwhile stays there and finds the new chat behind it.
   state.pendingSelect = null;
+  // The rest of what is being written, and its Enter, would go to the new chat, which runs without asking for permission.
+  if (state.view === 'chat' && isWriting()) return;
+  if (state.view === 'chat' || state.view === 'new') {
+    openSession(id);
+    return;
+  }
+  // Whoever has gone on to Routines or Settings meanwhile stays there and finds the new chat behind it.
   state.selectedSession = id;
   state.scrollToEnd = true;
   redraw();
@@ -78,6 +96,7 @@ function openPending() {
 
 // The session of a created chat can arrive before or after the answer that names it.
 export function openCreated(id) {
+  if (!state.opensCreated) return;
   state.pendingSelect = id;
   openPending();
 }
