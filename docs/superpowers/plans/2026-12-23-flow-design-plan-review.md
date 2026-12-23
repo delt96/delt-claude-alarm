@@ -190,7 +190,7 @@ test('approve: the plan is what a person approves, with the review next to it', 
   - 되돌릴 단계가 있을 때만 판정한다: 지휘자가 있고 지적이 있으면 `judgeFindings`(`where`에 단계 이름과 검토 대상 파일 경로), 없으면 하나라도 `reject`면 반려
   - `decideNow`의 `extra_rework`와 `rule_findings`(작업 밖)는 `['chat', 'write', 'implement']`로 되돌릴 수 있다
   - `reworkInPlace`는 구간에 있는 검토 단계의 `reviewRounds`를 지운다
-  - 종료를 확인하지 못한 검토자 호출이 있으면, 다른 검토자가 한도에 걸려 단계가 `limit_wait`가 되어도 `recheck`가 검토자를 다시 부르지 않는다. 다시 시도와 같은 `retryBlock` 검사와 이유를 쓰고, 사람이 해제하면 이어진다. 끝난 검토자의 결과는 남는다
+  - 종료를 확인하지 못한 검토자 호출이 있으면, 다른 검토자가 한도에 걸렸어도 검토 단계는 `limit_wait`가 아니라 실패로 멈춘다. 그래서 지금의 다시 시도 차단(`retryBlock`)과 해제(실행을 끝냄)가 그대로 적용된다. 종료가 확인되면 다시 시도할 수 있고, 끝난 검토자의 결과는 남는다. 작업 리뷰의 순서(한도 먼저)는 그대로다
   - 이번 방문의 검토 산출물은 하나만 살아 있다. 결과를 저장한 뒤 지휘자를 기다리다 재시작하거나 다시 시도할 때, 같은 결과면 이미 있는 산출물을 쓰고 새로 만들지 않는다. 결과가 달라졌으면 새 버전을 만들고 앞의 것을 비활성으로 바꾼다. 되돌아와 다시 검토하면 새 버전이다
   - 검토 단계의 호출 기록은 작업 리뷰처럼 `role: 'review'`다. `flow-engine` 237행의 마지막 `'-'`만 `'review'`로 고친다
 
@@ -226,7 +226,7 @@ test('review: a rejected plan is written again with the findings, then reviewed 
   - `'review: reviewers run at the same time and all must answer'`: 두 호출이 모두 시작된 뒤에야 답을 풀어 준다. 하나만 끝났을 때 단계는 `running`이다
   - `'review: a retry calls only the reviewer that failed'`: 둘째가 실패 → 다시 시도 → 첫째 호출은 모두 1회. 한도 대기 뒤 `recheck`, 허브 재시작 뒤 다시 시도도 같다
   - `'review: a retry after the worktree changed asks every reviewer again'`: 한 명만 답한 뒤 HEAD는 그대로 두고 파일을 바꾸면 모두 다시 부른다
-  - `'review: a recheck does not call a reviewer whose last call may still run'`: 셋 중 하나는 끝나고, 하나는 한도, 하나는 종료 미확인 실패 → `recheck`가 거절되고 호출 수가 그대로다. 해제한 뒤에는 끝난 하나를 뺀 둘만 부른다
+  - `'review: a reviewer whose last call may still run stops the step as a failure, not a limit wait'`: 셋 중 하나는 끝나고, 하나는 한도, 하나는 종료 미확인 실패 → 실패로 멈추고 다시 시도가 거절되며 호출 수가 그대로다. 종료가 확인된 뒤 다시 시도하면 끝난 하나를 뺀 둘만 부른다
   - `'review: a restart while the conductor rules keeps one review document'`: 산출물 저장 뒤 지휘자를 기다리다 재시작 → 살아 있는 검토 산출물 1개, 승인의 `reviews` 1개
   - `'review: a document review reads the document and no changes'`: 브리프가 `BRIEF_HEAD.reviewDoc`로 시작하고 계획 본문이 있고 `DIFF`와 `# 커밋`이 없다. `writes`가 false. 검토 단계에서 `headOf`·`diffSince`·`commitsSince`가 불리면 던지게 해도 끝난다
   - `'review: the conductor rules the findings of every reviewer'`: 지적 id `F1`·`F2`와 두 모델 이름이 물음에 있다. 하나만 `fix`면 그 지적만 계획 단계로 간다. `ask`면 `conductor_ask`로 멈추고, 사람이 고침을 고르면 계획 단계로 되돌아간다
