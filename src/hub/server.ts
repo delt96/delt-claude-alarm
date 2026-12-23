@@ -120,7 +120,8 @@ export class HubServer {
   private heartbeatInterval?: ReturnType<typeof setInterval>;
   private channelAlive = new Map<string, boolean>(); // sessionId -> alive flag
   private socketOwners = new WeakMap<WebSocket, string>();
-  // Codex approvals carry their own choices; a response is forwarded only in the mode of the request it answers.
+  // The open requests of Claude and Codex sessions. Only those of Codex carry their own choices; a response is forwarded
+  // only in the mode of the request it answers.
   private permissions = new Map<string, PendingPermission>();
   // Requests answered over each channel connection. A second verdict or a resend can cross the answer on the way,
   // and must neither change what the dashboards show nor list the request again.

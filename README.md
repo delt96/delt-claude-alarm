@@ -334,8 +334,8 @@ Approve or deny Claude's tool calls remotely — from the dashboard or your phon
 
 When Claude wants to run a tool (Bash, Write, Edit, etc.), a permission request appears above the message box of its session with **Allow / Deny** buttons, and in the notifications.
 
-- **Enter** allows and **Esc** denies the oldest request of the session you are looking at, but only while the message box is empty and has no image, and the focus is not on another button, link or list. With text in the box, **Enter** sends it. The buttons show **(Enter)** and **(Esc)** while the keys work.
-- A request you answered in Claude's terminal goes away by itself. If it stays (for example because the session runs an older claude-alarm), **Already answered** clears it and sends nothing to the session.
+- **Enter** allows and **Esc** denies the oldest request of the session you are looking at, but only while the message box is empty and has no image, the focus is not on another button, link or list, and the buttons of that request are in view. With text in the box, **Enter** sends it. The buttons show **(Enter)** and **(Esc)** while the keys work.
+- A request you answered in Claude's terminal goes away by itself. With several requests open at once, one that you answered there stays until you have answered all of them, or until you click **Already answered** on it. If a single request stays (for example because the session runs an older claude-alarm), **Already answered** clears it and sends nothing to the session.
 - Works with Claude Code **v2.1.81+**
 - No extra setup needed — automatically enabled
 - Local terminal prompt stays open; whichever answer arrives first (local or dashboard) is applied
