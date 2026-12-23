@@ -7,8 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AgentResult } from '../src/flow/agents.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
+import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, REVIEW_DIFF_LIMIT, workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
+import type { FlowRun } from '../src/flow/types.js';
 import { FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup } from './helpers/flow-engine-fixture.js';
 
 const FAIL = (error: string): Partial<AgentResult> => ({ status: 'failed', text: null, error });
@@ -862,6 +864,220 @@ const THREE_REVIEWERS = linearDef('three-reviewers', [
   { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'gemini' }], [{ ai: 'claude' }]] } },
 ]);
 
+const CODEX_ROLE = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
+const CLAUDE_ROLE = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
+const GEMINI_ROLE = { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' } as const;
+const busyUntil = (resetsAt: number) => ({ fiveHour: { usedPercent: 90, resetsAt }, updatedAt: 0 });
+
+// The next limit wait of the step after the given visit.
+async function nextWait(fx: ReturnType<typeof setup>, id: string, nodeId: string, after = 0) {
+  const run = await fx.until(id, (r) => r.steps[nodeId].pause?.kind === 'limit_wait' && r.steps[nodeId].pause.visit > after);
+  const pause = run.steps[nodeId].pause!;
+  assert.ok(pause.kind === 'limit_wait');
+  return pause;
+}
+
+test('a waiting reviewer is handed to another model for the rest of the step', async (t) => {
+  const fx = setup(t, { defs: [PLAN_REVIEW] });
+  fx.limitValues.codex = BUSY;
+  let reviews = 0;
+  fx.agent.script = (_req, role) => (role === 'review' && ++reviews === 1 ? REJECT('빠진 작업') : undefined);
+  const { id } = await fx.start({ defId: 'plan-review' });
+  await fx.pauseOf(id, 'limit_wait');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'limit_wait');
+  assert.deepEqual(pause.blocked, [{ roles: [{ ai: 'codex', model: 'codex-m', effort: 'high' }], writes: false }]);
+  await fx.engine.chooseLimit(id, 'check', { visit: pause.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+
+  // The implementation has the same list, and the choice made for the review does not reach it.
+  const next = await fx.until(id, (r) => r.steps.implement.pause?.kind === 'limit_wait');
+  const calls = next.steps.check.attempts.map((a) => [a.ai, a.insteadOf?.model]);
+  assert.deepEqual(calls.slice(0, 2), [['claude', undefined], ['gemini', 'codex-m']]);
+  assert.deepEqual(calls.slice(2).toSorted(), [['claude', undefined], ['gemini', 'codex-m']]);
+  assert.deepEqual(next.definition.nodes.find((n) => n.id === 'check')!.roles, [{ ai: 'codex', model: 'codex-m', effort: 'high' }]);
+  assert.deepEqual(next.decisions.filter((d) => d.action === 'use_model').map((d) => d.detail), ['codex-m high → gemini-4-neon-low']);
+  assert.deepEqual(new RunStore(fx.runsDir).get(id), fx.get(id));
+});
+
+test('two blocked reviewers show in one wait and only the picked one goes on', async (t) => {
+  const fx = setup(t, { defs: [PLAN_REVIEW] });
+  fx.agent.script = (_req, role) => {
+    if (role === 'plan') Object.assign(fx.limitValues, { codex: busyUntil(9_000_000), claude: busyUntil(5_000_000) });
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: 'plan-review' });
+  const first = await nextWait(fx, id, 'check');
+  assert.equal(first.ai, 'codex');
+  assert.equal(first.reason, 'codex-m high: Codex 5시간 90% 사용 / claude-m low: Claude 5시간 90% 사용');
+  assert.equal(first.threshold, '5시간 사용 80% 이상이면 차단');
+  assert.equal(first.resetsAt, 5_000_000);
+  assert.deepEqual(first.blocked, [{ roles: [CODEX_ROLE], writes: false }, { roles: [CLAUDE_ROLE], writes: false }]);
+
+  await fx.engine.chooseLimit(id, 'check', { visit: first.visit, action: 'use', picks: [{ list: 1, role: GEMINI_ROLE }] });
+  const second = await nextWait(fx, id, 'check', first.visit);
+  assert.deepEqual(second.blocked, [{ roles: [CODEX_ROLE], writes: false }]);
+  assert.equal(second.resetsAt, 9_000_000);
+  assert.deepEqual(fx.get(id).steps.check.attempts.map((a) => [a.ai, a.reviewer, a.insteadOf?.model]), [['gemini', 1, 'claude-m']]);
+});
+
+test('reviewers with the same list are both handed over', async (t) => {
+  const fx = setup(t, { defs: [linearDef('twins', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'codex' }]] } },
+  ])] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: 'twins' });
+  const pause = await nextWait(fx, id, 'check');
+  assert.deepEqual(pause.blocked, [{ roles: [CODEX_ROLE], writes: false }]);
+  await fx.engine.chooseLimit(id, 'check', { visit: pause.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.check.attempts.map((a) => [a.ai, a.insteadOf?.model]), [['gemini', 'codex-m'], ['gemini', 'codex-m']]);
+});
+
+const DRAFT = linearDef('draft-only', [{ id: 'draft', kind: 'write', roles: [CODEX_ROLE, CLAUDE_ROLE] }, { id: 'report', kind: 'report' }]);
+
+test('ignoring calls the head of the list past the percentage', async (t) => {
+  const fx = setup(t, { defs: [DRAFT] });
+  Object.assign(fx.limitValues, { codex: BUSY, claude: BUSY });
+  const { id } = await fx.start({ defId: 'draft-only' });
+  const pause = await nextWait(fx, id, 'draft');
+  assert.deepEqual(pause.blocked, [{ roles: [CODEX_ROLE, CLAUDE_ROLE], writes: false }]);
+  await fx.engine.chooseLimit(id, 'draft', { visit: pause.visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [attempt, ...rest] = run.steps.draft.attempts;
+  assert.deepEqual(rest, []);
+  assert.deepEqual([attempt.ai, attempt.roleIndex, attempt.ignoredLimit, attempt.insteadOf, attempt.fellBack], ['codex', 0, true, undefined, undefined]);
+  assert.equal(attempt.limitBefore?.limits?.fiveHour?.usedPercent, 90);
+  assert.deepEqual(run.decisions.map((d) => [d.nodeId, d.visit, d.action, d.detail, d.active]), [['draft', pause.visit, 'ignore_limit', 'codex-m high', true]]);
+});
+
+test('ignoring after a pick calls the picked model, and a new pick ends the ignoring', async (t) => {
+  const fx = setup(t, { defs: [linearDef('two-visits', [
+    { id: 'plan', kind: 'write', roles: [CODEX_ROLE] },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']])] });
+  Object.assign(fx.limitValues, { codex: BUSY, gemini: BUSY });
+  const { id } = await fx.start({ defId: 'two-visits' });
+  const overrides = () => fx.get(id).steps.plan.overrides?.map((o) => [o.use?.model, o.ignoreLimit]);
+  const first = await nextWait(fx, id, 'plan');
+  await fx.engine.chooseLimit(id, 'plan', { visit: first.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const second = await nextWait(fx, id, 'plan', first.visit);
+  assert.equal(second.ai, 'gemini');
+  assert.deepEqual(second.blocked, [{ roles: [CODEX_ROLE], writes: false }]);
+  assert.deepEqual(overrides(), [['gemini-4-neon-low', undefined]]);
+  await fx.engine.chooseLimit(id, 'plan', { visit: second.visit, action: 'ignore' });
+  const drafted = await fx.pauseOf(id, 'approve');
+  assert.deepEqual(overrides(), [['gemini-4-neon-low', true]]);
+  assert.deepEqual(drafted.steps.plan.attempts.map((a) => [a.ai, a.insteadOf?.model, a.ignoredLimit]), [['gemini', 'codex-m', true]]);
+  assert.deepEqual(drafted.decisions.map((d) => d.detail), ['codex-m high → gemini-4-neon-low', 'gemini-4-neon-low']);
+
+  // A redo of the step keeps the choice, so only a wait saved by hand lets the person pick again here.
+  fx.store.update(id, (r) => {
+    r.pauseSeq += 1;
+    r.current = 'plan';
+    delete r.steps.approve.pause;
+    r.steps.approve.status = 'pending';
+    r.steps.plan.status = 'limit_wait';
+    r.steps.plan.pause = { visit: r.pauseSeq, kind: 'limit_wait', ai: 'gemini', reason: 'r', threshold: 't', resetsAt: null, blocked: second.blocked };
+  });
+  await fx.engine.chooseLimit(id, 'plan', { visit: fx.pause(id).visit, action: 'use', picks: [{ list: 0, role: CLAUDE_ROLE }] });
+  const again = await fx.until(id, (r) => r.steps.plan.attempts.length === 2 && r.steps.approve.pause?.kind === 'approve');
+  assert.deepEqual(overrides(), [['claude-m', undefined]]);
+  const last = again.steps.plan.attempts[1];
+  assert.deepEqual([last.ai, last.insteadOf?.model, last.ignoredLimit], ['claude', 'codex-m', undefined]);
+});
+
+test('a redo of the step keeps the picked model', async (t) => {
+  const fx = setup(t, { defs: [linearDef('redo', [
+    { id: 'plan', kind: 'write', roles: [CODEX_ROLE] },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']])] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: 'redo' });
+  const wait = await nextWait(fx, id, 'plan');
+  await fx.engine.chooseLimit(id, 'plan', { visit: wait.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  await fx.pauseOf(id, 'approve');
+  await fx.engine.decide(id, { nodeId: 'approve', visit: fx.pause(id).visit, action: 'reject', comment: '다시' });
+  const run = await fx.until(id, (r) => r.steps.plan.attempts.length === 2 && r.steps.approve.pause?.kind === 'approve');
+  assert.deepEqual(run.steps.plan.attempts.map((a) => a.ai), ['gemini', 'gemini']);
+  assert.equal(fx.agent.calls[1].threadRef?.id, 'thread-0');
+});
+
+test('a conductor over its limit is not handed over', async (t) => {
+  const def = {
+    ...linearDef('same-list', [
+      { id: 'plan', kind: 'write', ai: 'claude' },
+      { id: 'check', kind: 'review', roles: [CODEX_ROLE], review: { reworkTo: 'plan' } },
+    ], [['check', 'plan']]),
+    conductor: { roles: [CODEX_ROLE] },
+  };
+  for (const action of ['use', 'ignore'] as const) {
+    const fx = setup(t, { defs: [def] });
+    fx.limitValues.codex = BUSY;
+    fx.agent.script = (_req, role) => (role === 'review' ? REJECT() : undefined);
+    const { id } = await fx.start({ defId: 'same-list' });
+    const { visit } = await nextWait(fx, id, 'check');
+    await fx.engine.chooseLimit(id, 'check', action === 'use' ? { visit, action, picks: [{ list: 0, role: GEMINI_ROLE }] } : { visit, action });
+    await fx.pauseOf(id, 'conductor_ask');
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'conductor_ask' && /지휘자 판정 실패: codex-m high: Codex 5시간 90% 사용/.test(pause.summary), JSON.stringify(pause));
+    assert.deepEqual(fx.agent.roles(), ['write', 'review']);
+    assert.equal(fx.agent.calls[1].ai, action === 'use' ? 'gemini' : 'codex');
+  }
+});
+
+test('a permission stop is shown before the limit wait of another reviewer', async (t) => {
+  const fx = setup(t, {
+    defs: [THREE_REVIEWERS],
+    limitsFor: (ai) => {
+      // Turned off while its own limit is read, so the review step itself was still allowed to start.
+      if (ai === 'gemini') fx.setPolicy({ disabledAis: ['gemini'] });
+      return ai === 'codex' ? BUSY : null;
+    },
+  });
+  const { id } = await fx.start({ defId: 'three-reviewers' });
+  const run = await fx.until(id, (r) => r.steps.check.pause !== undefined);
+  const pause = run.steps.check.pause!;
+  assert.ok(pause.kind === 'failure' && pause.permission === true && /gemini/.test(pause.error), JSON.stringify(pause));
+});
+
+test('a reviewer that failed past the limit is not hidden by one that waits', async (t) => {
+  const fx = setup(t, { defs: [THREE_REVIEWERS] });
+  fx.limitValues.codex = BUSY;
+  // Gemini fails beside the first wait, so it is called again and by then is over its own limit.
+  fx.agent.script = (req, role) => (role === 'review' && req.ai !== 'claude' ? FAIL('boom') : undefined);
+  const { id } = await fx.start({ defId: 'three-reviewers' });
+  const { visit } = await nextWait(fx, id, 'check');
+  fx.limitValues.gemini = BUSY;
+  await fx.engine.chooseLimit(id, 'check', { visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.steps.check.pause !== undefined && r.steps.check.pause.visit > visit);
+  assert.deepEqual(run.steps.check.pause, {
+    visit: run.steps.check.pause!.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom',
+  });
+  assert.deepEqual(reviewsBy(fx), ['claude', 'codex', 'gemini']);
+});
+
+test('the report says who worked instead of whom', async (t) => {
+  const fx = setup(t, { defs: [linearDef('told', [
+    { id: 'draft', kind: 'write', roles: [CODEX_ROLE] },
+    { id: 'final', kind: 'write', roles: [CLAUDE_ROLE] },
+    { id: 'report', kind: 'report' },
+  ])] });
+  Object.assign(fx.limitValues, { codex: BUSY, gemini: BUSY });
+  const { id } = await fx.start({ defId: 'told' });
+  const first = await nextWait(fx, id, 'draft');
+  await fx.engine.chooseLimit(id, 'draft', { visit: first.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const second = await nextWait(fx, id, 'draft', first.visit);
+  await fx.engine.chooseLimit(id, 'draft', { visit: second.visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const text = fx.readDoc(run.artifacts.find((a) => a.kind === 'report')!.file);
+  const section = (nodeId: string) => text.slice(text.indexOf(`(${nodeId}): done`)).split('\n### ')[0].split('\n## ')[0];
+  assert.ok(section('draft').endsWith([
+    ' |', '', '- 호출 1: 한도 때문에 codex-m high 대신 gemini-4-neon-low(사용자)', '- 호출 1: 한도 기준을 무시하고 부름(사용자)', '',
+  ].join('\n')), section('draft'));
+  assert.doesNotMatch(section('final'), /- 호출/);
+});
+
 // One reviewer answers, one is over its limit and the first call of the last one ends without its end being confirmed.
 async function mixedRound(t: Parameters<typeof setup>[0], first: Partial<AgentResult>, onFail?: { mode: 'skip' } | { mode: 'retry'; times: number }) {
   const def = structuredClone(THREE_REVIEWERS);
@@ -1446,4 +1662,294 @@ test('chat: a reopened talk that moves to another model gets the document it is 
   const same = await reopened(false);
   assert.equal(same.ai, 'claude');
   assert.equal(same.brief.includes(PREVIOUS), false, same.brief);
+});
+
+const SKIPPABLE = linearDef('skippable', [
+  { id: 'plan', kind: 'write', ai: 'claude' },
+  { id: 'check', kind: 'review', ai: 'codex' },
+  { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  { id: 'report', kind: 'report' },
+], [['approve', 'plan']]);
+const skippableWith = (check: Partial<(typeof SKIPPABLE)['nodes'][number]>) => {
+  const def = structuredClone(SKIPPABLE);
+  Object.assign(def.nodes[1], check);
+  return def;
+};
+const skipsOf = (run: FlowRun) => run.decisions.filter((d) => d.action === 'skip').map(({ at, ...d }) => d);
+
+test('skipping a review that waits on a limit keeps the answers and tells the approval', async (t) => {
+  const def = linearDef('skip-review', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'claude' }]] } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']]);
+  const fx = setup(t, { defs: [def] });
+  fx.limitValues.codex = BUSY;
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT('빠진 작업') : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  const waiting = await fx.pauseOf(id, 'limit_wait');
+  const { visit } = waiting.steps.check.pause!;
+  await fx.engine.resolve(id, 'check', 'skip', { visit });
+  const run = await fx.pauseOf(id, 'approve');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'approve');
+  assert.equal(pause.artifactId, 'plan-v1');
+  assert.deepEqual(pause.reviews, ['check-v1']);
+  assert.deepEqual(pause.skipped, [{ nodeId: 'check', detail: '한도로 건너뜀(codex-m high: Codex 5시간 90% 사용)' }]);
+  assert.deepEqual(skipsOf(run), [{ nodeId: 'check', visit, action: 'skip', detail: '한도로 건너뜀(codex-m high: Codex 5시간 90% 사용)', active: true }]);
+  const doc = run.artifacts.find((a) => a.id === 'check-v1')!;
+  assert.deepEqual(doc.review, { verdict: 'skipped', findings: 1, by: ['claude-m low'] });
+  assert.match(fx.readDoc(doc.file), /판정: 건너뜀\(일부 검토\)[\s\S]*빠진 작업/);
+  assert.equal(fx.readDoc(doc.file), [
+    '# 리뷰: check', '', '판정: 건너뜀(일부 검토)', '이유: 한도로 건너뜀(codex-m high: Codex 5시간 90% 사용)', '- claude-m low: 반려', '', '## 지적', '',
+    '- F1 [important] 빠진 작업 — claude-m low: 이 부분을 고쳐라',
+  ].join('\n'));
+  assert.deepEqual([run.steps.check.status, run.steps.check.pause], ['skipped', undefined]);
+  assert.deepEqual(new RunStore(fx.runsDir).get(id), fx.get(id));
+});
+
+test('the step after a skipped review reads the answers it has', async (t) => {
+  const def = linearDef('review-then-write', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'claude' }]] } },
+    { id: 'revise', kind: 'write', ai: 'gemini' },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.limitValues.codex = BUSY;
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT('빠진 작업') : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'limit_wait');
+  await fx.engine.resolve(id, 'check', 'skip');
+  await fx.until(id, (r) => r.status === 'done');
+  const { ai, brief } = fx.agent.calls.at(-1)!;
+  assert.equal(ai, 'gemini');
+  assert.match(brief, /# 검토 결과: check v1\n[\s\S]*판정: 건너뜀\(일부 검토\)[\s\S]*- F1 \[important\] 빠진 작업 — claude-m low: 이 부분을 고쳐라/);
+});
+
+test('a skipped review without an answer leaves only the reason', async (t) => {
+  const fx = setup(t, { defs: [SKIPPABLE] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: SKIPPABLE.id });
+  await fx.pauseOf(id, 'limit_wait');
+  await fx.engine.resolve(id, 'check', 'skip');
+  const run = await fx.pauseOf(id, 'approve');
+  const pause = fx.pause(id);
+  assert.deepEqual(pause, {
+    visit: pause.visit, kind: 'approve', artifactId: 'plan-v1', artifactVersion: 1,
+    skipped: [{ nodeId: 'check', detail: '한도로 건너뜀(codex-m high: Codex 5시간 90% 사용)' }],
+  });
+  assert.deepEqual(run.artifacts.map((a) => a.id), ['plan-v1']);
+});
+
+test('every way of skipping a review is recorded', async (t) => {
+  const broken = '실패해 건너뜀(AI 호출 실패: 끊김)';
+  for (const [way, detail, by] of [
+    ['failure', broken, undefined],
+    ['recovery', '중단된 뒤 건너뜀(허브 재시작으로 중단)', undefined],
+    ['onFail', '실패해 자동으로 건너뜀(AI 호출 실패: 끊김)', 'auto'],
+  ] as const) {
+    let fx = setup(t, { defs: [way === 'onFail' ? skippableWith({ onFail: { mode: 'skip' } }) : SKIPPABLE] });
+    fx.agent.script = (req, role) => (role !== 'review' ? undefined
+      : way === 'recovery' ? FakeAgent.untilAborted(req, { terminationConfirmed: true }) : FAIL('끊김\n둘째 줄'));
+    const { id } = await fx.start({ defId: SKIPPABLE.id });
+    let visit = 0;
+    if (way === 'recovery') {
+      await fx.waitFor(() => fx.agent.roles().includes('review'));
+      await fx.engine.stop();
+      fx = fx.restart();
+      await fx.engine.recover();
+    }
+    if (way !== 'onFail') {
+      ({ visit } = (await fx.pauseOf(id, way)).steps.check.pause!);
+      await fx.engine.resolve(id, 'check', 'skip', { visit });
+    }
+    const run = await fx.pauseOf(id, 'approve');
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'approve');
+    assert.deepEqual(pause.skipped, [{ nodeId: 'check', detail }], way);
+    assert.deepEqual(skipsOf(run), [{ nodeId: 'check', visit, action: 'skip', detail, ...(by && { by }), active: true }], way);
+
+    await fx.approve(id);
+    const done = await fx.until(id, (r) => r.status === 'done');
+    const report = fx.readDoc(done.artifacts.find((a) => a.kind === 'report')!.file);
+    assert.ok(report.includes(`### check (check): skipped\n\n- ${detail}\n\n| 번호 |`), report);
+    assert.equal(report.split(detail).length, 2, way);
+  }
+});
+
+test('a review skipped after every answer does not read as passed', async (t) => {
+  const def = conducted(linearDef('ruled', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan', more: [[{ ai: 'claude' }]] } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['check', 'plan'], ['approve', 'plan']]), 'ruled');
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (req, role) => (role === 'conductor' ? FakeAgent.untilAborted(req)
+    : role === 'review' ? { structured: { verdict: 'pass', findings: req.ai === 'codex' ? [finding('사소한 것', 'd')] : [] } } : undefined);
+  const { id } = await fx.start({ defId: 'ruled' });
+  await fx.waitFor(() => fx.agent.roles().includes('conductor'));
+  assert.equal(fx.get(id).artifacts.find((a) => a.id === 'check-v1')!.review?.verdict, 'pass');
+  await fx.engine.stop();
+  const again = fx.restart();
+  await again.engine.recover();
+  await again.engine.resolve(id, 'check', 'skip');
+  const run = await again.pauseOf(id, 'approve');
+  const pause = again.pause(id);
+  assert.ok(pause.kind === 'approve');
+  assert.deepEqual(pause.reviews, ['check-v2']);
+  assert.deepEqual(pause.skipped?.map((s) => s.nodeId), ['check']);
+  const [first, second] = run.artifacts.filter((a) => a.nodeId === 'check');
+  assert.deepEqual([first.active, second.active], [false, true]);
+  assert.deepEqual(second.review, { verdict: 'skipped', findings: 1, by: ['codex-m high', 'claude-m low'] });
+  const text = again.readDoc(second.file);
+  assert.match(text, /^판정: 건너뜀\(일부 검토\)\n이유: 중단된 뒤 건너뜀\(.*\)\n- codex-m high: 통과\n- claude-m low: 통과\n\n## 지적\n\n- F1 /m);
+});
+
+test('a skip that cannot save the answers does not skip', async (t) => {
+  let broken = true;
+  const docsWriter = (dir: string, name: string, text: string) => {
+    if (broken && name.includes('-check-')) throw new Error('disk full');
+    return writeContainedDoc(dir, name, text);
+  };
+  const reason = '검토 의견을 남기지 못해 건너뛰지 않음: 문서를 쓰지 못함(문서 폴더 docs): disk full';
+  const review = { more: [[{ ai: 'claude' as const }]] };
+
+  const limited = setup(t, { defs: [skippableWith({ review })], docsWriter });
+  limited.limitValues.codex = BUSY;
+  const a = await limited.start({ defId: SKIPPABLE.id });
+  const waiting = await limited.pauseOf(a.id, 'limit_wait');
+  const refused = await rejectsWith(limited.engine.resolve(a.id, 'check', 'skip'), 'conflict');
+  assert.equal(refused.message, reason);
+  await settle();
+  assert.deepEqual(limited.get(a.id), waiting);
+  broken = false;
+  await limited.engine.resolve(a.id, 'check', 'skip');
+  assert.deepEqual((await limited.pauseOf(a.id, 'approve')).artifacts.map((x) => x.id), ['plan-v1', 'check-v1']);
+
+  broken = true;
+  const failing = setup(t, { defs: [skippableWith({ review, onFail: { mode: 'skip' } })], docsWriter });
+  failing.agent.script = (req, role) => (role === 'review' && req.ai === 'codex' ? FAIL('끊김') : undefined);
+  const b = await failing.start({ defId: SKIPPABLE.id });
+  const stopped = await failing.pauseOf(b.id, 'failure');
+  const pause = failing.pause(b.id);
+  assert.deepEqual(pause, { visit: pause.visit, kind: 'failure', error: `AI 호출 실패: 끊김\n${reason}` });
+  assert.equal(stopped.steps.check.status, 'failed');
+  assert.deepEqual([skipsOf(stopped), stopped.artifacts.map((x) => x.id)], [[], ['plan-v1']]);
+  broken = false;
+  await failing.engine.resolve(b.id, 'check', 'skip', { visit: pause.visit });
+  assert.deepEqual(skipsOf(await failing.pauseOf(b.id, 'approve')).map((d) => [d.detail, d.by]), [['실패해 건너뜀(AI 호출 실패: 끊김)', undefined]]);
+
+  const moved = setup(t, { defs: [skippableWith({ review, onFail: { mode: 'skip' } })] });
+  const elsewhere = path.join(moved.root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  let id = '';
+  moved.agent.script = async (req, role) => {
+    if (role !== 'review' || req.ai !== 'codex') return undefined;
+    await moved.waitFor(() => moved.get(id).steps.check.reviewRounds?.[''].results[1] != null);
+    moved.setPolicy({ docDirs: [{ id: 'docs', path: elsewhere }] });
+    return FAIL('끊김');
+  };
+  ({ id } = await moved.start({ defId: SKIPPABLE.id }));
+  await moved.pauseOf(id, 'failure');
+  const kept = moved.pause(id);
+  assert.ok(kept.kind === 'failure');
+  assert.equal(kept.error, 'AI 호출 실패: 끊김\n검토 의견을 남기지 못해 건너뛰지 않음: 문서 폴더 경로가 바뀌었거나 없음: docs');
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+});
+
+test('a skip whose run cannot be saved can be asked for again', async (t) => {
+  const fx = setup(t, { defs: [skippableWith({ review: { more: [[{ ai: 'claude' }]] } })] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: SKIPPABLE.id });
+  const waiting = await fx.pauseOf(id, 'limit_wait');
+  const files = fs.readdirSync(fx.docs);
+  const broken = t.mock.method(fx.store, 'update', () => { throw new Error('disk full'); });
+  await assert.rejects(fx.engine.resolve(id, 'check', 'skip'), { message: 'disk full' });
+  broken.mock.restore();
+  assert.deepEqual(fx.get(id), waiting);
+  assert.deepEqual(fs.readdirSync(fx.docs), files);
+
+  // A file someone else put there is not the engine's to remove.
+  const taken = path.join(fx.docs, `${id}-check-v1.md`);
+  fs.writeFileSync(taken, '남의 문서');
+  await rejectsWith(fx.engine.resolve(id, 'check', 'skip'), 'conflict', /EEXIST/);
+  assert.equal(fx.readDoc(taken), '남의 문서');
+  fs.rmSync(taken);
+
+  await fx.engine.resolve(id, 'check', 'skip');
+  assert.deepEqual((await fx.pauseOf(id, 'approve')).artifacts.map((a) => a.id), ['plan-v1', 'check-v1']);
+});
+
+test('only a review can be skipped while it waits on a limit', async (t) => {
+  for (const kind of ['write', 'implement'] as const) {
+    const fx = setup(t, { defs: [linearDef('no-skip', [
+      { id: 'plan', kind: 'write', ai: 'claude' }, { id: 'work', kind, ai: 'codex' }, { id: 'report', kind: 'report' },
+    ])] });
+    fx.limitValues.codex = BUSY;
+    const { id } = await fx.start({ defId: 'no-skip' });
+    const { visit } = await nextWait(fx, id, 'work');
+    await rejectsWith(fx.engine.resolve(id, 'work', 'skip', { visit }), 'bad_request', /^한도 대기는 건너뛸 수 없음$/);
+    assert.equal(fx.pause(id).visit, visit);
+  }
+
+  const fx = setup(t, { defs: [SKIPPABLE] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: SKIPPABLE.id });
+  const { visit } = await nextWait(fx, id, 'check');
+  await rejectsWith(fx.engine.resolve(id, 'check', 'retry', { visit }), 'bad_request', /^실패·복구 정지에서만 할 수 있음$/);
+  fx.store.update(id, (r) => { r.steps.check.retryBlockedReason = 'AI 호출 1의 종료를 확인하지 못함'; });
+  await rejectsWith(fx.engine.resolve(id, 'check', 'skip', { visit }), 'conflict', /종료를 확인하지 못함/);
+  fx.store.update(id, (r) => {
+    delete r.steps.check.retryBlockedReason;
+    r.artifacts[0].active = false;
+  });
+  await rejectsWith(fx.engine.resolve(id, 'check', 'skip', { visit }), 'bad_request', /^건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐$/);
+  assert.equal(fx.pause(id).visit, visit);
+});
+
+test('a rejected approval reviews again and drops the skip', async (t) => {
+  const fx = setup(t, { defs: [skippableWith({ review: { more: [[{ ai: 'claude' }]] } })] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: SKIPPABLE.id });
+  await fx.pauseOf(id, 'limit_wait');
+  await fx.engine.resolve(id, 'check', 'skip');
+  await fx.pauseOf(id, 'approve');
+  fx.limitValues.codex = null;
+  const { visit } = fx.pause(id);
+  await fx.engine.decide(id, { nodeId: 'approve', visit, action: 'reject', comment: '다시' });
+  const run = await fx.until(id, (r) => (r.steps.approve.pause?.visit ?? 0) > visit);
+  const pause = fx.pause(id);
+  assert.deepEqual(pause, { visit: pause.visit, kind: 'approve', artifactId: 'plan-v2', artifactVersion: 2, reviews: ['check-v2'] });
+  assert.equal(run.steps.check.status, 'done');
+  assert.deepEqual(skipsOf(run).map((d) => d.active), [false]);
+  assert.deepEqual(run.artifacts.filter((a) => a.nodeId === 'check').map((a) => [a.id, a.active, a.review?.verdict]), [
+    ['check-v1', false, 'skipped'], ['check-v2', true, 'pass'],
+  ]);
+});
+
+test('an approval tells only of the reviews skipped after the work it shows', async (t) => {
+  // The review passed over by a later start has no record, and the first review was skipped for work that was replaced since.
+  const def = linearDef('two-reviews', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'first', kind: 'review', ai: 'codex', onFail: { mode: 'skip' } },
+    { id: 'build', kind: 'implement', ai: 'claude', onFail: { mode: 'skip' } },
+    { id: 'second', kind: 'review', ai: 'codex', onFail: { mode: 'skip' }, review: { target: 'artifact' } },
+    { id: 'third', kind: 'review', ai: 'codex', onFail: { mode: 'skip' }, review: { target: 'artifact' } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']]);
+  const skippedAt = async (over: Parameters<ReturnType<typeof setup>['start']>[0], failing: string[]) => {
+    const fx = setup(t, { defs: [def] });
+    fx.agent.script = (_req, role) => (failing.includes(role) ? FAIL('끊김') : undefined);
+    const { id } = await fx.start({ defId: def.id, ...over });
+    const run = await fx.pauseOf(id, 'approve');
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'approve');
+    return { shown: pause.artifactId, skipped: pause.skipped?.map((s) => s.nodeId), passed: run.steps.first.status };
+  };
+  assert.deepEqual(await skippedAt({}, ['review']), { shown: 'build-v1', skipped: ['second', 'third'], passed: 'skipped' });
+  assert.deepEqual(await skippedAt({}, ['review', 'implement']), { shown: 'plan-v1', skipped: ['first', 'second', 'third'], passed: 'skipped' });
+  assert.deepEqual(await skippedAt({ startKind: 'implement', priorArtifact: '세션에서 끝낸 설계' }, ['review', 'implement']), {
+    shown: 'prior-v1', skipped: ['second', 'third'], passed: 'skipped',
+  });
 });

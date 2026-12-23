@@ -242,6 +242,24 @@
   }
   .feature-button:hover:not(:disabled), .feature-button:focus-visible { border-color: var(--accent); }
   .feature-repos .feature-error { margin: 8px 0 0; }
+  .feature-pause { flex-wrap: wrap; }
+  .feature-pause .feature-text { flex: 1 1 220px; }
+  .feature-percents { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; font-size: 13px; }
+  .feature-percents label { white-space: nowrap; }
+  .feature-percents input {
+    width: 62px;
+    margin-left: 4px;
+    padding: 6px 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    font-family: monospace;
+    font-size: 13px;
+    outline: none;
+  }
+  .feature-percents input:focus { border-color: var(--accent); }
+  .feature-percents input:disabled { opacity: 0.5; cursor: not-allowed; }
   .repo-picker { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
   .repo-picker[hidden] { display: none; }
   /* The page hides every scrollbar; without one here a long list looks complete. */
@@ -1241,6 +1259,18 @@
             <div class="feature-error" id="feature-gpt-error" role="alert"></div>
             <div class="feature-error" id="feature-gemini-error" role="alert"></div>
           </div>
+          <div class="feature-item">
+            <div class="feature-row feature-pause">
+              <div class="feature-text"><b>Pause before the limit</b><span class="feature-note">Flow stops calling a model when its 5-hour usage reaches this</span></div>
+              <div class="feature-percents">
+                <label>Claude <input type="number" id="pauseAtClaude" min="1" max="100" step="1" disabled> %</label>
+                <label>GPT <input type="number" id="pauseAtCodex" min="1" max="100" step="1" disabled> %</label>
+                <label>Gemini <input type="number" id="pauseAtGemini" min="1" max="100" step="1" disabled> %</label>
+                <button type="button" class="feature-button" id="pauseAtSave" disabled>Save</button>
+              </div>
+            </div>
+            <div class="feature-error" id="feature-pauseAt-error" role="alert"></div>
+          </div>
           <div class="feature-item feature-repos">
             <b>Repositories</b>
             <div id="repoList"></div>
@@ -2009,6 +2039,7 @@
       !gemini.installed && 'Gemini is not installed');
     view.gpt = row('gpt', gpt.on, !gpt.installed && !gpt.on);
     view.gemini = row('gemini', gemini.on, !gemini.installed && !gemini.on);
+    view.pauseAt = row('pauseAt', true, false);
     view.repos = row('repos', true, false, !flow.repos.length && 'No repositories yet. Add one to start a flow.');
     view.fullAccess = row('fullAccess', flow.fullAccess, false,
       'Agents run commands without asking and can change files outside the worktree');
@@ -3680,6 +3711,9 @@
   let featureLoadError = '';
   let featureRead = 0;
   let loginRead = 0;
+  const PAUSE_INPUTS = { claude: '#pauseAtClaude', codex: '#pauseAtCodex', gemini: '#pauseAtGemini' };
+  // Only the percentages typed over the saved ones, so that a push does not undo them.
+  let pauseEdits = {};
   let repoMarkup = '';
   // The repositories the hub found inside a typed folder, while they are offered.
   let repoPicker = null;
@@ -3761,12 +3795,30 @@
     for (const row of ['codex', 'agy', 'flow', 'models', 'repos', 'fullAccess']) {
       if (view[row]) setText($(`#feature-${row}-note`), view[row].note);
     }
-    for (const row of [...Object.keys(FEATURE_SWITCHES), 'repos']) {
+    for (const row of [...Object.keys(FEATURE_SWITCHES), 'pauseAt', 'repos']) {
       setText($(`#feature-${row}-error`), featureErrors.get(row) || '');
     }
     if (view.repos) renderRepos(featureData.flow.repos, view.repos.disabled);
     else repoPicker = null;
+    if (view.pauseAt) renderPauseAt(featureData.flow.pauseAt, view.pauseAt.disabled);
+    else pauseEdits = {};
     renderRepoPicker(!view.repos || view.repos.disabled);
+  }
+
+  function renderPauseAt(saved, disabled) {
+    let changed = false;
+    let valid = true;
+    for (const [ai, selector] of Object.entries(PAUSE_INPUTS)) {
+      const input = $(selector);
+      const value = pauseEdits[ai] ?? String(saved[ai]);
+      // Writing into a number input while it is being typed in moves the caret or drops what is not a number yet.
+      if (input.value !== value) input.value = value;
+      input.disabled = disabled;
+      const percent = Number(value);
+      if (percent !== saved[ai]) changed = true;
+      if (!(Number.isInteger(percent) && percent >= 1 && percent <= 100)) valid = false;
+    }
+    $('#pauseAtSave').disabled = disabled || !changed || !valid;
   }
 
   function renderRepos(repos, disabled) {
@@ -3868,6 +3920,22 @@
       if (!allow || allow(pressed)) changeFeature(row, pressed, path, body(pressed));
     });
   }
+  for (const [ai, selector] of Object.entries(PAUSE_INPUTS)) {
+    $(selector).addEventListener('input', () => {
+      const { value } = $(selector);
+      if (value === String(featureData.flow.pauseAt[ai])) delete pauseEdits[ai];
+      else pauseEdits[ai] = value;
+      renderFeatures();
+    });
+  }
+  $('#pauseAtSave').addEventListener('click', async () => {
+    const at = Object.fromEntries(Object.entries(PAUSE_INPUTS).map(([ai, selector]) => [ai, Number($(selector).value)]));
+    if (!await changeFeature('pauseAt', true, 'flow/pause-at', at)) return;
+    pauseEdits = {};
+    // The read that shows the saved values is still out.
+    if (featureData.flow.enabled) featureData.flow.pauseAt = at;
+    renderFeatures();
+  });
   $('#repoAdd').addEventListener('click', async () => {
     const box = $('#repoPath');
     const path = box.value;

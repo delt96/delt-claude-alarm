@@ -45,9 +45,12 @@ test('a paused task keeps its files but frees its slot', () => {
   assert.deepEqual(pickStartable(tasks, states, 2, none), ['T3', 'T4']);
 });
 
-test('limited tasks are picked only when asked', () => {
-  const tasks = [task('T1', ['a'], [])];
-  const states = { T1: state('limit_wait') };
+test('limited tasks are picked only when asked, and only those that go on by themselves', () => {
+  const tasks = ['a', 'b', 'c'].map((f, i) => task('T' + (i + 1), [f], []));
+  const waiting = (autoResume?: boolean) => state('limit_wait', {
+    pause: { visit: 1, kind: 'limit_wait', ai: 'codex', reason: 'r', threshold: 't', resetsAt: null, ...(autoResume !== undefined && { autoResume }) },
+  });
+  const states = { T1: waiting(true), T2: waiting(false), T3: waiting() };
   assert.deepEqual(pickStartable(tasks, states, 3, none), []);
   assert.deepEqual(pickStartable(tasks, states, 3, { includeLimited: true }), ['T1']);
 });

@@ -18,6 +18,7 @@ const AI = `${FEATURES}/flow/ai`;
 const FULL_ACCESS = `${FEATURES}/flow/full-access`;
 const REPOS = `${FEATURES}/flow/repos`;
 const REMOVE = `${REPOS}/delete`;
+const PAUSE_AT = `${FEATURES}/flow/pause-at`;
 const META = '/api/flows/meta';
 const RUNS = '/api/flows/runs';
 const WINDOWS = process.platform === 'win32';
@@ -306,6 +307,66 @@ test('existing settings without the key show full access as on', async (t) => {
   await accepted(fx, FULL_ACCESS, { enabled: false });
   assert.equal((await flowState(fx)).fullAccess, false);
   assert.deepEqual(fx.saved().flow, { ...config, allowFullAccessImplement: false });
+});
+
+test('the pause percentages are saved and used without a restart', async (t) => {
+  const { fx, config } = await startHub(t);
+  assert.deepEqual((await flowState(fx)).pauseAt, { claude: 80, codex: 80, gemini: 85 });
+  const at = { claude: 70, codex: 20, gemini: 100 };
+  await accepted(fx, PAUSE_AT, at);
+  assert.deepEqual(fx.saved().flow, { ...config, pauseAt: at });
+  assert.deepEqual((await flowState(fx)).pauseAt, at);
+  assert.deepEqual((await fx.get(META)).json.pauseAt, at);
+});
+
+test('a lowered percentage stops the next call and another model finishes the run', async (t) => {
+  const fx = featureHub(t, PORT);
+  gitRepo(fx.repo);
+  const def = linearDef('drafting', [{ id: 'draft', kind: 'write', roles: [{ ai: 'codex', model: 'codex-m', effort: 'high' }] }]);
+  const definitions = path.join(fx.dir, 'definitions.json');
+  fs.writeFileSync(definitions, JSON.stringify([def]));
+  const stored = fs.readFileSync(definitions);
+  await fx.start({
+    config: { flow: fx.flowConfig },
+    flow: {
+      limits: async (ai, model) => {
+        const now = Date.now();
+        const limits = ai === 'codex' ? { fiveHour: { usedPercent: 30, resetsAt: now + 3_600_000 }, updatedAt: now } : null;
+        return { ai, model, limits, readAt: now };
+      },
+    },
+  });
+  await accepted(fx, PAUSE_AT, { claude: 80, codex: 20, gemini: 85 });
+
+  const { id } = await fx.startRun(def.id);
+  const waiting = await until(() => fx.run(id), (run) => run.steps.draft.pause);
+  const { pause } = waiting.steps.draft;
+  assert.ok(pause?.kind === 'limit_wait');
+  assert.deepEqual([waiting.steps.draft.status, pause.ai, pause.threshold], ['limit_wait', 'codex', '5시간 사용 20% 이상이면 차단']);
+  assert.equal(fx.agent.calls.length, 0);
+
+  await accepted(fx, `${RUNS}/${id}/limit`, {
+    nodeId: 'draft', visit: pause.visit, action: 'use', picks: [{ list: 0, role: { ai: 'claude', model: 'claude-m', effort: 'low' } }],
+  });
+  const done = await until(() => fx.run(id), (run) => run.finishedAt !== undefined);
+  assert.equal(done.steps.draft.status, 'done');
+  assert.deepEqual(fx.agent.calls.map((call) => [call.ai, call.model, call.effort]), [['claude', 'claude-m', 'low']]);
+  assert.deepEqual(fs.readFileSync(definitions), stored);
+});
+
+test('a wrong percentage changes nothing', async (t) => {
+  const { fx } = await startHub(t);
+  const at = { claude: 70, codex: 20, gemini: 100 };
+  const wrong = 'Enter a whole number from 1 to 100';
+  for (const value of [0, 101, 50.5, '80', null]) {
+    for (const ai of ['claude', 'codex', 'gemini']) await refused(fx, PAUSE_AT, { ...at, [ai]: value }, 400, wrong);
+  }
+  await refused(fx, PAUSE_AT, { claude: 70, codex: 20 }, 400, wrong);
+  await refused(fx, PAUSE_AT, {}, 400, wrong);
+  await refused(fx, PAUSE_AT, { ...at, other: 1 }, 400, 'Invalid request body');
+  const bytes = fx.bytes();
+  for (const headers of [AUTH, REMOTE]) assert.equal((await fx.post(PAUSE_AT, at, headers)).status, 403);
+  assert.deepEqual(fx.bytes(), bytes);
 });
 
 test('sub-settings need Flow on', async (t) => {

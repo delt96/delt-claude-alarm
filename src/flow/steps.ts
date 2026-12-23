@@ -2,6 +2,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
+import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
 import { runParallel } from './parallel.js';
 import type { CommandResult } from './commands.js';
@@ -11,7 +12,7 @@ import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
 import type {
-  ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding,
+  ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, LimitWait, Pause, PlanTask, ReviewFinding,
   ReviewRound, RoleList, Ruling, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
@@ -256,6 +257,12 @@ export function reviewsSince(run: FlowRun, nodeId: string): ArtifactRecord[] {
   return earlier.slice(work ? earlier.indexOf(work) + 1 : 0);
 }
 
+// Undefined for a step that was not skipped, and for one a run that started later passed over.
+function skipDetail(run: FlowRun, nodeId: string): string | undefined {
+  if (run.steps[nodeId]?.status !== 'skipped') return undefined;
+  return run.decisions.filter((d) => d.active && d.nodeId === nodeId && d.action === 'skip').at(-1)?.detail;
+}
+
 export function reworkNotes(run: FlowRun, nodeId: string) {
   return run.decisions.filter((d) => d.active && d.reworkTo === nodeId && typeof d.comment === 'string' && !isBlank(d.comment));
 }
@@ -323,6 +330,13 @@ export function notCompleted(c: CallResult): StepOutcome | null {
   if (c.result.status === 'completed') return null;
   const why = CALL_FAILURE[c.result.status];
   return fail(c.result.error ? `${why}: ${c.result.error}` : why);
+}
+
+// Only a person can clear a call whose end is not confirmed, so nothing waits on a limit, or goes on from such a wait, while one is left.
+export const unendedFailure = (wait: LimitWait, unended: string) => ({ kind: 'failure' as const, error: `${wait.reason}\n${unended}` });
+
+export function waitOrFailure(pause: PauseBody, unended: string | null): PauseBody {
+  return pause.kind === 'limit_wait' && unended ? unendedFailure(pause, unended) : pause;
 }
 
 export function failAttempt(ctx: StepContext, attemptId: string, error: string): StepOutcome {
@@ -463,11 +477,17 @@ async function approveStep(ctx: StepContext): Promise<StepOutcome> {
   const artifact = workBefore(run, ctx.node.id);
   if (!artifact) return fail('승인할 산출물이 없음');
   const reviews = reviewsSince(run, ctx.node.id).map((a) => a.id);
+  const order = mainPath(run.definition);
+  const skipped = order.slice(positionIn(order, artifact) + 1, order.indexOf(ctx.node.id)).flatMap((nodeId) => {
+    const detail = run.definition.nodes.some(({ id, kind }) => id === nodeId && kind === 'review') ? skipDetail(run, nodeId) : undefined;
+    return detail === undefined ? [] : [{ nodeId, detail }];
+  });
   return {
     type: 'pause',
     pause: {
       kind: 'approve', artifactId: artifact.id, artifactVersion: artifact.version,
       ...(artifact.tasks && { tasks: artifact.tasks }), ...(reviews.length > 0 && { reviews }),
+      ...(skipped.length > 0 && { skipped }),
     },
   };
 }
@@ -599,7 +619,17 @@ async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFi
   ]);
 }
 
-const STOP_ORDER: Array<StepOutcome['type']> = ['stale', 'pause', 'fail'];
+// Limit waits come after the other pauses: going on from a wait calls every reviewer without an answer, so one stopped for another reason would
+// be called again before anyone saw why it stopped. A plain failure is last on purpose: that same call is its retry, while handling it first could
+// let onFail skip the step over a reviewer that only waits.
+function firstStop(stopped: StepOutcome[]): StepOutcome | undefined {
+  const pauses = stopped.flatMap((o) => (o.type === 'pause' ? [o.pause] : []));
+  const other = pauses.find(({ kind }) => kind !== 'limit_wait');
+  const waits = pauses.filter((p) => p.kind === 'limit_wait');
+  return stopped.find(({ type }) => type === 'stale')
+    ?? (other && { type: 'pause', pause: other })
+    ?? (waits.length > 0 ? { type: 'pause', pause: mergeWaits(waits) } : stopped[0]);
+}
 
 // Results already in the round for this HEAD, scope and reviewer lists are kept, so a retry or a limit recheck calls only the
 // reviewers without one; a recheck's results never stand in for a full review's.
@@ -636,9 +666,9 @@ async function reviewRound(
       if (round?.head === head) round.results[i] = result;
     }, c.attemptId) ? null : STALE;
   }));
-  const stopped = outcomes.filter((o): o is StepOutcome => o !== null);
-  const first = STOP_ORDER.map((type) => stopped.find((o) => o.type === type)).find((o) => o !== undefined) ?? stopped[0];
-  // A review step must not wait on a limit then: its recheck starts calls without the check for an unconfirmed end that a retry makes.
+  const first = firstStop(outcomes.filter((o): o is StepOutcome => o !== null));
+  // An unconfirmed end is told before any other stop: a person has to clear it before anything here goes on. The engine would add it to a
+  // limit wait by itself, though not why that call failed, and it adds nothing to a permission problem or a failure past the limit.
   if (first && first.type !== 'stale' && key === '' && unended.size > 0) {
     const own = outcomes.find((o, at) => unended.has(missing[at]) && o?.type === 'fail');
     return { outcome: own ?? fail('이전 AI 호출의 종료를 확인하지 못함') };
@@ -936,11 +966,26 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   return after === before ? DONE : { type: 'pause', pause: { kind: 'repo_changed', before, after } };
 }
 
-const VERDICT_NAME = { pass: '통과', reject: '반려' };
+const VERDICT_NAME = { pass: '통과', reject: '반려', skipped: '건너뜀(일부 검토)' };
+type ReviewSummary = NonNullable<ArtifactRecord['review']>;
 
-function reviewDoc(node: StepNode, verdict: { verdict: 'pass' | 'reject'; findings: ReviewFinding[] }, results: ReviewResult[]): string {
-  const each = results.length > 1 ? results.map((r) => `- ${r.by}: ${VERDICT_NAME[r.verdict]}`) : [];
-  return [`# 리뷰: ${node.label}`, '', `판정: ${VERDICT_NAME[verdict.verdict]}`, ...each, '', '## 지적', '', findingsText(verdict.findings)].join('\n');
+function reviewDoc(node: StepNode, verdict: { verdict: ReviewSummary['verdict']; findings: ReviewFinding[] }, results: ReviewResult[], skipReason?: string): string {
+  const each = results.length > 1 || skipReason !== undefined ? results.map((r) => `- ${r.by}: ${VERDICT_NAME[r.verdict]}`) : [];
+  return [
+    `# 리뷰: ${node.label}`, '', `판정: ${VERDICT_NAME[verdict.verdict]}`, ...(skipReason === undefined ? [] : [`이유: ${skipReason}`]), ...each,
+    '', '## 지적', '', findingsText(verdict.findings),
+  ].join('\n');
+}
+
+// The answers a skipped review step already has, as its document; null when no reviewer answered in this visit.
+export function skippedReview(node: StepNode, step: StepState, detail: string): { text: string; review: ReviewSummary } | null {
+  const results = (step.reviewRounds?.['']?.results ?? []).filter((r): r is ReviewResult => r !== null);
+  if (results.length === 0) return null;
+  const { findings } = mergeVerdicts(results);
+  return {
+    text: reviewDoc(node, { verdict: 'skipped', findings }, results, detail),
+    review: { verdict: 'skipped', findings: findings.length, by: results.map((r) => r.by) },
+  };
 }
 
 // head identifies what is reviewed: answers are kept across a retry only while it stays the same.
@@ -984,7 +1029,7 @@ async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome
 }
 
 // A step entered again after its document was saved (a restart or retry while the conductor ruled) keeps that document.
-function publishReview(ctx: StepContext, text: string, review: NonNullable<ArtifactRecord['review']>): StepOutcome | null {
+function publishReview(ctx: StepContext, text: string, review: ReviewSummary): StepOutcome | null {
   const live = ctx.run().artifacts.find((a) => a.active && a.kind !== 'prior' && a.nodeId === ctx.node.id);
   if (live && JSON.stringify(live.review) === JSON.stringify(review)) {
     try {
@@ -1065,6 +1110,8 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
     const node = nodes.get(id);
     if (!step || !node) continue;
     out.push(`### ${node.label} (${id}): ${step.status}`, '');
+    const skipped = skipDetail(run, id);
+    if (skipped !== undefined) out.push(`- ${skipped}`, '');
     if (step.attempts.length === 0) {
       out.push('(AI 호출 없음)', '');
       continue;
@@ -1078,6 +1125,11 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
       limitRows.push(`| ${cell(id)} | ${a.no} | ${cell(ai)} | ${cell(a.model)} | ${usage(a.limitBefore, 'fiveHour')} → ${usage(a.limitAfter, 'fiveHour')} | ${usage(a.limitBefore, 'sevenDay')} → ${usage(a.limitAfter, 'sevenDay')} |`);
     }
     out.push('');
+    const choices = step.attempts.flatMap((a) => [
+      ...(a.ai && a.insteadOf ? [`- 호출 ${a.no}: 한도 때문에 ${roleLabel(a.insteadOf)} 대신 ${roleLabel({ ai: a.ai, model: a.model, effort: a.effort })}(사용자)`] : []),
+      ...(a.ignoredLimit ? [`- 호출 ${a.no}: 한도 기준을 무시하고 부름(사용자)`] : []),
+    ]);
+    if (choices.length > 0) out.push(...choices, '');
   }
   for (const id of order) {
     const node = nodes.get(id);
