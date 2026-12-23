@@ -1,5 +1,5 @@
 import { logger } from '../shared/logger.js';
-import { sameRoles } from './limit-wait.js';
+import { openWait, sameRoles } from './limit-wait.js';
 import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
@@ -50,7 +50,7 @@ function pauseTask(ctx: StepContext, taskId: string, status: TaskState['status']
     const t = s.tasks![taskId];
     t.status = status;
     r.pauseSeq += 1;
-    t.pause = { ...pause, visit: r.pauseSeq } as TaskPause;
+    t.pause = { ...(pause.kind === 'limit_wait' ? openWait(t, pause) : pause), visit: r.pauseSeq } as TaskPause;
   });
   if (paused) ctx.pausedTask(taskId);
   return paused;
@@ -428,9 +428,18 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
     for (;;) {
       if (crash) throw crash.error;
       if (stale) return STALE;
+      let stopped = false;
       for (const id of pickStartable(tasks, taskStates(ctx), max, { includeLimited })) {
-        if (!start(byId.get(id)!)) return STALE;
+        const step = ctx.run().steps[ctx.node.id];
+        const { pause } = step.tasks![id];
+        const stop = pause?.kind === 'limit_wait' ? waitOrFailure(pause, taskRetryBlock(step, id, ctx.liveSideIds())) : undefined;
+        if (stop?.kind === 'failure') {
+          if (!pauseTask(ctx, id, 'failed', stop)) return STALE;
+          stopped = true;
+        } else if (!start(byId.get(id)!)) return STALE;
       }
+      // The slot and the files a stopped task was picked with may let another task start.
+      if (stopped) continue;
       includeLimited = false;
       const states = taskStates(ctx);
       // A task between its last write and its finish handler is queued by that handler.

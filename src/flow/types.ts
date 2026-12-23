@@ -74,8 +74,11 @@ export type LimitWait = {
   kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null;
   // Absent in runs saved before the lists were recorded.
   blocked?: LimitBlock[];
+  // Absent in runs saved before a wait could end by itself; such a wait stays until a person turns it on.
   autoResume?: boolean;
 };
+// Kept on the step or task that waits. checks: times in a row the timer went on without a completed call. off outlasts the wait.
+export type LimitAuto = { checks: number; lastAt?: number; off?: true };
 // A person's choice for one role list of a step, kept until the run ends.
 export type RoleOverride = { roles: RoleList; use?: Assignee; ignoreLimit?: true; by: 'person'; at: number };
 
@@ -172,6 +175,7 @@ export type TaskState = {
   conflictRounds: number;
   keptBranches: string[];
   rework?: { files: string[]; keptBranch?: string; keptBase?: string };
+  limitAuto?: LimitAuto;
 };
 
 export type TaskEvent = { at: number; taskId: string; kind: 'merged' | 'merged_empty' | 'conflict' | 'rework'; detail: string };
@@ -219,6 +223,7 @@ export type StepState = {
   // Keyed by task id: the latest thread of each model (ai, model, effort) that implemented or fixed the task.
   taskThreads?: Record<string, ThreadRef[]>;
   overrides?: RoleOverride[];
+  limitAuto?: LimitAuto;
   loop?: LoopState;
   tasksDone: string[];
   threadRef?: ThreadRef;
@@ -278,7 +283,7 @@ export type FlowRun = {
     taskId?: string;
     active: boolean;
     at: number;
-    by?: 'conductor';
+    by?: 'conductor' | 'auto';
     rulings?: Record<string, 'fix' | 'keep'>;
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };

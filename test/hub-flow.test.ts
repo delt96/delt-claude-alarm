@@ -673,6 +673,9 @@ test('a limit choice is checked before it reaches the engine', async (t) => {
     [{ ...use, picks: undefined }, /picks 값이 배열이 아님/],
     [{ ...use, picks: { list: 0, role } }, /picks 값이 배열이 아님/],
     [{ ...use, action: 'ignore' }, /picks/],
+    [{ ...use, action: 'auto', on: true }, /picks/],
+    [{ ...use, on: true }, /on은 auto와 함께만 보냄/],
+    ...[undefined, 'true', 1, null].map((on) => [{ nodeId: 'check', visit: 3, action: 'auto', on }, /on 값이 올바르지 않음/] as const),
     [{ ...use, picks: [null] }, /picks 값이 올바르지 않음/],
     [{ ...use, picks: [{ list: 0 }] }, /picks 값이 올바르지 않음/],
     [{ ...use, picks: [{ list: 0, role, extra: 1 }] }, /알 수 없는 필드: extra/],
@@ -689,9 +692,13 @@ test('a limit choice is checked before it reaches the engine', async (t) => {
   assert.deepEqual(choices, []);
   assert.equal((await post(url, use)).status, 200);
   assert.equal((await post(url, { nodeId: 'check', visit: 3, taskId: 'T1', action: 'ignore' })).status, 200);
+  assert.equal((await post(url, { nodeId: 'check', visit: 3, action: 'auto', on: false })).status, 200);
+  assert.equal((await post(url, { nodeId: 'check', visit: 3, taskId: 'T1', action: 'auto', on: true })).status, 200);
   assert.deepEqual(choices, [
     ['run1', 'check', { visit: 3, action: 'use', picks: [{ list: 0, role }] }],
     ['run1', 'check', { visit: 3, taskId: 'T1', action: 'ignore' }],
+    ['run1', 'check', { visit: 3, action: 'auto', on: false }],
+    ['run1', 'check', { visit: 3, taskId: 'T1', action: 'auto', on: true }],
   ]);
 });
 
@@ -723,6 +730,29 @@ test('a run waiting on a limit goes on with the picked model', async (t) => {
   await wait(id, 'review');
   const { implement } = (await detail(id)).steps;
   assert.deepEqual(implement.attempts.map((a) => [a.ai, a.insteadOf?.model]), [['claude', 'codex-m']]);
+});
+
+test('a wait saved before the update goes on by itself once it is turned on', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const hub = await fx.start(fx.flow, {
+    limits: async (ai, model) => ({ ai, model, readAt: Date.now(), limits: ai === 'codex' ? { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 } : null }),
+  });
+  const { id } = await startRun({ ...INPUT, defId: 'design-then-implement', startKind: 'implement' });
+  const waiting = await until(() => detail(id), (r) => r.steps.implement.pause?.kind === 'limit_wait');
+  await hub.stop();
+  const pause = waiting.steps.implement.pause!;
+  assert.ok(pause.kind === 'limit_wait');
+  delete pause.autoResume;
+  pause.resetsAt = Date.now() - 3_600_000;
+  seedRun(path.join(fx.dir, 'runs'), waiting);
+
+  await fx.start();
+  await until(() => post(`${RUNS}/${id}/limit`, { nodeId: 'implement', visit: pause.visit - 1, action: 'auto', on: true }).then((res) => res.json()),
+    ({ error }) => /정지가 바뀌었음/.test(error));
+  assert.equal((await detail(id)).rev, waiting.rev, 'opening it with the time long past does not move it');
+  assert.equal((await post(`${RUNS}/${id}/limit`, { nodeId: 'implement', visit: pause.visit, action: 'auto', on: true })).status, 200);
+  const done = await until(() => detail(id), (r) => r.status === 'done');
+  assert.deepEqual(done.decisions.map((d) => [d.nodeId, d.visit, d.action, d.by]), [['implement', pause.visit, 'auto_resume', 'auto']]);
 });
 
 test('flow_decision carries rulings and refuses bad values', async (t) => {

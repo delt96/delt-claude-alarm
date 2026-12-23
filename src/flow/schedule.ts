@@ -4,6 +4,7 @@ import type { PlanTask, TaskState } from './types.js';
 export const DEFAULT_MAX_PARALLEL = 3;
 
 const ACTIVE = new Set(['running', 'reviewing', 'merge_wait']);
+const QUEUED: Pick<TaskState, 'status' | 'pause'> = { status: 'queued' };
 
 export function pickStartable(
   tasks: PlanTask[],
@@ -20,8 +21,8 @@ export function pickStartable(
 
   for (const task of tasks) {
     if (busy + picked.length >= maxParallel) break;
-    const status = states[task.id]?.status ?? 'queued';
-    if (status !== 'queued' && !(opts.includeLimited && status === 'limit_wait')) continue;
+    const { status, pause } = states[task.id] ?? QUEUED;
+    if (status !== 'queued' && !(opts.includeLimited && pause?.kind === 'limit_wait' && pause.autoResume === true)) continue;
     if (!(deps.get(task.id) ?? []).every(id => states[id]?.status === 'merged')) continue;
     const blocked = tasks.some(other => {
       if (other.id === task.id) return false;

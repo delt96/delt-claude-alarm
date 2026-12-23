@@ -11,7 +11,7 @@ import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
-import { dropIgnore, isSideList, overrideFor, putOverride, sameRoles, servingRoles, waitLists } from './limit-wait.js';
+import { dropIgnore, dueWaits, isCopiedWait, isSideList, openWait, overrideFor, putOverride, sameRoles, servingRoles, waitLists, type DueWait } from './limit-wait.js';
 import { checkLimit, limitReached, type LimitCheck, type LimitReader } from './limits.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
@@ -21,7 +21,7 @@ import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, waitOrFailure,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, unendedFailure, waitOrFailure,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
@@ -48,6 +48,8 @@ export interface FlowEngineDeps {
   worktree?: Partial<WorktreeOps>;
   docsWriter: DocsWriter;
   now: () => number;
+  /** Calls run once after ms unless the returned function is called first. */
+  timer?: (run: () => void, ms: number) => () => void;
   newId?: () => string;
   askCommand?: string[];
   helperTimeoutMs?: number;
@@ -82,7 +84,7 @@ export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
 export type ResolveOptions = { taskId?: string; visit?: number };
 // list is a position in waitLists of the wait being answered.
 type LimitPick = { list: number; role: { ai: Ai; model: string; effort: string } };
-export type LimitChoice = { visit: number; taskId?: string } & ({ action: 'use'; picks: LimitPick[] } | { action: 'ignore' });
+export type LimitChoice = { visit: number; taskId?: string } & ({ action: 'use'; picks: LimitPick[] } | { action: 'ignore' } | { action: 'auto'; on: boolean });
 type DecisionRecord = Omit<FlowRun['decisions'][number], 'active' | 'at'>;
 type TaskChange = (s: StepState, t: TaskState, r: FlowRun) => void;
 
@@ -128,6 +130,9 @@ type LiveContext = StepContext & CallRegistry & {
 };
 
 const STOP_WAIT_MS = 8_000;
+// A timer set for longer would wake late by however long the PC slept meanwhile.
+const TIMER_MAX_MS = 60_000;
+const DUE_RETRY_MS = 5_000;
 const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
 };
@@ -173,6 +178,7 @@ const nodeOf = (def: FlowDefinition, id: string) => def.nodes.find((n) => n.id =
 const attemptsOf = (run: FlowRun) => Object.values(run.steps).flatMap((s) => s.attempts);
 const isOpen = (a: Attempt) => a.termination === 'running' || a.termination === 'unconfirmed';
 const pauseAt = (s: StepState, lane?: string) => lane === undefined ? s.pause : s.tasks?.[lane]?.pause;
+const queueTask: TaskChange = (_s, t) => { t.status = 'queued'; };
 const sameOverride = (a: RoleOverride | undefined, b: RoleOverride | undefined) => JSON.stringify(a) === JSON.stringify(b);
 
 function isNextPause(pause: Pause | TaskPause | undefined): pause is NextPause {
@@ -254,10 +260,21 @@ function closeTasks(s: StepState): void {
   }
 }
 
-// The tasks whose wait is over start again from the stage they stopped at.
-function endTaskWaits(s: StepState, over: (wait: LimitWait) => boolean): void {
-  for (const t of Object.values(s.tasks ?? {})) {
+function failTask(r: FlowRun, t: TaskState, failure: Omit<Extract<TaskPause, { kind: 'failure' }>, 'visit'>): void {
+  r.pauseSeq += 1;
+  t.status = 'failed';
+  t.pause = { ...failure, visit: r.pauseSeq };
+}
+
+// The tasks whose wait is over start again from the stage they stopped at, except one that has a call that may still run.
+function endTaskWaits(r: FlowRun, s: StepState, liveSide: ReadonlySet<string>, over: (wait: LimitWait) => boolean): void {
+  for (const [taskId, t] of Object.entries(s.tasks ?? {})) {
     if (t.pause?.kind !== 'limit_wait' || !over(t.pause)) continue;
+    const unended = taskRetryBlock(s, taskId, liveSide);
+    if (unended) {
+      failTask(r, t, unendedFailure(t.pause, unended));
+      continue;
+    }
     delete t.pause;
     t.status = 'queued';
   }
@@ -268,6 +285,12 @@ const mergeLeft = (t: TaskState) => t.worktree !== undefined && t.stage === unde
 
 function emptyStep(nodeId: string): StepState {
   return { nodeId, status: 'pending', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
+}
+
+function defaultTimer(run: () => void, ms: number): () => void {
+  const timer = setTimeout(run, ms);
+  timer.unref();
+  return () => clearTimeout(timer);
 }
 
 function defaultId(): string {
@@ -312,6 +335,11 @@ export class FlowEngine extends EventEmitter {
   private readonly creating = new Set<string>();
   private readonly calls = new Set<Promise<unknown>>();
   private readonly judgments = new Set<Promise<void>>();
+  private readonly timer: NonNullable<FlowEngineDeps['timer']>;
+  // The earliest time a limit wait of each run ends by itself.
+  private readonly dueAt = new Map<string, number>();
+  private clearTimer: (() => void) | undefined;
+  private recovering = false;
   private stopped = false;
   private stopping: Promise<void> | null = null;
 
@@ -320,6 +348,7 @@ export class FlowEngine extends EventEmitter {
     this.caps = deps.caps ?? AGENT_CAPS;
     this.wt = { ...DEFAULT_WORKTREE, ...deps.worktree };
     this.newId = deps.newId ?? defaultId;
+    this.timer = deps.timer ?? defaultTimer;
   }
 
   async start(input: StartInput): Promise<FlowRun> {
@@ -483,7 +512,7 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  // Answers a limit wait: other models for the blocked lists picked, or every blocked list called past its limit.
+  // Answers a limit wait: other models for the blocked lists picked, every blocked list called past its limit, or whether the wait ends by itself.
   async chooseLimit(runId: string, nodeId: string, choice: LimitChoice): Promise<void> {
     const release = this.acquire(runId);
     try {
@@ -541,6 +570,16 @@ export class FlowEngine extends EventEmitter {
   }
 
   async recover(): Promise<void> {
+    this.recovering = true;
+    try {
+      await this.recoverRuns();
+    } finally {
+      this.recovering = false;
+      for (const run of this.deps.store.list()) this.trackDue(run);
+    }
+  }
+
+  private async recoverRuns(): Promise<void> {
     // Synchronous up to here: a start that arrives while the checks below await must already see every reservation.
     for (const run of this.deps.store.list()) {
       if (!holdsRepo(run)) continue;
@@ -580,6 +619,7 @@ export class FlowEngine extends EventEmitter {
   stop(): Promise<void> {
     if (this.stopping) return this.stopping;
     this.stopped = true;
+    this.setTimer();
     const waits: Promise<unknown>[] = [];
     for (const [runId, ctx] of [...this.active]) {
       this.kill(ctx);
@@ -953,9 +993,8 @@ export class FlowEngine extends EventEmitter {
       this.abortRun(runId, { nodeId, visit: pause.visit, action: 'abort' });
       return;
     }
-    if (action === 'recheck') {
-      if (this.blockResume(runId, run, nodeId)) return;
-      this.resumeStep(runId, nodeId);
+    if (pause.kind === 'limit_wait' && action === 'recheck') {
+      this.endWait(runId, run, nodeId, pause);
       return;
     }
     if (pause.kind === 'limit_wait' && action === 'skip') throw bad('한도 대기는 건너뛸 수 없음');
@@ -987,12 +1026,18 @@ export class FlowEngine extends EventEmitter {
     const run = this.openRun(runId);
     const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
     if (!step) throw bad(`단계가 없음: ${nodeId}`);
-    if (choice.action !== 'use' && choice.action !== 'ignore') throw bad('알 수 없는 동작');
+    if (choice.action !== 'use' && choice.action !== 'ignore' && choice.action !== 'auto') throw bad('알 수 없는 동작');
     const { taskId } = choice;
     if (taskId !== undefined && !isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
     const pause = taskId === undefined ? step.pause : this.taskPauseOf(run, nodeId, taskId, choice.visit);
     if (!pause || pause.visit !== choice.visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
     if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
+    if (choice.action === 'auto') {
+      if (taskId === undefined && isCopiedWait(step)) throw bad('이 한도 대기는 작업마다 자동으로 잇기를 켜고 끔');
+      if (choice.on && pause.resetsAt === null) throw bad('초기화 시각을 알 수 없어 자동으로 이을 수 없음');
+      this.switchAuto(runId, nodeId, taskId, choice.on);
+      return;
+    }
     const lists = waitLists(run, nodeId, pause);
     if (!lists) throw bad('막힌 담당을 알 수 없음. 다시 확인을 누르세요');
 
@@ -1016,14 +1061,38 @@ export class FlowEngine extends EventEmitter {
     });
     if (taskId !== undefined) {
       const chosen = ({ roles }: LimitBlock) => next.some((o) => sameRoles(o.roles, roles));
+      const liveSide = this.liveSideIds(runId);
+      const goOn = this.unendedStop(saved, nodeId, taskId, pause) ?? queueTask;
       this.changeTask(runId, nodeId, taskId, null, this.permissionStop(saved, nodeId) ?? ((s, t, r) => {
-        t.status = 'queued';
-        endTaskWaits(s, (wait) => !!waitLists(r, nodeId, wait)?.some(chosen));
+        goOn(s, t, r);
+        endTaskWaits(r, s, liveSide, (wait) => !!waitLists(r, nodeId, wait)?.some(chosen));
       }));
       return;
     }
-    if (this.blockResume(runId, saved, nodeId)) return;
-    this.resumeStep(runId, nodeId);
+    this.endWait(runId, saved, nodeId, pause);
+  }
+
+  private switchAuto(runId: string, nodeId: string, taskId: string | undefined, on: boolean): void {
+    this.write(runId, (r) => {
+      const s = r.steps[nodeId];
+      const spot = taskId === undefined ? s : s.tasks![taskId];
+      if (spot.pause?.kind === 'limit_wait') spot.pause.autoResume = on;
+      if (on) delete spot.limitAuto;
+      else spot.limitAuto = { checks: 0, ...spot.limitAuto, off: true };
+    });
+  }
+
+  // Goes on from a limit wait of a step or a task, after a person's answer and by the timer alike.
+  private endWait(runId: string, run: FlowRun, nodeId: string, wait: LimitWait, taskId?: string): void {
+    if (taskId !== undefined) {
+      // The policy may have changed while the task waited. A stop goes through changeTask so that a step that waited
+      // only on limits runs again and settles on the status its tasks now give.
+      this.changeTask(runId, nodeId, taskId, null, this.unendedStop(run, nodeId, taskId, wait) ?? this.permissionStop(run, nodeId) ?? queueTask);
+      return;
+    }
+    const unended = this.retryBlock(run, nodeId);
+    if (unended) this.pauseStep(runId, nodeId, unendedFailure(wait, unended));
+    else if (!this.blockResume(runId, run, nodeId)) this.resumeStep(runId, nodeId);
   }
 
   private pickedModels(run: FlowRun, nodeId: string, lists: LimitBlock[], picks: LimitPick[]): Array<{ roles: RoleList; use: Assignee }> {
@@ -1136,10 +1205,7 @@ export class FlowEngine extends EventEmitter {
         return;
       }
       if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
-      // The policy may have changed while the task waited. The stop goes through changeTask so that a step that waited
-      // only on limits runs again and settles on the status its tasks now give.
-      const stop = this.permissionStop(run, nodeId);
-      this.changeTask(runId, nodeId, taskId, null, stop ?? ((_s, t) => { t.status = 'queued'; }));
+      this.endWait(runId, run, nodeId, pause, taskId);
       return;
     }
     if (pause.kind !== 'failure') throw bad('실패 정지에서만 다시 시도할 수 있음');
@@ -1164,11 +1230,12 @@ export class FlowEngine extends EventEmitter {
   private permissionStop(run: FlowRun, nodeId: string): TaskChange | null {
     const problems = this.problemsFrom(run, nodeId);
     if (problems.length === 0) return null;
-    return (_s, t, r) => {
-      r.pauseSeq += 1;
-      t.status = 'failed';
-      t.pause = { kind: 'failure', error: problems.join('\n'), permission: true, visit: r.pauseSeq };
-    };
+    return (_s, t, r) => failTask(r, t, { kind: 'failure', error: problems.join('\n'), permission: true });
+  }
+
+  private unendedStop(run: FlowRun, nodeId: string, taskId: string, wait: LimitWait): TaskChange | null {
+    const unended = taskRetryBlock(run.steps[nodeId], taskId, this.liveSideIds(run.id));
+    return unended ? (_s, t, r) => failTask(r, t, unendedFailure(wait, unended)) : null;
   }
 
   private taskPauseOf(run: FlowRun, nodeId: string, taskId: string, visit: unknown): TaskPause {
@@ -1228,12 +1295,14 @@ export class FlowEngine extends EventEmitter {
   }
 
   private resumeStep(runId: string, nodeId: string, personRetry?: Pause): void {
+    const liveSide = this.liveSideIds(runId);
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
+      const copied = isCopiedWait(s);
       if (personRetry) this.logPersonNext(r, nodeId, personRetry, 'retry');
       delete s.pause;
       delete s.endedAt;
-      endTaskWaits(s, () => true);
+      endTaskWaits(r, s, liveSide, (wait) => copied || wait.autoResume === true);
       s.status = 'running';
       s.startedAt ??= this.deps.now();
       r.status = 'running';
@@ -1480,7 +1549,7 @@ export class FlowEngine extends EventEmitter {
     const mutate = (r: FlowRun) => {
       const s = r.steps[nodeId];
       r.pauseSeq += 1;
-      s.pause = { ...body, visit: r.pauseSeq } as Pause;
+      s.pause = { ...(body.kind === 'limit_wait' ? openWait(s, body) : body), visit: r.pauseSeq } as Pause;
       s.status = body.kind === 'failure' ? 'failed' : body.kind === 'limit_wait' ? 'limit_wait' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
       r.status = body.kind === 'failure' ? 'failed' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
       delete s.currentAttemptIds;
@@ -2188,6 +2257,7 @@ export class FlowEngine extends EventEmitter {
         if (result.error) a.error = result.error;
       }
       if (failedPast && ranOut) dropIgnore(s, failedPast);
+      if (!call.side && result.status === 'completed') delete (call.lane === undefined ? s : s.tasks?.[call.lane])?.limitAuto;
       if (call.keepThread && result.threadRef && (!call.side || call.role === 'conductor')) {
         const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort };
         if (call.side) (r.conductor ??= { log: [] }).threadRef = kept;
@@ -2494,7 +2564,56 @@ export class FlowEngine extends EventEmitter {
 
   private afterWrite(run: FlowRun): void {
     if (!holdsRepo(run) && !this.creating.has(run.id)) this.unreserve(run.id);
+    this.trackDue(run);
     this.emitRun(run);
+  }
+
+  private trackDue(run: FlowRun): void {
+    const times = dueWaits(run).map(({ dueAt }) => dueAt);
+    if (times.length > 0) this.dueAt.set(run.id, Math.min(...times));
+    else this.dueAt.delete(run.id);
+    this.setTimer();
+  }
+
+  private setTimer(): void {
+    this.clearTimer?.();
+    this.clearTimer = undefined;
+    if (this.stopped || this.recovering || this.dueAt.size === 0) return;
+    const ms = Math.min(...this.dueAt.values()) - this.deps.now();
+    this.clearTimer = this.timer(() => this.timerFired(), Math.min(TIMER_MAX_MS, Math.max(0, ms)));
+  }
+
+  private timerFired(): void {
+    this.clearTimer = undefined;
+    const now = this.deps.now();
+    for (const [runId, dueAt] of [...this.dueAt]) {
+      if (dueAt > now) continue;
+      // Put off first: with a request in progress or a write that fails, the timer would otherwise fire again at once.
+      this.dueAt.set(runId, now + DUE_RETRY_MS);
+      if (this.busy.has(runId)) continue;
+      const release = this.acquire(runId);
+      try {
+        for (const wait of dueWaits(this.mustGet(runId))) if (wait.dueAt <= now) this.resumeDue(runId, wait);
+      } catch (err) {
+        logger.warn(`flow could not go on from a limit wait of ${runId}: ${messageOf(err)}`);
+      } finally {
+        release();
+      }
+    }
+    this.setTimer();
+  }
+
+  // Counted and saved before anything starts, so a wait that cannot go on is not checked over and over.
+  private resumeDue(runId: string, { nodeId, taskId, visit }: DueWait): void {
+    const at = this.deps.now();
+    const run = this.write(runId, (r) => {
+      const s = r.steps[nodeId];
+      const spot = taskId === undefined ? s : s.tasks![taskId];
+      spot.limitAuto = { checks: (spot.limitAuto?.checks ?? 0) + 1, lastAt: at };
+      r.decisions.push({ nodeId, visit, action: 'auto_resume', ...(taskId !== undefined && { taskId }), active: true, at, by: 'auto' });
+    });
+    const pause = pauseAt(run.steps[nodeId], taskId);
+    if (pause?.kind === 'limit_wait') this.endWait(runId, run, nodeId, pause, taskId);
   }
 
   private emitRun(run: FlowRun): void {

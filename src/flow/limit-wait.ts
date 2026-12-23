@@ -1,5 +1,9 @@
 import { roleLists } from './roles.js';
-import type { Assignee, FlowRun, LimitBlock, LimitWait, RoleList, RoleOverride, StepState } from './types.js';
+import type { Assignee, FlowRun, LimitAuto, LimitBlock, LimitWait, Pause, RoleList, RoleOverride, StepState, TaskPause } from './types.js';
+
+const AFTER_RESET_MS = 60_000;
+const CHECK_GAP_MS = 5 * 60_000;
+const MAX_CHECKS = 3;
 
 const sameRole = (a: Assignee, b: Assignee) => a.ai === b.ai && a.model === b.model && a.effort === b.effort;
 
@@ -60,4 +64,31 @@ export function waitLists(run: FlowRun, nodeId: string, pause: LimitWait): Limit
   if (pause.blocked) return pause.blocked;
   const lists = distinctBlocks(roleLists(run.definition).filter((list) => list.nodeId === nodeId && !isSideList(list.path)));
   return lists.length === 1 ? lists : null;
+}
+
+export function openWait(spot: { limitAuto?: LimitAuto }, wait: LimitWait): LimitWait {
+  const auto = spot.limitAuto;
+  if (auto && auto.checks >= MAX_CHECKS) auto.off = true;
+  return { ...wait, autoResume: !auto?.off };
+}
+
+// 1.20.0 copied the wait of a task onto its step, without lists. A step waits for itself only once every task is merged.
+export function isCopiedWait(step: StepState): boolean {
+  return step.pause?.kind === 'limit_wait' && !step.pause.blocked && Object.values(step.tasks ?? {}).some(({ pause }) => pause?.kind === 'limit_wait');
+}
+
+export type DueWait = { nodeId: string; taskId?: string; visit: number; dueAt: number };
+
+// The waits that end by themselves and when. Whatever else stops the step waits for a person, and so do its tasks.
+export function dueWaits(run: FlowRun): DueWait[] {
+  const step = run.finishedAt === undefined && run.current !== null ? run.steps[run.current] : undefined;
+  if (!step) return [];
+  const due = ({ pause, limitAuto }: { pause?: Pause | TaskPause; limitAuto?: LimitAuto }, taskId?: string): DueWait[] => {
+    if (pause?.kind !== 'limit_wait' || pause.autoResume !== true || pause.resetsAt === null) return [];
+    const dueAt = Math.max(pause.resetsAt + AFTER_RESET_MS, limitAuto?.lastAt === undefined ? 0 : limitAuto.lastAt + CHECK_GAP_MS);
+    return [{ nodeId: step.nodeId, ...(taskId !== undefined && { taskId }), visit: pause.visit, dueAt }];
+  };
+  if (step.pause && !isCopiedWait(step)) return step.status === 'limit_wait' ? due(step) : [];
+  if (step.status !== 'running' && step.status !== 'awaiting' && step.status !== 'limit_wait') return [];
+  return Object.entries(step.tasks ?? {}).flatMap(([taskId, task]) => due(task, taskId));
 }

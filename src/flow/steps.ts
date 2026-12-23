@@ -12,7 +12,7 @@ import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
 import type {
-  ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, Pause, PlanTask, ReviewFinding,
+  ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, LimitWait, Pause, PlanTask, ReviewFinding,
   ReviewRound, RoleList, Ruling, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
@@ -326,9 +326,11 @@ export function notCompleted(c: CallResult): StepOutcome | null {
   return fail(c.result.error ? `${why}: ${c.result.error}` : why);
 }
 
-// Going on from a limit wait starts calls without the check for an unconfirmed end that a retry makes, so nothing may wait on a limit while one is left.
+// Only a person can clear a call whose end is not confirmed, so nothing waits on a limit, or goes on from such a wait, while one is left.
+export const unendedFailure = (wait: LimitWait, unended: string) => ({ kind: 'failure' as const, error: `${wait.reason}\n${unended}` });
+
 export function waitOrFailure(pause: PauseBody, unended: string | null): PauseBody {
-  return pause.kind === 'limit_wait' && unended ? { kind: 'failure', error: `${pause.reason}\n${unended}` } : pause;
+  return pause.kind === 'limit_wait' && unended ? unendedFailure(pause, unended) : pause;
 }
 
 export function failAttempt(ctx: StepContext, attemptId: string, error: string): StepOutcome {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeWaits, overrideFor, putOverride, sameRoles, servingRoles, waitLists } from '../src/flow/limit-wait.js';
-import type { FlowRun, LimitWait, RoleList, RoleOverride, StepNode } from '../src/flow/types.js';
+import { dueWaits, mergeWaits, openWait, overrideFor, putOverride, sameRoles, servingRoles, waitLists } from '../src/flow/limit-wait.js';
+import type { FlowRun, LimitAuto, LimitWait, RoleList, RoleOverride, StepNode, StepState, TaskState } from '../src/flow/types.js';
 import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
 const CLAUDE = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
@@ -79,4 +79,55 @@ test('the lists of a wait are the saved ones, or the only list of the step', () 
     },
   });
   assert.deepEqual(waitLists(implement, 'implement', wait()), [{ roles: [CODEX], writes: true }]);
+});
+
+test('a new wait goes on by itself until three checks in a row went without an answer', () => {
+  const opened = (limitAuto?: LimitAuto) => {
+    const spot = limitAuto ? { limitAuto } : {};
+    return [openWait(spot, wait()).autoResume, spot];
+  };
+  assert.deepEqual(opened(), [true, {}]);
+  assert.deepEqual(opened({ checks: 2, lastAt: 7 }), [true, { limitAuto: { checks: 2, lastAt: 7 } }]);
+  assert.deepEqual(opened({ checks: 3, lastAt: 7 }), [false, { limitAuto: { checks: 3, lastAt: 7, off: true } }]);
+  assert.deepEqual(opened({ checks: 0, off: true }), [false, { limitAuto: { checks: 0, off: true } }]);
+});
+
+const RESET = 5_000_000;
+const auto = (over: Partial<LimitWait> = {}) => ({ visit: 4, ...wait({ resetsAt: RESET, autoResume: true, blocked: [{ roles: [CODEX], writes: true }], ...over }) });
+const waitingTask = (over: Partial<TaskState> = {}): TaskState => ({ status: 'limit_wait', failures: 0, conflictRounds: 0, keptBranches: [], pause: { ...auto(), visit: 9 }, ...over });
+const merged: TaskState = { status: 'merged', failures: 0, conflictRounds: 0, keptBranches: [] };
+const runAt = (step: Partial<StepState>, over: Partial<FlowRun> = {}) =>
+  ({ current: 'build', steps: { build: emptyStep('build', step), later: emptyStep('later', { status: 'limit_wait', pause: auto() }) }, ...over }) as unknown as FlowRun;
+
+test('a step wait is due a minute after its reset and five minutes after the last check', () => {
+  const step = { status: 'limit_wait', pause: auto() } as const;
+  assert.deepEqual(dueWaits(runAt(step)), [{ nodeId: 'build', visit: 4, dueAt: RESET + 60_000 }]);
+  assert.equal(dueWaits(runAt({ ...step, limitAuto: { checks: 1, lastAt: RESET } }))[0].dueAt, RESET + 300_000);
+  assert.equal(dueWaits(runAt({ ...step, limitAuto: { checks: 1, lastAt: RESET - 400_000 } }))[0].dueAt, RESET + 60_000);
+  for (const [name, run] of Object.entries({
+    finished: runAt(step, { finishedAt: 1 }),
+    'no current step': runAt(step, { current: null }),
+    off: runAt({ ...step, pause: auto({ autoResume: false }) }),
+    'saved by 1.20.0': runAt({ ...step, pause: { visit: 4, ...wait({ resetsAt: RESET }) } }),
+    'unknown reset': runAt({ ...step, pause: auto({ resetsAt: null }) }),
+    'another pause': runAt({ status: 'awaiting', pause: { visit: 4, kind: 'chat' } }),
+    'no pause': runAt({ status: 'running' }),
+  })) assert.deepEqual(dueWaits(run), [], name);
+});
+
+test('task waits are due only while nothing but a copied wait stops the step', () => {
+  const tasks = { T1: waitingTask(), T2: merged, T3: waitingTask({ limitAuto: { checks: 1, lastAt: RESET } }) };
+  const due = [{ nodeId: 'build', taskId: 'T1', visit: 9, dueAt: RESET + 60_000 }, { nodeId: 'build', taskId: 'T3', visit: 9, dueAt: RESET + 300_000 }];
+  const copy = { visit: 4, ...wait({ resetsAt: RESET, autoResume: true }) };
+  for (const status of ['running', 'awaiting', 'limit_wait'] as const) assert.deepEqual(dueWaits(runAt({ status, tasks })), due, status);
+  assert.deepEqual(dueWaits(runAt({ status: 'limit_wait', tasks, pause: copy })), due);
+  for (const pause of [{ kind: 'recovery', reason: 'r' }, { kind: 'failure', error: 'e' }] as const) {
+    assert.deepEqual(dueWaits(runAt({ status: pause.kind === 'recovery' ? 'aborted' : 'failed', tasks, pause: { visit: 4, ...pause } })), [], pause.kind);
+  }
+  assert.deepEqual(dueWaits(runAt({ status: 'aborted', tasks })), []);
+
+  // The fix of the whole work waits on the step itself, after every task is merged; 1.20.0 saved that one without its lists too.
+  for (const pause of [auto(), copy]) {
+    assert.deepEqual(dueWaits(runAt({ status: 'limit_wait', tasks: { T1: merged }, pause })), [{ nodeId: 'build', visit: 4, dueAt: RESET + 60_000 }]);
+  }
 });

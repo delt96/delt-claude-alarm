@@ -35,7 +35,7 @@ export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits'
 };
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
-const LIMIT_ACTIONS = ['use', 'ignore'] as const;
+const LIMIT_ACTIONS = ['use', 'ignore', 'auto'] as const;
 const AIS = ['claude', 'codex', 'gemini'] as const;
 const START_KINDS = ['chat', 'write', 'implement'] as const;
 const DECISION_ACTIONS = [
@@ -121,14 +121,18 @@ function limitPick(value: unknown): Extract<LimitChoice, { action: 'use' }>['pic
   return { list: integer(value.list, 'list', 0), role: { ai: oneOf(ai, AIS, 'ai'), model: nonblank(model, 'model'), effort: nonblank(effort, 'effort') } };
 }
 
-function limitChoice({ visit, taskId, action, picks }: Body): LimitChoice {
+function limitChoice({ visit, taskId, action: name, picks, on }: Body): LimitChoice {
   const at = { visit: integer(visit, 'visit', 0), ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }) };
-  if (oneOf(action, LIMIT_ACTIONS, 'action') === 'ignore') {
-    if (picks !== undefined) throw bad('picks는 use와 함께만 보냄');
-    return { ...at, action: 'ignore' };
+  const action = oneOf(name, LIMIT_ACTIONS, 'action');
+  if (action !== 'use' && picks !== undefined) throw bad('picks는 use와 함께만 보냄');
+  if (action !== 'auto' && on !== undefined) throw bad('on은 auto와 함께만 보냄');
+  if (action === 'ignore') return { ...at, action };
+  if (action === 'auto') {
+    if (typeof on !== 'boolean') throw bad('on 값이 올바르지 않음');
+    return { ...at, action, on };
   }
   if (!Array.isArray(picks)) throw bad('picks 값이 배열이 아님');
-  return { ...at, action: 'use', picks: picks.map(limitPick) };
+  return { ...at, action, picks: picks.map(limitPick) };
 }
 
 const FLOW_STATUS = { bad_request: 400, not_found: 404, conflict: 409, forbidden: 403 } as const;
@@ -301,7 +305,7 @@ export class FlowManager {
       const action = match[2];
       const fields = action === 'chat' ? ['nodeId', 'text']
         : action === 'chat/confirm' ? ['nodeId'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
-          : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks'] : [];
+          : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on'] : [];
       const body = await readFlowBody(req, fields);
       this.requireWritable();
       switch (action) {

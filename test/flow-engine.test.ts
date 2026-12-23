@@ -3678,7 +3678,7 @@ test('a list that ran out past its limit is named whole and goes back to its own
   const again = await limitWaitOf(fx, id, 'work', first.visit);
   assert.deepEqual(again, {
     visit: again.visit, kind: 'limit_wait', ai: 'codex', reason: 'codex-m high: Codex 5시간 100% 사용', threshold: '5시간 사용 100% 이상이면 차단',
-    resetsAt: 5_000_000, blocked: [{ roles, writes: false }],
+    resetsAt: 5_000_000, blocked: [{ roles, writes: false }], autoResume: true,
   });
   assert.deepEqual(fx.get(id).steps.work.overrides, []);
   used.claude = 10;
@@ -3899,5 +3899,350 @@ test('a task review over a limit fails while the end of another reviewer is not 
     await fx.engine.resolve(id, 'work', 'retry');
     await fx.until(id, (r) => r.status === 'done');
     assert.deepEqual(reviewers(), [...(past ? ['claude', 'gemini'] : ['claude']), 'claude', 'gemini']);
+  }
+});
+
+const RESET = 5_000_000;
+const DRAFT = linearDef('auto-draft', [{ id: 'draft', kind: 'write', roles: [{ ...CODEX_M }] }, { id: 'report', kind: 'report' }]);
+const autoResumes = (run: FlowRun) => run.decisions.filter((d) => d.action === 'auto_resume').map((d) => [d.nodeId, d.visit, d.by]);
+
+test('a waiting step goes on by itself a minute after the reset', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  await fx.pauseOf(id, 'limit_wait');
+  assert.ok(fx.timerMs()! <= 60_000);
+  fx.passTime(RESET + 50_000);
+  await settle();
+  assert.equal(fx.get(id).steps.draft.status, 'limit_wait');
+  fx.passTime(RESET + 60_000);
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(done.decisions.map((d) => [d.action, d.by]), [['auto_resume', 'auto']]);
+  assert.equal(done.steps.draft.limitAuto, undefined);
+});
+
+test('three checks in a row without an answer turn it off', async (t) => {
+  let reset = RESET;
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, reset) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  let { visit } = (await fx.pauseOf(id, 'limit_wait')).steps.draft.pause!;
+  let at = RESET + 60_000;
+  for (let n = 1; n <= 3; n++) {
+    reset = at + 10_000;
+    fx.passTime(at);
+    const run = await fx.until(id, (r) => (r.steps.draft.pause?.visit ?? 0) > visit);
+    const pause = run.steps.draft.pause!;
+    assert.ok(pause.kind === 'limit_wait');
+    assert.equal(pause.autoResume, n < 3);
+    visit = pause.visit;
+    at += 300_100;
+  }
+  assert.equal(fx.timerMs(), null);
+  assert.deepEqual(fx.agent.calls, []);
+});
+
+test('checks are at least five minutes apart', async (t) => {
+  let reset = RESET;
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, reset) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  const first = await limitWaitOf(fx, id, 'draft');
+  const at = RESET + 60_000;
+  reset = at + 10_000;
+  fx.passTime(at);
+  const second = await limitWaitOf(fx, id, 'draft', first.visit);
+  const { lastAt } = fx.get(id).steps.draft.limitAuto!;
+  assert.ok(lastAt! >= at && lastAt! < at + 1_000);
+  fx.passTime(lastAt! + 299_000);
+  await settle();
+  assert.deepEqual(fx.pause(id), second);
+  assert.ok(fx.timerMs()! <= 1_000);
+  fx.passTime(lastAt! + 300_000);
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(autoResumes(fx.get(id)), [['draft', first.visit, 'auto'], ['draft', second.visit, 'auto']]);
+});
+
+test('a check that a person asks for is not counted', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  let { visit } = await limitWaitOf(fx, id, 'draft');
+  for (let n = 0; n < 4; n++) {
+    await fx.engine.resolve(id, 'draft', 'recheck');
+    const next = await limitWaitOf(fx, id, 'draft', visit);
+    assert.equal(next.autoResume, true);
+    visit = next.visit;
+  }
+  const run = fx.get(id);
+  assert.equal(run.steps.draft.limitAuto, undefined);
+  assert.deepEqual(autoResumes(run), []);
+});
+
+test('an answer of the conductor does not start the count over', async (t) => {
+  const fx = setup(t, {
+    defs: [{ ...oneNode('noted', { kind: 'implement' }), conductor: { roles: [{ ...CLAUDE_M }] } }],
+    limitsFor: (ai) => {
+      if (ai !== 'claude') return busy(90, RESET);
+      fx.store.update(fx.store.list()[0].id, (r) => { r.steps.work.limitAuto = { checks: 2, lastAt: 1 }; });
+      return null;
+    },
+  });
+  const { id } = await fx.start({ defId: 'noted' });
+  await limitWaitOf(fx, id, 'work');
+  assert.deepEqual(fx.agent.roles(), ['conductor']);
+  assert.deepEqual(fx.get(id).steps.work.limitAuto, { checks: 2, lastAt: 1 });
+});
+
+test('a call that failed does not start the count over', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  fx.agent.script = () => FAIL('boom');
+  const { id } = await fx.start({ defId: DRAFT.id });
+  await limitWaitOf(fx, id, 'draft');
+  fx.passTime(RESET + 60_000);
+  const run = await fx.pauseOf(id, 'failure');
+  assert.equal(run.steps.draft.limitAuto?.checks, 1);
+  assert.equal(fx.timerMs(), null);
+});
+
+test('a hub that was off at the reset goes on when it starts', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  const { visit } = await limitWaitOf(fx, id, 'draft');
+  await fx.engine.stop();
+  assert.equal(fx.timerMs(), null);
+
+  // Both runs have a call to check at the start: the first is answered at once and saved, the second holds the recovery open.
+  const openCall = (pid: number) => ({
+    no: 1, id: `lost${pid}`, side: true as const, startedAt: 1, handles: [{ ...LOST, pid }], termination: 'unconfirmed' as const, checkpoint: { commits: [], artifactIds: [] },
+  });
+  const waiting = fx.store.update(id, (r) => { r.steps.draft.attempts.push(openCall(7)); });
+  const closed = structuredClone(waiting);
+  closed.steps.draft.attempts = [openCall(8)];
+  delete closed.steps.draft.pause;
+  seedRun(fx.runsDir, { ...closed, id: 'zz', status: 'cancelled', finishedAt: 1 });
+
+  const late = RESET + 3_600_000;
+  const gate = deferred<'ended'>();
+  const fx2 = fx.restart({ clock: { value: late }, confirmEnded: async (h) => (h.kind === 'process' && h.pid === 8 ? gate.promise : 'ended') });
+  assert.equal(fx2.timerMs(), null);
+  const recovering = fx2.engine.recover();
+  await fx2.waitFor(() => fx2.confirmCalls.length === 2);
+  assert.equal(fx2.get(id).steps.draft.attempts[0].termination, 'confirmed');
+  assert.equal(fx2.timerMs(), null);
+  gate.resolve('ended');
+  await recovering;
+  assert.equal(fx2.timerMs(), 0);
+  assert.equal(fx2.get(id).steps.draft.status, 'limit_wait');
+  fx2.passTime(late);
+  const done = await fx2.until(id, (r) => r.status === 'done');
+  assert.deepEqual(autoResumes(done), [['draft', visit, 'auto']]);
+  assert.equal(fx2.agent.calls.length, 1);
+});
+
+test('a wait saved by 1.20.0 stays until it is turned on', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  const { visit } = await limitWaitOf(fx, id, 'draft');
+  await fx.engine.stop();
+  const saved = fx.store.update(id, (r) => {
+    const pause = r.steps.draft.pause!;
+    assert.ok(pause.kind === 'limit_wait');
+    delete pause.autoResume;
+    delete pause.blocked;
+  });
+  const late = RESET + 3_600_000;
+  const fx2 = fx.restart({ clock: { value: late } });
+  await fx2.engine.recover();
+  assert.equal(fx2.timerMs(), null);
+  fx2.passTime(late + 3_600_000);
+  await settle();
+  assert.deepEqual(fx2.get(id), saved);
+
+  await fx2.engine.chooseLimit(id, 'draft', { visit, action: 'auto', on: true });
+  const on = fx2.get(id);
+  assert.deepEqual([on.status, on.steps.draft.status], [saved.status, 'limit_wait']);
+  assert.deepEqual(on.steps.draft.pause, { ...saved.steps.draft.pause, autoResume: true });
+  assert.deepEqual(on.decisions, []);
+  assert.equal(fx2.timerMs(), 0);
+  fx2.passTime(late + 3_600_000);
+  const done = await fx2.until(id, (r) => r.status === 'done');
+  assert.deepEqual(autoResumes(done), [['draft', visit, 'auto']]);
+});
+
+test('turned off, it waits for a person and stays off after a recheck', async (t) => {
+  let limits: ReturnType<typeof busy> | null = busy(90, RESET);
+  const fx = setup(t, { defs: [linearDef('two-drafts', [
+    { id: 'draft', kind: 'write', roles: [{ ...CODEX_M }] }, { id: 'again', kind: 'write', roles: [{ ...CODEX_M }] }, { id: 'report', kind: 'report' },
+  ])], limitsFor: () => limits });
+  const { id } = await fx.start({ defId: 'two-drafts' });
+  const first = await limitWaitOf(fx, id, 'draft');
+  await fx.engine.chooseLimit(id, 'draft', { visit: first.visit, action: 'auto', on: false });
+  assert.deepEqual(fx.pause(id), { ...first, autoResume: false });
+  assert.equal(fx.timerMs(), null);
+  fx.passTime(RESET + 3_600_000);
+  await settle();
+  assert.deepEqual(fx.pause(id), { ...first, autoResume: false });
+
+  limits = busy(90, RESET + 7_200_000);
+  await fx.engine.resolve(id, 'draft', 'recheck');
+  const second = await limitWaitOf(fx, id, 'draft', first.visit);
+  assert.equal(second.autoResume, false);
+  assert.equal(fx.timerMs(), null);
+  await fx.engine.chooseLimit(id, 'draft', { visit: second.visit, action: 'auto', on: true });
+  assert.deepEqual(fx.pause(id), { ...second, autoResume: true });
+  assert.equal(fx.get(id).steps.draft.limitAuto, undefined);
+  assert.equal(fx.timerMs(), 60_000);
+
+  await fx.engine.chooseLimit(id, 'draft', { visit: second.visit, action: 'auto', on: false });
+  limits = null;
+  fx.agent.script = () => { limits = busy(90, RESET + 7_200_000); return undefined; };
+  await fx.engine.resolve(id, 'draft', 'recheck');
+  const next = await limitWaitOf(fx, id, 'again');
+  assert.equal(fx.get(id).steps.draft.limitAuto, undefined, 'an answer starts over');
+  assert.equal(next.autoResume, true);
+});
+
+test('a wait without a reset time cannot be turned on, and a stale switch changes nothing', async (t) => {
+  const fx = setup(t, { defs: [DRAFT] });
+  fx.limitValues.codex = busy(90);
+  const { id } = await fx.start({ defId: DRAFT.id });
+  const { visit, autoResume } = await limitWaitOf(fx, id, 'draft');
+  assert.equal(autoResume, true);
+  assert.equal(fx.timerMs(), null);
+  await fx.engine.chooseLimit(id, 'draft', { visit, action: 'auto', on: false });
+  const off = fx.get(id);
+  await rejectsWith(fx.engine.chooseLimit(id, 'draft', { visit, action: 'auto', on: true }), 'bad_request', /^초기화 시각을 알 수 없어 자동으로 이을 수 없음$/);
+  await rejectsWith(fx.engine.chooseLimit(id, 'draft', { visit: visit - 1, action: 'auto', on: false }), 'conflict', /정지가 바뀌었음/);
+  assert.deepEqual(fx.get(id), off);
+});
+
+test('the reset beats a late choice', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  const { visit } = await limitWaitOf(fx, id, 'draft');
+  fx.passTime(RESET + 60_000);
+  await rejectsWith(fx.engine.chooseLimit(id, 'draft', { visit, action: 'use', picks: [{ list: 0, role: CLAUDE_M }] }), 'conflict', /정지가 바뀌었음/);
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(done.steps.draft.attempts.map((a) => a.model), ['codex-m']);
+  assert.equal(done.steps.draft.overrides, undefined);
+});
+
+test('a recheck under way when the time comes is the only one', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  await limitWaitOf(fx, id, 'draft');
+  const reading = deferred();
+  fx.limitGate.current = reading.promise;
+  await fx.engine.resolve(id, 'draft', 'recheck');
+  await fx.waitFor(() => fx.limitCalls.length === 2);
+  assert.equal(fx.timerMs(), null);
+  fx.passTime(RESET + 60_000);
+  reading.resolve();
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(autoResumes(done), []);
+  assert.equal(fx.agent.calls.length, 1);
+});
+
+test('an ended or cancelled run has no timer', async (t) => {
+  for (const [ending, end] of Object.entries({
+    cancelled: (fx: ReturnType<typeof setup>, id: string) => fx.engine.cancel(id),
+    aborted: (fx: ReturnType<typeof setup>, id: string) => fx.engine.resolve(id, 'draft', 'abort'),
+    done: async (fx: ReturnType<typeof setup>, id: string) => {
+      const { visit } = await limitWaitOf(fx, id, 'draft');
+      await fx.engine.chooseLimit(id, 'draft', { visit, action: 'ignore' });
+      await fx.until(id, (r) => r.status === 'done');
+    },
+    stopped: (fx: ReturnType<typeof setup>) => fx.engine.stop(),
+  })) {
+    const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+    const { id } = await fx.start({ defId: DRAFT.id });
+    await limitWaitOf(fx, id, 'draft');
+    assert.equal(fx.timerMs(), 60_000, ending);
+    await end(fx, id);
+    assert.equal(fx.timerMs(), null, ending);
+  }
+});
+
+test('one timer serves every run and is never set past a minute', async (t) => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-engine-other-'));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  let reset = RESET;
+  const fx = setup(t, { defs: [DRAFT], extraRepos: [{ id: 'other', path: other }], limitsFor: () => busy(90, reset) });
+  const early = (await fx.start({ defId: DRAFT.id })).id;
+  await limitWaitOf(fx, early, 'draft');
+  reset = RESET + 1_000_000;
+  const later = (await fx.start({ defId: DRAFT.id, repoId: 'other' })).id;
+  await limitWaitOf(fx, later, 'draft');
+  assert.equal(fx.timerMs(), 60_000);
+  fx.passTime(RESET + 59_000);
+  assert.ok(fx.timerMs()! > 900 && fx.timerMs()! <= 1_000, String(fx.timerMs()));
+  // As after a sleep: both are long past when the timer fires at last.
+  fx.passTime(RESET + 9_000_000);
+  for (const id of [early, later]) {
+    const done = await fx.until(id, (r) => r.status === 'done');
+    assert.equal(autoResumes(done).length, 1);
+  }
+  assert.equal(fx.timerMs(), null);
+});
+
+test('going on by itself stops on a permission problem without a call', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  await limitWaitOf(fx, id, 'draft');
+  fx.setPolicy(NO_CODEX);
+  fx.passTime(RESET + 60_000);
+  await settle();
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.permission === true, JSON.stringify(pause));
+  assert.deepEqual(fx.agent.calls, []);
+  assert.equal(fx.timerMs(), null);
+});
+
+test('a write that fails when the time comes is tried again later', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  const before = await limitWaitOf(fx, id, 'draft');
+  const broken = t.mock.method(fx.store, 'update', () => { throw new Error('disk full'); });
+  fx.passTime(RESET + 60_000);
+  broken.mock.restore();
+  assert.deepEqual(fx.pause(id), before);
+  assert.ok(fx.timerMs()! > 4_900 && fx.timerMs()! <= 5_000, String(fx.timerMs()));
+  fx.passTime(RESET + 65_100);
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(autoResumes(done).length, 1);
+});
+
+test('nothing goes on from a limit wait while an earlier call may still run', async (t) => {
+  for (const going of ['recheck', 'use', 'ignore', 'timer'] as const) {
+    const fx = setup(t, { defs: [DRAFT], limitsFor: (ai) => (ai === 'codex' ? busy(90, RESET) : null), confirmEnded: async () => 'unknown' });
+    const { id } = await fx.start({ defId: DRAFT.id });
+    const { visit } = await limitWaitOf(fx, id, 'draft');
+    // As when a conductor or helper call that outlived the wait ends without its end being confirmed.
+    fx.store.update(id, (r) => {
+      const s = r.steps.draft;
+      s.attempts.push({ no: 1, id: 'lost', side: true, startedAt: 1, handles: [{ ...LOST }], termination: 'unconfirmed', checkpoint: { commits: [], artifactIds: [] } });
+      s.retryBlockedReason = 'AI 호출 1의 종료를 확인하지 못함';
+    });
+    if (going === 'recheck') await fx.engine.resolve(id, 'draft', 'recheck');
+    else if (going === 'use') await fx.engine.chooseLimit(id, 'draft', { visit, action: 'use', picks: [{ list: 0, role: CLAUDE_M }] });
+    else if (going === 'ignore') await fx.engine.chooseLimit(id, 'draft', { visit, action: 'ignore' });
+    else fx.passTime(RESET + 60_000);
+    await settle();
+    const stopped = fx.get(id);
+    const pause = fx.pause(id);
+    assert.deepEqual(pause, {
+      visit: pause.visit, kind: 'failure',
+      error: 'codex-m high: Codex 5시간 90% 사용\n이전 AI 호출의 종료를 확인하지 못함(draft 호출 1): AI 호출 1의 종료를 확인하지 못함',
+    }, going);
+    assert.ok(pause.visit > visit);
+    assert.deepEqual([stopped.status, stopped.steps.draft.status], ['failed', 'failed'], going);
+    assert.deepEqual(fx.agent.calls, [], going);
+    assert.equal(fx.timerMs(), null, going);
+    await rejectsWith(fx.engine.resolve(id, 'draft', 'retry'), 'conflict', /종료를 확인하지 못함/);
+
+    // The choice is kept, so it answers the call once the end is confirmed.
+    fx.termination.confirmEnded = async () => 'ended';
+    await fx.engine.resolve(id, 'draft', 'recheck');
+    await fx.engine.resolve(id, 'draft', 'retry');
+    const after = await fx.until(id, (r) => r.status === 'done' || (r.steps.draft.pause?.visit ?? 0) > pause.visit);
+    const model = { recheck: undefined, use: 'claude-m', ignore: 'codex-m', timer: 'codex-m' }[going];
+    assert.deepEqual(after.steps.draft.attempts.slice(1).map((a) => a.model), model ? [model] : [], going);
   }
 });

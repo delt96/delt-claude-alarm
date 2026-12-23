@@ -351,6 +351,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   const now = () => ++clock.value;
   let ids = 0;
   const newId = () => `id${++ids}`;
+  let timer: { run: () => void; ms: number } | null = null;
   const confirmCalls: unknown[] = [];
   const endCalls: unknown[] = [];
   const termination = {
@@ -375,6 +376,11 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     worktree: ops,
     docsWriter: opts.docsWriter ?? writeContainedDoc,
     now,
+    timer: (run, ms) => {
+      const set = { run, ms };
+      timer = set;
+      return () => { if (timer === set) timer = null; };
+    },
     newId,
     runDir,
     ...(opts.askCommand && { askCommand: opts.askCommand }),
@@ -440,6 +446,14 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     async confirmChat(runId: string): Promise<void> {
       await fx.pauseOf(runId, 'chat');
       await engine.chatConfirm(runId, 'chat');
+    },
+    timerMs: (): number | null => timer?.ms ?? null,
+    // Moves the clock and fires the timer once, however long it was set for; the engine decides what is due.
+    passTime(to: number): void {
+      clock.value = to;
+      const set = timer;
+      timer = null;
+      set?.run();
     },
     readDoc(file: string): string {
       return fs.readFileSync(file, 'utf8');
