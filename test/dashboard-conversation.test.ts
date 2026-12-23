@@ -252,7 +252,7 @@ function layout(page: any) {
     scrollHeight: { get: () => shown(height()), configurable: true },
     scrollTop: {
       get: () => shown(top),
-      set: (value) => { if (shown(1)) top = Math.max(0, Math.min(value, height() - 600)); },
+      set: (value) => { if (shown(1)) top = Math.max(0, Math.min(value, height() - stream.clientHeight)); },
       configurable: true,
     },
   });
@@ -306,6 +306,19 @@ test('a tall reply that comes while the conversation is hidden is followed when 
   await page.click('#settingsView [data-close]');
   assert.equal(stream.scrollTop, 7 * 800 - 600);
   assert.equal(page.$('#toBottom').hidden, true);
+});
+
+test('the latest message stays in sight when the scroller changes its size', async () => {
+  for (const [away, follows] of [[2000, false], [0, true]] as const) {
+    const page = await openDashboard({ sessions: two() });
+    const stream = await readFrom(page, away);
+    const top = stream.scrollTop;
+    // The line about a lost connection and the growing message box take their height from the scroller.
+    Object.defineProperty(stream, 'clientHeight', { value: 500, configurable: true });
+    page.resized('#stream');
+    assert.equal(stream.scrollTop > top, follows, `${away} px above the bottom`);
+    assert.equal(page.$('#toBottom').hidden, follows);
+  }
 });
 
 test('an image that loads later keeps a pinned conversation at the bottom', async () => {

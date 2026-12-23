@@ -169,6 +169,8 @@ export function initConversation() {
   stream.addEventListener('load', () => {
     if (state.scrollPinned) stream.scrollTop = stream.scrollHeight;
   }, true);
+  // The line about a lost connection, the message box and a narrower window take their space from it without a scroll event.
+  new ResizeObserver(() => settleMessagesScroll(stream)).observe(stream);
   $('#toBottom').addEventListener('click', () => stream.scrollTo({ top: stream.scrollHeight, behavior: 'smooth' }));
   onView('chat', () => {
     if (state.selectedSession !== null) state.unread[state.selectedSession] = 0;
