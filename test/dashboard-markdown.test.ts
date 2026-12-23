@@ -50,6 +50,8 @@ test('file links show the name and the line and cannot be followed', () => {
   assert.equal(renderMarkdown('[engine.ts:10](file:///C:/w/src/engine.ts#L10-L20)'), span(P, 'engine.ts:10-20'));
   assert.equal(renderMarkdown('[정지 처리](file:///C:/w/src/engine.ts#L46)'), span(P, '정지 처리 engine.ts:46'));
   assert.equal(renderMarkdown('[a](file:///C:/w/%EC%84%A4%EA%B3%84.md)'), span('C:/w/설계.md', 'a 설계.md'));
+  assert.equal(renderMarkdown('[engine.ts:10 정지 처리](file:///C:/w/src/engine.ts#L10)'), span(P, 'engine.ts:10 정지 처리 engine.ts:10'));
+  assert.equal(renderMarkdown('[engine.ts:10](file:///C:/w/src/engine.ts)'), span(P, 'engine.ts:10'));
   assert.doesNotMatch(renderMarkdown('[x](file:///C:/"onmouseover="alert(1).md)'), /"onmouseover/);
 });
 

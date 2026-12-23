@@ -13,9 +13,10 @@ function fileRef(label, target) {
   // Only a drive path is complete without the third slash.
   if (!/^[A-Za-z]:/.test(path)) path = '/' + path;
   const name = esc(path.split(/[\\/]/).pop() || path);
-  const lines = hash ? ':' + hash[1] + (hash[2] ? '-' + hash[2] : '') : '';
-  const named = label === name || (label.startsWith(name + ':') && /^\d/.test(label.slice(name.length + 1)));
-  return `<span class="fref" title="${esc(path)}">${named ? '' : label + ' '}${name}${lines}</span>`;
+  // A name that is only the file name and a line adds nothing to what follows it; anything more stays in front.
+  const own = label.startsWith(name) ? /^(?::\d+(?:-\d+)?)?$/.exec(label.slice(name.length)) : null;
+  const lines = hash ? ':' + hash[1] + (hash[2] ? '-' + hash[2] : '') : (own?.[0] ?? '');
+  return `<span class="fref" title="${esc(path)}">${own ? '' : label + ' '}${name}${lines}</span>`;
 }
 
 // A code span closes only on a backtick run of the same length; precomputing the next run of each length keeps this linear.
