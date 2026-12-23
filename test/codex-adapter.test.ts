@@ -980,6 +980,8 @@ test('the first daemon connection is reported once, with the daemon version', as
   });
   adapter.start();
   await until(() => outcomes.length > 0);
+  // The report comes before the first list request: dropped in between, the daemon only ever sees one.
+  await until(() => d.calls('thread/loaded/list').length === 1);
   d.dropClient();
   await until(() => d.connections === 2, 5000);
   await until(() => d.calls('thread/loaded/list').length >= 2);
