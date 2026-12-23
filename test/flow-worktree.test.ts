@@ -305,7 +305,7 @@ async function taskFixture(t: TestContext) {
   const f = fixture(t);
   await createRunWorktree(f.repo, f.runId);
   t.after(() => {
-    for (const id of ['T1', 'T2']) fs.rmSync(path.join(FLOW_DIR, 'worktrees', `${f.runId}-${id}`), { recursive: true, force: true });
+    for (const id of ['T1', 'T2', 'T3']) fs.rmSync(path.join(FLOW_DIR, 'worktrees', `${f.runId}-${id}`), { recursive: true, force: true });
   });
   return f;
 }
@@ -482,4 +482,72 @@ test('removeRunWorktree also removes task branches and worktrees of that run onl
   assert.equal(git(repo, 'branch', '--list', `flow/${other}-T1`).trim(), `+ flow/${other}-T1`);
   assert.equal(fs.existsSync(otherTree), true);
   git(repo, 'worktree', 'remove', '--force', otherTree);
+});
+
+// The hook runs inside git worktree add, so its lines show how long that command held the repository.
+function slowWorktreeAdd(repo: string): () => string[] {
+  const log = path.join(repo, '.git', 'add.log');
+  const target = log.replaceAll('\\', '/');
+  fs.writeFileSync(path.join(repo, '.git', 'hooks', 'post-checkout'),
+    `#!/bin/sh\necho start >> "${target}"\nsleep 1\necho end >> "${target}"\n`, { mode: 0o755 });
+  return () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
+}
+
+test('worktrees of one repository are added one at a time, whatever path names it', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const inner = path.join(repo, 'inner');
+  fs.mkdirSync(inner);
+  const lines = slowWorktreeAdd(repo);
+  await Promise.all([
+    createTaskWorktree(repo, runId, 'T1', base),
+    createTaskWorktree(inner, runId, 'T2', base),
+    createTaskWorktree(repo, runId, 'T3', base),
+  ]);
+  assert.deepEqual(lines(), ['start', 'end', 'start', 'end', 'start', 'end']);
+});
+
+test('a task worktree is removed only after a running add ends', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  await createTaskWorktree(repo, runId, 'T1', base);
+  const lines = slowWorktreeAdd(repo);
+  const adding = createTaskWorktree(repo, runId, 'T2', base);
+  while (lines().length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+  await removeTaskWorktree(repo, runId, 'T1');
+  assert.deepEqual(lines(), ['start', 'end']);
+  await adding;
+});
+
+test('a failed add does not hold back the next one', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const [bad, good] = await Promise.allSettled([
+    createTaskWorktree(repo, runId, 'T1', 'no-such-commit'),
+    createTaskWorktree(repo, runId, 'T2', base),
+  ]);
+  assert.equal(bad.status, 'rejected');
+  assert.equal(good.status, 'fulfilled');
+});
+
+// A folder in place of the file makes Git fail with the message it gives while the file is being replaced on Windows.
+function unreadableConfig(repo: string): () => void {
+  const config = path.join(repo, '.git', 'config');
+  fs.renameSync(config, `${config}.saved`);
+  fs.mkdirSync(config);
+  return () => {
+    fs.rmdirSync(config);
+    fs.renameSync(`${config}.saved`, config);
+  };
+}
+
+test('a Git call waits out a config file that is being replaced', async (t) => {
+  const { repo, base } = fixture(t);
+  const restore = unreadableConfig(repo);
+  const reads = Promise.all([headOf(repo), diffRange(repo, base, base, 100)]);
+  setTimeout(restore, 200);
+  assert.deepEqual(await reads, [base, '']);
+});
+
+test('a config file that stays unreadable is still an error', async (t) => {
+  const { repo } = fixture(t);
+  unreadableConfig(repo);
+  await assert.rejects(headOf(repo), /reading the configuration files/);
 });
