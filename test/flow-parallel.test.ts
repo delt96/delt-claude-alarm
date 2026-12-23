@@ -1125,6 +1125,49 @@ test('a task whose models are all limited waits alone and the others merge', asy
 });
 
 
+test('a task over its limit is not started again while the end of its helper is not confirmed', async (t) => {
+  const used = { codex: 90 };
+  const t2 = deferred();
+  let engine!: ReturnType<typeof setup>;
+  const { fx, id } = await startParallel(t, T1_T2, {
+    implement: { askable: [{ name: 'design', roles: [{ ai: 'claude' }], about: '디자인' }] },
+    before: (f) => { engine = f; },
+    limitsFor: (ai) => {
+      if (ai !== 'codex') return null;
+      engine.store.update(engine.store.list()[0].id, (r) => {
+        r.steps.implement.overrides ??= [{ roles: [{ ai: 'codex', model: 'codex-m', effort: 'high' }], ignoreLimit: true, by: 'person', at: 1 }];
+      });
+      return { fiveHour: { usedPercent: used.codex, resetsAt: null }, updatedAt: 0 };
+    },
+    script: async (req, role) => {
+      if (role === 'helper') return { terminationConfirmed: false };
+      if (role !== 'implement' || used.codex < 90) return undefined;
+      if (taskOf(req) === 'T2') {
+        await t2.promise;
+        return undefined;
+      }
+      await engine.engine.ask({ ticket: ticketOf(req)!, helper: 'design', brief: '질문' }, new AbortController().signal);
+      used.codex = 100;
+      return { status: 'failed', text: null, error: 'usage limit reached' };
+    },
+  });
+  const built = () => fx.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf);
+  await fx.until(id, (r) => r.steps.implement.tasks?.T1?.pause !== undefined);
+  // Low again before T2 ends, so nothing but the unconfirmed helper keeps T1 from being called.
+  used.codex = 10;
+  t2.resolve();
+  await fx.until(id, (r) => r.steps.implement.tasks!.T2.status === 'merged' && r.steps.implement.status !== 'running');
+  const step = fx.get(id).steps.implement;
+  const stop = step.tasks!.T1.pause;
+  assert.deepEqual([step.status, step.tasks!.T1.status], ['awaiting', 'failed']);
+  assert.ok(stop?.kind === 'failure' && /^codex-m high: Codex 5시간 100% 사용\n작업 T1의 이전 AI 호출 종료를 확인하지 못함\(호출 \d\)/.test(stop.error), JSON.stringify(stop));
+  assert.deepEqual(built().toSorted(), ['T1', 'T2']);
+
+  await fx.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit: stop.visit });
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: stop.visit }), 'conflict', /종료를 확인하지 못함/);
+  assert.deepEqual(built().toSorted(), ['T1', 'T2']);
+});
+
 test('a limited reviewer waits and a recheck reruns only that reviewer', async (t) => {
   let started = false;
   let geminiBusy = true;

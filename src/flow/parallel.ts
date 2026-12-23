@@ -3,7 +3,7 @@ import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
   BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, folderSection, implementRoles, join, messageOf, notCompleted, reviewTask, sameThread, short,
-  taskBriefNote, taskHelperNotes, taskSection, taskTier,
+  taskBriefNote, taskHelperNotes, taskSection, taskTier, waitOrFailure,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
@@ -363,15 +363,15 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       stale = true;
       return;
     }
+    // A call whose end is unconfirmed may still be writing in the task worktree: a new call there must wait for a person.
+    const blocked = taskRetryBlock(ctx.run().steps[ctx.node.id], task.id, ctx.liveSideIds());
     if (result.type === 'pause') {
-      const { status, pause } = asTaskPause(result.pause);
+      const { status, pause } = asTaskPause(waitOrFailure(result.pause, blocked));
       if (!pauseTask(ctx, task.id, status, pause)) stale = true;
       else if (status !== 'limit_wait') includeLimited = true;
       return;
     }
     const failure = result.type === 'fail' ? result.error : `작업 ${task.id}: 예상하지 못한 결과(${result.type})`;
-    // A call whose end is unconfirmed may still be writing in the task worktree: a new call there must wait for a person.
-    const blocked = taskRetryBlock(ctx.run().steps[ctx.node.id], task.id, ctx.liveSideIds());
     const error = blocked ? `${failure}\n${blocked}` : failure;
     const retry = !blocked && taskStates(ctx)[task.id].failures < retries;
     const recorded = retry

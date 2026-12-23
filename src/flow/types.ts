@@ -99,7 +99,7 @@ export type Attempt = {
   roleIndex?: number; // Position in the role list that actually ran.
   fellBack?: Array<{ ai: Ai; model: string; effort: string; reason: string }>;
   insteadOf?: Assignee; // Head of the list a person replaced with this model.
-  ignoredLimit?: true;
+  ignoredLimit?: true; // Set only when the limit check would have stopped the call.
   startedAt: number;
   endedAt?: number;
   outcome?: 'completed' | 'failed' | 'interrupted' | 'timedOut' | 'stale';

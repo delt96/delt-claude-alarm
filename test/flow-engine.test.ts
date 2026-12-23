@@ -3789,3 +3789,115 @@ test('a failure past the limit whose end is not confirmed is handled as before',
   assert.equal(fx.agent.calls.length, 1);
   assert.equal(fx.get(id).steps.work.overrides?.[0].ignoreLimit, true);
 });
+
+test('after ignoring, a call the limit would not have stopped is an ordinary one', async (t) => {
+  for (const limits of [busy(10), null]) {
+    const fx = setup(t, { defs: [oneNode('draft-only', { kind: 'write', onFail: { mode: 'retry', times: 1 } })] });
+    fx.limitValues.codex = BUSY_CODEX;
+    fx.agent.script = (_req, _role, index) => (index === 0 ? FAIL('boom') : undefined);
+    const { id } = await fx.start({ defId: 'draft-only' });
+    const { visit } = await limitWaitOf(fx, id, 'work');
+    fx.limitValues.codex = limits;
+    await fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' });
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(run.steps.work.attempts.map((a) => [a.outcome, a.ignoredLimit]), [['failed', undefined], ['completed', undefined]]);
+    assert.equal(run.steps.work.overrides?.[0].ignoreLimit, true);
+  }
+});
+
+test('a build that ran out past the limit is built and committed once the limit comes down', async (t) => {
+  const used = { codex: 90 };
+  const fx = setup(t, { defs: [oneNode('build-only', { kind: 'implement' })], limitsFor: () => busy(used.codex) });
+  fx.agent.script = () => {
+    if (used.codex < 90) return undefined;
+    used.codex = 100;
+    return FAIL('usage limit reached');
+  };
+  const { id } = await fx.start({ defId: 'build-only' });
+  const first = await limitWaitOf(fx, id, 'work');
+  await fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'ignore' });
+  const again = await limitWaitOf(fx, id, 'work', first.visit);
+  assert.deepEqual(again.blocked, [{ roles: [{ ...CODEX_M }], writes: true }]);
+  assert.deepEqual(fx.wt.commits, []);
+  used.codex = 10;
+  await fx.engine.resolve(id, 'work', 'recheck');
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.work.attempts.map((a) => [a.outcome, a.ignoredLimit, a.checkpoint.commits]), [['failed', true, []], ['completed', undefined, ['c1']]]);
+  assert.deepEqual(fx.wt.commits.map((c) => c.hash), ['c1']);
+});
+
+const LOST = { kind: 'process', pid: 7, parentPid: 1, creationTime: 'c' } as const;
+
+test('a build over its limit fails while the end of its helper is not confirmed', async (t) => {
+  const used = { claude: 90 };
+  const fx = setup(t, { defs: [askDef('asked')], confirmEnded: async () => 'unknown', limitsFor: (ai) => (ai === 'claude' ? busy(used.claude) : null) });
+  fx.agent.script = async (req, role) => {
+    if (role === 'helper') {
+      req.onHandle(LOST);
+      return { terminationConfirmed: false };
+    }
+    if (role !== 'implement' || used.claude < 90) return undefined;
+    await fx.engine.ask({ ticket: ticketOf(req)!, helper: 'design', brief: '질문' }, anySignal());
+    used.claude = 100;
+    return FAIL('usage limit reached');
+  };
+  const { id } = await fx.start({ defId: 'asked' });
+  const { visit } = await limitWaitOf(fx, id, 'implement');
+  await fx.engine.chooseLimit(id, 'implement', { visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.steps.implement.pause !== undefined && r.steps.implement.pause.visit > visit);
+  const pause = run.steps.implement.pause!;
+  assert.ok(pause.kind === 'failure', JSON.stringify(pause));
+  assert.match(pause.error, /^claude-m low: Claude 5시간 100% 사용\n이전 AI 호출의 종료를 확인하지 못함\(implement 호출 2\)/);
+  assert.equal(run.steps.implement.status, 'failed');
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict', /종료를 확인하지 못함/);
+  assert.deepEqual(fx.agent.roles(), ['implement', 'helper']);
+
+  fx.termination.confirmEnded = async () => 'ended';
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  await fx.engine.resolve(id, 'implement', 'retry');
+  await limitWaitOf(fx, id, 'implement', pause.visit);
+  assert.deepEqual(fx.agent.roles(), ['implement', 'helper']);
+  used.claude = 10;
+  await fx.engine.resolve(id, 'implement', 'recheck');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['implement', 'helper', 'implement']);
+});
+
+test('a task review over a limit fails while the end of another reviewer is not confirmed', async (t) => {
+  for (const [past, percent] of [[true, 100], [false, 90]] as const) {
+    const def = oneNode('reviewed-build', { kind: 'implement', implement: { mode: 'sequential', taskReview: { reviewers: [[{ ...CLAUDE_M }], [{ ...GEMINI_ROLE }]] } } });
+    const fx = setup(t, { defs: [def], confirmEnded: async () => 'unknown' });
+    fx.limitValues.gemini = BUSY_CODEX;
+    let lost = false;
+    fx.agent.script = (req, role) => {
+      if (role === 'implement' && past) {
+        fx.store.update(fx.store.list()[0].id, (r) => { r.steps.work.overrides = [{ roles: [{ ...GEMINI_ROLE }], ignoreLimit: true, by: 'person', at: 1 }]; });
+      }
+      if (role !== 'review' || (lost && req.ai === 'claude')) return undefined;
+      if (req.ai === 'claude') {
+        lost = true;
+        req.onHandle(LOST);
+        return FAIL('끊김', { terminationConfirmed: false });
+      }
+      if (fx.limitValues.gemini === null) return undefined;
+      fx.limitValues.gemini = busy(100);
+      return FAIL('usage limit reached');
+    };
+    const { id } = await fx.start({ defId: 'reviewed-build' });
+    const run = await fx.until(id, (r) => r.steps.work.pause !== undefined);
+    const pause = run.steps.work.pause!;
+    assert.ok(pause.kind === 'failure', JSON.stringify(pause));
+    assert.ok(pause.error.startsWith(`gemini-4-neon-low: Gemini 5시간 ${percent}% 사용 (그룹 한도)\n이전 AI 호출의 종료를 확인하지 못함(work 호출 2)`), pause.error);
+    await rejectsWith(fx.engine.resolve(id, 'work', 'retry'), 'conflict', /종료를 확인하지 못함/);
+    const reviewers = () => callsOfRole(fx, 'review').map((c) => c.ai);
+    assert.deepEqual(reviewers(), past ? ['claude', 'gemini'] : ['claude']);
+
+    fx.termination.confirmEnded = async () => 'ended';
+    fx.limitValues.gemini = null;
+    await fx.engine.resolve(id, 'work', 'recheck');
+    await fx.engine.resolve(id, 'work', 'retry');
+    await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(reviewers(), [...(past ? ['claude', 'gemini'] : ['claude']), 'claude', 'gemini']);
+  }
+});
