@@ -30,6 +30,7 @@ export type ImplementSetup = {
   askLimit?: number;
   loop?: LoopSetup;
 };
+export type ReviewTarget = 'artifact' | 'diff';
 export type ConductorSetup = { roles: RoleList; autoProceed?: boolean };
 
 export type StepNode = {
@@ -47,7 +48,9 @@ export type StepNode = {
   onFail?: OnFail;
   write?: { plan: boolean };
   implement?: ImplementSetup;
-  review?: { maxRework?: number; reworkTo: string };
+  chat?: { aiStarts?: boolean };
+  // roles is the first reviewer and more holds the rest. Without reworkTo the findings are only handed on.
+  review?: { maxRework?: number; reworkTo?: string; target?: ReviewTarget; more?: RoleList[] };
   approve?: { reworkTo?: string };
 };
 

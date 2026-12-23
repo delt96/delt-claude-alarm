@@ -93,17 +93,13 @@ function hasNonFiniteNumber(value: unknown): boolean {
   return isRecord(value) && Object.values(value).some(hasNonFiniteNumber);
 }
 
-// The sent reworkTo is replaced from the reject edge later, so its shape (or absence) must not fail the node.
+// The sent reworkTo is replaced from the reject edge later, so its shape must not fail the node.
 function withoutSentTargets(node: unknown): unknown {
-  if (!isRecord(node)) return node;
-  if (node.kind === 'review' && (node.review === undefined || isRecord(node.review))) {
-    return { ...node, review: { ...node.review, reworkTo: '' } };
-  }
-  if (node.kind === 'approve' && isRecord(node.approve)) {
-    const { reworkTo: _sent, ...approve } = node.approve;
-    return { ...node, approve };
-  }
-  return node;
+  if (!isRecord(node) || (node.kind !== 'review' && node.kind !== 'approve')) return node;
+  const setting = node[node.kind];
+  if (!isRecord(setting)) return node;
+  const { reworkTo: _sent, ...rest } = setting;
+  return { ...node, [node.kind]: rest };
 }
 
 // Case-sensitive like loadDefinitions, so an existing user flow such as "SDD" can still be saved again.
@@ -153,8 +149,11 @@ function applyRejectTargets(nodes: StepNode[], edges: Edge[]): void {
   for (const node of nodes) {
     const target = targets.get(node.id);
     if (node.kind === 'review') {
-      // An empty target makes validateDefinition report missing_field on this node.
-      node.review = { ...node.review, reworkTo: target ?? '' };
+      if (target !== undefined) node.review = { ...node.review, reworkTo: target };
+      else if (node.review) {
+        delete node.review.reworkTo;
+        if (Object.keys(node.review).length === 0) delete node.review;
+      }
     } else if (node.kind === 'approve') {
       if (target !== undefined) node.approve = { ...node.approve, reworkTo: target };
       else if (node.approve) {

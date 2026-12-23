@@ -20,6 +20,10 @@ export function nodeRoles({ roles, ai, model, effort }: Pick<StepNode, 'roles' |
   return ai === undefined ? [] : [assignee(ai, model, effort)];
 }
 
+export function reviewersOf(node: StepNode): RoleList[] {
+  return [nodeRoles(node), ...(node.review?.more ?? [])];
+}
+
 export function taskReviewOf(implement: ImplementSetup | undefined): TaskReview | undefined {
   if (implement?.taskReview) return implement.taskReview.reviewers.length > 0 ? implement.taskReview : undefined;
   return implement?.reviewEach ? legacyTaskReview(implement.reviewEach) : undefined;
@@ -46,6 +50,7 @@ export function roleLists(def: FlowDefinition): Array<{ nodeId?: string; path: s
     };
     const writes = node.kind === 'implement';
     if (node.roles !== undefined || node.ai !== undefined) add('roles', nodeRoles(node), writes);
+    node.review?.more?.forEach((roles, i) => add(`review.more[${i}]`, roles));
 
     const { implement } = node;
     if (!implement) continue;

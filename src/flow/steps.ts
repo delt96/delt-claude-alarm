@@ -900,6 +900,8 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   const verdict = conducted ? mergeVerdicts([{ ...read, by: roleLabel(c.used) }]) : read;
   const saved = save(ctx, c.attemptId, { kind: 'doc', text: reviewDoc(node, verdict) });
   if (saved) return saved;
+  const reworkTo = node.review?.reworkTo;
+  if (reworkTo === undefined) return DONE;
   let fix = verdict.verdict === 'pass' ? null : verdict.findings;
   if (conducted && verdict.findings.length > 0) {
     const judged = await judgeFindings(ctx, verdict.findings, `# 단계: ${node.label}`);
@@ -913,7 +915,7 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   if (step.reworkCount >= max + step.reworkExtra) {
     return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: step.reworkCount, maxRework: max + step.reworkExtra } };
   }
-  return { type: 'rework', to: node.review!.reworkTo, findings: fix };
+  return { type: 'rework', to: reworkTo, findings: fix };
 }
 
 const cell = (value: unknown) => String(value ?? '-').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');

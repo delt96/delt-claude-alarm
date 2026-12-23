@@ -140,20 +140,32 @@ test('the review rework target comes from the reject edge, not from the sent rew
   assert.deepEqual(prepared(input).nodes.find(({ id }) => id === 'review')!.review, { reworkTo: 'implement' });
 });
 
-test('a review without a reject edge returns the template validator errors as they are', () => {
+test('a review with a bad reject edge returns the template validator errors as they are', () => {
   const input = implementReview();
-  input.edges = (input.edges as Array<{ kind: string }>).filter(({ kind }) => kind !== 'reject');
+  (input.edges as Array<{ kind: string; to: string }>).find(({ kind }) => kind === 'reject')!.to = 'approve';
   const result = prepareEntry(input);
   assert.equal(result.ok, false);
 
   const expected = structuredClone(input) as unknown as StoredEntry;
-  expected.nodes.find(({ id }) => id === 'review')!.review = { reworkTo: '' };
+  expected.nodes.find(({ id }) => id === 'review')!.review = { reworkTo: 'approve' };
   const validated = validateDefinition({ ...expected, preset: false }, { mode: 'template' });
   assert.equal(validated.ok, false);
   assert.deepEqual(result.ok ? [] : result.errors, validated.ok ? [] : validated.errors);
-  assert.deepEqual(errorsOf(input), [
-    { code: 'missing_field', nodeId: 'review' }, { code: 'reject_mismatch', nodeId: 'review' },
-  ]);
+  assert.deepEqual(errorsOf(input), [{ code: 'bad_reject', nodeId: 'review' }]);
+});
+
+test('saving a review without a reject line drops its target', (t) => {
+  const input = implementReview();
+  input.edges = (input.edges as Array<{ kind: string }>).filter(({ kind }) => kind !== 'reject');
+  nodeOf(input, 'review').review = { reworkTo: 'gone', maxRework: 3 };
+  const kept = prepared(input);
+  assert.deepEqual(nodeOf(kept, 'review').review, { maxRework: 3 });
+  assert.deepEqual(roundTrip(t, kept).errors, []);
+
+  nodeOf(input, 'review').review = { reworkTo: 'gone' };
+  const emptied = prepared(input);
+  assert.equal('review' in nodeOf(emptied, 'review'), false);
+  assert.deepEqual(roundTrip(t, emptied).errors, []);
 });
 
 test('a review that sends only maxRework, or a malformed reworkTo, takes its target from the reject edge', (t) => {
@@ -335,4 +347,40 @@ test('non-finite numbers that JSON would turn into null are rejected on the node
   const finite = implementReview();
   nodeOf(finite, 'implement').review = { reworkTo: 'x', maxRework: 1 };
   assert.deepEqual(roundTrip(t, prepared(finite)).errors, []);
+});
+
+test('more reviewers, the target and aiStarts survive a save', (t) => {
+  const input = implementReview();
+  (input.nodes as StepNode[]).unshift({ id: 'design', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude', chat: { aiStarts: false } });
+  (input.edges as unknown[]).push({ from: 'design', to: 'implement', kind: 'next' });
+  nodeOf(input, 'review').review = { target: 'artifact', more: [[{ ai: 'claude', model: '' }], [{ ai: 'gemini' }]] };
+  const entry = prepared(input);
+  assert.deepEqual(nodeOf(entry, 'review').review, {
+    reworkTo: 'implement', target: 'artifact', more: [[{ ai: 'claude' }], [{ ai: 'gemini' }]],
+  });
+  assert.deepEqual(nodeOf(entry, 'design').chat, { aiStarts: false });
+
+  const { defs, errors } = roundTrip(t, entry);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(defs[0].nodes.find(({ id }) => id === 'review')!.review, { ...nodeOf(entry, 'review').review as object, maxRework: 2 });
+  assert.deepEqual(defs[0].nodes.find(({ id }) => id === 'design')!.chat, { aiStarts: false });
+});
+
+function refusedShape(t: TestContext, id: 'implement' | 'review', field: object): void {
+  const input = implementReview();
+  Object.assign(nodeOf(input, id), field);
+  assert.deepEqual(errorsOf(input), [{ code: 'bad_value', nodeId: id }], JSON.stringify(field));
+  const { defs, errors } = roundTrip(t, input as unknown as StoredEntry);
+  assert.deepEqual([defs.length, errors], [0, ['Definition "flow-ir000001" has invalid fields.']], JSON.stringify(field));
+}
+
+test('a wrong target or aiStarts is refused', (t) => {
+  refusedShape(t, 'review', { review: { reworkTo: 'implement', target: 'code' } });
+  refusedShape(t, 'review', { review: { reworkTo: 'implement', target: null } });
+  refusedShape(t, 'implement', { chat: { aiStarts: 'yes' } });
+});
+
+test('a malformed review or chat is refused before it is read', (t) => {
+  for (const review of [null, { more: {} }, { more: [null] }, { more: [[null]] }]) refusedShape(t, 'review', { review });
+  for (const chat of [[], null]) refusedShape(t, 'implement', { chat });
 });

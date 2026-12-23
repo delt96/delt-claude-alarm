@@ -889,9 +889,9 @@ test('definition routes reject bad ids and bodies with plain 400s and invalid gr
   assert.equal(extraDelete.status, 400);
   for (const url of [`${DEFS}/`, `${DEFS}/a/b`, `${DEFS}/a/delete/x`]) assert.equal((await post(url, body)).status, 404, url);
 
-  const noReject = editable();
-  noReject.edges = noReject.edges.filter((edge) => !(edge.from === 'final-review' && edge.kind === 'reject'));
-  const missing = await saveDef(DEFS, { ...body, ...noReject }, 400);
+  const noRole = editable();
+  delete noRole.nodes.find((node) => node.id === 'final-review')!.ai;
+  const missing = await saveDef(DEFS, { ...body, ...noRole }, 400);
   assert.equal(missing.error, '정의가 올바르지 않음');
   assert.ok(missing.errors.some((e: { code: string; nodeId?: string }) => e.code === 'missing_field' && e.nodeId === 'final-review'),
     JSON.stringify(missing.errors));
@@ -964,9 +964,9 @@ test('an overwrite with an invalid graph gets the structured 400 and leaves the 
   const bytes = fs.readFileSync(file);
   const url = `${DEFS}/${created.id}`;
 
-  const noReject = editable();
-  noReject.edges = noReject.edges.filter((edge) => !(edge.from === 'final-review' && edge.kind === 'reject'));
-  const missing = await saveDef(url, { name: '고침', ...noReject, baseHash: created.hash }, 400);
+  const noRole = editable();
+  delete noRole.nodes.find((node) => node.id === 'final-review')!.ai;
+  const missing = await saveDef(url, { name: '고침', ...noRole, baseHash: created.hash }, 400);
   assert.equal(missing.error, '정의가 올바르지 않음');
   assert.ok(missing.errors.some((e: { code: string; nodeId?: string }) => e.code === 'missing_field' && e.nodeId === 'final-review'),
     JSON.stringify(missing.errors));

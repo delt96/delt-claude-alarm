@@ -326,7 +326,7 @@ test('deleting the last or the only entry leaves a valid array', (t) => {
 test('an invalid definition throws the structured errors and writes nothing', (t) => {
   const file = tempFile(t);
   const input = flow();
-  input.edges = (input.edges as Array<{ kind: string }>).filter(({ kind }) => kind !== 'reject');
+  delete (input.nodes as Array<Record<string, unknown>>)[1].ai;
   assert.throws(() => saveDefinition(file, { ...input, baseHash: NO_FILE_HASH }, { policy }), (error: unknown) => {
     assert.ok(error instanceof InvalidDefinitionError);
     assert.ok(error.errors.some(({ code, nodeId }) => code === 'missing_field' && nodeId === 'review'));

@@ -3,14 +3,14 @@ import { roleLists, toStoredShape } from './roles.js';
 import { isBlank } from './text.js';
 import { markWord } from './tiers.js';
 import type {
-  Ai, Askable, Assignee, Condition, ConductorSetup, FlowDefinition, HelperRule, ImplementSetup, LoopSetup, RoleList, StepNode, TaskReview,
-  TierSetup, When,
+  Ai, Askable, Assignee, Condition, ConductorSetup, FlowDefinition, HelperRule, ImplementSetup, LoopSetup, ReviewTarget, RoleList, StepKind,
+  StepNode, TaskReview, TierSetup, When,
 } from './types.js';
 
 export type DefErrorCode =
   | 'duplicate_id' | 'duplicate_name' | 'unknown_endpoint' | 'no_start' | 'multiple_start' | 'no_end' | 'multiple_end'
   | 'orphan' | 'cycle' | 'branch' | 'merge' | 'reject_not_allowed' | 'bad_reject' | 'reject_mismatch'
-  | 'review_without_implement' | 'plan_without_implement' | 'combo_not_allowed' | 'missing_field'
+  | 'review_without_implement' | 'review_without_work' | 'plan_without_implement' | 'combo_not_allowed' | 'missing_field'
   | 'bad_value' | 'skip_not_allowed';
 
 export type DefinitionError = {
@@ -64,6 +64,14 @@ export function mainPath(def: FlowDefinition): string[] {
   return starts.length === 1 ? followNext(links, starts[0]) : [];
 }
 
+// A target-less review saved before targets existed always follows an implementation, so it keeps reading the changes.
+export function reviewTargetOf(def: FlowDefinition, node: StepNode): ReviewTarget {
+  if (node.review?.target !== undefined) return node.review.target;
+  const path = mainPath(def);
+  const before = new Set(path.slice(0, Math.max(path.indexOf(node.id), 0)));
+  return def.nodes.some(({ id, kind }) => kind === 'implement' && before.has(id)) ? 'diff' : 'artifact';
+}
+
 function hasNextCycle(links: NextLinks, starts: string[]): boolean {
   // Removing nodes with no remaining predecessors also detects cycles outside the main path.
   const remaining = new Map([...links].map(([id, { incoming }]) => [id, incoming]));
@@ -110,6 +118,7 @@ const isIntegerIn = (value: unknown, min: number, max: number): boolean =>
 const isTierName = (name: unknown): boolean => typeof name === 'string' && !isBlank(name) && !/[,，]/.test(name);
 const LOOP_REFUSED_KEYS = ['maxParallel', 'taskReview', 'reviewEach', 'tiers', 'fixAll', 'helpers'] as const;
 const ASKABLE_NAME = /^[a-z0-9-]{1,32}$/;
+const WORK_KINDS: ReadonlySet<StepKind> = new Set<StepKind>(['chat', 'write', 'implement']);
 
 function isGoodCondition(condition: Condition): boolean {
   if (condition.kind === 'mark') return typeof condition.word === 'string' && isTierName(markWord(condition.word));
@@ -250,6 +259,7 @@ function normalizeNode(sent: StepNode, opts: ValidationOptions, addError: AddErr
   }
 
   if (node.kind === 'review' && node.review) {
+    if ((node.review.more?.length ?? 0) > 3) addError('bad_value', 'review.more must have at most 3 reviewers.', node.id);
     result.review = {
       ...node.review,
       maxRework: normalizeMaxRework(node.review.maxRework, 'review.maxRework', node.id, addError),
@@ -340,6 +350,7 @@ export function validateDefinition(
   const positions = new Map(path.map((id, index) => [id, index]));
   const kinds = path.map((id) => byId.get(id)!.kind);
   const firstImplement = kinds.indexOf('implement');
+  const firstWork = kinds.findIndex((kind) => WORK_KINDS.has(kind));
   const lastImplement = kinds.lastIndexOf('implement');
   let precedingWork: string | undefined;
 
@@ -357,9 +368,14 @@ export function validateDefinition(
 
     const reworkTo = node.kind === 'review' ? node.review?.reworkTo : node.approve?.reworkTo;
     if (node.kind === 'review') {
-      if (firstImplement === -1 || firstImplement >= index) {
-        addError('review_without_implement', 'A review must follow an implementation.', id);
+      if (node.review?.target === 'diff') {
+        if (firstImplement === -1 || firstImplement >= index) {
+          addError('review_without_implement', 'A review of the changes must follow an implementation.', id);
+        }
+      } else if (firstWork === -1 || firstWork >= index) {
+        addError('review_without_work', 'A review must follow a chat, a document or an implementation.', id);
       }
+      if (reworkTo === undefined && targets.length === 0) continue;
       if (typeof reworkTo !== 'string' || isBlank(reworkTo)) {
         addError('missing_field', 'review.reworkTo is required.', id);
       }
@@ -379,9 +395,7 @@ export function validateDefinition(
     }
     const [target] = targets;
     if (target !== undefined) {
-      const targetKind = byId.get(target)!.kind;
-      const allowedKind = targetKind === 'implement' || (node.kind === 'approve' && (targetKind === 'chat' || targetKind === 'write'));
-      if (positions.get(target)! >= index || !allowedKind) {
+      if (positions.get(target)! >= index || !WORK_KINDS.has(byId.get(target)!.kind)) {
         addError('bad_reject', `Invalid reject target ${target} for ${node.kind}.`, id);
       }
     }

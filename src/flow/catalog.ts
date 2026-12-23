@@ -53,6 +53,12 @@ function isStoredLoop(value: unknown): boolean {
     && optionalNumber(value.maxRounds);
 }
 
+function isStoredReview(value: unknown): boolean {
+  return isRecord(value) && optionalString(value.reworkTo) && optionalNumber(value.maxRework)
+    && (value.target === undefined || value.target === 'artifact' || value.target === 'diff')
+    && optionalArray(value.more, isStoredRoleList);
+}
+
 function isStoredImplement(implement: unknown): boolean {
   if (!isRecord(implement)) return false;
   if (implement.mode !== 'sequential' && implement.mode !== 'parallel' && implement.mode !== 'loop') return false;
@@ -77,7 +83,7 @@ function isStoredImplement(implement: unknown): boolean {
 // Check the JSON shape before passing it to the graph validator, which expects typed nodes and edges.
 export function isStoredNode(value: unknown): value is StepNode {
   if (!isRecord(value)) return false;
-  const { id, kind, label, phase, x, y, ai, model, effort, roles, instruction, onFail, write, implement, review, approve } = value;
+  const { id, kind, label, phase, x, y, ai, model, effort, roles, instruction, onFail, write, implement, chat, review, approve } = value;
   if (!isSafeId(id) || typeof kind !== 'string' || !stepKinds.has(kind) || typeof label !== 'string'
     || !Number.isFinite(x) || !Number.isFinite(y)) return false;
   if (!optionalString(phase) || !optionalString(ai) || !optionalString(model) || !optionalString(effort)
@@ -88,7 +94,8 @@ export function isStoredNode(value: unknown): value is StepNode {
     if (onFail.mode !== 'ask' && onFail.mode !== 'skip' && (onFail.mode !== 'retry' || typeof onFail.times !== 'number')) return false;
   }
   if (write !== undefined && (!isRecord(write) || typeof write.plan !== 'boolean')) return false;
-  if (review !== undefined && (!isRecord(review) || typeof review.reworkTo !== 'string' || !optionalNumber(review.maxRework))) return false;
+  if (chat !== undefined && (!isRecord(chat) || !optionalBoolean(chat.aiStarts))) return false;
+  if (review !== undefined && !isStoredReview(review)) return false;
   if (approve !== undefined && (!isRecord(approve) || !optionalString(approve.reworkTo))) return false;
   return implement === undefined || isStoredImplement(implement);
 }

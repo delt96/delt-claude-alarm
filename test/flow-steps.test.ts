@@ -606,3 +606,21 @@ test('review briefs keep short diffs and provide the complete range and metadata
   assert.match(reviews[1], /\nshort-diff\n/);
   assert.doesNotMatch(reviews[1], /git diff/);
 });
+
+test('a review with no step to go back to hands its findings on', async (t) => {
+  const def = {
+    ...linearDef('review-only', [{ id: 'write', kind: 'write' }, { id: 'review', kind: 'review' }, { id: 'report', kind: 'report' }]),
+    conductor: { roles: [{ ai: 'claude' as const }] },
+  };
+  for (const node of def.nodes) if (node.kind !== 'report') node.ai = 'claude';
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT() : undefined);
+  const { id } = await fx.start({ defId: 'review-only' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(run.steps.review.status, 'done');
+  assert.equal(run.steps.review.reworkCount, 0);
+  assert.deepEqual(fx.agent.roles(), ['write', 'review']);
+  assert.deepEqual(run.decisions, []);
+  const doc = run.artifacts.find((a) => a.nodeId === 'review')!;
+  assert.match(fx.readDoc(doc.file), /이 부분을 고쳐라/);
+});
