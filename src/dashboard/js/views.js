@@ -88,10 +88,11 @@ function loadRoutines() {
 }
 
 // The page inside asks the user itself. One that has not loaded yet has nothing to keep.
-function mayLeave(next) {
-  if (state.view !== 'routines' || next === 'routines') return true;
+export function routinesMayClose() {
   try { return routinesPage()?.flowCanLeave() !== false; } catch { return true; }
 }
+
+const mayLeave = (next) => state.view !== 'routines' || next === 'routines' || routinesMayClose();
 
 function routinesHaveEdit() {
   try { return routinesPage()?.flowHasUnsaved() === true; } catch { return false; }

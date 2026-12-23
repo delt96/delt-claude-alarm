@@ -143,7 +143,119 @@ claude-alarm hub start -d</pre>
           <h1 data-t="set.title"></h1>
           <button class="icon" type="button" data-close data-t-title="common.close" data-t-label="common.close"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
         </header>
-        <div class="page"><div class="col" id="settingsBody"></div></div>
+        <div class="page"><div class="col" id="settingsBody">
+          <div class="tabs" id="settingsTabs" role="tablist" data-t-label="set.title">
+            <button id="generalTab" type="button" role="tab" aria-controls="generalPane" data-t="set.general"></button>
+            <button id="routineTab" type="button" role="tab" aria-controls="routinePane" data-t="set.routine" hidden></button>
+            <button id="webhookTab" type="button" role="tab" aria-controls="webhookPane">Webhook</button>
+            <button id="telegramTab" type="button" role="tab" aria-controls="telegramPane">Telegram</button>
+          </div>
+          <p class="set-error" id="settingsProblem" role="alert"></p>
+          <p class="set-error" id="settingsLoadError" role="alert"></p>
+
+          <div id="generalPane" role="tabpanel" aria-labelledby="generalTab">
+            <div class="set">
+              <div><b id="languageName" data-t="set.language"></b><p class="muted" id="languageNote" data-t="set.languageNote"></p></div>
+              <select id="language" aria-labelledby="languageName" aria-describedby="languageNote languageError"><option value="auto" data-t="set.auto"></option><option value="ko" lang="ko">한국어</option><option value="en" lang="en">English</option></select>
+              <p class="set-error" id="languageError" role="alert"></p>
+            </div>
+            <div id="generalFeatures" hidden>
+              <div class="set">
+                <div><b id="codexName">Codex (GPT)</b><p class="muted" id="feature-codex-note"></p></div>
+                <button class="switch" id="feature-codex" type="button" role="switch" aria-checked="false" aria-labelledby="codexName" aria-describedby="feature-codex-note feature-codex-error" disabled></button>
+                <p class="set-error" id="feature-codex-error" role="alert"></p>
+              </div>
+              <div class="set">
+                <div><b id="agyName">Gemini (agy)</b><p class="muted" id="feature-agy-note"></p></div>
+                <button class="switch" id="feature-agy" type="button" role="switch" aria-checked="false" aria-labelledby="agyName" aria-describedby="feature-agy-note feature-agy-error" disabled></button>
+                <p class="set-error" id="feature-agy-error" role="alert"></p>
+              </div>
+            </div>
+          </div>
+
+          <div id="routinePane" role="tabpanel" aria-labelledby="routineTab" hidden>
+            <div class="set">
+              <div><b id="flowName" data-t="routine.use"></b><p class="muted" id="feature-flow-note"></p></div>
+              <button class="switch" id="feature-flow" type="button" role="switch" aria-checked="false" aria-labelledby="flowName" aria-describedby="feature-flow-note feature-flow-error" disabled></button>
+              <p class="set-error" id="feature-flow-error" role="alert"></p>
+            </div>
+            <div class="subrows" id="routineRows" hidden>
+              <div class="set">
+                <div><b id="aisName" data-t="routine.ais"></b><p class="muted" id="feature-ais-note"></p></div>
+                <div class="set-inputs">
+                  <label><span id="gptName">GPT</span> <button class="switch" id="feature-gpt" type="button" role="switch" aria-checked="false" aria-labelledby="aisName gptName" aria-describedby="feature-ais-note feature-gpt-error" disabled></button></label>
+                  <label><span id="geminiName">Gemini</span> <button class="switch" id="feature-gemini" type="button" role="switch" aria-checked="false" aria-labelledby="aisName geminiName" aria-describedby="feature-ais-note feature-gemini-error" disabled></button></label>
+                </div>
+                <p class="set-error" id="feature-gpt-error" role="alert"></p>
+                <p class="set-error" id="feature-gemini-error" role="alert"></p>
+              </div>
+              <div class="set">
+                <div><b id="pauseName" data-t="routine.pause"></b><p class="muted" id="pauseNote" data-t="routine.pauseNote"></p></div>
+                <div class="set-inputs" role="group" aria-labelledby="pauseName" aria-describedby="pauseNote feature-pauseAt-error">
+                  <label>Claude <input class="field num" id="pauseAtClaude" type="number" min="1" max="100" step="1" disabled>%</label>
+                  <label>GPT <input class="field num" id="pauseAtCodex" type="number" min="1" max="100" step="1" disabled>%</label>
+                  <label>Gemini <input class="field num" id="pauseAtGemini" type="number" min="1" max="100" step="1" disabled>%</label>
+                  <button class="btn" id="pauseAtSave" type="button" data-t="common.save" disabled></button>
+                </div>
+                <p class="set-error" id="feature-pauseAt-error" role="alert"></p>
+              </div>
+              <div class="set">
+                <div class="wide"><b data-t="routine.repos"></b><p class="muted" id="feature-repos-note"></p></div>
+                <ul class="repos wide" id="repoList"></ul>
+                <div class="set-line wide"><input class="field path" id="repoPath" type="text" data-t-label="routine.repoPath" placeholder="C:\path\to\git\repo" aria-describedby="feature-repos-error" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn" id="repoAdd" type="button" data-t="common.add" disabled></button></div>
+                <div class="found wide" id="repoPicker" role="group" aria-labelledby="repoPickerTitle" hidden>
+                  <p id="repoPickerTitle" role="status"></p>
+                  <div id="repoChoices"></div>
+                  <p class="muted" id="repoPickerNote"></p>
+                  <div class="set-acts"><label><input id="repoPickAll" type="checkbox"><span data-t="routine.pickAll"></span></label><button class="btn" id="repoPickCancel" type="button" data-t="common.cancel"></button><button class="btn go" id="repoPickAdd" type="button" data-t="routine.addPicked"></button></div>
+                </div>
+                <p class="set-error" id="feature-repos-error" role="alert"></p>
+              </div>
+              <div class="set">
+                <div><b id="fullAccessName" data-t="routine.fullAccess"></b><p class="muted" id="feature-fullAccess-note"></p></div>
+                <button class="switch" id="feature-fullAccess" type="button" role="switch" aria-checked="false" aria-labelledby="fullAccessName" aria-describedby="feature-fullAccess-note feature-fullAccess-error" disabled></button>
+                <p class="set-error" id="feature-fullAccess-error" role="alert"></p>
+              </div>
+            </div>
+          </div>
+
+          <div id="webhookPane" role="tabpanel" aria-labelledby="webhookTab" hidden>
+            <p class="muted" data-t="hook.about"></p>
+            <div id="webhookList"></div>
+            <p class="muted" id="webhookEmpty" data-t="hook.empty" hidden></p>
+            <div class="set-acts"><button class="btn" id="webhookAdd" type="button" data-t="hook.add"></button><button class="btn" id="webhookCancel" type="button" data-t="common.cancel"></button><button class="btn go" id="webhookSave" type="button" data-t="common.save"></button></div>
+            <p class="set-status" id="webhookStatus" role="status"></p>
+          </div>
+
+          <div id="telegramPane" role="tabpanel" aria-labelledby="telegramTab" hidden>
+            <p class="set-error" id="tgLoadError" role="alert"></p>
+            <div id="tgStep1" role="group" aria-labelledby="tgTitle1" tabindex="-1">
+              <b id="tgTitle1" data-t="tg.step1"></b>
+              <p class="muted" data-t="tg.step1Note"></p>
+              <input class="field path" id="tgBotToken" type="text" data-t-label="tg.token" placeholder="123456:ABC-DEF…" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <div class="set-acts"><button class="btn go" id="tgNextStep2" type="button" data-t="tg.next"></button></div>
+            </div>
+            <div id="tgStep2" role="group" aria-labelledby="tgTitle2" tabindex="-1" hidden>
+              <b id="tgTitle2" data-t="tg.step2"></b>
+              <p class="muted" data-t="tg.step2Note"></p>
+              <div class="tg-detect"><button class="btn" id="tgDetect" type="button" data-t="tg.detect"></button><p class="set-status" id="tgDetectStatus" role="status"></p></div>
+              <div class="choices" id="tgChatList" hidden></div>
+              <label for="tgChatId" class="muted" data-t="tg.manual"></label>
+              <input class="field path" id="tgChatId" type="text" data-t-label="tg.chatId" placeholder="-1001234567890" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <div class="set-acts"><button class="btn" id="tgBackStep1" type="button" data-t="tg.back"></button><button class="btn go" id="tgNextStep3" type="button" data-t="tg.next"></button></div>
+            </div>
+            <div id="tgStep3" role="group" aria-labelledby="tgTitle3" tabindex="-1" hidden>
+              <b id="tgTitle3" data-t="tg.step3"></b>
+              <dl id="tgSummary">
+                <dt class="muted" data-t="tg.token"></dt> <dd id="tgSummaryToken"></dd>
+                <dt class="muted" data-t="tg.chatId"></dt> <dd id="tgSummaryChatId"></dd>
+              </dl>
+              <label class="tg-enable"><input id="tgEnabled" type="checkbox" checked><span data-t="tg.enable"></span></label>
+              <div class="set-acts"><button class="btn" id="tgBackStep2" type="button" data-t="tg.back"></button><button class="btn" id="tgTest" type="button" data-t="tg.test"></button><button class="btn" id="tgCancel" type="button" data-t="common.cancel"></button><button class="btn go" id="tgSave" type="button" data-t="common.save"></button></div>
+              <p class="set-status" id="tgStatus" role="status"></p>
+            </div>
+          </div>
+        </div></div>
       </section>
   </main>
 

@@ -2546,7 +2546,7 @@ export class FlowEngine extends EventEmitter {
     const unlisted = starting ? policy.comboProblem(c.ai, c.model, c.effort) : null;
     if (unlisted) return [`${where}: ${unlisted}`];
     if (!writes) return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
-    if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음(설정 화면의 Allow implementation에서 켬)`];
+    if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음(설정 > 작업 루틴의 "구현 허용"에서 켬)`];
     if (c.ai === 'gemini' && !this.caps.gemini.fullWrite) return [`${where}: gemini 구현 쓰기를 실측으로 확인하지 못함`];
     return [];
   }

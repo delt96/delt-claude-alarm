@@ -20,8 +20,8 @@ const PORT = 7941;
 const FLOW = `${FEATURES}/flow`;
 const META = '/api/flows/meta';
 const RUNS = '/api/flows/runs';
-const REFUSED = 'Features can be changed only in a dashboard opened on the hub PC';
-const RECOVERING = 'Flow is still recovering earlier runs. Try again in a moment.';
+const REFUSED = 'These settings can be changed only in a dashboard opened on the hub PC';
+const RECOVERING = 'Routine is still recovering earlier runs. Try again in a moment.';
 const ENDING = 'An AI call is still ending. Try again in a moment.';
 
 type Fixture = ReturnType<typeof featureHub>;

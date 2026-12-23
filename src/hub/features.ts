@@ -307,7 +307,7 @@ export class FeatureSettings {
 
   private requireFlow(): FlowManager {
     const manager = this.host.flow();
-    if (!manager) throw new SettingsError(409, 'Turn Flow on first');
+    if (!manager) throw new SettingsError(409, 'Turn Routine on first');
     return manager;
   }
 
@@ -322,7 +322,7 @@ export class FeatureSettings {
     updateConfig((config) => {
       const saved = savedFlow(config);
       // A block with only the changed key would count as full access allowed and keep the next turn-on from writing the defaults.
-      if (!saved) throw new SettingsError(409, 'flow is missing from config.json. Turn Flow off and on again to write it');
+      if (!saved) throw new SettingsError(409, 'flow is missing from config.json. Turn Routine off and on again to write it');
       mutate(saved);
     });
     this.host.flowConfigChanged();

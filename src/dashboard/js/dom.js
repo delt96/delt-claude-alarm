@@ -1,4 +1,5 @@
 import { agoText, messageTime, waitingText } from './format.js';
+import { state } from './state.js';
 
 export function $(selector) {
   return document.querySelector(selector);
@@ -7,6 +8,16 @@ export function $(selector) {
 // Writing the same text again would drop the reader's selection.
 export function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
+}
+
+// A browser takes the focus away from a control that gets disabled. It gets it back with the lock gone, unless the person
+// has gone on to another one: settings.js then forgets it.
+export function lock(control, locked) {
+  if (locked && control === document.activeElement) state.lockedFocus = control;
+  control.disabled = locked;
+  if (locked || state.lockedFocus !== control) return;
+  state.lockedFocus = null;
+  control.focus();
 }
 
 const made = new WeakMap();  // child -> { key, markup } it was made from

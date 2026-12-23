@@ -2,7 +2,6 @@
 import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { HubServer } from '../src/hub/server.js';
 import { Notifier } from '../src/hub/notifier.js';
 import { loadConfig, saveConfig } from '../src/shared/config.js';
@@ -12,7 +11,6 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 't';
 const FULL = '8662133800:AAH-real-token-value';
 const MASKED = `${FULL.slice(0, 8)}...`;
-const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
 
 async function withHub(fn: () => Promise<void>): Promise<void> {
   const hub = new HubServer({ hub: { host: '127.0.0.1', port: PORT, token: TOKEN } } as any);
@@ -45,13 +43,6 @@ test('a masked token with no stored token is rejected', async () => {
     assert.equal(r.status, 400);
     assert.equal(loadConfig().telegram, undefined);
   });
-});
-
-test('the dashboard sends the masked token to the hub instead of refusing to save', () => {
-  const start = html.indexOf("$('#tgSave').addEventListener");
-  const end = html.indexOf('// Refresh relative times', start);
-  assert.ok(start > 0 && end > start, 'tgSave anchors not found');
-  assert.doesNotMatch(html.slice(start, end), /Bot Token is masked/);
 });
 
 test('configuring the notifier with no Telegram bot stops Telegram notifications', async () => {

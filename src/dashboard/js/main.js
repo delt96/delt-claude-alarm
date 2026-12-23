@@ -12,11 +12,12 @@ import { initPermissions } from './permissions.js';
 import { initQuestions } from './questions.js';
 import { refresh, refreshAll, register } from './render.js';
 import { initSessions } from './sessions.js';
+import { allowSettings, initSettings, openSettings } from './settings.js';
 import { connect, on, send } from './socket.js';
 import { loadStored, state } from './state.js';
 import { initTheme } from './theme.js';
 import { initUsage } from './usage.js';
-import { initViews, offerRoutines, openView } from './views.js';
+import { initViews, offerRoutines } from './views.js';
 import { initWorkflows } from './workflows.js';
 
 const QUIET_MS = 1000;
@@ -54,16 +55,14 @@ function takeLanguage({ setting }) {
 
 function takeFeatures({ features }) {
   const has = (name) => Array.isArray(features) && features.includes(name);
-  state.canConfigure = has('feature_settings');
+  allowSettings(has('feature_settings'));
   offerRoutines(has('flow'));
 }
 
 // The Routines page calls these from inside its iframe.
 function answerRoutinesPage() {
   window.canOpenFeatureSettings = () => state.canConfigure;
-  window.openFeatureSettings = () => {
-    if (state.canConfigure && openView('settings')) state.settingsPane = 'routine';
-  };
+  window.openFeatureSettings = () => { if (state.canConfigure) openSettings('routine'); };
 }
 
 export function start() {
@@ -88,6 +87,7 @@ export function start() {
   initNotifications();
   initUsage();
   initNew();
+  initSettings();
   answerRoutinesPage();
   on('language', takeLanguage);
   on('hub_info', takeFeatures);

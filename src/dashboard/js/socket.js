@@ -11,6 +11,10 @@ export function on(type, handler) {
   handlers().set(type, [...(handlers().get(type) ?? []), handler]);
 }
 
+function tell(message) {
+  for (const handler of handlers().get(message?.type) ?? []) handler(message);
+}
+
 export function send(message) {
   if (state.ws?.readyState !== WebSocket.OPEN) return false;
   state.ws.send(JSON.stringify(message));
@@ -27,6 +31,8 @@ export function connect() {
     state.ws = ws;
     state.connected = true;
     refresh('connection');
+    // Not from the hub: for whoever has read something over HTTP, which the hub may have changed in the meantime.
+    tell({ type: 'connected' });
   };
   ws.onclose = async () => {
     state.ws = null;
@@ -39,6 +45,6 @@ export function connect() {
   ws.onmessage = ({ data }) => {
     let message;
     try { message = JSON.parse(data); } catch { return; }
-    for (const handler of handlers().get(message?.type) ?? []) handler(message);
+    tell(message);
   };
 }

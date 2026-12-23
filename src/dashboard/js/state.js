@@ -36,7 +36,26 @@ function fresh() {
     workflows: [],
     canConfigure: false,
     routinesOffered: false,
-    settingsPane: undefined,
+    settingsPane: undefined,  // the tab: 'general' | 'routine' | 'webhook' | 'telegram'
+    // What goes wrong there is kept as { text } from the hub, or { key, params }: see request.js.
+    settings: {
+      language: null,  // the one that was chosen, until the hub tells it
+      savingLanguage: false,
+      languageError: null,
+      features: null,  // null until they are read
+      logins: null,
+      featuresRead: 0,  // the newest read: the answer to an older one is dropped
+      loginsRead: 0,
+      loadError: null,
+      busy: new Map(),  // row -> the value that was pressed, while its request is out
+      ended: new Set(),  // rows whose request has ended, but whose result has not been read yet
+      errors: new Map(),
+      pauseEdits: {},  // only the percentages typed over the saved ones, so that a push does not undo them
+      picker: null,  // the repositories found inside a typed folder: { rows, picked, note }
+    },
+    webhook: { rows: null, lastRow: 0, read: 0, ready: false, failed: false, saving: false, edits: 0, status: null },
+    telegram: { step: 1, read: 0, ready: false, failed: null, loadError: null, saving: false, status: null, detect: null, chats: [] },
+    lockedFocus: null,  // the control that had the focus when it was locked
     language: 'en',
     languageSetting: 'auto',
     connected: false,

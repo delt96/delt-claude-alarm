@@ -319,7 +319,7 @@
 <body>
 <div class="app" id="flowApp" data-view="edit">
   <header class="topbar">
-    <nav class="view-tabs" aria-label="Flow 화면">
+    <nav class="view-tabs" aria-label="작업 루틴 화면">
       <button id="viewEdit" type="button" aria-pressed="true">흐름 편집</button>
       <button id="viewRuns" type="button" aria-pressed="false">실행 기록</button>
     </nav>
@@ -710,7 +710,7 @@
     if (!metaFlow) return ['흐름을 고르세요'];
     const seenAiReasons = new Set();
     const keepReason = (line) => {
-      const reason = line.match(/: ((?:Codex\(GPT\)|Gemini)가 꺼져 있음\(설정 화면의 Models in Flow에서 켬\)|Claude 조합이 없음\(config\.json의 flow\.combos\))$/)?.[1];
+      const reason = line.match(/: ((?:Codex\(GPT\)|Gemini)가 꺼져 있음\(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬\)|Claude 조합이 없음\(config\.json의 flow\.combos\))$/)?.[1];
       if (!reason) return true;
       if (seenAiReasons.has(reason)) return false;
       seenAiReasons.add(reason);
@@ -1907,9 +1907,9 @@
   function settingsHints(meta, defs) {
     if (!meta) return [];
     const hints = [];
-    if (!meta.repos.length) hints.push('등록된 저장소가 없습니다. 설정 화면의 Repositories에서 추가하세요.');
+    if (!meta.repos.length) hints.push('등록된 저장소가 없습니다. 설정 > 작업 루틴의 "저장소"에서 추가하세요.');
     if (defs && defs.allowFullAccess === false && meta.flows.some((f) => ((f.def && f.def.nodes) || []).some((n) => n.kind === 'implement'))) {
-      hints.push('구현 단계가 있는 흐름을 실행하려면 설정 화면의 Allow implementation (full access)을 켜세요.');
+      hints.push('구현 단계가 있는 흐름을 실행하려면 설정 > 작업 루틴의 "구현 허용(전체 권한)"을 켜세요.');
     }
     return hints;
   }
@@ -3575,7 +3575,7 @@
     const defs = await readLatestDefs();
     state.editBusy = false;
     if (!defs) {
-      state.editMsg = { text: '정의를 다시 읽지 못함(' + (state.defsError || (state.flowOff ? 'Flow가 꺼져 있음' : '알 수 없는 오류')) + ') — 편집 내용은 그대로입니다', ok: false, reload: true };
+      state.editMsg = { text: '정의를 다시 읽지 못함(' + (state.defsError || (state.flowOff ? '작업 루틴이 꺼져 있음' : '알 수 없는 오류')) + ') — 편집 내용은 그대로입니다', ok: false, reload: true };
     } else if (!revert && edit.origin !== 'own') {
       edit.hash = defs.hash;
       state.editMsg = { text: '파일을 다시 읽었습니다 — 다시 저장하세요', ok: true };
@@ -3626,7 +3626,7 @@
     if (usable) el.value = usable.value;
   }
 
-  // The dashboard around this page answers whether this connection may use Features; a tab opened on its own has none.
+  // The dashboard around this page answers whether this connection may change the settings of Routine; a tab opened on its own has none.
   function canOpenSettings() {
     try {
       const { canOpenFeatureSettings } = window.parent;
@@ -3676,7 +3676,7 @@
     const notice = $('#notice');
     const parts = [];
     if (state.flowOff) {
-      parts.push('<div class="warn">Flow가 꺼졌습니다. 대시보드의 Settings &gt; Features에서 다시 켤 수 있습니다.'
+      parts.push('<div class="warn">작업 루틴이 꺼졌습니다. 설정 &gt; 작업 루틴에서 다시 켤 수 있습니다.'
         + '<span id="offKept"' + (hasUnsavedEdit() ? '' : ' hidden') + '> 저장하지 않은 편집은 이 화면에 남아 있습니다.</span></div>');
     }
     if (state.metaError) parts.push('<div class="err">흐름 정보를 읽지 못함: ' + esc(state.metaError) + '</div>');
@@ -3739,7 +3739,7 @@
     const why = runBlockedReasons(flow);
     const missing = !$('#repoSelect').value || !$('#docSelect').value || !$('#instruction').value.trim();
     $('#runBtn').disabled = state.flowOff || !state.meta || state.meta.empty || why.length > 0 || missing || changed;
-    $('#runBtn').title = state.flowOff ? 'Flow가 꺼져 있습니다' : changed ? '고친 내용을 저장한 뒤 실행하세요'
+    $('#runBtn').title = state.flowOff ? '작업 루틴이 꺼져 있습니다' : changed ? '고친 내용을 저장한 뒤 실행하세요'
       : why.length ? why.join('\n') : missing ? '저장소·문서 폴더·작업 지시를 채우세요' : '';
   }
 
@@ -4752,7 +4752,7 @@
     if (has('review.maxRework')) parts.push(numberHtml('review.maxRework', node.review && node.review.maxRework, '되돌림 횟수(0~5)', '기본 2'));
     if (node.kind === 'review') parts.push(instruction, failure);
     if (has('fullAccess')) {
-      parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span id="editFullAccess">' + fullAccessText() + '</span><span class="why">설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.</span></div>');
+      parts.push('<div class="ro"><span>작업폴더 전체 권한</span><span id="editFullAccess">' + fullAccessText() + '</span><span class="why">설정 &gt; 작업 루틴의 "구현 허용(전체 권한)" 하나로 모든 구현 단계에 걸립니다.</span></div>');
     }
     return '<div class="node-form">' + parts.join('') + '</div>';
   }

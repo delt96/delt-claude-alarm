@@ -1,6 +1,7 @@
 import { $, keyed, setText } from './dom.js';
 import { t } from './i18n.js';
 import { refresh, register } from './render.js';
+import { request, wordsOf } from './request.js';
 import { openCreated } from './sessions.js';
 import { on } from './socket.js';
 import { state } from './state.js';
@@ -38,9 +39,8 @@ function drawNew() {
   // Not disabled, which would take the focus away from it.
   $('#codexCreate').setAttribute('aria-disabled', String(state.creating));
   setText($('#codexCreate'), t(state.creating ? 'new.creating' : 'new.create'));
-  const error = state.createError;
-  $('#codexError').hidden = !error;
-  setText($('#codexError'), error ? error.text ?? t(error.key, error.params) : '');
+  $('#codexError').hidden = !state.createError;
+  setText($('#codexError'), wordsOf(state.createError));
 }
 
 async function copy(id) {
@@ -77,19 +77,6 @@ async function loadFolders() {
   }));
 }
 
-// Returns { sessionId } or { error }.
-async function requestChat(adapterId, cwd) {
-  const res = await fetch('/api/codex/threads', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ adapterId, cwd }),
-  }).catch(() => null);
-  if (!res) return { error: { key: 'common.offline' } };
-  const body = await res.json().catch(() => ({}));
-  if (res.ok) return { sessionId: body.sessionId };
-  return { error: body.error ? { text: body.error } : { key: 'common.failed', params: { status: res.status } } };
-}
-
 async function createChat() {
   const box = $('#codexFolder');
   const folder = box.value.trim();
@@ -99,7 +86,7 @@ async function createChat() {
   state.opensCreated = true;
   state.createError = null;
   refresh('new');
-  const { sessionId, error = null } = await requestChat(adapterId, folder);
+  const { sessionId, error = null } = await request('/api/codex/threads', { adapterId, cwd: folder });
   state.creating = false;
   state.createError = error;
   refresh('new');

@@ -120,8 +120,8 @@ test('a disabled AI has no combos but stays in the file settings', () => {
   assert.deepEqual(policy.problems(), []);
   assert.equal(new FlowPolicy({ combos: combos.slice(0, 1), disabledAis: ['codex'] }).isEmpty(), false);
   assert.deepEqual(new FlowPolicy({ combos }).disabledAis(), []);
-  assert.equal(aiOffReason('codex'), 'Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)');
-  assert.equal(aiOffReason('gemini'), 'Gemini가 꺼져 있음(설정 화면의 Models in Flow에서 켬)');
+  assert.equal(aiOffReason('codex'), 'Codex(GPT)가 꺼져 있음(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬)');
+  assert.equal(aiOffReason('gemini'), 'Gemini가 꺼져 있음(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬)');
 });
 
 test('a listed model is allowed only while its AI is on', () => {

@@ -363,7 +363,7 @@ export class HubServer {
     }
     if (isSettingsRoute(url.pathname)) {
       if (this.canConfigure(req)) void this.features.handleHttp(req, res, url.pathname);
-      else this.jsonResponse(res, 403, { error: 'Features can be changed only in a dashboard opened on the hub PC' });
+      else this.jsonResponse(res, 403, { error: 'These settings can be changed only in a dashboard opened on the hub PC' });
       return;
     }
 
