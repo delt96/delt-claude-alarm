@@ -4,6 +4,7 @@ export const HUB_TEXT = {
   reply: ['답', 'Reply'],
   question: ['질문', 'Question'],
   questions: ['질문 {n}개', 'Questions ({n})'],
+  more: ['(외 {n}개)', '(+{n} more)'],
   agyError: ['agy가 오류로 멈췄습니다', 'agy turn ended with an error'],
   workflowDone: ['워크플로 완료: {name}', 'Workflow done: {name}'],
   workflowFailed: ['워크플로 실패: {name}', 'Workflow failed: {name}'],

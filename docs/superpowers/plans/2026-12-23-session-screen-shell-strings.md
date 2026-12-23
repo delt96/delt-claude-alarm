@@ -316,6 +316,7 @@
 | `reply` | 데스크톱·Webhook·텔레그램 제목 `[세션] …` | 답 | Reply |
 | `question` | 위와 같음, 텔레그램 질문 제목 | 질문 | Question |
 | `questions` | 텔레그램 질문 제목(여러 개) | 질문 {n}개 | Questions ({n}) |
+| `more` | 질문이 여러 개일 때 알림 내용의 끝 | (외 {n}개) | (+{n} more) |
 | `agyError` | agy 턴이 오류로 끝났을 때의 제목 | agy가 오류로 멈췄습니다 | agy turn ended with an error |
 | `workflowDone` | 워크플로 알림 제목 | 워크플로 완료: {name} | Workflow done: {name} |
 | `workflowFailed` | 워크플로 알림 제목 | 워크플로 실패: {name} | Workflow failed: {name} |

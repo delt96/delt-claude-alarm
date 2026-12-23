@@ -888,7 +888,7 @@ export class HubServer {
         this.broadcastToDashboards({ type: 'question', ...request });
         const label = this.getSessionLabel(this.sessions.get(request.sessionId));
         // The bot sends the question with its own buttons, so the desktop notice leaves Telegram out.
-        void this.notifier.notifyWithSession(undefined, undefined, `[${label}] ${hubText(this.language(), 'question')}`, questionSummary(request), 'warning');
+        void this.notifier.notifyWithSession(undefined, undefined, `[${label}] ${hubText(this.language(), 'question')}`, questionSummary(request, this.language()), 'warning');
         void this.telegramBot?.sendQuestion(request.sessionId, label, request);
         break;
       }

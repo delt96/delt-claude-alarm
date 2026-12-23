@@ -81,6 +81,7 @@ test('the question and reply notices and the Telegram test are written in the la
   send(ch.ws, { type: 'reply', sessionId: 's-ko', content: 'done' });
   await settle();
   assert.deepEqual(desktop.map((args) => args[2]), ['[s-ko] 질문', '[s-ko] 답']);
+  assert.equal(desktop[0][3], 'Which color do you prefer? (외 1개)');
 
   const real = globalThis.fetch;
   const sent: string[] = [];
