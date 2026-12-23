@@ -319,6 +319,41 @@ test('the pause percentages are saved and used without a restart', async (t) => 
   assert.deepEqual((await fx.get(META)).json.pauseAt, at);
 });
 
+test('a lowered percentage stops the next call and another model finishes the run', async (t) => {
+  const fx = featureHub(t, PORT);
+  gitRepo(fx.repo);
+  const def = linearDef('drafting', [{ id: 'draft', kind: 'write', roles: [{ ai: 'codex', model: 'codex-m', effort: 'high' }] }]);
+  const definitions = path.join(fx.dir, 'definitions.json');
+  fs.writeFileSync(definitions, JSON.stringify([def]));
+  const stored = fs.readFileSync(definitions);
+  await fx.start({
+    config: { flow: fx.flowConfig },
+    flow: {
+      limits: async (ai, model) => {
+        const now = Date.now();
+        const limits = ai === 'codex' ? { fiveHour: { usedPercent: 30, resetsAt: now + 3_600_000 }, updatedAt: now } : null;
+        return { ai, model, limits, readAt: now };
+      },
+    },
+  });
+  await accepted(fx, PAUSE_AT, { claude: 80, codex: 20, gemini: 85 });
+
+  const { id } = await fx.startRun(def.id);
+  const waiting = await until(() => fx.run(id), (run) => run.steps.draft.pause);
+  const { pause } = waiting.steps.draft;
+  assert.ok(pause?.kind === 'limit_wait');
+  assert.deepEqual([waiting.steps.draft.status, pause.ai, pause.threshold], ['limit_wait', 'codex', '5시간 사용 20% 이상이면 차단']);
+  assert.equal(fx.agent.calls.length, 0);
+
+  await accepted(fx, `${RUNS}/${id}/limit`, {
+    nodeId: 'draft', visit: pause.visit, action: 'use', picks: [{ list: 0, role: { ai: 'claude', model: 'claude-m', effort: 'low' } }],
+  });
+  const done = await until(() => fx.run(id), (run) => run.finishedAt !== undefined);
+  assert.equal(done.steps.draft.status, 'done');
+  assert.deepEqual(fx.agent.calls.map((call) => [call.ai, call.model, call.effort]), [['claude', 'claude-m', 'low']]);
+  assert.deepEqual(fs.readFileSync(definitions), stored);
+});
+
 test('a wrong percentage changes nothing', async (t) => {
   const { fx } = await startHub(t);
   const at = { claude: 70, codex: 20, gemini: 100 };
