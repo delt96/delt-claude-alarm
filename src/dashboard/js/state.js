@@ -1,0 +1,100 @@
+const MSG_STORAGE_KEY = 'claude-alarm-messages';
+const MSG_LIMIT = 5;
+const META_STORAGE_KEY = 'claude-alarm-session-meta';
+
+function fresh() {
+  return {
+    ws: null,
+    sessions: {},
+    selectedSession: null,
+    messages: {},
+    notifications: [],
+    pendingImage: null,
+    unread: {},
+    waitingReply: {},
+    permissionRequests: {},  // sessionId -> [{ requestId, toolName, description, inputPreview, timestamp, resolved, behavior }]
+    sessionMeta: { names: {}, order: [] },  // custom names + order, keyed by volatile sessionId
+    codexAdapters: [],
+    pendingSelect: null,
+    scrollToEnd: false,
+    scrollPinned: true,
+    closeArmed: null,
+    controlPending: {},
+    clearArmed: null,
+    questionDrafts: {},  // requestId -> { questionId: { choice, other } }
+    composing: false,
+    usageLimits: null,
+    workflows: [],
+    workflowChips: {},
+    canConfigure: false,
+    settingsPane: undefined,
+    language: 'en',
+    languageSetting: 'auto',
+    connected: false,
+    view: 'chat',  // 'chat' | 'new' | 'routines' | 'settings'
+    pane: 'list',  // 'list' | 'main'
+    railOpen: false,
+    unseenNotifications: 0,
+    drafts: {},  // sessionId -> { text, image }
+  };
+}
+
+export const state = fresh();
+
+export function resetState() {
+  for (const key of Object.keys(state)) delete state[key];
+  Object.assign(state, fresh());
+}
+
+export function saveMessages() {
+  try {
+    const data = {};
+    for (const [sid, msgs] of Object.entries(state.messages)) {
+      if (msgs.length) {
+        // Exclude imageData to save localStorage space
+        data[sid] = msgs.slice(-MSG_LIMIT).map(m => {
+          if (m.imageData) return { ...m, imageData: null, imageName: m.imageName ? '[image] ' + m.imageName : null };
+          return m;
+        });
+      }
+    }
+    localStorage.setItem(MSG_STORAGE_KEY, JSON.stringify(data));
+  } catch {}
+}
+
+export function saveSessionMeta() {
+  try { localStorage.setItem(META_STORAGE_KEY, JSON.stringify(state.sessionMeta)); } catch {}
+}
+
+function loadMessages() {
+  try {
+    const raw = localStorage.getItem(MSG_STORAGE_KEY);
+    if (raw) {
+      const data = JSON.parse(raw);
+      for (const [sid, msgs] of Object.entries(data)) {
+        if (Array.isArray(msgs) && msgs.length) state.messages[sid] = msgs;
+      }
+    }
+  } catch {}
+}
+
+// Keyed by sessionId, which is volatile: same id survives a browser refresh
+// (terminal stays alive) but changes on reconnect/server restart, so renamed
+// names and custom order naturally reset when a session truly ends.
+function loadSessionMeta() {
+  try {
+    const raw = localStorage.getItem(META_STORAGE_KEY);
+    if (raw) {
+      const data = JSON.parse(raw);
+      state.sessionMeta = {
+        names: (data && typeof data.names === 'object' && data.names) || {},
+        order: Array.isArray(data && data.order) ? data.order : [],
+      };
+    }
+  } catch {}
+}
+
+export function loadStored() {
+  loadMessages();
+  loadSessionMeta();
+}

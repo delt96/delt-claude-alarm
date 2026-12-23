@@ -1,0 +1,159 @@
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { Window } from 'happy-dom';
+// @ts-expect-error plain browser module without types
+import { loadStored, resetState, saveMessages, saveSessionMeta, state } from '../src/dashboard/js/state.js';
+// @ts-expect-error plain browser module without types
+import { esc, stripMarkdown } from '../src/dashboard/js/text.js';
+// @ts-expect-error plain browser module without types
+import { agoText, formatClock, formatDuration, formatTokens, messageTime, waitingText } from '../src/dashboard/js/format.js';
+// @ts-expect-error plain browser module without types
+import { applyLanguage, resolveLanguage, setLanguageSetting, t } from '../src/dashboard/js/i18n.js';
+// @ts-expect-error plain browser module without types
+import { STRINGS } from '../src/dashboard/js/strings.js';
+
+beforeEach(() => resetState());
+
+test('values are put in once and as they are', () => {
+  setLanguageSetting('en');
+  assert.equal(t('row.waitPermission', { tool: '{tool} $& <b>' }), 'Permission: {tool} $& <b>');
+  assert.throws(() => t('row.nothing'));
+});
+
+test('every screen text has both languages with the same parameters', () => {
+  const names = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+  for (const [key, [ko, en]] of Object.entries(STRINGS as Record<string, [string, string]>)) {
+    assert.ok(ko.trim() && en.trim(), key);
+    assert.deepEqual(names(ko), names(en), key);
+  }
+});
+
+test('the automatic language is Korean only for a Korean browser', () => {
+  assert.deepEqual(['ko-KR', 'en-US', 'ja', undefined].map((l) => resolveLanguage('auto', l)), ['ko', 'en', 'en', 'en']);
+  assert.equal(resolveLanguage('auto', 'ko'), 'ko');
+  assert.equal(resolveLanguage('auto', 'kok-IN'), 'en');
+  assert.equal(resolveLanguage('ko', 'en-US'), 'ko');
+  assert.equal(resolveLanguage('en', 'ko-KR'), 'en');
+});
+
+test('setting the language reports a change once', () => {
+  assert.equal(setLanguageSetting('ko'), true);
+  assert.equal(setLanguageSetting('ko'), false);
+  assert.equal(state.language, 'ko');
+  assert.equal(state.languageSetting, 'ko');
+});
+
+test('applyLanguage fills the marked texts and attributes', () => {
+  setLanguageSetting('en');
+  const { document } = new Window();
+  document.body.innerHTML = '<b data-t="common.save"></b><i data-t-title="common.close" data-t-label="common.back" data-t-placeholder="auth.token"></i>';
+  applyLanguage(document);
+  const i = document.querySelector('i')!;
+  assert.equal(document.querySelector('b')!.textContent, 'Save');
+  assert.deepEqual(['title', 'aria-label', 'placeholder'].map((n) => i.getAttribute(n)), ['Close', 'Back to the list', 'Token']);
+});
+
+test('messageTime shows the clock today and the date on other days', () => {
+  setLanguageSetting('en');
+  const now = new Date(2026, 11, 23, 14, 0).getTime();
+  const at = (d: number, h: number, m: number) => new Date(2026, 11, d, h, m).getTime();
+  assert.equal(messageTime(at(23, 9, 5), now).text, '09:05');
+  assert.equal(messageTime(at(22, 14, 0), now).text, '12/22');
+  assert.equal(messageTime(at(22, 23, 59), now).text, '12/22');
+  assert.equal(messageTime(at(23, 0, 0), now).text, '00:00');
+  assert.equal(messageTime(at(23, 23, 59), at(24, 0, 0)).text, '12/23');
+  const en = messageTime(at(22, 14, 41), now).title;
+  setLanguageSetting('ko');
+  const ko = messageTime(at(22, 14, 41), now).title;
+  assert.match(en, /2026/);
+  assert.match(ko, /2026\. 12\. 22\./);
+});
+
+test('durations and ages are written in the current language', () => {
+  const now = new Date(2026, 11, 23, 14, 0).getTime();
+  setLanguageSetting('ko');
+  assert.deepEqual([5000, 60_000, 3_900_000].map(formatDuration), ['5초', '1분', '1시간 5분']);
+  assert.equal(formatDuration(-1), '');
+  assert.equal(waitingText(now - 120_000, now), '2분째');
+  assert.deepEqual([1000, 30_000, 120_000, 7_200_000].map((d) => agoText(now - d, now)), ['방금', '30초 전', '2분 전', '2시간 전']);
+  assert.equal(agoText(undefined, now), '시각 모름');
+  setLanguageSetting('en');
+  assert.equal(waitingText(now - 120_000, now), '2m');
+  assert.equal(agoText(now - 120_000, now), '2m ago');
+});
+
+test('tokens and clock keep the old form', () => {
+  assert.deepEqual([0, 999, 1500, 999_500].map(formatTokens), ['', '999', '2k', '1.0M']);
+  assert.equal(formatClock(new Date(2026, 0, 1, 7, 3).getTime()), '07:03');
+  assert.equal(formatClock(undefined), '');
+});
+
+test('esc is safe in text and attributes and stripMarkdown leaves plain text', () => {
+  assert.equal(esc('<a b="1" c=\'2\'>&'), '&lt;a b=&quot;1&quot; c=&#39;2&#39;&gt;&amp;');
+  assert.equal(esc(null), '');
+  assert.equal(stripMarkdown('## 제목\n\n**굵게** `x`\n- 하나'), '제목\n굵게 x\n· 하나');
+});
+
+test('stored messages and session names keep their keys and shape', (tc) => {
+  const store = new Map<string, string>();
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) },
+  });
+  tc.after(() => {
+    if (before) Object.defineProperty(globalThis, 'localStorage', before);
+    else delete (globalThis as any).localStorage;
+  });
+  state.messages = { a: Array.from({ length: 7 }, (_, n) => ({ text: String(n) })), b: [], c: [{ imageData: 'x', imageName: 'p.png' }] };
+  state.sessionMeta = { names: { a: 'A' }, order: ['c', 'a'] };
+  saveMessages();
+  saveSessionMeta();
+  const saved = JSON.parse(store.get('claude-alarm-messages')!);
+  assert.deepEqual(Object.keys(saved), ['a', 'c']);
+  assert.deepEqual(saved.a.map((m: { text: string }) => m.text), ['2', '3', '4', '5', '6']);
+  assert.deepEqual(saved.c, [{ imageData: null, imageName: '[image] p.png' }]);
+  assert.equal(store.get('claude-alarm-session-meta'), '{"names":{"a":"A"},"order":["c","a"]}');
+
+  resetState();
+  loadStored();
+  assert.deepEqual(Object.keys(state.messages), ['a', 'c']);
+  assert.deepEqual(state.sessionMeta, { names: { a: 'A' }, order: ['c', 'a'] });
+
+  resetState();
+  store.set('claude-alarm-messages', '{broken');
+  store.set('claude-alarm-session-meta', '{"names":null}');
+  loadStored();
+  assert.deepEqual(state.messages, {});
+  assert.deepEqual(state.sessionMeta, { names: {}, order: [] });
+});
+
+test('resetState makes new objects', () => {
+  state.messages.a = [1];
+  state.sessionMeta.order.push('a');
+  state.drafts.a = { text: 'x', image: null };
+  state.extra = 1;
+  resetState();
+  assert.deepEqual([state.messages, state.sessionMeta, state.drafts, 'extra' in state], [{}, { names: {}, order: [] }, {}, false]);
+  assert.deepEqual([state.view, state.pane, state.connected, state.railOpen, state.unseenNotifications, state.languageSetting], ['chat', 'list', false, false, 0, 'auto']);
+});
+
+test('nothing touches the page while it loads', async (tc) => {
+  const names = ['document', 'window', 'localStorage'] as const;
+  const before = names.map((n) => [n, Object.getOwnPropertyDescriptor(globalThis, n)] as const);
+  for (const n of names) {
+    Object.defineProperty(globalThis, n, { configurable: true, get: () => { throw new Error(`${n} read while loading`); } });
+  }
+  tc.after(() => {
+    for (const [n, d] of before) {
+      if (d) Object.defineProperty(globalThis, n, d);
+      else delete (globalThis as any)[n];
+    }
+  });
+  const dir = new URL('../src/dashboard/js/', import.meta.url);
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.js') && f !== 'boot.js');
+  assert.ok(files.length >= 6);
+  // The query makes each file run again instead of coming from the module cache.
+  for (const f of files) await import(`${new URL(f, dir).href}?fresh`);
+});
