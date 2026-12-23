@@ -37,7 +37,7 @@ function drawNew() {
   }
   drawAdapters();
   // Not disabled, which would take the focus away from it.
-  $('#codexCreate').setAttribute('aria-disabled', String(state.creating));
+  $('#codexCreate').setAttribute('aria-disabled', String(state.creating !== null));
   setText($('#codexCreate'), t(state.creating ? 'new.creating' : 'new.create'));
   $('#codexError').hidden = !state.createError;
   setText($('#codexError'), wordsOf(state.createError));
@@ -82,12 +82,12 @@ async function createChat() {
   const folder = box.value.trim();
   const adapterId = $('#codexAdapter').value;
   if (!folder || !adapterId || state.creating) return;
-  state.creating = true;
+  state.creating = folder;
   state.opensCreated = true;
   state.createError = null;
   refresh('new');
   const { sessionId, error = null } = await request('/api/codex/threads', { adapterId, cwd: folder });
-  state.creating = false;
+  state.creating = null;
   state.createError = error;
   refresh('new');
   if (error) return;
@@ -99,6 +99,9 @@ export function initNew() {
   register('new', drawNew);
   for (const button of document.querySelectorAll('[data-copy]')) button.addEventListener('click', () => copy(button.dataset.copy));
   $('#codexAdapter').addEventListener('change', loadFolders);
+  const box = $('#codexFolder');
+  box.addEventListener('compositionstart', () => { state.composing = box; });
+  box.addEventListener('compositionend', () => { state.composing = null; });
   $('#newCodex').addEventListener('submit', (event) => {
     event.preventDefault();
     void createChat();

@@ -239,18 +239,6 @@ test('what was typed in the folder box stays after looking elsewhere', async () 
   assert.equal(box.value, 'C:\\half');
 });
 
-test('what is typed while a chat is being created stays', async () => {
-  const hub = deferred();
-  const page = await openNew();
-  page.reply(THREADS, () => hub.answer);
-  await page.click('#codexCreate');
-  page.type('#codexFolder', 'C:\\next');
-  hub.resolve({ body: { sessionId: 'c1' } });
-  await page.receive(connected('c1'));
-  assert.equal(page.state.selectedSession, 'c1');
-  assert.equal(page.$('#codexFolder').value, 'C:\\next');
-});
-
 // Create is pressed for 'c1'. Its session and the answer that names it arrive in the given order, one with each next().
 async function creating(page: any, first: string) {
   const hub = deferred();
@@ -261,6 +249,49 @@ async function creating(page: any, first: string) {
   const steps = first === 'session' ? [session, answer] : [answer, session];
   return { next: () => steps.shift()!() };
 }
+
+test('a created chat does not interrupt any writing in New', async () => {
+  const writes: Record<string, (page: any) => Promise<void> | void> = {
+    'the next folder': (page) => page.type('#codexFolder', 'C:\\work\\sec'),
+    'a syllable in the emptied box': (page) => {
+      page.type('#codexFolder', '');
+      page.$('#codexFolder').dispatchEvent(new page.window.Event('compositionstart', { bubbles: true }));
+    },
+    'the name of a session': (page) => { page.$('[data-id="s1"] .row-name').dispatchEvent(new page.window.Event('dblclick', { bubbles: true })); },
+  };
+  for (const first of ['session', 'answer']) {
+    for (const [what, write] of Object.entries(writes)) {
+      const page = await openNew({ sessions: [session()] });
+      const { next } = await creating(page, first);
+      await write(page);
+      const field = page.document.activeElement;
+      assert.equal(field.matches('input'), true, what);
+      const text = field.value;
+      await next();
+      await next();
+      const why = `${what}, the ${first} first`;
+      assert.deepEqual([page.state.view, page.state.selectedSession, field.value], ['new', null, text], why);
+      assert.ok(page.document.activeElement === field, why);
+      assert.ok(page.$('[data-id="c1"]'), 'the new chat is in the list');
+      field.blur();
+      await page.receive({ type: 'session_updated', session: chat('c1') });
+      assert.equal(page.state.view, 'new', 'nor does it open later by itself');
+    }
+  }
+});
+
+test('the next folder that was written and left does not keep a created chat from opening', async () => {
+  for (const first of ['session', 'answer']) {
+    const page = await openNew();
+    const { next } = await creating(page, first);
+    page.type('#codexFolder', 'C:\\next');
+    for (const type of ['compositionstart', 'compositionend']) page.$('#codexFolder').dispatchEvent(new page.window.Event(type, { bubbles: true }));
+    page.$('#codexCreate').focus();
+    await next();
+    await next();
+    assert.deepEqual([page.state.view, page.state.selectedSession, page.$('#codexFolder').value], ['chat', 'c1', 'C:\\next'], first);
+  }
+});
 
 test('whoever has chosen another session after Create keeps it', async () => {
   for (const first of ['session', 'answer']) {

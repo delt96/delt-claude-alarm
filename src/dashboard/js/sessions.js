@@ -75,7 +75,10 @@ export function selectSession(id) {
 
 function isWriting() {
   const { activeElement } = document;
-  return !composerIsEmpty() || state.composing !== null || (activeElement.matches('input, textarea') && activeElement.value !== '');
+  const inField = activeElement.matches('input, textarea') && (activeElement.value !== '' || state.composing === activeElement);
+  // The unsent text of the chosen session is not being written there, and the folder that Create was pressed for is done.
+  if (state.view === 'new') return inField && activeElement.value.trim() !== state.creating;
+  return inField || !composerIsEmpty() || state.composing !== null;
 }
 
 function openPending() {
@@ -83,9 +86,8 @@ function openPending() {
   if (!state.sessions[id]) return;
   state.pendingSelect = null;
   // The rest of what is being written, and its Enter, would go to the new chat, which runs without asking for permission.
-  if (state.view === 'chat' && isWriting()) return;
   if (state.view === 'chat' || state.view === 'new') {
-    openSession(id);
+    if (!isWriting()) openSession(id);
     return;
   }
   // Whoever has gone on to Routines or Settings meanwhile stays there and finds the new chat behind it.
