@@ -23,6 +23,7 @@ import {
 import { controlEndpoint, queryOwner } from '../codex/instance-lock.js';
 import { codexInstalled } from '../codex/transport.js';
 import { containedRealPath } from '../flow/paths.js';
+import { assetName, serveAsset } from './assets.js';
 import { AgyConversations, agyHookEffect, readAgyHookReport, type AgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
@@ -130,6 +131,7 @@ export class HubServer {
   private flowManager?: FlowManager;
   private readonly features: FeatureSettings;
   private readonly onShutdown?: () => void | Promise<void>;
+  private readonly fixedDashboardDir?: string;
   private readonly codexSupervisor: CodexControl;
   private stopping?: Promise<void>;
   private wssCodex: WebSocketServer;
@@ -160,6 +162,7 @@ export class HubServer {
       flow?: HubFlowOptions;
       features?: FeatureOptions;
       onShutdown?: () => void | Promise<void>;
+      dashboardDir?: string;
     } = {},
   ) {
     this.codexCallTimeoutMs = options.codexCallTimeoutMs ?? 60_000;
@@ -172,6 +175,7 @@ export class HubServer {
     this.token = config?.hub?.token;
     this.flowOptions = { aiInstalled: options.features?.aiInstalled, ...options.flow };
     this.onShutdown = options.onShutdown;
+    this.fixedDashboardDir = options.dashboardDir;
     if (config?.flow?.enabled === true) this.flowManager = this.makeFlowManager(config.flow);
     this.codexSupervisor = this.makeCodexControl(config?.codex, options.features);
     this.features = new FeatureSettings({
@@ -331,6 +335,12 @@ export class HubServer {
       this.serveDashboard(req, res, url);
       return;
     }
+    if (url.pathname.startsWith('/assets/') && req.method === 'GET') {
+      const name = assetName(url.pathname);
+      if (name) serveAsset(req, res, this.dashboardDir(), name);
+      else this.jsonResponse(res, 404, { error: 'Not found' });
+      return;
+    }
     if (url.pathname === '/api/login' && req.method === 'POST') {
       this.handleLogin(req, res);
       return;
@@ -429,20 +439,22 @@ export class HubServer {
       res.end();
       return;
     }
-    const candidates = dashboardDirs().map((dir) => path.join(dir, 'index.html'));
-    logger.debug(`Dashboard candidates: ${JSON.stringify(candidates)}`);
-
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        const html = fs.readFileSync(candidate, 'utf-8');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(html);
-        return;
-      }
+    const dir = this.dashboardDir();
+    logger.debug(`Dashboard folder: ${dir ?? 'not found'}`);
+    const index = dir ? path.join(dir, 'index.html') : undefined;
+    if (index && fs.existsSync(index)) {
+      const html = fs.readFileSync(index, 'utf-8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(html);
+      return;
     }
 
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<html><body><h1>claude-alarm</h1><p>Dashboard HTML not found. Reinstall the package.</p></body></html>');
+  }
+
+  private dashboardDir(): string | undefined {
+    return this.fixedDashboardDir ?? dashboardDirs().find((d) => fs.existsSync(path.join(d, 'index.html')));
   }
 
   private isShutdownLocal(req: http.IncomingMessage): boolean {
