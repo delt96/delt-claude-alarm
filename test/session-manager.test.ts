@@ -61,6 +61,29 @@ test('updateStatus ignores a value that is not a status', () => {
   assert.equal(sm.get('a')?.lastActivity, lastActivity);
 });
 
+test('waitingSince marks when waiting_input began and goes away with it', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const sm = new SessionManager();
+  sm.register(makeSession('a'));
+  assert.equal(sm.get('a')?.waitingSince, undefined);
+  assert.equal(sm.updateStatus('a', 'waiting_input')?.waitingSince, 1_000);
+  t.mock.timers.setTime(5_000);
+  assert.equal(sm.updateStatus('a', 'waiting_input')?.waitingSince, 1_000);
+  assert.equal(sm.updateStatus('a', 'working')?.waitingSince, undefined);
+  assert.equal(sm.updateStatus('a', 'waiting_input')?.waitingSince, 5_000);
+});
+
+test('registering again keeps waitingSince while the session still waits', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const sm = new SessionManager();
+  const waiting = { ...makeSession('c1'), status: 'waiting_input' as const };
+  assert.equal(sm.register(waiting).waitingSince, 1_000);
+  t.mock.timers.setTime(5_000);
+  assert.equal(sm.register({ ...waiting, waitingSince: 42 }).waitingSince, 1_000);
+  assert.equal(sm.register(makeSession('c1')).waitingSince, undefined);
+  assert.equal(sm.register(waiting).waitingSince, 5_000);
+});
+
 test('register uses title as the display name when present', () => {
   const sm = new SessionManager();
   sm.register({ ...makeSession('c1'), title: 'Fix login bug', agentKind: 'codex' as const });

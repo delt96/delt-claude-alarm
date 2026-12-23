@@ -669,7 +669,7 @@ export class TelegramBot {
       const from = final.source && final.source !== 'telegram' ? ` (${this.t(`source.${final.source}`)})` : '';
       return `${message.html}\n\n✅ <b>${this.shown(final.answers?.[qid] ?? '')}</b>${from}`;
     }
-    return `${message.html}\n\n${final.state === 'closed' ? `<i>${this.t('closed')}</i>` : `⌛ <b>${this.t('expired')}</b>`}`;
+    return `${message.html}\n\n${final.state === 'expired' ? `⌛ <b>${this.t('expired')}</b>` : `<i>${this.t(final.state)}</i>`}`;
   }
 
   private shown(answer: string): string {

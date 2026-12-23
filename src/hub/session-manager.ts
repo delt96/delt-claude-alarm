@@ -1,11 +1,11 @@
-import { isSessionStatus, type SessionControlState, type SessionInfo } from '../shared/types.js';
+import { isSessionStatus, type SessionControlState, type SessionInfo, type SessionStatus } from '../shared/types.js';
 import { isControlKind } from '../shared/control-protocol.js';
 import { isValidPeerName } from '../shared/peer-name.js';
 
 export class SessionManager {
   private sessions = new Map<string, SessionInfo>();
 
-  register(session: SessionInfo): void {
+  register(session: SessionInfo): SessionInfo {
     // Auto-number duplicate names
     const baseName = this.baseName(session);
     const existing = Array.from(this.sessions.values()).filter(
@@ -28,7 +28,13 @@ export class SessionManager {
     } else {
       session.displayName = baseName;
     }
-    this.sessions.set(session.id, { ...session, peerName: isValidPeerName(session.peerName) ? session.peerName : undefined });
+    const registered: SessionInfo = {
+      ...session,
+      peerName: isValidPeerName(session.peerName) ? session.peerName : undefined,
+      waitingSince: waitingSince(session.status, this.sessions.get(session.id)),
+    };
+    this.sessions.set(session.id, registered);
+    return registered;
   }
 
   unregister(sessionId: string): SessionInfo | undefined {
@@ -41,6 +47,7 @@ export class SessionManager {
     if (!isSessionStatus(status)) return undefined;
     const session = this.sessions.get(sessionId);
     if (session) {
+      session.waitingSince = waitingSince(status, session);
       session.status = status;
       session.lastActivity = Date.now();
     }
@@ -96,6 +103,10 @@ export class SessionManager {
   private baseName(session: SessionInfo): string {
     return session.title || session.cwd?.replace(/^.*[/\\]/, '') || session.name;
   }
+}
+
+function waitingSince(status: SessionStatus, before?: SessionInfo): number | undefined {
+  return status === 'waiting_input' ? before?.waitingSince ?? Date.now() : undefined;
 }
 
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
