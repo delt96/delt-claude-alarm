@@ -602,3 +602,15 @@ test('a worktree entry another process is still writing is waited out', async (t
   const made = await createTaskWorktree(repo, runId, 'T2', base);
   assert.equal(await headOf(made.worktree), base);
 });
+
+test('an add stopped by a broken entry shows that error and works once the entry is gone', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const broken = path.join(repo, '.git', 'worktrees', 'broken');
+  fs.mkdirSync(broken);
+  fs.writeFileSync(path.join(broken, 'gitdir'), `${path.join(repo, 'gone', '.git')}\n`);
+  fs.writeFileSync(path.join(broken, 'HEAD'), `${base}\n`);
+  fs.writeFileSync(path.join(broken, 'commondir'), '');
+  await assert.rejects(createTaskWorktree(repo, runId, 'T1', base), /failed to read .*commondir/);
+  fs.rmSync(broken, { recursive: true });
+  assert.equal(await headOf((await createTaskWorktree(repo, runId, 'T1', base)).worktree), base);
+});

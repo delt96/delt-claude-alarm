@@ -136,9 +136,10 @@ function addWorktree(repoPath: string, worktree: string, branch: string, from: s
         await gitOnce(repoPath, ['worktree', 'add', '-b', branch, '--', worktree, from]);
       } catch (error) {
         // Git makes the branch before it fills the worktree and leaves it when that fails, which would refuse every
-        // later add. A branch from before this call can hold commits and stays.
-        if (!existed && await branchExists(repoPath, branch).catch(() => false)) {
-          await git(repoPath, 'branch', '-D', '--', branch).catch(() => {});
+        // later add. A branch from before this call can hold commits and stays, as does one a finished worktree uses.
+        // git branch -D would fail on the same half-written entry; update-ref does not read the entries.
+        if (!existed && !fs.existsSync(path.join(worktree, '.git'))) {
+          await git(repoPath, 'update-ref', '-d', `refs/heads/${branch}`, from).catch(() => {});
         }
         throw error;
       }
