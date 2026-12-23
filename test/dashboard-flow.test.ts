@@ -4207,6 +4207,8 @@ test('the page refuses a skip for the same reason as the hub', () => {
   both(runOf(approval, [['design', 1], ['check', 1]]), 'draft', null);
 
   both(runOf(artifactReview, [['prior', 1]]), 'draft', '한도 대기는 건너뛸 수 없음', { kind: 'limit_wait' });
+  both(runOf(artifactReview, [['draft', 1]]), 'check', null, { kind: 'limit_wait' });
+  both(runOf([...artifactReview, ['ok', 'approve', '승인']]), 'check', '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐', { kind: 'limit_wait' });
 });
 
 test('step settings list each reviewer, what they read and where the work goes back', () => {

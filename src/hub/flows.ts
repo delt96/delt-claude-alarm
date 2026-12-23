@@ -318,11 +318,12 @@ export class FlowManager {
         case 'resolve': {
           const nodeId = id(body.nodeId, 'nodeId');
           const resolveAction = oneOf(body.action, RESOLVE_ACTIONS, 'action');
-          if (body.taskId === undefined) {
-            if (body.visit !== undefined) throw bad('visit은 taskId와 함께만 보냄');
-            await this.engine.resolve(runId, nodeId, resolveAction);
-          } else {
+          if (body.taskId !== undefined) {
             await this.engine.resolve(runId, nodeId, resolveAction, { taskId: id(body.taskId, 'taskId'), visit: integer(body.visit, 'visit', 0) });
+          } else if (body.visit !== undefined) {
+            await this.engine.resolve(runId, nodeId, resolveAction, { visit: integer(body.visit, 'visit', 0) });
+          } else {
+            await this.engine.resolve(runId, nodeId, resolveAction);
           }
           break;
         }

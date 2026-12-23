@@ -4246,3 +4246,44 @@ test('nothing goes on from a limit wait while an earlier call may still run', as
     assert.deepEqual(after.steps.draft.attempts.slice(1).map((a) => a.model), model ? [model] : [], going);
   }
 });
+
+const REVIEW_WAIT = linearDef('review-wait', [
+  { id: 'plan', kind: 'write', roles: [{ ...CLAUDE_M }] },
+  { id: 'check', kind: 'review', roles: [{ ...CODEX_M }] },
+  { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+], [['approve', 'plan']]);
+const codexBusy = (ai: string) => (ai === 'codex' ? busy(90, RESET) : null);
+
+test('a review skipped at a limit wait does not go on by itself later', async (t) => {
+  const fx = setup(t, { defs: [REVIEW_WAIT], limitsFor: codexBusy });
+  const { id } = await fx.start({ defId: REVIEW_WAIT.id });
+  await limitWaitOf(fx, id, 'check');
+  assert.equal(fx.timerMs(), 60_000);
+  await fx.engine.resolve(id, 'check', 'skip');
+  assert.equal(fx.timerMs(), null);
+  await fx.pauseOf(id, 'approve');
+  assert.equal(fx.timerMs(), null);
+  const waiting = fx.get(id);
+  fx.passTime(RESET + 3_600_000);
+  await settle();
+  assert.deepEqual(fx.get(id), waiting);
+  assert.deepEqual(autoResumes(waiting), []);
+  assert.deepEqual(fx.agent.roles(), ['write']);
+});
+
+test('a step answer with an old visit is refused', async (t) => {
+  const fx = setup(t, { defs: [REVIEW_WAIT], limitsFor: codexBusy });
+  const { id } = await fx.start({ defId: REVIEW_WAIT.id });
+  const { visit } = await limitWaitOf(fx, id, 'check');
+  await fx.engine.resolve(id, 'check', 'recheck', { visit });
+  const next = await limitWaitOf(fx, id, 'check', visit);
+  const waiting = fx.get(id);
+  for (const action of ['skip', 'recheck', 'retry', 'abort'] as const) {
+    await rejectsWith(fx.engine.resolve(id, 'check', action, { visit }), 'conflict', /^정지가 바뀌었음\(오래된 화면이거나 이미 처리됨\)$/);
+    await rejectsWith(fx.engine.resolve(id, 'plan', action, { visit }), 'conflict', /^정지가 바뀌었음/);
+  }
+  assert.deepEqual(fx.get(id), waiting);
+  await fx.engine.resolve(id, 'check', 'abort', { visit: next.visit });
+  assert.equal(fx.get(id).status, 'aborted');
+  await rejectsWith(fx.engine.resolve(id, 'check', 'recheck', { visit: next.visit }), 'conflict', /^정지가 바뀌었음/);
+});

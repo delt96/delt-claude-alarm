@@ -127,7 +127,7 @@ export type Opinion = { decision: string; reason: string; by: string };
 // person on a failure: only a person goes on from it, so the conductor is not asked.
 export type Pause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'chat' }
-  | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[] }
+  | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[]; skipped?: Array<{ nodeId: string; detail: string }> }
   | LimitWait
   | { kind: 'repo_changed'; before: string; after: string }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }
@@ -145,8 +145,8 @@ export type ArtifactRecord = {
   kind: 'doc' | 'plan' | 'report' | 'prior';
   active: boolean;
   tasks?: PlanTask[];
-  // Review documents only, absent in old runs; by names the models that answered.
-  review?: { verdict: 'pass' | 'reject'; findings: number; by: string[] };
+  // Review documents only, absent in old runs; by names the models that answered. skipped: the step was skipped, whatever they answered.
+  review?: { verdict: 'pass' | 'reject' | 'skipped'; findings: number; by: string[] };
   createdAt: number;
 };
 

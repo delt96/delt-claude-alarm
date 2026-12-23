@@ -21,7 +21,7 @@ import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, unendedFailure, waitOrFailure,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, skippedReview, unendedFailure, waitOrFailure,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
@@ -238,6 +238,8 @@ function canonicalPath(target: string | undefined | null): string | undefined {
 const stemOf = (kind: ArtifactRecord['kind'], nodeId: string) => (kind === 'report' ? 'report' : kind === 'prior' ? 'prior' : nodeId);
 const describeHandle = (h: AgentHandle) => (h.kind === 'process' ? `프로세스 ${h.pid}` : `Codex 턴 ${h.turnId}`);
 const firstLine = (text: string) => text.split('\n')[0];
+const skipDetailOf = (pause: Extract<Pause, { kind: 'limit_wait' | 'failure' | 'recovery' }>) => (pause.kind === 'limit_wait' ? `한도로 건너뜀(${pause.reason})`
+  : pause.kind === 'failure' ? `실패해 건너뜀(${firstLine(pause.error)})` : `중단된 뒤 건너뜀(${firstLine(pause.reason)})`);
 
 function newSignal(): Signal {
   let resolve!: () => void;
@@ -964,11 +966,13 @@ export class FlowEngine extends EventEmitter {
     const run = this.getRun(runId);
     const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
     if (!step) throw bad(`단계가 없음: ${nodeId}`);
-    if (opts?.taskId !== undefined || opts?.visit !== undefined) {
-      await this.resolveTask(runId, run, nodeId, action, opts, by);
+    const { taskId, visit } = opts ?? {};
+    if (taskId !== undefined) {
+      await this.resolveTask(runId, run, nodeId, action, { taskId, visit }, by);
       return;
     }
     const pause = step.pause;
+    if (visit !== undefined && pause?.visit !== visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
 
     if (action === 'recheck' && pause?.kind !== 'limit_wait') {
       if (run.finishedAt === undefined && !pause) throw conflict('기다리는 정지가 없음');
@@ -997,8 +1001,8 @@ export class FlowEngine extends EventEmitter {
       this.endWait(runId, run, nodeId, pause);
       return;
     }
-    if (pause.kind === 'limit_wait' && action === 'skip') throw bad('한도 대기는 건너뛸 수 없음');
-    if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('실패·복구 정지에서만 할 수 있음');
+    const skipsWait = pause.kind === 'limit_wait' && action === 'skip';
+    if (pause.kind !== 'failure' && pause.kind !== 'recovery' && !skipsWait) throw bad('실패·복구 정지에서만 할 수 있음');
     if (action === 'retry' && pause.kind === 'recovery' && !run.worktree) throw bad('worktree가 없어 다시 시도할 수 없음(중단·정리만 가능)');
     const blocked = this.retryBlock(run, nodeId);
     if (blocked) throw conflict(blocked);
@@ -1011,15 +1015,40 @@ export class FlowEngine extends EventEmitter {
     const refusal = this.skipRefusal(run, nodeId, pause);
     if (refusal) throw bad(refusal);
     if (this.blockPaths(runId, run, nodeId)) return;
+    const unsaved = this.skipStep(runId, nodeId, { visit: pause.visit, detail: skipDetailOf(pause) }, pause);
+    if (unsaved !== null) throw conflict(unsaved);
+    this.wake(runId);
+  }
+
+  // Returns why the step was not skipped: the answers its reviewers gave could not be saved. Nothing has changed then.
+  private skipStep(runId: string, nodeId: string, skip: { visit: number; detail: string; by?: 'auto' }, pause?: Pause): string | null {
+    const run = this.mustGet(runId);
+    const node = nodeOf(run.definition, nodeId)!;
+    const answers = skippedReview(node, run.steps[nodeId], skip.detail);
+    let doc: ArtifactRecord | undefined;
+    if (answers) {
+      try {
+        const { docDir, problems } = this.runPaths(run, this.deps.policy());
+        if (problems.length > 0 || !docDir) throw new Error(problems.join('\n'));
+        doc = this.artifactRecord(run, nodeId, docDir, 'doc', answers.text, undefined, answers.review);
+      } catch (err) {
+        return `검토 의견을 남기지 못해 건너뛰지 않음: ${messageOf(err)}`;
+      }
+    }
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
-      if (!by) this.logPersonNext(r, nodeId, pause, action);
+      this.logPersonNext(r, nodeId, pause, 'skip');
+      // A verdict written before the skip would read as the result of the step.
+      if (node.kind === 'review') for (const a of r.artifacts) if (a.kind !== 'prior' && a.nodeId === nodeId) a.active = false;
+      if (doc) r.artifacts.push(doc);
       delete s.pause;
+      delete s.currentAttemptIds;
       s.status = 'skipped';
       s.endedAt = this.deps.now();
       r.status = 'running';
+      r.decisions.push({ nodeId, action: 'skip', ...skip, active: true, at: this.deps.now() });
     });
-    this.wake(runId);
+    return null;
   }
 
   private chooseLimitNow(runId: string, nodeId: string, choice: LimitChoice): void {
@@ -1187,13 +1216,11 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private async resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, opts: ResolveOptions, by?: 'conductor'): Promise<void> {
-    const { taskId } = opts;
-    if (taskId === undefined) throw bad('visit은 taskId와 함께만 보냄');
+  private async resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, { taskId, visit }: ResolveOptions & { taskId: string }, by?: 'conductor'): Promise<void> {
     if (!isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
     if (action === 'skip') throw bad('동시에 구현의 작업은 건너뛸 수 없음');
     if (run.finishedAt !== undefined) throw conflict('이미 끝난 실행');
-    const pause = this.taskPauseOf(run, nodeId, taskId, opts.visit);
+    const pause = this.taskPauseOf(run, nodeId, taskId, visit);
     if (action === 'abort') {
       this.abortRun(runId, { nodeId, visit: pause.visit, action: 'abort', taskId });
       return;
@@ -1343,7 +1370,7 @@ export class FlowEngine extends EventEmitter {
     if (node?.kind === 'implement' && node.implement?.mode === 'parallel') return '동시에 구현 단계는 건너뛸 수 없음';
     if (run.steps[nodeId]?.attempts.some((a) => a.pendingCommit)) return '완료된 AI 작업의 커밋이 남아 있음';
     if (pause?.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
-    if (pause?.kind === 'limit_wait') return '한도 대기는 건너뛸 수 없음';
+    if (pause?.kind === 'limit_wait' && node?.kind !== 'review') return '한도 대기는 건너뛸 수 없음';
     if (pause?.kind === 'recovery' && !run.worktree) return 'worktree가 없어 건너뛸 수 없음(중단·정리만 가능)';
     const order = mainPath(def);
     const at = order.indexOf(nodeId);
@@ -1530,16 +1557,13 @@ export class FlowEngine extends EventEmitter {
           retries.set(nodeId, (retries.get(nodeId) ?? 0) + 1);
           return true;
         }
+        let { error } = outcome;
         if (onFail.mode === 'skip' && !blocked && !this.skipRefusal(run, nodeId, undefined)) {
-          this.write(runId, (r) => {
-            const s = r.steps[nodeId];
-            s.status = 'skipped';
-            s.endedAt = this.deps.now();
-            delete s.currentAttemptIds;
-          });
-          return true;
+          const unsaved = this.skipStep(runId, nodeId, { visit: 0, detail: `실패해 자동으로 건너뜀(${firstLine(error)})`, by: 'auto' });
+          if (unsaved === null) return true;
+          error = `${error}\n${unsaved}`;
         }
-        this.pauseStep(runId, nodeId, { kind: 'failure', error: outcome.error });
+        this.pauseStep(runId, nodeId, { kind: 'failure', error });
         return false;
       }
     }

@@ -257,6 +257,12 @@ export function reviewsSince(run: FlowRun, nodeId: string): ArtifactRecord[] {
   return earlier.slice(work ? earlier.indexOf(work) + 1 : 0);
 }
 
+// Undefined for a step that was not skipped, and for one a run that started later passed over.
+function skipDetail(run: FlowRun, nodeId: string): string | undefined {
+  if (run.steps[nodeId]?.status !== 'skipped') return undefined;
+  return run.decisions.filter((d) => d.active && d.nodeId === nodeId && d.action === 'skip').at(-1)?.detail;
+}
+
 export function reworkNotes(run: FlowRun, nodeId: string) {
   return run.decisions.filter((d) => d.active && d.reworkTo === nodeId && typeof d.comment === 'string' && !isBlank(d.comment));
 }
@@ -471,11 +477,17 @@ async function approveStep(ctx: StepContext): Promise<StepOutcome> {
   const artifact = workBefore(run, ctx.node.id);
   if (!artifact) return fail('승인할 산출물이 없음');
   const reviews = reviewsSince(run, ctx.node.id).map((a) => a.id);
+  const order = mainPath(run.definition);
+  const skipped = order.slice(positionIn(order, artifact) + 1, order.indexOf(ctx.node.id)).flatMap((nodeId) => {
+    const detail = run.definition.nodes.some(({ id, kind }) => id === nodeId && kind === 'review') ? skipDetail(run, nodeId) : undefined;
+    return detail === undefined ? [] : [{ nodeId, detail }];
+  });
   return {
     type: 'pause',
     pause: {
       kind: 'approve', artifactId: artifact.id, artifactVersion: artifact.version,
       ...(artifact.tasks && { tasks: artifact.tasks }), ...(reviews.length > 0 && { reviews }),
+      ...(skipped.length > 0 && { skipped }),
     },
   };
 }
@@ -953,11 +965,26 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   return after === before ? DONE : { type: 'pause', pause: { kind: 'repo_changed', before, after } };
 }
 
-const VERDICT_NAME = { pass: '통과', reject: '반려' };
+const VERDICT_NAME = { pass: '통과', reject: '반려', skipped: '건너뜀(일부 검토)' };
+type ReviewSummary = NonNullable<ArtifactRecord['review']>;
 
-function reviewDoc(node: StepNode, verdict: { verdict: 'pass' | 'reject'; findings: ReviewFinding[] }, results: ReviewResult[]): string {
-  const each = results.length > 1 ? results.map((r) => `- ${r.by}: ${VERDICT_NAME[r.verdict]}`) : [];
-  return [`# 리뷰: ${node.label}`, '', `판정: ${VERDICT_NAME[verdict.verdict]}`, ...each, '', '## 지적', '', findingsText(verdict.findings)].join('\n');
+function reviewDoc(node: StepNode, verdict: { verdict: ReviewSummary['verdict']; findings: ReviewFinding[] }, results: ReviewResult[], skipReason?: string): string {
+  const each = results.length > 1 || skipReason !== undefined ? results.map((r) => `- ${r.by}: ${VERDICT_NAME[r.verdict]}`) : [];
+  return [
+    `# 리뷰: ${node.label}`, '', `판정: ${VERDICT_NAME[verdict.verdict]}`, ...(skipReason === undefined ? [] : [`이유: ${skipReason}`]), ...each,
+    '', '## 지적', '', findingsText(verdict.findings),
+  ].join('\n');
+}
+
+// The answers a skipped review step already has, as its document; null when no reviewer answered in this visit.
+export function skippedReview(node: StepNode, step: StepState, detail: string): { text: string; review: ReviewSummary } | null {
+  const results = (step.reviewRounds?.['']?.results ?? []).filter((r): r is ReviewResult => r !== null);
+  if (results.length === 0) return null;
+  const { findings } = mergeVerdicts(results);
+  return {
+    text: reviewDoc(node, { verdict: 'skipped', findings }, results, detail),
+    review: { verdict: 'skipped', findings: findings.length, by: results.map((r) => r.by) },
+  };
 }
 
 // head identifies what is reviewed: answers are kept across a retry only while it stays the same.
@@ -1001,7 +1028,7 @@ async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome
 }
 
 // A step entered again after its document was saved (a restart or retry while the conductor ruled) keeps that document.
-function publishReview(ctx: StepContext, text: string, review: NonNullable<ArtifactRecord['review']>): StepOutcome | null {
+function publishReview(ctx: StepContext, text: string, review: ReviewSummary): StepOutcome | null {
   const live = ctx.run().artifacts.find((a) => a.active && a.kind !== 'prior' && a.nodeId === ctx.node.id);
   if (live && JSON.stringify(live.review) === JSON.stringify(review)) {
     try {
@@ -1082,6 +1109,8 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
     const node = nodes.get(id);
     if (!step || !node) continue;
     out.push(`### ${node.label} (${id}): ${step.status}`, '');
+    const skipped = skipDetail(run, id);
+    if (skipped !== undefined) out.push(`- ${skipped}`, '');
     if (step.attempts.length === 0) {
       out.push('(AI 호출 없음)', '');
       continue;

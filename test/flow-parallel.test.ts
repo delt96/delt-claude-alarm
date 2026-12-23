@@ -533,7 +533,7 @@ test('a stale visit or a missing taskId visit is refused', async (t) => {
   await rejectsWith(fx.engine.decide(id, { ...rework, taskId: 'T9' }), 'conflict');
   await rejectsWith(fx.engine.decide(id, { ...rework, taskId: undefined }), 'conflict', /기다리는 결정이 없음/);
   await rejectsWith(fx.engine.resolve(id, 'implement', 'abort', { taskId: 'T1' }), 'bad_request', /visit/);
-  await rejectsWith(fx.engine.resolve(id, 'implement', 'abort', { visit }), 'bad_request', /visit은 taskId와 함께만 보냄/);
+  await rejectsWith(fx.engine.resolve(id, 'implement', 'abort', { visit }), 'conflict', /정지가 바뀌었음/);
   await rejectsWith(fx.engine.resolve(id, 'implement', 'abort', { taskId: 'T1', visit: visit + 1 }), 'conflict', /정지가 바뀌었음/);
   assert.equal(fx.get(id).rev, waiting.rev);
 

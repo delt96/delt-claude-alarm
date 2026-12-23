@@ -646,13 +646,16 @@ test('flow_decision carries taskId and resolve needs visit with taskId', async (
   const url = `${RUNS}/run1/resolve`;
   const taskOnly = await post(url, { nodeId: 'implement', action: 'retry', taskId: 'T1' });
   assert.equal(taskOnly.status, 400);
-  const visitOnly = await post(url, { nodeId: 'implement', action: 'retry', visit: 2 });
-  assert.equal(visitOnly.status, 400);
-  assert.match((await visitOnly.json()).error, /visit은 taskId와 함께만 보냄/);
+  const badVisit = await post(url, { nodeId: 'implement', action: 'retry', visit: -1 });
+  assert.equal(badVisit.status, 400);
+  assert.match((await badVisit.json()).error, /visit 값이 올바르지 않음/);
   assert.deepEqual(resolves, []);
+  assert.equal((await post(url, { nodeId: 'implement', action: 'skip', visit: 2 })).status, 200);
   assert.equal((await post(url, { nodeId: 'implement', action: 'retry', taskId: 'T1', visit: 2 })).status, 200);
   assert.equal((await post(url, { nodeId: 'implement', action: 'retry' })).status, 200);
-  assert.deepEqual(resolves, [['run1', 'implement', 'retry', { taskId: 'T1', visit: 2 }], ['run1', 'implement', 'retry']]);
+  assert.deepEqual(resolves, [
+    ['run1', 'implement', 'skip', { visit: 2 }], ['run1', 'implement', 'retry', { taskId: 'T1', visit: 2 }], ['run1', 'implement', 'retry'],
+  ]);
 });
 
 test('a limit choice is checked before it reaches the engine', async (t) => {
