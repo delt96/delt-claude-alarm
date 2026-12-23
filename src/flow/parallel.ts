@@ -350,7 +350,8 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
   let stale = false;
   let crash: { error: unknown } | undefined;
   let ending = false;
-  let includeLimited = !ctx.fresh;
+  // Not turned on by a re-entry: a decision on one task must leave the waits of the others as they are.
+  let includeLimited = false;
 
   const finish = (task: PlanTask, result: StepOutcome | null) => {
     if (ending) return;
@@ -430,11 +431,7 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       if (running.size === 0) {
         const idle = idleStatus(tasks, states, max);
         if (idle === 'done') return null;
-        if (idle === 'awaiting') return { type: 'idle' };
-        const limited = tasks.map((task) => states[task.id]?.pause).find((p) => p?.kind === 'limit_wait');
-        if (idle === 'limit_wait' && limited?.kind === 'limit_wait') {
-          return { type: 'pause', pause: { kind: 'limit_wait', ai: limited.ai, reason: limited.reason, threshold: limited.threshold, resetsAt: limited.resetsAt } };
-        }
+        if (idle !== null) return { type: 'idle' };
         return fail('시작할 수 있는 작업을 시작하지 못함');
       }
       await Promise.race([...running.values(), ctx.waitChange()]);

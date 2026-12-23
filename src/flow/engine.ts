@@ -27,8 +27,8 @@ import {
 import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
-  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, Opinion, Pause,
-  PlanTask, ReviewFinding, RoleList, RoleOverride, StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
+  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
+  Pause, PlanTask, ReviewFinding, RoleList, RoleOverride, StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import type { WorktreeOps } from './worktree.js';
@@ -251,6 +251,15 @@ function closeTasks(s: StepState): void {
   for (const t of Object.values(s.tasks ?? {})) {
     delete t.pause;
     if (t.status === 'running' || t.status === 'reviewing') t.status = 'queued';
+  }
+}
+
+// The tasks whose wait is over start again from the stage they stopped at.
+function endTaskWaits(s: StepState, over: (wait: LimitWait) => boolean): void {
+  for (const t of Object.values(s.tasks ?? {})) {
+    if (t.pause?.kind !== 'limit_wait' || !over(t.pause)) continue;
+    delete t.pause;
+    t.status = 'queued';
   }
 }
 
@@ -979,8 +988,9 @@ export class FlowEngine extends EventEmitter {
     const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
     if (!step) throw bad(`단계가 없음: ${nodeId}`);
     if (choice.action !== 'use' && choice.action !== 'ignore') throw bad('알 수 없는 동작');
-    if (choice.taskId !== undefined) throw bad('동시에 구현의 작업 하나만 골라 진행할 수는 없음');
-    const { pause } = step;
+    const { taskId } = choice;
+    if (taskId !== undefined && !isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
+    const pause = taskId === undefined ? step.pause : this.taskPauseOf(run, nodeId, taskId, choice.visit);
     if (!pause || pause.visit !== choice.visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
     if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
     const lists = waitLists(run, nodeId, pause);
@@ -1000,8 +1010,18 @@ export class FlowEngine extends EventEmitter {
     }).join(', ');
     const saved = this.write(runId, (r) => {
       for (const o of next) putOverride(r.steps[nodeId], o);
-      r.decisions.push({ nodeId, visit: pause.visit, action: using ? 'use_model' : 'ignore_limit', detail, active: true, at });
+      r.decisions.push({
+        nodeId, visit: pause.visit, action: using ? 'use_model' : 'ignore_limit', detail, ...(taskId !== undefined && { taskId }), active: true, at,
+      });
     });
+    if (taskId !== undefined) {
+      const chosen = ({ roles }: LimitBlock) => next.some((o) => sameRoles(o.roles, roles));
+      this.changeTask(runId, nodeId, taskId, null, this.permissionStop(saved, nodeId) ?? ((s, t, r) => {
+        t.status = 'queued';
+        endTaskWaits(s, (wait) => !!waitLists(r, nodeId, wait)?.some(chosen));
+      }));
+      return;
+    }
     if (this.blockResume(runId, saved, nodeId)) return;
     this.resumeStep(runId, nodeId);
   }
@@ -1160,6 +1180,7 @@ export class FlowEngine extends EventEmitter {
   }
 
   // A task decision leaves a running step running; a step that had nothing left to run (awaiting, limit_wait) runs again.
+  // Only runs saved by 1.20.0 have a limit wait on the step itself, copied from a task.
   private changeTask(runId: string, nodeId: string, taskId: string, decision: DecisionRecord | null, change: TaskChange): void {
     let resumed = false;
     this.write(runId, (r) => {
@@ -1212,6 +1233,7 @@ export class FlowEngine extends EventEmitter {
       if (personRetry) this.logPersonNext(r, nodeId, personRetry, 'retry');
       delete s.pause;
       delete s.endedAt;
+      endTaskWaits(s, () => true);
       s.status = 'running';
       s.startedAt ??= this.deps.now();
       r.status = 'running';
@@ -1413,10 +1435,11 @@ export class FlowEngine extends EventEmitter {
         if (!run || !live(run)) return false;
         const node = nodeOf(run.definition, nodeId)!;
         const tasks = planTasksOf(run, nodeId, (record) => this.readArtifact(runId, record.id) ?? '');
-        if (idleStatus(tasks, run.steps[nodeId].tasks ?? {}, node.implement?.maxParallel ?? DEFAULT_MAX_PARALLEL) !== 'awaiting') return true;
+        const idle = idleStatus(tasks, run.steps[nodeId].tasks ?? {}, node.implement?.maxParallel ?? DEFAULT_MAX_PARALLEL);
+        if (idle !== 'awaiting' && idle !== 'limit_wait') return true;
         this.write(runId, (r) => {
           const s = r.steps[nodeId];
-          s.status = 'awaiting';
+          s.status = idle;
           r.status = 'awaiting';
           delete s.currentAttemptIds;
         });

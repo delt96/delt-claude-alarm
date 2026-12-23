@@ -3525,7 +3525,7 @@ test('a stale or impossible choice is refused', async (t) => {
   for (const picks of [[], [pick(2)], [pick(-1)], [pick(0.5)], [pick(0), pick(0)]]) {
     await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, action: 'use', picks }), 'bad_request');
   }
-  await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, taskId: 'T1', action: 'ignore' }), 'bad_request');
+  await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, taskId: 'T1', action: 'ignore' }), 'conflict', /이 작업에는 기다리는 결정이 없음/);
   await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, action: 'other' as 'ignore' }), 'bad_request', /알 수 없는 동작/);
   await rejectsWith(fx.engine.chooseLimit(id, 'missing', { visit, action: 'ignore' }), 'bad_request', /단계가 없음/);
   await rejectsWith(fx.engine.chooseLimit('missing', 'work', { visit, action: 'ignore' }), 'not_found');

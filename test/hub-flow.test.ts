@@ -713,7 +713,7 @@ test('a run waiting on a limit goes on with the picked model', async (t) => {
   const absent = await post(url, { nodeId: 'implement', visit, action: 'use', picks: [{ list: 0, role: role('gemini') }] });
   assert.equal(absent.status, 400);
   assert.match((await absent.json()).error, /Gemini가 이 PC에 설치되어 있지 않음/);
-  assert.equal((await post(url, { nodeId: 'implement', visit, taskId: 'T1', action: 'ignore' })).status, 400);
+  assert.equal((await post(url, { nodeId: 'implement', visit, taskId: 'T1', action: 'ignore' })).status, 409);
   assert.equal((await post(url, { nodeId: 'implement', visit: visit + 1, action: 'ignore' })).status, 409);
   assert.equal((await detail(id)).rev, before.rev);
 
