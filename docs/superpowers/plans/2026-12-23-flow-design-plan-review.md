@@ -321,7 +321,7 @@ test('chat: after a design review the AI speaks first, with the design and the f
   - `'the count is hidden when nothing goes back'`, `'code changes cannot be picked before an implementation'`
   - `'the whole working style can be built by clicking'`(`loadFlowPage`): 새 흐름에서 Task 7의 표를 화면 조작만으로 만들고, 저장 본문을 `prepareEntry`와 `validateDefinition`에 통과시켜 표와 비교한다
 - [ ] **Step 2: 실행해 실패 확인** — Expected: `reviewersOf`가 없어 FAIL
-- [ ] **Step 3: 구현** — 뜻이 바뀐 기존 확인만 고친다: `dashboard-flow` 2841행(`reworkTargets`에 앞쪽 대화·작성도 있음)과 2854행(고르기에 `plan`이 있음). `implement`가 고른 상태인 것은 계속 확인한다. 검토자 줄은 `reviewTabHtml`의 작업 리뷰 검토자 줄과 같은 모양과 이벤트 연결을 쓴다
+- [ ] **Step 3: 구현** — 뜻이 바뀐 기존 확인만 고친다: `dashboard-flow` 1028행(선이 없는 검토가 저장을 막던 것. 이제 통과하고, 끊긴 선만 막는다)과 2841행(`reworkTargets`에 앞쪽 대화·작성도 있음)과 2854행(고르기에 `plan`이 있음). `implement`가 고른 상태인 것은 계속 확인한다. 검토자 줄은 `reviewTabHtml`의 작업 리뷰 검토자 줄과 같은 모양과 이벤트 연결을 쓴다
 - [ ] **Step 4: 실행해 통과 확인** — `dashboard-flow`·`dashboard-flow-markdown` PASS
 - [ ] **Step 5: 커밋** — `git commit -m "feat(dashboard): set reviewers, what they read and where work goes back"`
 
