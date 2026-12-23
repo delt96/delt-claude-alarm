@@ -544,6 +544,18 @@ test('meta lists the disabled AIs', async (t) => {
   assert.ok(flow.reasons.every((reason: string) => reason.includes('Codex(GPT)가 꺼져 있음')), flow.reasons.join('\n'));
 });
 
+test('meta carries the pause percentages of the config', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+  assert.deepEqual((await (await get(META)).json()).pauseAt, { claude: 80, codex: 80, gemini: 85 });
+  fx.save({ ...fx.flow, pauseAt: { codex: 30, gemini: 0 } });
+  // Two saves within a millisecond can share a time, and the hub reads the file again only when the time has changed.
+  fs.utimesSync(CONFIG_FILE, new Date(), new Date(Date.now() + 5000));
+  const meta = await (await get(META)).json();
+  assert.deepEqual(meta.pauseAt, { claude: 80, codex: 30, gemini: 85 });
+  assert.deepEqual(meta.problems, ['pauseAt.gemini must be an integer from 1 to 100.']);
+});
+
 test('meta lists the allowed commands without their run arrays', async (t) => {
   const fx = fixture(t);
   await fx.start({ ...fx.flow, commands: [

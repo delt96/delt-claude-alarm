@@ -469,15 +469,15 @@ test('the main path follows next edges and a rework range runs from the target t
   assert.deepEqual(plain(reworkRange(path, 'approve', 'nope')), []);
 });
 
-test('limit view: Gemini blocks under 15% left with its reset time and says it is a group limit', () => {
+test('limit view: Gemini blocks at 85% used with its reset time and says it is a group limit', () => {
   const { limitView } = loadHelpers(FLOW_HTML);
   const resetsAt = NOW + 90 * MIN;
   const v = plain(limitView('gemini', { fiveHour: { usedPercent: 86, resetsAt }, sevenDay: { usedPercent: 10, resetsAt: NOW + 3 * 86_400_000 }, updatedAt: NOW - MIN }, 'write', NOW));
   assert.equal(v.blocked, true);
   assert.equal(v.resetsAt, resetsAt);
-  assert.match(v.reason, /5시간 잔여 14%/);
+  assert.match(v.reason, /5시간 86% 사용/);
   assert.match(v.reason, /그룹 한도/);
-  assert.match(v.threshold, /5시간 잔여 15% 미만/);
+  assert.match(v.threshold, /5시간 사용 85% 이상/);
   const five = v.windows.find((w: any) => w.key === 'fiveHour');
   assert.equal(five.used, 86);
   assert.equal(five.left, 14);
@@ -489,6 +489,28 @@ test('limit view: Gemini blocks under 15% left with its reset time and says it i
   assert.equal(chat.resetsAt, null);
   const notChat = plain(limitView('gemini', { fiveHour: { usedPercent: 10, resetsAt }, sevenDay: { usedPercent: 80, resetsAt: null }, updatedAt: NOW }, 'write', NOW));
   assert.equal(notChat.blocked, false);
+});
+
+test('the page uses the percentages of the hub', () => {
+  const { limitView, limitCellText } = loadHelpers(FLOW_HTML);
+  const at = { claude: 80, codex: 20, gemini: 85 };
+  const snapshot = { fiveHour: { usedPercent: 30, resetsAt: NOW + MIN }, updatedAt: NOW };
+  const lowered = limitView('codex', snapshot, 'write', NOW, at);
+  assert.equal(lowered.blocked, true);
+  assert.match(limitCellText(lowered), /기준 5시간 사용 20% 이상/);
+  assert.equal(limitView('codex', snapshot, 'write', NOW).blocked, false);
+
+  const week = (used: number) => limitView('codex', { fiveHour: { usedPercent: 10, resetsAt: NOW + MIN }, sevenDay: { usedPercent: used, resetsAt: NOW + 5 * MIN }, updatedAt: NOW }, 'write', NOW, at);
+  const full = plain(week(100));
+  assert.equal(full.blocked, true);
+  assert.equal(full.reason, 'Codex 주간 100% 사용');
+  assert.equal(full.threshold, '주간 사용 100%이면 차단');
+  assert.equal(full.resetsAt, NOW + 5 * MIN);
+  assert.match(limitCellText(full), /기준 5시간 사용 20% 이상, 주간 사용 100%/);
+  const open = plain(week(99));
+  assert.equal(open.blocked, false);
+  assert.doesNotMatch(limitCellText(open), /주간 사용 100%/);
+  assert.doesNotMatch(open.threshold, /주간 사용 100%/);
 });
 
 test('limit view: an expired window reads 0%, a missing reading is unknown and never blocks', () => {
@@ -729,7 +751,7 @@ test('limit cells show the blocking threshold, not only in the tooltip', () => {
   assert.match(codex, /기준 5시간 사용 80% 이상/);
   const gemini = limitCellText(limitView('gemini', { fiveHour: { usedPercent: 90, resetsAt: NOW + MIN }, sevenDay: { usedPercent: 10, resetsAt: null }, updatedAt: NOW }, 'chat', NOW));
   assert.match(gemini, /차단/);
-  assert.match(gemini, /기준 5시간 잔여 15% 미만, 대화 단계는 주간 잔여 30% 미만/);
+  assert.match(gemini, /기준 5시간 사용 85% 이상, 대화 단계는 주간 잔여 30% 미만/);
   const unknown = limitCellText(limitView('claude', null, undefined, NOW));
   assert.match(unknown, /확인 불가/);
   assert.match(unknown, /기준 5시간 사용 80% 이상/);

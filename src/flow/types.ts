@@ -2,6 +2,7 @@ import type { AgentLimits } from '../shared/types.js';
 
 export type StepKind = 'chat' | 'write' | 'implement' | 'review' | 'approve' | 'report';
 export type Ai = 'claude' | 'codex' | 'gemini';
+export type PauseAt = Record<Ai, number>;
 export type OnFail = { mode: 'ask' } | { mode: 'retry'; times: number } | { mode: 'skip' };
 
 export type ReviewEach = { ai: Ai; model?: string; effort?: string; maxRework?: number };

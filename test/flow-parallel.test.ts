@@ -1118,7 +1118,7 @@ test('a task whose models are all limited waits alone and the others merge', asy
   assert.equal(T1.status, 'limit_wait');
   assert.equal(T1.worktree, undefined);
   assert.ok(T1.pause?.kind === 'limit_wait');
-  assert.match(T1.pause.reason, /^codex-m high: Codex 5시간 90% 사용 \/ gemini-4-neon-low: Gemini 5시간 잔여 10%/);
+  assert.match(T1.pause.reason, /^codex-m high: Codex 5시간 90% 사용 \/ gemini-4-neon-low: Gemini 5시간 90% 사용/);
   assert.deepEqual(fx.wt.taskCreated.map((c) => c.taskId), ['T2']);
   assert.deepEqual(fx.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf), ['T2']);
   assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T2']);

@@ -410,6 +410,7 @@ export class FlowManager {
         flows, empty, problems,
         geminiWrite: this.caps.gemini.fullWrite,
         disabledAis: policy.disabledAis(),
+        pauseAt: policy.pauseAt(),
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         models: this.modelLists(policy),
         repos: policy.repoIds(), docDirs: policy.docDirIds(),

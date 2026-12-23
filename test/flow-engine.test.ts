@@ -216,6 +216,39 @@ test('(d) a blocked limit waits without calling the agent and recheck goes on on
   assert.equal(implement.limitAfter?.ai, 'codex');
 });
 
+test('a lowered percentage applies to the next call without a restart', async (t) => {
+  const def = linearDef('two-writes', [
+    { id: 'first', kind: 'write', ai: 'codex' },
+    { id: 'second', kind: 'write', ai: 'codex' },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.limitValues.codex = busy(30);
+  let aborted: boolean | undefined;
+  fx.agent.script = (req) => {
+    if (fx.agent.calls.length === 1) {
+      fx.setPolicy({ pauseAt: { codex: 20 } });
+      aborted = req.signal.aborted;
+    }
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  let run = await fx.pauseOf(id, 'limit_wait');
+  assert.equal(aborted, false);
+  assert.equal(run.current, 'second');
+  assert.equal(run.steps.first.attempts[0].outcome, 'completed');
+  assert.equal(fx.agent.calls.length, 1);
+
+  fx.setPolicy({ pauseAt: { codex: 90 } });
+  await settle();
+  assert.equal(fx.get(id).steps.second.status, 'limit_wait');
+  assert.equal(fx.agent.calls.length, 1);
+
+  await fx.engine.resolve(id, 'second', 'recheck');
+  run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(fx.agent.calls.length, 2);
+});
+
 test('(d) limits are read for each attempt, retry and per-task review with that call (ai, model)', async (t) => {
   const fx = setup(t);
   let failedOnce = false;
@@ -2895,7 +2928,7 @@ test('a failed helper does not stop the task', async (t) => {
   assert.deepEqual(fx.agent.roles(), ['plan', 'helper', 'implement', 'implement']);
   const notes = [
     '## codex-m high — 화면 구성을 검토\n(도움 호출 실패: 도움 모델 오류)',
-    '## gemini-4-neon-low — 접근성 검토\n(도움 호출 실패: gemini-4-neon-low: Gemini 5시간 잔여 10% (그룹 한도))',
+    '## gemini-4-neon-low — 접근성 검토\n(도움 호출 실패: gemini-4-neon-low: Gemini 5시간 90% 사용 (그룹 한도))',
   ];
   assert.deepEqual(run.steps.implement.helperNotes, { T1: notes, T2: [] });
   assert.ok(callsOfRole(fx, 'implement')[0].brief.includes(`# 도움 모델의 답\n${notes.join('\n\n')}`));

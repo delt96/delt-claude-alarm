@@ -1889,7 +1889,7 @@ export class FlowEngine extends EventEmitter {
     const blocked: Array<{ role: Assignee; check: Extract<LimitCheck, { ok: false }> }> = [];
     for (const [index, role] of roles.entries()) {
       const before = await this.readLimit(role.ai, role.model!);
-      const check = checkLimit(before, kind, this.deps.now());
+      const check = checkLimit(before, kind, this.deps.now(), this.deps.policy().pauseAt());
       if (check.ok) {
         const fellBack = blocked.map(({ role: r, check: c }) => ({ ai: r.ai, model: r.model!, effort: r.effort!, reason: c.reason }));
         return { ok: true, used: role, index, before, fellBack };

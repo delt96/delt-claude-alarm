@@ -1,5 +1,5 @@
 import type { LimitWindow } from '../shared/types.js';
-import type { Ai, LimitSnapshot, StepKind } from './types.js';
+import type { Ai, LimitSnapshot, PauseAt, StepKind } from './types.js';
 
 export type LimitReader = (ai: Ai, model: string) => Promise<LimitSnapshot>;
 
@@ -10,6 +10,8 @@ export type LimitCheck =
 const WINDOWS = ['fiveHour', 'sevenDay'] as const;
 type WindowName = (typeof WINDOWS)[number];
 
+export const DEFAULT_PAUSE_AT: PauseAt = { claude: 80, codex: 80, gemini: 85 };
+
 const CLAUDE_STALE_MS = 10 * 60_000;
 const AI_LABEL: Record<Ai, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
 
@@ -17,27 +19,27 @@ type Rule = { window: WindowName; blocks: (used: number) => boolean; describe: (
 
 const left = (used: number) => 100 - used;
 
-function rulesFor(ai: Ai, kind: StepKind): Rule[] {
-  if (ai !== 'gemini') {
-    return [{ window: 'fiveHour', blocks: (u) => u >= 80, describe: (u) => `5시간 ${Math.floor(u)}% 사용`, threshold: '5시간 사용 80% 이상' }];
-  }
+function rulesFor(ai: Ai, kind: StepKind, pauseAt: PauseAt): Rule[] {
+  const at = pauseAt[ai];
   const rules: Rule[] = [
-    { window: 'fiveHour', blocks: (u) => left(u) < 15, describe: (u) => `5시간 잔여 ${Math.floor(left(u))}%`, threshold: '5시간 잔여 15% 미만' },
+    { window: 'fiveHour', blocks: (u) => u >= at, describe: (u) => `5시간 ${Math.floor(u)}% 사용`, threshold: `5시간 사용 ${at}% 이상` },
   ];
-  if (kind === 'chat') {
+  if (ai === 'gemini' && kind === 'chat') {
     rules.push({ window: 'sevenDay', blocks: (u) => left(u) < 30, describe: (u) => `주간 잔여 ${Math.floor(left(u))}%`, threshold: '대화 단계는 주간 잔여 30% 미만' });
+  } else {
+    rules.push({ window: 'sevenDay', blocks: (u) => u >= 100, describe: () => '주간 100% 사용', threshold: '주간 사용 100%' });
   }
   return rules;
 }
 
 const usedNow = (w: LimitWindow, now: number) => (w.resetsAt !== null && w.resetsAt <= now ? 0 : w.usedPercent);
 
-export function checkLimit(snap: LimitSnapshot, kind: StepKind, now: number): LimitCheck {
+export function checkLimit(snap: LimitSnapshot, kind: StepKind, now: number, pauseAt: PauseAt = DEFAULT_PAUSE_AT): LimitCheck {
   const limits = snap.limits;
   if (!limits) return { ok: true, unknown: [...WINDOWS] };
   const unknown = WINDOWS.filter((name) => !limits[name]);
   const hits: Array<{ rule: Rule; used: number; resetsAt: number | null }> = [];
-  for (const rule of rulesFor(snap.ai, kind)) {
+  for (const rule of rulesFor(snap.ai, kind, pauseAt)) {
     const w = limits[rule.window];
     if (!w) continue;
     const used = usedNow(w, now);

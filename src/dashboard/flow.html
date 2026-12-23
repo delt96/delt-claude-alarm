@@ -405,6 +405,7 @@
   const TASK_WAITING = ['awaiting', 'failed', 'limit_wait'];
   const CLAUDE_STALE_MS = 10 * 60_000;
   const LIMIT_WINDOWS = [['fiveHour', '5시간'], ['sevenDay', '주간']];
+  const DEFAULT_PAUSE_AT = { claude: 80, codex: 80, gemini: 85 };
 
   function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -464,22 +465,23 @@
   }
 
   // Mirrors checkLimit in src/flow/limits.ts: blocking compares the raw percentage, the text shows whole numbers.
-  function limitRules(ai, kind) {
-    if (ai !== 'gemini') {
-      return [{ key: 'fiveHour', blocks: (u) => u >= 80, describe: (w) => '5시간 ' + w.used + '% 사용', threshold: '5시간 사용 80% 이상' }];
-    }
-    const rules = [{ key: 'fiveHour', blocks: (u) => 100 - u < 15, describe: (w) => '5시간 잔여 ' + w.left + '%', threshold: '5시간 잔여 15% 미만' }];
-    if (kind === 'chat') {
+  function limitRules(ai, kind, pauseAt) {
+    const at = (pauseAt || DEFAULT_PAUSE_AT)[ai];
+    const rules = [{ key: 'fiveHour', blocks: (u) => u >= at, describe: (w) => '5시간 ' + w.used + '% 사용', threshold: '5시간 사용 ' + at + '% 이상' }];
+    if (ai === 'gemini' && kind === 'chat') {
       rules.push({ key: 'sevenDay', blocks: (u) => 100 - u < 30, describe: (w) => '주간 잔여 ' + w.left + '%', threshold: '대화 단계는 주간 잔여 30% 미만' });
+    } else {
+      rules.push({ key: 'sevenDay', blocks: (u) => u >= 100, describe: () => '주간 100% 사용', threshold: '주간 사용 100%', onlyWhenHit: true });
     }
     return rules;
   }
 
-  function limitView(ai, snapshot, kind, now) {
+  function limitView(ai, snapshot, kind, now, pauseAt) {
     const name = AI_NAMES[ai] || ai;
     const group = ai === 'gemini' ? ' (그룹 한도)' : '';
-    const rules = limitRules(ai, kind);
-    const basis = rules.map((r) => r.threshold).join(', ');
+    const rules = limitRules(ai, kind, pauseAt);
+    const basisOf = (hit) => rules.filter((r) => !r.onlyWhenHit || hit.includes(r)).map((r) => r.threshold).join(', ');
+    const basis = basisOf([]);
     const allThresholds = basis + '이면 차단';
     if (!snapshot || typeof snapshot !== 'object') {
       return { ai, name, unknown: true, windows: [], blocked: false, reason: '', threshold: allThresholds, basis, resetsAt: null, stale: false, updatedAt: null, text: name + ' 확인 불가' };
@@ -507,7 +509,7 @@
       blocked,
       reason: blocked ? name + ' ' + hits.map(({ rule, w }) => rule.describe(w)).join(', ') + group : '',
       threshold: blocked ? hits.map(({ rule }) => rule.threshold).join(', ') + '이면 차단' : allThresholds,
-      basis,
+      basis: basisOf(hits.map(({ rule }) => rule)),
       resetsAt: blocked ? (hits.some(({ w }) => w.resetsAt === null) ? null : Math.max(...hits.map(({ w }) => w.resetsAt))) : null,
       stale, updatedAt, text,
     };
@@ -2878,6 +2880,7 @@
       state.meta = meta;
       setKnownModels(meta.models);
       renderEditPolicy();
+      renderLimits();
     }
     state.metaError = error;
     renderStart();
@@ -3712,7 +3715,7 @@
     const now = Date.now();
     const limits = state.limits || {};
     $('#limits').innerHTML = ['claude', 'codex', 'gemini'].map((ai) => {
-      const v = limitView(ai, limits[ai] || null, limitKindFor(node, ai), now);
+      const v = limitView(ai, limits[ai] || null, limitKindFor(node, ai), now, state.meta?.pauseAt);
       const cls = v.unknown ? ' unknown' : v.blocked ? ' blocked' : v.stale ? ' stale' : '';
       const tip = [v.blocked ? '차단: ' + v.reason : '', '기준: ' + v.threshold, v.resetsAt ? '리셋 ' + new Date(v.resetsAt).toLocaleString() : '', v.updatedAt ? '읽은 시각 ' + new Date(v.updatedAt).toLocaleString() : ''].filter(Boolean).join('\n');
       return '<span class="limit' + cls + '" title="' + esc(tip) + '">' + esc(limitCellText(v)) + '</span>';

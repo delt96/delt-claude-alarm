@@ -12,16 +12,44 @@ const snap = (ai: Ai, limits: AgentLimits | null, readAt = NOW): LimitSnapshot =
   ({ ai, model: ai === 'gemini' ? 'gemini-4-neon-high' : 'm', readAt, limits, ...(limits ? {} : { error: 'read failed' }) });
 const win = (usedPercent: number, resetsAt: number | null = later) => ({ usedPercent, resetsAt });
 
-test('Gemini blocks below 15% left in the five-hour window', () => {
-  const blocked = checkLimit(snap('gemini', { fiveHour: win(86), sevenDay: win(10), updatedAt: NOW }), 'write', NOW);
+test('Gemini blocks at 85% used by default', () => {
+  const blocked = checkLimit(snap('gemini', { fiveHour: win(85), sevenDay: win(10), updatedAt: NOW }), 'write', NOW);
   assert.equal(blocked.ok, false);
   if (blocked.ok) return;
   assert.equal(blocked.resetsAt, later);
-  assert.match(blocked.reason, /14%/);
-  assert.match(blocked.reason, /그룹 한도/);
-  assert.match(blocked.threshold, /15%/);
-  assert.deepEqual(checkLimit(snap('gemini', { fiveHour: win(85), sevenDay: win(10), updatedAt: NOW }), 'write', NOW),
+  assert.equal(blocked.reason, 'Gemini 5시간 85% 사용 (그룹 한도)');
+  assert.equal(blocked.threshold, '5시간 사용 85% 이상이면 차단');
+  assert.deepEqual(checkLimit(snap('gemini', { fiveHour: win(84), sevenDay: win(10), updatedAt: NOW }), 'write', NOW),
     { ok: true, unknown: [] });
+});
+
+test('each AI pauses at the percentage it is given', () => {
+  const at = { claude: 50, codex: 100, gemini: 20 };
+  const check = (ai: Ai, used: number) => checkLimit(snap(ai, { fiveHour: win(used), updatedAt: NOW }), 'write', NOW, at);
+  assert.deepEqual([check('claude', 49).ok, check('claude', 50).ok], [true, false]);
+  assert.deepEqual([check('codex', 99).ok, check('codex', 100).ok], [true, false]);
+  const gemini = check('gemini', 20);
+  assert.ok(!gemini.ok);
+  assert.equal(gemini.reason, 'Gemini 5시간 20% 사용 (그룹 한도)');
+  assert.equal(gemini.threshold, '5시간 사용 20% 이상이면 차단');
+});
+
+test('a used-up week blocks every AI until the weekly reset', () => {
+  for (const ai of ['claude', 'codex', 'gemini'] as const) {
+    const full = checkLimit(snap(ai, { fiveHour: win(10), sevenDay: win(100, later + HOUR), updatedAt: NOW }), 'write', NOW);
+    assert.ok(!full.ok, ai);
+    assert.match(full.reason, /주간 100% 사용/);
+    assert.equal(full.resetsAt, later + HOUR);
+    assert.equal(checkLimit(snap(ai, { fiveHour: win(10), sevenDay: win(99), updatedAt: NOW }), 'write', NOW).ok, true, ai);
+    assert.equal(checkLimit(snap(ai, { fiveHour: win(10), sevenDay: win(100, NOW - 1), updatedAt: NOW }), 'write', NOW).ok, true, ai);
+  }
+});
+
+test('a used-up week adds nothing to the stricter weekly rule of a Gemini chat', () => {
+  const blocked = checkLimit(snap('gemini', { fiveHour: win(10), sevenDay: win(100), updatedAt: NOW }), 'chat', NOW);
+  assert.ok(!blocked.ok);
+  assert.equal(blocked.reason, 'Gemini 주간 잔여 0% (그룹 한도)');
+  assert.equal(blocked.threshold, '대화 단계는 주간 잔여 30% 미만이면 차단');
 });
 
 test('Gemini weekly below 30% left blocks only chat', () => {

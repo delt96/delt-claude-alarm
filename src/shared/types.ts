@@ -219,6 +219,7 @@ export interface FlowConfigInput {
   commands?: unknown;
   allowFullAccessImplement?: unknown;
   disabledAis?: unknown;
+  pauseAt?: unknown;
 }
 
 export type CodexStatus = 'off' | 'running' | 'waiting' | 'stopping' | 'stopped' | 'external' | 'not_found';
