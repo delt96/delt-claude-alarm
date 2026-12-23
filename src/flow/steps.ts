@@ -385,6 +385,7 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
         withContext ? BRIEF_HEAD.chat : '',
         withContext ? inputText(ctx, run, false) : '',
         !resumed && mine.length > 1 ? transcript(mine.slice(0, -1)) : '',
+        resumed ? '' : previousDocument(ctx, run),
         withContext ? `# 사용자 메시지\n${last!.text}` : last!.text,
       ]);
     };

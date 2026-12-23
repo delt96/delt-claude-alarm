@@ -1252,3 +1252,31 @@ test('write: another model gets the last version to fix', async (t) => {
   assert.equal(same.brief.includes(PREVIOUS), false, same.brief);
   assert.match(same.brief, /빠진 작업/);
 });
+
+test('chat: a reopened talk that moves to another model gets the document it is redoing', async (t) => {
+  const reopened = async (busy: boolean) => {
+    const fx = setup(t, { defs: [linearDef('reopened', [
+      { id: 'chat', kind: 'chat', roles: [{ ai: 'claude' }, { ai: 'codex' }], chat: { aiStarts: false } },
+      { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'chat' } },
+    ], [['check', 'chat']])] });
+    fx.agent.script = (_req, role) => {
+      if (role !== 'review' || reviewsBy(fx).length > 1) return undefined;
+      if (busy) fx.limitValues.claude = BUSY;
+      return REJECT('빠진 결정');
+    };
+    const { id } = await fx.start({ defId: 'reopened' });
+    await fx.confirmChat(id);
+    await fx.until(id, (r) => r.steps.check.reworkCount === 1 && r.steps.chat.pause?.kind === 'chat');
+    await fx.engine.chatSend(id, 'chat', '파랗게 하자');
+    await fx.until(id, (r) => r.chat.length === 2 && r.steps.chat.status === 'awaiting');
+    return fx.agent.calls.at(-1)!;
+  };
+  const other = await reopened(true);
+  assert.equal(other.ai, 'codex');
+  assert.ok(other.brief.includes(`${PREVIOUS}# 설계\n대화 요약`), other.brief);
+  assert.ok(other.brief.endsWith('# 사용자 메시지\n파랗게 하자'), other.brief);
+
+  const same = await reopened(false);
+  assert.equal(same.ai, 'claude');
+  assert.equal(same.brief.includes(PREVIOUS), false, same.brief);
+});
