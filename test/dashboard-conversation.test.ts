@@ -240,34 +240,72 @@ test('a hidden conversation keeps the request until it is shown', async () => {
   assert.equal(page.state.scrollToEnd, false);
 });
 
-test('a new message is followed only near the bottom', async () => {
-  const page = await openDashboard({ sessions: two() });
+// A scroller as a browser has it: every message is 800 px high, more than the distance that still counts as the bottom,
+// and a hidden one has no size but keeps its place.
+function layout(page: any) {
   const stream = page.$('#stream');
-  size(stream, { height: 5000, view: 600 });
+  const shown = (value: number) => (page.$('#chatView').hidden ? 0 : value);
+  const height = () => 800 * entries(page).length;
+  let top = 0;
+  Object.defineProperties(stream, {
+    clientHeight: { get: () => shown(600), configurable: true },
+    scrollHeight: { get: () => shown(height()), configurable: true },
+    scrollTop: {
+      get: () => shown(top),
+      set: (value) => { if (shown(1)) top = Math.max(0, Math.min(value, height() - 600)); },
+      configurable: true,
+    },
+  });
+  return stream;
+}
+async function readFrom(page: any, away: number) {
+  const stream = layout(page);
   await page.click('[data-id="s1"]');
-  for (const [top, after] of [[1000, 1000], [4250, 4250], [4251, 5000], [4300, 5000]]) {
-    scrollTo(page, stream, top);
-    await page.receive(reply('more'));
-    assert.equal(stream.scrollTop, after, String(top));
+  for (let i = 0; i < 5; i++) await page.receive(reply('earlier'));
+  scrollTo(page, stream, stream.scrollHeight - 600 - away);
+  return stream;
+}
+
+test('a new message is followed only near the bottom', async () => {
+  for (const [away, follows] of [[2000, false], [150, false], [149, true], [0, true]] as const) {
+    const page = await openDashboard({ sessions: two() });
+    const stream = await readFrom(page, away);
+    const top = stream.scrollTop;
+    await page.receive(reply('tall'));
+    assert.equal(stream.scrollTop, follows ? stream.scrollHeight - 600 : top, `${away} px above the bottom`);
+    assert.equal(page.$('#toBottom').hidden, follows);
   }
-  scrollTo(page, stream, 4300);
+  const page = await openDashboard({ sessions: two() });
+  const stream = await readFrom(page, 100);
+  const top = stream.scrollTop;
   await page.receive(updated({ id: 's1', name: 'one', status: 'working' }));
-  assert.equal(stream.scrollTop, 4300, 'nothing new to follow');
+  assert.equal(stream.scrollTop, top, 'nothing new to follow');
+  stream.scrollTop = 500;
+  await page.receive(reply('tall'));
+  assert.equal(stream.scrollTop, 500, 'the browser tells of a scroll only with its next frame');
 });
 
 test('a message that comes while the conversation is hidden does not lose the place', async () => {
   const page = await openDashboard({ sessions: two() });
-  const stream = page.$('#stream');
-  size(stream, { height: 5000, view: 600 });
-  await page.click('[data-id="s1"]');
-  scrollTo(page, stream, 1000);
+  const stream = await readFrom(page, 1000);
+  const top = stream.scrollTop;
   openView('settings');
-  size(stream, { top: 0, height: 0, view: 0 });
-  await page.receive(reply('more'));
-  assert.equal(page.state.scrollPinned, false);
-  size(stream, { top: 1000, height: 5200, view: 600 });
+  await page.receive(reply('tall'));
   await page.click('#settingsView [data-close]');
-  assert.equal(stream.scrollTop, 1000);
+  assert.equal(stream.scrollTop, top);
+  assert.equal(page.$('#toBottom').hidden, false);
+});
+
+test('a tall reply that comes while the conversation is hidden is followed when it is back', async () => {
+  const page = await openDashboard({ sessions: two() });
+  const stream = await readFrom(page, 100);
+  openView('settings');
+  await page.receive(reply('tall'));
+  await page.receive(reply('taller'));
+  assert.equal(stream.scrollTop, 0, 'nothing to scroll yet');
+  await page.click('#settingsView [data-close]');
+  assert.equal(stream.scrollTop, 7 * 800 - 600);
+  assert.equal(page.$('#toBottom').hidden, true);
 });
 
 test('an image that loads later keeps a pinned conversation at the bottom', async () => {

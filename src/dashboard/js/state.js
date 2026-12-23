@@ -37,6 +37,7 @@ function fresh() {
     boxSession: null,  // whose draft is in the message box
     boxImage: null,
     mention: null,  // the open @ list: { ids, index, start }
+    mentionLost: false,  // the list closed by itself, because the chosen session is gone
     shownSession: null,
     sessionsKnown: false,  // the hub has sent its list
     forgetTimers: {},  // sessionId -> timer that clears what is kept of a session that is gone

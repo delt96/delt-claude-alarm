@@ -1,7 +1,7 @@
 import { $, setText } from './dom.js';
 import { addMessage } from './conversation.js';
 import { t } from './i18n.js';
-import { buildRouting, closeMentions, initMentions, takeMentionKey, updateMentions } from './mentions.js';
+import { buildRouting, closeMentions, initMentions, refreshMentions, takeMentionKey, updateMentions } from './mentions.js';
 import { refresh, register } from './render.js';
 import { chosenSession, displayName } from './sessions.js';
 import { on, send } from './socket.js';
@@ -104,7 +104,7 @@ function drawComposer() {
   if (state.boxSession !== state.selectedSession) {
     state.boxSession = state.selectedSession;
     showDraft();
-  } else if (state.mention) updateMentions();
+  } else refreshMentions();
 }
 
 function attach(file) {

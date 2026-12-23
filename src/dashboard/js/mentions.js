@@ -72,6 +72,7 @@ function drawMentions() {
 
 export function closeMentions() {
   state.mention = null;
+  state.mentionLost = false;
   drawMentions();
 }
 
@@ -83,8 +84,19 @@ export function updateMentions() {
     .filter((s) => normName(displayName(s)).includes(wanted) || normName(folderName(s)).includes(wanted))
     .map((s) => s.id);
   if (!ids.length) return closeMentions();
-  state.mention = { ids, index: Math.min(state.mention?.index ?? 0, ids.length - 1), start: found.start };
+  const chosen = state.mention?.ids[state.mention.index];
+  state.mention = { ids, index: Math.max(0, ids.indexOf(chosen)), start: found.start };
   drawMentions();
+}
+
+// The sessions have changed, not the text. No other session takes the place of the chosen one: Enter may already be on its way.
+export function refreshMentions() {
+  if (!state.mention) return;
+  const chosen = state.mention.ids[state.mention.index];
+  updateMentions();
+  if (state.mention?.ids[state.mention.index] === chosen) return;
+  closeMentions();
+  state.mentionLost = true;
 }
 
 function pickMention(id) {
@@ -97,7 +109,13 @@ function pickMention(id) {
 }
 
 export function takeMentionKey(event) {
-  if (!state.mention) return false;
+  if (!state.mention) {
+    // Meant to pick the session that is gone. Without the list Enter would send the unfinished text.
+    if (!state.mentionLost || event.shiftKey || (event.key !== 'Enter' && event.key !== 'Tab')) return false;
+    state.mentionLost = false;
+    event.preventDefault();
+    return true;
+  }
   const { ids, index } = state.mention;
   const move = (step) => {
     state.mention.index = (index + step + ids.length) % ids.length;

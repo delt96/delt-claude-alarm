@@ -13,10 +13,12 @@ const FOLLOW_PX = 150;
 const BUTTON_PX = 100;
 
 export function addMessage(sessionId, message) {
+  const chosen = state.selectedSession === sessionId;
+  // Judged before the message is drawn: a tall one alone is more than the distance that counts as the bottom.
+  if (chosen) notePlace($('#stream'));
   (state.messages[sessionId] ??= []).push(message);
   saveMessages();
   const answer = message.from === 'session';
-  const chosen = state.selectedSession === sessionId;
   state.waitingReply[sessionId] = !answer;
   if (answer) state.unread[sessionId] = chosen && conversationVisible() ? 0 : (state.unread[sessionId] || 0) + 1;
   refresh('sessions', 'conversation');
@@ -29,11 +31,16 @@ function offerBottom(stream) {
   $('#toBottom').hidden = below(stream) <= BUTTON_PX;
 }
 
+// A hidden scroller has no size: what was true when it was last seen holds until it is back.
+function notePlace(stream) {
+  if (stream.clientHeight) state.scrollPinned = below(stream) < FOLLOW_PX;
+}
+
 // The scroller is shared by all conversations, so after a switch the old position means nothing: scrollToEnd leads to
-// the end from anywhere. While the conversation is hidden the scroller has no size, and scrollToEnd waits.
+// the end from anywhere. Both it and scrollPinned wait while the conversation is hidden.
 export function settleMessagesScroll(stream) {
   if (!stream.clientHeight) return;
-  if (state.scrollToEnd || below(stream) < FOLLOW_PX) {
+  if (state.scrollToEnd || state.scrollPinned) {
     stream.scrollTop = stream.scrollHeight;
     state.scrollPinned = true;
     state.scrollToEnd = false;
@@ -147,7 +154,7 @@ export function initConversation() {
   register('conversation', drawConversation);
   initTitle();
   stream.addEventListener('scroll', () => {
-    state.scrollPinned = below(stream) < FOLLOW_PX;
+    notePlace(stream);
     offerBottom(stream);
   });
   // An image has no height until it is read. The event does not bubble.

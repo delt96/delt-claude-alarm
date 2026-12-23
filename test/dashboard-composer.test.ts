@@ -515,12 +515,73 @@ test('the @ list follows the text, is picked with the mouse and closes on leavin
   page.$('#msgInput').setSelectionRange(1, 1);
   await page.click('#msgInput');
   assert.equal(offered(page)?.length, 2, 'the caret is put behind the @ again');
-  page.type('#msgInput', '@');
-  await page.receive({ type: 'session_disconnected', sessionId: 'b' });
-  assert.deepEqual(offered(page), [['ebill back', true]]);
-  page.$('#msgInput').focus();
   await page.click('[data-id="c"]');
   assert.equal(offered(page), null, 'another conversation');
+});
+
+const named = (...names: string[]) => names.map((name) => session({ id: name, name, displayName: name, peerName: `${name}-1` }));
+const team = () => named('me', 'app-b', 'app-c', 'app-d');
+
+test('the chosen row of the @ list stays on its session while others come and go', async () => {
+  const page = await talkTo('me', {}, team());
+  page.type('#msgInput', '@app');
+  await page.key('ArrowDown');
+  assert.deepEqual(offered(page), [['app-b', false], ['app-c', true], ['app-d', false]]);
+  await page.receive({ type: 'session_disconnected', sessionId: 'app-b' });
+  assert.deepEqual(offered(page), [['app-c', true], ['app-d', false]]);
+  const [me, b, c, d] = team();
+  await page.receive({ type: 'sessions_list', sessions: [me, d, b, c] });
+  assert.deepEqual(offered(page), [['app-d', false], ['app-b', false], ['app-c', true]]);
+  await page.key('Enter');
+  assert.equal(page.$('#msgInput').value, '@app-c ');
+  assert.deepEqual(said(page), []);
+});
+
+test('the chosen row of the @ list stays on its session while the text narrows the list', async () => {
+  const page = await talkTo('me', {}, named('me', 'api', 'api-front', 'api-front-old'));
+  page.type('#msgInput', '@api');
+  await page.key('ArrowDown');
+  page.type('#msgInput', '@api-');
+  assert.deepEqual(offered(page), [['api-front', true], ['api-front-old', false]]);
+  page.type('#msgInput', '@me');
+  assert.equal(offered(page), null);
+  page.type('#msgInput', '@api');
+  await page.key('ArrowDown');
+  page.type('#msgInput', '@api-front-');
+  assert.deepEqual(offered(page), [['api-front-old', true]], 'it no longer fits: the first that does');
+});
+
+test('the @ list closes when the chosen session leaves, and the Enter meant for it does nothing', async () => {
+  for (const key of ['Enter', 'Tab']) {
+    const page = await talkTo('me', {}, team());
+    page.type('#msgInput', 'stop @app');
+    await page.key('ArrowDown');
+    await page.receive({ type: 'session_disconnected', sessionId: 'app-c' });
+    assert.equal(offered(page), null);
+    await page.receive({ type: 'session_updated', session: session({ id: 'app-d', name: 'app-d', displayName: 'app-d', peerName: 'app-d-1', status: 'working' }) });
+    assert.equal(await page.key('ArrowDown'), false, 'the list is closed');
+    assert.equal(await page.key(key), true, key);
+    assert.deepEqual([said(page), page.$('#msgInput').value], [[], 'stop @app']);
+    await page.key('Enter');
+    assert.deepEqual(said(page), ['stop @app'], 'the next one is meant');
+  }
+});
+
+test('writing on after the @ list has closed makes Enter send at once', async () => {
+  const page = await talkTo('me', {}, team());
+  const lose = async () => {
+    page.type('#msgInput', '@app-b');
+    assert.equal(offered(page)?.length, 1);
+    await page.receive({ type: 'session_disconnected', sessionId: 'app-b' });
+    assert.equal(offered(page), null);
+  };
+  await lose();
+  page.type('#msgInput', 'never mind');
+  await page.key('Enter');
+  assert.deepEqual(said(page), ['never mind']);
+  await page.receive({ type: 'session_connected', session: team()[1] });
+  await lose();
+  assert.equal(await page.key('Enter', { shiftKey: true }), false, 'a line break is left to the browser');
 });
 
 test('an image with a mention takes the routing line along', async () => {
