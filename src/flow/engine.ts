@@ -11,6 +11,7 @@ import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
+import { isSideList, overrideFor, putOverride, sameRoles, servingRoles, waitLists } from './limit-wait.js';
 import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
@@ -26,8 +27,8 @@ import {
 import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
-  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitSnapshot, Opinion, Pause, PlanTask,
-  ReviewFinding, StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
+  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, Opinion, Pause,
+  PlanTask, ReviewFinding, RoleList, RoleOverride, StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import type { WorktreeOps } from './worktree.js';
@@ -79,6 +80,9 @@ export type DecisionInput = {
 
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
 export type ResolveOptions = { taskId?: string; visit?: number };
+// list is a position in waitLists of the wait being answered.
+type LimitPick = { list: number; role: { ai: Ai; model: string; effort: string } };
+export type LimitChoice = { visit: number; taskId?: string } & ({ action: 'use'; picks: LimitPick[] } | { action: 'ignore' });
 type DecisionRecord = Omit<FlowRun['decisions'][number], 'active' | 'at'>;
 type TaskChange = (s: StepState, t: TaskState, r: FlowRun) => void;
 
@@ -88,9 +92,11 @@ type CallGuard = { step: (r: FlowRun) => boolean; attempt: (r: FlowRun, attemptI
 type CallRegistry = { controllers: Map<string, AbortController>; inflight: Map<string, Promise<unknown>> };
 type NextPause = Extract<Pause | TaskPause, { kind: 'failure' | 'review_exhausted' | 'merge_conflict' | 'loop_max' }>;
 type NextSpot = { nodeId: string; taskId?: string; kind: NextPause['kind'] };
-type RolePick =
+type LimitCall = Pick<AgentCall, 'roles' | 'limitKind' | 'writes' | 'side'>;
+type RolePick = { override?: RoleOverride } & (
   | { ok: true; used: Assignee; index: number; before: LimitSnapshot; fellBack: NonNullable<Attempt['fellBack']> }
-  | { ok: false; pause: PauseBody };
+  | { ok: false; pause: PauseBody }
+);
 
 type ConsultAnswer = ConsultResult | { ok: false; reason: string; called: false; refused: 'limit' | 'permission' };
 
@@ -165,6 +171,7 @@ const nodeOf = (def: FlowDefinition, id: string) => def.nodes.find((n) => n.id =
 const attemptsOf = (run: FlowRun) => Object.values(run.steps).flatMap((s) => s.attempts);
 const isOpen = (a: Attempt) => a.termination === 'running' || a.termination === 'unconfirmed';
 const pauseAt = (s: StepState, lane?: string) => lane === undefined ? s.pause : s.tasks?.[lane]?.pause;
+const sameOverride = (a: RoleOverride | undefined, b: RoleOverride | undefined) => JSON.stringify(a) === JSON.stringify(b);
 
 function isNextPause(pause: Pause | TaskPause | undefined): pause is NextPause {
   return pause?.kind === 'failure' || pause?.kind === 'review_exhausted' || pause?.kind === 'merge_conflict' || pause?.kind === 'loop_max';
@@ -460,6 +467,16 @@ export class FlowEngine extends EventEmitter {
     const release = this.acquire(runId);
     try {
       await this.resolveNow(runId, nodeId, action, opts);
+    } finally {
+      release();
+    }
+  }
+
+  // Answers a limit wait: other models for the blocked lists picked, or every blocked list called past its limit.
+  async chooseLimit(runId: string, nodeId: string, choice: LimitChoice): Promise<void> {
+    const release = this.acquire(runId);
+    try {
+      this.chooseLimitNow(runId, nodeId, choice);
     } finally {
       release();
     }
@@ -953,6 +970,61 @@ export class FlowEngine extends EventEmitter {
       r.status = 'running';
     });
     this.wake(runId);
+  }
+
+  private chooseLimitNow(runId: string, nodeId: string, choice: LimitChoice): void {
+    const run = this.openRun(runId);
+    const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
+    if (!step) throw bad(`단계가 없음: ${nodeId}`);
+    if (choice.action !== 'use' && choice.action !== 'ignore') throw bad('알 수 없는 동작');
+    if (choice.taskId !== undefined) throw bad('동시에 구현의 작업 하나만 골라 진행할 수는 없음');
+    const { pause } = step;
+    if (!pause || pause.visit !== choice.visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
+    if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
+    const lists = waitLists(run, nodeId, pause);
+    if (!lists) throw bad('막힌 담당을 알 수 없음. 다시 확인을 누르세요');
+
+    const at = this.deps.now();
+    const using = choice.action === 'use';
+    const next: RoleOverride[] = using
+      ? this.pickedModels(run, nodeId, lists, choice.picks).map((picked) => ({ ...picked, by: 'person', at }))
+      : lists.map(({ roles }) => {
+        const use = overrideFor(step, roles)?.use;
+        return { roles, ...(use && { use }), ignoreLimit: true, by: 'person', at };
+      });
+    const detail = next.map((o) => {
+      const called = roleLabel(servingRoles(o.roles, o)[0]);
+      return using ? `${roleLabel(o.roles[0])} → ${called}` : called;
+    }).join(', ');
+    const saved = this.write(runId, (r) => {
+      for (const o of next) putOverride(r.steps[nodeId], o);
+      r.decisions.push({ nodeId, visit: pause.visit, action: using ? 'use_model' : 'ignore_limit', detail, active: true, at });
+    });
+    if (this.blockResume(runId, saved, nodeId)) return;
+    this.resumeStep(runId, nodeId);
+  }
+
+  private pickedModels(run: FlowRun, nodeId: string, lists: LimitBlock[], picks: LimitPick[]): Array<{ roles: RoleList; use: Assignee }> {
+    if (picks.length === 0) throw bad('고른 모델이 없음');
+    const positions = picks.map(({ list }) => list);
+    if (new Set(positions).size !== positions.length || positions.some((list) => !Number.isInteger(list) || list < 0 || list >= lists.length)) {
+      throw bad('고른 담당 순번이 올바르지 않음');
+    }
+    const policy = this.deps.policy();
+    const missing = this.missingAis(policy);
+    const label = `단계 "${stepName(nodeOf(run.definition, nodeId)!)}"`;
+    const writing = roleLists(run.definition).filter((list) => list.nodeId === nodeId && list.writes);
+    const problems: string[] = [];
+    const picked = picks.map(({ list, role: { ai, model, effort } }) => {
+      const { roles, writes } = lists[list];
+      const use = { ai, model, effort };
+      // The override also answers the writing calls of the same list; a fix or a loop names just the rest of a list.
+      const writesToo = writes || writing.some((own) => sameRoles(own.roles.slice(-roles.length), roles));
+      problems.push(...this.assigneeProblems(label, use, writesToo, policy, true, missing));
+      return { roles, use };
+    });
+    if (problems.length > 0) throw bad(problems.join('\n'));
+    return picked;
   }
 
   private decideTask(runId: string, run: FlowRun, d: DecisionInput, by?: 'conductor'): void {
@@ -1714,7 +1786,7 @@ export class FlowEngine extends EventEmitter {
       },
       checkLimit: async (roles, kind) => {
         if (roles.length === 0) return null;
-        const pick = await this.pickRole(roles, kind);
+        const pick = await this.pickRole(runId, nodeId, { roles, limitKind: kind, writes: kind === 'implement' });
         return pick.ok ? null : pick.pause;
       },
     };
@@ -1885,24 +1957,40 @@ export class FlowEngine extends EventEmitter {
     });
   }
 
-  private async pickRole(roles: Assignee[], kind: StepKind): Promise<RolePick> {
+  private savedOverride(runId: string, nodeId: string, call: LimitCall): RoleOverride | undefined {
+    return call.side ? undefined : overrideFor(this.deps.store.get(runId)?.steps[nodeId], call.roles);
+  }
+
+  private async pickRole(runId: string, nodeId: string, call: LimitCall): Promise<RolePick> {
+    for (;;) {
+      const override = this.savedOverride(runId, nodeId, call);
+      const pick = await this.pickServing(call, override);
+      // A person may have chosen for this list while the limits were read.
+      if (sameOverride(this.savedOverride(runId, nodeId, call), override)) return pick;
+    }
+  }
+
+  private async pickServing(call: LimitCall, override: RoleOverride | undefined): Promise<RolePick> {
+    const roles = servingRoles(call.roles, override);
     const blocked: Array<{ role: Assignee; check: Extract<LimitCheck, { ok: false }> }> = [];
     for (const [index, role] of roles.entries()) {
       const before = await this.readLimit(role.ai, role.model!);
-      const check = checkLimit(before, kind, this.deps.now(), this.deps.policy().pauseAt());
-      if (check.ok) {
+      const check = checkLimit(before, call.limitKind, this.deps.now(), this.deps.policy().pauseAt());
+      if (check.ok || override?.ignoreLimit) {
         const fellBack = blocked.map(({ role: r, check: c }) => ({ ai: r.ai, model: r.model!, effort: r.effort!, reason: c.reason }));
-        return { ok: true, used: role, index, before, fellBack };
+        return { ok: true, used: role, index, before, fellBack, override };
       }
       blocked.push({ role, check });
     }
     const resets = blocked.flatMap(({ check }) => (check.resetsAt === null ? [] : [check.resetsAt]));
     return {
       ok: false,
+      override,
       pause: {
         kind: 'limit_wait', ai: roles[0].ai, threshold: blocked[0].check.threshold,
         reason: blocked.map(({ role, check }) => `${roleLabel(role)}: ${check.reason}`).join(' / '),
         resetsAt: resets.length > 0 ? Math.min(...resets) : null,
+        blocked: [{ roles: call.roles, writes: call.writes }],
       },
     };
   }
@@ -1917,17 +2005,18 @@ export class FlowEngine extends EventEmitter {
   ): Promise<CallResult> {
     const live = (r: FlowRun | null): r is FlowRun => !this.stopped && !!r && guard.step(r);
     if (!live(this.deps.store.get(runId)) || call.signal?.aborted) return STALE;
-    const pick = call.roles.length > 0 ? await this.pickRole(call.roles, call.limitKind) : null;
+    const pick = call.roles.length > 0 ? await this.pickRole(runId, nodeId, call) : null;
     const run = this.deps.store.get(runId);
     if (!live(run)) return STALE;
     let policy = this.deps.policy();
     const label = `단계 "${stepName(nodeOf(run.definition, nodeId)!)}"`;
-    const roleProblems = () => call.roles.flatMap((role) => this.callProblems(label, role, call.writes, policy, false));
+    const serving = servingRoles(call.roles, pick?.override);
+    const roleProblems = () => serving.flatMap((role) => this.callProblems(label, role, call.writes, policy, false));
     const paths = this.runPaths(run, policy);
     const problems = [...paths.problems, ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : roleProblems())];
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
     if (!pick.ok) return { type: 'pause', pause: pick.pause };
-    const { used, index, before, fellBack } = pick;
+    const { used, index, before, fellBack, override } = pick;
     const startedBy = (r: ThreadRef) => r.ai === used.ai && (r.model === undefined || (r.model === used.model && r.effort === used.effort));
     const ref = [...(call.threads ?? []), ...(call.threadRef ? [call.threadRef] : [])].find(startedBy);
     const resumed = ref !== undefined;
@@ -1944,6 +2033,8 @@ export class FlowEngine extends EventEmitter {
     }
     // A cut that came during the limit lookup launches nothing, so an ask can give its count back.
     if (call.signal?.aborted) return STALE;
+    // A person may have chosen for this list while HEAD was read.
+    if (!sameOverride(this.savedOverride(runId, nodeId, call), override)) return this.startCall(runId, nodeId, call, guard, registry, docDir);
     if (call.writes) {
       // The settings may have changed while HEAD was read. Nothing may be awaited from here until the attempt is recorded.
       policy = this.deps.policy();
@@ -1960,6 +2051,8 @@ export class FlowEngine extends EventEmitter {
         startedAt: this.deps.now(), handles: [], termination: 'running', checkpoint: { commits: [], artifactIds: [] }, limitBefore: before,
       };
       if (fellBack.length > 0) attempt.fellBack = fellBack;
+      if (override?.use) attempt.insteadOf = call.roles[0];
+      if (override?.ignoreLimit) attempt.ignoredLimit = true;
       if (call.taskId !== undefined) attempt.taskId = call.taskId;
       if (call.lane !== undefined) attempt.lane = call.lane;
       if (call.slot !== undefined) attempt.slot = call.slot;
@@ -2233,17 +2326,21 @@ export class FlowEngine extends EventEmitter {
     return this.checkFrom(def, fromNodeId, policy, true);
   }
 
-  private checkFrom(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy, starting: boolean): string[] {
+  private checkFrom(def: FlowDefinition, fromNodeId: string, policy: FlowPolicy, starting: boolean, steps?: FlowRun['steps']): string[] {
     const order = mainPath(def);
     const at = order.indexOf(fromNodeId);
     if (at < 0) return [`시작 노드가 경로에 없음: ${fromNodeId}`];
-    return this.nodeCallProblems(def, order.slice(at), policy, starting);
+    return this.nodeCallProblems(def, order.slice(at), policy, starting, steps);
+  }
+
+  private missingAis(policy: FlowPolicy): SwitchableAi[] {
+    const installed = this.deps.aiInstalled;
+    return (['codex', 'gemini'] as const).filter((ai) => installed && policy.aiOn(ai) && !installed(ai));
   }
 
   // Any entry of a list may be called after a fallback, and the conductor (a list without a node) from any step.
-  private nodeCallProblems(def: FlowDefinition, nodeIds: string[], policy: FlowPolicy, starting: boolean): string[] {
-    const installed = starting ? this.deps.aiInstalled : undefined;
-    const missing = (['codex', 'gemini'] as const).filter((ai) => installed && policy.aiOn(ai) && !installed(ai));
+  private nodeCallProblems(def: FlowDefinition, nodeIds: string[], policy: FlowPolicy, starting: boolean, steps?: FlowRun['steps']): string[] {
+    const missing = starting ? this.missingAis(policy) : [];
     const on = new Set(nodeIds.filter((id) => {
       const kind = nodeOf(def, id)?.kind;
       return kind !== 'approve' && kind !== 'report';
@@ -2253,10 +2350,8 @@ export class FlowEngine extends EventEmitter {
       if (nodeId !== undefined && !on.has(nodeId)) continue;
       const head = nodeId === undefined ? '지휘자' : `단계 "${stepName(nodeOf(def, nodeId)!)}" ${path}`;
       if (roles.length === 0) problems.push(`${head}: 담당 목록이 비어 있음`);
-      for (const role of roles) {
-        const absent = missing.find((ai) => ai === role.ai);
-        problems.push(...(absent ? [`${head}(${absent}): ${aiMissingReason(absent)}`] : this.callProblems(head, role, writes, policy, starting)));
-      }
+      const override = nodeId === undefined || isSideList(path) ? undefined : overrideFor(steps?.[nodeId], roles);
+      for (const role of servingRoles(roles, override)) problems.push(...this.assigneeProblems(head, role, writes, policy, starting, missing));
     }
     for (const id of on) {
       const node = nodeOf(def, id)!;
@@ -2267,6 +2362,11 @@ export class FlowEngine extends EventEmitter {
       if (problem) problems.push(problem);
     }
     return problems;
+  }
+
+  private assigneeProblems(label: string, role: Assignee, writes: boolean, policy: FlowPolicy, starting: boolean, missing: SwitchableAi[]): string[] {
+    const absent = missing.find((ai) => ai === role.ai);
+    return absent ? [`${label}(${absent}): ${aiMissingReason(absent)}`] : this.callProblems(label, role, writes, policy, starting);
   }
 
   private callProblems(label: string, c: { ai?: Ai; model?: string; effort?: string }, writes: boolean, policy: FlowPolicy, starting: boolean): string[] {
@@ -2306,12 +2406,12 @@ export class FlowEngine extends EventEmitter {
 
   private problemsFrom(run: FlowRun, nodeId: string): string[] {
     const policy = this.deps.policy();
-    return [...this.runPaths(run, policy).problems, ...this.checkFrom(run.definition, nodeId, policy, false)];
+    return [...this.runPaths(run, policy).problems, ...this.checkFrom(run.definition, nodeId, policy, false, run.steps)];
   }
 
   private nodeProblems(run: FlowRun, nodeId: string): string[] {
     const policy = this.deps.policy();
-    return [...this.runPaths(run, policy).problems, ...this.nodeCallProblems(run.definition, [nodeId], policy, false)];
+    return [...this.runPaths(run, policy).problems, ...this.nodeCallProblems(run.definition, [nodeId], policy, false, run.steps)];
   }
 
   private chatStepOf(run: FlowRun, nodeId: string): StepState {

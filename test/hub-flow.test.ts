@@ -655,6 +655,76 @@ test('flow_decision carries taskId and resolve needs visit with taskId', async (
   assert.deepEqual(resolves, [['run1', 'implement', 'retry', { taskId: 'T1', visit: 2 }], ['run1', 'implement', 'retry']]);
 });
 
+test('a limit choice is checked before it reaches the engine', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const choices: unknown[][] = [];
+  t.mock.method(FlowEngine.prototype, 'chooseLimit', async (...args: unknown[]) => { choices.push(args); });
+  await fx.start();
+  const url = `${RUNS}/run1/limit`;
+  const role = { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' };
+  const use = { nodeId: 'check', visit: 3, action: 'use', picks: [{ list: 0, role }] };
+  for (const [body, error] of [
+    [{ ...use, extra: true }, /알 수 없는 필드: extra/],
+    [{ ...use, nodeId: '../check' }, /nodeId id가 올바르지 않음/],
+    [{ ...use, visit: undefined }, /visit 값이 올바르지 않음/],
+    [{ ...use, visit: '3' }, /visit 값이 올바르지 않음/],
+    [{ ...use, taskId: '../T1' }, /taskId id가 올바르지 않음/],
+    [{ ...use, action: 'skip' }, /action 값이 올바르지 않음/],
+    [{ ...use, picks: undefined }, /picks 값이 배열이 아님/],
+    [{ ...use, picks: { list: 0, role } }, /picks 값이 배열이 아님/],
+    [{ ...use, action: 'ignore' }, /picks/],
+    [{ ...use, picks: [null] }, /picks 값이 올바르지 않음/],
+    [{ ...use, picks: [{ list: 0 }] }, /picks 값이 올바르지 않음/],
+    [{ ...use, picks: [{ list: 0, role, extra: 1 }] }, /알 수 없는 필드: extra/],
+    [{ ...use, picks: [{ list: -1, role }] }, /list 값이 올바르지 않음/],
+    [{ ...use, picks: [{ list: 0, role: { ...role, by: 'x' } }] }, /알 수 없는 필드: by/],
+    [{ ...use, picks: [{ list: 0, role: { ...role, ai: 'other' } }] }, /ai 값이 올바르지 않음/],
+    [{ ...use, picks: [{ list: 0, role: { ...role, model: 4 } }] }, /model 값이/],
+    [{ ...use, picks: [{ list: 0, role: { ...role, effort: ' ' } }] }, /effort 값이/],
+  ] as const) {
+    const res = await post(url, body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.match((await res.json()).error, error);
+  }
+  assert.deepEqual(choices, []);
+  assert.equal((await post(url, use)).status, 200);
+  assert.equal((await post(url, { nodeId: 'check', visit: 3, taskId: 'T1', action: 'ignore' })).status, 200);
+  assert.deepEqual(choices, [
+    ['run1', 'check', { visit: 3, action: 'use', picks: [{ list: 0, role }] }],
+    ['run1', 'check', { visit: 3, taskId: 'T1', action: 'ignore' }],
+  ]);
+});
+
+test('a run waiting on a limit goes on with the picked model', async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start(fx.flow, {
+    aiInstalled: (ai) => ai !== 'gemini',
+    limits: async (ai, model) => ({ ai, model, readAt: Date.now(), limits: ai === 'codex' ? { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 0 } : null }),
+  });
+  const wait = async (id: string, nodeId: string) => {
+    const run = await until(() => detail(id), (r) => r.steps[nodeId].pause?.kind === 'limit_wait');
+    return run.steps[nodeId].pause!;
+  };
+  const role = (ai: string) => COMBOS.find((c) => c.ai === ai)!;
+  const { id } = await startRun({ ...INPUT, defId: 'design-then-implement', startKind: 'implement' });
+  const url = `${RUNS}/${id}/limit`;
+  const { visit } = await wait(id, 'implement');
+  const before = await detail(id);
+  const absent = await post(url, { nodeId: 'implement', visit, action: 'use', picks: [{ list: 0, role: role('gemini') }] });
+  assert.equal(absent.status, 400);
+  assert.match((await absent.json()).error, /Gemini가 이 PC에 설치되어 있지 않음/);
+  assert.equal((await post(url, { nodeId: 'implement', visit, taskId: 'T1', action: 'ignore' })).status, 400);
+  assert.equal((await post(url, { nodeId: 'implement', visit: visit + 1, action: 'ignore' })).status, 409);
+  assert.equal((await detail(id)).rev, before.rev);
+
+  const chosen = await post(url, { nodeId: 'implement', visit, action: 'use', picks: [{ list: 0, role: role('claude') }] });
+  assert.equal(chosen.status, 200);
+  assert.deepEqual(await chosen.json(), { ok: true });
+  await wait(id, 'review');
+  const { implement } = (await detail(id)).steps;
+  assert.deepEqual(implement.attempts.map((a) => [a.ai, a.insteadOf?.model]), [['claude', 'codex-m']]);
+});
+
 test('flow_decision carries rulings and refuses bad values', async (t) => {
   const fx = fixture(t, { clone: true });
   const decisions: Array<Record<string, unknown>> = [];

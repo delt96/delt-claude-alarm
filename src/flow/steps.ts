@@ -2,6 +2,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
+import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
 import { runParallel } from './parallel.js';
 import type { CommandResult } from './commands.js';
@@ -599,7 +600,16 @@ async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFi
   ]);
 }
 
-const STOP_ORDER: Array<StepOutcome['type']> = ['stale', 'pause', 'fail'];
+// Limit waits come after the other pauses: going on from a wait calls every reviewer without an answer, so one stopped for another reason would
+// be called again before anyone saw why it stopped.
+function firstStop(stopped: StepOutcome[]): StepOutcome | undefined {
+  const pauses = stopped.flatMap((o) => (o.type === 'pause' ? [o.pause] : []));
+  const other = pauses.find(({ kind }) => kind !== 'limit_wait');
+  const waits = pauses.filter((p) => p.kind === 'limit_wait');
+  return stopped.find(({ type }) => type === 'stale')
+    ?? (other && { type: 'pause', pause: other })
+    ?? (waits.length > 0 ? { type: 'pause', pause: mergeWaits(waits) } : stopped[0]);
+}
 
 // Results already in the round for this HEAD, scope and reviewer lists are kept, so a retry or a limit recheck calls only the
 // reviewers without one; a recheck's results never stand in for a full review's.
@@ -636,8 +646,7 @@ async function reviewRound(
       if (round?.head === head) round.results[i] = result;
     }, c.attemptId) ? null : STALE;
   }));
-  const stopped = outcomes.filter((o): o is StepOutcome => o !== null);
-  const first = STOP_ORDER.map((type) => stopped.find((o) => o.type === type)).find((o) => o !== undefined) ?? stopped[0];
+  const first = firstStop(outcomes.filter((o): o is StepOutcome => o !== null));
   // A review step must not wait on a limit then: its recheck starts calls without the check for an unconfirmed end that a retry makes.
   if (first && first.type !== 'stale' && key === '' && unended.size > 0) {
     const own = outcomes.find((o, at) => unended.has(missing[at]) && o?.type === 'fail');
@@ -1078,6 +1087,11 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
       limitRows.push(`| ${cell(id)} | ${a.no} | ${cell(ai)} | ${cell(a.model)} | ${usage(a.limitBefore, 'fiveHour')} → ${usage(a.limitAfter, 'fiveHour')} | ${usage(a.limitBefore, 'sevenDay')} → ${usage(a.limitAfter, 'sevenDay')} |`);
     }
     out.push('');
+    const choices = step.attempts.flatMap((a) => [
+      ...(a.ai && a.insteadOf ? [`- 호출 ${a.no}: 한도 때문에 ${roleLabel(a.insteadOf)} 대신 ${roleLabel({ ai: a.ai, model: a.model, effort: a.effort })}(사용자)`] : []),
+      ...(a.ignoredLimit ? [`- 호출 ${a.no}: 한도 기준을 무시하고 부름(사용자)`] : []),
+    ]);
+    if (choices.length > 0) out.push(...choices, '');
   }
   for (const id of order) {
     const node = nodes.get(id);

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AgentResult } from '../src/flow/agents.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
+import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, REVIEW_DIFF_LIMIT, workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import { FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup } from './helpers/flow-engine-fixture.js';
@@ -861,6 +862,204 @@ const THREE_REVIEWERS = linearDef('three-reviewers', [
   { id: 'plan', kind: 'write', ai: 'claude' },
   { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'gemini' }], [{ ai: 'claude' }]] } },
 ]);
+
+const CODEX_ROLE = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
+const CLAUDE_ROLE = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
+const GEMINI_ROLE = { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' } as const;
+const busyUntil = (resetsAt: number) => ({ fiveHour: { usedPercent: 90, resetsAt }, updatedAt: 0 });
+
+// The next limit wait of the step after the given visit.
+async function nextWait(fx: ReturnType<typeof setup>, id: string, nodeId: string, after = 0) {
+  const run = await fx.until(id, (r) => r.steps[nodeId].pause?.kind === 'limit_wait' && r.steps[nodeId].pause.visit > after);
+  const pause = run.steps[nodeId].pause!;
+  assert.ok(pause.kind === 'limit_wait');
+  return pause;
+}
+
+test('a waiting reviewer is handed to another model for the rest of the step', async (t) => {
+  const fx = setup(t, { defs: [PLAN_REVIEW] });
+  fx.limitValues.codex = BUSY;
+  let reviews = 0;
+  fx.agent.script = (_req, role) => (role === 'review' && ++reviews === 1 ? REJECT('빠진 작업') : undefined);
+  const { id } = await fx.start({ defId: 'plan-review' });
+  await fx.pauseOf(id, 'limit_wait');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'limit_wait');
+  assert.deepEqual(pause.blocked, [{ roles: [{ ai: 'codex', model: 'codex-m', effort: 'high' }], writes: false }]);
+  await fx.engine.chooseLimit(id, 'check', { visit: pause.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+
+  // The implementation has the same list, and the choice made for the review does not reach it.
+  const next = await fx.until(id, (r) => r.steps.implement.pause?.kind === 'limit_wait');
+  const calls = next.steps.check.attempts.map((a) => [a.ai, a.insteadOf?.model]);
+  assert.deepEqual(calls.slice(0, 2), [['claude', undefined], ['gemini', 'codex-m']]);
+  assert.deepEqual(calls.slice(2).toSorted(), [['claude', undefined], ['gemini', 'codex-m']]);
+  assert.deepEqual(next.definition.nodes.find((n) => n.id === 'check')!.roles, [{ ai: 'codex', model: 'codex-m', effort: 'high' }]);
+  assert.deepEqual(next.decisions.filter((d) => d.action === 'use_model').map((d) => d.detail), ['codex-m high → gemini-4-neon-low']);
+  assert.deepEqual(new RunStore(fx.runsDir).get(id), fx.get(id));
+});
+
+test('two blocked reviewers show in one wait and only the picked one goes on', async (t) => {
+  const fx = setup(t, { defs: [PLAN_REVIEW] });
+  fx.agent.script = (_req, role) => {
+    if (role === 'plan') Object.assign(fx.limitValues, { codex: busyUntil(9_000_000), claude: busyUntil(5_000_000) });
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: 'plan-review' });
+  const first = await nextWait(fx, id, 'check');
+  assert.equal(first.ai, 'codex');
+  assert.equal(first.reason, 'codex-m high: Codex 5시간 90% 사용 / claude-m low: Claude 5시간 90% 사용');
+  assert.equal(first.threshold, '5시간 사용 80% 이상이면 차단');
+  assert.equal(first.resetsAt, 5_000_000);
+  assert.deepEqual(first.blocked, [{ roles: [CODEX_ROLE], writes: false }, { roles: [CLAUDE_ROLE], writes: false }]);
+
+  await fx.engine.chooseLimit(id, 'check', { visit: first.visit, action: 'use', picks: [{ list: 1, role: GEMINI_ROLE }] });
+  const second = await nextWait(fx, id, 'check', first.visit);
+  assert.deepEqual(second.blocked, [{ roles: [CODEX_ROLE], writes: false }]);
+  assert.equal(second.resetsAt, 9_000_000);
+  assert.deepEqual(fx.get(id).steps.check.attempts.map((a) => [a.ai, a.reviewer, a.insteadOf?.model]), [['gemini', 1, 'claude-m']]);
+});
+
+test('reviewers with the same list are both handed over', async (t) => {
+  const fx = setup(t, { defs: [linearDef('twins', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'codex' }]] } },
+  ])] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: 'twins' });
+  const pause = await nextWait(fx, id, 'check');
+  assert.deepEqual(pause.blocked, [{ roles: [CODEX_ROLE], writes: false }]);
+  await fx.engine.chooseLimit(id, 'check', { visit: pause.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.check.attempts.map((a) => [a.ai, a.insteadOf?.model]), [['gemini', 'codex-m'], ['gemini', 'codex-m']]);
+});
+
+const DRAFT = linearDef('draft-only', [{ id: 'draft', kind: 'write', roles: [CODEX_ROLE, CLAUDE_ROLE] }, { id: 'report', kind: 'report' }]);
+
+test('ignoring calls the head of the list past the percentage', async (t) => {
+  const fx = setup(t, { defs: [DRAFT] });
+  Object.assign(fx.limitValues, { codex: BUSY, claude: BUSY });
+  const { id } = await fx.start({ defId: 'draft-only' });
+  const pause = await nextWait(fx, id, 'draft');
+  assert.deepEqual(pause.blocked, [{ roles: [CODEX_ROLE, CLAUDE_ROLE], writes: false }]);
+  await fx.engine.chooseLimit(id, 'draft', { visit: pause.visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const [attempt, ...rest] = run.steps.draft.attempts;
+  assert.deepEqual(rest, []);
+  assert.deepEqual([attempt.ai, attempt.roleIndex, attempt.ignoredLimit, attempt.insteadOf, attempt.fellBack], ['codex', 0, true, undefined, undefined]);
+  assert.equal(attempt.limitBefore?.limits?.fiveHour?.usedPercent, 90);
+  assert.deepEqual(run.decisions.map((d) => [d.nodeId, d.visit, d.action, d.detail, d.active]), [['draft', pause.visit, 'ignore_limit', 'codex-m high', true]]);
+});
+
+test('ignoring after a pick calls the picked model, and a new pick ends the ignoring', async (t) => {
+  const fx = setup(t, { defs: [linearDef('two-visits', [
+    { id: 'plan', kind: 'write', roles: [CODEX_ROLE] },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']])] });
+  Object.assign(fx.limitValues, { codex: BUSY, gemini: BUSY });
+  const { id } = await fx.start({ defId: 'two-visits' });
+  const overrides = () => fx.get(id).steps.plan.overrides?.map((o) => [o.use?.model, o.ignoreLimit]);
+  const first = await nextWait(fx, id, 'plan');
+  await fx.engine.chooseLimit(id, 'plan', { visit: first.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const second = await nextWait(fx, id, 'plan', first.visit);
+  assert.equal(second.ai, 'gemini');
+  assert.deepEqual(second.blocked, [{ roles: [CODEX_ROLE], writes: false }]);
+  assert.deepEqual(overrides(), [['gemini-4-neon-low', undefined]]);
+  await fx.engine.chooseLimit(id, 'plan', { visit: second.visit, action: 'ignore' });
+  const drafted = await fx.pauseOf(id, 'approve');
+  assert.deepEqual(overrides(), [['gemini-4-neon-low', true]]);
+  assert.deepEqual(drafted.steps.plan.attempts.map((a) => [a.ai, a.insteadOf?.model, a.ignoredLimit]), [['gemini', 'codex-m', true]]);
+  assert.deepEqual(drafted.decisions.map((d) => d.detail), ['codex-m high → gemini-4-neon-low', 'gemini-4-neon-low']);
+
+  // A redo of the step keeps the choice, so only a wait saved by hand lets the person pick again here.
+  fx.store.update(id, (r) => {
+    r.pauseSeq += 1;
+    r.current = 'plan';
+    delete r.steps.approve.pause;
+    r.steps.approve.status = 'pending';
+    r.steps.plan.status = 'limit_wait';
+    r.steps.plan.pause = { visit: r.pauseSeq, kind: 'limit_wait', ai: 'gemini', reason: 'r', threshold: 't', resetsAt: null, blocked: second.blocked };
+  });
+  await fx.engine.chooseLimit(id, 'plan', { visit: fx.pause(id).visit, action: 'use', picks: [{ list: 0, role: CLAUDE_ROLE }] });
+  const again = await fx.until(id, (r) => r.steps.plan.attempts.length === 2 && r.steps.approve.pause?.kind === 'approve');
+  assert.deepEqual(overrides(), [['claude-m', undefined]]);
+  const last = again.steps.plan.attempts[1];
+  assert.deepEqual([last.ai, last.insteadOf?.model, last.ignoredLimit], ['claude', 'codex-m', undefined]);
+});
+
+test('a redo of the step keeps the picked model', async (t) => {
+  const fx = setup(t, { defs: [linearDef('redo', [
+    { id: 'plan', kind: 'write', roles: [CODEX_ROLE] },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']])] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: 'redo' });
+  const wait = await nextWait(fx, id, 'plan');
+  await fx.engine.chooseLimit(id, 'plan', { visit: wait.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  await fx.pauseOf(id, 'approve');
+  await fx.engine.decide(id, { nodeId: 'approve', visit: fx.pause(id).visit, action: 'reject', comment: '다시' });
+  const run = await fx.until(id, (r) => r.steps.plan.attempts.length === 2 && r.steps.approve.pause?.kind === 'approve');
+  assert.deepEqual(run.steps.plan.attempts.map((a) => a.ai), ['gemini', 'gemini']);
+  assert.equal(fx.agent.calls[1].threadRef?.id, 'thread-0');
+});
+
+test('a conductor over its limit is not handed over', async (t) => {
+  const def = {
+    ...linearDef('same-list', [
+      { id: 'plan', kind: 'write', ai: 'claude' },
+      { id: 'check', kind: 'review', roles: [CODEX_ROLE], review: { reworkTo: 'plan' } },
+    ], [['check', 'plan']]),
+    conductor: { roles: [CODEX_ROLE] },
+  };
+  for (const action of ['use', 'ignore'] as const) {
+    const fx = setup(t, { defs: [def] });
+    fx.limitValues.codex = BUSY;
+    fx.agent.script = (_req, role) => (role === 'review' ? REJECT() : undefined);
+    const { id } = await fx.start({ defId: 'same-list' });
+    const { visit } = await nextWait(fx, id, 'check');
+    await fx.engine.chooseLimit(id, 'check', action === 'use' ? { visit, action, picks: [{ list: 0, role: GEMINI_ROLE }] } : { visit, action });
+    await fx.pauseOf(id, 'conductor_ask');
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'conductor_ask' && /지휘자 판정 실패: codex-m high: Codex 5시간 90% 사용/.test(pause.summary), JSON.stringify(pause));
+    assert.deepEqual(fx.agent.roles(), ['write', 'review']);
+    assert.equal(fx.agent.calls[1].ai, action === 'use' ? 'gemini' : 'codex');
+  }
+});
+
+test('a permission stop is shown before the limit wait of another reviewer', async (t) => {
+  const fx = setup(t, {
+    defs: [THREE_REVIEWERS],
+    limitsFor: (ai) => {
+      // Turned off while its own limit is read, so the review step itself was still allowed to start.
+      if (ai === 'gemini') fx.setPolicy({ disabledAis: ['gemini'] });
+      return ai === 'codex' ? BUSY : null;
+    },
+  });
+  const { id } = await fx.start({ defId: 'three-reviewers' });
+  const run = await fx.until(id, (r) => r.steps.check.pause !== undefined);
+  const pause = run.steps.check.pause!;
+  assert.ok(pause.kind === 'failure' && pause.permission === true && /gemini/.test(pause.error), JSON.stringify(pause));
+});
+
+test('the report says who worked instead of whom', async (t) => {
+  const fx = setup(t, { defs: [linearDef('told', [
+    { id: 'draft', kind: 'write', roles: [CODEX_ROLE] },
+    { id: 'final', kind: 'write', roles: [CLAUDE_ROLE] },
+    { id: 'report', kind: 'report' },
+  ])] });
+  Object.assign(fx.limitValues, { codex: BUSY, gemini: BUSY });
+  const { id } = await fx.start({ defId: 'told' });
+  const first = await nextWait(fx, id, 'draft');
+  await fx.engine.chooseLimit(id, 'draft', { visit: first.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const second = await nextWait(fx, id, 'draft', first.visit);
+  await fx.engine.chooseLimit(id, 'draft', { visit: second.visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const text = fx.readDoc(run.artifacts.find((a) => a.kind === 'report')!.file);
+  const section = (nodeId: string) => text.slice(text.indexOf(`(${nodeId}): done`)).split('\n### ')[0].split('\n## ')[0];
+  assert.ok(section('draft').endsWith([
+    ' |', '', '- 호출 1: 한도 때문에 codex-m high 대신 gemini-4-neon-low(사용자)', '- 호출 1: 한도 기준을 무시하고 부름(사용자)', '',
+  ].join('\n')), section('draft'));
+  assert.doesNotMatch(section('final'), /- 호출/);
+});
 
 // One reviewer answers, one is over its limit and the first call of the last one ends without its end being confirmed.
 async function mixedRound(t: Parameters<typeof setup>[0], first: Partial<AgentResult>, onFail?: { mode: 'skip' } | { mode: 'retry'; times: number }) {

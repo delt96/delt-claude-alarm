@@ -3403,3 +3403,241 @@ test('a step cannot be skipped when the next review would have nothing to read',
   fx.store.update(third, (r) => { r.artifacts.find((a) => a.nodeId === 'design')!.active = false; });
   await rejectsWith(fx.engine.resolve(third, 'draft', 'skip'), 'bad_request', /다음 사람 확인 단계가 보여 줄 산출물이 없어짐/);
 });
+
+const GEMINI_ROLE = { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' } as const;
+const NO_CODEX = { combos: COMBOS.filter((c) => c.ai !== 'codex').map((c) => ({ ...c })) };
+
+async function limitWaitOf(fx: ReturnType<typeof setup>, id: string, nodeId: string, after = 0) {
+  const run = await fx.until(id, (r) => r.steps[nodeId].pause?.kind === 'limit_wait' && r.steps[nodeId].pause.visit > after);
+  const pause = run.steps[nodeId].pause!;
+  assert.ok(pause.kind === 'limit_wait');
+  return pause;
+}
+const oneNode = (id: string, node: Partial<StepNode> & Pick<StepNode, 'kind'>) =>
+  linearDef(id, [{ id: 'work', roles: [{ ...CODEX_M }], ...node }, { id: 'report', kind: 'report' }]);
+
+test('permissions look at the model that will be called', async (t) => {
+  for (const [name, off, goesOn] of [['replaced', NO_CODEX, true], ['picked', { disabledAis: ['gemini'] }, false]] as const) {
+    const fx = setup(t, { defs: [oneNode('draft-only', { kind: 'write' })] });
+    Object.assign(fx.limitValues, { codex: BUSY_CODEX, gemini: BUSY_CODEX });
+    const { id } = await fx.start({ defId: 'draft-only' });
+    const first = await limitWaitOf(fx, id, 'work');
+    await fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+    await limitWaitOf(fx, id, 'work', first.visit);
+    fx.setPolicy(off);
+    fx.limitValues.gemini = null;
+    await fx.engine.resolve(id, 'work', 'recheck');
+    if (goesOn) {
+      const run = await fx.until(id, (r) => r.status === 'done');
+      assert.deepEqual(run.steps.work.attempts.map((a) => a.ai), ['gemini'], name);
+    } else {
+      await fx.pauseOf(id, 'failure');
+      const pause = fx.pause(id);
+      assert.ok(pause.kind === 'failure' && pause.permission === true && /gemini/.test(pause.error), JSON.stringify(pause));
+      assert.deepEqual(fx.agent.calls, []);
+    }
+  }
+});
+
+test('a talk goes on with the picked model after the replaced one left the policy', async (t) => {
+  const fx = setup(t, { defs: [oneNode('talk-only', { kind: 'chat' })] });
+  fx.limitValues.codex = BUSY_CODEX;
+  const { id } = await fx.start({ defId: 'talk-only' });
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.chatSend(id, 'work', '첫 메시지');
+  const { visit } = await limitWaitOf(fx, id, 'work');
+  await fx.engine.chooseLimit(id, 'work', { visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  await fx.pauseOf(id, 'chat');
+  fx.setPolicy(NO_CODEX);
+  await fx.engine.chatSend(id, 'work', '둘째 메시지');
+  const run = await fx.until(id, (r) => r.chat.length === 4 && r.steps.work.pause !== undefined);
+  assert.equal(run.steps.work.pause?.kind, 'chat');
+  assert.deepEqual(fx.agent.calls.map((c) => c.ai), ['gemini', 'gemini']);
+});
+
+test('a model the policy or the capabilities refuse is not saved', async (t) => {
+  const caps = { ...ALL_CAPS, gemini: { ...ALL_CAPS.gemini, fullWrite: false } };
+  const reviewed = { mode: 'sequential' as const, taskReview: { reviewers: [[{ ...CODEX_M }], [{ ...CLAUDE_M }]] } };
+  const unlisted = { ai: 'claude', model: 'claude-x', effort: 'low' } as const;
+  const picks = (...roles: Array<{ ai: 'claude' | 'codex' | 'gemini'; model: string; effort: string }>) => roles.map((role, list) => ({ list, role }));
+  for (const [node, chosen, message] of [
+    [{ kind: 'write' }, picks(unlisted), /claude-x low를 확인할 수 없음/],
+    [{ kind: 'implement' }, picks(GEMINI_ROLE), /gemini 구현 쓰기를 실측으로 확인하지 못함/],
+    [{ kind: 'review', review: { more: [[{ ...CLAUDE_M }]] } }, picks(GEMINI_ROLE, unlisted), /claude-x low를 확인할 수 없음/],
+  ] as const) {
+    const def = linearDef('refused', [{ id: 'plan', kind: 'write', roles: [{ ...GEMINI_ROLE }] }, { id: 'work', roles: [{ ...CODEX_M }], ...structuredClone(node) as Pick<StepNode, 'kind' | 'review'> }]);
+    const fx = setup(t, { defs: [def], caps });
+    Object.assign(fx.limitValues, { codex: BUSY_CODEX, claude: BUSY_CODEX });
+    const { id } = await fx.start({ defId: 'refused' });
+    const { visit } = await limitWaitOf(fx, id, 'work');
+    const before = fx.get(id);
+    await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, action: 'use', picks: [...chosen] }), 'bad_request', message);
+    assert.deepEqual(fx.get(id), before);
+    assert.equal(fx.get(id).rev, before.rev);
+  }
+
+  // The reviewer's list also builds the task, so the picked model must be able to write.
+  const both = setup(t, { defs: [oneNode('build-and-review', { kind: 'implement', implement: reviewed })], caps });
+  both.agent.script = (_req, role) => {
+    if (role === 'implement') both.limitValues.codex = BUSY_CODEX;
+    return undefined;
+  };
+  const { id } = await both.start({ defId: 'build-and-review' });
+  const pause = await limitWaitOf(both, id, 'work');
+  assert.deepEqual(pause.blocked, [{ roles: [{ ...CODEX_M }], writes: false }]);
+  await rejectsWith(both.engine.chooseLimit(id, 'work', { visit: pause.visit, action: 'use', picks: picks(GEMINI_ROLE) }), 'bad_request', /gemini 구현 쓰기/);
+  await both.engine.chooseLimit(id, 'work', { visit: pause.visit, action: 'use', picks: picks(CLAUDE_M) });
+  await both.until(id, (r) => r.status === 'done');
+});
+
+test('a fix by the model that built the task counts as a write of its list', async (t) => {
+  const caps = { ...ALL_CAPS, gemini: { ...ALL_CAPS.gemini, fullWrite: false } };
+  // Built by the second model, so the fix is called with the rest of the list: [codex].
+  const def = oneNode('fallback-fix', {
+    kind: 'implement', roles: [{ ...CLAUDE_M }, { ...CODEX_M }], implement: { mode: 'sequential', taskReview: { reviewers: [[{ ...CODEX_M }]] } },
+  });
+  const fx = setup(t, { defs: [def], caps });
+  fx.limitValues.claude = BUSY_CODEX;
+  fx.agent.script = (_req, role) => {
+    if (role === 'implement') fx.limitValues.codex = BUSY_CODEX;
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: 'fallback-fix' });
+  const { visit } = await limitWaitOf(fx, id, 'work');
+  await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] }), 'bad_request', /gemini 구현 쓰기/);
+});
+
+test('a stale or impossible choice is refused', async (t) => {
+  const fx = setup(t, { defs: [linearDef('stale', [
+    { id: 'plan', kind: 'write', roles: [{ ...GEMINI_ROLE }] },
+    { id: 'work', kind: 'review', roles: [{ ...CODEX_M }], review: { more: [[{ ...CLAUDE_M }]] } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['approve', 'plan']])] });
+  Object.assign(fx.limitValues, { codex: BUSY_CODEX, claude: BUSY_CODEX });
+  const { id } = await fx.start({ defId: 'stale' });
+  const first = await limitWaitOf(fx, id, 'work');
+  await fx.engine.resolve(id, 'work', 'recheck');
+  const { visit } = await limitWaitOf(fx, id, 'work', first.visit);
+  const before = fx.get(id);
+  const pick = (list: number) => ({ list, role: GEMINI_ROLE });
+  const stale = /정지가 바뀌었음\(오래된 화면이거나 이미 처리됨\)/;
+  await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'ignore' }), 'conflict', stale);
+  for (const picks of [[], [pick(2)], [pick(-1)], [pick(0.5)], [pick(0), pick(0)]]) {
+    await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, action: 'use', picks }), 'bad_request');
+  }
+  await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, taskId: 'T1', action: 'ignore' }), 'bad_request');
+  await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, action: 'other' as 'ignore' }), 'bad_request', /알 수 없는 동작/);
+  await rejectsWith(fx.engine.chooseLimit(id, 'missing', { visit, action: 'ignore' }), 'bad_request', /단계가 없음/);
+  await rejectsWith(fx.engine.chooseLimit('missing', 'work', { visit, action: 'ignore' }), 'not_found');
+  assert.deepEqual(fx.get(id), before);
+
+  await fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' });
+  await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' }), 'conflict', stale);
+  await fx.pauseOf(id, 'approve');
+  await rejectsWith(fx.engine.chooseLimit(id, 'approve', { visit: fx.pause(id).visit, action: 'ignore' }), 'bad_request', /한도 대기 정지가 아님/);
+  assert.deepEqual(fx.agent.calls.map((c) => c.ai).toSorted(), ['claude', 'codex', 'gemini']);
+  await fx.engine.cancel(id);
+  await rejectsWith(fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' }), 'conflict', /이미 끝난 실행/);
+});
+
+test('a wait saved by 1.20.0 takes a choice when only one list can be meant', async (t) => {
+  for (const reviewers of [1, 2]) {
+    for (const action of ['use', 'recheck'] as const) {
+      const root = seededRoot();
+      const definition = linearDef('old-review', [
+        { id: 'plan', kind: 'write', roles: [{ ...CLAUDE_M }] },
+        { id: 'check', kind: 'review', roles: [{ ...CODEX_M }], review: { target: 'artifact', ...(reviewers === 2 && { more: [[{ ...CLAUDE_M }]] }) } },
+      ]);
+      const file = path.join(root, 'docs', 'old-plan-v1.md');
+      fs.writeFileSync(file, '# 계획');
+      const worktree = path.join(root, 'wt');
+      fs.mkdirSync(worktree);
+      seedRun(path.join(root, 'runs'), await seededRun('old', 'design-then-implement', {
+        definition, defId: 'old-review', status: 'awaiting', current: 'check', worktree, baseCommit: 'base0', pauseSeq: 1, repoKey: repoKeyOf(path.join(root, 'repo')),
+        artifacts: [{ id: 'plan-v1', nodeId: 'plan', version: 1, file: fs.realpathSync.native(file), kind: 'doc', active: true, createdAt: 1 }],
+        steps: {
+          plan: emptyStep('plan', { status: 'done' }),
+          check: emptyStep('check', { status: 'limit_wait', pause: { visit: 1, kind: 'limit_wait', ai: 'codex', reason: 'r', threshold: 't', resetsAt: null } }),
+        },
+      }));
+      const fx = setup(t, { root });
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      await fx.engine.recover();
+      await settle();
+      assert.equal(fx.get('old').rev, 0, 'opening the run does not move it');
+      const use = () => fx.engine.chooseLimit('old', 'check', { visit: 1, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+      if (action === 'use' && reviewers === 2) {
+        await rejectsWith(use(), 'bad_request', /막힌 담당을 알 수 없음\. 다시 확인을 누르세요/);
+        assert.equal(fx.get('old').rev, 0);
+        continue;
+      }
+      if (action === 'use') await use();
+      else await fx.engine.resolve('old', 'check', 'recheck');
+      const run = await fx.until('old', (r) => r.status === 'done');
+      const expected = action === 'use' ? ['gemini'] : ['claude', 'codex'].slice(2 - reviewers);
+      assert.deepEqual(run.steps.check.attempts.map((a) => a.ai!).toSorted(), expected);
+    }
+  }
+});
+
+test('a choice saved while a call is being prepared decides that call', async (t) => {
+  const choose = (fx: ReturnType<typeof setup>) => fx.store.update(fx.store.list()[0].id, (r) => {
+    r.steps.work.overrides = [{ roles: [{ ...CODEX_M }], use: { ...GEMINI_ROLE }, by: 'person', at: 1 }];
+  });
+  for (const codexBusy of [true, false]) {
+    let chosen = false;
+    const fx = setup(t, {
+      defs: [oneNode('draft-only', { kind: 'write' })],
+      limitsFor: (ai) => {
+        if (ai === 'codex' && !chosen) {
+          chosen = true;
+          choose(fx);
+        }
+        return ai === 'codex' && codexBusy ? BUSY_CODEX : null;
+      },
+    });
+    const { id } = await fx.start({ defId: 'draft-only' });
+    await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(fx.agent.calls.map((c) => c.ai), ['gemini']);
+  }
+
+  const gate = deferred();
+  const fx = setup(t, {
+    defs: [oneNode('build-only', { kind: 'implement' })],
+    limitsFor: (ai) => {
+      if (ai === 'codex') fx.wt.headGate = gate.promise;
+      return null;
+    },
+  });
+  const { id } = await fx.start({ defId: 'build-only' });
+  await fx.waitFor(() => fx.wt.headWaiting);
+  choose(fx);
+  gate.resolve();
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.work.attempts.map((a) => [a.ai, a.insteadOf?.model]), [['gemini', 'codex-m']]);
+});
+
+test('a helper with the same list as the replaced model is not handed over', async (t) => {
+  for (const action of ['use', 'ignore'] as const) {
+    const always: HelperRule = { ...SCREEN_HELP, when: [[{ kind: 'deps', op: 'gte', value: 0 }]] };
+    const fx = setup(t, { defs: [oneNode('helped-codex', { kind: 'implement', implement: { mode: 'sequential', helpers: [always] } })] });
+    fx.limitValues.codex = BUSY_CODEX;
+    const { id } = await fx.start({ defId: 'helped-codex' });
+    const { visit } = await limitWaitOf(fx, id, 'work');
+    fx.store.update(id, (r) => { delete r.steps.work.helperNotes; });
+    await fx.engine.chooseLimit(id, 'work', action === 'use' ? { visit, action, picks: [{ list: 0, role: GEMINI_ROLE }] } : { visit, action });
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(fx.agent.roles(), ['implement']);
+    assert.match(run.steps.work.helperNotes!.T1[0], /도움 호출 실패: codex-m high: Codex 5시간 90% 사용/);
+  }
+
+  const denied = setup(t, { defs: [oneNode('helped-denied', { kind: 'implement', implement: { mode: 'sequential', helpers: [SCREEN_HELP] } })] });
+  denied.limitValues.codex = BUSY_CODEX;
+  const { id } = await denied.start({ defId: 'helped-denied' });
+  const { visit } = await limitWaitOf(denied, id, 'work');
+  denied.setPolicy(NO_CODEX);
+  await denied.engine.chooseLimit(id, 'work', { visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const pause = denied.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.permission === true, JSON.stringify(pause));
+  assert.deepEqual(pause.error.split('\n').map((line) => /implement\.helpers\[0\]\.roles\(codex\)/.test(line)), [true]);
+});

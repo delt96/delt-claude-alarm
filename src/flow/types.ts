@@ -69,6 +69,16 @@ export type AgentHandle =
 
 export type LimitSnapshot = { ai: Ai; model: string; readAt: number; limits: AgentLimits | null; error?: string };
 
+export type LimitBlock = { roles: RoleList; writes: boolean }; // roles: the list as the call named it, before any override
+export type LimitWait = {
+  kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null;
+  // Absent in runs saved before the lists were recorded.
+  blocked?: LimitBlock[];
+  autoResume?: boolean;
+};
+// A person's choice for one role list of a step, kept until the run ends.
+export type RoleOverride = { roles: RoleList; use?: Assignee; ignoreLimit?: true; by: 'person'; at: number };
+
 export type AttemptRole = 'implement' | 'review' | 'fix' | 'conductor' | 'helper' | 'judge';
 
 export type Attempt = {
@@ -88,6 +98,8 @@ export type Attempt = {
   round?: number;
   roleIndex?: number; // Position in the role list that actually ran.
   fellBack?: Array<{ ai: Ai; model: string; effort: string; reason: string }>;
+  insteadOf?: Assignee; // Head of the list a person replaced with this model.
+  ignoredLimit?: true;
   startedAt: number;
   endedAt?: number;
   outcome?: 'completed' | 'failed' | 'interrupted' | 'timedOut' | 'stale';
@@ -112,7 +124,7 @@ export type Opinion = { decision: string; reason: string; by: string };
 export type Pause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'chat' }
   | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[] }
-  | { kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null }
+  | LimitWait
   | { kind: 'repo_changed'; before: string; after: string }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }
   | { kind: 'failure'; error: string; permission?: boolean }
@@ -140,7 +152,7 @@ export type TaskPause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'merge_conflict'; files: string[] }
   | { kind: 'failure'; error: string; permission?: boolean }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number }
-  | { kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null }
+  | LimitWait
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string }
 );
 
@@ -205,6 +217,7 @@ export type StepState = {
   reviewRounds?: Record<string, ReviewRound>; // Keyed by task id; a review step's own round is under ''.
   // Keyed by task id: the latest thread of each model (ai, model, effort) that implemented or fixed the task.
   taskThreads?: Record<string, ThreadRef[]>;
+  overrides?: RoleOverride[];
   loop?: LoopState;
   tasksDone: string[];
   threadRef?: ThreadRef;
@@ -259,6 +272,7 @@ export type FlowRun = {
     action: string;
     artifactVersion?: number;
     comment?: string;
+    detail?: string;
     reworkTo?: string;
     taskId?: string;
     active: boolean;
