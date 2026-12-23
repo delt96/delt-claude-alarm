@@ -1083,6 +1083,23 @@ test('old and new node shapes read the same in settings rows, chat and limits', 
   assert.equal(limitKindFor(loop, 'gemini'), undefined);
 });
 
+test('the chat box names the AI that is answering, not the first of the list', () => {
+  const { chatComposer } = loadHelpers(FLOW_HTML);
+  const note = (attempts: unknown[], currentAttemptIds?: string[]) => {
+    const node = { id: 'chat', kind: 'chat', roles: [NEON, OPUS] };
+    const run = { id: 'run', current: 'chat', definition: { nodes: [node] }, steps: { chat: { status: 'running', attempts, currentAttemptIds } } };
+    return chatComposer(run, null).note.split('가 ')[0];
+  };
+  const ended = { ...attempt('confirmed'), ...OPUS, id: 'a1', outcome: 'completed' };
+  const calling = { ...attempt('running'), ...SOL, id: 'a2' };
+  const helper = { ...attempt('running'), ...OPUS, id: 'a3', side: true };
+  assert.equal(note([ended, calling, helper], ['a2']), 'Codex');
+  assert.equal(note([ended, calling, helper]), 'Codex');
+  assert.equal(note([{ ...ended, ...SOL }], ['a1']), 'Codex', 'its answer is being saved');
+  assert.equal(note([ended]), 'Gemini', 'the next call has not been made yet');
+  assert.equal(note([]), 'Gemini');
+});
+
 test('edit selection keeps only a node present in the flow', () => {
   const { editSelection } = loadHelpers(FLOW_HTML);
   const edit = { nodes: [{ id: 'chat' }] };
@@ -4274,7 +4291,7 @@ test('the history tells an automatic resume and a skip apart from a person', () 
     '계획 검토 작업 T1 한도 무시하고 진행: Sol xhigh',
     '계획 검토 초기화되어 자동으로 이음',
     '계획 검토 건너뜀: 한도로 건너뜀(Codex 5시간 90% 사용)',
-    '계획 검토 건너뜀(자동): 실패해 자동으로 건너뜀(bad json)',
+    '계획 검토 건너뜀: 실패해 자동으로 건너뜀(bad json)',
   ]);
 });
 
@@ -4711,6 +4728,63 @@ test('an unknown reset has no check box', () => {
   const at = (day: number, hour: number, minute: number) => new Date(2026, 11, day, hour, minute).getTime();
   assert.equal(label(at(23, 18, 37), at(23, 9, 0)), '오후 6:37에 초기화되면 자동으로 이어서 진행');
   assert.equal(label(at(24, 6, 5), at(23, 23, 50)), '12월 24일 오전 6:05에 초기화되면 자동으로 이어서 진행');
+});
+
+test('the box tells the pause percentage of now when it is not the one that stopped the call', () => {
+  const now = (over: Partial<LimitWait>, pauseAt: unknown, reviewers?: RoleList[], step?: Partial<StepState>) => {
+    const { html } = viewOf(limitRun(over, step, reviewers), 'check', { meta: flowMeta({ models: LIMIT_MODELS, pauseAt }) });
+    return html.match(/^<div class="why">([^<]*)<\/div>/)?.[1];
+  };
+  const same = { claude: 80, codex: 80, gemini: 85 };
+  assert.equal(now({}, same), undefined);
+  assert.equal(now({}, { ...same, codex: 100 }), '지금 기준: Codex 5시간 사용 100% 이상');
+  assert.equal(now({}, { ...same, codex: 8 }), '지금 기준: Codex 5시간 사용 8% 이상');
+  assert.equal(now({}, { ...same, claude: 50 }), undefined, 'an AI that did not stop');
+  assert.equal(now({}, undefined), undefined, 'not read yet');
+
+  const both = { threshold: '5시간 사용 80% 이상이면 차단 / 5시간 사용 85% 이상이면 차단', blocked: [{ roles: [SOL], writes: false }, { roles: [NEON], writes: false }] };
+  assert.equal(now(both, same, [[SOL], [NEON]]), undefined);
+  assert.equal(now(both, { ...same, codex: 85, gemini: 100 }, [[SOL], [NEON]]), '지금 기준: Codex 5시간 사용 85% 이상 / Gemini 5시간 사용 100% 이상');
+  const once = { ...both, threshold: '5시간 사용 80% 이상이면 차단' };
+  const atOnce = { claude: 80, codex: 80, gemini: 80 };
+  assert.equal(now(once, atOnce, [[SOL], [NEON]]), undefined, 'the same percentage is written once');
+  assert.equal(now(once, { ...atOnce, gemini: 90 }, [[SOL], [NEON]]), '지금 기준: Gemini 5시간 사용 90% 이상');
+
+  // The stop names the percentage of the first model alone, so nothing tells whether the one of the others changed.
+  assert.equal(now({ blocked: [{ roles: [SOL, NEON], writes: false }] }, same, [[SOL, NEON]]), undefined);
+  assert.equal(now({ threshold: '주간 사용 100%이면 차단' }, { ...same, codex: 90 }), undefined, 'stopped by the week');
+  const picked = { overrides: [{ roles: [SOL], use: NEON, by: 'person' as const, at: 1 }] };
+  assert.equal(now({ threshold: '5시간 사용 85% 이상이면 차단' }, { ...same, codex: 100 }, [[SOL]], picked), undefined);
+  assert.equal(now({ threshold: '5시간 사용 85% 이상이면 차단' }, { ...same, gemini: 95 }, [[SOL]], picked), '지금 기준: Gemini 5시간 사용 95% 이상');
+});
+
+test('a changed pause percentage shows on the box of a step and of a task', async () => {
+  const { run: tasks } = parallelLimitRun({ T1: {} });
+  for (const [run, taskId] of [[limitRun(), ''], [tasks, 'T1']] as const) {
+    const page = await openLimitRun(run);
+    assert.doesNotMatch(limitBox(page, taskId).innerHTML, /지금 기준/);
+    page.push({ type: 'flow_config' });
+    await page.pending(META).reply(200, flowMeta({ models: LIMIT_MODELS, pauseAt: { claude: 80, codex: 100, gemini: 85 } }));
+    await page.pending(DEFS).reply(200, flowDefs());
+    assert.match(limitBox(page, taskId).innerHTML, /기준: 5시간 사용 80% 이상이면 차단 · 리셋 [^<]*<\/div><div class="why">지금 기준: Codex 5시간 사용 100% 이상<\/div>/);
+  }
+});
+
+test('an automatic check that turned itself off says why', () => {
+  const why = '3번 다시 확인했지만 계속 막혀 자동으로 잇기를 껐습니다';
+  const step = (limitAuto?: StepState['limitAuto']) => viewOf(limitRun({ autoResume: !limitAuto?.off }, { limitAuto }), 'check').html;
+  assert.match(step({ checks: 3, lastAt: 1, off: true }), new RegExp('자동으로 이어서 진행</label><div class="why">' + why + '</div>'));
+  for (const limitAuto of [undefined, { checks: 2, lastAt: 1 }, { checks: 0, off: true as const }, { checks: 2, lastAt: 1, off: true as const }]) {
+    assert.ok(!step(limitAuto).includes(why), JSON.stringify(limitAuto));
+  }
+
+  const { limitWaitView } = loadRunView();
+  const { run, step: build } = parallelLimitRun({ T1: { autoResume: false }, T2: { autoResume: false } });
+  build.limitAuto = { checks: 3, lastAt: 1, off: true };
+  build.tasks!.T1.limitAuto = { checks: 3, lastAt: 1, off: true };
+  build.tasks!.T2.limitAuto = { checks: 0, off: true };
+  const whyOf = (taskId: string) => limitWaitView(run, build, build.tasks![taskId].pause, { taskId, meta: flowMeta(), limits: null, writesAllowed: true, now: NOW }).auto.why;
+  assert.deepEqual([whyOf('T1'), whyOf('T2')], [why, '']);
 });
 
 test('a wait saved by an older version asks for a recheck', () => {

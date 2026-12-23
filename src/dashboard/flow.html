@@ -243,6 +243,7 @@
   .box textarea, .box select { width: 100%; margin-top: 4px; }
   .limit-auto { display: flex; align-items: center; gap: 7px; margin: 12px 0; word-break: keep-all; }
   .limit-auto input { flex: none; min-height: 0; }
+  .limit-auto + .why { margin: -8px 0 12px; word-break: keep-all; }
   .limit-choices { margin-top: 16px; }
   .limit-choices > .why { padding-bottom: 6px; }
   .limit-choice { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--border); word-break: keep-all; overflow-wrap: anywhere; }
@@ -747,6 +748,13 @@
     return { ...fields, reviewers: [rolesOfNode({ ai, model, effort })] };
   }
 
+  // A person may have replaced the first model of the list, or the hub fallen back from it.
+  function answeringAi(step) {
+    const calls = (step.attempts || []).filter((a) => !a.side);
+    const call = calls.findLast((a) => step.currentAttemptIds?.includes(a.id)) || calls.findLast((a) => a.termination === 'running');
+    return call?.ai;
+  }
+
   function chatComposer(run, pending) {
     const closed = { nodeId: null, canSend: false, canConfirm: false, note: '' };
     if (!run || !run.steps || run.finishedAt !== undefined) return closed;
@@ -755,7 +763,7 @@
     if (!node || node.kind !== 'chat' || !step) return closed;
     const locked = (note) => ({ nodeId: node.id, canSend: false, canConfirm: false, note });
     if (pending && pending.runId === run.id && run.rev <= pending.rev) return locked('보내는 중…');
-    if (step.status === 'running') return locked((AI_NAMES[nodeAiOf(node)] || 'AI') + '가 답하는 중… (보내기 잠김)');
+    if (step.status === 'running') return locked((AI_NAMES[answeringAi(step) || nodeAiOf(node)] || 'AI') + '가 답하는 중… (보내기 잠김)');
     if (step.pause && step.pause.kind === 'chat') return { nodeId: node.id, canSend: true, canConfirm: true, note: '' };
     return locked('대화를 기다리는 중이 아님');
   }
@@ -1090,6 +1098,19 @@
     return name + '에 ' + (least.key === 'sevenDay' ? '주간 ' : '') + least.left + '% 남음';
   }
 
+  // The stop names the percentage of the first model of each waiting list, in the order of the lists, and an equal one only once.
+  function changedThresholds(step, pause, lists, kind, pauseAt) {
+    if (!pauseAt) return '';
+    const parts = pause.threshold.split(' / ');
+    const ais = lists ? lists.map(({ roles }) => (pickedFor(step, roles) || roles[0]).ai) : [pause.ai];
+    const changed = ais.filter((ai, i) => {
+      const stopped = [...(parts.length === ais.length ? parts[i] : pause.threshold).matchAll(/5시간 사용 (\d+)% 이상/g)].map(([, at]) => Number(at));
+      return stopped.length && !stopped.includes(pauseAt[ai]);
+    });
+    if (!changed.length) return '';
+    return '지금 기준: ' + [...new Set(changed)].map((ai) => AI_NAMES[ai] + ' ' + limitRules(ai, kind, pauseAt)[0].threshold).join(' / ');
+  }
+
   // Everything the box of a limit wait shows, for a step or (with taskId) one of its tasks.
   // picks: the JSON of the picked role by position in waitLists.
   function limitWaitView(run, step, pause, { taskId, meta, limits, writesAllowed, picks, now }) {
@@ -1112,8 +1133,13 @@
     });
     const ignore = blocked && blocked.map(({ roles }) => pickedFor(step, roles) || roles[0])
       .map((role) => roleText(role) + ' · ' + remainderText(limitOf(role.ai)));
+    const { limitAuto } = taskId === undefined ? step : step.tasks[taskId];
     return {
-      auto: pause.resetsAt ? { on: pause.autoResume === true, text: resetText(pause.resetsAt, now) + '에 초기화되면 자동으로 이어서 진행' } : null,
+      threshold: changedThresholds(step, pause, blocked, node.kind, meta?.pauseAt),
+      auto: pause.resetsAt ? {
+        on: pause.autoResume === true, text: resetText(pause.resetsAt, now) + '에 초기화되면 자동으로 이어서 진행',
+        why: limitAuto?.off && limitAuto.checks >= 3 ? '3번 다시 확인했지만 계속 막혀 자동으로 잇기를 껐습니다' : '',
+      } : null,
       lists,
       ignore: ignore && [...new Set(ignore)].join(', ') + '. 바닥나면 다시 멈춤',
       skip: taskId === undefined && node.kind === 'review' ? skipView(run, step) : null,
@@ -1401,8 +1427,8 @@
       rows.push({
         kind: 'decision', at: d.at, nodeId: d.nodeId, active: d.active,
         text: label(d.nodeId) + (d.taskId ? ' 작업 ' + d.taskId : '') + ' ' + actionName(d.action)
-          // auto_resume already says so in its name.
-          + (d.by === 'auto' && d.action !== 'auto_resume' ? '(자동)' : '') + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
+          // What the engine did by itself, an auto_resume or a skip, says so in its name or detail.
+          + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
           + (d.detail ? ': ' + d.detail : '') + (d.comment ? ': ' + d.comment : '') + (d.active ? '' : ' (비활성)'),
       });
     }
@@ -4290,7 +4316,7 @@
     });
   }
 
-  function limitWaitHtml({ auto, lists, ignore, skip }, busy) {
+  function limitWaitHtml({ threshold, auto, lists, ignore, skip }, busy) {
     const off = busy ? ' disabled' : '';
     const button = (name, label, title, blocked) => '<button type="button" data-limit-' + name + ' aria-label="' + title + ' ' + label + '"'
       + (name === 'use' ? ' class="primary"' : '') + (blocked || busy ? ' disabled' : '') + '>' + label + '</button>';
@@ -4303,8 +4329,9 @@
       + whys.map((why) => '<div class="why">' + esc(why) + '</div>').join('')
       + '<select data-limit-pick="' + i + '" aria-label="' + esc(['다른 모델로', label].filter(Boolean).join(' ')) + '"' + off + '><option value="">모델 고르기</option>'
       + groups.map((g) => '<optgroup label="' + esc(g.label) + '">' + g.options.map(option(value)).join('') + '</optgroup>').join('') + '</select></div>';
-    return (auto
+    return (threshold ? '<div class="why">' + esc(threshold) + '</div>' : '') + (auto
       ? '<label class="limit-auto"><input type="checkbox" data-limit-auto' + (auto.on ? ' checked' : '') + off + '> ' + esc(auto.text) + '</label>'
+        + (auto.why ? '<div class="why">' + esc(auto.why) + '</div>' : '')
       : '<div class="limit-auto">초기화 시각을 알 수 없음</div>')
       + '<div class="limit-choices"><div class="why">기다리지 않고 진행</div>'
       + (lists
