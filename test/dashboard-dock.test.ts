@@ -288,6 +288,26 @@ test('a click right after the cards have changed in any way answers nothing', as
   assert.deepEqual(verdicts(page).at(-1), ['r1', 'allow']);
 });
 
+test('a click right after the message box or the window has changed its size answers nothing', async () => {
+  for (const place of ['.dock-body', '#chatView']) {
+    const page = await open();
+    await page.receive(ask('r1'));
+    wait();
+    page.resized(place);
+    wait(REST - 1);
+    mouse(page, button(page, 'r1', 'allow'));
+    assert.deepEqual(answers(page), [], place);
+    wait(1);
+    down(page, button(page, 'r1', 'allow'));
+    page.resized(place);
+    up(page, button(page, 'r1', 'allow'));
+    assert.deepEqual(answers(page), [], place + ' while it is pressed');
+    wait();
+    mouse(page, button(page, 'r1', 'allow'));
+    assert.deepEqual(verdicts(page), [['r1', 'allow']], place);
+  }
+});
+
 test('a click that is not taken does not leave the focus on the button', async () => {
   for (const place of ['#msgInput', 'body']) {
     const page = await open();

@@ -21,8 +21,10 @@ export function restClicks(place, ended) {
   rest(place, ended);
 }
 
-// take() gets what was clicked, but only a click that was meant for what is there now.
-export function guardClicks(place, root, take) {
+// take() gets what was clicked, but only a click that was meant for what is there now. atOnce is a selector of the buttons
+// that are taken in any case.
+export function guardClicks(place, root, take, atOnce) {
+  const refuses = (target, rests) => rests && !(atOnce && target.closest(atOnce));
   // A finger tells of its press only here: mousedown and click both come when it is lifted, for what is under it by then.
   document.addEventListener('pointerdown', () => { state.outdatedPresses[place] = isResting(place); }, true);
   // The focus on Allow would let the next Enter allow, and after the mouse the browser shows no sign of it. A click that is
@@ -30,12 +32,12 @@ export function guardClicks(place, root, take) {
   // presses an answer field goes on writing, and without the focus the text and its Enter would go somewhere else.
   root.addEventListener('mousedown', (event) => {
     const button = event.target.closest('button');
-    if (button && (state.outdatedPresses[place] || button.matches('[class*="perm-"]'))) event.preventDefault();
+    if (button && (refuses(button, state.outdatedPresses[place]) || button.matches('[class*="perm-"]'))) event.preventDefault();
   });
   root.addEventListener('click', ({ target, detail }) => {
     // A button that is pressed with the keyboard sends a click without a count, also while the mouse is held down.
     const byMouse = detail > 0;
-    if (byMouse ? state.outdatedPresses[place] : isResting(place)) return;
+    if (refuses(target, byMouse ? state.outdatedPresses[place] : isResting(place))) return;
     state.mousePress = byMouse;
     try { take(target); } finally { state.mousePress = false; }
   });

@@ -270,6 +270,7 @@ test('texts of a workflow are text', async () => {
   ));
   assert.equal(all(page, '#workflowsList :is(u, [onmouseover])').length, 0);
   assert.match(words(page.$('#workflowsList')), /<b>x<\/b> <i>s<\/i> → q"x .*<u>p<\/u> phase 1\/1 .*<i>y<\/i>/);
+  assert.equal(page.$('.wf-target').title, 'C:\\q"x');
   assert.equal(runs(page)[1].title, '✗ f · 12:57 · 5s · bad "x" onmouseover="alert(1)"');
 });
 
@@ -365,7 +366,7 @@ test('a notification says how its request ended', async () => {
   assert.equal(outcomes()[0], 'Resolved');
 });
 
-test('a notification shows what it allows, letter by letter', async () => {
+test('a notification shows the tool and its description letter by letter', async () => {
   const page = await open();
   await page.receive(ask('r1', { toolName: 'mcp__files__Bash', description: 'Remove *a* and \u0060b\u0060 \u202e<i>' }));
   assert.equal(clean(notes(page)[0].querySelector('.note-text')), 'one: mcp__files__Bash: Remove *a* and \u0060b\u0060 \\u202e<i>');
@@ -379,9 +380,8 @@ test('a click right after the notifications have changed is not taken', async ()
   const quiet = async (why: string) => {
     await page.click(act(page, 0, 'allow') ?? act(page, 1, 'allow'));
     wait(REST - 1);
-    for (const name of ['allow', 'deny', 'dismiss', 'open']) await page.click(act(page, 0, name) ?? act(page, 1, name));
+    for (const name of ['allow', 'deny', 'open']) await page.click(act(page, 0, name) ?? act(page, 1, name));
     await page.click(notes(page)[0]);
-    await page.click('#notesClear');
     wait(1);
     assert.deepEqual(verdicts(page), [], why);
     assert.equal(page.state.selectedSession, 's1', why);
@@ -404,6 +404,49 @@ test('a click right after the notifications have changed is not taken', async ()
   await page.receive(list(running()));
   await page.click(act(page, 1, 'allow'));
   assert.deepEqual(verdicts(page), [['r1', 'allow']], 'nothing in the list has changed');
+});
+
+test('notifications are dismissed at once, and Allow that comes up in their place is not pressed', async () => {
+  for (const click of [mouse, (page: any, target: any) => target.click()]) {
+    const page = await open();
+    await page.receive(ask('r1'));
+    for (const title of ['a', 'b']) await page.receive(told(title));
+    for (const left of [['a', 'Permission request'], ['Permission request']]) {
+      click(page, act(page, 0, 'dismiss'));
+      assert.deepEqual(titles(page), left);
+      click(page, act(page, left.length - 1, 'allow'));
+      wait(REST - 1);
+      click(page, act(page, left.length - 1, 'allow'));
+      assert.deepEqual(verdicts(page), []);
+    }
+    wait(1);
+    click(page, act(page, 0, 'allow'));
+    assert.deepEqual(verdicts(page), [['r1', 'allow']]);
+    await page.receive(told('c'));
+    click(page, page.$('#notesClear'));
+    assert.deepEqual(titles(page), []);
+  }
+});
+
+test('a click right after the column has opened or something above has changed its height is not taken', async () => {
+  for (const place of ['#railBody', '#context', '#workflows', '#notesList']) {
+    const page = await open();
+    await page.receive(ask('r1'));
+    wait();
+    page.resized(place);
+    wait(REST - 1);
+    mouse(page, act(page, 0, 'allow'));
+    mouse(page, notes(page)[0]);
+    assert.deepEqual(verdicts(page), [], place);
+    wait(1);
+    down(page, act(page, 0, 'allow'));
+    page.resized(place);
+    up(page, act(page, 0, 'allow'));
+    assert.deepEqual(verdicts(page), [], place + ' while it is pressed');
+    wait();
+    mouse(page, act(page, 0, 'allow'));
+    assert.deepEqual(verdicts(page), [['r1', 'allow']], place);
+  }
 });
 
 test('a press that began before the notifications changed is not taken after the rest', async () => {
@@ -446,7 +489,7 @@ test('Allow in a notification never gets the focus from the mouse', async () => 
     same(focused(page), page.$('#msgInput'), name);
   }
   await page.receive(ask('r2'));
-  down(page, act(page, 0, 'dismiss'));
+  down(page, act(page, 0, 'open'));
   same(focused(page), page.$('#msgInput'), 'a press that is not taken');
 });
 

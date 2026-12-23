@@ -3,7 +3,7 @@ import { t } from './i18n.js';
 import { answerPermission, findPermission } from './permissions.js';
 import { guardClicks, keepFocus, restClicks } from './presses.js';
 import { refresh, register } from './render.js';
-import { displayName, selectSession } from './sessions.js';
+import { CROSS, displayName, selectSession } from './sessions.js';
 import { on } from './socket.js';
 import { state } from './state.js';
 import { esc, stripMarkdown } from './text.js';
@@ -12,8 +12,6 @@ import { railVisible } from './views.js';
 const SHOWN = 50;
 const FLASH_MS = 500;
 const FLASHES_FOR_MS = 30_000;
-
-const CROSS = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>';
 
 // The texts stay in the language they came in.
 export function notify(note) {
@@ -30,10 +28,10 @@ export function flashTitle(text) {
   }
   const title = document.title;
   const flash = { text };
-  let on = false;
+  let lit = false;
   const blink = setInterval(() => {
-    on = !on;
-    document.title = on ? `** ${flash.text} **` : title;
+    lit = !lit;
+    document.title = lit ? `** ${flash.text} **` : title;
   }, FLASH_MS);
   const stop = () => {
     clearInterval(blink);
@@ -118,7 +116,8 @@ function press(target) {
 export function initNotifications() {
   register('notifications', drawNotes);
   register('unseen', drawUnseen);
-  guardClicks('notes', $('#notes'), press);
+  // Whoever clears the list presses × again and again, each time right after a notification has gone.
+  guardClicks('notes', $('#notes'), press, '[data-act="dismiss"], [data-act="clear"]');
   // What stands above the notifications grows and shrinks, and opening the column brings them under a second tap.
   const moved = new ResizeObserver(() => restClicks('notes'));
   for (const el of [$('#railBody'), $('#context'), $('#workflows'), $('#notesList')]) moved.observe(el);

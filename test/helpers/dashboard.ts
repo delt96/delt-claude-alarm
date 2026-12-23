@@ -13,7 +13,7 @@ const RETRY_MS = 3000;
 // Names the page modules may use without `window.` in front.
 const PAGE_GLOBALS = ['document', 'navigator', 'location', 'localStorage', 'matchMedia', 'getComputedStyle', 'getSelection',
   'requestAnimationFrame', 'cancelAnimationFrame', 'addEventListener', 'removeEventListener', 'Node', 'Element', 'HTMLElement',
-  'Event', 'KeyboardEvent', 'File', 'FileReader', 'ResizeObserver'];
+  'Event', 'KeyboardEvent', 'File', 'FileReader'];
 
 type Answer = { status?: number; body?: unknown };
 type Replies = Record<string, () => Answer>;
@@ -141,11 +141,20 @@ export async function openDashboard(options: Options = {}) {
     return { ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body) };
   }
 
+  // happy-dom has no layout, so its own one never tells of anything: resized() does.
+  const observers: { tell: () => void; watched: any[] }[] = [];
+  class FakeResizeObserver {
+    readonly watched: any[] = [];
+    constructor(readonly tell: () => void) { observers.push(this); }
+    observe(el: any) { this.watched.push(el); }
+  }
+
   setGlobal('window', window);
   for (const name of PAGE_GLOBALS) {
     const value = window[name];
     setGlobal(name, typeof value === 'function' && !value.prototype ? value.bind(window) : value);
   }
+  setGlobal('ResizeObserver', FakeResizeObserver);
   setGlobal('WebSocket', FakeSocket);
   setGlobal('fetch', fakeFetch);
 
@@ -174,6 +183,8 @@ export async function openDashboard(options: Options = {}) {
       await settle();
     },
     reply(route: string, answer: () => Answer) { replies[route] = answer; },
+    /** The element has another size, or is shown or hidden */
+    resized(target: any) { for (const { tell, watched } of observers) if (watched.includes(find(target))) tell(); },
     async click(target: any) { find(target).click(); await settle(); },
     type(target: any, text: string) {
       const el = find(target);

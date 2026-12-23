@@ -41,7 +41,7 @@ function fresh() {
     railOpener: null,  // the button that opened the right column
     unseenNotifications: 0,
     lastNotification: 0,  // the id of the newest one
-    flash: null,  // what flashes in the title: { text, stop }
+    flash: null,  // what flashes in the title: { text }
     drafts: {},  // sessionId -> { text, image }
     boxSession: null,  // whose draft is in the message box
     boxImage: null,
