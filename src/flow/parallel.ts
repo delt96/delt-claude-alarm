@@ -346,6 +346,8 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
     const all = (s.tasks ??= {});
     for (const task of tasks) all[task.id] ??= { status: 'queued', failures: 0, conflictRounds: 0, keptBranches: [] };
   })) return STALE;
+  const mergedCount = () => Object.values(taskStates(ctx)).filter(({ status }) => status === 'merged').length;
+  const mergedBefore = mergedCount();
   if (!ctx.fresh) {
     const recovered = await recoverTasks(ctx, tasks);
     if (recovered) return recovered;
@@ -356,8 +358,9 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
   let stale = false;
   let crash: { error: unknown } | undefined;
   let ending = false;
-  // Not turned on by a re-entry: a decision on one task must leave the waits of the others as they are.
-  let includeLimited = false;
+  // A re-entry alone does not turn it on: a decision on one task must leave the waits of the others as they are.
+  // Recovery can find a task merged already, and that task never reaches the merge below.
+  let includeLimited = mergedCount() > mergedBefore;
 
   const finish = (task: PlanTask, result: StepOutcome | null, choices: RoleOverride[]) => {
     if (ending) return;

@@ -1290,18 +1290,25 @@ test('a task that ran out past its limit waits for a person', async (t) => {
 });
 
 test('a task merged by a decision has the waiting tasks checked again', async (t) => {
-  const { fx, id } = await startParallel(t, TIERED, {
-    implement: { ...tiered('claude', 'gemini'), reviewEach: { ai: 'claude', maxRework: 0 } },
-    before: (f) => { f.limitValues.gemini = BUSY_CODEX; },
-    script: (req, role) => (role === 'review' && !isFinal(req) && taskOf(req) === 'T1' ? REJECT : undefined),
-  });
-  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
-  assert.equal(taskPause(waiting, 'T1').kind, 'review_exhausted');
-  assert.equal(taskPause(waiting, 'T2').kind, 'limit_wait');
-  fx.limitValues.gemini = null;
-  await fx.engine.decide(id, { nodeId: 'implement', visit: taskPause(waiting, 'T1').visit, action: 'proceed', taskId: 'T1' });
-  await fx.until(id, (r) => r.status === 'done');
-  assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T1', 'T2']);
+  // A task that changed nothing is found merged already when the step is entered again, so it never reaches the merge queue.
+  for (const empty of [false, true]) {
+    const { fx, id } = await startParallel(t, TIERED, {
+      implement: { ...tiered('claude', 'gemini'), reviewEach: { ai: 'claude', maxRework: 0 } },
+      before: (f) => {
+        f.limitValues.gemini = BUSY_CODEX;
+        if (empty) f.wt.emptyTasks.add('T1');
+      },
+      script: (req, role) => (role === 'review' && !isFinal(req) && taskOf(req) === 'T1' ? REJECT : undefined),
+    });
+    const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+    assert.equal(taskPause(waiting, 'T1').kind, 'review_exhausted');
+    assert.equal(taskPause(waiting, 'T2').kind, 'limit_wait');
+    fx.limitValues.gemini = null;
+    await fx.engine.decide(id, { nodeId: 'implement', visit: taskPause(waiting, 'T1').visit, action: 'proceed', taskId: 'T1' });
+    const done = await fx.until(id, (r) => r.status === 'done');
+    assert.equal(done.steps.implement.tasks!.T1.empty, empty ? true : undefined);
+    assert.deepEqual(fx.wt.merged.map((m) => m.taskId), empty ? ['T2'] : ['T1', 'T2']);
+  }
 });
 
 test('a choice on a task in a running step leaves the step running', async (t) => {
