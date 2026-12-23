@@ -32,6 +32,7 @@ import { CodexControl, codexCommandReader } from './codex-control.js';
 import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-supervisor.js';
 import { ConfigFileError, loadConfig, loadConfigOrThrow, readConfigFile, updateConfig } from '../shared/config.js';
 import { isRecord } from '../shared/usage-limits.js';
+import { hubLanguage, readLanguageSetting, type Language, type LanguageSetting } from '../shared/language.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
 import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, PendingChoiceRequest, CodexAdapterInfo, CodexCall, CodexConfig, CodexLinkMessage, FlowConfigInput, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
@@ -111,7 +112,7 @@ export class HubServer {
   private agyConversations = new AgyConversations();
   // All connected dashboard WebSockets
   private dashboardSockets = new Set<WebSocket>();
-  private dashboardSocketInfo = new Map<WebSocket, { isLocal: boolean; cookieOnly: boolean }>();
+  private dashboardSocketInfo = new Map<WebSocket, { isLocal: boolean; cookieOnly: boolean; language?: Language }>();
   private settingsSockets = new Set<WebSocket>();
 
   private telegramBot?: TelegramBot;
@@ -127,6 +128,7 @@ export class HubServer {
   private host: string;
   private port: number;
   private token?: string;
+  private languageSetting: LanguageSetting;
   private flowOptions: HubFlowOptions;
   private flowManager?: FlowManager;
   private readonly features: FeatureSettings;
@@ -173,6 +175,7 @@ export class HubServer {
     this.host = config?.hub?.host ?? DEFAULT_HUB_HOST;
     this.port = config?.hub?.port ?? DEFAULT_HUB_PORT;
     this.token = config?.hub?.token;
+    this.languageSetting = readLanguageSetting(config?.language);
     this.flowOptions = { aiInstalled: options.features?.aiInstalled, ...options.flow };
     this.onShutdown = options.onShutdown;
     this.fixedDashboardDir = options.dashboardDir;
@@ -405,6 +408,10 @@ export class HubServer {
       this.handleCodexCreate(req, res);
     } else if (url.pathname === '/api/codex/threads/close' && req.method === 'POST') {
       this.handleCodexClose(req, res);
+    } else if (url.pathname === '/api/language' && req.method === 'GET') {
+      this.jsonResponse(res, 200, { language: this.languageSetting });
+    } else if (url.pathname === '/api/language' && req.method === 'POST') {
+      this.handleLanguageSave(req, res);
     } else if (url.pathname === '/api/webhooks' && req.method === 'GET') {
       this.withConfigFile(res, () => {
         this.jsonResponse(res, 200, { webhooks: readConfigFile().webhooks || [] });
@@ -1027,6 +1034,7 @@ export class HubServer {
       ws.terminate();
     });
 
+    ws.send(JSON.stringify({ type: 'language', setting: this.languageSetting } satisfies ChannelMessage));
     // Send current session list
     const sessionsMsg: ChannelMessage = {
       type: 'sessions_list',
@@ -1096,6 +1104,9 @@ export class HubServer {
           }
         } else if (msg.type === 'session_command') {
           this.forwardSessionCommand(ws, msg);
+        } else if (msg.type === 'dashboard_language') {
+          const info = this.dashboardSocketInfo.get(ws);
+          if (info && (msg.language === 'ko' || msg.language === 'en')) info.language = msg.language;
         }
       } catch {
         logger.warn('Invalid message from dashboard');
@@ -1338,6 +1349,26 @@ export class HubServer {
     setTimeout(() => {
       try { fs.unlinkSync(filePath); } catch {}
     }, 5 * 60 * 1000).unref();
+  }
+
+  private language(): Language {
+    return hubLanguage(this.languageSetting);
+  }
+
+  private async handleLanguageSave(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const body = await this.readBody(req);
+    if (!body) { this.jsonResponse(res, 400, { error: 'Invalid JSON' }); return; }
+    const { language } = body as { language?: unknown };
+    if (language !== 'auto' && language !== 'ko' && language !== 'en') {
+      this.jsonResponse(res, 400, { error: 'Invalid language' });
+      return;
+    }
+    this.withConfigFile(res, () => {
+      updateConfig((config) => { config.language = language; });
+      this.languageSetting = language;
+      this.broadcastToDashboards({ type: 'language', setting: language });
+      this.jsonResponse(res, 200, { ok: true });
+    });
   }
 
   private withConfigFile(res: http.ServerResponse, respond: () => void): void {

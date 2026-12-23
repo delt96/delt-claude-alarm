@@ -1,4 +1,5 @@
 import type { ControlKind } from './control-protocol.js';
+import type { Language, LanguageSetting } from './language.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
 import type { DecisionInput } from '../flow/engine.js';
 import type { SwitchableAi } from '../flow/policy.js';
@@ -96,6 +97,8 @@ export type ChannelMessage =
   | ({ type: 'flow_decision'; runId: string } & DecisionInput)
   | { type: 'flow_decision_result'; runId: string; nodeId: string; ok: boolean; error?: string }
   | { type: 'flow_config' }
+  | { type: 'language'; setting: LanguageSetting }
+  | { type: 'dashboard_language'; language: Language }
   | { type: 'features_changed' }
   | { type: 'register'; session: SessionInfo }
   | { type: 'hub_info'; features: string[] }
@@ -208,6 +211,8 @@ export interface AppConfig {
   telegram?: TelegramConfig;
   codex?: CodexConfig;
   flow?: FlowConfigInput;
+  /** As written by hand: read it through readLanguageSetting. */
+  language?: unknown;
 }
 
 /** The `flow` block exactly as written in config.json; FlowPolicy validates and normalizes it. */
