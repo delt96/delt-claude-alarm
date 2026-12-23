@@ -132,6 +132,8 @@ test('no shortcut while the request is out of sight', async () => {
     await quiet(page, view);
   }
   await page.click('#routinesView [data-close]');
+  await quiet(page, 'the focus is on the button that opened the view');
+  page.$('#msgInput').focus();
   wait();
   assert.deepEqual(hints(page), [['r1', '(Enter)'], ['r1', '(Esc)']], 'back in the conversation');
   await page.drop();

@@ -113,7 +113,24 @@ claude-alarm hub start -d</pre>
           <h1 data-t="new.title"></h1>
           <button class="icon" type="button" data-close data-t-title="common.close" data-t-label="common.close"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
         </header>
-        <div class="page"><div class="col" id="newBody"></div></div>
+        <div class="page"><div class="col" id="newBody">
+          <h2>Claude</h2>
+          <p class="muted" data-t="new.connect"></p>
+          <div class="cmd"><span id="connectCommand">claude --dangerously-load-development-channels server:claude-alarm</span><button class="txt" type="button" data-copy="connectCommand" aria-describedby="connectCommand" aria-live="polite"></button></div>
+          <p class="muted" data-t="new.noAsk"></p>
+          <div class="cmd"><span id="noAskCommand">claude --dangerously-load-development-channels server:claude-alarm --dangerously-skip-permissions</span><button class="txt" type="button" data-copy="noAskCommand" aria-describedby="noAskCommand" aria-live="polite"></button></div>
+          <form id="newCodex" hidden>
+            <h2>Codex</h2>
+            <div class="codex-line">
+              <select id="codexAdapter" data-t-label="new.pc" hidden></select>
+              <input class="field" id="codexFolder" type="text" list="codexFolders" data-t-label="new.folder" data-t-placeholder="new.folderHint" aria-describedby="codexNote codexError" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <datalist id="codexFolders"></datalist>
+              <button class="btn go" id="codexCreate" type="submit"></button>
+            </div>
+            <p class="codex-note" id="codexNote" data-t="new.fullAccess"></p>
+            <p class="codex-error" id="codexError" role="alert" hidden></p>
+          </form>
+        </div></div>
       </section>
       <section id="routinesView" hidden>
         <header class="pagehead">

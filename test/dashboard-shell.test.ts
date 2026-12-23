@@ -444,11 +444,8 @@ test('only a hub with routines shows their button', async () => {
 test('an unsaved routine edit is asked about before its page is left', async () => {
   const page = await openDashboard({ features: ['flow'] });
   openView('routines');
-  page.$('#routinesView').insertAdjacentHTML('beforeend', '<iframe></iframe>');
   let leave = false;
-  Object.defineProperty(page.$('#routinesView iframe'), 'contentWindow', {
-    value: { flowCanLeave: () => leave, flowHasUnsaved: () => !leave },
-  });
+  page.setFlowPage({ flowCanLeave: () => leave, flowHasUnsaved: () => !leave });
   assert.deepEqual([openView('settings'), closeView(), showConversation()], [false, false, false]);
   await page.receive({ type: 'hub_info', features: [] });
   assert.deepEqual(shown(page), ['routines'], 'the edit is not thrown away');

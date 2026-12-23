@@ -586,9 +586,7 @@ test('an unsaved routine edit keeps the page when a notification is clicked', as
   const page = await open({ features: ['flow'], width: 1024 });
   await page.click('#routinesButton');
   let leave = false;
-  const frame = page.document.createElement('iframe');
-  page.$('#routinesView').append(frame);
-  Object.defineProperty(frame, 'contentWindow', { value: { flowCanLeave: () => leave, flowHasUnsaved: () => true } });
+  page.setFlowPage({ flowCanLeave: () => leave, flowHasUnsaved: () => true });
   await page.receive(told('for two', { sessionId: 's2' }));
   setRail(true);
   await press(page, act(page, 0, 'open'));

@@ -13,7 +13,6 @@ import { nameKey } from '../src/flow/text.js';
 import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, StepState } from '../src/flow/types.js';
 
 const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
-const INDEX_HTML = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
 
 // The screens are inline-script HTML files; evaluate the marked helper block in a sandbox.
 // Top-level consts stay out of the sandbox global; list them in `expose` to read them.
@@ -437,16 +436,6 @@ function paused(run: FlowRun, nodeId: string, pause: any, extra: Partial<StepSta
 function attempt(termination: string, handles: unknown[] = []) {
   return { no: 1, id: 'a1', ai: 'codex', startedAt: NOW - MIN, handles, termination, checkpoint: { commits: [], artifactIds: [] } } as any;
 }
-
-test('the Flow tab shows only when the hub lists the flow feature', () => {
-  const { flowTabVisible } = loadHelpers(INDEX_HTML);
-  assert.equal(flowTabVisible(['flow']), true);
-  assert.equal(flowTabVisible(['codex', 'flow']), true);
-  assert.equal(flowTabVisible([]), false);
-  assert.equal(flowTabVisible(['codex', 'agy']), false);
-  assert.equal(flowTabVisible(undefined), false);
-  assert.equal(flowTabVisible('flow'), false);
-});
 
 test('artifact links accept only safe ids and always point at the flow artifact API', () => {
   const { artifactUrl } = loadHelpers(FLOW_HTML);
@@ -1391,18 +1380,6 @@ test('leaving an edit asks only when it has changes', () => {
   edit.name = 'A';
   edit.nodes[0].x = 40;
   assert.equal(needsLeaveConfirm(edit), true);
-});
-
-test('the dashboard keeps the Flow tab open when the flow page refuses to drop an edit', () => {
-  const { flowCanClose } = loadHelpers(INDEX_HTML);
-  let asked = 0;
-  assert.equal(flowCanClose({ flowCanLeave: () => { asked++; return false; } }), false);
-  assert.equal(flowCanClose({ flowCanLeave: () => { asked++; return true; } }), true);
-  assert.equal(asked, 2);
-  assert.equal(flowCanClose(undefined), true, 'no iframe yet');
-  assert.equal(flowCanClose({}), true, 'the flow page has not loaded its script yet');
-  const blocked = { get flowCanLeave() { throw new Error('cross-origin'); } };
-  assert.equal(flowCanClose(blocked), true);
 });
 
 test('leaving is refused while a save or reload is out, asks with changes, and is free otherwise', () => {

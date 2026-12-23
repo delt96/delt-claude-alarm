@@ -183,6 +183,10 @@ export async function openDashboard(options: Options = {}) {
       await settle();
     },
     reply(route: string, answer: () => Answer) { replies[route] = answer; },
+    /** What the Routines page in the iframe has loaded; happy-dom loads nothing */
+    setFlowPage(contentWindow: object | null) {
+      Object.defineProperty(find('#routinesView iframe'), 'contentWindow', { value: contentWindow, configurable: true });
+    },
     /** The element has another size, or is shown or hidden */
     resized(target: any) { for (const { tell, watched } of observers) if (watched.includes(find(target))) tell(); },
     async click(target: any) { find(target).click(); await settle(); },

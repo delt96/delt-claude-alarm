@@ -65,6 +65,23 @@ export function selectSession(id) {
   if (!isPhone()) $('#msgInput').focus();
 }
 
+function openPending() {
+  const id = state.pendingSelect;
+  if (!state.sessions[id]) return;
+  if (state.view === 'chat' || state.view === 'new') return selectSession(id);
+  // Whoever has gone on to Routines or Settings meanwhile stays there and finds the new chat behind it.
+  state.pendingSelect = null;
+  state.selectedSession = id;
+  state.scrollToEnd = true;
+  redraw();
+}
+
+// The session of a created chat can arrive before or after the answer that names it.
+export function openCreated(id) {
+  state.pendingSelect = id;
+  openPending();
+}
+
 // Includes sessions that are away for less than a minute, which keep their place.
 const savedOrder = () => [...new Set([...state.sessionMeta.order, ...Object.keys(state.sessions)])];
 
@@ -344,7 +361,7 @@ function takeList({ sessions }) {
     else forgetLater(id);
   }
   redraw();
-  if (state.sessions[state.pendingSelect]) selectSession(state.pendingSelect);
+  openPending();
 }
 
 function takeSession({ session }) {
@@ -352,7 +369,7 @@ function takeSession({ session }) {
   state.messages[session.id] ??= [];
   stay(session.id);
   redraw();
-  if (state.pendingSelect === session.id) selectSession(session.id);
+  openPending();
 }
 
 function dropSession({ sessionId }) {

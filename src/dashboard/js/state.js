@@ -14,7 +14,10 @@ function fresh() {
     permissionRequests: {},  // sessionId -> [{ requestId, toolName, description, inputPreview, timestamp, resolved, behavior }]
     sessionMeta: { names: {}, order: [] },  // custom names + order, keyed by volatile sessionId
     codexAdapters: [],
-    pendingSelect: null,
+    creating: false,  // a Codex chat is being created
+    createError: null,  // why it could not be: { text } from the hub, or { key, params }
+    pendingSelect: null,  // the created chat whose session has not arrived yet
+    copied: null,  // the command that was just copied: { id }
     scrollToEnd: false,
     scrollPinned: true,
     closeArmed: null,
@@ -31,6 +34,7 @@ function fresh() {
     usageLimits: null,
     workflows: [],
     canConfigure: false,
+    routinesOffered: false,
     settingsPane: undefined,
     language: 'en',
     languageSetting: 'auto',

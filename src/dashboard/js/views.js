@@ -1,4 +1,5 @@
 import { $ } from './dom.js';
+import { applyLanguage } from './i18n.js';
 import { refresh } from './render.js';
 import { state } from './state.js';
 
@@ -19,16 +20,44 @@ export function conversationVisible() {
   return state.view === 'chat' && !(isPhone() && state.pane === 'list') && !(isFolded() && state.railOpen);
 }
 
-export const railVisible = () => !isFolded() || state.railOpen;
+// Beside the conversation it is always there, except that Routines take its place.
+export const railVisible = () => state.railOpen || (!isFolded() && state.view !== 'routines');
 
 // null while the conversation is chosen but hidden
 const visibleView = () => (state.view === 'chat' && !conversationVisible() ? null : state.view);
 
+const holdsFocus = (view) => view !== 'chat' && $(`#${view}View`).contains(document.activeElement);
+
+// The focus of a view that has closed would go to the page as a whole, where Enter and Esc answer a request in the dock,
+// or stay in the hidden Routines page, which would go on taking the keys. It goes to the button of the view instead, or
+// else to the dock, which takes no keys. A phone that shows another view has neither of them on the screen.
+function moveFocus(from) {
+  const button = $(`#${state.view === 'chat' ? from : state.view}Button`);
+  for (const el of button.hidden ? [$('#dock')] : [button, $('#dock')]) {
+    el.focus({ preventScroll: true });
+    if (document.activeElement === el) return;
+  }
+  document.activeElement.blur();
+}
+
+function drawRoutines() {
+  const button = $('#routinesButton');
+  const kept = state.routinesOffered || state.view === 'routines';
+  const held = document.activeElement === button;
+  button.hidden = !kept;
+  if (kept) return;
+  routinesFrame()?.remove();
+  if (held) $('#dock').focus({ preventScroll: true });
+}
+
 function show(change) {
+  const from = state.view;
+  const held = holdsFocus(from);
   Object.assign(state, change);
   // Beside the conversation the right column is always there. Left open, it would cover the conversation at the next fold.
   if (!isFolded()) state.railOpen = false;
 
+  $('#app').dataset.view = state.view;
   $('#app').dataset.pane = state.pane;
   $('#app').dataset.rail = state.railOpen ? 'open' : 'closed';
   for (const button of railButtons()) button.setAttribute('aria-expanded', String(state.railOpen));
@@ -39,6 +68,8 @@ function show(change) {
     if (state.view === name) $(`#${name}Button`).setAttribute('aria-current', 'page');
     else $(`#${name}Button`).removeAttribute('aria-current');
   }
+  drawRoutines();
+  if (held && state.view !== from) moveFocus(from);
   refresh('context', 'unseen');
 
   const visible = visibleView();
@@ -47,7 +78,14 @@ function show(change) {
   for (const opened of openers().get(visible) ?? []) opened();
 }
 
-const routinesPage = () => $('#routinesView iframe')?.contentWindow;
+const routinesFrame = () => $('#routinesView iframe');
+const routinesPage = () => routinesFrame()?.contentWindow;
+
+function loadRoutines() {
+  if (routinesFrame()) return;
+  $('#routinesView').insertAdjacentHTML('beforeend', '<iframe src="/flow" data-t-title="routines.title"></iframe>');
+  applyLanguage($('#routinesView'));
+}
 
 // The page inside asks the user itself. One that has not loaded yet has nothing to keep.
 function mayLeave(next) {
@@ -68,7 +106,10 @@ export function openView(name) {
 
 export function closeView() {
   if (!mayLeave('chat')) return false;
+  const from = state.view;
   backToChat();
+  // Not every browser gives a pressed button the focus.
+  if (from !== 'chat') moveFocus(from);
   return true;
 }
 
@@ -86,9 +127,11 @@ export function setRail(open) {
   show({ railOpen: open });
 }
 
+// The page of Routines that are no longer offered stays as long as it is open with an unsaved edit.
 export function offerRoutines(offered) {
-  $('#routinesButton').hidden = !offered;
+  state.routinesOffered = offered;
   if (!offered && state.view === 'routines' && !routinesHaveEdit()) backToChat();
+  else drawRoutines();
 }
 
 export function initViews() {
@@ -96,6 +139,7 @@ export function initViews() {
     $(`#${name}Button`).addEventListener('click', () => openView(name));
   }
   for (const button of document.querySelectorAll('[data-close]')) button.addEventListener('click', closeView);
+  onView('routines', loadRoutines);
   $('#back').addEventListener('click', () => show({ pane: 'list' }));
   for (const button of railButtons()) {
     button.addEventListener('click', () => {
