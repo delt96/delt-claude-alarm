@@ -20,8 +20,10 @@ function keepDraft(id, change) {
   refresh('shortcut');
 }
 
+const isReading = () => state.readingImages[state.selectedSession] !== undefined;
+
 export function composerIsEmpty() {
-  return state.drafts[state.selectedSession] === undefined;
+  return state.drafts[state.selectedSession] === undefined && !isReading();
 }
 
 export function showBoxError(text) {
@@ -52,7 +54,7 @@ export function sendMessage() {
   const id = state.selectedSession;
   const { text, image } = draftOf(id);
   const content = text.trim();
-  if ((!content && !image) || !canSend()) return;
+  if ((!content && !image) || !canSend() || isReading()) return;
   const routing = buildRouting(content);
   if (!routing.ok) return showBoxError(t('box.unknownMention', { names: routing.unknown.join(', ') }));
   const left = send(image
@@ -101,7 +103,7 @@ function drawComposer() {
     box.placeholder = hint;
     fitBox();
   }
-  $('#sendButton').disabled = !canSend();
+  $('#sendButton').disabled = !canSend() || isReading();
   $('#attachButton').disabled = !canAttach();
   drawAttached();
   if (state.boxSession !== state.selectedSession) {
@@ -117,10 +119,17 @@ function attach(file) {
   if (file.size > MAX_IMAGE_BYTES) return showBoxError(t('box.tooBig'));
   showBoxError(null);
   const reader = new FileReader();
+  const isLatest = () => state.readingImages[id] === reader;
   reader.onload = () => {
-    keepDraft(id, { image: { data: reader.result, mimeType: file.type, name: file.name } });
+    if (isLatest()) keepDraft(id, { image: { data: reader.result, mimeType: file.type, name: file.name } });
+  };
+  // Also after an error.
+  reader.onloadend = () => {
+    if (isLatest()) delete state.readingImages[id];
     refresh('composer');
   };
+  state.readingImages[id] = reader;
+  refresh('composer');
   reader.readAsDataURL(file);
 }
 

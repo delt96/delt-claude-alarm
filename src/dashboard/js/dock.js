@@ -10,31 +10,62 @@ import { esc } from './text.js';
 import { conversationVisible, onView } from './views.js';
 import { waitingOf, waitingTitle } from './waiting.js';
 
-// What is pressed right after the cards have moved was meant for what stood in that place before.
+// What is pressed right after something has changed was meant for what was there before.
 const REST_MS = 400;
 // Enter and Esc belong to these while they have the focus, to an answer field also while it is empty: there Enter sends
-// what was picked. The dock itself has the focus only after a card was taken away from under the person: see holdFocus().
+// what was picked. The dock itself gets the focus when the control that had it goes: see holdFocus().
 const OWN_KEYS = 'a, button, input, select, #dock';
 
-function rest() {
-  clearTimeout(state.dockRest);
-  state.dockRest = setTimeout(() => {
-    state.dockRest = null;
+// Clicks and keys rest apart: a card that comes in below moves the buttons but not the request that Enter allows.
+function rest(name) {
+  clearTimeout(state[name]);
+  state[name] = setTimeout(() => {
+    state[name] = null;
     drawShortcut();
   }, REST_MS);
 }
 
+const restClicks = () => rest('clickRest');
+
+function restKeys() {
+  rest('keyRest');
+  drawShortcut();
+}
+
+const cardOf = (key) => [...$('#asks').children].find((card) => card.dataset.key === key);
+
+function inSight(control) {
+  const { top, bottom } = control.getBoundingClientRect();
+  const asks = $('#asks').getBoundingClientRect();
+  // Heights are fractions of a pixel.
+  return top >= asks.top - 1 && bottom <= Math.min(asks.bottom, document.documentElement.clientHeight) + 1;
+}
+
+function requestFor(target) {
+  if (!state.connected || !conversationVisible() || !composerIsEmpty() || target.matches?.(OWN_KEYS)) return null;
+  const request = openPermissions(state.selectedSession).find(({ choices }) => !choices);
+  const card = request && cardOf(requestKey(state.selectedSession, request));
+  if (!card || !inSight(card.querySelector('.perm-allow'))) return null;
+  // Whoever scrolls the text of a card with the keyboard has the focus in it.
+  const read = target.closest?.('.ask') ?? card;
+  return read === card ? request : null;
+}
+
 // The request that Enter allows and Esc denies. In doubt there is none: a wrong one runs a command nobody wanted.
 export function shortcutTarget({ target, isComposing, repeat, shiftKey, ctrlKey, altKey, metaKey }) {
-  if (isComposing || repeat || shiftKey || ctrlKey || altKey || metaKey) return null;
-  if (!state.connected || !conversationVisible() || !composerIsEmpty() || state.dockRest !== null) return null;
-  if (target.matches?.(OWN_KEYS)) return null;
-  return openPermissions(state.selectedSession).find((request) => !request.choices) ?? null;
+  if (isComposing || repeat || shiftKey || ctrlKey || altKey || metaKey || state.keyRest !== null) return null;
+  return requestFor(target);
 }
 
 function drawShortcut() {
-  const request = shortcutTarget({ target: document.activeElement ?? document.body });
-  for (const key of $('#asks').querySelectorAll('.key')) key.hidden = key.closest('button').dataset.reqId !== request?.requestId;
+  const target = document.activeElement ?? document.body;
+  const request = requestFor(target);
+  if (request !== state.keyRequest) {
+    state.keyRequest = request;
+    if (request) return restKeys();
+  }
+  const told = shortcutTarget({ target })?.requestId;
+  for (const key of $('#asks').querySelectorAll('.key')) key.hidden = key.closest('button').dataset.reqId !== told;
 }
 
 function drawWait(id) {
@@ -45,12 +76,13 @@ function drawWait(id) {
   refreshTimes($('#dockSince'), Date.now());
 }
 
+const requestKey = (id, { requestId }) => `permission ${id} ${requestId}`;
 const questionKey = (id, { requestId }) => `question ${id} ${requestId}`;
 
 function cardsOf(id) {
   return [
     ...openPermissions(id).map((request) => ({
-      key: `permission ${id} ${request.requestId}`,
+      key: requestKey(id, request),
       title: t('perm.title', { tool: formatToolName(request.toolName, request.inputPreview) }),
       body: () => permissionHtml(id, request),
     })),
@@ -65,64 +97,57 @@ function cardsOf(id) {
 const cardHtml = ({ key, title, body }) =>
   `<div class="ask" role="group" data-key="${esc(key)}" aria-label="${esc(title)}"><p class="ask-title" aria-hidden="true">${esc(title)}</p>${body()}</div>`;
 
-const keysOn = (asks) => [...asks.children].map((card) => card.dataset.key);
-
 function drawDrafts() {
-  const cards = [...$('#asks').children];
-  for (const question of openQuestions(state.selectedSession)) {
-    fillQuestion(cards.find((card) => card.dataset.key === questionKey(state.selectedSession, question)), question);
-  }
+  for (const question of openQuestions(state.selectedSession)) fillQuestion(cardOf(questionKey(state.selectedSession, question)), question);
 }
 
-function sameControl(held) {
-  const { key } = held.closest('.ask').dataset;
-  const card = [...$('#asks').children].find((other) => other.dataset.key === key);
-  return held.dataset.act && [...(card?.querySelectorAll('[data-act]') ?? [])].find((control) => control.dataset.act === held.dataset.act);
+function focusedControl() {
+  const el = document.activeElement;
+  if (!$('#asks').contains(el)) return null;
+  return {
+    el, key: el.closest('.ask').dataset.key, act: el.dataset.act, isField: el.matches('input'),
+    caret: [el.selectionStart, el.selectionEnd], top: el.getBoundingClientRect().top,
+  };
 }
 
-// Without the focus on Deny the next Enter would allow. So it goes to the same button of the new card, and when the
-// card was answered elsewhere, to the dock: there the keys do nothing until the person moves the focus.
-function holdFocus(held, [start, end]) {
-  const control = sameControl(held);
-  if (control) {
-    control.focus({ preventScroll: true });
-    if (control.matches('input')) control.setSelectionRange(start, end);
-  } else if (state.answering) rest();
-  else {
-    const dock = $('#dock');
-    dock.tabIndex = -1;
-    dock.focus({ preventScroll: true });
-  }
+function focusAgain({ key, act, isField, caret }) {
+  const control = act && [...(cardOf(key)?.querySelectorAll('[data-act]') ?? [])].find((other) => other.dataset.act === act);
+  if (!control) return false;
+  control.focus({ preventScroll: true });
+  if (isField) control.setSelectionRange(...caret);
+  return true;
+}
+
+// Without the focus on Deny the next Enter would allow. So it goes to the same control of the new card, or else to the
+// dock: there the keys do nothing until the person moves the focus. A field comes back when its answer is refused.
+// Whoever pressed with the mouse is not going on with the keys from that button.
+function holdFocus(held) {
+  if (focusAgain(held) || state.mousePress) return;
+  state.lostField = held.isField ? held : null;
+  $('#dock').focus({ preventScroll: true });
 }
 
 function drawDock() {
   const id = state.selectedSession;
   const asks = $('#asks');
   const height = $('#dock').offsetHeight;
-  const before = keysOn(asks);
-  const held = asks.contains(document.activeElement) ? document.activeElement : null;
-  const caret = [held?.selectionStart, held?.selectionEnd];
-  const place = held?.getBoundingClientRect().top;
+  const before = [...asks.children];
+  const held = focusedControl();
 
   drawWait(id);
   keyed(asks, cardsOf(id), { key: ({ key }) => key, html: cardHtml, busy: (card) => card.contains(state.composing) });
   asks.setAttribute('aria-disabled', String(!state.connected));
   asks.querySelectorAll('.perm-allow, .ask-send').forEach((button, at) => button.classList.toggle('go', at === 0));
 
-  const after = keysOn(asks);
-  if (before.some((key, at) => after[at] !== key)) rest();
+  // The dock stands on the bottom of the screen: whatever comes, goes or changes its height moves the buttons above it.
+  if (before.length !== asks.children.length || before.some((card, at) => card !== asks.children[at])) restClicks();
   drawDrafts();
-  if (held && document.activeElement !== held) holdFocus(held, caret);
+  if (held && document.activeElement !== held.el) holdFocus(held);
+  else if (state.lostField && document.activeElement === $('#dock') && focusAgain(state.lostField)) state.lostField = null;
   // A card that comes in above must not push the field out of sight while it is being written in.
-  if (asks.contains(document.activeElement)) asks.scrollTop += document.activeElement.getBoundingClientRect().top - place;
+  if (held && asks.contains(document.activeElement)) asks.scrollTop += document.activeElement.getBoundingClientRect().top - held.top;
   drawShortcut();
   if ($('#dock').offsetHeight > height) settleMessagesScroll($('#stream'));
-}
-
-// Runs what the person has pressed. The control may go with it, and then nobody has taken it away from them.
-function answering(act) {
-  state.answering = true;
-  try { act(); } finally { state.answering = false; }
 }
 
 function press({ dataset: { act, sessionId, reqId: requestId, choiceId, q: questionId, i } }) {
@@ -141,22 +166,32 @@ export function initDock() {
   register('drafts', () => { drawDrafts(); drawShortcut(); });
   register('shortcut', drawShortcut);
   // null: the list of a phone or the opened right column hides the conversation.
-  for (const view of ['chat', null]) onView(view, drawShortcut);
+  onView(null, drawShortcut);
+  onView('chat', () => { restClicks(); drawShortcut(); });
   for (const type of ['focusin', 'focusout']) document.addEventListener(type, drawShortcut);
-  $('#dock').addEventListener('focusout', ({ target }) => { if (target.id === 'dock') target.removeAttribute('tabindex'); });
+  asks.addEventListener('scroll', drawShortcut);
+  // The message box below the cards grows with its text, an image or an error, and the window can change its size.
+  const moved = new ResizeObserver(() => { restClicks(); drawShortcut(); });
+  for (const el of [$('#chatView'), $('.dock-body')]) moved.observe(el);
+  // The second of two quick presses that closed a window lying over this one.
+  addEventListener('focus', restKeys);
 
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' && event.key !== 'Escape') return;
     const request = shortcutTarget(event);
-    if (!request) return;
+    // It sends a message, saves a name, chooses a session: the next one may be the second half of a double press.
+    if (!request) return restKeys();
     event.preventDefault();
     event.stopPropagation();
     answerPermission(state.selectedSession, request.requestId, event.key === 'Enter' ? 'allow' : 'deny');
   }, true);
 
-  asks.addEventListener('click', ({ target }) => {
+  asks.addEventListener('click', ({ target, detail }) => {
     const button = target.closest('button');
-    if (button && state.dockRest === null) answering(() => press(button));
+    if (!button || state.clickRest !== null) return;
+    // A button that is pressed with the keyboard sends a click without a count.
+    state.mousePress = detail > 0;
+    try { press(button); } finally { state.mousePress = false; }
   });
   asks.addEventListener('input', ({ target }) => {
     const { sessionId, reqId: requestId, q: questionId } = target.dataset;
@@ -166,7 +201,7 @@ export function initDock() {
     if (event.key !== 'Enter' || event.isComposing || !event.target.matches('.ask-other')) return;
     event.preventDefault();
     const { sessionId, reqId: requestId } = event.target.dataset;
-    if (!event.repeat) answering(() => sendAnswers({ sessionId, requestId }));
+    if (!event.repeat) sendAnswers({ sessionId, requestId });
   });
   asks.addEventListener('compositionstart', ({ target }) => { state.composing = target; });
   asks.addEventListener('compositionend', () => {

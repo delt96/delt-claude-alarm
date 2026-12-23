@@ -11,7 +11,8 @@ export function openPermissions(sessionId) {
   return (state.permissionRequests[sessionId] ?? []).filter((r) => !r.resolved).sort((a, b) => a.timestamp - b.timestamp);
 }
 
-const isNotify = (toolName) => toolName === 'notify' || toolName.endsWith('__notify');
+// Only this server's: another one could give its card any name and leave out the rest.
+const isNotify = (toolName) => toolName === 'mcp__claude-alarm__notify';
 
 export function formatToolName(toolName, inputPreview) {
   if (isNotify(toolName)) {
@@ -28,56 +29,57 @@ export function formatToolName(toolName, inputPreview) {
   return mcp ? mcp[1].charAt(0).toUpperCase() + mcp[1].slice(1) : toolName;
 }
 
-function changeText({ file_path, old_string, new_string, content }) {
-  if (new_string) return `${file_path}\n+ ${new_string}`;
-  if (content) return `${file_path}\n${content}`;
-  return old_string ? `${file_path}\n- ${old_string}` : file_path;
+const isText = (value) => typeof value === 'string' && value !== '';
+const asIs = (value) => value;
+const marked = (mark) => (value) => value.split('\n').map((line) => `${mark} ${line}`).join('\n');
+const command = { command: (value) => `$ ${value}` };
+// The fields that need no name in front.
+const DRAWN = new Map(Object.entries({
+  Bash: command,
+  Command: command,
+  Write: { file_path: asIs, content: asIs },
+  Edit: { file_path: asIs, old_string: marked('-'), new_string: marked('+') },
+  Read: { file_path: asIs },
+  Glob: { pattern: asIs },
+  Grep: { pattern: asIs },
+}));
+
+// Whoever approves has to see every argument, also the ones that nobody expected.
+function codeOf(toolName, input) {
+  const names = Object.keys(input);
+  const drawn = DRAWN.get(toolName) ?? (names.length === 1 && names[0] === 'content' ? { content: asIs } : {});
+  const first = Object.keys(drawn).filter((name) => isText(input[name]));
+  const others = names.filter((name) => !first.includes(name));
+  return [
+    ...first.map((name) => drawn[name](input[name])),
+    ...others.map((name) => `${name}: ${isText(input[name]) ? input[name] : JSON.stringify(input[name])}`),
+  ].join('\n');
 }
 
-function cutText(raw) {
+// A long input arrives cut off, which is no JSON any more. The known fields are still read from it.
+function cutCode(raw) {
   const field = (name) => new RegExp(`"${name}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"?`).exec(raw)?.[1];
-  const command = field('command');
-  if (command) return `$ ${command}`;
-  const file_path = field('file_path');
-  if (file_path) return changeText({ file_path, old_string: field('old_string'), new_string: field('new_string'), content: field('content') });
+  const read = (...names) => Object.fromEntries(names.map((name) => [name, field(name)]).filter(([, value]) => value));
+  if (field('command')) return codeOf('Bash', read('command'));
+  if (field('file_path')) return codeOf(field('content') ? 'Write' : 'Edit', read('file_path', 'old_string', 'new_string', 'content'));
   return field('pattern') || field('content') || raw;
 }
 
-function inputText(toolName, input, raw) {
-  switch (toolName) {
-    case 'Command':
-    case 'Bash':
-      return input.command ? `$ ${input.command}` : raw;
-    case 'Write':
-    case 'Edit':
-      return input.file_path ? changeText(input) : raw;
-    case 'Read':
-      return input.file_path || raw;
-    case 'Glob':
-      return input.pattern || raw;
-    case 'Grep':
-      return (input.pattern || '') + (input.path ? `  in ${input.path}` : '');
-  }
-  if (input.content && typeof input.content === 'string') return input.content;
-  const entries = Object.entries(input);
-  if (entries.length > 3) return JSON.stringify(input, null, 1);
-  return entries.map(([name, value]) => `${name}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join('\n');
-}
-
-// Whoever approves has to see the exact characters that will run, so only what a notification says is markdown.
+// { said: markdown, code: the exact characters }
 export function previewOf(toolName, raw) {
-  if (!raw) return { text: '', prose: false };
+  if (!raw) return { said: '', code: '' };
   let input = null;
   try { input = JSON.parse(raw); } catch {}
-  if (isNotify(toolName)) {
-    const said = input ? input.message || input.content : /"message"\s*:\s*"((?:[^"\\]|\\.)*)"?/.exec(raw)?.[1];
-    if (typeof said === 'string' && said) return { text: said, prose: true };
-  }
-  return { text: input && typeof input === 'object' ? inputText(toolName, input, raw) : cutText(raw), prose: false };
+  const isObject = typeof input === 'object' && input !== null;
+  if (!isNotify(toolName)) return { said: '', code: isObject ? codeOf(toolName, input) : cutCode(raw) };
+  if (!isObject) return { said: /"message"\s*:\s*"((?:[^"\\]|\\.)*)"?/.exec(raw)?.[1] ?? '', code: '' };
+  // The title is the name of the card.
+  const others = Object.entries(input).filter(([name, value]) => !(isText(value) && (name === 'title' || name === 'message')));
+  return { said: isText(input.message) ? input.message : '', code: codeOf(toolName, Object.fromEntries(others)) };
 }
 
 export function permissionHtml(sessionId, { requestId, toolName, description, inputPreview, choices, sent }) {
-  const { text, prose } = previewOf(toolName, inputPreview);
+  const { said, code } = previewOf(toolName, inputPreview);
   const button = (look, act, label, more = '') => `<button class="btn ${look}" type="button" data-act="${esc(act)}" data-session-id="${esc(sessionId)}" data-req-id="${esc(requestId)}"${more}>${label}</button>`;
   const key = (name) => ` <span class="key num" hidden>(${name})</span>`;
   const acts = () => {
@@ -90,7 +92,7 @@ export function permissionHtml(sessionId, { requestId, toolName, description, in
     return choices.map(({ id, label }) => button('perm-choice', `choice ${id}`, esc(label), ` data-choice-id="${esc(id)}"`)).join('');
   };
   return (choices && description ? `<p>${esc(description)}</p>` : '')
-    + (text ? (prose ? `<div class="ask-view">${readingHtml(text)}</div>` : `<pre class="ask-view"><code>${esc(text)}</code></pre>`) : '')
+    + (said || code ? `<div class="ask-view">${said && readingHtml(said)}${code && `<pre><code>${esc(code)}</code></pre>`}</div>` : '')
     + `<div class="acts">${acts()}</div>`;
 }
 

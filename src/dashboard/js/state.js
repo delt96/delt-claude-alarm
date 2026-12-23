@@ -22,8 +22,12 @@ function fresh() {
     clearArmed: null,
     questionDrafts: {},  // requestId -> { questionId: { choice, other } }
     composing: null,  // the answer field with text that is still being composed
-    answering: false,  // the person has just pressed something in the dock
-    dockRest: null,  // the timer that is running while the dock takes neither keys nor clicks
+    mousePress: false,  // a button in the dock is being pressed with the mouse
+    clickRest: null,  // the timer that is running while the dock takes no clicks
+    keyRest: null,  // the same for Enter and Esc
+    keyRequest: null,  // the request that Enter and Esc answer once they are taken
+    lostField: null,  // the answer field that had the focus when it went: { key, act, caret }
+    readingImages: {},  // sessionId -> FileReader
     usageLimits: null,
     workflows: [],
     canConfigure: false,

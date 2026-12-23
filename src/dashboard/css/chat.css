@@ -72,8 +72,9 @@
 .ask:only-child > .ask-title + * { margin-top: 0; }
 .ask-view { max-height: 160px; overflow: auto; padding: 10px 12px; border-radius: var(--r-ctl); background: var(--code); scrollbar-width: thin; scrollbar-color: var(--control) transparent; }
 /* No ligatures: they would show other characters than the ones that run. */
-pre.ask-view { font: 13px/1.55 var(--mono); font-variant-ligatures: none; white-space: pre-wrap; }
-.ask-view code { font: inherit; }
+.ask-view > pre { font: 13px/1.55 var(--mono); font-variant-ligatures: none; white-space: pre-wrap; }
+.ask-view > pre > code { font: inherit; }
+.ask-view > .md + pre { margin-top: 8px; }
 /* One card alone gives its text all the room there is and keeps the buttons in place. */
 .asks:has(> .ask:only-child > .ask-view) { display: flex; flex-direction: column; }
 .ask:only-child:has(> .ask-view) { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; }
