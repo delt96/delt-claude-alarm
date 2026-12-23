@@ -1,0 +1,148 @@
+<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><title>3단계 목업</title><style>
+  :root {
+    --bg: #0f1117; --surface: #1a1d27; --surface-2: #222634; --border: #2a2d3a; --text: #e1e4ed; --text-dim: #8b8fa3;
+    --accent: #e0a86d; --green: #3dd68c; --yellow: #f59e0b; --red: #ef4444; --blue: #60a5fa;
+    --green-text: #3dd68c; --yellow-text: #f5b942; --red-text: #f87171;
+    --step: #252a39; --step-review: #1d212d; --step-review-2: #222735; --step-dim: #9a9eb2;
+    --gate: #e6e3da; --gate-text: #16181f; --gate-dim: #4d4a42;
+    --st-done: #1c3a2c; --st-running: #1b3350; --st-wait: #f5b942; --st-fail: #4a2025; --st-todo: #1b1e29;
+    --st-info: #7db4fb;
+  }
+  :root {
+    --bg: #f5f5f7; --surface: #ffffff; --surface-2: #f0f1f4; --border: #d1d5db; --text: #1f2937; --text-dim: #6b7280;
+    --accent: #c48d52; --green: #22c55e; --yellow: #d97706; --red: #ef4444; --blue: #3b82f6;
+    --green-text: #15803d; --yellow-text: #b45309; --red-text: #b91c1c;
+    --step: #dfe3ec; --step-review: #eceef3; --step-review-2: #e2e5ec; --step-dim: #5b6270;
+    --gate: #2b2f3a; --gate-text: #f5f3ec; --gate-dim: #c9c5b8;
+    --st-done: #cdebd9; --st-running: #cfe1fb; --st-wait: #f5b942; --st-fail: #f8d3d3; --st-todo: #eceef2;
+    --st-info: #1d4ed8;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; font-size: 13px; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
+  button, select, textarea, input { font: inherit; color: inherit; }
+  button { min-height: 30px; padding: 4px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { border-color: var(--accent); background: var(--accent); color: #111; font-weight: 600; }
+  button.ok { border-color: var(--green); color: var(--green-text); font-weight: 600; }
+  button.danger { border-color: var(--red); color: var(--red-text); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  select, textarea, input { min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+  textarea { resize: vertical; }
+  .dim { color: var(--text-dim); }
+  .err { color: var(--red-text); }
+  .warn { color: var(--yellow-text); }
+  pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); font-size: 12px; }
+  .badge.s-running { border-color: var(--blue); color: var(--blue); }
+  .badge.s-awaiting { border-color: var(--yellow); color: var(--yellow-text); }
+  .badge.s-done { border-color: var(--green); color: var(--green-text); }
+  .badge.s-failed, .badge.s-aborted, .badge.s-cancelled { border-color: var(--red); color: var(--red-text); }
+  .chat-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .chat-list[hidden] { display: none; }
+  .msg { max-width: 92%; padding: 6px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: var(--surface-2); }
+  .msg .who { display: block; margin-bottom: 2px; font-size: 11px; color: var(--text-dim); }
+  .composer { padding: 8px 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  .composer[hidden] { display: none; }
+  .composer textarea { min-height: 56px; }
+  .composer .row { display: flex; gap: 6px; align-items: center; }
+  .composer .row .note { flex: 1; font-size: 12px; color: var(--text-dim); }
+  .side dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 6px 0 10px; }
+  .side dt { color: var(--text-dim); }
+  .side dd { word-break: break-word; }
+  .box { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+  .box.attn { border-color: var(--yellow); }
+  .box.bad { border-color: var(--red); }
+  .box h3 { margin-bottom: 6px; font-size: 13px; }
+  .box .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .box .dim { overflow-wrap: anywhere; }
+  .box .why { margin-top: 4px; font-size: 12px; color: var(--text-dim); }
+  .box textarea, .box select { width: 100%; margin-top: 4px; }
+  .preview { max-height: 400px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+  .preview.md { white-space: normal; }
+  .md { line-height: 1.5; overflow-wrap: anywhere; }
+  .md > * + * { margin-top: 6px; }
+  .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin-top: 12px; font-weight: 600; line-height: 1.3; }
+  .md > :first-child { margin-top: 0; }
+  .md h1 { font-size: 17px; }
+  .md h2 { font-size: 15px; }
+  .md h3 { font-size: 14px; }
+  .md h4, .md h5, .md h6 { font-size: 13px; }
+  .md h6 { color: var(--text-dim); }
+  .md ul, .md ol { padding-left: 20px; }
+  .md li > ul, .md li > ol { margin-top: 2px; }
+  .md pre { overflow-x: auto; white-space: pre; word-break: normal; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
+  .md code { padding: 0 3px; border-radius: 4px; background: var(--surface-2); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .md pre code { padding: 0; background: none; }
+  .md a { color: var(--blue); }
+  .md hr { border: 0; border-top: 1px solid var(--border); }
+  .md table { width: auto; max-width: 100%; display: block; overflow-x: auto; border-collapse: collapse; }
+  .md th, .md td { padding: 4px 8px; border: 1px solid var(--border); white-space: normal; vertical-align: top; }
+  .md th { background: var(--surface-2); color: var(--text); font-weight: 600; }
+  .md tbody tr { cursor: auto; }
+  .md tbody tr:hover { background: none; }
+body{height:auto;overflow:auto;padding:28px 32px 60px;font-size:13px;max-width:1360px;margin:auto}
+h1{font-size:20px;margin-bottom:6px} section{margin-top:36px} section>h2{font-size:16px;margin-bottom:4px} section>p{color:var(--text-dim);margin-bottom:12px}
+.pair{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:24px;align-items:start}
+.frame{position:relative;border:1px solid var(--border);border-radius:8px;background:var(--bg);padding:14px}
+.notes{padding-left:0;list-style:none}.notes li{display:grid;grid-template-columns:24px 1fr;gap:8px;margin-bottom:10px;line-height:1.5}
+.n{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;background:#1d4ed8;color:#fff;font-size:11px;font-weight:700;flex:none;vertical-align:middle}
+.n.c{background:#b45309}.new{outline:2px solid #1d4ed8;outline-offset:3px;border-radius:6px}.chg{outline:2px dashed #b45309;outline-offset:3px;border-radius:6px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.opt{display:grid;grid-template-columns:18px 1fr auto;gap:8px;align-items:center;padding:9px 0;border-top:1px solid var(--border)}
+.opt b{display:block}.opt .dim{font-size:12px}
+label.ck{display:flex;gap:7px;align-items:center}
+.modalbg{background:#1f293766;border-radius:8px;padding:22px 34px}.modal{background:var(--surface);border-radius:8px;display:flex;flex-direction:column;height:520px}
+.modal header{display:flex;gap:10px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--border)}.modal .body{overflow:auto;padding:18px 28px}.modal .md{max-width:860px;margin:auto;font-size:14px;line-height:1.65}
+.sw{display:grid;grid-template-columns:1fr auto;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--border)}
+input[type=number]{width:64px}
+.flink{font-family:ui-monospace,Consolas,monospace;font-size:12px;border-bottom:1px dotted var(--text-dim)}
+</style>
+<h1>흐름 3단계 화면: 한도 대기, 대화, 산출물 크게 보기</h1>
+<p class="dim"><span class="n">1</span> 새로 생기는 것 &nbsp; <span class="n c">1</span> 바뀌는 것 &nbsp; 표시가 없는 것은 지금 그대로입니다. 색과 글꼴은 지금 Flow 화면의 밝은 테마입니다.</p>
+
+<section><h2>A. 한도 대기</h2><p>Flow → 실행 기록 → 오른쪽 "선택한 단계". 지금은 다시 확인과 중단만 있습니다.</p>
+<div class="pair"><div class="frame" style="max-width:430px;justify-self:center;width:100%">
+<div class="box attn"><h3>한도 대기</h3><div>gpt-6.2-sol xhigh: Codex 5시간 81% 사용</div><div class="why">기준: 5시간 사용 80% 이상이면 차단 · 리셋 오후 6:37</div>
+<div class="new" style="margin:12px 0"><label class="ck"><input type="checkbox" checked style="min-height:0"> <span class="n">1</span> 오후 6:37에 초기화되면 자동으로 이어서 진행</label></div>
+<div class="new" style="margin-top:16px;padding:0 6px"><div class="why" style="padding:6px 0">기다리지 않고 진행</div>
+<div class="opt"><span class="n">2</span><div><b>다른 모델로</b><select style="margin-top:4px"><option>Claude Opus xhigh</option></select></div><button class="primary" style="align-self:end">진행</button></div>
+<div class="opt"><span class="n">3</span><div><b>한도 무시하고</b><span class="dim">Codex에 19% 남음. 바닥나면 다시 멈춤</span></div><button>진행</button></div>
+<div class="opt"><span class="n">4</span><div><b>이번 검토 건너뛰기</b><span class="dim">검토하지 않은 채 계획 승인으로 넘어감</span></div><button>건너뛰기</button></div></div>
+<div class="actions"><button>다시 확인</button><button class="danger">중단</button></div></div></div>
+<ol class="notes"><li><span class="n">1</span><div><b>자동으로 잇기.</b> 처음부터 켜져 있고, 이 자리에서 끌 수 있습니다. 허브를 재시작해도 유지합니다. 초기화 시각을 모르면 체크 칸 대신 "초기화 시각을 알 수 없음"을 보입니다.</div></li>
+<li><span class="n">2</span><div><b>다른 모델로.</b> 막힌 담당만 이 실행이 끝날 때까지 고른 모델로 바꿉니다. 저장된 흐름은 바뀌지 않습니다. 목록에는 한도에 걸리지 않은 모델이 먼저 나옵니다.</div></li>
+<li><span class="n">3</span><div><b>한도 무시하고.</b> 이 단계에서는 사용률 기준을 보지 않습니다. 실제로 한도가 바닥나 실패하면 다시 멈춥니다.</div></li>
+<li><span class="n">4</span><div><b>건너뛰기.</b> 설계·계획·최종 검토 단계에서만 나옵니다. 구현의 작업별 리뷰에는 없습니다.</div></li></ol></div></section>
+
+<section><h2>B. 대화</h2><p>왼쪽 대화 칸. 지금은 <code>**</code>와 <code>###</code>이 글자 그대로 보입니다.</p>
+<div class="pair"><div class="frame" style="max-width:460px;justify-self:center;width:100%"><div style="font-weight:600;color:var(--text-dim);margin-bottom:8px">대화 — 설계 확정 (Neon high)</div>
+<div class="msg user" style="margin-left:auto;width:max-content">추천대로 하자. 더 정할 것은 없어.</div>
+<div class="msg chg" style="white-space:normal;margin-top:12px;max-width:100%"><div class="row" style="justify-content:space-between"><span class="who">Gemini · 설계 확정 <span class="n c">5</span></span><button class="new" style="min-height:24px;padding:1px 8px;font-size:12px"><span class="n">6</span> 크게 보기</button></div>
+<div class="md"><h3>결정이 필요한 사항</h3><ol><li><strong>파일명이 세 자리일 때</strong>: 웹과 같이 거절합니다. <span class="flink">UploadDialog.vue:46</span> <span class="n">7</span></li><li><strong>DB 제약</strong>: 그대로 둡니다.</li></ol>
+<table><thead><tr><th>지금 번호</th><th>작은 수정</th><th>큰 변경</th></tr></thead><tbody><tr><td><code>1.19</code></td><td><code>1.2</code></td><td><code>1.2</code></td></tr><tr><td><code>1.9</code></td><td><code>1.91</code></td><td><code>2.0</code></td></tr></tbody></table></div></div></div>
+<ol class="notes" start="5"><li><span class="n c">5</span><div><b>마크다운으로 보기.</b> AI의 답만 그립니다. 내가 쓴 글은 적은 그대로 보입니다. 넓은 표와 코드는 그 안에서만 옆으로 스크롤합니다.</div></li>
+<li><span class="n">6</span><div><b>크게 보기.</b> 긴 답을 아래 C의 팝업으로 엽니다.</div></li>
+<li><span class="n">7</span><div><b>파일 링크.</b> <code>file:///</code> 주소는 브라우저에서 열리지 않으므로 파일 이름과 줄 번호만 보입니다. 마우스를 올리면 전체 경로가 나옵니다.</div></li></ol></div></section>
+
+<section><h2>C. 산출물 크게 보기</h2><p>산출물이 나오는 모든 곳(승인 칸, 기록의 보기, 대화)에서 같은 팝업을 씁니다.</p>
+<div class="modalbg new"><div class="modal"><header><b style="font-size:15px">구현 계획 v2</b><span class="dim">Opus xhigh · 14:39</span><span style="flex:1"></span><span class="n">8</span><select><option>v2 (지금)</option><option>v1</option></select><button aria-label="닫기">✕</button><span class="n">9</span></header>
+<div class="body"><div class="md"><h1>docmcp 소수 버전 번호 전환 구현 계획</h1><p>설계서의 규칙과 결정은 그대로 두고 구현 순서로 나눴다.</p><h2>1. 반려 의견 반영</h2>
+<table><thead><tr><th>의견</th><th>확인한 내용</th><th>반영</th></tr></thead><tbody><tr><td>F1</td><td>SiteKit 테스트 4개가 다른 로컬 DB의 스키마를 다시 만든다.</td><td>T9에서 제외하고 결과에 기록한다.</td></tr><tr><td>F3</td><td>자동 번호를 정하는 곳이 출력 폴더를 만드는 곳보다 앞이다.</td><td>T5의 <code>next_version</code>에서 멈춘다.</td></tr></tbody></table>
+<h2>3. 실행 순서</h2><ul><li><strong>동시에 시작</strong>: T1(백엔드), T4(화면), T5(ERD), T6(검증 스크립트), T7(안내문)</li><li><strong>차례로</strong>: T1 → T2 → T3 → T8</li><li><strong>마지막</strong>: T9 전체 테스트</li></ul>
+<pre><code>public static int compare(String a, String b) {
+    Key x = key(a), y = key(b);
+    int byBase = x.base().compareTo(y.base());
+    return byBase != 0 ? byBase : Integer.compare(x.patch(), y.patch());
+}</code></pre></div></div></div></div>
+<ol class="notes" style="margin-top:16px;display:grid;grid-template-columns:1fr 1fr;gap:0 24px"><li><span class="n">8</span><div><b>버전 고르기.</b> 되돌아가 다시 쓴 산출물이면 앞 버전도 봅니다. 버전이 하나면 나오지 않습니다.</div></li><li><span class="n">9</span><div><b>닫기.</b> ✕, Esc, 바깥 누르기로 닫고 보던 자리로 돌아옵니다. 휴대폰에서는 화면 전체를 채웁니다.</div></li></ol></section>
+
+<section><h2>D. 승인 칸의 검토 결과</h2><p>지금은 건너뛴 검토와, 반려됐다가 통과한 까닭이 나오지 않습니다.</p>
+<div class="pair"><div class="frame" style="max-width:430px;justify-self:center;width:100%"><div class="box attn"><h3>사람 확인</h3><div>승인할 것: <b>구현 계획 v2</b></div><div class="actions"><button class="chg"><span class="n c">12</span> 산출물 보기</button></div>
+<div class="chg" style="margin-top:14px;padding:4px"><div class="why">검토 결과 <span class="n c">10</span></div><div style="margin-top:4px"><b>계획 검토 1회</b>: 반려, 지적 7건 → 지휘자가 7건 모두 고침으로 판정</div><div style="margin-top:4px" class="warn"><b>계획 검토 2회</b>: 하지 않음 (Codex 한도로 건너뜀)</div></div>
+<div class="actions"><button class="ok">승인</button><button class="danger">반려</button></div></div></div>
+<ol class="notes"><li><span class="n c">10</span><div><b>검토 이력.</b> 회차마다 판정, 지적 수, 지휘자가 어떻게 정했는지를 한 줄로 보입니다. 건너뛴 검토는 이유와 함께 눈에 띄게 적습니다. 검토자 중 일부만 답했으면 답한 쪽의 의견도 보입니다.</div></li><li><span class="n c">12</span><div><b>산출물 보기.</b> 좁은 칸 안의 미리보기 대신 C의 팝업을 바로 엽니다. 검토 결과와 기록의 "보기"도 같습니다.</div></li></ol></div></section>
+
+<section><h2>E. 한도 기준 설정</h2><p>대시보드 → Settings → Features → Flow. 지금은 코드에 고정되어 있습니다.</p>
+<div class="pair"><div class="frame new" style="max-width:640px;justify-self:center;width:100%;background:var(--surface)"><div class="sw"><div><b>Pause before the limit <span class="n">11</span></b><div class="dim">Flow stops calling a model when its 5-hour usage reaches this</div></div><div class="row"><span>Claude</span><input type="number" value="80"><span>%</span><span style="margin-left:8px">GPT</span><input type="number" value="80"><span>%</span><span style="margin-left:8px">Gemini</span><input type="number" value="85"><span>%</span></div></div></div>
+<ol class="notes"><li><span class="n">11</span><div><b>AI별 5시간 사용률 기준.</b> 1~100%. 처음 값은 지금과 같습니다. 저장하면 허브를 재시작하지 않아도 다음 호출부터 적용됩니다. 시험할 때 20%로 낮추면 바로 한도 대기가 됩니다. Settings 화면의 문구는 지금처럼 영어입니다.</div></li></ol></div></section></html>
