@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 const PLACEHOLDER = "agy sessions can't take messages from the dashboard yet — answer in the agy terminal";
 const DEFAULT_PLACEHOLDER = 'Send a message to session... (Shift+Enter for new line)';

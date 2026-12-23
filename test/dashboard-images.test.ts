@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 // The dashboard is a single inline-script HTML file; evaluate updateImageUI in a sandbox.
 function attachDisabledFor(session: Record<string, unknown>): boolean {
-  const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+  const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
   const start = html.indexOf('  function updateImageUI() {');
   const end = html.indexOf('  function renderMessages() {');
   assert.ok(start > 0 && end > start, 'updateImageUI anchors not found');

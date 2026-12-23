@@ -1,0 +1,279 @@
+---
+version: 1.0
+name: claude-alarm
+description: 여러 AI 세션을 한 화면에서 지켜보고 답하는 대시보드의 디자인. 선과 여백으로 나눈 촘촘한 관제 화면이고, 색은 상태를 알릴 때만 쓴다. 노란색은 나를 기다리는 것과 연결된 로고에만 쓴다.
+
+# 밝은 테마의 값이다. 어두운 테마는 colors-dark에 있고, 처음에는 어두운 테마로 열린다.
+colors:
+  ground: "#eceded"
+  surface: "#f8f8f8"
+  raised: "#e2e3e3"
+  active: "#dcdede"
+  border: "#c9cbcc"
+  rule: "#d9dadb"
+  control: "#a9adaf"
+  text: "#111213"
+  muted: "#565a5e"
+  primary: "#111213"
+  primary-ink: "#fff"
+  focus: "#1f66b8"
+  link: "#1b5ca8"
+  wait: "#f1b63a"
+  wait-ink: "#1d1400"
+  wait-sub: "#4a3500"
+  run: "#1f66b8"
+  run-ink: "#fff"
+  done: "#a7adb2"
+  done-ink: "#14171a"
+  todo: "#dfe0e1"
+  todo-ink: "#565a5e"
+  fail: "#c62828"
+  fail-ink: "#fff"
+  bad-text: "#b3211f"
+  note: "#7a4b00"
+  me: "#e2e6ea"
+  code: "#e4e5e6"
+  scrim: "rgb(15 18 19 / .45)"
+
+colors-dark:
+  ground: "#232327"
+  surface: "#1c1c1f"
+  raised: "#2b2b30"
+  active: "#33333a"
+  border: "#3f3f46"
+  rule: "#323237"
+  control: "#62626b"
+  text: "#f4f4f5"
+  muted: "#a9abb2"
+  primary: "#f4f4f5"
+  primary-ink: "#111"
+  focus: "#6aa5e8"
+  link: "#7fb3ee"
+  wait: "#e3ab35"
+  wait-ink: "#1a1200"
+  wait-sub: "#3d2c00"
+  run: "#5a97df"
+  run-ink: "#04111f"
+  done: "#595a62"
+  done-ink: "#eeeef0"
+  todo: "#2f2f34"
+  todo-ink: "#a9abb2"
+  fail: "#e5484d"
+  fail-ink: "#1a0000"
+  bad-text: "#ff8f8f"
+  note: "#e9bd63"
+  me: "#2a333d"
+  code: "#2f2f35"
+  scrim: "rgb(0 0 0 / .62)"
+
+typography:
+  page-title:
+    fontFamily: Public Sans, Pretendard
+    fontSize: 20px
+    fontWeight: 680
+    lineHeight: 1.5
+    letterSpacing: -0.015em
+  title:
+    fontFamily: Public Sans, Pretendard
+    fontSize: 16px
+    fontWeight: 650
+    lineHeight: 1.35
+    letterSpacing: -0.012em
+  body:
+    fontFamily: Public Sans, Pretendard
+    fontSize: 13px
+    fontWeight: 400
+    lineHeight: 1.5
+  reading:
+    description: AI의 답처럼 길게 읽는 글
+    fontFamily: Public Sans, Pretendard
+    fontSize: 14px
+    fontWeight: 400
+    lineHeight: 1.66
+  small:
+    description: 묶음 이름, 줄의 둘째 줄, 상태
+    fontFamily: Public Sans, Pretendard
+    fontSize: 12px
+    fontWeight: 400
+    lineHeight: 1.5
+  number:
+    description: 숫자와 시각
+    fontFamily: JetBrains Mono
+    fontSize: 12px
+    letterSpacing: -0.02em
+
+rounded:
+  card: 0px
+  control: 3px
+  segment: 0px
+
+spacing:
+  gutter: 20px
+  gutter-phone: 16px
+  row: 7px 16px
+  side: 272px
+  rail: 304px
+
+components:
+  row:
+    padding: "{spacing.row}"
+    divider: "1px solid {colors.rule}"
+    hover: "{colors.raised}"
+    selected-background: "{colors.active}"
+    selected-line: "오른쪽 끝 2px {colors.focus}"
+  row-waiting:
+    description: "기다리는 이유에만 노란 바탕을 깐다. 줄 전체는 칠하지 않는다."
+    backgroundColor: "{colors.wait}"
+    textColor: "{colors.wait-ink}"
+    fontWeight: 650
+    padding: "0 6px"
+  button:
+    backgroundColor: transparent
+    border: "1px solid {colors.control}"
+    textColor: "{colors.text}"
+    fontWeight: 500
+    rounded: "{rounded.control}"
+    height: 30px
+    padding: "0 12px"
+  button-primary:
+    backgroundColor: "{colors.primary}"
+    textColor: "{colors.primary-ink}"
+    fontWeight: 600
+  button-icon:
+    size: 32px
+  tabs:
+    divider: "1px solid {colors.border}"
+    gap: 20px
+    padding: "6px 0 8px"
+    textColor: "{colors.muted}"
+    selected: "{colors.text}, 600, 밑줄 2px {colors.text}"
+  switch:
+    size: "40px 22px"
+    off: "{colors.todo}, 손잡이 {colors.muted}"
+    on: "{colors.primary}, 손잡이 {colors.primary-ink}"
+  field:
+    backgroundColor: "{colors.surface}"
+    border: "1px solid {colors.control}"
+    rounded: "{rounded.control}"
+    padding: "9px 12px"
+  dock:
+    divider: "1px solid {colors.border}"
+    padding: "14px {spacing.gutter} 16px"
+  dock-waiting:
+    backgroundColor: "{colors.wait}"
+    textColor: "{colors.wait-ink}"
+    fontWeight: 650
+    padding: "6px {spacing.gutter}"
+---
+
+# claude-alarm 디자인
+
+대시보드의 색, 글꼴, 간격, 부품의 모양을 정한 문서다. 값은 `src/dashboard/css/tokens.css`에 있고 여기 적은 이름 앞에 `--`를 붙이면 변수 이름이다. 값을 바꿀 때는 두 곳을 함께 고친다.
+
+여러 세션 가운데 지금 나를 기다리는 것이 무엇인지 한눈에 찾는 화면이다. 그래서 평소에는 색이 거의 없고, 답해야 할 것이 생기면 노란색이 나타난다.
+
+## 색
+
+| 이름 | 밝은 테마 | 어두운 테마 | 뜻 |
+|---|---|---|---|
+| `ground` | `#eceded` | `#232327` | 목록 칸과 로그인 화면의 바탕 |
+| `surface` | `#f8f8f8` | `#1c1c1f` | 대화, 화면, 오른쪽 칸, 입력칸의 바탕 |
+| `raised` | `#e2e3e3` | `#2b2b30` | 마우스를 올린 줄과 버튼 |
+| `active` | `#dcdede` | `#33333a` | 고른 줄, 지금 열려 있는 화면의 버튼 |
+| `border` | `#c9cbcc` | `#3f3f46` | 구역 사이의 선 |
+| `rule` | `#d9dadb` | `#323237` | 줄 사이의 옅은 선 |
+| `control` | `#a9adaf` | `#62626b` | 버튼과 입력칸의 테두리 |
+| `text` | `#111213` | `#f4f4f5` | 본문 |
+| `muted` | `#565a5e` | `#a9abb2` | 설명, 시각, 묶음 이름, 입력칸의 안내 글 |
+| `primary` | `#111213` | `#f4f4f5` | 화면의 주 버튼, 켜진 스위치 |
+| `primary-ink` | `#fff` | `#111` | 주 버튼의 글 |
+| `focus` | `#1f66b8` | `#6aa5e8` | 초점 테두리, 고른 줄의 선, 열려 있는 화면의 밑줄 |
+| `link` | `#1b5ca8` | `#7fb3ee` | 글 안의 링크 |
+| `wait` | `#f1b63a` | `#e3ab35` | 나를 기다리는 것, 연결된 로고 |
+| `wait-ink` | `#1d1400` | `#1a1200` | 노란 바탕의 글 |
+| `wait-sub` | `#4a3500` | `#3d2c00` | 노란 바탕의 덜 중요한 글 |
+| `run` | `#1f66b8` | `#5a97df` | 진행 중 |
+| `run-ink` | `#fff` | `#04111f` | 진행 중 바탕의 글 |
+| `done` | `#a7adb2` | `#595a62` | 끝난 단계 |
+| `done-ink` | `#14171a` | `#eeeef0` | 끝난 단계의 글 |
+| `todo` | `#dfe0e1` | `#2f2f34` | 아직 시작하지 않은 단계, 꺼진 스위치 |
+| `todo-ink` | `#565a5e` | `#a9abb2` | 시작하지 않은 단계의 글 |
+| `fail` | `#c62828` | `#e5484d` | 실패한 단계의 바탕 |
+| `fail-ink` | `#fff` | `#1a0000` | 실패한 단계의 글 |
+| `bad-text` | `#b3211f` | `#ff8f8f` | 오류, 거절, 연결 끊김, 한도를 넘은 값 |
+| `note` | `#7a4b00` | `#e9bd63` | 경고와 권장(한도가 가까움, /compact 권장) |
+| `me` | `#e2e6ea` | `#2a333d` | 내가 쓴 메시지의 바탕 |
+| `code` | `#e4e5e6` | `#2f2f35` | 코드의 바탕 |
+| `scrim` | `rgb(15 18 19 / .45)` | `rgb(0 0 0 / .62)` | 읽기 창 뒤를 덮는 색 |
+
+상태마다 쓰는 색은 하나다.
+
+| 상태 | 색 |
+|---|---|
+| 나를 기다림(권한 요청, 질문, 승인) | `wait` |
+| 허브에 연결됨 | 로고만 `wait` |
+| 진행 중 | `run` |
+| 실패, 거절, 연결 끊김 | `fail`, `bad-text` |
+| 경고와 권장 | `note` |
+| 읽지 않은 답 | 색 없이 숫자 |
+
+## 글꼴과 크기
+
+영문과 숫자는 Public Sans, 한글은 Pretendard, 숫자·시각·코드는 JetBrains Mono로 쓴다. 글꼴 파일은 패키지에 들어 있고 외부에서 받지 않는다. Pretendard는 보통과 굵게 두 파일뿐이라 한글은 굵기 600부터 굵게 나온다.
+
+| 쓰는 곳 | 변수 | 크기 | 굵기 | 줄 높이 |
+|---|---|---|---|---|
+| 새로 만들기·작업 루틴·설정의 제목 | | 20px | 680 | 1.5 |
+| 대화의 제목 | `fs-title` | 16px | 650 | 1.35 |
+| 본문, 버튼, 줄의 이름 | `fs` | 13px | 400, 버튼 500, 이름 550 | 1.5 |
+| AI의 답 | `fs-read`, `lh-read` | 14px | 400 | 1.66 |
+| 묶음 이름, 줄의 둘째 줄 | `fs-s` | 12px | 400 | 1.5 |
+| 숫자와 시각 | `mono` | 12px | 400 | 1.5 |
+
+## 배치와 간격
+
+| 폭 | 배치 |
+|---|---|
+| 1180px 초과 | 목록 272px, 가운데, 오른쪽 칸 304px |
+| 721~1180px | 목록 264px과 가운데. 오른쪽 칸은 버튼을 누르면 320px 폭으로 위에 열리고 ×로 닫는다. 사용량은 목록 아래로 옮긴다 |
+| 720px 이하 | 목록과 가운데가 번갈아 나온다. 오른쪽 칸은 화면 전체를 덮는다. 누르는 것은 높이 44px 이상이다 |
+
+| 간격 | 변수 | 값 |
+|---|---|---|
+| 가운데와 답하는 자리의 좌우 여백 | `gut` | 20px, 720px 이하에서 16px |
+| 목록 줄의 안쪽 여백 | `row-pad` | 7px 16px |
+| 가운데 내용의 최대 폭 | | 대화 940px, 설정 760px |
+| 모서리 | `r-card`, `r-ctl`, `r-seg` | 상자 0px, 버튼과 입력칸 3px, 단계 띠 0px |
+
+구역은 1px 선과 여백으로 나눈다. 그림자는 화면 위에 뜬 것(읽기 창, 고르는 목록)에만 쓴다.
+
+## 부품
+
+| 부품 | 모양 |
+|---|---|
+| 로고 | 전등 모양. 연결되면 `wait`로 채우고, 끊기면 테두리만 남긴 채 이름 아래에 "연결 끊김"을 적는다. 깜빡이지 않는다 |
+| 목록 줄 | 위에 1px `rule` 선. 이름 550, 오른쪽에 상태나 시각, 둘째 줄은 `muted` 12px. 마우스를 올리면 `raised`, 고르면 `active` 바탕과 오른쪽 끝 2px `focus` 선 |
+| 기다리는 줄 | 이유 글에만 `wait` 바탕, 좌우 6px. 줄의 바탕은 그대로 |
+| 버튼 | 높이 30px, 1px `control` 테두리, 바탕 없음. 마우스를 올리면 `raised` |
+| 주 버튼 | `primary` 바탕에 `primary-ink` 글, 굵기 600. 한 화면이나 한 자리에 하나 |
+| 거절·삭제 버튼 | 보통 버튼에 글만 `bad-text` |
+| 글자 버튼 | 550, 옅은 밑줄. 마우스를 올리면 밑줄이 진해진다 |
+| 아이콘 버튼 | 32px, 테두리 없음, 선 아이콘 16px. 이름을 `title`과 `aria-label`로 붙인다 |
+| 탭 | 아래 1px `border` 선 위에 글자만. 고른 탭은 굵기 600과 2px `text` 밑줄 |
+| 스위치 | 40×22px. 꺼지면 `todo` 바탕에 `muted` 손잡이, 켜지면 `primary` 바탕에 `primary-ink` 손잡이 |
+| 입력칸 | 1px `control` 테두리, `surface` 바탕, 안쪽 여백 9px 12px |
+| 답하는 자리 | 가운데 아래에 고정하고 위에 1px `border` 선을 긋는다. 상자로 띄우지 않는다. 기다리는 것이 있으면 맨 위에 `wait` 띠를 깔고 왼쪽에 무엇을 묻는지, 오른쪽에 기다린 시간을 적는다. 버튼과 입력칸은 그 아래 놓는다 |
+| 초점 | 2px `focus` 테두리, 2px 띄움 |
+
+## 하지 않는 것
+
+| 하지 않는 것 | 대신 |
+|---|---|
+| 왼쪽에 색 띠를 두른 카드 | 1px 선으로 나눈 줄 |
+| 같은 모양의 상자를 격자로 늘어놓기 | 이어진 목록이나 표 |
+| 아이콘으로 단계나 상태 나타내기 | 단계 이름과 채운 색 |
+| 장식이나 강조로 노란색 쓰기 | 기다리는 것과 연결된 로고에만 쓰고, 경고는 `note` |
+| 읽지 않은 답을 색으로 알리기 | 숫자 |
+| 그라데이션, 놓여 있는 것의 그림자 | 단색 바탕과 1px 선 |
+| 연결 상태를 깜빡임으로 알리기 | 로고를 채우거나 비우고 글로도 적기 |
+| 외부 주소의 글꼴, 그림, 스크립트 | 패키지에 든 파일 |

@@ -1,0 +1,31 @@
+@font-face { font-family: "Public Sans"; src: url("/assets/fonts/PublicSans.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("/assets/fonts/JetBrainsMono.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
+/* Two files cover every weight of Hangul: 450 to 599 stays regular, 600 and up is bold. */
+@font-face { font-family: "Pretendard"; src: url("/assets/fonts/Pretendard-Regular.woff2") format("woff2"); font-weight: 100 599; font-display: swap; }
+@font-face { font-family: "Pretendard"; src: url("/assets/fonts/Pretendard-Bold.woff2") format("woff2"); font-weight: 600 900; font-display: swap; }
+
+:root {
+  color-scheme: light;
+  --font: "Public Sans", "Pretendard", "Malgun Gothic", sans-serif;
+  --mono: "JetBrains Mono", "Pretendard", Consolas, monospace;
+  --ground: #eceded; --surface: #f8f8f8; --raised: #e2e3e3; --active: #dcdede;
+  --border: #c9cbcc; --rule: #d9dadb; --control: #a9adaf;
+  --text: #111213; --muted: #565a5e; --primary: #111213; --primary-ink: #fff; --focus: #1f66b8; --link: #1b5ca8;
+  --wait: #f1b63a; --wait-ink: #1d1400; --wait-sub: #4a3500;
+  --run: #1f66b8; --run-ink: #fff; --done: #a7adb2; --done-ink: #14171a; --todo: #dfe0e1; --todo-ink: #565a5e;
+  --fail: #c62828; --fail-ink: #fff; --bad-text: #b3211f; --note: #7a4b00;
+  --me: #e2e6ea; --code: #e4e5e6; --scrim: rgb(15 18 19 / .45);
+  --r-card: 0px; --r-ctl: 3px; --r-seg: 0px;
+  --fs: 13px; --fs-s: 12px; --fs-title: 16px; --fs-read: 14px; --lh-read: 1.66; --row-pad: 7px 16px; --gut: 20px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #232327; --surface: #1c1c1f; --raised: #2b2b30; --active: #33333a;
+  --border: #3f3f46; --rule: #323237; --control: #62626b;
+  --text: #f4f4f5; --muted: #a9abb2; --primary: #f4f4f5; --primary-ink: #111; --focus: #6aa5e8; --link: #7fb3ee;
+  --wait: #e3ab35; --wait-ink: #1a1200; --wait-sub: #3d2c00;
+  --run: #5a97df; --run-ink: #04111f; --done: #595a62; --done-ink: #eeeef0; --todo: #2f2f34; --todo-ink: #a9abb2;
+  --fail: #e5484d; --fail-ink: #1a0000; --bad-text: #ff8f8f; --note: #e9bd63;
+  --me: #2a333d; --code: #2f2f35; --scrim: rgb(0 0 0 / .62);
+}

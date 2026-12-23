@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
 
 test('the phone layout keeps the workflow panel visible and truncates long rows', () => {
   const phone = html.indexOf('@media (max-width: 768px)');

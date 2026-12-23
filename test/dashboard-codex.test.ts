@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 // The dashboard is a single inline-script HTML file; evaluate the Codex helper block in a sandbox.
 function loadCodexHelpers() {
-  const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+  const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
   const start = html.indexOf('  // --- Codex helpers ---');
   const end = html.indexOf('  // --- Add session popup ---');
   assert.ok(start > 0 && end > start, 'Codex helper anchors not found');

@@ -13,7 +13,7 @@ import { nameKey } from '../src/flow/text.js';
 import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, StepState } from '../src/flow/types.js';
 
 const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
-const INDEX_HTML = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+const INDEX_HTML = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
 
 // The screens are inline-script HTML files; evaluate the marked helper block in a sandbox.
 // Top-level consts stay out of the sandbox global; list them in `expose` to read them.

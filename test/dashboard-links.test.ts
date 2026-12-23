@@ -9,7 +9,7 @@ import { linkify } from '../src/dashboard/js/text.js';
 // @ts-expect-error plain browser module without types
 import { renderMarkdown } from '../src/dashboard/js/markdown.js';
 
-const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
 
 const A = (href: string, label: string) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
 

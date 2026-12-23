@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 // The dashboard is a single inline-script HTML file; evaluate the permission relay block in a sandbox.
 function loadPermissionHelpers() {
-  const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+  const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
   const start = html.indexOf('  // --- Permission relay ---');
   const end = html.indexOf('  // Flash title for attention');
   assert.ok(start > 0 && end > start, 'permission block anchors not found');
@@ -117,7 +117,7 @@ test('a single waiting request gets no count line', () => {
 
 // Layout cannot be exercised without a browser; this pins the rule that keeps the message box on screen.
 test('the permission bar caps its height and scrolls instead of pushing the message box away', () => {
-  const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+  const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
   const rule = html.match(/\n  \.permission-bar \{([^}]*)\}/);
   assert.ok(rule, '.permission-bar rule not found');
   assert.match(rule[1], /max-height:/);

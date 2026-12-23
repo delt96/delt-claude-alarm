@@ -1,0 +1,52 @@
+import { $, refreshTimes, setText } from './dom.js';
+import { applyLanguage, setLanguageSetting, t } from './i18n.js';
+import { checkAuth, initLogin, showLogin } from './login.js';
+import { refresh, refreshAll, register } from './render.js';
+import { connect, on, send } from './socket.js';
+import { loadStored, state } from './state.js';
+import { initTheme } from './theme.js';
+import { initViews, offerRoutines } from './views.js';
+
+const QUIET_MS = 1000;
+const TIMES_MS = 30_000;
+
+function initConnection() {
+  // A page that is still connecting for the first time is not disconnected.
+  let quiet = true;
+  setTimeout(() => { quiet = false; refresh('connection'); }, QUIET_MS);
+  register('connection', () => {
+    if (state.connected) quiet = false;
+    const lost = !state.connected && !quiet;
+    const told = state.connected ? t('app.connected') : lost ? t('app.disconnected') : '';
+    $('#logo').dataset.on = String(state.connected);
+    $('#logo').title = told;
+    setText($('#logoStatus'), told);
+    $('#lost').hidden = !lost;
+    $('#lostLine').hidden = !lost;
+  });
+}
+
+function takeLanguage({ setting }) {
+  setLanguageSetting(setting);
+  applyLanguage(document);
+  refreshAll();
+  send({ type: 'dashboard_language', language: state.language });
+}
+
+export function start() {
+  loadStored();
+  initTheme();
+  initViews();
+  initLogin(connect);
+  initConnection();
+  register('times', () => refreshTimes(document, Date.now()));
+  setInterval(() => refresh('times'), TIMES_MS);
+
+  on('language', takeLanguage);
+  on('hub_info', ({ features }) => offerRoutines(Array.isArray(features) && features.includes('flow')));
+
+  setLanguageSetting('auto');
+  applyLanguage(document);
+  refreshAll();
+  void checkAuth().then((ok) => (ok ? connect() : showLogin()));
+}

@@ -6,7 +6,7 @@ import vm from 'node:vm';
 // The dashboard is a single inline-script HTML file; evaluate the helper block
 // between sessionDisplayName() and the Theme section in a sandbox.
 function loadHelpers(sessions: Record<string, object>, names: Record<string, string> = {}, selected = 'a') {
-  const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+  const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
   const start = html.indexOf('  function sessionDisplayName(s)');
   const end = html.indexOf('  // --- Theme ---');
   assert.ok(start > 0 && end > start, 'helper block anchors not found');

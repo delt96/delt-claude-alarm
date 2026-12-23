@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
 
 function load(sessions: Record<string, any>) {
   const start = html.indexOf('  function formatTokens(n) {');

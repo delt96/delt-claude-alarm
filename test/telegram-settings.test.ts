@@ -12,7 +12,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 't';
 const FULL = '8662133800:AAH-real-token-value';
 const MASKED = `${FULL.slice(0, 8)}...`;
-const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
+const html = fs.readFileSync(new URL('../src/dashboard/old.html', import.meta.url), 'utf8');
 
 async function withHub(fn: () => Promise<void>): Promise<void> {
   const hub = new HubServer({ hub: { host: '127.0.0.1', port: PORT, token: TOKEN } } as any);
