@@ -216,6 +216,17 @@ test('an unreadable judge answer fails the round', async (t) => {
   assert.equal(run.steps.loop.loop!.rounds[0].outcome, undefined);
 });
 
+test('a judge without an answer after a refused tool names the tool', async (t) => {
+  const def = textLoopDef('loop-refused-judge', { command: undefined });
+  const fx = setup(t, { defs: [def] });
+  fx.agent.script = (_req, role) => (role === 'judge' ? { text: null, structured: null, denied: [{ tool: 'run_command', detail: 'x' }] } : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure');
+  assert.equal(pause.error, '거부된 도구를 쓰려 함: run_command (판정 응답이 {achieved, remaining} 형식이 아님)');
+});
+
 test('the goal comes from the 성공 목표 section of the earlier artifact', async (t) => {
   const def = linearDef('loop-section', [{ id: 'design', kind: 'write', roles: [{ ...CODEX_M }] }, loopNode({ command: undefined }), { id: 'report', kind: 'report' }]);
   const fx = setup(t, { defs: [def] });

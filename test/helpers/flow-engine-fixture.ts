@@ -119,6 +119,7 @@ export class FakeWorktree {
   head = 'base0';
   commits: Array<{ hash: string; subject: string }> = [];
   dirty = false;
+  uncommitted = '';
   snapshot: () => string = () => 'snap';
   createGate: Promise<void> | null = null;
   createError: Error | null = null;
@@ -194,7 +195,7 @@ export class FakeWorktree {
         this.created.push(runId);
         return { worktree, branch: `flow/${runId}`, baseCommit: 'base0' };
       },
-      snapshotRepo: async () => this.snapshot(),
+      snapshotRepo: async (at) => (path.basename(at).startsWith('wt-') ? `${this.headAt(at)}:${this.dirty}:${this.uncommitted}` : this.snapshot()),
       headOf: async (wt) => {
         this.refuse('headOf');
         if (this.headGate && !this.taskHeads.has(wt)) {
@@ -225,10 +226,10 @@ export class FakeWorktree {
       },
       diffRange: (...args) => this.diffRange(...args),
       diffSummary: async () => ({ stat: "git stat", files: "file-one.txt\nfile-two.txt" }),
-      diffSince: async (wt, base) => {
+      diffSince: async (wt, base, maxChars) => {
         this.refuse('diffSince');
         const head = this.headAt(wt);
-        return `${base === head ? '' : `DIFF ${base}..${head}`}${this.dirty ? '\nUNCOMMITTED' : ''}`;
+        return `${base === head ? '' : `DIFF ${base}..${head}`}${this.dirty ? '\nUNCOMMITTED' : ''}${this.uncommitted}`.slice(0, maxChars);
       },
       commitsSince: async (wt, base) => {
         this.refuse('commitsSince');

@@ -1,6 +1,5 @@
-import { createHash } from 'node:crypto';
 import { isRecord } from '../shared/usage-limits.js';
-import { jsonFromText, type AgentResult } from './agents.js';
+import { jsonFromText, refusedError, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
 import { loopStep, roundSummaryLine } from './loop.js';
@@ -153,6 +152,7 @@ const REVIEW_FORMAT = [
   '# 답 형식',
   'JSON 객체 하나로만 답한다: {"verdict":"pass"|"reject","findings":[{"severity":"critical"|"important"|"minor","title":"...","detail":"...","file":"경로 또는 null"}]}',
   '고쳐야 할 것이 있으면 verdict를 reject로 하고 findings에 적는다.',
+  '도구나 명령이 막혀 확인하지 못했다는 사실만으로 reject하지 않는다. 읽을 수 있는 내용으로 판단하고, 확인하지 못한 것은 minor 지적으로 적는다.',
 ].join('\n');
 export const REVIEW_DIFF_LIMIT = 32_768;
 
@@ -342,7 +342,7 @@ function save(ctx: StepContext, attemptId: string | null, artifact: Parameters<S
 
 function answerText(ctx: StepContext, c: Extract<CallResult, { type: 'ok' }>): string | StepOutcome {
   const text = c.result.text;
-  return text && !isBlank(text) ? text : failAttempt(ctx, c.attemptId, 'AI 답이 비어 있음');
+  return text && !isBlank(text) ? text : failAttempt(ctx, c.attemptId, refusedError(c.result.denied, 'AI 답이 비어 있음'));
 }
 
 export function aiStarts(run: FlowRun, node: StepNode): boolean {
@@ -355,7 +355,13 @@ const CHAT_OPENING = '# 첫 말\n앞 산출물, 검토 결과, 반려 의견을 
 // What the step itself wrote before being sent back; only a conversation that did not write it needs it.
 function previousDocument(ctx: StepContext, run: FlowRun): string {
   const own = run.artifacts.filter((a) => a.kind !== 'prior' && a.nodeId === ctx.node.id).at(-1);
-  return own ? `# 이 단계에서 지난번에 쓴 문서\n${ctx.readArtifact(own)}` : '';
+  if (!own) return '';
+  try {
+    return `# 이 단계에서 지난번에 쓴 문서\n${ctx.readArtifact(own)}`;
+  } catch {
+    // Someone may have moved the old document; every retry would fail on it.
+    return '';
+  }
 }
 
 async function chatStep(ctx: StepContext): Promise<StepOutcome> {
@@ -403,7 +409,8 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
 
   const brief = ({ resumed }: BriefPick) => join([
     BRIEF_HEAD.summary,
-    resumed ? '' : inputText(ctx, run, false),
+    // Nothing said in this visit means the conversation has not been given what came back with it.
+    resumed && visit.length > 0 ? '' : inputText(ctx, run, false),
     !resumed && mine.length > 0 ? transcript(mine) : '',
     resumed ? '' : previousDocument(ctx, run),
   ]);
@@ -442,7 +449,10 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
   let tasks: PlanTask[] | undefined;
   if (plan) {
     const parsed = parsePlanTasks(text);
-    if (!parsed.ok) return failAttempt(ctx, c.attemptId, `계획 형식 오류: ${parsed.errors.map((e) => `${e.line}행: ${e.message}`).join('; ')}`);
+    if (!parsed.ok) {
+      const error = `계획 형식 오류: ${parsed.errors.map((e) => `${e.line}행: ${e.message}`).join('; ')}`;
+      return failAttempt(ctx, c.attemptId, refusedError(c.result.denied, error));
+    }
     tasks = parsed.tasks;
   }
   return save(ctx, c.attemptId, { kind: plan ? 'plan' : 'doc', text, ...(tasks && { tasks }) }) ?? DONE;
@@ -601,7 +611,11 @@ async function reviewRound(
   const same = saved !== undefined && saved.head === head && saved.scope === scope && JSON.stringify(saved.reviewers) === JSON.stringify(reviewers);
   if (!same) {
     const round: ReviewRound = { head, scope, reviewers, results: reviewers.map(() => null) };
-    if (!ctx.progress((s) => { (s.reviewRounds ??= {})[key] = round; })) return { outcome: STALE };
+    if (!ctx.progress((s, r) => {
+      (s.reviewRounds ??= {})[key] = round;
+      // The step's document tells of the round this one replaces; if this one fails and the step is skipped, it must not be shown.
+      if (key === '') for (const a of r.artifacts) if (a.kind !== 'prior' && a.nodeId === nodeId) a.active = false;
+    })) return { outcome: STALE };
   }
   const missing = ctx.run().steps[nodeId].reviewRounds![key].results.flatMap((r, i) => (r === null ? [i] : []));
   const unended = new Set<number>();
@@ -615,7 +629,7 @@ async function reviewRound(
     if (c.type === 'ok' && !c.result.terminationConfirmed) unended.add(i);
     if (bad || c.type !== 'ok') return bad ?? STALE;
     const verdict = readVerdict(c.result);
-    if (!verdict) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
+    if (!verdict) return failAttempt(ctx, c.attemptId, refusedError(c.result.denied, REVIEW_SHAPE_ERROR));
     const result: ReviewResult = { ...verdict, by: roleLabel(c.used) };
     return ctx.progress((s) => {
       const round = s.reviewRounds?.[key];
@@ -737,7 +751,7 @@ function helperAnswer(c: Exclude<CallResult, { type: 'stale' }>): string {
   let reason: string;
   if (c.type === 'pause') reason = c.pause.kind === 'limit_wait' ? c.pause.reason : c.pause.kind === 'failure' ? c.pause.error : c.pause.kind;
   else if (c.result.status === 'completed' && c.result.text && !isBlank(c.result.text)) return c.result.text;
-  else reason = c.result.error ?? (c.result.status === 'completed' ? 'AI 답이 비어 있음' : CALL_FAILURE[c.result.status]);
+  else reason = c.result.error ?? (c.result.status === 'completed' ? refusedError(c.result.denied, 'AI 답이 비어 있음') : CALL_FAILURE[c.result.status]);
   return `(도움 호출 실패: ${reason})`;
 }
 
@@ -948,15 +962,15 @@ async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome
   let diff: string;
   let commits: Array<{ hash: string; subject: string }>;
   try {
-    head = await ctx.wt.headOf(ctx.worktree);
+    // Covers uncommitted and untracked changes whole, which HEAD does not show and the brief may cut.
+    head = await ctx.wt.snapshotRepo(ctx.worktree);
     diff = await reviewDiff(ctx, await ctx.wt.diffSince(ctx.worktree, ctx.baseCommit, REVIEW_DIFF_LIMIT + 1), ctx.baseCommit);
     commits = await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit);
   } catch (err) {
     return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);
   }
   return {
-    // The diff also holds uncommitted changes, which HEAD does not show.
-    head: `${head}:${createHash('sha256').update(diff).digest('hex').slice(0, 16)}`,
+    head,
     brief: join([
       BRIEF_HEAD.review,
       `# 최종 리뷰\n기준 커밋 ${short(ctx.baseCommit)}부터 이 실행의 전체 변경을 본다.`,

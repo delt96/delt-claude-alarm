@@ -50,7 +50,7 @@ export function roleLists(def: FlowDefinition): Array<{ nodeId?: string; path: s
     };
     const writes = node.kind === 'implement';
     if (node.roles !== undefined || node.ai !== undefined) add('roles', nodeRoles(node), writes);
-    node.review?.more?.forEach((roles, i) => add(`review.more[${i}]`, roles));
+    if (node.kind === 'review') node.review?.more?.forEach((roles, i) => add(`review.more[${i}]`, roles));
 
     const { implement } = node;
     if (!implement) continue;

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import { isRecord } from '../shared/usage-limits.js';
-import { AGENT_CAPS, jsonFromText, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
+import { AGENT_CAPS, jsonFromText, refusedError, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
 import type { FlowCatalog } from './catalog.js';
 import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
@@ -1756,7 +1756,9 @@ export class FlowEngine extends EventEmitter {
       if (bad?.type === 'fail') return { ok: false, reason: bad.error, called: true };
       const text = result.text ?? '';
       const value = result.structured ?? jsonFromText(text);
-      if (!validConductorAnswer(req.kind, value, text, req.schema)) return { ok: false, reason: '지휘자 응답 형식 오류', called: true };
+      if (!validConductorAnswer(req.kind, value, text, req.schema)) {
+        return { ok: false, reason: refusedError(result.denied, '지휘자 응답 형식 오류'), called: true };
+      }
       return { ok: true, value, text, by: roleLabel(used) };
     });
     const clear = () => {
@@ -1790,7 +1792,7 @@ export class FlowEngine extends EventEmitter {
     }
     const { result } = c;
     if (result.status === 'completed' && result.text && !isBlank(result.text)) return { ok: true, answer: result.text };
-    const why = result.status === 'completed' ? 'AI 답이 비어 있음' : CALL_FAILURE[result.status];
+    const why = result.status === 'completed' ? refusedError(result.denied, 'AI 답이 비어 있음') : CALL_FAILURE[result.status];
     const error = how.cutText() ?? (result.status === 'timedOut' ? ASK_CUT.timeout : `도움 호출 실패: ${result.error ?? why}`);
     return { ok: false, error, called: true };
   }

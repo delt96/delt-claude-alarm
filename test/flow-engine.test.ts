@@ -3121,6 +3121,23 @@ test('all models limited refuses the ask and gives the count back', async (t) =>
   await fx.until(id, (r) => r.status === 'done');
 });
 
+test('a helper or conductor without an answer after a refused tool names the tool', async (t) => {
+  const denied = [{ tool: 'run_command', detail: 'x' }];
+  const { fx, id, release, ask } = await heldImplementation(t, askDef('ask-refused', {}, { roles: [{ ...CLAUDE_M }] }), {},
+    (_req, role) => (role === 'helper' || role === 'conductor' ? { text: '', structured: null, denied } : undefined));
+  assert.deepEqual(await ask('design'), { ok: false, error: '도움 호출 실패: 거부된 도구를 쓰려 함: run_command (AI 답이 비어 있음)' });
+  assert.match((await ask('conductor') as { error: string }).error, /거부된 도구를 쓰려 함: run_command \(지휘자 응답 형식 오류\)/);
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
+
+  const def = helpedDef('helper-refused', [SCREEN_HELP]);
+  const noted = setup(t, { defs: [def] });
+  noted.agent.script = (_req, role) => (role === 'plan' ? { text: MARKED_PLAN } : role === 'helper' ? { text: '', denied } : undefined);
+  const run = await noted.start({ defId: def.id });
+  const done = await noted.until(run.id, (r) => r.status === 'done');
+  assert.match(done.steps.implement.helperNotes!.T1[0], /\(도움 호출 실패: 거부된 도구를 쓰려 함: run_command \(AI 답이 비어 있음\)\)$/);
+});
+
 test('a helper failure keeps the count and a permission refusal gives it back', async (t) => {
   const { fx, id, release, ask } = await heldImplementation(t, askDef('ask-failures'), {}, (_req, role) => (role === 'helper' ? FAIL('도움 모델 오류') : undefined));
   assert.deepEqual(await ask('design'), { ok: false, error: '도움 호출 실패: 도움 모델 오류' });

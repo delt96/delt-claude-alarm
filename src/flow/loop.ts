@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRecord } from '../shared/usage-limits.js';
-import { jsonFromText } from './agents.js';
+import { jsonFromText, refusedError } from './agents.js';
 import { stepName } from './definition.js';
 import type { AllowedCommand } from './policy.js';
 import { nodeRoles } from './roles.js';
@@ -218,7 +218,7 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
     const judged = parseJudge(c.result.structured ?? (c.result.text ? jsonFromText(c.result.text) : null));
-    if (!judged) return failAttempt(ctx, c.attemptId, JUDGE_SHAPE_ERROR);
+    if (!judged) return failAttempt(ctx, c.attemptId, refusedError(c.result.denied, JUDGE_SHAPE_ERROR));
     if (!ctx.progress((s) => { roundIn(s, no).judge = judged; }, c.attemptId)) return STALE;
   }
 
