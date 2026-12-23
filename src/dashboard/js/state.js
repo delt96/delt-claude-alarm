@@ -56,6 +56,8 @@ function fresh() {
     webhook: { rows: null, lastRow: 0, read: 0, ready: false, failed: false, saving: false, edits: 0, status: null },
     telegram: { step: 1, read: 0, ready: false, failed: null, loadError: null, saving: false, status: null, detect: null, chats: [] },
     lockedFocus: null,  // the control that had the focus when it was locked
+    enterDown: false,
+    afterEnter: null,  // what is done once Enter is let go
     language: 'en',
     languageSetting: 'auto',
     connected: false,

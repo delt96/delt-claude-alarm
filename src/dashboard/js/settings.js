@@ -1,6 +1,6 @@
 import { $, keyed, setText } from './dom.js';
 import { t } from './i18n.js';
-import { lock } from './presses.js';
+import { lock, onceEnterIsUp } from './presses.js';
 import { refresh, register } from './render.js';
 import { request, wordsOf } from './request.js';
 import { initNotifySettings, loadNotifySettings, retryNotifySettings } from './settings-notify.js';
@@ -19,13 +19,14 @@ const setEnabled = (enabled) => ({ enabled });
 const SWITCHES = {
   codex: { path: 'codex', body: setEnabled },
   agy: { path: 'agy', body: setEnabled },
-  flow: { path: 'flow', body: setEnabled, allow: (on) => on || routinesMayClose() },
+  flow: { path: 'flow', body: setEnabled, asks: (on) => !on, allow: routinesMayClose },
   gpt: { path: 'flow/ai', body: (enabled) => ({ ai: 'codex', enabled }) },
   gemini: { path: 'flow/ai', body: (enabled) => ({ ai: 'gemini', enabled }) },
   fullAccess: {
     path: 'flow/full-access',
     body: (enabled) => (enabled ? { enabled, confirmed: true } : { enabled }),
-    allow: (on) => !on || window.confirm(`${t('routine.fullAccessAsk')}\n\n${t('routine.fullAccessNote')}`),
+    asks: (on) => on,
+    allow: () => window.confirm(`${t('routine.fullAccessAsk')}\n\n${t('routine.fullAccessNote')}`),
   },
 };
 const NOTED = ['codex', 'agy', 'flow', 'ais', 'repos', 'fullAccess'];
@@ -127,12 +128,19 @@ async function changeFeature(row, pressed, path, body, takeRefusal = () => false
   return !answer.error;
 }
 
+function canStillTurn(row, on) {
+  const now = viewNow()[row];
+  return now !== undefined && !now.disabled && now.on !== on && $(`#feature-${row}`).closest('[hidden]') === null;
+}
+
 function pressSwitch(row) {
-  const { path, body, allow } = SWITCHES[row];
+  const { path, body, asks, allow } = SWITCHES[row];
   const pressed = !viewNow()[row].on;
+  const change = () => void changeFeature(row, pressed, path, body(pressed));
   state.settings.errors.delete(row);
   refresh('settings');
-  if (!allow || allow(pressed)) void changeFeature(row, pressed, path, body(pressed));
+  if (!asks?.(pressed)) return change();
+  onceEnterIsUp(() => { if (canStillTurn(row, pressed) && allow()) change(); });
 }
 
 function typePause(ai) {
@@ -334,6 +342,8 @@ function drawFeatures() {
 }
 
 function showTab(name) {
+  // What was pressed before has been left, also when this is the same tab again.
+  state.afterEnter = null;
   state.settingsPane = settingsTab(name, state.canConfigure);
   refresh('settings');
   if (featuresShown()) loadFeatures();

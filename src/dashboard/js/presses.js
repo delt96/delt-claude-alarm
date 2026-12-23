@@ -56,7 +56,31 @@ export function lock(control, locked) {
   control.focus();
 }
 
+// For what opens a window of the browser: that takes the next repeat of an Enter that is held down for its OK, and none of
+// them can be prevented there.
+export function onceEnterIsUp(act) {
+  state.afterEnter = null;
+  if (state.enterDown) state.afterEnter = act;
+  else act();
+}
+
+function initEnter() {
+  // Only the key pressed last repeats. The end of an Enter can be missed, so a press of the mouse or a finger starts anew:
+  // an Enter that is really held down tells of itself again before the click.
+  document.addEventListener('keydown', ({ key }) => { state.enterDown = key === 'Enter'; }, true);
+  document.addEventListener('pointerdown', () => { state.enterDown = false; }, true);
+  document.addEventListener('keyup', ({ key }) => {
+    if (key !== 'Enter') return;
+    const act = state.afterEnter;
+    Object.assign(state, { enterDown: false, afterEnter: null });
+    act?.();
+  }, true);
+  // Enter is let go in another window or in the page of an iframe.
+  addEventListener('blur', () => Object.assign(state, { enterDown: false, afterEnter: null }));
+}
+
 export function initPresses() {
+  initEnter();
   document.addEventListener('focusin', () => { state.lockedFocus = null; });
   // While Enter is held down a browser presses the focused button again and again, and also the one that gets the focus in
   // the meantime. Space presses only when it is let go.

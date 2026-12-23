@@ -1220,6 +1220,25 @@ test('turning Routine off asks about an unsaved edit first', async () => {
   assert.deepEqual(posts()[1].body, { enabled: true });
 });
 
+test('the question about an unsaved edit waits until Enter is let go', async () => {
+  const { page, $, server, posts, openRoutine, shown } = await load({ features: ['flow', 'feature_settings'] });
+  await page.click('#routinesButton');
+  let asked = 0;
+  page.setFlowPage({ flowCanLeave: () => { asked++; return true; } });
+  await openRoutine();
+  asked = 0;
+  $('#feature-flow').focus();
+  await page.holdEnter();
+  assert.equal(asked, 0);
+  assert.deepEqual(shown('flow'), { on: true, disabled: false, error: '' });
+  server.features.flow = { enabled: false };
+  await page.letGo('Enter');
+  assert.equal(asked, 1);
+  assert.deepEqual(posts().map((c: any) => c.body), [{ enabled: false }]);
+  await page.holdEnter();
+  assert.deepEqual(posts()[1].body, { enabled: true }, 'turning it on asks nothing');
+});
+
 test('a push while typing keeps the path in the box', async () => {
   const { page, $, server, openRoutine, push } = await load();
   await openRoutine();
@@ -1324,7 +1343,80 @@ test('Enter that is held down turns a switch once and adds a repository once', a
   page.window.confirm = (text: string) => { asked.push(text); return false; };
   $('#feature-fullAccess').focus();
   await page.holdEnter();
+  await page.letGo('Enter');
   assert.equal(asked.length, 1, 'whoever says no is not asked again');
+});
+
+// The window that asks takes Enter for its OK, also one that is only still held down.
+test('the question about full access waits until Enter is let go', async () => {
+  const { page, $, posts, openRoutine, press, shown } = await load();
+  await openRoutine();
+  let asked = 0;
+  page.window.confirm = () => { asked++; return true; };
+  $('#feature-fullAccess').focus();
+  await page.holdEnter();
+  assert.equal(asked, 0);
+  assert.deepEqual(shown('fullAccess'), { on: false, disabled: false, error: '' }, 'nothing is locked meanwhile');
+  await page.letGo('Shift');
+  assert.equal(asked, 0);
+  await page.letGo('Enter');
+  assert.equal(asked, 1);
+  assert.deepEqual(posts().map((c: any) => c.body), [{ enabled: true, confirmed: true }]);
+  await page.letGo('Enter');
+  assert.equal(asked, 1, 'once for each press');
+
+  await page.key(' ');
+  await page.letGo(' ');
+  await press('fullAccess');
+  assert.equal(asked, 2, 'Space presses when it is let go');
+});
+
+test('turning full access off does not wait for anything', async () => {
+  const { page, $, server, posts, openRoutine } = await load();
+  server.features.flow.fullAccess = true;
+  await openRoutine();
+  $('#feature-fullAccess').focus();
+  await page.holdEnter();
+  assert.deepEqual(posts().map((c: any) => c.body), [{ enabled: false }]);
+});
+
+test('full access is not asked about once the window, the screen or the switch is another one', async () => {
+  const changes: Record<string, (it: any) => Promise<void> | void> = {
+    'the window is left': ({ page }) => { page.window.dispatchEvent(new page.window.Event('blur')); },
+    'Settings are closed': ({ close }) => close(),
+    'Settings are closed and opened again': async ({ close, open }) => { await close(); await open(); },
+    'another tab': ({ tab }) => tab('general'),
+    'another tab and back': async ({ tab }) => { await tab('general'); await tab('routine'); },
+    'no longer offered': ({ page }) => page.receive({ type: 'hub_info', features: [] }),
+    'turned on elsewhere': async ({ server, push }) => { server.features.flow.fullAccess = true; await push(); },
+    'Routine turned off elsewhere': async ({ server, push }) => { server.features.flow = { enabled: false }; await push(); },
+    'locked': async ({ server, push }) => { server.features.configProblem = BROKEN; await push(); },
+  };
+  for (const [what, change] of Object.entries(changes)) {
+    const it = await load();
+    await it.openRoutine();
+    let asked = 0;
+    it.page.window.confirm = () => { asked++; return true; };
+    it.$('#feature-fullAccess').focus();
+    await it.page.holdEnter();
+    await change(it);
+    await it.page.letGo('Enter');
+    assert.deepEqual([asked, it.posts()], [0, []], what);
+  }
+});
+
+test('an Enter whose end was never seen does not hold up the mouse', async () => {
+  const { page, $, openRoutine, press } = await load();
+  await openRoutine();
+  let asked = 0;
+  page.window.confirm = () => { asked++; return false; };
+  $('#feature-fullAccess').focus();
+  await page.holdEnter();
+  $('#feature-fullAccess').dispatchEvent(new page.window.Event('pointerdown', { bubbles: true }));
+  await press('fullAccess');
+  assert.equal(asked, 1);
+  await page.letGo('Enter');
+  assert.equal(asked, 1, 'the mouse has pressed it anew');
 });
 
 test('a failed sign-in read keeps the last note', async () => {
