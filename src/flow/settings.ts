@@ -2,7 +2,7 @@ import path from 'node:path';
 import { ConfigFileError } from '../shared/config.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { FlowPolicy, type SwitchableAi } from './policy.js';
-import type { Ai } from './types.js';
+import type { Ai, PauseAt } from './types.js';
 
 export const DEFAULT_COMBOS: ReadonlyArray<{ ai: Ai; model: string; effort: string }> = [
   { ai: 'claude', model: 'opus', effort: 'high' },
@@ -38,6 +38,10 @@ export function setAiEnabled(flow: Record<string, unknown>, ai: SwitchableAi, on
   if (flow.disabledAis !== undefined) flow.disabledAis = disabled.filter((entry) => entry !== ai);
   if (new FlowPolicy(flow).combosFor(ai).length > 0) return;
   listOf(flow, 'combos').push(...DEFAULT_COMBOS.filter((combo) => combo.ai === ai).map((combo) => ({ ...combo })));
+}
+
+export function setPauseAt(flow: Record<string, unknown>, at: PauseAt): void {
+  flow.pauseAt = { ...at };
 }
 
 export function repoIdFor(root: string, taken: ReadonlySet<string>): string {

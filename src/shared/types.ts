@@ -2,7 +2,7 @@ import type { ControlKind } from './control-protocol.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
 import type { DecisionInput } from '../flow/engine.js';
 import type { SwitchableAi } from '../flow/policy.js';
-import type { Ai, FlowRun } from '../flow/types.js';
+import type { Ai, FlowRun, PauseAt } from '../flow/types.js';
 
 export type FlowRunSummary = Pick<FlowRun, 'id' | 'rev' | 'defName' | 'repoId' | 'status' | 'current' | 'createdAt' | 'updatedAt'>;
 
@@ -235,6 +235,7 @@ export interface FeatureState {
     enabled: true;
     ais: Record<SwitchableAi, { on: boolean; installed: boolean }>;
     fullAccess: boolean;
+    pauseAt: PauseAt;
     /** Only the ones the policy accepts */
     repos: Array<{ id: string; path: string }>;
   };

@@ -18,6 +18,7 @@ const AI = `${FEATURES}/flow/ai`;
 const FULL_ACCESS = `${FEATURES}/flow/full-access`;
 const REPOS = `${FEATURES}/flow/repos`;
 const REMOVE = `${REPOS}/delete`;
+const PAUSE_AT = `${FEATURES}/flow/pause-at`;
 const META = '/api/flows/meta';
 const RUNS = '/api/flows/runs';
 const WINDOWS = process.platform === 'win32';
@@ -306,6 +307,31 @@ test('existing settings without the key show full access as on', async (t) => {
   await accepted(fx, FULL_ACCESS, { enabled: false });
   assert.equal((await flowState(fx)).fullAccess, false);
   assert.deepEqual(fx.saved().flow, { ...config, allowFullAccessImplement: false });
+});
+
+test('the pause percentages are saved and used without a restart', async (t) => {
+  const { fx, config } = await startHub(t);
+  assert.deepEqual((await flowState(fx)).pauseAt, { claude: 80, codex: 80, gemini: 85 });
+  const at = { claude: 70, codex: 20, gemini: 100 };
+  await accepted(fx, PAUSE_AT, at);
+  assert.deepEqual(fx.saved().flow, { ...config, pauseAt: at });
+  assert.deepEqual((await flowState(fx)).pauseAt, at);
+  assert.deepEqual((await fx.get(META)).json.pauseAt, at);
+});
+
+test('a wrong percentage changes nothing', async (t) => {
+  const { fx } = await startHub(t);
+  const at = { claude: 70, codex: 20, gemini: 100 };
+  const wrong = 'Enter a whole number from 1 to 100';
+  for (const value of [0, 101, 50.5, '80', null]) {
+    for (const ai of ['claude', 'codex', 'gemini']) await refused(fx, PAUSE_AT, { ...at, [ai]: value }, 400, wrong);
+  }
+  await refused(fx, PAUSE_AT, { claude: 70, codex: 20 }, 400, wrong);
+  await refused(fx, PAUSE_AT, {}, 400, wrong);
+  await refused(fx, PAUSE_AT, { ...at, other: 1 }, 400, 'Invalid request body');
+  const bytes = fx.bytes();
+  for (const headers of [AUTH, REMOTE]) assert.equal((await fx.post(PAUSE_AT, at, headers)).status, 403);
+  assert.deepEqual(fx.bytes(), bytes);
 });
 
 test('sub-settings need Flow on', async (t) => {

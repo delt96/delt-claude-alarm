@@ -6,7 +6,7 @@ import { agyFailure, agyFiles, agyLaunch, agySetup, installAgy, uninstallAgy, ty
 import type { OwnerState } from '../codex/instance-lock.js';
 import { aiInstalled } from '../flow/agents.js';
 import type { FlowPolicy, SwitchableAi } from '../flow/policy.js';
-import { addRepo, defaultFlowConfig, removeRepo, setAiEnabled } from '../flow/settings.js';
+import { addRepo, defaultFlowConfig, removeRepo, setAiEnabled, setPauseAt } from '../flow/settings.js';
 import { readRepositoryKey, repositoryKey, repositoryRoot } from '../flow/worktree.js';
 import { ConfigFileError, readConfigFile, updateConfig } from '../shared/config.js';
 import { CONFIG_DIR } from '../shared/constants.js';
@@ -232,6 +232,9 @@ export class FeatureSettings {
       case `${FEATURES}/flow/full-access`:
         this.setFullAccess(await this.flowBody(req, ['enabled', 'confirmed']));
         return true;
+      case `${FEATURES}/flow/pause-at`:
+        this.setPauses(await this.flowBody(req, ['claude', 'codex', 'gemini']));
+        return true;
       case `${FEATURES}/flow/repos`:
         await this.addRepositories(await this.flowBody(req, ['path', 'paths']));
         return true;
@@ -292,6 +295,7 @@ export class FeatureSettings {
       enabled: true,
       ais: { codex: ai('codex'), gemini: ai('gemini') },
       fullAccess: policy.allowFullAccess(),
+      pauseAt: policy.pauseAt(),
       repos: policy.repoIds().map((id) => ({ id, path: policy.repoPath(id)! })),
     };
   }
@@ -336,6 +340,15 @@ export class FeatureSettings {
     const on = flag(enabled, 'enabled');
     if (!flag(confirmed, 'confirmed') && on) throw new SettingsError(400, 'Confirm full access first');
     this.changeFlow((flow) => { flow.allowFullAccessImplement = on; });
+  }
+
+  private setPauses({ claude, codex, gemini }: Record<string, unknown>): void {
+    const percent = (value: unknown): number => {
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100) return value;
+      throw new SettingsError(400, 'Enter a whole number from 1 to 100');
+    };
+    const at = { claude: percent(claude), codex: percent(codex), gemini: percent(gemini) };
+    this.changeFlow((flow) => setPauseAt(flow, at));
   }
 
   private async addRepositories(body: Record<string, unknown>): Promise<void> {
