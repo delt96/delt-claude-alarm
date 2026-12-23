@@ -56,6 +56,38 @@ test('the first second without a connection says nothing yet', async (tc) => {
   assert.equal(page.text('#lost'), 'Disconnected');
 });
 
+test('the second without a connection is counted again after a login', async (tc) => {
+  tc.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const wait of [500, 5000]) {
+    let allowed = false;
+    const page = await openDashboard({
+      replies: {
+        '/api/status': () => ({ status: allowed ? 200 : 401 }),
+        '/api/login': () => { allowed = true; return {}; },
+        '/ws/dashboard': () => ({ status: 503 }),
+      },
+    });
+    tc.mock.timers.tick(wait);
+    page.type('#tokenInput', 'right');
+    await page.click('#loginButton');
+    const told = () => [!page.$('#lost').hidden, !page.$('#lostLine').hidden, page.text('#logoStatus')];
+    assert.equal(page.$('#app').hidden, false);
+    assert.deepEqual(told(), [false, false, ''], `${wait} ms on the login screen`);
+    tc.mock.timers.tick(999);
+    assert.deepEqual(told(), [false, false, ''], `${wait} ms on the login screen, 999 ms later`);
+    tc.mock.timers.tick(1);
+    assert.deepEqual(told(), [true, true, 'Disconnected']);
+  }
+});
+
+test('a hub that never answers the first request is told after the first second', async (tc) => {
+  tc.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = await openDashboard({ replies: { '/api/status': () => new Promise(() => {}) as any } });
+  assert.equal(page.$('#lost').hidden, true);
+  tc.mock.timers.tick(1000);
+  assert.equal(page.$('#lost').hidden, false);
+});
+
 test('a connection lost within the first second is told at once', async () => {
   const page = await openDashboard();
   await page.drop();

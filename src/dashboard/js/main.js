@@ -10,10 +10,10 @@ import { initViews, offerRoutines } from './views.js';
 const QUIET_MS = 1000;
 const TIMES_MS = 30_000;
 
+// Returns the start of a quiet second: a page that has only just begun to connect is not disconnected.
 function initConnection() {
-  // A page that is still connecting for the first time is not disconnected.
-  let quiet = true;
-  setTimeout(() => { quiet = false; refresh('connection'); }, QUIET_MS);
+  let quiet = false;
+  let timer;
   register('connection', () => {
     if (state.connected) quiet = false;
     const lost = !state.connected && !quiet;
@@ -24,6 +24,12 @@ function initConnection() {
     $('#lost').hidden = !lost;
     $('#lostLine').hidden = !lost;
   });
+  return () => {
+    quiet = true;
+    clearTimeout(timer);
+    timer = setTimeout(() => { quiet = false; refresh('connection'); }, QUIET_MS);
+    refresh('connection');
+  };
 }
 
 function takeLanguage({ setting }) {
@@ -37,8 +43,9 @@ export function start() {
   loadStored();
   initTheme();
   initViews();
-  initLogin(connect);
-  initConnection();
+  const beginQuiet = initConnection();
+  beginQuiet();
+  initLogin(() => { beginQuiet(); connect(); });
   register('times', () => refreshTimes(document, Date.now()));
   setInterval(() => refresh('times'), TIMES_MS);
 
