@@ -1,0 +1,80 @@
+#chatView { position: relative; }
+/* Part of the space above the first message is outside the scroller, so that scrolled text does not touch the head. */
+#chatHead { padding-bottom: 8px; }
+#messagesList { padding-top: 12px; }
+#chatTitle { touch-action: manipulation; }
+#titleInput { width: calc(100% + 8px); height: 28px; margin: -3px 0 -3px -8px; padding: 0 7px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); font-size: var(--fs-title); font-weight: 650; letter-spacing: -.012em; }
+#titleInput:focus-visible { outline-offset: -1px; }
+#titleInput[aria-invalid="true"] { border-color: var(--bad-text); }
+.title-error { margin-top: 5px; color: var(--bad-text); font-size: var(--fs-s); }
+.title-error:empty { display: none; }
+.commands { display: flex; gap: 4px; }
+.btn.advised { border-color: var(--note); color: var(--note); font-weight: 600; }
+.btn.armed { border-color: var(--bad-text); color: var(--bad-text); font-weight: 600; }
+
+.talk { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* Beside the text, not at the far edge of a wide window. */
+.to-bottom { position: absolute; bottom: 12px; left: calc(min(100%, 940px) - var(--gut) - 32px); border: 1px solid var(--control); background: var(--surface); box-shadow: 0 2px 8px rgb(0 0 0 / .18); }
+
+.ent { display: grid; grid-template-columns: 46px minmax(0, 1fr); }
+.ent + .ent { margin-top: 18px; }
+.ent > time { color: var(--muted); line-height: 22px; }
+.me { justify-self: end; max-width: 82%; padding: 9px 13px; border-radius: var(--r-card); background: var(--me); white-space: pre-wrap; }
+.me img { display: block; max-width: 100%; margin-top: 4px; }
+.noimage { display: block; color: var(--muted); }
+.who { display: flex; align-items: center; gap: 10px; min-height: 22px; color: var(--muted); }
+.who b { color: var(--text); font-weight: 600; }
+.who + .md { margin-top: 6px; }
+.dots { display: flex; align-items: center; gap: 4px; height: 22px; }
+.dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: dots 1.4s ease-in-out infinite; }
+.dots i:nth-child(2) { animation-delay: .2s; }
+.dots i:nth-child(3) { animation-delay: .4s; }
+@keyframes dots { 0%, 60%, 100% { opacity: .3; } 30% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .dots i { animation: none; } }
+
+.md { font-size: var(--fs-read); line-height: var(--lh-read); }
+.md > * + * { margin-top: .72em; }
+.md :is(h1, h2, h3, h4, h5, h6) { font-size: inherit; line-height: 1.4; font-weight: 650; letter-spacing: -.01em; }
+.md h1 { font-size: 24px; line-height: 1.35; font-weight: 680; letter-spacing: -.018em; }
+.md h2 { font-size: 19px; }
+.md h3 { font-size: 16px; }
+.md > * + h2 { margin-top: 1.7em; }
+.md > * + :is(h3, h4, h5, h6) { margin-top: 1.2em; }
+.md :is(ul, ol) { padding-left: 1.4em; }
+.md li + li { margin-top: .3em; }
+.md li > :is(ul, ol, pre) { margin-top: .3em; }
+.md code { padding: 1px 5px; border-radius: 3px; background: var(--code); font: .88em var(--mono); }
+.md pre { overflow-x: auto; padding: 12px 14px; border-radius: var(--r-ctl); background: var(--code); scrollbar-width: thin; scrollbar-color: var(--control) transparent; }
+.md pre code { padding: 0; background: none; line-height: 1.6; overflow-wrap: normal; }
+.md .tbl { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--control) transparent; }
+/* "anywhere", as elsewhere, would squeeze the columns to single letters before the table scrolls. */
+.md table { border-collapse: collapse; min-width: 100%; font-size: .94em; overflow-wrap: break-word; }
+.md th { padding: 6px 14px 6px 0; border-bottom: 1px solid var(--control); text-align: left; font-weight: 600; white-space: nowrap; }
+.md td { padding: 7px 14px 7px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+.md hr { border: 0; border-top: 1px solid var(--rule); }
+.md a { color: var(--link); text-underline-offset: 3px; }
+.fref { border-bottom: 1px dotted var(--muted); font: .88em var(--mono); cursor: help; }
+
+/* One line, cut off, where it says who gets the message; a disabled box says why, in full. */
+.chatbox .field:enabled::placeholder { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attached { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.attached img { max-width: 120px; max-height: 60px; border: 1px solid var(--border); }
+.attached span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attached .icon { flex: none; }
+.boxerror { margin-top: 8px; color: var(--bad-text); }
+.mentions { position: absolute; bottom: calc(100% + 4px); left: 0; z-index: 2; min-width: 220px; max-width: 100%; max-height: 200px; overflow-y: auto; border: 1px solid var(--control); background: var(--surface); box-shadow: 0 6px 20px rgb(0 0 0 / .22); }
+.mention { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 6px 12px; cursor: pointer; }
+.mention:hover { background: var(--raised); }
+.mention[aria-selected="true"] { background: var(--active); }
+.drophint { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; border: 2px dashed var(--focus); background: color-mix(in srgb, var(--surface) 86%, transparent); font-size: var(--fs-title); font-weight: 600; pointer-events: none; }
+
+@media (max-width: 720px) {
+  #chatTitle { min-height: 44px; }
+  #titleInput { height: 44px; margin-block: -11px; }
+  .ent { grid-template-columns: minmax(0, 1fr); }
+  .ent > time { line-height: 18px; }
+  .ent > time:empty { display: none; }
+  .me { max-width: 92%; }
+  .to-bottom { left: auto; right: var(--gut); }
+  .mention { min-height: 44px; }
+}

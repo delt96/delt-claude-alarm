@@ -5,7 +5,7 @@ const VIEWS = ['chat', 'new', 'routines', 'settings'];
 
 // The same limits as in css/layout.css.
 const isFolded = () => matchMedia('(max-width: 1180px)').matches;
-const isPhone = () => matchMedia('(max-width: 720px)').matches;
+export const isPhone = () => matchMedia('(max-width: 720px)').matches;
 
 const openers = () => (state.viewOpeners ??= new Map());
 
@@ -28,6 +28,8 @@ function show(change) {
   $('#app').dataset.pane = state.pane;
   $('#app').dataset.rail = state.railOpen ? 'open' : 'closed';
   $('#railOpen').setAttribute('aria-expanded', String(state.railOpen));
+  // Where the list is on screen its logo tells of a lost connection, and two would tell it twice.
+  $('#lostRegion').setAttribute('aria-live', isPhone() ? 'polite' : 'off');
   for (const name of VIEWS) $(`#${name}View`).hidden = state.view !== name;
   for (const name of ['new', 'routines', 'settings']) {
     if (state.view === name) $(`#${name}Button`).setAttribute('aria-current', 'page');

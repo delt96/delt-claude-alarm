@@ -166,7 +166,7 @@ export async function openDashboard(options: Options = {}) {
     async receive(message: object) { socket.deliver(message); await settle(); },
     async drop() { socket.close(); await settle(); },
     async reconnect() {
-      const retry = timers.filter((timer) => timer.ms === RETRY_MS).at(-1);
+      const retry = timers.filter((timer) => timer.ms === RETRY_MS && timer.run.name === 'connect').at(-1);
       if (!retry) throw new Error(`the page is not going to connect again in ${RETRY_MS} ms`);
       timers = timers.filter((timer) => timer !== retry);
       retry.stop(retry.id);

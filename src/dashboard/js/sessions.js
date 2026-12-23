@@ -5,7 +5,7 @@ import { refresh, register } from './render.js';
 import { on } from './socket.js';
 import { saveMessages, saveSessionMeta, state } from './state.js';
 import { esc } from './text.js';
-import { showConversation } from './views.js';
+import { isPhone, showConversation } from './views.js';
 import { waitingOf } from './waiting.js';
 
 const FORGET_MS = 60_000;
@@ -17,10 +17,17 @@ const ADVISOR_MIN_TOKENS = 250_000;
 const GRIP = '<svg width="8" height="14" viewBox="0 0 8 14" fill="currentColor" aria-hidden="true"><path d="M1 2h2v2H1zM5 2h2v2H5zM1 6h2v2H1zM5 6h2v2H5zM1 10h2v2H1zM5 10h2v2H5z"/></svg>';
 const CROSS = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>';
 
-const folderName = (session) => session.displayName || session.name;
+export const folderName = (session) => session.displayName || session.name;
 
 export function displayName(session) {
   return state.sessionMeta.names[session.id] || folderName(session);
+}
+
+// A restarted hub does not know the chosen session for some seconds. Until then this is what was last known of it.
+export function chosenSession() {
+  const id = state.selectedSession;
+  if (state.sessions[id]) state.shownSession = state.sessions[id];
+  return state.shownSession?.id === id ? state.shownSession : null;
 }
 
 export function agentName(session) {
@@ -39,6 +46,8 @@ export function closeStep(armedAt, now) {
   return now - armedAt < DOUBLE_TAP_MS ? 'wait' : 'close';
 }
 
+const redraw = () => refresh('sessions', 'conversation', 'commands', 'composer');
+
 export function selectSession(id) {
   const before = state.selectedSession;
   state.pendingSelect = null;
@@ -51,8 +60,9 @@ export function selectSession(id) {
   state.scrollToEnd = true;
   state.unread[id] = 0;
   state.messages[id] ??= [];
-  refresh('sessions');
-  $('#msgInput').focus();
+  redraw();
+  // On a phone the focus brings up the keyboard, over the conversation that was just opened.
+  if (!isPhone()) $('#msgInput').focus();
 }
 
 // Includes sessions that are away for less than a minute, which keep their place.
@@ -125,7 +135,11 @@ function markRow(row) {
 
 function drawSessions() {
   if (!state.sessions[state.renaming]) state.renaming = null;
-  if (!state.sessions[state.dragging]) state.dragging = null;
+  if (state.dragging !== null && !state.sessions[state.dragging]) {
+    // The row that is dragged leaves the page, and no dragend comes from it.
+    state.dragging = null;
+    showDrop(null);
+  }
   const sessions = savedOrder().map((id) => state.sessions[id]).filter(Boolean);
   $('#sessionsEmpty').hidden = !state.sessionsKnown || sessions.length > 0;
 
@@ -143,13 +157,26 @@ function drawSessions() {
   }
 }
 
-const normName = (name) => String(name).normalize('NFC').trim().toLowerCase();
+export const normName = (name) => String(name).normalize('NFC').trim().toLowerCase();
 
 function nameProblem(name, id) {
   if (/[[\]@]/.test(name)) return 'row.badName';
   const taken = Object.values(state.sessions).some((other) => other.id !== id
     && [displayName(other), folderName(other)].some((used) => normName(used) === normName(name)));
   return taken ? 'row.takenName' : null;
+}
+
+// Returns the key of the text that says why the name can't be used, or null once it is saved.
+export function saveName(id, text) {
+  const name = text.trim();
+  const session = state.sessions[id];
+  const own = !name || (session !== undefined && name === folderName(session));
+  const problem = own ? null : nameProblem(name, id);
+  if (problem) return problem;
+  if (own) delete state.sessionMeta.names[id];
+  else state.sessionMeta.names[id] = name;
+  saveSessionMeta();
+  return null;
 }
 
 function startRename(id) {
@@ -164,21 +191,14 @@ function endRename(input, { save, leaving = false }) {
   const id = state.renaming;
   // Taking the field off the page also makes it lose the focus.
   if (id === null || rowOf(id)?.contains(input) !== true) return;
-  const name = input.value.trim();
-  const own = folderName(state.sessions[id]);
-  const problem = save && name && name !== own ? nameProblem(name, id) : null;
+  const problem = save ? saveName(id, input.value) : null;
   if (problem && !leaving) {
     input.setAttribute('aria-invalid', 'true');
     setText($('.row-error'), t(problem));
     return;
   }
-  if (save && !problem) {
-    if (!name || name === own) delete state.sessionMeta.names[id];
-    else state.sessionMeta.names[id] = name;
-    saveSessionMeta();
-  }
   state.renaming = null;
-  refresh('sessions');
+  redraw();
 }
 
 function initRename(list) {
@@ -207,18 +227,19 @@ function moveSession(id, target, side) {
   saveSessionMeta();
 }
 
+function showDrop(over, side) {
+  for (const row of $('#sessionsList').children) {
+    row.classList.toggle('drop-before', row === over && side === 'before');
+    row.classList.toggle('drop-after', row === over && side === 'after');
+  }
+}
+
 function initDrag(list) {
   // Firefox tells of a drag over a text node.
   const rowAt = ({ target }) => (target.closest ? target : target.parentElement)?.closest('.row');
   const sideAt = (row, y) => {
     const { top, height } = row.getBoundingClientRect();
     return y - top > height / 2 ? 'after' : 'before';
-  };
-  const showDrop = (over, side) => {
-    for (const row of list.children) {
-      row.classList.toggle('drop-before', row === over && side === 'before');
-      row.classList.toggle('drop-after', row === over && side === 'after');
-    }
   };
   const press = (event) => {
     if (event.target.closest('.row-grip')) rowAt(event).setAttribute('draggable', 'true');
@@ -292,7 +313,9 @@ function forget(id) {
   delete state.messages[id];
   delete state.unread[id];
   saveMessages();
-  if (state.selectedSession === id) state.selectedSession = null;
+  if (state.selectedSession !== id) return;
+  state.selectedSession = null;
+  redraw();
 }
 
 function stay(id) {
@@ -318,7 +341,7 @@ function takeList({ sessions }) {
     if (state.sessions[id]) stay(id);
     else forgetLater(id);
   }
-  refresh('sessions');
+  redraw();
   if (state.sessions[state.pendingSelect]) selectSession(state.pendingSelect);
 }
 
@@ -326,7 +349,7 @@ function takeSession({ session }) {
   state.sessions[session.id] = session;
   state.messages[session.id] ??= [];
   stay(session.id);
-  refresh('sessions');
+  redraw();
   if (state.pendingSelect === session.id) selectSession(session.id);
 }
 
@@ -335,7 +358,7 @@ function dropSession({ sessionId }) {
   delete state.sessions[sessionId];
   if (state.selectedSession === sessionId) state.selectedSession = null;
   forgetLater(sessionId);
-  refresh('sessions');
+  redraw();
 }
 
 export function initSessions() {

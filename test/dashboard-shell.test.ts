@@ -44,6 +44,23 @@ test('the connection is also told to a screen reader', async () => {
   assert.equal(page.$('#lost').getAttribute('aria-hidden'), 'true');
 });
 
+test('a phone that shows the conversation tells it there, and only there', async () => {
+  const page = await openDashboard({ language: 'ko', width: 390, sessions: [session()] });
+  const line = page.$('#lostLine').parentElement;
+  const live = () => line.getAttribute('role') === 'status' && line.getAttribute('aria-live') === 'polite';
+  assert.equal(line.hidden, false, 'a region that is there before it speaks');
+  await page.click('[data-id="s1"]');
+  assert.equal(live(), true);
+  assert.equal(page.$('#lostLine').hidden, true);
+  await page.drop();
+  assert.equal(page.$('#lostLine').hidden, false);
+  assert.match(page.text(line), /^연결이 끊겨/);
+  resize(page, 721);
+  assert.equal(live(), false, 'the list is beside it and has its own');
+  resize(page, 720);
+  assert.equal(live(), true);
+});
+
 test('the first second without a connection says nothing yet', async (tc) => {
   tc.mock.timers.enable({ apis: ['setTimeout'] });
   const page = await openDashboard({ replies: { '/ws/dashboard': () => ({ status: 503 }) } });
@@ -118,6 +135,34 @@ test('keyed leaves a busy child alone and replaces it once it is free', () => {
   draw('new');
   assert.equal(box.children.length, 1);
   assert.equal(box.textContent, 'new');
+});
+
+test('keyed moves the others around a busy child', async () => {
+  const window = new Window();
+  const list: any = window.document.createElement('ul');
+  let busy = '';
+  const draw = (keys: string) => keyed(list, [...keys], {
+    key: (k: string) => k, html: (k: string) => `<li>${k}</li>`, busy: (n: any) => n.textContent === busy,
+  });
+  const removed: string[] = [];
+  const watch = new window.MutationObserver((records: any[]) => {
+    for (const r of records) removed.push(...[...r.removedNodes].map((n: any) => n.textContent));
+  });
+  watch.observe(list, { childList: true });
+  for (const [from, to] of [['abcd', 'bacd'], ['abcd', 'bcda'], ['abcd', 'dabc'], ['abcd', 'dcba'], ['abcd', 'xbda']]) {
+    for (busy of from) {
+      if (!to.includes(busy)) continue;
+      draw('');
+      draw(from);
+      await new Promise((done) => setTimeout(done, 5));
+      removed.length = 0;
+      draw(to);
+      await new Promise((done) => setTimeout(done, 5));
+      assert.equal(list.textContent, to);
+      assert.equal(removed.includes(busy), false, `${from} to ${to} moved ${busy}`);
+    }
+  }
+  watch.disconnect();
 });
 
 test('keyed moves only the child that changed its place', async () => {

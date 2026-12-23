@@ -159,6 +159,16 @@ components:
     border: "1px solid {colors.control}"
     rounded: "{rounded.control}"
     padding: "9px 12px"
+  message:
+    columns: "시각 46px, 내용. 720px 이하에서는 시각이 위로 올라간다"
+    gap: 18px
+    mine: "{colors.me}, {rounded.card}, 9px 13px, 오른쪽 정렬, 최대 82%"
+    reply: "바탕 없음, 이름 600과 종류 {colors.muted}, 6px 아래 {typography.reading}"
+  floating:
+    description: "언급 목록과 맨 아래로 버튼처럼 다른 내용 위에 뜬 것"
+    backgroundColor: "{colors.surface}"
+    border: "1px solid {colors.control}"
+    shadow: "0 6px 20px rgb(0 0 0 / .22), 작은 버튼은 0 2px 8px rgb(0 0 0 / .18)"
   dock:
     divider: "1px solid {colors.border}"
     padding: "14px {spacing.gutter} 16px"
@@ -248,7 +258,7 @@ components:
 | 가운데 내용의 최대 폭 | | 대화 940px, 설정 760px |
 | 모서리 | `r-card`, `r-ctl`, `r-seg` | 상자 0px, 버튼과 입력칸 3px, 단계 띠 0px |
 
-구역은 1px 선과 여백으로 나눈다. 그림자는 화면 위에 뜬 것(읽기 창, 고르는 목록)에만 쓴다.
+구역은 1px 선과 여백으로 나눈다. 그림자는 화면 위에 뜬 것(읽기 창, 고르는 목록, 맨 아래로 버튼)에만 쓴다.
 
 ## 부품
 
@@ -262,11 +272,20 @@ components:
 | 줄의 손잡이와 닫기 | 손잡이는 왼쪽 여백 16px 안의 점 여섯 개, 닫기는 둘째 줄 오른쪽 끝의 ×. 마우스를 올리면 나오고 닫기는 초점이 가도 나온다. 터치 화면과 720px 이하에서는 늘 보인다. 닫기를 한 번 누르면 `bad-text` 600으로 되묻는다 |
 | 줄의 이름 고치기 | 이름 자리에 1px `control` 테두리의 입력칸. 쓸 수 없는 이름이면 테두리와 바로 아래 이유가 `bad-text` |
 | 줄 옮기기 | 끄는 줄은 흐리게(40%), 놓을 자리는 줄 사이의 2px `focus` 선 |
+| 대화 위쪽 | 이름, 그 아래 `muted`로 종류, 전체 경로, 연결한 시각. 이름을 두 번 누르면 그 자리에서 고치고, 쓸 수 없는 이름은 줄의 이름과 같은 방법으로 알린다 |
+| 대화 | 왼쪽에 시각, 오른쪽에 내용. 내 글은 `me` 바탕에 적은 그대로, AI의 답은 바탕 없이 마크다운으로 보인다. 넓은 표와 코드는 그 안에서만 옆으로 스크롤한다 |
+| 답을 기다리는 표시 | 답이 나올 자리에 `muted` 점 세 개. 차례로 진해지고, 움직임을 줄이도록 설정한 기기에서는 멈춰 있다 |
+| 명령 버튼 | 대화 위쪽의 보통 버튼. Advisor가 권하면 테두리와 글이 `note` 600, 한 번 누르고 확인을 기다리면 `bad-text` 600 |
+| 맨 아래로 버튼 | 맨 아래에서 100px 넘게 올라가 있을 때 대화의 오른쪽 아래에 뜨는 아이콘 버튼 |
+| 언급 목록 | 입력칸 위에 뜬 목록. 이름과 `muted` 폴더를 양쪽 끝에 놓고, 고른 줄은 `active` 바탕 |
+| 붙인 이미지 | 입력칸 위에 높이 60px까지의 작은 그림, 이름, × |
+| 이미지를 놓을 자리 | 가운데 칸 전체를 옅게 덮고 2px `focus` 점선을 두른다 |
+| 입력칸의 오류 | 입력칸 바로 아래 `bad-text` |
 | 버튼 | 높이 30px, 1px `control` 테두리, 바탕 없음. 마우스를 올리면 `raised` |
 | 주 버튼 | `primary` 바탕에 `primary-ink` 글, 굵기 600. 한 화면이나 한 자리에 하나 |
 | 거절·삭제 버튼 | 보통 버튼에 글만 `bad-text` |
 | 글자 버튼 | 550, 옅은 밑줄. 마우스를 올리면 밑줄이 진해진다 |
-| 아이콘 버튼 | 32px, 테두리 없음, 선 아이콘 16px. 이름을 `title`과 `aria-label`로 붙인다 |
+| 아이콘 버튼 | 32px, 테두리 없음, 선 아이콘 16px. 이름을 `title`과 `aria-label`로 붙인다. 쓸 수 없는 버튼은 모두 45%로 흐리게 한다 |
 | 탭 | 아래 1px `border` 선 위에 글자만. 고른 탭은 굵기 600과 2px `text` 밑줄 |
 | 스위치 | 40×22px. 꺼지면 `todo` 바탕에 `muted` 손잡이, 켜지면 `primary` 바탕에 `primary-ink` 손잡이 |
 | 입력칸 | 1px `control` 테두리, `surface` 바탕, 안쪽 여백 9px 12px |

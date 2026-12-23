@@ -1,4 +1,4 @@
-import { agoText, waitingText } from './format.js';
+import { agoText, messageTime, waitingText } from './format.js';
 
 export function $(selector) {
   return document.querySelector(selector);
@@ -12,8 +12,9 @@ export function setText(el, text) {
 const made = new WeakMap();  // child -> { key, markup } it was made from
 
 // One child per key. A child is replaced only when its markup differs from last time and it is not busy, and only
-// children that changed their place are moved: moving a node takes away its focus and breaks off text input.
-// The markup holds no relative time, which would make it differ every time: it carries data-ago or data-wait instead.
+// children that changed their place are moved: moving a node takes away its focus and breaks off text input. A busy child
+// stays where it is and the others are moved around it.
+// The markup holds no relative time, which would make it differ every time: it carries data-ago, data-wait or data-at instead.
 export function keyed(container, items, { key, html, busy }) {
   const old = new Map();
   for (const child of [...container.children]) {
@@ -41,10 +42,11 @@ export function keyed(container, items, { key, html, busy }) {
 
   let at = container.firstElementChild;
   for (const child of wanted.values()) {
-    if (child !== at && at?.nextElementSibling === child) {
-      // The child here belongs further down: take it out instead of moving all that follow it.
+    // What stands before the child belongs further down: take it out instead of moving all that follow it, or a busy child.
+    while (at && at !== child && !busy?.(at) && child.parentNode === container && (at.nextElementSibling === child || busy?.(child))) {
+      const next = at.nextElementSibling;
       at.remove();
-      at = child;
+      at = next;
     }
     if (child === at) at = at.nextElementSibling;
     else container.insertBefore(child, at);
@@ -62,6 +64,11 @@ export function refreshTimes(root, now) {
   for (const el of marked(root, '[data-wait]')) {
     const since = stamp(el.dataset.wait);
     setText(el, Number.isNaN(since) ? '' : waitingText(since, now));
+  }
+  for (const el of marked(root, '[data-at]')) {
+    const { text, title } = messageTime(stamp(el.dataset.at), now);
+    setText(el, text);
+    el.title = title;
   }
 }
 

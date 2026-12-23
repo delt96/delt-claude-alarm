@@ -1,7 +1,7 @@
+import { addMessage } from './conversation.js';
 import { refresh } from './render.js';
 import { on } from './socket.js';
 import { saveMessages, state } from './state.js';
-import { conversationVisible } from './views.js';
 
 const isOpen = (message) => message.kind === 'question' && (message.state === 'open' || message.state === 'sending');
 
@@ -23,9 +23,7 @@ function take({ sessionId, requestId, context, questions, timestamp }) {
     from: 'session', kind: 'question', requestId, context: context || '', questions,
     state: 'open', answers: null, source: null, error: null, time: timestamp || Date.now(),
   };
-  (state.messages[sessionId] ??= []).push(card);
-  state.waitingReply[sessionId] = false;
-  if (state.selectedSession !== sessionId || !conversationVisible()) state.unread[sessionId] = (state.unread[sessionId] || 0) + 1;
+  addMessage(sessionId, card);
   return card;
 }
 

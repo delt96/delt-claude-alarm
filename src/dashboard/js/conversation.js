@@ -1,0 +1,164 @@
+import { $, keyed, setText } from './dom.js';
+import { messageTime } from './format.js';
+import { t } from './i18n.js';
+import { renderMarkdown } from './markdown.js';
+import { refresh, register } from './render.js';
+import { agentName, chosenSession, displayName, saveName } from './sessions.js';
+import { on } from './socket.js';
+import { saveMessages, state } from './state.js';
+import { esc } from './text.js';
+import { conversationVisible, onView } from './views.js';
+
+const FOLLOW_PX = 150;
+const BUTTON_PX = 100;
+
+export function addMessage(sessionId, message) {
+  (state.messages[sessionId] ??= []).push(message);
+  saveMessages();
+  const answer = message.from === 'session';
+  const chosen = state.selectedSession === sessionId;
+  state.waitingReply[sessionId] = !answer;
+  if (answer) state.unread[sessionId] = chosen && conversationVisible() ? 0 : (state.unread[sessionId] || 0) + 1;
+  refresh('sessions', 'conversation');
+  if (chosen) settleMessagesScroll($('#stream'));
+}
+
+const below = (stream) => stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+
+function offerBottom(stream) {
+  $('#toBottom').hidden = below(stream) <= BUTTON_PX;
+}
+
+// The scroller is shared by all conversations, so after a switch the old position means nothing: scrollToEnd leads to
+// the end from anywhere. While the conversation is hidden the scroller has no size, and scrollToEnd waits.
+export function settleMessagesScroll(stream) {
+  if (!stream.clientHeight) return;
+  if (state.scrollToEnd || below(stream) < FOLLOW_PX) {
+    stream.scrollTop = stream.scrollHeight;
+    state.scrollPinned = true;
+    state.scrollToEnd = false;
+  }
+  offerBottom(stream);
+}
+
+function mineHtml({ content, imageData, imageName }) {
+  const name = imageName ?? '';
+  const image = imageData ? `<img src="${esc(imageData)}" alt="${esc(name)}">`
+    : name ? `<span class="noimage">${esc(t('chat.image', { name: name.replace(/^\[image\] /, '') }))}</span>` : '';
+  return `<span class="sr">${esc(t('chat.you'))}</span><div class="me">${esc(content)}${image}</div>`;
+}
+
+function theirsHtml({ content }, session) {
+  // Framed here so that a wide table scrolls by itself: the renderer has to give the same as the one in flow.html.
+  const html = renderMarkdown(content).replaceAll('<table>', '<div class="tbl"><table>').replaceAll('</table>', '</table></div>');
+  return `<div><div class="who"><b>${esc(displayName(session))}</b><span>${esc(agentName(session))}</span></div><div class="md">${html}</div></div>`;
+}
+
+// Kept because every update of a session draws the conversation again, and an image is megabytes of text.
+const drawn = new WeakMap();  // message -> { about, markup }
+
+function entryHtml(message, session) {
+  const about = [displayName(session), agentName(session), state.language].join('\n');
+  const before = drawn.get(message);
+  if (before?.about === about) return before.markup;
+  const body = message.from === 'session' ? theirsHtml(message, session) : mineHtml(message);
+  const markup = `<div class="ent"><time class="num" data-at="${esc(message.time)}"></time>${body}</div>`;
+  drawn.set(message, { about, markup });
+  return markup;
+}
+
+function drawMessages(session) {
+  const items = [];  // [key, makes its html]
+  const note = (text) => items.push([text, () => `<p class="muted">${esc(t(text))}</p>`]);
+  if (!session) note('chat.pick');
+  else {
+    (state.messages[session.id] ?? []).forEach((message, at) => {
+      if (message.kind !== 'question') items.push([`${session.id}:${at}`, () => entryHtml(message, session)]);
+    });
+    if (state.waitingReply[session.id]) {
+      items.push(['replying', () => `<div class="ent"><time></time><div class="dots" role="img" aria-label="${esc(t('chat.replying'))}"><i></i><i></i><i></i></div></div>`]);
+    }
+    if (!items.length) note('chat.empty');
+  }
+  keyed($('#messagesList'), items, { key: ([key]) => key, html: ([, html]) => html() });
+}
+
+function drawHead(session) {
+  if (state.renamingTitle !== state.selectedSession) state.renamingTitle = null;
+  const renaming = state.renamingTitle !== null;
+  const title = $('#chatTitle');
+  setText(title, session ? displayName(session) : '');
+  title.hidden = !session || renaming;
+  $('#titleEdit').hidden = !renaming;
+  const since = session ? messageTime(session.connectedAt, Date.now()).text : '';
+  const parts = session ? [agentName(session), session.cwd, since && t('chat.connectedAt', { time: since })] : [];
+  setText($('#chatSub'), parts.filter(Boolean).join(' · '));
+}
+
+function drawConversation() {
+  const session = chosenSession();
+  drawHead(session);
+  drawMessages(session);
+  if (state.scrollToEnd) settleMessagesScroll($('#stream'));
+  else offerBottom($('#stream'));
+}
+
+function titleProblem(text) {
+  const input = $('#titleInput');
+  if (text) input.setAttribute('aria-invalid', 'true');
+  else input.removeAttribute('aria-invalid');
+  setText($('#titleError'), text);
+}
+
+function startTitle() {
+  state.renamingTitle = state.selectedSession;
+  titleProblem('');
+  refresh('conversation');
+  const input = $('#titleInput');
+  input.value = $('#chatTitle').textContent;
+  input.focus();
+  input.select();
+}
+
+function endTitle({ save, leaving = false }) {
+  const id = state.renamingTitle;
+  // Hiding the field also makes it lose the focus.
+  if (id === null) return;
+  const problem = save ? saveName(id, $('#titleInput').value) : null;
+  if (problem && !leaving) return titleProblem(t(problem));
+  state.renamingTitle = null;
+  refresh('sessions', 'conversation', 'composer');
+}
+
+function initTitle() {
+  const input = $('#titleInput');
+  $('#chatTitle').addEventListener('dblclick', startTitle);
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+    event.preventDefault();
+    endTitle({ save: event.key === 'Enter' });
+  });
+  input.addEventListener('input', () => titleProblem(''));
+  input.addEventListener('blur', () => endTitle({ save: true, leaving: true }));
+}
+
+export function initConversation() {
+  const stream = $('#stream');
+  register('conversation', drawConversation);
+  initTitle();
+  stream.addEventListener('scroll', () => {
+    state.scrollPinned = below(stream) < FOLLOW_PX;
+    offerBottom(stream);
+  });
+  // An image has no height until it is read. The event does not bubble.
+  stream.addEventListener('load', () => {
+    if (state.scrollPinned) stream.scrollTop = stream.scrollHeight;
+  }, true);
+  $('#toBottom').addEventListener('click', () => stream.scrollTo({ top: stream.scrollHeight, behavior: 'smooth' }));
+  onView('chat', () => {
+    if (state.selectedSession !== null) state.unread[state.selectedSession] = 0;
+    refresh('sessions');
+    settleMessagesScroll(stream);
+  });
+  on('reply_from_session', ({ sessionId, content, timestamp }) => addMessage(sessionId, { from: 'session', content, time: timestamp }));
+}

@@ -20,7 +20,7 @@ button { cursor: pointer; }
 .btn.bare { border-color: transparent; color: var(--muted); }
 .btn.bare:hover { color: var(--text); }
 .btn.bad { color: var(--bad-text); }
-.btn:disabled { opacity: .45; cursor: not-allowed; }
+:is(.btn, .icon):disabled { opacity: .45; cursor: not-allowed; }
 
 .txt { border: 0; background: none; font-weight: 550; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
 .txt:hover { text-decoration-color: currentColor; }

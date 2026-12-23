@@ -303,6 +303,21 @@ test('renaming goes on while the list changes', async () => {
   assert.match(sub(page), /5k/, 'what came meanwhile is drawn now');
 });
 
+test('renaming goes on while the rows change their order', async () => {
+  const all = ['s1', 's2', 's3'].map((id) => session({ id, name: id }));
+  for (const [id, order] of [['s1', [1, 0, 2]], ['s2', [1, 0, 2]], ['s3', [2, 0, 1]], ['s1', [1, 2, 0]]] as const) {
+    const page = await openDashboard({ sessions: all });
+    row(page, id).querySelector('.row-name').dispatchEvent(new page.window.MouseEvent('dblclick', { bubbles: true }));
+    const input = page.$('.row-rename');
+    page.type(input, 'half');
+    await page.receive({ type: 'sessions_list', sessions: order.map((i) => all[i]) });
+    assert.deepEqual(ids(page), order.map((i) => `s${i + 1}`));
+    same(page.$('.row-rename'), input);
+    same(page.document.activeElement, input, `${id} lost the focus`);
+    assert.deepEqual(stored(page, META), {}, 'a half-typed name is not saved');
+  }
+});
+
 test('a new name is saved, and dropped with Escape or when it is the own name', async () => {
   const page = await openDashboard({ sessions: [session({ name: 'one', displayName: 'folder' })] });
   const rename = async (text: string, key: string) => {
@@ -586,6 +601,14 @@ test('rows are reordered by their handle', async () => {
   drop(page, 'a', 'a', 135);
   assert.deepEqual(ids(page), ['a', 'c', 'b']);
   assert.equal(row(page, 'a').dispatchEvent(dragEvent(page, 'dragover')), true, 'something else is dragged over the list');
+});
+
+test('the drop line goes away with the session that was dragged', async () => {
+  const page = await openDashboard({ sessions: ['a', 'b', 'c'].map((id) => session({ id, name: id })) });
+  await drag(page, 'c', 'a', 105);
+  await page.receive({ type: 'session_disconnected', sessionId: 'c' });
+  assert.equal(page.state.dragging, null);
+  assert.equal(page.document.querySelectorAll('.drop-before, .drop-after').length, 0);
 });
 
 test('reordering keeps the place of a session that is away for a moment', async () => {

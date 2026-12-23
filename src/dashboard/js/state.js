@@ -9,7 +9,6 @@ function fresh() {
     selectedSession: null,
     messages: {},
     notifications: [],
-    pendingImage: null,
     unread: {},
     waitingReply: {},
     permissionRequests: {},  // sessionId -> [{ requestId, toolName, description, inputPreview, timestamp, resolved, behavior }]
@@ -35,9 +34,14 @@ function fresh() {
     railOpen: false,
     unseenNotifications: 0,
     drafts: {},  // sessionId -> { text, image }
+    boxSession: null,  // whose draft is in the message box
+    boxImage: null,
+    mention: null,  // the open @ list: { ids, index, start }
+    shownSession: null,
     sessionsKnown: false,  // the hub has sent its list
     forgetTimers: {},  // sessionId -> timer that clears what is kept of a session that is gone
     renaming: null,
+    renamingTitle: null,
     dragging: null,
     drawings: new Map(),
     handlers: new Map(),
