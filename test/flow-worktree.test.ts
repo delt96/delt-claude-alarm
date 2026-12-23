@@ -511,10 +511,13 @@ test('a task worktree is removed only after a running add ends', async (t) => {
   await createTaskWorktree(repo, runId, 'T1', base);
   const lines = slowWorktreeAdd(repo);
   const adding = createTaskWorktree(repo, runId, 'T2', base);
-  while (lines().length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+  let ended = false;
+  const settled = adding.finally(() => { ended = true; });
+  while (lines().length === 0 && !ended) await new Promise((resolve) => setTimeout(resolve, 10));
   await removeTaskWorktree(repo, runId, 'T1');
-  assert.deepEqual(lines(), ['start', 'end']);
-  await adding;
+  const atRemoval = lines();
+  await settled;
+  assert.deepEqual(atRemoval, ['start', 'end']);
 });
 
 test('a failed add does not hold back the next one', async (t) => {
@@ -550,4 +553,52 @@ test('a config file that stays unreadable is still an error', async (t) => {
   const { repo } = fixture(t);
   unreadableConfig(repo);
   await assert.rejects(headOf(repo), /reading the configuration files/);
+});
+
+test('an add cut off after making its branch starts over without that branch', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const config = path.join(repo, '.git', 'config');
+  const dotGit = path.join(repo, '.git').replaceAll('\\', '/');
+  // Makes the config unreadable once, after the branch exists and before Git fills the worktree.
+  fs.writeFileSync(path.join(repo, '.git', 'hooks', 'reference-transaction'), `#!/bin/sh
+if [ "$1" = committed ] && [ ! -e "${dotGit}/cut" ] && grep -q -- '-T1$'; then
+  echo cut > "${dotGit}/cut"
+  mv "${dotGit}/config" "${dotGit}/config.saved" && mkdir "${dotGit}/config"
+fi
+exit 0
+`, { mode: 0o755 });
+  let ended = false;
+  const adding = createTaskWorktree(repo, runId, 'T1', base);
+  const settled = adding.catch(() => {}).finally(() => { ended = true; });
+  while (!ended && !(fs.existsSync(`${config}.saved`) && fs.existsSync(config))) await new Promise((resolve) => setTimeout(resolve, 10));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  fs.rmdirSync(config);
+  fs.renameSync(`${config}.saved`, config);
+  await settled;
+  assert.equal(await headOf((await adding).worktree), base);
+});
+
+test('a failed add leaves no branch it made, and keeps one that was there', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  const { branch } = taskLocation(runId, 'T1');
+  // Fails the add once its branch exists.
+  fs.writeFileSync(path.join(repo, '.git', 'info', 'attributes'), '*.txt filter=broken\n');
+  git(repo, 'config', 'filter.broken.smudge', 'exit 1');
+  git(repo, 'config', 'filter.broken.required', 'true');
+  await assert.rejects(createTaskWorktree(repo, runId, 'T1', base));
+  assert.equal(git(repo, 'branch', '--list', branch), '');
+  git(repo, 'branch', branch, base);
+  await assert.rejects(createTaskWorktree(repo, runId, 'T1', base));
+  assert.match(git(repo, 'branch', '--list', branch), /-T1/);
+});
+
+test('a worktree entry another process is still writing is waited out', async (t) => {
+  const { repo, runId, base } = await taskFixture(t);
+  await createTaskWorktree(repo, runId, 'T1', base);
+  const commondir = path.join(repo, '.git', 'worktrees', `${runId}-T1`, 'commondir');
+  const content = fs.readFileSync(commondir);
+  fs.writeFileSync(commondir, '');
+  setTimeout(() => fs.writeFileSync(commondir, content), 200);
+  const made = await createTaskWorktree(repo, runId, 'T2', base);
+  assert.equal(await headOf(made.worktree), base);
 });
