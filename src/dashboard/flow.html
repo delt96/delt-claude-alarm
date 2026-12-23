@@ -405,7 +405,8 @@
     approve: '승인', reject: '반려', proceed: '진행', extra_rework: '한 번 더', continue: '계속', release: '해제',
     confirm: '대화 확정', abort: '중단', review_reject: '검토 반려', rework_task: 'AI 재작업',
     rule_findings: '지적 판정', loop_more: '더 돌림', loop_next_model: '다음 모델로', retry: '다시 시도',
-    tier_up: '등급 올려 다시', ask: '사람에게',
+    tier_up: '등급 올려 다시', ask: '사람에게', use_model: '다른 모델로 진행', ignore_limit: '한도 무시하고 진행',
+    auto_resume: '초기화되어 자동으로 이음', skip: '건너뜀',
   };
   const TASK_STATUS = {
     queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침',
@@ -833,6 +834,10 @@
       rows.push(['AI가 먼저 시작', starts === undefined ? '앞 단계의 결과가 있으면' : starts ? '켜짐' : '꺼짐']);
     }
     if (n.kind !== 'approve' && n.kind !== 'report') rows.push(['실패 시', onFailText(n.onFail)]);
+    for (const o of run?.steps?.[n.id]?.overrides || []) {
+      if (o.use) rows.push(['한도 때문에 바꿈', roleText(o.roles[0]) + ' 대신 ' + roleText(o.use) + '(사용자)']);
+      if (o.ignoreLimit) rows.push(['한도 무시', roleText(o.use || o.roles[0]) + '(사용자)']);
+    }
     rows.push(['지시문', n.instruction || '기본 지시문']);
     return rows;
   }
@@ -859,6 +864,10 @@
     const writes = calls.filter((a) => a.role === 'implement' || a.role === 'fix');
     const last = writes.at(-1) ?? calls.filter((a) => a.role === undefined && a.checkpoint?.headBefore !== undefined).at(-1);
     const notes = writes.flatMap((a) => (a.fellBack || []).map((from) => roleText(from) + ' 한도 초과로 넘김'));
+    notes.push(...new Set(writes.flatMap((a) => [
+      ...(a.insteadOf ? [roleText(a.insteadOf) + ' 대신(사용자)'] : []),
+      ...(a.ignoredLimit ? ['한도 무시(사용자)'] : []),
+    ])));
     const round = writes.filter((a) => a.role === 'fix' && a.round !== undefined).at(-1)?.round;
     if (round !== undefined) notes.push('수정 ' + round + '회차');
     for (const note of step?.helperNotes?.[taskId] || []) {
@@ -1364,6 +1373,11 @@
           const from = a.fellBack.map((role) => roleText(role) + ' 한도 초과').join(' · ');
           rows.push({ kind: 'fallback', at: a.startedAt, nodeId: s.nodeId, active: true, text: '호출 ' + a.no + ': ' + from + ' → ' + roleText(a) });
         }
+        const chosen = [
+          ...(a.insteadOf ? ['한도 때문에 ' + roleText(a.insteadOf) + ' 대신 ' + roleText(a) + '(사용자)'] : []),
+          ...(a.ignoredLimit ? ['한도 기준을 무시하고 부름(사용자)'] : []),
+        ];
+        for (const text of chosen) rows.push({ kind: 'override', at: a.startedAt, nodeId: s.nodeId, active: true, text: '호출 ' + a.no + ': ' + text });
       }
     }
     for (const s of Object.values(run.steps)) {
@@ -1386,8 +1400,10 @@
       if (d.action === 'rework_task' && d.taskId) continue;
       rows.push({
         kind: 'decision', at: d.at, nodeId: d.nodeId, active: d.active,
-        text: label(d.nodeId) + (d.taskId ? ' 작업 ' + d.taskId : '') + ' ' + actionName(d.action) + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
-          + (d.comment ? ': ' + d.comment : '') + (d.active ? '' : ' (비활성)'),
+        text: label(d.nodeId) + (d.taskId ? ' 작업 ' + d.taskId : '') + ' ' + actionName(d.action)
+          // auto_resume already says so in its name.
+          + (d.by === 'auto' && d.action !== 'auto_resume' ? '(자동)' : '') + (d.reworkTo ? ' → ' + label(d.reworkTo) : '')
+          + (d.detail ? ': ' + d.detail : '') + (d.comment ? ': ' + d.comment : '') + (d.active ? '' : ' (비활성)'),
       });
     }
     return rows.sort((x, y) => x.at - y.at);
@@ -3902,7 +3918,8 @@
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     list.innerHTML = '<div class="msg user"><span class="who">작업 지시</span>' + esc(run.instruction) + '</div>'
       + run.chat.map((m) => {
-        const who = m.role === 'user' ? '나' : (AI_NAMES[nodeAiOf(nodeOf(run.definition, m.nodeId))] || 'AI');
+        const answered = run.steps[m.nodeId]?.attempts.find((a) => a.id === m.attemptId)?.ai;
+        const who = m.role === 'user' ? '나' : (AI_NAMES[answered || nodeAiOf(nodeOf(run.definition, m.nodeId))] || 'AI');
         return '<div class="msg ' + (m.role === 'user' ? 'user' : 'ai') + '"><span class="who">' + esc(who + (nodes.size > 1 ? ' · ' + label(m.nodeId) : '')) + '</span>' + esc(m.text) + '</div>';
       }).join('');
     if (atBottom) list.scrollTop = list.scrollHeight;
@@ -4178,17 +4195,31 @@
     }).join('') + '</div>' + actions.filter((a) => a.blocked).map((a) => '<div class="why">' + esc(a.label) + ' 불가: ' + esc(a.blocked) + '</div>').join('');
   }
 
-  function reviewResultsHtml(run, ids) {
+  function reviewResultsHtml(run, ids, skipped) {
+    const stepName = (nodeId) => (nodeOf(run.definition, nodeId) || {}).label || nodeId;
+    const skips = new Map((skipped || []).map((entry) => [entry.nodeId, entry.detail]));
     const rows = (ids || []).map((id, i) => {
       const doc = (run.artifacts || []).find((a) => a.id === id);
-      if (!doc) return '';
+      if (!doc) return null;
       const name = artifactName(run, doc);
       const r = doc.review;
-      const text = r ? [name, r.verdict === 'pass' ? '통과' : '반려', '지적 ' + r.findings + '건', r.by.join(', ')].join(' · ') : name + ' v' + doc.version;
-      return '<li>' + esc(text) + ' <button type="button" data-review="' + i + '">보기</button>'
-        + (state.preview?.artifactId === id ? '<div><b>' + esc(name + ' v' + doc.version) + '</b></div>' + artifactPreviewHtml(run) : '') + '</li>';
-    }).join('');
-    return rows ? '<div>검토 결과</div><ul class="tasks">' + rows + '</ul>' : '';
+      let line = esc(name + ' v' + doc.version);
+      if (r?.verdict === 'skipped') {
+        const detail = skips.get(doc.nodeId);
+        skips.delete(doc.nodeId);
+        line = '<span class="warn">' + esc([name, '건너뜀(일부 검토)', '지적 ' + r.findings + '건', r.by.join(', '), detail].filter(Boolean).join(' · ')) + '</span>';
+      } else if (r) {
+        line = esc([name, r.verdict === 'pass' ? '통과' : '반려', '지적 ' + r.findings + '건', r.by.join(', ')].join(' · '));
+      }
+      return { nodeId: doc.nodeId, html: '<li>' + line + ' <button type="button" data-review="' + i + '">보기</button>'
+        + (state.preview?.artifactId === id ? '<div><b>' + esc(name + ' v' + doc.version) + '</b></div>' + artifactPreviewHtml(run) : '') + '</li>' };
+    }).filter(Boolean);
+    for (const [nodeId, detail] of skips) {
+      rows.push({ nodeId, html: '<li><span class="warn">' + esc([stepName(nodeId), '하지 않음', detail].join(' · ')) + '</span></li>' });
+    }
+    const order = mainPathOf(run.definition);
+    const html = rows.sort((x, y) => order.indexOf(x.nodeId) - order.indexOf(y.nodeId)).map((row) => row.html).join('');
+    return html ? '<div>검토 결과</div><ul class="tasks">' + html + '</ul>' : '';
   }
 
   function pauseHtml(run, step, node) {
@@ -4210,7 +4241,7 @@
           + (p.tasks && p.tasks.length ? '<div>작업 목록</div>' + tasksHtml(p.artifactId, p.tasks, state.openTasks) : '')
           + '<div class="actions"><button type="button" id="showArtifact">산출물 보기</button></div>'
           + (state.preview && state.preview.artifactId === p.artifactId ? artifactPreviewHtml(run) : '')
-          + reviewResultsHtml(run, p.reviews)
+          + reviewResultsHtml(run, p.reviews, p.skipped)
           + '<div class="actions"><button type="button" class="ok" id="approveBtn"' + (busy ? ' disabled' : '') + '>승인</button></div>'
           + '<label>반려 의견(필수)<textarea id="rejectComment" rows="3">' + esc(state.rejectComment || '') + '</textarea></label>'
           + '<label>되돌릴 단계<select id="rejectTo">' + targets.map((t) => '<option value="' + esc(t.id) + '"' + (t.id === chosen ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('') + '</select></label>'

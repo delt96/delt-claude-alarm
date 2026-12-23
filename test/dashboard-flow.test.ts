@@ -4176,6 +4176,131 @@ test('an approval saved before reviews were listed still opens', async () => {
   page.pending('/api/flows/artifacts/run1/check-v1');
 });
 
+function skippedRun(partDetail = '한도로 건너뜀(Sol xhigh: Codex 5시간 90% 사용)', noneDetail = '실패해 건너뜀(bad json)') {
+  const run = approvalRun();
+  run.artifacts[1].review = { verdict: 'skipped', findings: 1, by: ['claude-opus-5-5 high'] };
+  run.artifacts.splice(2, 1);
+  const pause = run.steps.ok.pause as Extract<NonNullable<StepState['pause']>, { kind: 'approve' }>;
+  pause.reviews = ['check-v1'];
+  pause.skipped = [{ nodeId: 'check', detail: partDetail }, { nodeId: 'second', detail: noneDetail }];
+  return run;
+}
+
+const PART_SKIP = '계획 검토 · 건너뜀(일부 검토) · 지적 1건 · claude-opus-5-5 high · 한도로 건너뜀(Sol xhigh: Codex 5시간 90% 사용)';
+const NO_SKIP = '추가 검토 · 하지 않음 · 실패해 건너뜀(bad json)';
+
+test('the approval warns about a review that was skipped', async () => {
+  const page = await openRun(skippedRun());
+  const html = page.$('#side').innerHTML;
+  for (const text of [PART_SKIP, NO_SKIP]) assert.ok(html.includes('<span class="warn">' + text + '</span>'), html);
+  assert.doesNotMatch(html, /통과|반려 ·/);
+  assert.ok(html.indexOf(PART_SKIP) < html.indexOf(NO_SKIP));
+
+  const buttons = page.$('#side').querySelectorAll('[data-review]');
+  assert.equal(buttons.length, 1);
+  buttons[0].onclick();
+  await page.pending('/api/flows/artifacts/run1/check-v1').reply(200, '일부 검토 본문');
+  assert.match(page.$('#side').innerHTML, /일부 검토 본문/);
+
+  page.$('#approveBtn').onclick();
+  assert.deepEqual(page.messages, [{ type: 'flow_decision', runId: 'run1', nodeId: 'ok', visit: 1, action: 'approve', artifactVersion: 2 }]);
+});
+
+test('an approval with only a skipped review still shows it', async () => {
+  const run = skippedRun();
+  const pause = run.steps.ok.pause as Extract<NonNullable<StepState['pause']>, { kind: 'approve' }>;
+  delete pause.reviews;
+  pause.skipped = [pause.skipped![1]];
+  const page = await openRun(run);
+  const html = page.$('#side').innerHTML;
+  assert.match(html, /<div>검토 결과<\/div>/);
+  assert.ok(html.includes('<li><span class="warn">' + NO_SKIP + '</span></li>'), html);
+  assert.equal(page.$('#side').querySelectorAll('[data-review]').length, 0);
+});
+
+function overrideRun() {
+  const run = limitRun();
+  const step = run.steps.check;
+  delete step.pause;
+  step.status = 'done';
+  run.status = 'done';
+  step.overrides = [
+    { roles: [SOL, NEON], use: OPUS, by: 'person', at: NOW },
+    { roles: [NEON], ignoreLimit: true, by: 'person', at: NOW },
+  ];
+  step.attempts.push(
+    { ...attempt('confirmed'), ...OPUS, no: 1, role: 'review', outcome: 'completed', insteadOf: SOL, startedAt: NOW },
+    { ...attempt('confirmed'), ...NEON, no: 2, id: 'b', role: 'review', outcome: 'completed', ignoredLimit: true, startedAt: NOW + 1 },
+  );
+  return run;
+}
+
+test('the step settings and history say who worked instead of whom', () => {
+  const { settingsRows, runHistory, taskWho } = loadRunView();
+  const run = overrideRun();
+  const node = run.definition.nodes[1];
+  const rows = plain(settingsRows(run.definition, node, run));
+  assert.deepEqual(rows.filter(([key]: string[]) => key.startsWith('한도')), [
+    ['한도 때문에 바꿈', 'Sol xhigh 대신 Opus xhigh(사용자)'], ['한도 무시', 'Neon high(사용자)'],
+  ]);
+  assert.deepEqual(plain(runHistory(run)).filter((r: any) => r.kind === 'override').map((r: any) => r.text), [
+    '호출 1: 한도 때문에 Sol xhigh 대신 Opus xhigh(사용자)', '호출 2: 한도 기준을 무시하고 부름(사용자)',
+  ]);
+
+  run.steps.check.overrides = [{ roles: [SOL], use: OPUS, ignoreLimit: true, by: 'person', at: NOW }];
+  assert.deepEqual(plain(settingsRows(run.definition, node, run)).filter(([key]: string[]) => key.startsWith('한도')), [
+    ['한도 때문에 바꿈', 'Sol xhigh 대신 Opus xhigh(사용자)'], ['한도 무시', 'Opus xhigh(사용자)'],
+  ]);
+  assert.ok(!plain(settingsRows(run.definition, node)).some(([key]: string[]) => key.startsWith('한도')));
+
+  const write = { ...attempt('confirmed'), ...OPUS, lane: 'T1', role: 'implement' as const, insteadOf: SOL, ignoredLimit: true as const };
+  const step = { ...run.steps.check, attempts: [write, { ...write, no: 2, id: 'b', role: 'fix' as const }] };
+  assert.deepEqual(plain(taskWho(step, 'T1')).notes, ['Sol xhigh 대신(사용자)', '한도 무시(사용자)']);
+});
+
+test('the history tells an automatic resume and a skip apart from a person', () => {
+  const { runHistory } = loadHelpers(FLOW_HTML);
+  const run = limitRun();
+  const base = { nodeId: 'check', visit: 1, active: true };
+  run.decisions.push(
+    { ...base, action: 'use_model', detail: 'Sol xhigh → Opus xhigh', at: NOW + 1 },
+    { ...base, action: 'ignore_limit', detail: 'Sol xhigh', taskId: 'T1', at: NOW + 2 },
+    { ...base, action: 'auto_resume', by: 'auto', at: NOW + 3 },
+    { ...base, action: 'skip', detail: '한도로 건너뜀(Codex 5시간 90% 사용)', at: NOW + 4 },
+    { ...base, action: 'skip', detail: '실패해 자동으로 건너뜀(bad json)', by: 'auto', at: NOW + 5 },
+  );
+  assert.deepEqual(plain(runHistory(run)).filter((r: any) => r.kind === 'decision').map((r: any) => r.text), [
+    '계획 검토 다른 모델로 진행: Sol xhigh → Opus xhigh',
+    '계획 검토 작업 T1 한도 무시하고 진행: Sol xhigh',
+    '계획 검토 초기화되어 자동으로 이음',
+    '계획 검토 건너뜀: 한도로 건너뜀(Codex 5시간 90% 사용)',
+    '계획 검토 건너뜀(자동): 실패해 자동으로 건너뜀(bad json)',
+  ]);
+});
+
+test('a chat answer is signed by the AI that gave it', async () => {
+  const run = runOf([['talk', 'chat', '대화', { roles: [NEON, OPUS] }]]);
+  run.steps.talk.attempts.push({ ...attempt('confirmed'), ...OPUS, id: 'c1', outcome: 'completed' });
+  run.chat = [
+    { nodeId: 'talk', role: 'ai', text: '넘겨받은 답', at: NOW, attemptId: 'c1' },
+    { nodeId: 'talk', role: 'ai', text: '기록 없는 답', at: NOW + 1, attemptId: 'gone' },
+  ];
+  const page = await openRun(run);
+  const html = page.$('#chatList').innerHTML;
+  assert.ok(html.includes('<span class="who">Claude</span>넘겨받은 답'), html);
+  assert.ok(html.includes('<span class="who">Gemini</span>기록 없는 답'), html);
+});
+
+test('reasons in the approval and the history are escaped', async () => {
+  const run = skippedRun('<img src=a>', '<img src=b>');
+  run.decisions.push({ nodeId: 'check', visit: 1, action: 'skip', detail: '<img src=c>', active: true, at: NOW });
+  run.steps.check.attempts.push({ ...attempt('confirmed'), ai: 'claude', model: '<img>', insteadOf: { ai: 'codex', model: '<img>' }, outcome: 'completed' });
+  const page = await openRun(run);
+  for (const sel of ['#side', '#history']) assert.doesNotMatch(page.$(sel).innerHTML, /<img/, sel);
+  assert.match(page.$('#side').innerHTML, /&lt;img src=a&gt;[^]*&lt;img src=b&gt;/);
+  assert.match(page.$('#history').innerHTML, /&lt;img src=c&gt;/);
+});
+
 test('an approval of an earlier result is titled as one', () => {
   const { pauseHtml, state } = loadRunView();
   const run = runOf([['ok', 'approve', '확인']], [['prior', 1]]);
