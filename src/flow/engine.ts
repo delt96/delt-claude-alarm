@@ -1180,7 +1180,7 @@ export class FlowEngine extends EventEmitter {
   }
 
   // A task decision leaves a running step running; a step that had nothing left to run (awaiting, limit_wait) runs again.
-  // Only runs saved by 1.20.0 have a limit wait on the step itself, copied from a task.
+  // While a task is stopped, a limit wait on the step itself is only the copy of a task's wait that 1.20.0 saved.
   private changeTask(runId: string, nodeId: string, taskId: string, decision: DecisionRecord | null, change: TaskChange): void {
     let resumed = false;
     this.write(runId, (r) => {

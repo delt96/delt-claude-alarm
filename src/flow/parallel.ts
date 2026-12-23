@@ -1,4 +1,5 @@
 import { logger } from '../shared/logger.js';
+import { sameRoles } from './limit-wait.js';
 import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
@@ -6,7 +7,7 @@ import {
   taskBriefNote, taskHelperNotes, taskSection, taskTier, waitOrFailure,
   type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
-import type { Attempt, PlanTask, StepState, TaskPause, TaskState } from './types.js';
+import type { Attempt, LimitWait, PlanTask, RoleOverride, StepState, TaskPause, TaskState } from './types.js';
 
 type TaskPauseBody = DistributiveOmit<TaskPause, 'visit'>;
 
@@ -18,6 +19,11 @@ export function taskRetryBlock(step: StepState, taskId: string, liveSide?: Reado
   const reason = step.tasks?.[taskId]?.retryBlockedReason;
   if (open.length > 0) return `작업 ${taskId}의 이전 AI 호출 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
   return reason ?? null;
+}
+
+// Told by the time of a choice, not its content: an ignoreLimit that ran out is dropped without anyone choosing again.
+function chosenSince(before: RoleOverride[], step: StepState, wait: LimitWait): boolean {
+  return (step.overrides ?? []).some((o) => !before.some(({ at }) => at === o.at) && wait.blocked?.some(({ roles }) => sameRoles(roles, o.roles)));
 }
 
 function taskStates(ctx: StepContext): Record<string, TaskState> {
@@ -353,7 +359,7 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
   // Not turned on by a re-entry: a decision on one task must leave the waits of the others as they are.
   let includeLimited = false;
 
-  const finish = (task: PlanTask, result: StepOutcome | null) => {
+  const finish = (task: PlanTask, result: StepOutcome | null, choices: RoleOverride[]) => {
     if (ending) return;
     if (result === null) {
       queue.push(task.id);
@@ -364,10 +370,17 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       stale = true;
       return;
     }
+    const step = ctx.run().steps[ctx.node.id];
     // A call whose end is unconfirmed may still be writing in the task worktree: a new call there must wait for a person.
-    const blocked = taskRetryBlock(ctx.run().steps[ctx.node.id], task.id, ctx.liveSideIds());
+    const blocked = taskRetryBlock(step, task.id, ctx.liveSideIds());
     if (result.type === 'pause') {
-      const { status, pause } = asTaskPause(waitOrFailure(result.pause, blocked));
+      const stop = waitOrFailure(result.pause, blocked);
+      // A person may have chosen for this list on another task while this one still ran: that choice frees only tasks that wait already.
+      if (stop.kind === 'limit_wait' && chosenSince(choices, step, stop)) {
+        if (!ctx.progress((s) => { s.tasks![task.id].status = 'queued'; })) stale = true;
+        return;
+      }
+      const { status, pause } = asTaskPause(stop);
       if (!pauseTask(ctx, task.id, status, pause)) stale = true;
       else if (status !== 'limit_wait') includeLimited = true;
       return;
@@ -392,12 +405,13 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       t.status = t.stage === 'review' ? 'reviewing' : 'running';
       delete t.pause;
     })) return false;
+    const choices = ctx.run().steps[ctx.node.id].overrides ?? [];
     const work = runTask(ctx, tasks, task, context)
       .catch((err: unknown) => fail(messageOf(err)))
       .then((result) => {
         running.delete(task.id);
         try {
-          finish(task, result);
+          finish(task, result, choices);
         } catch (error) {
           // Rethrown by the loop: a rejection here may have no awaiter once the task left `running`.
           crash ??= { error };
@@ -423,8 +437,11 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       if (queue.length > 0) {
         while (queue.length > 0) {
           if (!ctx.alive()) return STALE;
-          const merged = await mergeOne(ctx, byId.get(queue.shift()!)!);
-          if (merged) return merged;
+          const task = byId.get(queue.shift()!)!;
+          const stopped = await mergeOne(ctx, task);
+          if (stopped) return stopped;
+          // A decision can send a task straight to its merge, without a run whose end would turn this on.
+          if (taskStates(ctx)[task.id].status === 'merged') includeLimited = true;
         }
         continue;
       }

@@ -1233,6 +1233,77 @@ test('a task that waits on another list stays', async (t) => {
   assert.deepEqual(implementAttempts(later).map((a) => [a.lane, a.model]), [['T1', 'claude-m']]);
 });
 
+test('a choice made while another task is still being reviewed counts for that task too', async (t) => {
+  for (const terminationConfirmed of [true, false]) {
+    const answering = deferred();
+    const { fx, id } = await startParallel(t, T1_T2, {
+      node: { ai: 'claude' },
+      implement: { taskReview: { reviewers: [[{ ai: 'codex' }], [{ ai: 'gemini' }]] } },
+      before: (f) => { f.limitValues.codex = BUSY_CODEX; },
+      script: async (req, role) => {
+        if (role !== 'review' || req.ai !== 'gemini' || taskOf(req) !== 'T2') return undefined;
+        await answering.promise;
+        return { terminationConfirmed };
+      },
+    });
+    const waiting = await fx.until(id, (r) => r.steps.implement.tasks?.T1?.status === 'limit_wait'
+      && r.steps.implement.attempts.some((a) => a.lane === 'T2' && a.ai === 'gemini'));
+    assert.equal(waiting.steps.implement.tasks!.T2.status, 'reviewing');
+    await fx.engine.chooseLimit(id, 'implement', { taskId: 'T1', visit: taskPause(waiting, 'T1').visit, ...useFirst(CLAUDE_ROLE) });
+    await fx.until(id, (r) => r.steps.implement.tasks!.T1.status === 'merged');
+    answering.resolve();
+    const ended = await fx.until(id, (r) => allMerged(r) || r.status === 'awaiting');
+    const { T2 } = ended.steps.implement.tasks!;
+    const reviews = ended.steps.implement.attempts.filter((a) => a.lane === 'T2' && a.role === 'review').map((a) => [a.reviewer, a.model, a.insteadOf?.model]);
+    if (terminationConfirmed) {
+      assert.equal(T2.status, 'merged', JSON.stringify(T2.pause));
+      assert.deepEqual(reviews, [[1, 'gemini-4-neon-low', undefined], [0, 'claude-m', 'codex-m']]);
+    } else {
+      assert.ok(T2.pause?.kind === 'failure' && /종료를 확인하지 못함/.test(T2.pause.error), JSON.stringify(T2.pause));
+      assert.deepEqual(reviews, [[1, 'gemini-4-neon-low', undefined]]);
+    }
+  }
+});
+
+test('a task that ran out past its limit waits for a person', async (t) => {
+  let used = 90;
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    limitsFor: (ai) => {
+      if (ai !== 'codex') return null;
+      const usedPercent = used;
+      // Low right after it is read as used up, so a call made without asking would go through.
+      if (used === 100) used = 10;
+      return { fiveHour: { usedPercent, resetsAt: null }, updatedAt: 0 };
+    },
+    script: (_req, role) => {
+      if (role !== 'implement') return undefined;
+      used = 100;
+      return { status: 'failed', text: null, error: 'usage limit reached' };
+    },
+  });
+  const { visit } = taskPause(await limitWaiting(fx, id), 'T1');
+  await fx.engine.chooseLimit(id, 'implement', { taskId: 'T1', visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.status === 'awaiting' && taskPause(r, 'T1').visit > visit);
+  assert.equal(taskPause(run, 'T1').kind, 'limit_wait');
+  assert.deepEqual(run.steps.implement.overrides, []);
+  assert.equal(implementAttempts(run).length, 1);
+});
+
+test('a task merged by a decision has the waiting tasks checked again', async (t) => {
+  const { fx, id } = await startParallel(t, TIERED, {
+    implement: { ...tiered('claude', 'gemini'), reviewEach: { ai: 'claude', maxRework: 0 } },
+    before: (f) => { f.limitValues.gemini = BUSY_CODEX; },
+    script: (req, role) => (role === 'review' && !isFinal(req) && taskOf(req) === 'T1' ? REJECT : undefined),
+  });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  assert.equal(taskPause(waiting, 'T1').kind, 'review_exhausted');
+  assert.equal(taskPause(waiting, 'T2').kind, 'limit_wait');
+  fx.limitValues.gemini = null;
+  await fx.engine.decide(id, { nodeId: 'implement', visit: taskPause(waiting, 'T1').visit, action: 'proceed', taskId: 'T1' });
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T1', 'T2']);
+});
+
 test('a choice on a task in a running step leaves the step running', async (t) => {
   const building = deferred();
   let signal: AbortSignal | undefined;
