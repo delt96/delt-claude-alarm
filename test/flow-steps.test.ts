@@ -1839,6 +1839,29 @@ test('a skip that cannot save the answers does not skip', async (t) => {
   assert.deepEqual(fs.readdirSync(elsewhere), []);
 });
 
+test('a skip whose run cannot be saved can be asked for again', async (t) => {
+  const fx = setup(t, { defs: [skippableWith({ review: { more: [[{ ai: 'claude' }]] } })] });
+  fx.limitValues.codex = BUSY;
+  const { id } = await fx.start({ defId: SKIPPABLE.id });
+  const waiting = await fx.pauseOf(id, 'limit_wait');
+  const files = fs.readdirSync(fx.docs);
+  const broken = t.mock.method(fx.store, 'update', () => { throw new Error('disk full'); });
+  await assert.rejects(fx.engine.resolve(id, 'check', 'skip'), { message: 'disk full' });
+  broken.mock.restore();
+  assert.deepEqual(fx.get(id), waiting);
+  assert.deepEqual(fs.readdirSync(fx.docs), files);
+
+  // A file someone else put there is not the engine's to remove.
+  const taken = path.join(fx.docs, `${id}-check-v1.md`);
+  fs.writeFileSync(taken, '남의 문서');
+  await rejectsWith(fx.engine.resolve(id, 'check', 'skip'), 'conflict', /EEXIST/);
+  assert.equal(fx.readDoc(taken), '남의 문서');
+  fs.rmSync(taken);
+
+  await fx.engine.resolve(id, 'check', 'skip');
+  assert.deepEqual((await fx.pauseOf(id, 'approve')).artifacts.map((a) => a.id), ['plan-v1', 'check-v1']);
+});
+
 test('only a review can be skipped while it waits on a limit', async (t) => {
   for (const kind of ['write', 'implement'] as const) {
     const fx = setup(t, { defs: [linearDef('no-skip', [

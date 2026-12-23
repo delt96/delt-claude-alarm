@@ -3617,6 +3617,56 @@ test('a choice saved while a call is being prepared decides that call', async (t
   assert.deepEqual(run.steps.work.attempts.map((a) => [a.ai, a.insteadOf?.model]), [['gemini', 'codex-m']]);
 });
 
+test('a pause percentage lowered while a writing call is being prepared holds the call back', async (t) => {
+  const gate = deferred();
+  const fx = setup(t, {
+    defs: [oneNode('build-only', { kind: 'implement' })],
+    limitsFor: () => {
+      fx.wt.headGate = gate.promise;
+      return busy(70);
+    },
+  });
+  const { id } = await fx.start({ defId: 'build-only' });
+  await fx.waitFor(() => fx.wt.headWaiting);
+  fx.setPolicy({ pauseAt: { codex: 60 } });
+  gate.resolve();
+  const pause = await limitWaitOf(fx, id, 'work');
+  assert.equal(pause.threshold, '5시간 사용 60% 이상이면 차단');
+  assert.deepEqual(fx.agent.calls, []);
+  assert.deepEqual(fx.get(id).steps.work.attempts, []);
+  fx.setPolicy({ pauseAt: { codex: 80 } });
+  await fx.engine.resolve(id, 'work', 'recheck');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.equal(fx.agent.calls.length, 1);
+});
+
+test('a choice for the rest of a list counts in the permission check', async (t) => {
+  const roles = [{ ...CODEX_M }, { ...GEMINI_ROLE }];
+  const def = oneNode('fallback-fix', { kind: 'implement', roles, implement: { mode: 'sequential', taskReview: { reviewers: [[{ ...CLAUDE_M }]] } } });
+  for (const [off, goesOn] of [['gemini', true], ['codex', false]] as const) {
+    const used = { claude: 5, codex: 90, gemini: 5 };
+    const fx = setup(t, { defs: [def], limitsFor: (ai) => busy(used[ai]) });
+    let reviews = 0;
+    fx.agent.script = (_req, role) => {
+      if (role === 'implement') used.gemini = 90;
+      return role === 'review' && ++reviews === 1 ? REJECT : undefined;
+    };
+    const { id } = await fx.start({ defId: def.id });
+    const pause = await limitWaitOf(fx, id, 'work');
+    assert.deepEqual(pause.blocked, [{ roles: [{ ...GEMINI_ROLE }], writes: true }]);
+    fx.setPolicy({ disabledAis: [off] });
+    await fx.engine.chooseLimit(id, 'work', { visit: pause.visit, action: 'use', picks: [{ list: 0, role: CLAUDE_M }] });
+    const run = await fx.until(id, (r) => r.status === 'done' || r.steps.work.pause !== undefined);
+    if (goesOn) {
+      assert.equal(run.status, 'done', JSON.stringify(run.steps.work.pause));
+      assert.deepEqual(callsOfRole(fx, 'fix').map((c) => c.ai), ['claude']);
+    } else {
+      const stop = run.steps.work.pause!;
+      assert.ok(stop.kind === 'failure' && stop.permission === true && /roles\(codex\)/.test(stop.error), JSON.stringify(stop));
+    }
+  }
+});
+
 test('a helper with the same list as the replaced model is not handed over', async (t) => {
   for (const action of ['use', 'ignore'] as const) {
     const always: HelperRule = { ...SCREEN_HELP, when: [[{ kind: 'deps', op: 'gte', value: 0 }]] };
@@ -3677,7 +3727,8 @@ test('a list that ran out past its limit is named whole and goes back to its own
   await fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'ignore' });
   const again = await limitWaitOf(fx, id, 'work', first.visit);
   assert.deepEqual(again, {
-    visit: again.visit, kind: 'limit_wait', ai: 'codex', reason: 'codex-m high: Codex 5시간 100% 사용', threshold: '5시간 사용 100% 이상이면 차단',
+    visit: again.visit, kind: 'limit_wait', ai: 'codex',
+    reason: 'codex-m high: Codex 5시간 100% 사용 / claude-m low: Claude 5시간 90% 사용', threshold: '5시간 사용 100% 이상이면 차단',
     resetsAt: 5_000_000, blocked: [{ roles, writes: false }], autoResume: true,
   });
   assert.deepEqual(fx.get(id).steps.work.overrides, []);
@@ -3685,6 +3736,61 @@ test('a list that ran out past its limit is named whole and goes back to its own
   await fx.engine.resolve(id, 'work', 'recheck');
   await fx.until(id, (r) => r.status === 'done');
   assert.deepEqual(fx.agent.calls.map((c) => c.ai), ['codex', 'claude']);
+});
+
+test('a list that ran out past its limit goes on as soon as any of its models may', async (t) => {
+  const reset = 5_000_000;
+  const ranOut = 'codex-m high: Codex 5시간 100% 사용';
+  for (const [name, claude, reason] of [
+    ['resets first', busy(90, reset), `${ranOut} / claude-m low: Claude 5시간 90% 사용`],
+    ['free already', busy(5), ranOut],
+  ] as const) {
+    let ran = false;
+    const roles = [{ ...CODEX_M }, { ...CLAUDE_M }];
+    const fx = setup(t, {
+      defs: [oneNode('two-models', { kind: 'write', roles })],
+      limitsFor: (ai) => (ai === 'codex' ? busy(ran ? 100 : 90) : ran ? claude : busy(90)),
+    });
+    fx.agent.script = (req) => {
+      if (req.ai !== 'codex') return undefined;
+      ran = true;
+      return FAIL('usage limit reached');
+    };
+    const { id } = await fx.start({ defId: 'two-models' });
+    const first = await limitWaitOf(fx, id, 'work');
+    assert.equal(first.resetsAt, null);
+    await fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'ignore' });
+    const again = await limitWaitOf(fx, id, 'work', first.visit);
+    await settle();
+    assert.deepEqual(again, {
+      visit: again.visit, kind: 'limit_wait', ai: 'codex', reason, threshold: '5시간 사용 100% 이상이면 차단',
+      resetsAt: again.resetsAt, blocked: [{ roles, writes: false }], autoResume: true,
+    }, name);
+    if (claude.fiveHour.usedPercent === 90) assert.equal(again.resetsAt, reset);
+    else assert.ok(again.resetsAt! > 1_000 && again.resetsAt! <= fx.get(id).steps.work.attempts[0].endedAt! + 10, String(again.resetsAt));
+    assert.deepEqual(fx.agent.calls.map((c) => c.ai), ['codex'], name);
+    assert.ok(fx.timerMs()! <= 60_000, name);
+    fx.passTime(again.resetsAt! + 60_000);
+    await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(fx.agent.calls.map((c) => c.ai), ['codex', 'claude'], name);
+  }
+});
+
+test('a picked model that ran out waits for its own reset', async (t) => {
+  const reset = 5_000_000;
+  let ran = false;
+  const fx = setup(t, {
+    defs: [oneNode('two-models', { kind: 'write', roles: [{ ...CODEX_M }, { ...CLAUDE_M }] })],
+    limitsFor: (ai) => (ai === 'gemini' ? busy(ran ? 100 : 90, reset) : ran ? null : busy(90)),
+  });
+  fx.agent.script = () => { ran = true; return FAIL('usage limit reached'); };
+  const { id } = await fx.start({ defId: 'two-models' });
+  const first = await limitWaitOf(fx, id, 'work');
+  await fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const second = await limitWaitOf(fx, id, 'work', first.visit);
+  await fx.engine.chooseLimit(id, 'work', { visit: second.visit, action: 'ignore' });
+  const { reason, resetsAt } = await limitWaitOf(fx, id, 'work', second.visit);
+  assert.deepEqual([reason, resetsAt], ['gemini-4-neon-low: Gemini 5시간 100% 사용 (그룹 한도)', reset]);
 });
 
 test('a choice made again while the call past the limit ran is kept', async (t) => {
@@ -3723,16 +3829,46 @@ test('a failure past the limit goes to a person at once', async (t) => {
     };
     const first = await stopped(visit);
     assert.deepEqual(fx.agent.roles(), ['write'], name);
-    assert.equal(fx.get(id).steps.work.overrides?.[0].ignoreLimit, true, name);
+    assert.deepEqual(fx.get(id).steps.work.overrides, [], name);
 
     await fx.engine.resolve(id, 'work', 'retry');
-    await stopped(first);
+    const again = await limitWaitOf(fx, id, 'work', first);
+    assert.deepEqual(fx.agent.roles(), ['write'], name);
+    await fx.engine.chooseLimit(id, 'work', { visit: again.visit, action: 'ignore' });
+    await stopped(again.visit);
     assert.deepEqual(fx.agent.roles(), ['write', 'write'], name);
     assert.deepEqual(fx.get(id).steps.work.attempts.map((a) => a.ignoredLimit), [true, true], name);
     await fx.engine.resolve(id, 'work', 'skip');
     const run = await fx.until(id, (r) => r.status === 'done');
     assert.equal(run.steps.work.status, 'skipped', name);
   }
+});
+
+test('a retry after a failure past the limit takes the model that is free', async (t) => {
+  const used = { claude: 90, codex: 90, gemini: 90 };
+  const roles = [{ ...CODEX_M }, { ...CLAUDE_M }];
+  const fx = setup(t, { defs: [oneNode('two-models', { kind: 'write', roles })], limitsFor: (ai) => busy(used[ai]) });
+  fx.agent.script = (req) => (req.ai === 'claude' ? undefined : FAIL('boom'));
+  const { id } = await fx.start({ defId: 'two-models' });
+  const first = await limitWaitOf(fx, id, 'work');
+  await fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'use', picks: [{ list: 0, role: GEMINI_ROLE }] });
+  const second = await limitWaitOf(fx, id, 'work', first.visit);
+  await fx.engine.chooseLimit(id, 'work', { visit: second.visit, action: 'ignore' });
+  await fx.pauseOf(id, 'failure');
+  assert.deepEqual(fx.get(id).steps.work.overrides?.map((o) => [o.use?.model, o.ignoreLimit]), [['gemini-4-neon-low', undefined]]);
+
+  await fx.engine.resolve(id, 'work', 'retry');
+  const third = await limitWaitOf(fx, id, 'work', second.visit);
+  assert.match(third.reason, /^gemini-4-neon-low: /);
+  await fx.engine.chooseLimit(id, 'work', { visit: third.visit, action: 'use', picks: [{ list: 0, role: CODEX_M }] });
+  const fourth = await limitWaitOf(fx, id, 'work', third.visit);
+  fx.store.update(id, (r) => { r.steps.work.overrides = []; });
+  await fx.engine.chooseLimit(id, 'work', { visit: fourth.visit, action: 'ignore' });
+  await fx.until(id, (r) => r.steps.work.pause?.kind === 'failure');
+  used.claude = 5;
+  await fx.engine.resolve(id, 'work', 'retry');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.calls.map((c) => c.ai), ['gemini', 'codex', 'claude']);
 });
 
 test('a task that fails past the limit is not called again on its own', async (t) => {
@@ -4209,6 +4345,31 @@ test('a write that fails when the time comes is tried again later', async (t) =>
   assert.equal(autoResumes(done).length, 1);
 });
 
+test('a check that keeps breaking off is turned off after three', async (t) => {
+  const fx = setup(t, { defs: [DRAFT], limitsFor: () => busy(90, RESET) });
+  const { id } = await fx.start({ defId: DRAFT.id });
+  const waiting = await limitWaitOf(fx, id, 'draft');
+  const broken = t.mock.method(fx.policyBox.current, 'repoPath', () => { throw new Error('policy broken'); });
+  let at = RESET + 60_000;
+  for (const checks of [1, 2, 3]) {
+    fx.passTime(at);
+    assert.equal(fx.get(id).steps.draft.limitAuto?.checks, checks);
+    assert.deepEqual(fx.pause(id), waiting);
+    at += 301_000;
+  }
+  fx.passTime(at);
+  const { limitAuto } = fx.get(id).steps.draft;
+  assert.deepEqual(limitAuto, { checks: 3, lastAt: limitAuto?.lastAt, off: true });
+  assert.deepEqual(fx.pause(id), { ...waiting, autoResume: false });
+  assert.equal(autoResumes(fx.get(id)).length, 3);
+  assert.equal(fx.timerMs(), null);
+
+  broken.mock.restore();
+  await fx.engine.chooseLimit(id, 'draft', { visit: waiting.visit, action: 'auto', on: true });
+  fx.passTime(at + 60_000);
+  await fx.until(id, (r) => r.status === 'done');
+});
+
 test('nothing goes on from a limit wait while an earlier call may still run', async (t) => {
   for (const going of ['recheck', 'use', 'ignore', 'timer'] as const) {
     const fx = setup(t, { defs: [DRAFT], limitsFor: (ai) => (ai === 'codex' ? busy(90, RESET) : null), confirmEnded: async () => 'unknown' });
@@ -4269,6 +4430,55 @@ test('a review skipped at a limit wait does not go on by itself later', async (t
   assert.deepEqual(fx.get(id), waiting);
   assert.deepEqual(autoResumes(waiting), []);
   assert.deepEqual(fx.agent.roles(), ['write']);
+});
+
+test('a skipped review starts its next wait with a new count', async (t) => {
+  let reset = RESET;
+  const fx = setup(t, { defs: [REVIEW_WAIT], limitsFor: (ai) => (ai === 'codex' ? busy(90, reset) : null) });
+  const { id } = await fx.start({ defId: REVIEW_WAIT.id });
+  let { visit } = await limitWaitOf(fx, id, 'check');
+  let at = RESET + 60_000;
+  const checkAgain = async () => {
+    reset = at + 10_000;
+    fx.passTime(at);
+    at += 301_000;
+    const pause = await limitWaitOf(fx, id, 'check', visit);
+    ({ visit } = pause);
+    return pause.autoResume;
+  };
+  for (const checks of [1, 2]) {
+    assert.equal(await checkAgain(), true);
+    assert.equal(fx.get(id).steps.check.limitAuto?.checks, checks);
+  }
+  await fx.engine.resolve(id, 'check', 'skip');
+  await fx.pauseOf(id, 'approve');
+  assert.equal(fx.get(id).steps.check.limitAuto, undefined);
+  await fx.engine.decide(id, { nodeId: 'approve', visit: fx.pause(id).visit, action: 'reject', comment: '다시' });
+  ({ visit } = await limitWaitOf(fx, id, 'check', visit));
+  assert.equal(await checkAgain(), true);
+  assert.equal(fx.get(id).steps.check.limitAuto?.checks, 1);
+});
+
+test('a choice that still applies stays active after a rejection', async (t) => {
+  for (const action of ['use', 'ignore'] as const) {
+    let reset = RESET;
+    const fx = setup(t, { defs: [REVIEW_WAIT], limitsFor: (ai) => (ai === 'codex' ? busy(90, reset) : null) });
+    const { id } = await fx.start({ defId: REVIEW_WAIT.id });
+    const first = await limitWaitOf(fx, id, 'check');
+    reset = RESET + 7_200_000;
+    fx.passTime(RESET + 60_000);
+    const { visit } = await limitWaitOf(fx, id, 'check', first.visit);
+    await fx.engine.chooseLimit(id, 'check', action === 'use' ? { visit, action, picks: [{ list: 0, role: CLAUDE_M }] } : { visit, action });
+    await fx.pauseOf(id, 'approve');
+    const shown = fx.pause(id).visit;
+    await fx.engine.decide(id, { nodeId: 'approve', visit: shown, action: 'reject', comment: '다시' });
+    const run = await fx.until(id, (r) => (r.steps.approve.pause?.visit ?? 0) > shown);
+    assert.equal(run.steps.check.overrides?.length, 1);
+    const chosen = action === 'use' ? 'use_model' : 'ignore_limit';
+    assert.deepEqual(run.decisions.map((d) => [d.action, d.active]), [['auto_resume', false], [chosen, true], ['reject', true]]);
+    assert.equal(run.steps.check.attempts.length, 2);
+    assert.ok(run.steps.check.attempts.every((a) => (action === 'use' ? a.insteadOf?.model === 'codex-m' : a.ignoredLimit)));
+  }
 });
 
 test('a step answer with an old visit is refused', async (t) => {

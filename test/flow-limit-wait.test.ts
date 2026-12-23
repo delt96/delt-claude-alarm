@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dueWaits, mergeWaits, openWait, overrideFor, putOverride, sameRoles, servingRoles, waitLists } from '../src/flow/limit-wait.js';
+import { dueWaits, mergeWaits, openWait, overrideFor, putOverride, sameRoles, servingEach, servingRoles, waitLists } from '../src/flow/limit-wait.js';
 import type { FlowRun, LimitAuto, LimitWait, RoleList, RoleOverride, StepNode, StepState, TaskState } from '../src/flow/types.js';
 import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
@@ -27,6 +27,18 @@ test('the called list follows what the person picked', () => {
   assert.deepEqual(servingRoles(roles, override(roles, { use: GEMINI })), [GEMINI]);
   assert.deepEqual(servingRoles(roles, override(roles, { ignoreLimit: true })), [CODEX]);
   assert.deepEqual(servingRoles(roles, override(roles, { use: GEMINI, ignoreLimit: true })), [GEMINI]);
+});
+
+test('a choice for the rest of a list stands in for that rest', () => {
+  const roles = [CODEX, GEMINI, CLAUDE];
+  const other = { ...CLAUDE, effort: 'high' };
+  const each = (...overrides: RoleOverride[]) => servingEach(roles, emptyStep('build', { overrides }));
+  assert.deepEqual(servingEach(roles, undefined), roles);
+  assert.deepEqual(each(override([GEMINI], { use: other })), roles);
+  assert.deepEqual(each(override([GEMINI, CLAUDE], { use: other })), [CODEX, other]);
+  assert.deepEqual(each(override([GEMINI, CLAUDE], { ignoreLimit: true })), [CODEX, GEMINI]);
+  assert.deepEqual(each(override(roles, { use: other })), [other]);
+  assert.deepEqual(each(override([CLAUDE], { use: CODEX }), override([GEMINI, CLAUDE], { use: other })), [CODEX, other, CODEX]);
 });
 
 test('a new choice takes the place of the earlier one for the same list only', () => {

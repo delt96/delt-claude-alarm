@@ -20,6 +20,13 @@ export function servingRoles(roles: RoleList, override?: RoleOverride): RoleList
   return override?.ignoreLimit ? roles.slice(0, 1) : roles;
 }
 
+// A fix and a loop call just the rest of a writing list, so a choice for that rest stands in for it.
+export function servingEach(roles: RoleList, step: StepState | undefined): RoleList {
+  const chosen = roles.map((_, i) => roles.slice(i)).filter((rest) => overrideFor(step, rest));
+  if (chosen.length === 0) return roles;
+  return [...roles.slice(0, -chosen[0].length), ...chosen.flatMap((rest) => servingRoles(rest, overrideFor(step, rest)))];
+}
+
 export function putOverride(step: StepState, next: RoleOverride): void {
   step.overrides = [...(step.overrides ?? []).filter((o) => !sameRoles(o.roles, next.roles)), next];
 }
@@ -66,9 +73,11 @@ export function waitLists(run: FlowRun, nodeId: string, pause: LimitWait): Limit
   return lists.length === 1 ? lists : null;
 }
 
+export const outOfChecks = (auto: LimitAuto): boolean => auto.checks >= MAX_CHECKS;
+
 export function openWait(spot: { limitAuto?: LimitAuto }, wait: LimitWait): LimitWait {
   const auto = spot.limitAuto;
-  if (auto && auto.checks >= MAX_CHECKS) auto.off = true;
+  if (auto && outOfChecks(auto)) auto.off = true;
   return { ...wait, autoResume: !auto?.off };
 }
 

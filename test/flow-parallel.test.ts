@@ -1289,6 +1289,26 @@ test('a task that ran out past its limit waits for a person', async (t) => {
   assert.equal(implementAttempts(run).length, 1);
 });
 
+test('a retried task looks at the limit again after a failure past it', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    before: (f) => { f.limitValues.codex = BUSY_CODEX; },
+    script: (req, role) => (role === 'implement' && req.ai === 'codex' ? { status: 'failed', text: null, error: 'boom' } : undefined),
+  });
+  const { visit } = taskPause(await limitWaiting(fx, id), 'T1');
+  await fx.engine.chooseLimit(id, 'implement', { taskId: 'T1', visit, action: 'ignore' });
+  const failed = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  const stop = taskPause(failed, 'T1');
+  assert.deepEqual(stop, { visit: stop.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' });
+  assert.deepEqual(failed.steps.implement.overrides, []);
+
+  await fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: stop.visit });
+  const waiting = await limitWaiting(fx, id);
+  assert.equal(implementAttempts(waiting).length, 1);
+  await fx.engine.chooseLimit(id, 'implement', { taskId: 'T1', visit: taskPause(waiting, 'T1').visit, ...useFirst(CLAUDE_ROLE) });
+  const done = await fx.until(id, allMerged);
+  assert.deepEqual(implementAttempts(done).map((a) => [a.model, a.ignoredLimit]), [['codex-m', true], ['claude-m', undefined]]);
+});
+
 test('a task merged by a decision has the waiting tasks checked again', async (t) => {
   // A task that changed nothing is found merged already when the step is entered again, so it never reaches the merge queue.
   for (const empty of [false, true]) {
