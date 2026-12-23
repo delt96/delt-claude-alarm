@@ -70,6 +70,7 @@
 .ask-title { font-weight: 600; }
 .ask:only-child > .ask-title { display: none; }
 .ask:only-child > .ask-title + * { margin-top: 0; }
+.ask-tool { color: var(--muted); font: 12px/1.5 var(--mono); font-variant-ligatures: none; }
 .ask-view { max-height: 160px; overflow: auto; padding: 10px 12px; border-radius: var(--r-ctl); background: var(--code); scrollbar-width: thin; scrollbar-color: var(--control) transparent; }
 /* No ligatures: they would show other characters than the ones that run. */
 .ask-view > pre { font: 13px/1.55 var(--mono); font-variant-ligatures: none; white-space: pre-wrap; }

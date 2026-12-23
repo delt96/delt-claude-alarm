@@ -11,6 +11,18 @@ export function openPermissions(sessionId) {
   return (state.permissionRequests[sessionId] ?? []).filter((r) => !r.resolved).sort((a, b) => a.timestamp - b.timestamp);
 }
 
+// Characters without a shape of their own, and those that turn the direction of the text: with them a card would show
+// something else than what is allowed. The blank letters of Hangul have no other property than the last one, and the
+// blank Braille pattern and the object replacement character have none.
+const HIDDEN = /(?!\r?\n|[\t ])[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800\ufffc]/gu;
+
+function writeOut(text) {
+  return text.replace(HIDDEN, (character) => {
+    const code = character.codePointAt(0).toString(16);
+    return code.length > 4 ? `\\u{${code}}` : `\\u${code.padStart(4, '0')}`;
+  });
+}
+
 // Only this server's: another one could give its card any name and leave out the rest.
 const isNotify = (toolName) => toolName === 'mcp__claude-alarm__notify';
 
@@ -18,15 +30,15 @@ export function formatToolName(toolName, inputPreview) {
   if (isNotify(toolName)) {
     try {
       const { title } = JSON.parse(inputPreview);
-      if (title) return title;
+      if (isText(title)) return writeOut(title);
     } catch {
       // The preview of a long input is cut off, which is no JSON any more.
       const title = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(inputPreview);
-      if (title) return title[1];
+      if (title) return writeOut(title[1]);
     }
   }
   const mcp = /__([^_]+)$/.exec(toolName);
-  return mcp ? mcp[1].charAt(0).toUpperCase() + mcp[1].slice(1) : toolName;
+  return writeOut(mcp ? mcp[1].charAt(0).toUpperCase() + mcp[1].slice(1) : toolName);
 }
 
 const isText = (value) => typeof value === 'string' && value !== '';
@@ -53,7 +65,7 @@ function codeOf(toolName, input) {
   return [
     ...first.map((name) => drawn[name](input[name])),
     ...others.map((name) => `${name}: ${isText(input[name]) ? input[name] : JSON.stringify(input[name])}`),
-  ].join('\n');
+  ].map(writeOut).join('\n');
 }
 
 // A long input arrives cut off, which is no JSON any more. The known fields are still read from it.
@@ -62,20 +74,20 @@ function cutCode(raw) {
   const read = (...names) => Object.fromEntries(names.map((name) => [name, field(name)]).filter(([, value]) => value));
   if (field('command')) return codeOf('Bash', read('command'));
   if (field('file_path')) return codeOf(field('content') ? 'Write' : 'Edit', read('file_path', 'old_string', 'new_string', 'content'));
-  return field('pattern') || field('content') || raw;
+  return writeOut(field('pattern') || field('content') || raw);
 }
 
-// { said: markdown, code: the exact characters }
+// { said: markdown, code: the exact characters }, both with the hidden ones written out
 export function previewOf(toolName, raw) {
   if (!raw) return { said: '', code: '' };
   let input = null;
   try { input = JSON.parse(raw); } catch {}
   const isObject = typeof input === 'object' && input !== null;
   if (!isNotify(toolName)) return { said: '', code: isObject ? codeOf(toolName, input) : cutCode(raw) };
-  if (!isObject) return { said: /"message"\s*:\s*"((?:[^"\\]|\\.)*)"?/.exec(raw)?.[1] ?? '', code: '' };
+  if (!isObject) return { said: writeOut(/"message"\s*:\s*"((?:[^"\\]|\\.)*)"?/.exec(raw)?.[1] ?? ''), code: '' };
   // The title is the name of the card.
   const others = Object.entries(input).filter(([name, value]) => !(isText(value) && (name === 'title' || name === 'message')));
-  return { said: isText(input.message) ? input.message : '', code: codeOf(toolName, Object.fromEntries(others)) };
+  return { said: isText(input.message) ? writeOut(input.message) : '', code: codeOf(toolName, Object.fromEntries(others)) };
 }
 
 export function permissionHtml(sessionId, { requestId, toolName, description, inputPreview, choices, sent }) {
@@ -88,10 +100,12 @@ export function permissionHtml(sessionId, { requestId, toolName, description, in
         + button('perm-deny bad', 'deny', esc(t('perm.deny')) + key('Esc'))
         + button('perm-answered bare', 'dismiss request', esc(t('perm.answered')), ` title="${esc(t('perm.answeredTip'))}"`);
     }
-    if (sent !== null) return `<span class="muted">${esc(t('perm.sent', { choice: choices.find((c) => c.id === sent)?.label ?? sent }))}</span>`;
-    return choices.map(({ id, label }) => button('perm-choice', `choice ${id}`, esc(label), ` data-choice-id="${esc(id)}"`)).join('');
+    if (sent !== null) return `<span class="muted">${esc(t('perm.sent', { choice: writeOut(choices.find((c) => c.id === sent)?.label ?? sent) }))}</span>`;
+    return choices.map(({ id, label }) => button('perm-choice', `choice ${id}`, esc(writeOut(label)), ` data-choice-id="${esc(id)}"`)).join('');
   };
-  return (choices && description ? `<p>${esc(description)}</p>` : '')
+  // The title only has the last part of such a name, which any server can give to its tool.
+  return (toolName.startsWith('mcp__') ? `<p class="ask-tool">${esc(writeOut(toolName))}</p>` : '')
+    + (choices && description ? `<p>${esc(writeOut(description))}</p>` : '')
     + (said || code ? `<div class="ask-view">${said && readingHtml(said)}${code && `<pre><code>${esc(code)}</code></pre>`}</div>` : '')
     + `<div class="acts">${acts()}</div>`;
 }
@@ -134,7 +148,7 @@ export function dismissPermission(sessionId, requestId) {
   answer({ type: 'permission_dismiss', sessionId, requestId }, (message) => settle(message, { outcome: 'dismissed' }));
 }
 
-const summary = ({ toolName, description }) => `${toolName}: ${description}`;
+const summary = ({ toolName, description }) => writeOut(`${toolName}: ${description}`);
 
 function tell(notice) {
   state.notifications.unshift({ level: 'warning', ...notice });

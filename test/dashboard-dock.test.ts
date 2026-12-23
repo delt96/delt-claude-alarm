@@ -787,6 +787,65 @@ test('every argument is on the card', () => {
   assert.equal(code('constructor', { command: 'ls' }), 'command: ls');
 });
 
+test('what cannot be seen is written out', () => {
+  const code = (command: string) => preview('Bash', { command }).code.slice(2);
+  const written: Record<string, string> = {
+    'a\u202egpj.exe': 'a\\u202egpj.exe',
+    'a\u2066b\u2069': 'a\\u2066b\\u2069',
+    'a\u200bb\u200cc\u2060d\ufeffe': 'a\\u200bb\\u200cc\\u2060d\\ufeffe',
+    'a\u00a0b\u3000c\u2028d': 'a\\u00a0b\\u3000c\\u2028d',
+    'a\u0000b\u001b[2Kc\u007fd\u0085': 'a\\u0000b\\u001b[2Kc\\u007fd\\u0085',
+    'a\u00adb\u034fc\ue000d': 'a\\u00adb\\u034fc\\ue000d',
+    '\u{e0041}\u{1d173}': '\\u{e0041}\\u{1d173}',
+    '\ud83d': '\\ud83d',
+    'rm a\rls': 'rm a\\u000dls',
+    'rm\u2800-rf\ufffc': 'rm\\u2800-rf\\ufffc',
+  };
+  for (const [command, text] of Object.entries(written)) assert.equal(code(command), text);
+  for (const same of ['a b\tc\nd', 'a\r\nb', '한글 \u1112\u1161\u11ab ㄱㄴ ñ', 'https://a.test/?q=1&b=%20', '😀 👍🏽 🇰🇷 ✅']) assert.equal(code(same), same);
+  assert.equal(code('\u1160\u3164\uffa0'), '\\u1160\\u3164\\uffa0', 'letters of Hangul that are blank');
+  assert.equal(code('👩\u200d💻 ⚠\ufe0f'), '👩\\u200d💻 ⚠\\ufe0f', 'the parts of a joined emoji');
+});
+
+test('it is written out in every place of the card that tells what is allowed', async () => {
+  const page = await open();
+  const hidden = '\u202e';
+  const shown = '\\u202e';
+  const read = (id: string) => page.$('[data-req-id="' + id + '"]').closest('.ask').textContent;
+  await page.receive(ask('r1', { toolName: 'mcp__a__del' + hidden, inputPreview: JSON.stringify({ ['na' + hidden + 'me']: 'val' + hidden, list: ['in' + hidden] }) }));
+  assert.equal(cards(page)[0].querySelector('pre').textContent, 'na' + shown + 'me: val' + shown + '\nlist: ["in' + shown + '"]');
+  assert.equal(cards(page)[0].querySelector('.ask-tool').textContent, 'mcp__a__del' + shown);
+  assert.equal(line(page)![0], 'Del' + shown + ' needs your permission');
+  await page.receive(ask('r2', { toolName: 'Ba' + hidden + 'sh', inputPreview: 'cut' + hidden }));
+  await page.receive(ask('r3', { toolName: 'mcp__claude-alarm__notify', inputPreview: JSON.stringify({ title: 'T' + hidden, message: 'M' + hidden }) }));
+  await page.receive(ask('r4', { toolName: 'Edit', inputPreview: JSON.stringify({ file_path: 'f' + hidden, old_string: 'o\r', new_string: 'n' + hidden }) }));
+  await page.receive(command('r5', { description: 'D' + hidden, choices: [{ id: '0', label: 'L' + hidden }] }));
+  assert.equal(cards(page)[3].querySelector('pre').textContent, 'f' + shown + '\n- o\\u000d\n+ n' + shown);
+  for (const id of ['r1', 'r2', 'r3', 'r4', 'r5']) assert.ok(!read(id).includes(hidden), id);
+  for (const part of ['T' + shown, 'M' + shown]) assert.ok(read('r3').includes(part), part);
+  for (const part of ['D' + shown, 'L' + shown]) assert.ok(read('r5').includes(part), part);
+  assert.ok(page.state.notifications.every((n: any) => !n.message.includes(hidden)));
+  await press(page, page.$('[data-choice-id="0"]'));
+  assert.ok(cards(page)[4].textContent.includes('Sent: L' + shown));
+});
+
+test('the card of an MCP tool has the whole name of the tool', async () => {
+  const page = await open();
+  const tools = () => cards(page).map((card) => [card.querySelector('.ask-title').textContent, card.querySelector('.ask-tool')?.textContent]);
+  await page.receive(ask('r1'));
+  await page.receive(ask('r2', { toolName: 'mcp__other__Bash' }));
+  await page.receive(ask('r3', { toolName: 'mcp__drive__create_file' }));
+  await page.receive(ask('r4', { toolName: 'mcp__claude-alarm__notify', inputPreview: '{"title":"Bash","message":"x"}' }));
+  await page.receive(ask('r5', { toolName: 'mcp__a__<b>x</b>' }));
+  assert.deepEqual(tools(), [
+    ['Bash needs your permission', undefined],
+    ['Bash needs your permission', 'mcp__other__Bash'],
+    ['mcp__drive__create_file needs your permission', 'mcp__drive__create_file'],
+    ['Bash needs your permission', 'mcp__claude-alarm__notify'],
+    ['<b>x</b> needs your permission', 'mcp__a__<b>x</b>'],
+  ]);
+});
+
 test('only what a notification of claude-alarm says is drawn as markdown', async () => {
   const page = await open();
   const input = { title: 'Deployed', message: 'All **good** <i>x</i>', level: 'success' };
