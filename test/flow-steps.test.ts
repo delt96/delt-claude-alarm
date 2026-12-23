@@ -840,61 +840,58 @@ const THREE_REVIEWERS = linearDef('three-reviewers', [
   { id: 'check', kind: 'review', ai: 'codex', review: { more: [[{ ai: 'gemini' }], [{ ai: 'claude' }]] } },
 ]);
 
-// One reviewer answered, one is over its limit and one failed without its end being confirmed.
-async function mixedRound(t: Parameters<typeof setup>[0], handle: boolean) {
-  const fx = setup(t, { defs: [THREE_REVIEWERS] });
+// One reviewer answers, one is over its limit and the first call of the last one ends without its end being confirmed.
+async function mixedRound(t: Parameters<typeof setup>[0], first: Partial<AgentResult>, onFail?: { mode: 'skip' } | { mode: 'retry'; times: number }) {
+  const def = structuredClone(THREE_REVIEWERS);
+  if (onFail) def.nodes[1].onFail = onFail;
+  const fx = setup(t, { defs: [def], confirmEnded: async () => 'unknown' });
   fx.limitValues.gemini = BUSY;
-  let claudeCalls = 0;
+  let called = false;
   fx.agent.script = (req, role) => {
-    if (role !== 'review' || req.ai !== 'claude') return undefined;
-    claudeCalls += 1;
-    if (claudeCalls === 2) return FAIL('두 번째 실패');
-    if (claudeCalls > 2) return undefined;
-    if (handle) req.onHandle({ kind: 'process', pid: 7, parentPid: 1, creationTime: 'c' });
-    return { ...FAIL('끊김'), terminationConfirmed: false };
+    if (role !== 'review' || req.ai !== 'claude' || called) return undefined;
+    called = true;
+    req.onHandle({ kind: 'process', pid: 7, parentPid: 1, creationTime: 'c' });
+    return { ...first, terminationConfirmed: false };
   };
   const { id } = await fx.start({ defId: 'three-reviewers' });
-  await fx.pauseOf(id, 'limit_wait');
-  fx.limitValues.gemini = null;
+  await fx.until(id, (r) => r.steps.check.pause !== undefined);
   return { fx, id };
 }
 
-test('review: a recheck does not call a reviewer whose last call may still run', async (t) => {
-  const { fx, id } = await mixedRound(t, false);
-  assert.deepEqual(reviewsBy(fx), ['claude', 'codex']);
-  await rejectsWith(fx.engine.resolve(id, 'check', 'recheck'), 'conflict', /이전 AI 호출의 종료를 확인하지 못함\(check 호출 \d\)/);
-  await settle();
-  const held = fx.get(id);
-  assert.deepEqual(reviewsBy(fx), ['claude', 'codex']);
-  assert.equal(held.steps.check.pause?.kind, 'limit_wait');
-  assert.deepEqual(held.steps.check.reviewRounds?.[''].results.map((r) => r?.by), ['codex-m high', undefined, undefined]);
+test('review: a reviewer whose last call may still run stops the step as a failure, not a limit wait', async (t) => {
+  for (const onFail of [undefined, { mode: 'retry', times: 2 }, { mode: 'skip' }] as const) {
+    const { fx, id } = await mixedRound(t, FAIL('끊김'), onFail);
+    const pause = fx.pause(id);
+    assert.ok(pause.kind === 'failure' && /끊김/.test(pause.error), JSON.stringify(pause));
+    assert.equal(fx.get(id).steps.check.status, 'failed');
+    fx.limitValues.gemini = null;
+    const refused = /이전 AI 호출의 종료를 확인하지 못함\(check 호출 \d\)/;
+    await rejectsWith(fx.engine.resolve(id, 'check', 'retry'), 'conflict', refused);
+    await rejectsWith(fx.engine.resolve(id, 'check', 'skip'), 'conflict', refused);
+    await fx.engine.resolve(id, 'check', 'recheck');
+    await rejectsWith(fx.engine.resolve(id, 'check', 'retry'), 'conflict', refused);
+    await settle();
+    assert.deepEqual(reviewsBy(fx), ['claude', 'codex']);
+    assert.deepEqual(fx.get(id).steps.check.reviewRounds?.[''].results.map((r) => r?.by), ['codex-m high', undefined, undefined]);
 
-  await fx.engine.decide(id, { nodeId: 'check', visit: fx.pause(id).visit, action: 'release' });
-  const failed = await fx.pauseOf(id, 'failure');
-  assert.deepEqual(reviewsBy(fx), ['claude', 'claude', 'codex', 'gemini']);
-  assert.equal(failed.finishedAt, undefined);
-  assert.equal(failed.steps.check.attempts.filter((a) => a.termination === 'abandoned').length, 1);
-  // A call let go of no longer holds back a later retry of the run that went on.
+    fx.termination.confirmEnded = async () => 'ended';
+    await fx.engine.resolve(id, 'check', 'recheck');
+    await fx.engine.resolve(id, 'check', 'retry');
+    await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(reviewsBy(fx), ['claude', 'claude', 'codex', 'gemini']);
+  }
+});
+
+test('review: an answer whose call may still run also stops a limited round as a failure', async (t) => {
+  const { fx, id } = await mixedRound(t, {});
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.error === '이전 AI 호출의 종료를 확인하지 못함', JSON.stringify(pause));
+  fx.limitValues.gemini = null;
+  fx.termination.confirmEnded = async () => 'ended';
+  await fx.engine.resolve(id, 'check', 'recheck');
   await fx.engine.resolve(id, 'check', 'retry');
   await fx.until(id, (r) => r.status === 'done');
-  assert.deepEqual(reviewsBy(fx), ['claude', 'claude', 'claude', 'codex', 'gemini']);
-});
-
-test('review: a recheck that confirms the end of the last call goes on', async (t) => {
-  const { fx, id } = await mixedRound(t, true);
-  await fx.engine.resolve(id, 'check', 'recheck');
-  await fx.pauseOf(id, 'failure');
-  assert.equal(fx.confirmCalls.length, 1);
-  assert.deepEqual(reviewsBy(fx), ['claude', 'claude', 'codex', 'gemini']);
-});
-
-test('review: a limit wait without an open call has nothing to release', async (t) => {
-  const fx = setup(t, { defs: [THREE_REVIEWERS] });
-  fx.limitValues.gemini = BUSY;
-  const { id } = await fx.start({ defId: 'three-reviewers' });
-  await fx.pauseOf(id, 'limit_wait');
-  await rejectsWith(fx.engine.decide(id, { nodeId: 'check', visit: fx.pause(id).visit, action: 'release' }), 'bad_request', /해제할 것이 없음/);
-  assert.equal(fx.get(id).steps.check.pause?.kind, 'limit_wait');
+  assert.deepEqual(reviewsBy(fx), ['claude', 'codex', 'gemini']);
 });
 
 const CONDUCTED_APPROVAL = conducted(linearDef('conducted-approval', [

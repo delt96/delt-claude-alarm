@@ -573,6 +573,7 @@ async function reviewRound(
     if (!ctx.progress((s) => { (s.reviewRounds ??= {})[key] = round; })) return { outcome: STALE };
   }
   const missing = ctx.run().steps[nodeId].reviewRounds![key].results.flatMap((r, i) => (r === null ? [i] : []));
+  const unended = new Set<number>();
   const outcomes = await Promise.all(missing.map(async (i): Promise<StepOutcome | null> => {
     const c = await ctx.callAgent({
       roles: reviewers[i], limitKind: 'review', brief, writes: false,
@@ -580,6 +581,7 @@ async function reviewRound(
       outputSchema: REVIEW_SCHEMA, keepThread: false, role: 'review',
     });
     const bad = notCompleted(c);
+    if (c.type === 'ok' && !c.result.terminationConfirmed) unended.add(i);
     if (bad || c.type !== 'ok') return bad ?? STALE;
     const verdict = readVerdict(c.result);
     if (!verdict) return failAttempt(ctx, c.attemptId, REVIEW_SHAPE_ERROR);
@@ -591,6 +593,11 @@ async function reviewRound(
   }));
   const stopped = outcomes.filter((o): o is StepOutcome => o !== null);
   const first = STOP_ORDER.map((type) => stopped.find((o) => o.type === type)).find((o) => o !== undefined) ?? stopped[0];
+  // A review step must not wait on a limit then: its recheck starts calls without the check for an unconfirmed end that a retry makes.
+  if (first && first.type !== 'stale' && key === '' && unended.size > 0) {
+    const own = outcomes.find((o, at) => unended.has(missing[at]) && o?.type === 'fail');
+    return { outcome: own ?? fail('이전 AI 호출의 종료를 확인하지 못함') };
+  }
   if (first) return { outcome: first };
   const results = ctx.run().steps[nodeId].reviewRounds?.[key]?.results;
   if (!results || results.some((r) => r === null)) return { outcome: STALE };

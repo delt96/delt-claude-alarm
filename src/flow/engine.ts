@@ -853,19 +853,6 @@ export class FlowEngine extends EventEmitter {
         break;
       }
       case 'release': {
-        if (pause.kind === 'limit_wait' && node.kind === 'review') {
-          // Reviewers write nothing, so unlike a failed step the run can go on past a call that may still be going.
-          if (resumeBlocked()) return;
-          this.write(runId, (r) => {
-            this.abandonCalls(r);
-            consume(r);
-            const s = r.steps[d.nodeId];
-            delete s.retryBlockedReason;
-            s.status = 'running';
-            r.status = 'running';
-          });
-          break;
-        }
         if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
         this.write(runId, (r) => {
           this.abandonCalls(r);
@@ -939,14 +926,6 @@ export class FlowEngine extends EventEmitter {
       return;
     }
     if (action === 'recheck') {
-      // Reviewers run at once, so one can wait on a limit while the call of another may still be going.
-      if (nodeOf(run.definition, nodeId)?.kind === 'review' && this.retryBlock(run, nodeId)) {
-        await this.inspect(runId);
-        const checked = this.mustGet(runId);
-        if (checked.finishedAt !== undefined) return;
-        const blocked = this.retryBlock(checked, nodeId);
-        if (blocked) throw conflict(blocked);
-      }
       if (this.blockResume(runId, run, nodeId)) return;
       this.resumeStep(runId, nodeId);
       return;
@@ -1181,12 +1160,11 @@ export class FlowEngine extends EventEmitter {
     return true;
   }
 
-  // A task's calls (lane set) hold back only that task: see taskRetryBlock. An abandoned call holds back nothing: the only
-  // unfinished run that has one is a run a person let go on past it (release at a review's limit wait).
+  // A task's calls (lane set) hold back only that task: see taskRetryBlock.
   private retryBlock(run: FlowRun, nodeId: string): string | null {
     const liveSide = this.liveSideIds(run.id);
     const open = Object.values(run.steps).flatMap((s) => s.attempts
-      .filter((a) => a.lane === undefined && !liveSide.has(a.id) && isOpen(a)).map((a) => `${s.nodeId} 호출 ${a.no}`));
+      .filter((a) => a.lane === undefined && !liveSide.has(a.id) && (isOpen(a) || a.termination === 'abandoned')).map((a) => `${s.nodeId} 호출 ${a.no}`));
     const reason = run.steps[nodeId]?.retryBlockedReason;
     if (open.length > 0) return `이전 AI 호출의 종료를 확인하지 못함(${open.join(', ')})${reason ? `: ${reason}` : ''}`;
     return reason ?? null;
