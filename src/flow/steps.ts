@@ -601,7 +601,8 @@ async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFi
 }
 
 // Limit waits come after the other pauses: going on from a wait calls every reviewer without an answer, so one stopped for another reason would
-// be called again before anyone saw why it stopped.
+// be called again before anyone saw why it stopped. A plain failure is last on purpose: that same call is its retry, while handling it first could
+// let onFail skip the step over a reviewer that only waits.
 function firstStop(stopped: StepOutcome[]): StepOutcome | undefined {
   const pauses = stopped.flatMap((o) => (o.type === 'pause' ? [o.pause] : []));
   const other = pauses.find(({ kind }) => kind !== 'limit_wait');

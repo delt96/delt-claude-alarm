@@ -3641,3 +3641,151 @@ test('a helper with the same list as the replaced model is not handed over', asy
   assert.ok(pause.kind === 'failure' && pause.permission === true, JSON.stringify(pause));
   assert.deepEqual(pause.error.split('\n').map((line) => /implement\.helpers\[0\]\.roles\(codex\)/.test(line)), [true]);
 });
+
+test('a call past the limit that really ran out waits again and keeps the picked model', async (t) => {
+  const def = linearDef('draft-only', [
+    { id: 'draft', kind: 'write', roles: [{ ...CODEX_M }], onFail: { mode: 'retry', times: 2 } }, { id: 'report', kind: 'report' },
+  ]);
+  const used = { claude: 90, codex: 90 };
+  const fx = setup(t, { defs: [def], limitsFor: (ai) => busy(ai === 'claude' ? used.claude : used.codex, 5_000_000) });
+  fx.agent.script = () => { used.claude = 100; return FAIL('usage limit reached'); };
+  const { id } = await fx.start({ defId: def.id });
+  const first = await limitWaitOf(fx, id, 'draft');
+  await fx.engine.chooseLimit(id, 'draft', { visit: first.visit, action: 'use', picks: [{ list: 0, role: CLAUDE_M }] });
+  const second = await limitWaitOf(fx, id, 'draft', first.visit);
+  await fx.engine.chooseLimit(id, 'draft', { visit: second.visit, action: 'ignore' });
+  await limitWaitOf(fx, id, 'draft', second.visit);
+  const step = fx.get(id).steps.draft;
+  assert.equal(fx.agent.calls.length, 1);
+  assert.equal(step.attempts[0].ignoredLimit, true);
+  assert.deepEqual([step.attempts[0].outcome, step.attempts[0].error], ['failed', 'usage limit reached']);
+  assert.deepEqual(step.overrides?.map((o) => [o.use?.model, o.ignoreLimit]), [['claude-m', undefined]]);
+  assert.ok(step.pause?.kind === 'limit_wait' && /100% 사용/.test(step.pause.reason));
+});
+
+test('a list that ran out past its limit is named whole and goes back to its own order', async (t) => {
+  const roles = [{ ...CODEX_M }, { ...CLAUDE_M }];
+  const used = { claude: 90, codex: 90 };
+  const fx = setup(t, { defs: [oneNode('two-models', { kind: 'write', roles })], limitsFor: (ai) => busy(ai === 'claude' ? used.claude : used.codex, 5_000_000) });
+  fx.agent.script = (req) => {
+    if (req.ai !== 'codex') return undefined;
+    used.codex = 100;
+    return FAIL('usage limit reached');
+  };
+  const { id } = await fx.start({ defId: 'two-models' });
+  const first = await limitWaitOf(fx, id, 'work');
+  await fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'ignore' });
+  const again = await limitWaitOf(fx, id, 'work', first.visit);
+  assert.deepEqual(again, {
+    visit: again.visit, kind: 'limit_wait', ai: 'codex', reason: 'codex-m high: Codex 5시간 100% 사용', threshold: '5시간 사용 100% 이상이면 차단',
+    resetsAt: 5_000_000, blocked: [{ roles, writes: false }],
+  });
+  assert.deepEqual(fx.get(id).steps.work.overrides, []);
+  used.claude = 10;
+  await fx.engine.resolve(id, 'work', 'recheck');
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.calls.map((c) => c.ai), ['codex', 'claude']);
+});
+
+test('a choice made again while the call past the limit ran is kept', async (t) => {
+  const used = { codex: 90 };
+  const fx = setup(t, { defs: [oneNode('draft-only', { kind: 'write' })], limitsFor: () => busy(used.codex) });
+  const { id } = await fx.start({ defId: 'draft-only' });
+  const { visit } = await limitWaitOf(fx, id, 'work');
+  fx.agent.script = () => {
+    fx.store.update(id, (r) => { r.steps.work.overrides![0].at = 999_999; });
+    used.codex = 100;
+    return FAIL('usage limit reached');
+  };
+  await fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' });
+  await limitWaitOf(fx, id, 'work', visit);
+  assert.deepEqual(fx.get(id).steps.work.overrides?.map((o) => [o.ignoreLimit, o.at]), [[true, 999_999]]);
+});
+
+test('a failure past the limit goes to a person at once', async (t) => {
+  for (const [name, onFail, conductor] of [
+    ['retry', { mode: 'retry', times: 2 }, undefined],
+    ['skip', { mode: 'skip' }, undefined],
+    ['conductor', { mode: 'ask' }, { roles: [{ ...CLAUDE_M }] }],
+  ] as const) {
+    const fx = setup(t, { defs: [{ ...oneNode('draft-only', { kind: 'write', onFail }), ...(conductor && { conductor }) }] });
+    fx.limitValues.codex = BUSY_CODEX;
+    fx.agent.script = (_req, role) => (role === 'write' ? FAIL('boom') : undefined);
+    const { id } = await fx.start({ defId: 'draft-only' });
+    const { visit } = await limitWaitOf(fx, id, 'work');
+    await fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' });
+    const stopped = async (after: number) => {
+      const run = await fx.until(id, (r) => r.steps.work.pause?.kind === 'failure' && r.steps.work.pause.visit > after);
+      await settle();
+      const pause = run.steps.work.pause!;
+      assert.deepEqual(fx.pause(id), { visit: pause.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' }, name);
+      return pause.visit;
+    };
+    const first = await stopped(visit);
+    assert.deepEqual(fx.agent.roles(), ['write'], name);
+    assert.equal(fx.get(id).steps.work.overrides?.[0].ignoreLimit, true, name);
+
+    await fx.engine.resolve(id, 'work', 'retry');
+    await stopped(first);
+    assert.deepEqual(fx.agent.roles(), ['write', 'write'], name);
+    assert.deepEqual(fx.get(id).steps.work.attempts.map((a) => a.ignoredLimit), [true, true], name);
+    await fx.engine.resolve(id, 'work', 'skip');
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.equal(run.steps.work.status, 'skipped', name);
+  }
+});
+
+test('a task that fails past the limit is not called again on its own', async (t) => {
+  const def = {
+    ...oneNode('parallel-build', { kind: 'implement', onFail: { mode: 'retry', times: 2 }, implement: { mode: 'parallel' } }),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+  const fx = setup(t, {
+    defs: [def],
+    limitsFor: (ai) => {
+      if (ai !== 'codex') return null;
+      fx.store.update(fx.store.list()[0].id, (r) => { r.steps.work.overrides ??= [{ roles: [{ ...CODEX_M }], ignoreLimit: true, by: 'person', at: 1 }]; });
+      return BUSY_CODEX;
+    },
+  });
+  fx.agent.script = (_req, role) => (role === 'implement' ? FAIL('boom') : undefined);
+  const { id } = await fx.start({ defId: 'parallel-build' });
+  await fx.until(id, (r) => r.steps.work.tasks?.T1?.pause !== undefined);
+  await settle();
+  const task = fx.get(id).steps.work.tasks!.T1;
+  assert.deepEqual(task.pause, { visit: task.pause!.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' });
+  assert.deepEqual([task.status, task.failures], ['failed', 0]);
+  assert.equal(fx.agent.roles().filter((role) => role === 'implement').length, 1);
+  assert.deepEqual(fx.get(id).conductor?.log.filter((entry) => entry.kind === 'failure') ?? [], []);
+});
+
+test('a timeout past the limit is handled as before', async (t) => {
+  const used = { codex: 90 };
+  const fx = setup(t, { defs: [oneNode('draft-only', { kind: 'write', onFail: { mode: 'retry', times: 1 } })], limitsFor: () => busy(used.codex) });
+  fx.agent.script = (_req, _role, index) => {
+    used.codex = 100;
+    return index === 0 ? { status: 'timedOut', text: null } : undefined;
+  };
+  const { id } = await fx.start({ defId: 'draft-only' });
+  const { visit } = await limitWaitOf(fx, id, 'work');
+  await fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(run.steps.work.attempts.map((a) => [a.outcome, a.ignoredLimit]), [['timedOut', true], ['completed', true]]);
+});
+
+test('a failure past the limit whose end is not confirmed is handled as before', async (t) => {
+  const used = { codex: 90 };
+  const fx = setup(t, { defs: [oneNode('draft-only', { kind: 'write', onFail: { mode: 'retry', times: 2 } })], limitsFor: () => busy(used.codex) });
+  fx.agent.script = () => {
+    used.codex = 100;
+    return FAIL('boom', { terminationConfirmed: false });
+  };
+  const { id } = await fx.start({ defId: 'draft-only' });
+  const { visit } = await limitWaitOf(fx, id, 'work');
+  await fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' });
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.deepEqual(pause, { visit: pause.visit, kind: 'failure', error: 'AI 호출 실패: boom' });
+  assert.equal(fx.agent.calls.length, 1);
+  assert.equal(fx.get(id).steps.work.overrides?.[0].ignoreLimit, true);
+});

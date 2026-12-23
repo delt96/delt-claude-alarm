@@ -1040,6 +1040,22 @@ test('a permission stop is shown before the limit wait of another reviewer', asy
   assert.ok(pause.kind === 'failure' && pause.permission === true && /gemini/.test(pause.error), JSON.stringify(pause));
 });
 
+test('a reviewer that failed past the limit is not hidden by one that waits', async (t) => {
+  const fx = setup(t, { defs: [THREE_REVIEWERS] });
+  fx.limitValues.codex = BUSY;
+  // Gemini fails beside the first wait, so it is called again and by then is over its own limit.
+  fx.agent.script = (req, role) => (role === 'review' && req.ai !== 'claude' ? FAIL('boom') : undefined);
+  const { id } = await fx.start({ defId: 'three-reviewers' });
+  const { visit } = await nextWait(fx, id, 'check');
+  fx.limitValues.gemini = BUSY;
+  await fx.engine.chooseLimit(id, 'check', { visit, action: 'ignore' });
+  const run = await fx.until(id, (r) => r.steps.check.pause !== undefined && r.steps.check.pause.visit > visit);
+  assert.deepEqual(run.steps.check.pause, {
+    visit: run.steps.check.pause!.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom',
+  });
+  assert.deepEqual(reviewsBy(fx), ['claude', 'codex', 'gemini']);
+});
+
 test('the report says who worked instead of whom', async (t) => {
   const fx = setup(t, { defs: [linearDef('told', [
     { id: 'draft', kind: 'write', roles: [CODEX_ROLE] },

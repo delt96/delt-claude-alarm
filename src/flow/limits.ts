@@ -58,3 +58,11 @@ export function checkLimit(snap: LimitSnapshot, kind: StepKind, now: number, pau
   const stale = snap.ai === 'claude' && snap.readAt - limits.updatedAt > CLAUDE_STALE_MS;
   return { ok: true, unknown, ...(stale && { staleSince: limits.updatedAt }) };
 }
+
+const USED_UP: PauseAt = { claude: 100, codex: 100, gemini: 100 };
+
+export function limitReached(snap: LimitSnapshot, now: number): Extract<LimitCheck, { ok: false }> | null {
+  // Any kind but 'chat', whose weekly Gemini rule stops long before the week is used up.
+  const check = checkLimit(snap, 'write', now, USED_UP);
+  return check.ok ? null : check;
+}

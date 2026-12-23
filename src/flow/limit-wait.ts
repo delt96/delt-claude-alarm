@@ -20,6 +20,14 @@ export function putOverride(step: StepState, next: RoleOverride): void {
   step.overrides = [...(step.overrides ?? []).filter((o) => !sameRoles(o.roles, next.roles)), next];
 }
 
+// A choice the person made again since then has another time and stays.
+export function dropIgnore(step: StepState, made: RoleOverride): void {
+  const saved = overrideFor(step, made.roles);
+  if (saved?.at !== made.at) return;
+  if (saved.use) delete saved.ignoreLimit;
+  else step.overrides = step.overrides!.filter((o) => o !== saved);
+}
+
 // Helper calls are side calls: a person's choice for the step never applies to them, even with the same list.
 export const isSideList = (path: string): boolean => /^implement\.(helpers|askable)\[/.test(path);
 

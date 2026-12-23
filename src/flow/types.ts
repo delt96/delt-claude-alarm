@@ -121,13 +121,14 @@ export type ReviewFinding = { severity: 'critical' | 'important' | 'minor'; titl
 export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string };
 export type Opinion = { decision: string; reason: string; by: string };
 
+// person on a failure: only a person goes on from it, so the conductor is not asked.
 export type Pause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'chat' }
   | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[] }
   | LimitWait
   | { kind: 'repo_changed'; before: string; after: string }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }
-  | { kind: 'failure'; error: string; permission?: boolean }
+  | { kind: 'failure'; error: string; permission?: boolean; person?: true }
   | { kind: 'recovery'; reason: string }
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
   | { kind: 'loop_max'; rounds: number; remaining: string[] }
@@ -150,7 +151,7 @@ export type TaskStatus = 'queued' | 'running' | 'reviewing' | 'merge_wait' | 'me
 
 export type TaskPause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'merge_conflict'; files: string[] }
-  | { kind: 'failure'; error: string; permission?: boolean }
+  | { kind: 'failure'; error: string; permission?: boolean; person?: true }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number }
   | LimitWait
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string }

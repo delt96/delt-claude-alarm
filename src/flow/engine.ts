@@ -11,8 +11,8 @@ import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
-import { isSideList, overrideFor, putOverride, sameRoles, servingRoles, waitLists } from './limit-wait.js';
-import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
+import { dropIgnore, isSideList, overrideFor, putOverride, sameRoles, servingRoles, waitLists } from './limit-wait.js';
+import { checkLimit, limitReached, type LimitCheck, type LimitReader } from './limits.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
@@ -93,6 +93,7 @@ type CallRegistry = { controllers: Map<string, AbortController>; inflight: Map<s
 type NextPause = Extract<Pause | TaskPause, { kind: 'failure' | 'review_exhausted' | 'merge_conflict' | 'loop_max' }>;
 type NextSpot = { nodeId: string; taskId?: string; kind: NextPause['kind'] };
 type LimitCall = Pick<AgentCall, 'roles' | 'limitKind' | 'writes' | 'side'>;
+type BlockedRole = { role: Assignee; check: Extract<LimitCheck, { ok: false }> };
 type RolePick = { override?: RoleOverride } & (
   | { ok: true; used: Assignee; index: number; before: LimitSnapshot; fellBack: NonNullable<Attempt['fellBack']> }
   | { ok: false; pause: PauseBody }
@@ -1523,7 +1524,7 @@ export class FlowEngine extends EventEmitter {
     const pause = pauseAt(run.steps[nodeId], lane);
     if (!setup || this.stopped || run.finishedAt !== undefined || !isNextPause(pause)) return;
     const step = run.steps[nodeId];
-    if (pause.kind === 'failure' && (pause.permission || (lane === undefined
+    if (pause.kind === 'failure' && (pause.permission || pause.person || (lane === undefined
       ? this.retryBlock(run, nodeId) : taskRetryBlock(step, lane, this.liveSideIds(runId))))) return;
 
     const taskId = this.nextTaskId(run, nodeId, pause, lane);
@@ -1972,7 +1973,7 @@ export class FlowEngine extends EventEmitter {
 
   private async pickServing(call: LimitCall, override: RoleOverride | undefined): Promise<RolePick> {
     const roles = servingRoles(call.roles, override);
-    const blocked: Array<{ role: Assignee; check: Extract<LimitCheck, { ok: false }> }> = [];
+    const blocked: BlockedRole[] = [];
     for (const [index, role] of roles.entries()) {
       const before = await this.readLimit(role.ai, role.model!);
       const check = checkLimit(before, call.limitKind, this.deps.now(), this.deps.policy().pauseAt());
@@ -1982,16 +1983,16 @@ export class FlowEngine extends EventEmitter {
       }
       blocked.push({ role, check });
     }
+    return { ok: false, override, pause: this.limitPause(call, blocked) };
+  }
+
+  private limitPause(call: LimitCall, blocked: BlockedRole[]): PauseBody {
     const resets = blocked.flatMap(({ check }) => (check.resetsAt === null ? [] : [check.resetsAt]));
     return {
-      ok: false,
-      override,
-      pause: {
-        kind: 'limit_wait', ai: roles[0].ai, threshold: blocked[0].check.threshold,
-        reason: blocked.map(({ role, check }) => `${roleLabel(role)}: ${check.reason}`).join(' / '),
-        resetsAt: resets.length > 0 ? Math.min(...resets) : null,
-        blocked: [{ roles: call.roles, writes: call.writes }],
-      },
+      kind: 'limit_wait', ai: blocked[0].role.ai, threshold: blocked[0].check.threshold,
+      reason: blocked.map(({ role, check }) => `${roleLabel(role)}: ${check.reason}`).join(' / '),
+      resetsAt: resets.length > 0 ? Math.min(...resets) : null,
+      blocked: [{ roles: call.roles, writes: call.writes }],
     };
   }
 
@@ -2090,7 +2091,8 @@ export class FlowEngine extends EventEmitter {
     registry.controllers.set(attemptId, controller);
     // A side call is not in the open set, so only the step has to be alive for its result to count.
     const current = (r: FlowRun) => (call.side ? guard.step(r) : guard.attempt(r, attemptId));
-    const work = this.runAttempt(runId, nodeId, call, { attemptId, used, index, brief, cwd, docDir: docDir ?? paths.docDir!, threadRef: resumed ? ref : undefined },
+    const work = this.runAttempt(runId, nodeId, call,
+      { attemptId, used, index, override, brief, cwd, docDir: docDir ?? paths.docDir!, threadRef: resumed ? ref : undefined },
       controller.signal, current, policy.allowFullAccess());
     registry.inflight.set(attemptId, work);
     this.calls.add(work);
@@ -2109,7 +2111,7 @@ export class FlowEngine extends EventEmitter {
     runId: string,
     nodeId: string,
     call: AgentCall,
-    sent: { attemptId: string; used: Assignee; index: number; brief: string; cwd: string; docDir: string; threadRef?: ThreadRef },
+    sent: { attemptId: string; used: Assignee; index: number; override?: RoleOverride; brief: string; cwd: string; docDir: string; threadRef?: ThreadRef },
     signal: AbortSignal,
     current: (r: FlowRun) => boolean,
     allowFullAccess: boolean,
@@ -2132,6 +2134,8 @@ export class FlowEngine extends EventEmitter {
       return !!r && current(r);
     };
     const after = stillLive() ? await this.readLimit(used.ai, used.model!) : undefined;
+    const failedPast = sent.override?.ignoreLimit && result.status === 'failed' && result.terminationConfirmed ? sent.override : undefined;
+    const ranOut = failedPast && after ? limitReached(after, this.deps.now()) : null;
     let counted = false;
     // Always written, even for a cancelled or stopped attempt: whether the call ended decides the reservation.
     this.write(runId, (r) => {
@@ -2156,6 +2160,7 @@ export class FlowEngine extends EventEmitter {
         a.outcome = result.status;
         if (result.error) a.error = result.error;
       }
+      if (failedPast && ranOut) dropIgnore(s, failedPast);
       if (call.keepThread && result.threadRef && (!call.side || call.role === 'conductor')) {
         const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort };
         if (call.side) (r.conductor ??= { log: [] }).threadRef = kept;
@@ -2170,6 +2175,11 @@ export class FlowEngine extends EventEmitter {
     if (!counted) return { type: 'stale', attemptId };
     if (call.writes && !result.terminationConfirmed) {
       return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
+    }
+    // A pause, not a failed result: onFail and a task's own retries would call past the same limit again.
+    if (ranOut) return { type: 'pause', pause: this.limitPause(call, [{ role: used, check: ranOut }]) };
+    if (failedPast) {
+      return { type: 'pause', pause: { kind: 'failure', person: true, error: `한도를 무시하고 부른 호출이 실패함: ${result.error ?? CALL_FAILURE.failed}` } };
     }
     return { type: 'ok', attemptId, result, used, index: sent.index };
   }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkLimit } from '../src/flow/limits.js';
+import { checkLimit, limitReached } from '../src/flow/limits.js';
 import type { Ai, LimitSnapshot } from '../src/flow/types.js';
 import type { AgentLimits } from '../src/shared/types.js';
 
@@ -125,4 +125,15 @@ test('a Claude value older than ten minutes carries its update time', () => {
     { ok: true, unknown: [] });
   assert.deepEqual(checkLimit(snap('codex', { fiveHour: win(10), sevenDay: win(10), updatedAt }), 'review', NOW),
     { ok: true, unknown: [] });
+});
+
+test('a week that ran out counts, an expired window does not', () => {
+  const week = limitReached(snap('claude', { fiveHour: win(50), sevenDay: win(100, later + HOUR), updatedAt: NOW }), NOW);
+  assert.deepEqual(week, { ok: false, reason: 'Claude 주간 100% 사용', threshold: '주간 사용 100%이면 차단', resetsAt: later + HOUR });
+  const five = limitReached(snap('codex', { fiveHour: win(100), sevenDay: win(40), updatedAt: NOW }), NOW);
+  assert.deepEqual([five?.reason, five?.resetsAt], ['Codex 5시간 100% 사용', later]);
+  assert.equal(limitReached(snap('codex', { fiveHour: win(100, null), updatedAt: NOW }), NOW)?.resetsAt, null);
+  assert.equal(limitReached(snap('codex', { fiveHour: win(100, NOW), sevenDay: win(99), updatedAt: NOW }), NOW), null);
+  assert.equal(limitReached(snap('gemini', { fiveHour: win(99), sevenDay: win(99), updatedAt: NOW }), NOW), null);
+  assert.equal(limitReached(snap('claude', null), NOW), null);
 });
