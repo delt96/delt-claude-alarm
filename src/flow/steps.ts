@@ -238,8 +238,17 @@ export function activeBefore(run: FlowRun, nodeId: string): ArtifactRecord[] {
     .sort((a, b) => positionIn(order, a) - positionIn(order, b) || a.version - b.version);
 }
 
-export function latestActiveBefore(run: FlowRun, nodeId: string): ArtifactRecord | null {
-  return activeBefore(run, nodeId).at(-1) ?? null;
+const isReviewResult = (run: FlowRun, a: ArtifactRecord) =>
+  a.kind !== 'prior' && run.definition.nodes.some(({ id, kind }) => id === a.nodeId && kind === 'review');
+
+export function workBefore(run: FlowRun, nodeId: string): ArtifactRecord | null {
+  return activeBefore(run, nodeId).filter((a) => !isReviewResult(run, a)).at(-1) ?? null;
+}
+
+export function reviewsSince(run: FlowRun, nodeId: string): ArtifactRecord[] {
+  const earlier = activeBefore(run, nodeId);
+  const work = workBefore(run, nodeId);
+  return earlier.slice(work ? earlier.indexOf(work) + 1 : 0);
 }
 
 export function reworkNotes(run: FlowRun, nodeId: string) {
@@ -263,9 +272,10 @@ function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean): string {
   const earlier = activeBefore(run, ctx.node.id);
   if (allBodies) {
     for (const a of earlier) parts.push(`# 앞 단계 산출물: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
-  } else if (earlier.length > 0) {
-    const latest = earlier[earlier.length - 1];
-    parts.push(`# 직전 산출물: ${labelOf(latest)} v${latest.version}\n${ctx.readArtifact(latest)}`);
+  } else {
+    const work = workBefore(run, ctx.node.id);
+    if (work) parts.push(`# 직전 산출물: ${labelOf(work)} v${work.version}\n${ctx.readArtifact(work)}`);
+    for (const a of reviewsSince(run, ctx.node.id)) parts.push(`# 검토 결과: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
   }
   if (earlier.length > 0) parts.push(`# 앞선 산출물\n${earlier.map((a) => `- ${labelOf(a)} v${a.version}: ${a.file}`).join('\n')}`);
   const notes = reworkNotes(run, ctx.node.id);
@@ -403,11 +413,16 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
 }
 
 async function approveStep(ctx: StepContext): Promise<StepOutcome> {
-  const artifact = latestActiveBefore(ctx.run(), ctx.node.id);
+  const run = ctx.run();
+  const artifact = workBefore(run, ctx.node.id);
   if (!artifact) return fail('승인할 산출물이 없음');
+  const reviews = reviewsSince(run, ctx.node.id).map((a) => a.id);
   return {
     type: 'pause',
-    pause: { kind: 'approve', artifactId: artifact.id, artifactVersion: artifact.version, ...(artifact.tasks && { tasks: artifact.tasks }) },
+    pause: {
+      kind: 'approve', artifactId: artifact.id, artifactVersion: artifact.version,
+      ...(artifact.tasks && { tasks: artifact.tasks }), ...(reviews.length > 0 && { reviews }),
+    },
   };
 }
 
@@ -756,10 +771,9 @@ async function leftoverNote(ctx: StepContext, run: FlowRun): Promise<string> {
 
 // Without a plan the whole input is one task; its body needs the artifact text, which only a reader can give.
 export function planTasksOf(run: FlowRun, nodeId: string, read: (record: ArtifactRecord) => string = () => ''): PlanTask[] {
-  const earlier = activeBefore(run, nodeId);
-  const plan = [...earlier].reverse().find((a) => a.kind === 'plan');
-  const latest = earlier[earlier.length - 1];
-  return plan?.tasks ?? wholeAsOneTask(latest ? read(latest) : run.instruction);
+  const plan = activeBefore(run, nodeId).reverse().find((a) => a.kind === 'plan');
+  const work = workBefore(run, nodeId);
+  return plan?.tasks ?? wholeAsOneTask(work ? read(work) : run.instruction);
 }
 
 function fixMessage(run: FlowRun, nodeId: string, notes: ReturnType<typeof reworkNotes>): string {

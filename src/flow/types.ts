@@ -110,7 +110,7 @@ export type Opinion = { decision: string; reason: string; by: string };
 
 export type Pause = { visit: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'chat' }
-  | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[] }
+  | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[] }
   | { kind: 'limit_wait'; ai: Ai; reason: string; threshold: string; resetsAt: number | null }
   | { kind: 'repo_changed'; before: string; after: string }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }

@@ -9,7 +9,7 @@ import { AGENT_CAPS, jsonFromText, type AgentResult, type AgentRunner, type conf
 import type { FlowCatalog } from './catalog.js';
 import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
-import { mainPath, stepName } from './definition.js';
+import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { checkLimit, type LimitCheck, type LimitReader } from './limits.js';
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
@@ -1183,10 +1183,12 @@ export class FlowEngine extends EventEmitter {
     const order = mainPath(def);
     const at = order.indexOf(nodeId);
     const next = order[at + 1] === undefined ? undefined : nodeOf(def, order[at + 1]);
-    if (next?.kind === 'approve' && !activeBefore(run, next.id).some((a) => a.kind === 'prior' || a.nodeId !== nodeId)) {
-      return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
-    }
-    if (next?.kind === 'review' && !order.slice(0, at).some((id) => nodeOf(def, id)?.kind === 'implement' && run.steps[id]?.status === 'done')) {
+    const hasOtherWork = (before: string) => activeBefore(run, before)
+      .some((a) => a.kind === 'prior' || (a.nodeId !== nodeId && nodeOf(def, a.nodeId)?.kind !== 'review'));
+    if (next?.kind === 'approve' && !hasOtherWork(next.id)) return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
+    if (next?.kind !== 'review') return null;
+    if (reviewTargetOf(def, next) === 'artifact') return hasOtherWork(next.id) ? null : '건너뛰면 다음 검토 단계가 볼 산출물이 없어짐';
+    if (!order.slice(0, at).some((id) => nodeOf(def, id)?.kind === 'implement' && run.steps[id]?.status === 'done')) {
       return '건너뛰면 다음 리뷰 단계 앞에 완료된 구현이 없어짐';
     }
     return null;

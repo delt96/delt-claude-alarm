@@ -597,3 +597,20 @@ test('stop waits for a running check command until its process is gone', async (
   assert.equal(fs.existsSync(path.join(worktree, 'late.txt')), false);
   assert.equal(fx.get(id).steps.loop.loop!.rounds[0].check, undefined);
 });
+
+test('a loop takes its goal from the design behind a review', async (t) => {
+  const def = linearDef('loop-reviewed', [
+    { id: 'design', kind: 'write', roles: [{ ...CODEX_M }] },
+    { id: 'check', kind: 'review', roles: [{ ...CODEX_M }] },
+    loopNode({ command: undefined }),
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  const review = { verdict: 'reject', findings: [{ severity: 'important', title: '고칠 것', detail: '\n## 성공 목표\n검토의 목표', file: null }] };
+  fx.agent.script = (_req, role) =>
+    (role === 'write' ? { text: '# 설계\n## 성공 목표\n설계의 목표' } : role === 'review' ? { structured: review } : undefined);
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  const brief = callsOf(fx, 'loop')[0].brief;
+  assert.ok(brief.startsWith(BRIEF_HEAD.loop + '\n\n# 성공 목표\n설계의 목표\n\n# 진행 기록'), brief);
+});

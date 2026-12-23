@@ -3312,3 +3312,44 @@ test('a conductor ask whose deadline passes during the limit lookup answers at t
   assert.equal(fx.agent.calls.filter((req) => req.brief.includes('# 물음: 구현 AI의 질문')).length, 0);
   assert.equal(run.steps.implement.asks, undefined);
 });
+
+test('a step cannot be skipped when the next review would have nothing to read', async (t) => {
+  const fx = setup(t, { defs: [
+    linearDef('first-draft', [{ id: 'draft', kind: 'write', ai: 'claude' }, { id: 'check', kind: 'review', ai: 'codex' }]),
+    linearDef('second-draft', [
+      { id: 'design', kind: 'write', ai: 'claude' },
+      { id: 'draft', kind: 'write', ai: 'claude' },
+      { id: 'check', kind: 'review', ai: 'codex' },
+    ]),
+    linearDef('only-review-left', [
+      { id: 'design', kind: 'write', ai: 'claude' },
+      { id: 'check', kind: 'review', ai: 'codex' },
+      { id: 'draft', kind: 'write', ai: 'claude' },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'design' } },
+    ], [['approve', 'design']]),
+  ] });
+  let writes = 0;
+  const failFrom = (first: number) => {
+    writes = 0;
+    fx.agent.script = (_req, role) => (role === 'write' && ++writes >= first ? FAIL('draft broke') : undefined);
+  };
+
+  failFrom(1);
+  const first = (await fx.start({ defId: 'first-draft' })).id;
+  await fx.pauseOf(first, 'failure');
+  await rejectsWith(fx.engine.resolve(first, 'draft', 'skip'), 'bad_request', /건너뛰면 다음 검토 단계가 볼 산출물이 없어짐/);
+  await fx.engine.cancel(first);
+
+  failFrom(2);
+  const second = (await fx.start({ defId: 'second-draft' })).id;
+  await fx.pauseOf(second, 'failure');
+  await fx.engine.resolve(second, 'draft', 'skip');
+  const done = await fx.until(second, (r) => r.status === 'done');
+  assert.equal(done.steps.draft.status, 'skipped');
+
+  failFrom(2);
+  const third = (await fx.start({ defId: 'only-review-left' })).id;
+  await fx.pauseOf(third, 'failure');
+  fx.store.update(third, (r) => { r.artifacts.find((a) => a.nodeId === 'design')!.active = false; });
+  await rejectsWith(fx.engine.resolve(third, 'draft', 'skip'), 'bad_request', /다음 사람 확인 단계가 보여 줄 산출물이 없어짐/);
+});

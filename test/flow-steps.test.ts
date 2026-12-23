@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AgentResult } from '../src/flow/agents.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
+import { workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import { FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, setup } from './helpers/flow-engine-fixture.js';
 
@@ -623,4 +624,86 @@ test('a review with no step to go back to hands its findings on', async (t) => {
   assert.deepEqual(run.decisions, []);
   const doc = run.artifacts.find((a) => a.nodeId === 'review')!;
   assert.match(fx.readDoc(doc.file), /이 부분을 고쳐라/);
+});
+
+const afterDesign = (id: string, rest: Parameters<typeof linearDef>[1], rejects?: Parameters<typeof linearDef>[2]) =>
+  linearDef(id, [{ id: 'design', kind: 'write', ai: 'claude' }, ...rest], rejects);
+const DESIGN = '# 설계 본문\n파랗게 만든다';
+
+test('approve: the plan is what a person approves, with the review next to it', async (t) => {
+  const fx = setup(t, { defs: [linearDef('reviewed', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'check', kind: 'review', ai: 'codex' },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+    { id: 'implement', kind: 'implement', ai: 'codex' },
+  ], [['approve', 'plan']])] });
+  const run = await fx.start({ defId: 'reviewed' });
+  await fx.pauseOf(run.id, 'approve');
+  const pause = fx.pause(run.id);
+  assert.ok(pause.kind === 'approve');
+  assert.equal(pause.artifactId, 'plan-v1');
+  assert.deepEqual(pause.reviews, ['check-v1']);
+  assert.deepEqual(pause.tasks?.map((x) => x.id), ['T1', 'T2']);
+});
+
+test('approve: without a review nothing else is shown', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'approve');
+  assert.equal('reviews' in fx.pause(id), false);
+});
+
+test('the step after a review gets the work and every review of it', async (t) => {
+  const fx = setup(t, { defs: [afterDesign('two-reviews', [
+    { id: 'first', kind: 'review', ai: 'codex' },
+    { id: 'second', kind: 'review', ai: 'codex' },
+    { id: 'draft', kind: 'write', ai: 'claude' },
+  ])] });
+  let reviews = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'review') return REJECT(`검토 지적 ${++reviews}`);
+    return role === 'write' && reviews === 0 ? { text: DESIGN } : undefined;
+  };
+  const { id } = await fx.start({ defId: 'two-reviews' });
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(fx.agent.roles(), ['write', 'review', 'review', 'write']);
+  const [, , second, draft] = fx.agent.calls;
+  assert.ok(second.brief.includes(`# 직전 산출물: design v1\n${DESIGN}`), second.brief);
+  assert.ok(second.brief.includes('# 검토 결과: first v1\n'), second.brief);
+  assert.ok(draft.brief.includes(`# 직전 산출물: design v1\n${DESIGN}\n\n# 검토 결과: first v1\n`), draft.brief);
+  assert.ok(draft.brief.includes('# 검토 결과: second v1\n'), draft.brief);
+  assert.match(draft.brief, /검토 지적 1[\s\S]*# 검토 결과: second v1[\s\S]*검토 지적 2/);
+});
+
+test('without a plan the design is built, not its review', async (t) => {
+  const fx = setup(t, { defs: [afterDesign('review-then-build', [
+    { id: 'check', kind: 'review', ai: 'codex' },
+    { id: 'implement', kind: 'implement', ai: 'codex' },
+  ])] });
+  fx.agent.script = (_req, role) => (role === 'review' ? REJECT('검토에서만 나오는 말') : role === 'write' ? { text: DESIGN } : undefined);
+  const { id } = await fx.start({ defId: 'review-then-build' });
+  await fx.until(id, (r) => r.status === 'done');
+  const brief = fx.agent.calls.find((c) => roleOf(c) === 'implement')!.brief;
+  const task = brief.slice(brief.indexOf('# 작업 T1'));
+  assert.ok(task.startsWith(`# 작업 T1: 전체 작업\n${DESIGN}`), task);
+  assert.equal(task.includes('검토에서만 나오는 말'), false, task);
+});
+
+test('review results alone are not work', async (t) => {
+  const fx = setup(t, { defs: [afterDesign('review-only-left', [
+    { id: 'check', kind: 'review', ai: 'codex' },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'design' } },
+  ], [['approve', 'design']])] });
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'review' ? hold.promise : undefined);
+  const { id } = await fx.start({ defId: 'review-only-left' });
+  await fx.waitFor(() => fx.agent.roles().includes('review'));
+  fx.store.update(id, (r) => { r.artifacts.find((a) => a.nodeId === 'design')!.active = false; });
+  hold.resolve({});
+  const run = await fx.pauseOf(id, 'failure');
+  assert.equal(run.artifacts.some((a) => a.active && a.nodeId === 'check'), true);
+  assert.equal(workBefore(run, 'approve'), null);
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.error === '승인할 산출물이 없음', JSON.stringify(pause));
 });
