@@ -1,7 +1,7 @@
 import { flowCard } from '../../src/flow/card.js';
 import { DEFAULT_PAUSE_AT } from '../../src/flow/limits.js';
 import { PRESETS } from '../../src/flow/presets.js';
-import type { FlowRun, PauseAt } from '../../src/flow/types.js';
+import type { Attempt, FlowRun, PauseAt } from '../../src/flow/types.js';
 import { openDashboard } from './dashboard.js';
 import { emptyStep } from './flow-engine-fixture.js';
 
@@ -27,6 +27,23 @@ export function sddRun(over: Partial<FlowRun> = {}): FlowRun {
     }],
     chat: [], decisions: [], pauseSeq: 3, createdAt, updatedAt: since, ...over,
   };
+}
+
+export function callOf(id: string, over: Partial<Attempt> = {}): Attempt {
+  return {
+    id, no: 1, ai: 'claude', model: 'opus', effort: 'high', startedAt: Date.now(), outcome: 'completed', handles: [], termination: 'confirmed',
+    checkpoint: { commits: [], artifactIds: [] }, ...over,
+  };
+}
+
+/** The design step has answered with this text, and waits for the person */
+export function talkingRun(text: string, over: Partial<FlowRun> = {}): FlowRun {
+  const run = sddRun({ current: 'chat', artifacts: [], ...over });
+  const at = run.createdAt + MINUTE;
+  for (const id of ['plan', 'approve']) run.steps[id] = emptyStep(id);
+  run.steps.chat = { ...emptyStep('chat'), status: 'awaiting', startedAt: run.createdAt, attempts: [callOf('a1')], pause: { kind: 'chat', visit: 1, since: at } };
+  run.chat = [{ nodeId: 'chat', role: 'ai', text, at, attemptId: 'a1' }];
+  return run;
 }
 
 /** A dashboard that shows routines. The hub answers for a run with the last one that was pushed. */

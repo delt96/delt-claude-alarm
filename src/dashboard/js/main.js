@@ -13,6 +13,7 @@ import { initPermissions } from './permissions.js';
 import { initPresses } from './presses.js';
 import { initQuestions } from './questions.js';
 import { refresh, refreshAll, register } from './render.js';
+import { initRunView } from './run-view.js';
 import { initRuns, offerRuns } from './runs.js';
 import { initSessions } from './sessions.js';
 import { allowSettings, initSettings, openSettings } from './settings.js';
@@ -86,6 +87,7 @@ export function start() {
   initPermissions();
   initQuestions();
   initConversation();
+  initRunView();
   initCommands();
   initComposer();
   initDock();

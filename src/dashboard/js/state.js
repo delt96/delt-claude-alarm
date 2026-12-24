@@ -42,6 +42,8 @@ function fresh() {
     pauseAt: null,
     selectedRun: null,  // never together with selectedSession
     fullRuns: {},  // run id -> { run, error, reading }, only for a run that is looked at
+    runLines: { id: null, made: new Map() },  // the lines of the chosen run's conversation: key -> { about, markup }
+    docs: new Map(),  // run id/document id -> { text } | { error }, or undefined while it is read
     runNotes: new Set(),  // the waits that a notification was made for
     canConfigure: false,
     routinesOffered: false,

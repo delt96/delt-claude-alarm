@@ -15,7 +15,8 @@ const PAGE_GLOBALS = ['document', 'navigator', 'location', 'localStorage', 'matc
   'requestAnimationFrame', 'cancelAnimationFrame', 'addEventListener', 'removeEventListener', 'Node', 'Element', 'HTMLElement',
   'Event', 'KeyboardEvent', 'File', 'FileReader'];
 
-type Answer = { status?: number; body?: unknown };
+/** text: a document, which does not come as JSON */
+type Answer = { status?: number; body?: unknown; text?: string };
 type Replies = Record<string, () => Answer>;
 
 interface Options {
@@ -140,8 +141,8 @@ export async function openDashboard(options: Options = {}) {
     const method = (init.method ?? 'GET').toUpperCase();
     calls.push({ method, url, ...(init.body === undefined ? {} : { body: JSON.parse(init.body) }) });
     const answer = answerTo(method, url) ?? (() => ({ status: 404, body: { error: 'Not found' } }));
-    const { status = 200, body = {} } = await answer();
-    return { ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body) };
+    const { status = 200, body = {}, text = JSON.stringify(body) } = await answer();
+    return { ok: status < 300, status, json: async () => body, text: async () => text };
   }
 
   // happy-dom has no layout, so its own one never tells of anything: resized() does.

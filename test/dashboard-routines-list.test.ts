@@ -340,6 +340,8 @@ test('only the chosen run is kept whole', async () => {
   await page.click('[data-id="run:r1"]');
   assert.equal(chosenRun(), null);
   assert.deepEqual(page.state.fullRuns.r1, { run: null, error: { text: 'broken' }, reading: false });
+  await page.push(later(sddRun()));
+  assert.deepEqual([chosenRun().rev, page.state.fullRuns.r1.error], [2, null], 'an update brings what could not be read');
 });
 
 test('a title with markup is text', async () => {

@@ -1,0 +1,263 @@
+import { initScroller, notePlace, offerBottom, readingHtml, settleMessagesScroll } from './conversation.js';
+import { $, keyed, setText } from './dom.js';
+import { artifactName, isOpenAttempt, nodeOf, planTasksOf, rolesOfNode, roleText, stepLabel } from './flow-model.js';
+import { actionName, implementText, pauseName, taskRows } from './flow-text.js';
+import { messageTime } from './format.js';
+import { t } from './i18n.js';
+import { refresh, register } from './render.js';
+import { requestText, wordsOf } from './request.js';
+import { timeline } from './run-timeline.js';
+import { readRunAgain, routineName } from './runs.js';
+import { state } from './state.js';
+import { STRINGS } from './strings.js';
+import { stripHtml } from './strip.js';
+import { esc } from './text.js';
+import { onView } from './views.js';
+
+const COMMIT_SHOWN = 8;
+const WORKING = ['running', 'reviewing', 'merge_wait'];
+
+const dotted = (parts) => parts.filter(Boolean).join(' · ');
+const modelsText = (roles) => [...new Set(roles.map(roleText))].join(', ');
+const entryHtml = (at, body) => `<div class="ent"><time class="num" data-at="${esc(at)}"></time>${body}</div>`;
+const logHtml = (at, subject, parts, below = '') =>
+  `<div class="ent log"><time class="num" data-at="${esc(at)}"></time><div class="log-line"><b>${esc(subject)}</b> ${dotted(parts)}${below}</div></div>`;
+const mineHtml = (body) => `<span class="sr">${esc(t('chat.you'))}</span><div class="me">${body}</div>`;
+const clipped = (body) => `<div class="clip">${body}</div>`;
+const openHtml = (what) => `<button class="txt" type="button" ${what}>${esc(t('talk.open'))}</button>`;
+const whoHtml = (name, about, button = '') => `<div class="who"><b>${esc(name)}</b><span>${esc(about)}</span>${button}</div>`;
+const toneHtml = (tone, text) => `<span class="${tone}">${esc(text)}</span>`;
+
+function docHtml(run, artifactId) {
+  const doc = run.artifacts.find(({ id }) => id === artifactId);
+  return `<button class="txt" type="button" data-doc="${esc(artifactId)}">${esc(`${artifactName(run, doc)} v${doc.version}`)}</button>`;
+}
+
+const VERDICTS = { pass: ['', 'talk.pass'], reject: ['bad', 'talk.reject'], skipped: ['note', 'talk.partly'] };
+
+function outcomeHtml({ kind, version, review, tasks }) {
+  if (review) {
+    const [tone, key] = VERDICTS[review.verdict];
+    return toneHtml(tone, t(key, { n: review.round }));
+  }
+  if (kind === 'write') return esc(t(version > 1 ? 'talk.rewritten' : 'talk.written'));
+  return esc(tasks ? t('talk.tasksDone', { n: tasks }) : t('talk.done'));
+}
+
+function stepHtml(run, entry) {
+  const { at, nodeId, artifactId, roles, confirmed, review, back } = entry;
+  return logHtml(at, stepLabel(run, nodeId), [
+    outcomeHtml(entry),
+    review?.findings > 0 && esc(t('talk.findings', { n: review.findings })),
+    back && esc(t('talk.back', { step: stepLabel(run, back) })),
+    esc(modelsText(roles)),
+    confirmed && esc(t('talk.confirmed')),
+    docHtml(run, artifactId),
+  ]);
+}
+
+const subjectOf = (run, { nodeId, taskId }) => dotted([stepLabel(run, nodeId), taskId]);
+
+function didText(run, { action, reworkTo, detail, counts }) {
+  const key = `did.${action}`;
+  if (!Object.hasOwn(STRINGS, key) || (action === 'rule_findings' && !counts)) return t('log.person', { text: actionName(action) });
+  return t(key, { ...counts, detail, ...(reworkTo && { step: stepLabel(run, reworkTo) }) });
+}
+
+function personHtml(run, entry) {
+  // Any other action carries the findings here, which are in the document of the review.
+  const said = entry.action === 'reject' && entry.comment ? `<p class="said">${esc(entry.comment)}</p>` : '';
+  return logHtml(entry.at, subjectOf(run, entry), [esc(didText(run, entry))], said);
+}
+
+function ruledText({ decision, counts, failed, opinion }) {
+  if (failed && (counts || decision === 'ask')) return t('talk.conductorFailed');
+  const text = !counts ? t('talk.conductor', { decision: actionName(decision) }) : t(counts.ask ? 'talk.ruledAsk' : 'talk.ruled', counts);
+  if (failed) return t('log.failed', { text });
+  return opinion ? t('log.opinion', { text }) : text;
+}
+
+function conductorHtml(run, entry) {
+  const why = entry.reason && `<details><summary class="txt">${esc(t('talk.why'))}</summary><p>${esc(entry.reason)}</p></details>`;
+  return logHtml(entry.at, subjectOf(run, entry), [esc(ruledText(entry)), why]);
+}
+
+function autoHtml(run, entry) {
+  const told = entry.action === 'skip' && entry.detail ? toneHtml('note', entry.detail) : esc(actionName(entry.action));
+  return logHtml(entry.at, subjectOf(run, entry), [told]);
+}
+
+function swapHtml(run, { at, nodeId, from, to }) {
+  return logHtml(at, stepLabel(run, nodeId), [toneHtml('note', t('talk.fellBack', { from: modelsText(from), to: roleText(to) }))]);
+}
+
+function requestHtml(run, { at, text }) {
+  return entryHtml(at, mineHtml(`<div class="clip lines">${esc(text)}</div><button class="txt" type="button" data-request>${esc(t('talk.readAll'))}</button>`));
+}
+
+function answerHtml(run, { at, nodeId, role, text, live }) {
+  const said = readingHtml(text);
+  return entryHtml(at, `<div>${whoHtml(stepLabel(run, nodeId), role ? roleText(role) : '', openHtml(`data-answer="${esc(at)}"`))}${live ? said : clipped(said)}</div>`);
+}
+
+function reportHtml(run, { at, artifactId }, doc) {
+  const said = doc?.text !== undefined ? clipped(readingHtml(doc.text))
+    : `<p class="muted">${esc(doc?.error ? t('reader.failed', { reason: wordsOf(doc.error) }) : t('reader.loading'))}</p>`;
+  return entryHtml(at, `<div>${whoHtml(t('talk.report'), '', openHtml(`data-doc="${esc(artifactId)}"`))}${said}</div>`);
+}
+
+async function readReport(key, runId, artifactId) {
+  state.docs.set(key, undefined);
+  state.docs.set(key, await requestText(`/api/flows/artifacts/${encodeURIComponent(runId)}/${encodeURIComponent(artifactId)}`));
+  refresh('run');
+}
+
+function reportOf(run, { artifactId }) {
+  const key = `${run.id}/${artifactId}`;
+  if (!state.docs.has(key)) void readReport(key, run.id, artifactId);
+  return state.docs.get(key);
+}
+
+function fillOfTask(step, id, next) {
+  if (step.tasksDone.includes(id)) return 'done';
+  const pause = step.tasks ? step.tasks[id]?.pause : id === next && step.pause;
+  if (pause) return pause.judging ? 'run' : 'wait';
+  if (step.tasks?.[id]?.status === 'failed') return 'fail';
+  const works = step.tasks ? WORKING.includes(step.tasks[id]?.status) : step.attempts.some((a) => a.taskId === id && isOpenAttempt(a));
+  return works ? 'run' : 'todo';
+}
+
+function checkText({ ok, code, timedOut }) {
+  if (timedOut) return t('table.checkTimeout');
+  return ok ? t('table.checkOk') : t('table.checkFailed', { code });
+}
+
+function roundsOf(node, step) {
+  return step.loop.rounds.map(({ no, roleIndex = 0, commit, check, judge, outcome }) => {
+    const role = rolesOfNode(node)[roleIndex];
+    return {
+      no, who: role ? roleText(role) : '', commit: commit?.slice(0, COMMIT_SHOWN) ?? '', check: check ? checkText(check) : '',
+      verdict: outcome ? t(outcome === 'achieved' ? 'table.achieved' : 'table.notYet') : '', left: judge?.remaining ?? [],
+    };
+  });
+}
+
+function tableOf(run, { nodeId }) {
+  const step = run.steps[nodeId];
+  const node = nodeOf(run.definition, nodeId);
+  if (node.implement?.mode === 'loop') return { rounds: step.loop ? roundsOf(node, step) : [] };
+  const next = step.pause?.taskId ?? planTasksOf(run, nodeId).find(({ id }) => !step.tasksDone.includes(id))?.id;
+  return { rows: taskRows(run, nodeId).map((row) => {
+    const pause = step.tasks?.[row.id]?.pause;
+    return { ...row, ...(pause && { status: pauseName(pause.kind) }), fill: fillOfTask(step, row.id, next) };
+  }) };
+}
+
+const orDash = (text) => (text === '' || text === 0 ? '–' : esc(text));
+
+function taskRowHtml({ id, title, tier, who, status, fill, attempts }, tiered) {
+  const notes = who.notes.length ? `<p class="task-notes">${esc(dotted(who.notes))}</p>` : '';
+  return `<tr><td class="n num">${esc(id)}</td><td>${esc(title)}${notes}</td>${tiered ? `<td class="n more">${orDash(tier)}</td>` : ''}`
+    + `<td class="n more">${orDash(who.main)}</td><td><span class="tag ${fill}">${esc(status)}</span></td><td class="n num more">${orDash(attempts)}</td></tr>`;
+}
+
+function tasksTable(rows) {
+  const tiered = rows.some(({ tier }) => tier);
+  const head = (name) => `<th class="more">${esc(t(name))}</th>`;
+  return `<table class="tasks"><thead><tr><th colspan="2">${esc(t('table.task'))}</th>${tiered ? head('table.tier') : ''}${head('table.who')}<th>${esc(t('table.status'))}</th>${head('table.calls')}</tr></thead>`
+    + `<tbody>${rows.map((row) => taskRowHtml(row, tiered)).join('')}</tbody></table>`;
+}
+
+function roundsTable(rounds) {
+  const columns = [['round'], ['who', 'more'], ['commit', 'more'], ['check', 'more'], ['verdict'], ['left']];
+  const head = columns.map(([name, width = '']) => `<th class="${width}">${esc(t(`table.${name}`))}</th>`).join('');
+  const rows = rounds.map(({ no, who, commit, check, verdict, left }) => `<tr><td class="n num">${esc(no)}</td><td class="n more">${orDash(who)}</td><td class="n num more">${orDash(commit)}</td>`
+    + `<td class="n more">${orDash(check)}</td><td class="n">${orDash(verdict)}</td><td>${left.map(esc).join('<br>')}</td></tr>`);
+  return `<table class="tasks"><thead><tr>${head}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
+}
+
+function tasksHtml(run, { at, nodeId }, { rows, rounds }) {
+  const how = implementText(nodeOf(run.definition, nodeId));
+  const count = rows && t('run.tasks', { done: rows.filter(({ fill }) => fill === 'done').length, total: rows.length });
+  const table = rows ? tasksTable(rows) : rounds.length ? roundsTable(rounds) : '';
+  return entryHtml(at, `<div>${whoHtml(stepLabel(run, nodeId), dotted([how, count]))}${table}</div>`);
+}
+
+const LINES = {
+  request: requestHtml, me: (run, { at, text }) => entryHtml(at, mineHtml(esc(text))), answer: answerHtml, report: reportHtml,
+  step: stepHtml, person: personHtml, conductor: conductorHtml, auto: autoHtml, swap: swapHtml, tasks: tasksHtml,
+};
+// What a line shows that is not in its entry.
+const MORE = { tasks: tableOf, report: reportOf };
+
+// Updates come many times a second, and one answer can be 20,000 characters of Markdown.
+function lineHtml(run, entry) {
+  const more = MORE[entry.type]?.(run, entry);
+  const about = JSON.stringify([entry, more]);
+  const before = state.runLines.made.get(entry.key);
+  if (before?.about === about) return before.markup;
+  const markup = LINES[entry.type](run, entry, more);
+  state.runLines.made.set(entry.key, { about, markup });
+  return markup;
+}
+
+function keepLinesOf(id) {
+  const { language, knownModels, runLines, docs } = state;
+  // A document that could not be read is tried again when its run is opened again.
+  if (runLines.id !== id) for (const [key, doc] of docs) if (doc?.error) docs.delete(key);
+  // The names of the models in the lines depend on the models that are known.
+  const isSame = runLines.id === id && runLines.language === language && runLines.knownModels === knownModels;
+  if (!isSame) state.runLines = { id, language, knownModels, made: new Map() };
+}
+
+function itemsOf({ run, error, reading }) {
+  const items = run ? timeline(run).map((entry) => [entry.key, () => lineHtml(run, entry)]) : [];
+  if (reading && !run) items.push(['reading', () => `<p class="muted">${esc(t('talk.reading'))}</p>`]);
+  if (error) {
+    items.push(['failed', () => `<div class="talk-failed" role="alert"><p>${esc(t('talk.failed', { reason: wordsOf(error) }))}</p><button class="btn" type="button" data-again>${esc(t('talk.again'))}</button></div>`]);
+  }
+  return items;
+}
+
+export function markCut(root) {
+  const boxes = [...root.querySelectorAll('.clip')].filter(({ clientHeight }) => clientHeight);
+  // All are measured before the first one changes, so that the page is laid out once.
+  const cut = boxes.map(({ scrollHeight, clientHeight }) => scrollHeight > clientHeight + 1);
+  boxes.forEach((box, at) => box.classList.toggle('cut', cut[at]));
+}
+
+function drawHead(card) {
+  setText($('#runTitle'), card?.title ?? '');
+  $('#runTitle').title = card?.title ?? '';
+  const time = card && messageTime(card.createdAt, Date.now()).text;
+  setText($('#runSub'), card ? dotted([routineName(card), card.repoId, t('talk.startedAt', { time })]) : '');
+  keyed($('#runStrip'), card ? [card.path] : [], { key: () => 'strip', html: stripHtml });
+}
+
+function drawRun() {
+  const id = state.selectedRun;
+  keepLinesOf(id);
+  drawHead(state.runs[id]);
+  const stream = $('#runStream');
+  // Judged before the lines are drawn, as in a session. An update that adds nothing must not pull the reader down.
+  notePlace(stream);
+  const height = stream.scrollHeight;
+  keyed($('#runEntries'), itemsOf(state.fullRuns[id] ?? {}), { key: ([key]) => key, html: ([, html]) => html() });
+  markCut($('#runEntries'));
+  if (id !== null && (state.scrollToEnd || stream.scrollHeight !== height)) settleMessagesScroll(stream);
+  else offerBottom(stream);
+}
+
+export function initRunView() {
+  const stream = $('#runStream');
+  const fit = () => markCut($('#runEntries'));
+  register('run', drawRun);
+  initScroller(stream, fit);
+  onView('run', () => {
+    fit();
+    settleMessagesScroll(stream);
+  });
+  $('#runEntries').addEventListener('click', ({ target }) => {
+    if (target.closest('[data-again]')) void readRunAgain(state.selectedRun);
+  });
+}

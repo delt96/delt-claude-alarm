@@ -29,16 +29,16 @@ export function addMessage(sessionId, message) {
 
 const below = (stream) => stream.scrollHeight - stream.scrollTop - stream.clientHeight;
 
-function offerBottom(stream) {
-  $('#toBottom').hidden = below(stream) <= BUTTON_PX;
+export function offerBottom(stream) {
+  stream.parentElement.querySelector('.to-bottom').hidden = below(stream) <= BUTTON_PX;
 }
 
 // A hidden scroller has no size: what was true when it was last seen holds until it is back.
-function notePlace(stream) {
+export function notePlace(stream) {
   if (stream.clientHeight) state.scrollPinned = below(stream) < FOLLOW_PX;
 }
 
-// The scroller is shared by all conversations, so after a switch the old position means nothing: scrollToEnd leads to
+// One place is kept for all conversations, of sessions and of runs, so after a switch the old position means nothing: scrollToEnd leads to
 // the end from anywhere. Both it and scrollPinned wait while the conversation is hidden.
 export function settleMessagesScroll(stream) {
   if (!stream.clientHeight) return;
@@ -158,10 +158,8 @@ function initTitle() {
   input.addEventListener('blur', () => endTitle({ save: true, leaving: true }));
 }
 
-export function initConversation() {
-  const stream = $('#stream');
-  register('conversation', drawConversation);
-  initTitle();
+// fit: what depends on the size of the scroller and has to be done before its place is settled
+export function initScroller(stream, fit = () => {}) {
   stream.addEventListener('scroll', () => {
     notePlace(stream);
     offerBottom(stream);
@@ -171,8 +169,18 @@ export function initConversation() {
     if (state.scrollPinned) stream.scrollTop = stream.scrollHeight;
   }, true);
   // The line about a lost connection, the message box and a narrower window take their space from it without a scroll event.
-  new ResizeObserver(() => settleMessagesScroll(stream)).observe(stream);
-  $('#toBottom').addEventListener('click', () => stream.scrollTo({ top: stream.scrollHeight, behavior: 'smooth' }));
+  new ResizeObserver(() => {
+    fit();
+    settleMessagesScroll(stream);
+  }).observe(stream);
+  stream.parentElement.querySelector('.to-bottom').addEventListener('click', () => stream.scrollTo({ top: stream.scrollHeight, behavior: 'smooth' }));
+}
+
+export function initConversation() {
+  const stream = $('#stream');
+  register('conversation', drawConversation);
+  initTitle();
+  initScroller(stream);
   onView('chat', () => {
     if (state.selectedSession !== null) markRead(state.selectedSession);
     settleMessagesScroll(stream);

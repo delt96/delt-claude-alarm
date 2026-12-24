@@ -91,7 +91,7 @@ export function selectRun(id) {
     Object.assign(state, { selectedSession, selectedRun });
     return false;
   }
-  Object.assign(state, { pendingSelect: null, opensCreated: false });
+  Object.assign(state, { pendingSelect: null, opensCreated: false, scrollToEnd: true });
   dropUnwantedRuns();
   needRun(id);
   markRunRead(id);
@@ -145,7 +145,7 @@ function takeRun({ run, card }) {
   const before = state.runs[card.id];
   if (card.rev < before?.rev) return;
   state.runs[card.id] = card;
-  if (isWanted(card.id)) (state.fullRuns[card.id] ??= { error: null, reading: false }).run = run;
+  if (isWanted(card.id)) Object.assign(state.fullRuns[card.id] ??= { reading: false }, { run, error: null });
   placeRuns();
   tellDone(before, card);
   tellWaits(card);

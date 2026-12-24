@@ -12,3 +12,73 @@
 .mini b.fail { background: var(--fail); }
 
 .note-run { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* js/views.js and css/layout.css use the same width. */
+#runRailOpen { display: none; }
+@media (max-width: 1180px) { #runRailOpen { display: inline-grid; } }
+#runTitle { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+
+/* Holds the hidden texts for screen readers: placed by the page, they would make the page itself scroll. */
+#runStream { position: relative; }
+
+.strip { display: flex; gap: 10px; padding: 14px 0 16px; border-bottom: 1px solid var(--rule); list-style: none; }
+.phase { flex: var(--n) 1 0; min-width: 0; }
+.phase > span { display: block; margin-bottom: 4px; color: var(--muted); font-size: var(--fs-s); }
+.segs { display: flex; gap: 1px; }
+.seg { flex: 1 1 0; min-width: 0; height: 26px; padding: 0 9px; overflow: hidden; border: 0; border-radius: var(--r-seg); background-color: var(--todo); color: var(--todo-ink); text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.seg:focus-visible { outline-offset: -2px; }
+.seg.done { background-color: var(--done); color: var(--done-ink); }
+.seg.run { background-color: var(--run); color: var(--run-ink); font-weight: 600; }
+.seg.wait { background-color: var(--wait); color: var(--wait-ink); font-weight: 650; }
+.seg.fail { background-color: var(--fail); color: var(--fail-ink); }
+.seg.skip { color: var(--note); }
+
+.ent.log + .ent.log { margin-top: 6px; }
+.log-line { max-width: var(--line); line-height: 22px; }
+.log-line b { font-weight: 600; }
+.log-line .bad { color: var(--bad-text); }
+.log-line .note { color: var(--note); }
+/* The button stands in the line and what it opens below it. */
+.log-line details { display: inline; }
+.log-line summary { display: inline-block; cursor: pointer; }
+.log-line details > p { padding: 2px 0 6px; color: var(--muted); line-height: 1.6; white-space: pre-wrap; }
+.said { width: fit-content; max-width: min(100%, 700px); margin: 4px 0; padding: 6px 11px; background: var(--me); line-height: 1.5; white-space: pre-wrap; }
+.who .txt { flex: none; margin-left: auto; }
+.who + :is(.clip, .tasks) { margin-top: 6px; }
+.clip { max-height: 260px; overflow: hidden; }
+.clip.lines { max-height: 9em; }
+.clip.cut { mask-image: linear-gradient(#000 calc(100% - 56px), transparent); }
+.clip.lines.cut { mask-image: linear-gradient(#000 calc(100% - 1.5em), transparent); }
+.clip:not(.cut) + .txt { display: none; }
+.talk-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; color: var(--bad-text); }
+.talk-failed .btn { color: var(--text); }
+.ent + .talk-failed { margin-top: 18px; }
+
+.tasks { width: 100%; max-width: var(--line); border-collapse: collapse; }
+.tasks th { padding: 4px 12px 6px 0; border-bottom: 1px solid var(--border); color: var(--muted); font-size: var(--fs-s); font-weight: 400; text-align: left; white-space: nowrap; }
+.tasks td { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--rule); vertical-align: baseline; }
+.tasks tr:last-child td { border-bottom: 0; }
+.tasks .n { color: var(--muted); white-space: nowrap; }
+.task-notes { color: var(--muted); font-size: var(--fs-s); }
+.tag { display: inline-block; padding: 0 7px; border-radius: 3px; background: var(--todo); color: var(--todo-ink); font-size: var(--fs-s); line-height: 20px; white-space: nowrap; }
+.tag.run { background: var(--run); color: var(--run-ink); }
+.tag.done { background: var(--done); color: var(--done-ink); }
+.tag.wait { background: var(--wait); color: var(--wait-ink); font-weight: 600; }
+.tag.fail { background: var(--fail); color: var(--fail-ink); }
+
+@media (max-width: 720px) {
+  /* A thin bar, with the name of the present step alone. The border is part of the button, so that it stays 44px high. */
+  .strip { gap: 3px; padding: 0 0 2px; }
+  .strip, .segs { align-items: center; }
+  .phase { flex-basis: auto; }
+  .phase > span { display: none; }
+  .seg { height: 44px; padding: 0; border-block: 17px solid transparent; background-clip: padding-box; text-indent: -999px; }
+  .seg[aria-current] { flex: 0 0 auto; max-width: 60vw; padding: 0 8px; border-block-width: 10px; text-indent: 0; }
+  .ent.log { grid-template-columns: 46px minmax(0, 1fr); }
+  .ent.log > time { line-height: 22px; }
+  /* The buttons in the text are pressed on 44px, for which the lines leave room. */
+  .ent.log + .ent.log { margin-top: 22px; }
+  #runEntries .txt { position: relative; }
+  #runEntries .txt::after { content: ""; position: absolute; inset: calc(50% - 22px) -4px; }
+  .tasks .more { display: none; }
+}

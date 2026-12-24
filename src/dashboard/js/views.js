@@ -11,7 +11,7 @@ const isFolded = () => matchMedia('(max-width: 1180px)').matches;
 export const isPhone = () => matchMedia('(max-width: 720px)').matches;
 
 const openers = () => (state.viewOpeners ??= new Map());
-const railButtons = () => [$('#railOpen'), $('#notesButton')];
+const railButtons = () => [$('#railOpen'), $('#runRailOpen'), $('#notesButton')];
 
 export function onView(name, opened) {
   openers().set(name, [...(openers().get(name) ?? []), opened]);
@@ -159,7 +159,7 @@ export function initViews() {
   }
   for (const button of document.querySelectorAll('[data-close]')) button.addEventListener('click', closeView);
   onView('routines', loadRoutines);
-  $('#back').addEventListener('click', () => show({ pane: 'list' }));
+  for (const id of ['back', 'runBack']) $(`#${id}`).addEventListener('click', () => show({ pane: 'list' }));
   for (const button of railButtons()) {
     button.addEventListener('click', () => {
       state.railOpener = button;
