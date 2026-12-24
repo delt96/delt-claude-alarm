@@ -319,7 +319,7 @@ test('a finished run offers its report and is not yellow', async () => {
   run.artifacts.push({ id: 'report-v1', nodeId: 'report', version: 1, kind: 'report', file: 'x', active: true, createdAt: run.finishedAt });
   const page = await openRun(run, { replies: { '/api/flows/artifacts/r1/report-v1': () => ({ text: 'All done' }) } });
   assert.deepEqual([page.$('#runWait').hidden, page.$('#runQuiet').hidden, page.$('#runCancel').hidden], [true, true, true]);
-  assert.equal(page.text('#runCards'), 'Finished2h 5mRead the reportClose the card');
+  assert.equal(page.text('#runCards'), 'Finished2h 5mRead the reportClose the cardClean up the worktree');
   await press(page, '#runCards [data-doc]');
   assert.equal(page.$('#reader').open, true);
   await page.key('Escape');

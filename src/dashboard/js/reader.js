@@ -5,11 +5,13 @@ import { dateText, formatClock, messageTime } from './format.js';
 import { t } from './i18n.js';
 import { unwrapPlanFence } from './markdown.js';
 import { guardClicks, lock, restClicks } from './presses.js';
+import { drawDetail, drawPast, drawRunTools, initReaderRuns, runTitle } from './reader-runs.js';
 import { refresh, register } from './render.js';
 import { requestText, wordsOf } from './request.js';
 import { isAnswering } from './run-answers.js';
 import { approvalOfPage, drawFix, isFixing, pressAnswer } from './run-dock.js';
 import { timeline } from './run-timeline.js';
+import { dropUnwantedRuns, needRun } from './runs.js';
 import { state } from './state.js';
 import { esc } from './text.js';
 import { coverConversation } from './views.js';
@@ -42,17 +44,19 @@ function versionsOf(run, doc) {
 }
 
 const ABOUT = {
+  runs: () => ({ title: t('list.past'), draw: drawPast }),
+  run: (run, { runId }) => ({ title: runTitle(runId), draw: drawDetail }),
   request(run) {
     return { title: t('reader.request'), at: run?.createdAt, asWritten: true, said: run && { text: run.instruction } };
   },
-  answer(run, { at }) {
+  answer(run, { runId, at }) {
     const entry = run && timeline(run).find((other) => other.type === 'answer' && other.at === at);
-    return { title: t('reader.answer', { step: entry ? stepLabel(run, entry.nodeId) : '' }), at, roles: [entry?.role].filter(Boolean), said: entry };
+    return { title: entry ? t('reader.answer', { step: stepLabel(run, entry.nodeId) }) : runTitle(runId), at, roles: [entry?.role].filter(Boolean), said: entry };
   },
   doc(run, { runId, artifactId }) {
     const said = readDoc(runId, artifactId);
     const doc = run?.artifacts.find(({ id }) => id === artifactId);
-    if (!doc) return { title: '', said };
+    if (!doc) return { title: artifactId, said };
     return {
       title: doc.kind === 'report' ? t('talk.report') : artifactName(run, doc), at: doc.createdAt, file: doc.file, versions: versionsOf(run, doc), said,
       roles: timeline(run).find((entry) => entry.artifactId === artifactId)?.roles, isPlan: doc.kind === 'plan',
@@ -73,6 +77,7 @@ function bodyHtml({ said, asWritten, isPlan }) {
 const headings = () => [...$('#readerBody').querySelectorAll('h1, h2, h3')];
 
 function markPlace() {
+  if ($('#readerToc').hidden) return;
   const body = $('#readerBody');
   const { top } = body.getBoundingClientRect();
   const all = headings();
@@ -103,14 +108,26 @@ function drawToc() {
 
 // Updates of the run come many times a second: the text is made again only when it is another one, or its place would be lost.
 function drawBody(about) {
-  const { said, isPlan } = about;
-  const shown = JSON.stringify([topPage(), state.reader.raw, isPlan, said?.text, said?.text === undefined && [said?.error, state.language]]);
-  if (state.readerShown === shown) return;
+  const { said, isPlan, draw } = about;
+  const page = topPage();
+  const { kind, runId, artifactId, at } = page;
+  const shown = JSON.stringify([kind, runId, artifactId, at, ...(draw ? [] : [state.reader.raw, isPlan, said?.text, said?.text === undefined && [said?.error, state.language]])]);
+  const isSame = state.readerShown === shown;
+  if (isSame && !draw) return;
   state.readerShown = shown;
   const body = $('#readerBody');
-  body.innerHTML = bodyHtml(about);
-  body.scrollTop = 0;
-  drawToc();
+  if (!isSame) {
+    body.dataset.page = kind;
+    body.innerHTML = draw ? '' : bodyHtml(about);
+    $('#readerToc').hidden = true;
+  }
+  draw?.(body, page);
+  if (isSame) return;
+  body.scrollTop = page.top ?? 0;
+  delete page.top;
+  if (page.part) $(page.part)?.scrollIntoView({ block: 'center' });
+  delete page.part;
+  if (!draw) drawToc();
 }
 
 function drawVersions({ versions = [] }) {
@@ -123,17 +140,17 @@ function drawVersions({ versions = [] }) {
   select.value = topPage().artifactId ?? '';
 }
 
-function drawHead({ title, file, at, roles = [], asWritten }) {
+function drawHead({ title, file, at, roles = [], asWritten, draw }) {
   const { pages, raw } = state.reader;
   const items = pages.map((page, no) => (no === pages.length - 1
-    ? `<li><b id="readerTitle" title="${esc(file)}">${esc(title)}</b></li>`
+    ? `<li><b id="readerTitle" title="${esc(file ?? title)}">${esc(title)}</b></li>`
     : `<li><button class="txt" type="button" data-page="${no}">${esc(aboutOf(page).title)}</button></li>`));
   keyed($('#readerPath ol'), [...items.entries()], { key: ([no]) => no, html: ([, html]) => html });
   const time = [dateText(at, Date.now()), formatClock(at)].filter(Boolean).join(' ');
   setText($('#readerRoles'), [...new Set(roles.map(roleText))].map((role) => `${role} · `).join(''));
   setText($('#readerTime'), time);
   $('#readerTime').title = messageTime(at, at).title;
-  $('#readerRaw').hidden = asWritten === true;
+  $('#readerRaw').hidden = asWritten === true || draw !== undefined;
   $('#readerRaw').setAttribute('aria-pressed', String(raw));
   $('#readerCopy').hidden = !file;
   const copied = state.copied?.path !== undefined && state.copied.path === file ? state.copied : null;
@@ -142,16 +159,16 @@ function drawHead({ title, file, at, roles = [], asWritten }) {
 
 // The document can be approved where it is read, as long as the run waits for just this version of it.
 function drawFoot({ title }) {
-  const { runId, artifactId } = topPage();
+  const { kind, runId, artifactId } = topPage();
   const approval = approvalOfPage(topPage());
   if (approval) state.readerAsked = { runId, artifactId };
-  const isGone = !approval && state.readerAsked?.runId === runId && state.readerAsked.artifactId === artifactId;
+  const isGone = !approval && kind === 'doc' && state.readerAsked?.runId === runId && state.readerAsked.artifactId === artifactId;
   const writes = approval !== null && isFixing(runId, approval.visit);
   const isHeld = $('#readerFoot').contains(document.activeElement);
-  $('#readerFoot').hidden = !approval && !isGone;
   $('#readerAsk').hidden = !approval || writes;
   $('#readerGone').hidden = !isGone;
-  const error = (approval && state.runErrors[runId]) ?? '';
+  const error = ((approval || kind === 'run') && state.runErrors[runId]) || '';
+  $('#readerFoot').hidden = !approval && !isGone && !error;
   $('#readerError').hidden = !error;
   setText($('#readerError'), error);
   if (approval) setText($('#readerQuestion'), t('dock.approve', { name: title, n: approval.artifactVersion }));
@@ -168,12 +185,31 @@ function drawFoot({ title }) {
   restClicks('run');
 }
 
+// Without the focus on what was pressed the next Tab would begin at the top of the window.
+function keepHeld(draw) {
+  const held = [document.activeElement, state.lockedFocus].find((el) => el && $('#reader').contains(el));
+  draw();
+  if (!held || (held.isConnected && !held.closest('[hidden]'))) return;
+  state.lockedFocus = null;
+  const about = JSON.stringify(held.dataset);
+  const again = [...$('#readerBody').querySelectorAll('button')].find(({ dataset }) => JSON.stringify(dataset) === about);
+  const section = held.closest('section[id]');
+  for (const el of [Object.keys(held.dataset).length ? again : null, section && $(`#${section.id}`), $('#readerBody')]) {
+    el?.focus({ preventScroll: true });
+    if (el && document.activeElement === el) return;
+  }
+}
+
 function drawReader() {
   if (!state.reader) return;
-  const about = aboutOf(topPage());
+  const page = topPage();
+  const about = aboutOf(page);
   drawHead(about);
   drawVersions(about);
-  drawBody(about);
+  keepHeld(() => {
+    drawRunTools(page);
+    drawBody(about);
+  });
   drawFoot(about);
 }
 
@@ -181,8 +217,15 @@ function showPages(pages) {
   const { runId, artifactId } = pages.at(-1);
   // What could not be read is tried again.
   if (state.docs.get(keyOf(runId, artifactId))?.error) state.docs.delete(keyOf(runId, artifactId));
+  const before = topPage();
+  if (before !== pages.at(-1)) before.top = $('#readerBody').scrollTop;
   state.reader.pages = pages;
+  state.releasing = null;
+  dropUnwantedRuns();
+  if (runId !== undefined) needRun(runId);
   drawReader();
+  // The second press of a double click is not for what has come up under it.
+  restClicks('run');
   // The control that was pressed can be gone with the page before.
   if (!$('#reader').contains(document.activeElement)) $('#readerBody').focus({ preventScroll: true });
 }
@@ -200,6 +243,7 @@ export function closeReader() {
   const places = [$('#stream'), $('#runStream')].map((stream) => [stream, stream.scrollTop]);
   coverConversation(null);
   $('#reader').close();
+  dropUnwantedRuns();
   // The field for what has to be changed goes back there, and what was under the window is under the pointer now.
   refresh('runDock');
   restClicks('run');
@@ -234,6 +278,7 @@ function goToHeading(at) {
 
 export function initReader() {
   const reader = $('#reader');
+  initReaderRuns();
   register('reader', drawReader);
   // The browser closes the window by itself on Esc, unless the key is taken here first.
   reader.addEventListener('close', closeReader);

@@ -15,6 +15,7 @@
 
 /* js/views.js and css/layout.css use the same width. */
 #runRailOpen { display: none; }
+@media (max-width: 720px) { .long { display: none; } }
 @media (max-width: 1180px) { #runRailOpen { display: inline-grid; } }
 #runTitle { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 

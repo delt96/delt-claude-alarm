@@ -28,7 +28,7 @@ export function runResult({ status }) {
 
 const sourceOf = (card) => `${routineName(card)} · ${card.repoId}`;
 
-function doingOf({ path, current, judging, tasks }) {
+export function doingOf({ path, current, judging, tasks }) {
   const step = path.find(({ id }) => id === current)?.label ?? '';
   if (judging) return t('run.judging', { step });
   return [t('run.working', { step }), tasks && t('run.tasks', tasks)].filter(Boolean).join(' · ');
@@ -60,7 +60,9 @@ export function runRowHtml(card, { id, wait, grip }) {
 
 export const chosenRun = () => state.fullRuns[state.selectedRun]?.run ?? null;
 
-const isWanted = (id) => id === state.selectedRun;
+// The chosen one, and those that are open in the reader
+const wantedRuns = () => new Set([state.selectedRun, ...(state.reader?.pages ?? []).map(({ runId }) => runId)].filter((id) => id !== null && id !== undefined));
+const isWanted = (id) => wantedRuns().has(id);
 
 export function dropUnwantedRuns() {
   for (const id of Object.keys(state.fullRuns)) if (!isWanted(id)) delete state.fullRuns[id];
@@ -136,8 +138,8 @@ function takeRuns({ runs, pauseAt, problems }) {
     tellDone(before[card.id], card);
     tellWaits(card);
   }
-  if (state.selectedRun !== null) void readRunAgain(state.selectedRun);
-  refresh('sessions', 'notifications');
+  for (const id of wantedRuns()) void readRunAgain(id);
+  refresh('sessions', 'notifications', 'reader');
 }
 
 function takeRun({ run, card }) {

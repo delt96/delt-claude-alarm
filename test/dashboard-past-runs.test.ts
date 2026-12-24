@@ -1,0 +1,208 @@
+import { mock, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { flowCard } from '../src/flow/card.js';
+import { DEFAULT_PAUSE_AT } from '../src/flow/limits.js';
+import { unreadableRun } from '../src/flow/run-store.js';
+import type { Attempt, ConductorEntry, FlowRun } from '../src/flow/types.js';
+import { session } from './helpers/dashboard.js';
+import { callOf, openRoutines, sddRun } from './helpers/routines.js';
+// @ts-expect-error plain browser module without types
+import { openReader } from '../src/dashboard/js/reader.js';
+
+// Clicks are not taken right after the buttons have changed, so every test says when time passes.
+const REST = 400;
+mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: new Date(2026, 11, 24, 13, 0).getTime() });
+const press = (page: any, target: any) => { mock.timers.tick(REST); return page.click(target); };
+
+const two = () => [session({ id: 's1', name: 'one' }), session({ id: 's2', name: 'two' })];
+const later = (run: FlowRun): FlowRun => Object.assign(run, { rev: run.rev + 1, updatedAt: run.updatedAt + 1 });
+const rowsOfPast = (page: any): any[] => [...page.document.querySelectorAll('#pastRows [data-run]')];
+const texts = (page: any, selector: string): string[] => [...page.document.querySelectorAll(selector)].map((el: any) => el.textContent.replace(/\s+/g, ' ').trim());
+const posts = (page: any): any[] => page.calls.filter(({ method }: any) => method === 'POST').map(({ url, body }: any) => [url, body]);
+const same = (a: unknown, b: unknown, why = 'not the same element') => assert.ok(a === b, why);
+
+function finishedRun(over: Partial<FlowRun> = {}): FlowRun {
+  const run = sddRun({ branch: `flow/${over.id}`, ...over });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  return Object.assign(run, { status: 'done', current: null, finishedAt: run.createdAt + 47 * 60_000 }, over);
+}
+
+/** Its plan call was never confirmed to have ended */
+function withLeftCall(run: FlowRun, over: Partial<Attempt> = {}): FlowRun {
+  run.steps.plan.attempts = [callOf('a1', { outcome: 'interrupted', termination: 'unconfirmed', handles: [{ kind: 'process', pid: 4321, parentPid: 0, creationTime: null }], ...over })];
+  return run;
+}
+
+const ruled = (over: Partial<ConductorEntry> = {}): ConductorEntry =>
+  ({ at: Date.now(), nodeId: 'implement', taskId: 'T1', kind: 'brief', decision: 'added', reason: 'because', by: 'opus', applied: 'auto', ...over });
+
+test('the past runs lead into one run and back', async () => {
+  const page = await openRoutines({ language: 'en', runs: [sddRun({ id: 'r1' }), finishedRun({ id: 'r2', card: 'closed', repoId: 'other' })], sessions: two() });
+  assert.equal(page.text('#pastButton'), 'Past runs 2');
+  await page.click('#pastButton');
+  same(page.document.activeElement, page.$('#readerBody'));
+  assert.equal(rowsOfPast(page).length, 2);
+  assert.match(page.text('#pastRows'), /Approve plan/);
+  page.$('#pastRepo').value = 'other';
+  page.$('#pastRepo').dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  assert.equal(rowsOfPast(page).length, 1);
+  assert.match(rowsOfPast(page)[0].textContent, /Done.*47/);
+  await page.click(rowsOfPast(page)[0]);
+  assert.match(page.text('#readerBody'), /flow\/r2/);
+  await page.click('#readerPath button');
+  assert.equal(rowsOfPast(page).length, 1, 'the filter is kept');
+});
+
+test('releasing shows the calls that are left and names the run as it is', async () => {
+  const stopped = withLeftCall(sddRun({ current: 'plan' }));
+  Object.assign(stopped.steps.plan, { status: 'awaiting', pause: { kind: 'failure', error: 'x', visit: 3 } });
+  stopped.steps.approve = { ...stopped.steps.approve, status: 'pending', pause: undefined };
+  const cases = [[withLeftCall(finishedRun({ id: 'r1', status: 'cancelled', pauseSeq: 9 })), 9], [stopped, 3]] as const;
+  for (const [run, visit] of cases) {
+    const page = await openRoutines({ language: 'en', runs: [run] });
+    await page.click('[data-id="run:r1"]');
+    await press(page, '#runCards [data-details]');
+    assert.match(page.text('#detailFolder'), /Cannot be cleaned up|Can be cleaned up once/);
+    assert.equal(page.$('#detailFolder [data-act="cleanup"]').disabled, true);
+    await press(page, '#detailFolder [data-act="askRelease"]');
+    assert.match(page.text('#detailFolder'), /Releases 1 AI calls.*process 4321/);
+    await press(page, '#detailFolder [data-act="keep"]');
+    assert.equal(page.$('#detailFolder [data-act="release"]'), null);
+    await press(page, '#detailFolder [data-act="askRelease"]');
+    await press(page, '#detailFolder [data-act="release"]');
+    assert.deepEqual(page.sent.at(-1), { type: 'flow_decision', runId: 'r1', nodeId: 'plan', visit, action: 'release' });
+    const sent = page.sent.length;
+    await press(page, '#detailFolder [data-act="release"]');
+    assert.equal(page.sent.length, sent, 'not twice');
+    await page.receive({ type: 'flow_decision_result', runId: 'r1', nodeId: 'plan', ok: false, error: 'changed <b>' });
+    assert.equal(page.text('#readerError'), 'changed <b>');
+
+    run.steps.plan.attempts[0].termination = 'abandoned';
+    await page.push(later(run));
+    assert.equal(page.$('#detailFolder [data-act="release"]'), null);
+    assert.match(page.text('#readerBody'), /released/);
+  }
+});
+
+test('cleaning up asks once more and a refusal stays in the window', async () => {
+  const run = finishedRun({ id: 'r1', baseCommit: 'abc1234' });
+  const page = await openRoutines({ language: 'en', runs: [run], replies: { 'POST /api/flows/runs/r1/cleanup': () => ({ status: 409, body: { error: 'in use' } }) } });
+  await page.click('[data-id="run:r1"]');
+  assert.equal(page.text('#runCards [data-details]'), 'Clean up the worktree');
+  await press(page, '#runCards [data-details]');
+  const cleanup = '#detailFolder [data-act="cleanup"]';
+  await press(page, cleanup);
+  assert.deepEqual([page.text(cleanup), posts(page)], ['Delete them?', []]);
+  await press(page, cleanup);
+  assert.deepEqual(posts(page), [['/api/flows/runs/r1/cleanup', {}]]);
+  assert.equal(page.$('#reader').open, true);
+  assert.equal(page.text('#readerError'), 'in use');
+  page.reply('POST /api/flows/runs/r1/cleanup', () => ({ body: {} }));
+  await press(page, cleanup);
+  await press(page, cleanup);
+  delete run.worktree;
+  delete run.branch;
+  await page.push(later(run));
+  assert.equal(page.text('#detailFolder'), 'WorktreeCleaned up');
+  assert.equal(page.$('#readerError').hidden, true);
+});
+
+test('a run whose card was closed can be read again as a conversation', async () => {
+  const page = await openRoutines({ language: 'en', runs: [finishedRun({ id: 'r2', card: 'closed' })], sessions: two() });
+  await page.click('[data-id="s1"]');
+  await page.click('#pastButton');
+  await page.click(rowsOfPast(page)[0]);
+  assert.equal(page.$('#readerCancel').hidden, true);
+  assert.equal(page.document.querySelectorAll('#reader [data-act="approve"]').length, 1, 'only the one of a document');
+  assert.equal(page.$('#readerFoot').hidden, true);
+  await press(page, '#readerTalk');
+  assert.equal(page.$('#reader').open, false);
+  assert.equal(page.$('#runView').hidden, false);
+  assert.equal(page.text('#runTitle'), 'Show the last activity');
+  assert.equal(page.document.querySelectorAll('.row.sel').length, 0);
+  assert.ok(page.$('#runEntries').children.length > 0);
+});
+
+test('an update keeps the chosen step and what was opened', async () => {
+  const run = sddRun({ status: 'running', current: 'implement', conductor: { log: [ruled()] } });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  Object.assign(run.steps.implement, { status: 'running', startedAt: Date.now(), attempts: [callOf('a1', { taskId: 'T1', role: 'implement', outcome: undefined, termination: 'running' })], currentAttemptIds: ['a1'] });
+  const page = await openRoutines({ language: 'en', runs: [run], sessions: two() });
+  await page.click('[data-id="s1"]');
+  openReader({ kind: 'run', runId: 'r1' });
+  await page.receive({ type: 'sessions_list', sessions: two() });
+  assert.equal(page.text('#detailStep h2'), 'Implement');
+  assert.match(page.text('#detailStep'), /T1 Implement Opus high running/i);
+  await press(page, '#readerBody [data-node="plan"]');
+  assert.equal(page.text('#detailStep h2'), 'Write plan');
+  await press(page, '#readerBody [data-node="implement"]');
+  const why = page.$('#detailStep details');
+  assert.match(why.textContent, /because/);
+  why.open = true;
+  page.$('#readerBody').scrollTop = 70;
+
+  run.steps.implement.status = 'done';
+  Object.assign(run.steps.implement.attempts[0], { outcome: 'completed', termination: 'confirmed', endedAt: run.steps.implement.attempts[0].startedAt + 60_000 });
+  run.conductor!.log.push(ruled({ at: Date.now() + 1, reason: 'more' }));
+  run.current = 'review';
+  await page.push(later(run));
+  assert.equal(page.text('#readerBody .seg[aria-pressed="true"]'), 'Implement');
+  same(page.$('#detailStep details'), why);
+  assert.equal(why.open, true);
+  assert.equal(page.$('#readerBody').scrollTop, 70);
+  assert.match(page.text('#detailStep'), /Done 1m/);
+
+  await press(page, '#readerBody [data-doc="plan-v1"]');
+  assert.equal(page.text('#readerTitle'), 'Write plan');
+  await page.click('#readerPath button');
+  assert.equal(page.text('#readerBody .seg[aria-pressed="true"]'), 'Implement');
+  await page.click('#readerClose');
+  assert.deepEqual(Object.keys(page.state.fullRuns), [], 'a run that nobody looks at is not kept');
+});
+
+test('files that could not be read are named', async () => {
+  const page = await openRoutines({ language: 'en', runs: [sddRun()] });
+  await page.receive({ type: 'flow_runs', runs: [flowCard(sddRun())], pauseAt: DEFAULT_PAUSE_AT, problems: [unreadableRun('a<b>')] });
+  await page.click('#pastButton');
+  assert.match(page.text('#readerBody'), /^Some run files could not be read: a<b>\.json/);
+});
+
+test('texts of a run are text in the table and in the history', async () => {
+  const evil = '<img src=x onerror=alert(1)>';
+  const run = withLeftCall(finishedRun({ id: 'r1', instruction: evil, defId: 'mine', defName: evil, repoId: evil, branch: evil, baseCommit: evil }), { error: evil, model: evil });
+  for (const node of run.definition.nodes) Object.assign(node, { label: evil, instruction: evil });
+  run.steps.plan.retryBlockedReason = evil;
+  run.conductor = { log: [ruled({ nodeId: 'plan', taskId: evil, decision: evil, reason: evil })] };
+  run.decisions = [{ nodeId: 'plan', visit: 1, action: 'reject', comment: evil, active: true, at: Date.now() }];
+  const page = await openRoutines({ language: 'en', runs: [run] });
+  await page.click('#pastButton');
+  assert.ok(rowsOfPast(page)[0].textContent.includes(evil));
+  await page.click(rowsOfPast(page)[0]);
+  await press(page, '#readerBody [data-node="plan"]');
+  await press(page, '#detailFolder [data-act="askRelease"]');
+  assert.ok(texts(page, '#detailHistory li').some((text) => text.includes(evil)));
+  assert.match(page.text('#detailStep'), /Why it cannot be tried again/);
+  assert.equal(page.document.querySelectorAll('#reader img').length, 0);
+});
+
+test('a run is opened from its conversation, and one that cannot be read says why', async () => {
+  const page = await openRoutines({ language: 'en', runs: [sddRun()] });
+  await page.click('[data-id="run:r1"]');
+  await page.click('#runDetails');
+  assert.equal(page.text('#readerTitle'), 'Show the last activity');
+  assert.equal(page.text('#detailStep h2'), 'Approve plan');
+  await press(page, '#readerCancel');
+  assert.equal(page.text('#readerCancel'), 'Cancel it?');
+  await press(page, '#readerCancel');
+  assert.deepEqual(posts(page), [['/api/flows/runs/r1/cancel', {}]]);
+  await page.click('#readerClose');
+  await page.click('#runStrip [data-node="plan"]');
+  assert.equal(page.text('#detailStep h2'), 'Write plan');
+
+  const other = await openRoutines({ language: 'en', runs: [sddRun()], replies: { 'GET /api/flows/runs/r1': () => ({ status: 500, body: { error: 'broken' } }) } });
+  await other.click('#pastButton');
+  await other.click(rowsOfPast(other)[0]);
+  assert.match(other.text('#readerBody'), /The run could not be read: broken/);
+  openReader({ kind: 'doc', runId: 'r1', artifactId: 'plan-v1' });
+  assert.notEqual(other.text('#readerTitle'), '');
+});

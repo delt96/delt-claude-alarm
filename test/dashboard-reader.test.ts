@@ -123,6 +123,19 @@ test('no key answers a request behind the reader, and what comes counts as unrea
   assert.equal(page.state.unread.s1, 0);
 });
 
+test('a notification that came behind the reader is still there and new once it is closed', async () => {
+  for (const [width, count] of [[1440, ''], [1000, '1']] as const) {
+    const page = await openRoutines({ language: 'en', width, runs: [sddRun({ status: 'done', finishedAt: Date.now() })], sessions: [session()] });
+    await page.click('[data-id="s1"]');
+    await page.click('#pastButton');
+    await page.receive({ type: 'notification', sessionId: 's1', title: 'Built', message: 'ok', timestamp: Date.now() });
+    assert.equal(page.text('#notesCount'), '1');
+    await page.click('#readerClose');
+    assert.deepEqual(texts(page, '.note-title'), ['Built'], `${width}`);
+    assert.equal(page.text('#notesCount'), count);
+  }
+});
+
 test('an earlier version can be chosen', async () => {
   const run = sddRun({ artifacts: [planDoc(1, { active: false }), planDoc(2), { ...planDoc(1), id: 'report-v1', kind: 'report' }] });
   run.steps.plan.attempts = [callOf('a1', { checkpoint: { commits: [], artifactIds: ['plan-v2'] } })];

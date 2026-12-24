@@ -44,11 +44,12 @@ function fresh() {
     fullRuns: {},  // run id -> { run, error, reading }, only for a run that is looked at
     runLines: { id: null, made: new Map() },  // the lines of the chosen run's conversation: key -> { about, markup }
     docs: new Map(),  // run id/document id -> { text } | { error }, or undefined while it is read
-    reader: null,  // the window over the page: { pages, raw }, the last page is the one that is shown
+    reader: null,  // the window over the page: { pages, raw }, the last page is the one that is shown. A page: { kind, runId, … }, and top is where it was left
     readerOpener: null,
     readerShown: null,  // what the text in it was made from
     pressedOutside: false,
     readerAsked: null,  // the document in the reader that a run waited for: { runId, artifactId }
+    releasing: null,  // the calls whose release is being asked about: run id and visit
     readerFootShown: null,  // what the buttons under it were for
     answering: {},  // run id -> { isOver, done }: an answer was sent, done once the hub took it; isOver(run) once the run shows it
     decisionsSent: [],  // those the hub has not answered yet: { runId, nodeId, resolve }

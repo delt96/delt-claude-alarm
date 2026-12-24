@@ -1,6 +1,6 @@
 import { $, keyed, refreshTimes, setText } from './dom.js';
 import { artifactName, mainPathOf, nodeOf, planTasksOf, reworkRange, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
-import { isCopiedWait, pauseActions, rulingsReady, rulingValue, taskPauseActions } from './flow-rules.js';
+import { isCopiedWait, pauseActions, rulingsReady, rulingValue, runActions, taskPauseActions } from './flow-rules.js';
 import { actionName } from './flow-text.js';
 import { formatDuration } from './format.js';
 import { t } from './i18n.js';
@@ -157,24 +157,30 @@ function taskNote({ step }) {
   return dotted([goesOn && t('dock.others'), t('dock.abortNote')]);
 }
 
+const detailsHtml = (key, { nodeId = '' } = {}) => `<button class="txt" type="button" data-details="${esc(nodeId)}">${esc(t(key))}</button>`;
+
 function stopHtml(run, stop, isMixed) {
   const { nodeId, taskId, pause, step } = stop;
   const isTask = taskId !== undefined;
   const isApproval = pause.kind === 'approve';
+  const all = isTask ? taskPauseActions(run, step, taskId) : pauseActions(step, run);
+  const release = all.find(({ id }) => id === 'release');
   const actions = isApproval ? [{ id: 'approve', label: t('act.approve') }, { id: 'fix', label: t('fix.open') }]
-    : (isTask ? taskPauseActions(run, step, taskId) : pauseActions(step, run)).filter(({ id }) => !IN_DETAILS.includes(id));
+    : all.filter(({ id }) => !IN_DETAILS.includes(id));
   const opinion = pause.opinion ? `<p class="lines">${esc(t('dock.opinion', { ...pause.opinion, decision: actionName(pause.opinion.decision) }))}</p>` : '';
   const next = isApproval || isTask ? `<span class="muted next">${isApproval ? esc(nextText(run, nodeId, 'dock.approveNext')) : ''}</span>` : '';
-  const acts = isApproval && isFixing(run.id, pause.visit) ? '' : `<div class="acts">${actions.map((action, at) => buttonHtml(action, lookOf(action, at, pause), stop)).join('')}${next}</div>`;
+  const acts = isApproval && isFixing(run.id, pause.visit) ? '' : `<div class="acts">${actions.map((action, at) => buttonHtml(action, lookOf(action, at, pause), stop)).join('')}${release ? detailsHtml('dock.toRelease', release) : ''}${next}</div>`;
   return `<div class="ask" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${isTask ? taskHtml(run, stop, isMixed) : ''}${STOPS[pause.kind](run, stop)}${opinion}${blockedHtml(actions)}${acts}</div>`;
 }
 
 function endedHtml(run) {
   const result = ['done', 'cancelled'].includes(run.status) ? run.status : 'aborted';
+  const release = runActions(run).find(({ id }) => id === 'release');
   const report = run.artifacts.findLast(({ kind }) => kind === 'report');
   return `<div class="ended"><b>${esc(t(`dock.ended.${result}`))}</b><span class="muted num">${esc(formatDuration(run.finishedAt - run.createdAt))}</span>`
     + `<span class="ended-acts">${report ? `<button class="txt" type="button" data-doc="${esc(report.id)}">${esc(t('dock.readReport'))}</button>` : ''}`
-    + `${state.runs[run.id]?.shown ? `<button class="txt" type="button" data-act="close">${esc(t('dock.closeCard'))}</button>` : ''}</span></div>`;
+    + `${state.runs[run.id]?.shown ? `<button class="txt" type="button" data-act="close">${esc(t('dock.closeCard'))}</button>` : ''}`
+    + `${run.worktree || run.branch ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span></div>`;
 }
 
 // The chat step that is current: visit is there while it waits for the person, who names the AI that is answering.
@@ -349,23 +355,23 @@ function drawDock() {
   }
 }
 
-const cancelKey = (runId) => `${runId} cancel`;
+export const cancelKey = (runId) => `${runId} cancel`;
 const abortKey = (runId, visit) => `${runId} abort ${visit}`;
 
-function drawArmed(button, key, label, question) {
+export function drawArmed(button, key, label, question) {
   const isArmed = state.armed?.key === key;
   button.classList.toggle('armed', isArmed);
   setText(button, t(isArmed ? question : label));
 }
 
 // True for the second press on what asks once more.
-function isConfirmed(key) {
+export function isConfirmed(key) {
   const now = Date.now();
   const step = closeStep(state.armed?.key === key ? state.armed.at : null, now);
   if (step === 'wait') return false;
   const armed = step === 'arm' ? { key, at: now } : null;
   // The question is longer than the label, so the buttons after it move.
-  const changed = () => { restClicks('run'); refresh('runDock'); };
+  const changed = () => { restClicks('run'); refresh('runDock', 'reader'); };
   state.armed = armed;
   if (armed) {
     setTimeout(() => {
@@ -411,7 +417,7 @@ function keepDraft(runId, text) {
 export async function pressAnswer(target, runId) {
   const button = target.closest('button');
   if (!button) return;
-  const { act, via, doc, node, task, visit, version, rule } = button.dataset;
+  const { act, via, doc, details, node, task, visit, version, rule } = button.dataset;
   const card = button.closest('.ask');
   const page = shownPage();
   const at = [runId, node, Number(visit)];
@@ -419,6 +425,7 @@ export async function pressAnswer(target, runId) {
   // Only over the document that was decided on: another one can have been opened since.
   const leavePage = (taken) => { if (taken && page && shownPage() === page) closeReader(); };
   if (doc !== undefined) openReader({ kind: 'doc', runId, artifactId: doc });
+  else if (details !== undefined) openReader({ kind: 'run', runId, nodeId: details || undefined, part: '#detailFolder' });
   else if (rule !== undefined) pickRuling(card, button);
   else if (act === 'fix') openFix(runId);
   else if (act === 'closeFix') closeFix(runId);

@@ -187,6 +187,12 @@ export function conductorRows(run, nodeId) {
     }).sort((a, b) => a.at - b.at);
 }
 
+export function terminationText({ termination, outcome }) {
+  if (termination === 'unconfirmed') return t('log.unconfirmed');
+  if (termination === 'abandoned') return t('log.released');
+  return termination === 'running' && outcome ? t('log.ending') : '';
+}
+
 export function runHistory(run) {
   if (!run || !run.steps) return [];
   const label = (id) => {
@@ -199,8 +205,7 @@ export function runHistory(run) {
       const who = [AI_NAMES[a.ai] || a.ai, a.model, a.effort].filter(Boolean).join(' ');
       const what = [a.taskId || a.lane, roleKindName(a.role)].filter(Boolean).join(' ');
       const outcome = a.outcome ? outcomeName(a.outcome) : t('log.running');
-      const end = a.termination === 'unconfirmed' ? t('log.unconfirmed') : a.termination === 'abandoned' ? t('log.released')
-        : a.termination === 'running' && a.outcome ? t('log.ending') : '';
+      const end = terminationText(a);
       rows.push({
         kind: 'attempt', at: a.startedAt, nodeId: s.nodeId, active: true,
         text: t('log.withCall', {

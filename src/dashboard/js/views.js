@@ -24,8 +24,8 @@ const isUncovered = () => !state.reader && !(isPhone() && state.pane === 'list')
 export const conversationVisible = () => state.view === 'chat' && isUncovered();
 export const runVisible = (id) => state.view === 'run' && state.selectedRun === id && isUncovered();
 
-// Beside the conversation it is always there, except that Routines take its place.
-export const railVisible = () => state.railOpen || (!isFolded() && state.view !== 'routines');
+// Beside the conversation it is always there, except that Routines take its place and the reader lies over it.
+export const railVisible = () => !state.reader && (state.railOpen || (!isFolded() && state.view !== 'routines'));
 
 // null while a conversation is chosen but hidden
 const visibleView = () => (isTalk(state.view) && !isUncovered() ? null : state.view);
@@ -74,12 +74,15 @@ function show(change) {
   }
   drawRoutines();
   if (held && state.view !== from) moveFocus(from);
-  refresh('context', 'notifications');
 
   const visible = visibleView();
-  if (visible === state.visibleView) return;
-  state.visibleView = visible;
-  for (const opened of openers().get(visible) ?? []) opened();
+  if (visible !== state.visibleView) {
+    state.visibleView = visible;
+    for (const opened of openers().get(visible) ?? []) opened();
+  }
+  // Not before: a conversation that comes into sight takes away the notifications that were seen, and those that come into
+  // sight together with it were not.
+  refresh('context', 'notifications');
 }
 
 const routinesFrame = () => $('#routinesView iframe');

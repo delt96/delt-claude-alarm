@@ -179,12 +179,15 @@ function roundsTable(rounds) {
   return `<table class="tasks"><thead><tr>${head}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
 }
 
-function tasksHtml(run, entry, { rows, rounds }) {
+const tableHtml = ({ rows, rounds }) => (rows ? tasksTable(rows) : rounds.length ? roundsTable(rounds) : '');
+export const workTableHtml = (run, nodeId) => tableHtml(tableOf(run, { nodeId }));
+
+function tasksHtml(run, entry, table) {
+  const { rows } = table;
   const { nodeId } = entry;
   const how = implementText(nodeOf(run.definition, nodeId));
   const count = rows && t('run.tasks', { done: rows.filter(({ fill }) => fill === 'done').length, total: rows.length });
-  const table = rows ? tasksTable(rows) : rounds.length ? roundsTable(rounds) : '';
-  return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), dotted([how, count]))}${table}</div>`);
+  return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), dotted([how, count]))}${tableHtml(table)}</div>`);
 }
 
 const LINES = {
@@ -214,10 +217,16 @@ function keepLinesOf(id) {
   if (!isSame) state.runLines = { id, language, knownModels, made: new Map() };
 }
 
-function itemsOf({ run, error, reading }) {
+function itemsOf(full) {
+  const { run } = full;
   const dayOf = (at, before) => (!before ? 'first' : isSameDay(before.at, at) ? undefined : 'next');
   const entries = run ? timeline(run).map((entry, no, all) => ({ ...entry, day: dayOf(entry.at, all[no - 1]) })) : [];
-  const items = entries.map((entry) => [entry.key, () => lineHtml(run, entry)]);
+  return [...entries.map((entry) => [entry.key, () => lineHtml(run, entry)]), ...readingItems(full)];
+}
+
+// Tells that the run is being read, or why it could not be.
+export function readingItems({ run, error, reading }) {
+  const items = [];
   if (reading && !run) items.push(['reading', () => `<p class="muted">${esc(t('talk.reading'))}</p>`]);
   if (error) {
     items.push(['failed', () => `<div class="talk-failed" role="alert"><p>${esc(t('talk.failed', { reason: wordsOf(error) }))}</p><button class="btn" type="button" data-again>${esc(t('talk.again'))}</button></div>`]);
@@ -237,6 +246,7 @@ function drawHead(card) {
   $('#runTitle').title = card?.title ?? '';
   const time = card && [dateText(card.createdAt, Date.now()), formatClock(card.createdAt)].filter(Boolean).join(' ');
   setText($('#runSub'), card ? dotted([routineName(card), card.repoId, t('talk.startedAt', { time })]) : '');
+  $('#runDetails').hidden = !card;
   keyed($('#runStrip'), card ? [card.path] : [], { key: () => 'strip', html: stripHtml });
 }
 
@@ -265,6 +275,11 @@ export function initRunView() {
   onView('run', () => {
     fit();
     settleMessagesScroll(stream);
+  });
+  $('#runDetails').addEventListener('click', () => openReader({ kind: 'run', runId: state.selectedRun }));
+  $('#runStrip').addEventListener('click', ({ target }) => {
+    const nodeId = target.closest('[data-node]')?.dataset.node;
+    if (nodeId !== undefined) openReader({ kind: 'run', runId: state.selectedRun, nodeId });
   });
   $('#runEntries').addEventListener('click', ({ target }) => {
     const button = target.closest('button');

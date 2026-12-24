@@ -1,12 +1,14 @@
 #reader { width: min(1240px, 100vw - 56px); height: calc(100vh - 56px); height: calc(100dvh - 56px); max-width: none; max-height: none; margin: auto; border: 1px solid var(--control); border-radius: var(--r-card); background: var(--surface); color: var(--text); box-shadow: 0 18px 48px rgb(0 0 0 / .24); overflow: hidden; }
-#reader[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+#reader[open] { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); }
 #reader::backdrop { background: var(--scrim); }
 #runDock:focus { outline: none; }
 
 .reader-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px 10px 20px; border-bottom: 1px solid var(--rule); }
 #readerPath { min-width: 0; }
 #readerPath ol { display: flex; list-style: none; }
-#readerPath li { display: flex; min-width: 0; }
+#readerPath li { display: flex; align-items: center; min-width: 0; }
+/* The way back stays readable beside a long title. */
+#readerPath li:not(:last-child) { flex: none; max-width: 35%; }
 #readerPath li + li::before { content: "/"; flex: none; margin-inline: 8px; color: var(--muted); }
 #readerPath :is(b, .txt) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #readerPath b { font-weight: 650; }
@@ -30,6 +32,47 @@
 .reader-asis { font-size: var(--fs-read); line-height: var(--lh-read); white-space: pre-wrap; }
 .reader-raw { font: 13px/1.6 var(--mono); white-space: pre-wrap; }
 
+#readerRun { display: flex; gap: 8px; }
+#readerBody[data-page="runs"] { padding: 0; }
+#readerBody[data-page="run"] { padding: 20px 24px 40px; }
+#readerBody:is([data-page="runs"], [data-page="run"]) > * { max-width: none; }
+.past-unread { padding: 10px 20px; border-bottom: 1px solid var(--rule); color: var(--note); }
+.past-empty { padding: 20px; }
+.runs { width: 100%; border-collapse: collapse; }
+.runs th { position: sticky; top: 0; padding: 10px 14px 8px; background: var(--surface); border-bottom: 1px solid var(--border); color: var(--muted); font-size: var(--fs-s); font-weight: 400; text-align: left; white-space: nowrap; }
+.runs td { padding: 11px 14px; border-bottom: 1px solid var(--rule); vertical-align: baseline; }
+.runs :is(th, td):first-child { padding-left: 20px; }
+.runs .r { text-align: right; white-space: nowrap; }
+.runs tbody tr { cursor: pointer; }
+.runs tbody tr:hover { background: var(--raised); }
+.runs td.muted { white-space: nowrap; }
+.past-title button { display: block; padding: 0; border: 0; background: none; font-weight: 550; text-align: left; }
+
+#readerBody .strip { padding-top: 6px; }
+#readerBody .seg[aria-pressed="true"] { position: relative; }
+#readerBody .seg[aria-pressed="true"]::after { content: ""; position: absolute; inset: auto 0 0; height: 3px; background: var(--text); }
+.detail-parts { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 32px; margin-top: 20px; }
+.detail-parts section + section { margin-top: 22px; }
+.detail-parts h2 { margin-bottom: 8px; font-size: 14px; font-weight: 650; }
+.detail-parts h2 + .muted + .kv { margin-top: 8px; }
+.detail-parts .bad { color: var(--bad-text); }
+.detail-parts .lines { white-space: pre-wrap; }
+.kv { display: grid; grid-template-columns: minmax(96px, max-content) minmax(0, 1fr); gap: 5px 12px; align-items: baseline; }
+.kv dt { max-width: 160px; color: var(--muted); }
+.kv dd { white-space: pre-wrap; }
+.hist { list-style: none; }
+.hist > li { padding: 5px 0; border-bottom: 1px solid var(--rule); }
+.hist > li:has(> time), .hist summary { display: grid; grid-template-columns: 46px minmax(0, 1fr); align-items: baseline; }
+.hist time { color: var(--muted); }
+.hist summary { cursor: pointer; }
+.hist summary span { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
+.hist details > p { padding: 4px 0 4px 46px; color: var(--muted); white-space: pre-wrap; }
+#detailFolder:focus { outline: none; }
+#detailFolder .acts { position: static; margin-top: 8px; }
+#detailFolder .acts .bare { margin: 0; }
+.release { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--rule); }
+.release .left { margin-top: 8px; }
+
 #readerFoot { border-top: 1px solid var(--rule); }
 .reader-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px var(--gut); }
 .reader-ask b { flex: 1 1 200px; font-weight: 600; }
@@ -46,4 +89,22 @@
   .reader-mid { grid-template-columns: minmax(0, 1fr); }
   #readerToc { display: none; }
   #readerBody { padding: 18px 16px 40px; }
+  #readerBody[data-page="run"] { padding: 14px 16px 32px; }
+  .detail-parts { grid-template-columns: minmax(0, 1fr); }
+  /* Two lines for each run: the request with its state, and the rest below. */
+  .runs, .runs tbody { display: block; }
+  .runs thead { display: none; }
+  .runs tr { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 12px 16px; border-bottom: 1px solid var(--rule); }
+  .runs td, .runs td:first-child { padding: 0; border: 0; }
+  .runs .past-title { flex: 1 1 calc(100% - 140px); }
+  .runs .past-state { flex: 0 1 auto; }
+  .runs tr::before { content: ""; order: 1; flex-basis: 100%; height: 0; margin-top: -4px; }
+  .runs td:not(.past-title, .past-state) { order: 2; }
+  .runs .past-state + td { margin-left: auto; }
+  .past-unread { padding-inline: 16px; }
+  /* The thin bar names the step that is shown below it, and not the present one. */
+  #readerBody .seg[aria-pressed="true"] { flex: 0 0 auto; max-width: 60vw; padding: 0 8px; border-block-width: 10px; text-indent: 0; }
+  #readerBody .seg[aria-current]:not([aria-pressed="true"]) { flex: 1 1 0; padding: 0; border-block-width: 17px; text-indent: -999px; }
+  .detail-parts .txt, .hist summary { min-height: 44px; }
+  .hist summary { align-items: center; }
 }
