@@ -4791,8 +4791,8 @@ test('an unknown reset has no check box', () => {
 
   const label = (resetsAt: number, now: number) => viewOf(limitRun({ resetsAt }), 'check', { now }).html.match(/> ([^<]*자동으로 이어서 진행)</)?.[1];
   const at = (day: number, hour: number, minute: number) => new Date(2026, 11, day, hour, minute).getTime();
-  assert.equal(label(at(23, 18, 37), at(23, 9, 0)), '오후 6:37에 초기화되면 자동으로 이어서 진행');
-  assert.equal(label(at(24, 6, 5), at(23, 23, 50)), '12월 24일 오전 6:05에 초기화되면 자동으로 이어서 진행');
+  assert.equal(label(at(23, 18, 37), at(23, 9, 0)), '18:37에 초기화되면 자동으로 이어서 진행');
+  assert.equal(label(at(24, 6, 5), at(23, 23, 50)), '12/24 06:05에 초기화되면 자동으로 이어서 진행');
 });
 
 test('the box tells the pause percentage of now when it is not the one that stopped the call', () => {

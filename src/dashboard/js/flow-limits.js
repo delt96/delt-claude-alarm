@@ -1,7 +1,7 @@
+import { dateText, formatClock } from './format.js';
 import { AI_NAMES, mainPathOf, modelFamily, nodeOf, roleListText, roleText, sameRoles } from './flow-model.js';
 import { pickedFor, retryBlock, skipRefusal, stepRoleLists, waitLists } from './flow-rules.js';
 import { t } from './i18n.js';
-import { state } from './state.js';
 
 const CLAUDE_STALE_MS = 10 * 60_000;
 const DEFAULT_PAUSE_AT = { claude: 80, codex: 80, gemini: 85 };
@@ -104,8 +104,7 @@ export function modelChoices(rows, limitOf) {
 }
 
 export function resetText(at, now) {
-  const day = new Date(at).toDateString() === new Date(now).toDateString() ? {} : { month: 'long', day: 'numeric' };
-  return new Date(at).toLocaleString(state.language === 'ko' ? 'ko-KR' : 'en-US', { ...day, hour: 'numeric', minute: '2-digit' });
+  return [dateText(at, now), formatClock(at)].filter(Boolean).join(' ');
 }
 
 export function remainderText({ name, windows }) {

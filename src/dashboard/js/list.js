@@ -5,6 +5,7 @@ import { closeCard, runRowHtml, selectRun } from './runs.js';
 import { initRename, pressClose, selectSession, sessionRowHtml } from './sessions.js';
 import { saveSessionMeta, state } from './state.js';
 import { esc } from './text.js';
+import { isTalk } from './views.js';
 import { waitingOf, waitingOfRun } from './waiting.js';
 
 const RUN = 'run:';
@@ -50,7 +51,7 @@ function isGathered({ id, wait }) {
 // Written into the row that is there: a click changes both, and a new row would break off a double click.
 function markRow(row) {
   const { id } = row.dataset;
-  const chosen = isRunRow(id) ? runOf(id) === state.selectedRun : id === state.selectedSession;
+  const chosen = isTalk(state.view) && (isRunRow(id) ? runOf(id) === state.selectedRun : id === state.selectedSession);
   row.classList.toggle('sel', chosen);
   const name = row.querySelector('.row-name');
   if (chosen) name?.setAttribute('aria-current', 'true');

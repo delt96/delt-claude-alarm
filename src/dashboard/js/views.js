@@ -18,7 +18,7 @@ export function onView(name, opened) {
 }
 
 // The conversation of a session or of a run
-const isTalk = (view) => view === 'chat' || view === 'run';
+export const isTalk = (view) => view === 'chat' || view === 'run';
 const isUncovered = () => !state.reader && !(isPhone() && state.pane === 'list') && !(isFolded() && state.railOpen);
 
 export const conversationVisible = () => state.view === 'chat' && isUncovered();
@@ -74,6 +74,7 @@ function show(change) {
   }
   drawRoutines();
   if (held && state.view !== from) moveFocus(from);
+  if (state.view !== from) refresh('sessions');
 
   const visible = visibleView();
   if (visible !== state.visibleView) {

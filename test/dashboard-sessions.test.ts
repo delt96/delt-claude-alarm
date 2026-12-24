@@ -512,7 +512,7 @@ test('an unsaved routine edit keeps the chosen session', async () => {
   Object.defineProperty(page.$('#routinesView iframe'), 'contentWindow', { value: { flowCanLeave: () => leave, flowHasUnsaved: () => !leave } });
   await page.click('[data-id="s2"]');
   assert.deepEqual([page.state.selectedSession, page.state.unread.s2, page.state.view], ['s1', 1, 'routines']);
-  assert.equal(row(page, 's1').classList.contains('sel'), true);
+  assert.equal(page.document.querySelectorAll('.row.sel').length, 0, 'only the button of Routines is marked while they are open');
   leave = true;
   await page.click('[data-id="s2"]');
   assert.deepEqual([page.state.selectedSession, page.state.view], ['s2', 'chat']);

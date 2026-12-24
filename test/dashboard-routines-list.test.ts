@@ -62,7 +62,6 @@ function parallel(pauses: Record<string, Partial<TaskPause>>): FlowRun {
 const finished = (over: Partial<FlowRun> = {}) => sddRun({ status: 'done', current: null, finishedAt: Date.now(), ...over });
 const limit = (over: Partial<LimitWait> = {}): LimitWait =>
   ({ kind: 'limit_wait', ai: 'codex', reason: 'r', threshold: 't', resetsAt: Date.now() + 60 * MINUTE, blocked: [], autoResume: true, ...over });
-const clock = (at: number) => new Date(at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
 
 test('what waits for a person is gathered on top, the longest first', async () => {
   const now = Date.now();
@@ -174,7 +173,7 @@ test('two stopped tasks are one line', async () => {
 test('a wait that goes on by itself says when', async () => {
   const at = new Date().setHours(23, 59, 0, 0);
   const page = await openRoutines({ language: 'en', runs: [stopped(limit({ resetsAt: at }))] });
-  assert.equal(told(page, 'run:r1'), `Implement: usage limit · continues at ${clock(at)}`);
+  assert.equal(told(page, 'run:r1'), 'Implement: usage limit · continues at 23:59');
   await page.push(later(stopped(limit({ resetsAt: null }), { rev: 2 })));
   assert.equal(told(page, 'run:r1'), 'Implement: usage limit · reset time unknown');
   await page.push(later(stopped(limit({ autoResume: false }), { rev: 3 })));
@@ -220,6 +219,7 @@ test('choosing a run shows it in place of the session, and × leads back to it',
   assert.equal(page.state.selectedSession, null, 'a request does not take its place');
   openView('settings');
   assert.equal(runVisible('r1'), false);
+  assert.equal(page.document.querySelectorAll('.row.sel, .row [aria-current]').length, 0, 'the button of the page is marked instead');
   closeView();
   assert.deepEqual([page.state.view, runVisible('r1')], ['run', true]);
   await page.click('[data-id="s1"]');

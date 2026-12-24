@@ -150,6 +150,7 @@
   .phase > span { display: none; }
   .seg { height: 44px; padding: 0; border-block: 17px solid transparent; background-clip: padding-box; text-indent: -999px; }
   .seg[aria-current] { flex: 0 0 auto; max-width: 60vw; padding: 0 8px; border-block-width: 10px; text-indent: 0; }
+  .seg[aria-current]:only-child { flex-grow: 1; max-width: none; }
   .ent.log { grid-template-columns: 46px minmax(0, 1fr); }
   .ent.log > time { line-height: 22px; }
   .ent:not(.log) .day { position: static; }

@@ -81,6 +81,8 @@
 #readerGone { padding: 12px var(--gut); }
 
 @media (max-width: 720px) {
+  .reader-ask { justify-content: flex-end; }
+  .reader-ask b { flex-basis: 100%; }
   #reader { width: 100vw; height: 100vh; height: 100dvh; border: 0; }
   .reader-head { flex-wrap: wrap; gap: 0 8px; padding: 4px 4px 8px 16px; }
   #readerPath { flex: 1; }
