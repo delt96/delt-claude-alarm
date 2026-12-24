@@ -1,6 +1,7 @@
 import './isolate-home.js';
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -317,7 +318,10 @@ describe('the channel server', { concurrency: true }, () => {
     await ask('r3');
     await until(() => of('claude', 'permission_request').length === 3, 10_000);
     sockets.get('claude')!.send(JSON.stringify({ type: 'permission_dismissed', sessionId: first.session.id, requestId: 'r3' }));
-    await sleep(500);
+    // The session answers a ping only after it has read what was sent before it.
+    const read = once(sockets.get('claude')!, 'pong');
+    sockets.get('claude')!.ping();
+    await read;
     sockets.get('claude')!.terminate();
     const [, again] = await until(() => of('claude', 'register').length === 2 && of('claude', 'register'), 20_000);
     assert.equal(again.session.status, 'waiting_input');

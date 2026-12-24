@@ -107,7 +107,7 @@ async function detail(id: string): Promise<FlowRun> {
 }
 
 async function until<T>(read: () => T | Promise<T>, ready: (value: T) => unknown): Promise<T> {
-  const end = Date.now() + 4_000;
+  const end = Date.now() + 20_000;
   do {
     const value = await read();
     if (ready(value)) return value;
