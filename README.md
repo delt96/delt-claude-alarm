@@ -80,7 +80,7 @@ Until the hub is restarted, the dashboard only says that a new version is instal
   <img src="https://raw.githubusercontent.com/delt96/delt-claude-alarm/main/docs/dashboard-preview.png" alt="Dashboard" width="800">
 </p>
 
-The list on the left has every session. The conversation is in the middle, with the place to answer below it. The right column has the context of the chosen session, workflows, notifications and usage. The lamp next to the name is the connection to the hub: yellow while connected, an outline when not.
+The list on the left has every session. The conversation is in the middle, with the place to answer below it. The right column has usage, the context of the chosen session, workflows and notifications. The lamp next to the name is the connection to the hub: yellow while connected, an outline when not.
 
 - **Yellow means something waits for you.** A session that asks for permission, asks a question or waits for input says so in its row, with how long it has waited. The same request is above the message box once you pick the session (see [Permission Relay](#permission-relay) and [Questions](#questions)). Replies you have not read yet are a number in the row.
 - **New** shows the commands that connect a Claude session, and starts a Codex conversation (see [Codex Sessions](#codex-sessions)). **Routines** and **Settings** are at the bottom of the list. Each opens in the middle; **×** leads back to the conversation.
@@ -119,7 +119,7 @@ If `config.json` can't be read (for example after a typo while editing it), the 
 
 ### Usage limits
 
-**Usage** at the bottom of the right column (below the list in a narrow window or on a phone) shows how much of the 5-hour and weekly limits Claude, Codex and Gemini have used, and when the 5-hour limit resets. A value turns red at 90%.
+**Usage** at the top of the right column (below the list in a narrow window or on a phone) shows how much of the 5-hour and weekly limits Claude, Codex and Gemini have used, and when the 5-hour limit resets. A value turns red at 90%.
 
 - **Claude**: run `claude-alarm statusline install` once (needs a global install). Claude Code passes its limits to the status line, which saves them for the hub; the status line itself shows `5h 42% · 7d 18%`. Values refresh when a session on this PC gets a response, and appear only for subscription accounts. An existing status line is left alone unless you pass `--replace`.
 - **Codex**: read from the newest session files in `~/.codex/sessions` (or `CODEX_HOME`); nothing to install.

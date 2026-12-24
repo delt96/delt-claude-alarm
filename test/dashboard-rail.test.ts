@@ -74,12 +74,12 @@ const styles = (sheet: string, selector: string) => {
   return css.split('\n').find((line) => line.startsWith(selector + ' {')) ?? '';
 };
 
-test('the column scrolls and the usage stays below it', async () => {
+test('the usage stays at the top and the column scrolls below it', async () => {
   const page = await openDashboard();
   assert.deepEqual([...page.$('#railBody').children].map((el: any) => el.id), ['context', 'workflows', 'notes']);
-  same(page.$('#railBody').nextElementSibling, page.$('#rail .usage'));
+  same(page.$('#railBody').previousElementSibling, page.$('#rail .usage'));
   assert.match(styles('layout.css', '.rail-scroll'), /flex: 1; min-height: 0; overflow-y: auto;/);
-  assert.match(styles('layout.css', '.rail .usage'), /flex: none;/);
+  assert.match(styles('layout.css', '.rail .usage'), /flex: none;.*border-bottom: 1px solid var\(--border\);/);
   assert.match(styles('layout.css', '.side .usage'), /display: none;/);
   assert.match(styles('rail.css', '#notesButton'), /display: none;/);
 });
