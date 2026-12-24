@@ -275,10 +275,12 @@ function drawSay(run, talk) {
   const text = draftOf(run.id);
   // Writing it anew would break off text that is being composed.
   if (input.value !== text) input.value = text;
-  setText($('#sayNext'), visit === undefined ? t('dock.answering', talk) : nextText(run, nodeId, 'dock.confirmNext'));
+  const isUnsent = text.trim() !== '';
+  const next = isUnsent ? t('dock.unsent') : nextText(run, nodeId, 'dock.confirmNext');
+  setText($('#sayNext'), visit === undefined ? t('dock.answering', talk) : next);
   for (const button of [$('#sayConfirm'), $('#saySend')]) {
     Object.assign(button.dataset, { node: nodeId, visit: visit ?? '' });
-    lock(button, visit === undefined || isOff(run.id));
+    lock(button, visit === undefined || isOff(run.id) || (button.id === 'sayConfirm' && isUnsent));
   }
 }
 
@@ -511,7 +513,10 @@ function initFix() {
 
 function initSay() {
   const input = $('#sayInput');
-  input.addEventListener('input', () => keepDraft(state.selectedRun, input.value));
+  input.addEventListener('input', () => {
+    keepDraft(state.selectedRun, input.value);
+    refresh('runDock');
+  });
   input.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
     event.preventDefault();

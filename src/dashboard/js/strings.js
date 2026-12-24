@@ -153,6 +153,7 @@ export const STRINGS = {
   'dock.answering': ['{who}의 답을 기다리는 중입니다. 다음 글을 미리 쓸 수 있습니다', 'Waiting for {who}. You can write ahead'],
   'dock.placeholder': ['답을 적으세요 (줄 바꿈은 Shift+Enter)', 'Write your answer (Shift+Enter for a new line)'],
   'dock.confirmNext': ['확정하면 {step} 단계로 넘어갑니다', 'Confirming goes on to {step}'],
+  'dock.unsent': ['보내지 않은 글이 있습니다. 보내거나 지운 뒤 확정하세요', 'There is text you have not sent. Send it or delete it, then confirm'],
   'dock.approveNext': ['승인하면 {step} 단계로 넘어갑니다', 'Approving goes on to {step}'],
   'dock.endNext': ['이 단계가 마지막입니다', 'This is the last step'],
   'dock.toApprove': ['승인할 것', 'To approve'],

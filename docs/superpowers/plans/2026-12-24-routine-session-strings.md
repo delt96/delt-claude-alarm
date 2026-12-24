@@ -144,6 +144,7 @@
 | `dock.answering` | AI가 답하는 중 | {who}의 답을 기다리는 중입니다. 다음 글을 미리 쓸 수 있습니다 | Waiting for {who}. You can write ahead |
 | `dock.placeholder` | 대화의 칸 | 답을 적으세요 (줄 바꿈은 Shift+Enter) | Write your answer (Shift+Enter for a new line) |
 | `dock.confirmNext` | 대화 확정 옆 | 확정하면 {step} 단계로 넘어갑니다 | Confirming goes on to {step} |
+| `dock.unsent` | 대화 확정 옆, 칸에 보내지 않은 글이 있을 때 | 보내지 않은 글이 있습니다. 보내거나 지운 뒤 확정하세요 | There is text you have not sent. Send it or delete it, then confirm |
 | `dock.approveNext` | 승인 옆 | 승인하면 {step} 단계로 넘어갑니다 | Approving goes on to {step} |
 | `dock.endNext` | 마지막 단계일 때 | 이 단계가 마지막입니다 | This is the last step |
 | `dock.toApprove` | 카드 | 승인할 것 | To approve |

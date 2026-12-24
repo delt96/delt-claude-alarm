@@ -194,10 +194,16 @@ test('a chat answer goes with Enter, not while a syllable is composed or the key
   assert.equal(total(page), 1, 'the answer has only just come');
 });
 
-test('confirming asks for nothing that was not written', async () => {
+test('a talk is not confirmed over an answer that was not sent', async () => {
   const page = await openRun(talkingRun('Done?'));
-  assert.equal(page.text('#sayNext'), 'Confirming goes on to Write plan');
+  const confirm = () => [page.$('#sayConfirm').disabled, page.text('#sayNext')];
+  assert.deepEqual(confirm(), [false, 'Confirming goes on to Write plan']);
   page.type('#sayInput', 'half a thou');
+  assert.deepEqual(confirm(), [true, 'There is text you have not sent. Send it or delete it, then confirm']);
+  await press(page, '#sayConfirm');
+  assert.equal(total(page), 0);
+  page.type('#sayInput', ' \n');
+  assert.deepEqual(confirm(), [false, 'Confirming goes on to Write plan']);
   page.reply('/api/flows/runs/r1/chat/confirm', () => ({ body: { ok: true } }));
   await press(page, '#sayConfirm');
   assert.deepEqual(posts(page), [['/api/flows/runs/r1/chat/confirm', { nodeId: 'chat', visit: 1 }]]);
