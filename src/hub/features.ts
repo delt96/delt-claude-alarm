@@ -44,7 +44,7 @@ export interface FeatureOptions {
 }
 
 export class SettingsError extends Error {
-  constructor(readonly status: 400 | 404 | 409, message: string, readonly details?: RepoCandidates) {
+  constructor(readonly status: 400 | 404 | 409, message: string, readonly details?: RepoCandidates | { id: string }) {
     super(message);
   }
 }
@@ -128,12 +128,15 @@ async function readSavedKeys(policy: FlowPolicy): Promise<Map<string, string | u
   return new Map(paths.map((saved, i) => [saved, keys[i]]));
 }
 
+type SavedRepo = { id: string; path: string };
+
 /** Blocks on git only for a path that is not in `read`: each blocking call stops the whole hub for a moment. */
-function savedByKey(policy: FlowPolicy, read: ReadonlyMap<string, string | undefined>): Map<string, string> {
-  const saved = new Map<string, string>();
-  for (const dir of savedPaths(policy)) {
+function savedByKey(policy: FlowPolicy, read: ReadonlyMap<string, string | undefined>): Map<string, SavedRepo> {
+  const saved = new Map<string, SavedRepo>();
+  for (const id of policy.repoIds()) {
+    const dir = policy.repoPath(id)!;
     const key = read.has(dir) ? read.get(dir) : keyOfNow(dir);
-    if (key !== undefined && !saved.has(key)) saved.set(key, dir);
+    if (key !== undefined && !saved.has(key)) saved.set(key, { id, path: dir });
   }
   return saved;
 }
@@ -152,7 +155,7 @@ async function lookUpAll<T, R>(items: readonly T[], lookUp: (item: T) => Promise
 
 function naming(err: unknown, dir: string): unknown {
   if (!(err instanceof SettingsError) || err.message.endsWith(`: ${dir}`)) return err;
-  return new SettingsError(err.status, `${dir}: ${err.message}`);
+  return new SettingsError(err.status, `${dir}: ${err.message}`, err.details);
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -199,12 +202,13 @@ export class FeatureSettings {
     if (req.method === 'GET' && pathname === LOGINS) return this.logins();
     if (req.method === 'POST') {
       this.requireRunning();
-      if (await this.change(req, pathname)) return { ok: true };
+      const changed = await this.change(req, pathname);
+      if (changed) return { ok: true, ...(changed !== true && changed) };
     }
     throw new SettingsError(404, 'Not found');
   }
 
-  private async change(req: IncomingMessage, pathname: string): Promise<boolean> {
+  private async change(req: IncomingMessage, pathname: string): Promise<boolean | { ids: string[] }> {
     switch (pathname) {
       case `${FEATURES}/codex`: {
         const { enabled } = await settingsBody(req, ['enabled']);
@@ -236,8 +240,7 @@ export class FeatureSettings {
         this.setPauses(await this.flowBody(req, ['claude', 'codex', 'gemini']));
         return true;
       case `${FEATURES}/flow/repos`:
-        await this.addRepositories(await this.flowBody(req, ['path', 'paths']));
-        return true;
+        return { ids: await this.addRepositories(await this.flowBody(req, ['path', 'paths'])) };
       case `${FEATURES}/flow/repos/delete`:
         this.removeRepository(await this.flowBody(req, ['id']));
         return true;
@@ -351,7 +354,7 @@ export class FeatureSettings {
     this.changeFlow((flow) => setPauseAt(flow, at));
   }
 
-  private async addRepositories(body: Record<string, unknown>): Promise<void> {
+  private async addRepositories(body: Record<string, unknown>): Promise<string[]> {
     const { path: typed, paths } = body;
     const many = 'paths' in body;
     if (many && 'path' in body) throw new SettingsError(400, 'Invalid request body');
@@ -366,17 +369,20 @@ export class FeatureSettings {
     const saved = savedByKey(this.requireFlow().currentPolicy(), read);
     const listed = new Set<string>();
     for (const { dir, key } of found) {
-      const problem = saved.has(key) ? `Already added: ${saved.get(key)}`
+      const same = saved.get(key);
+      const problem = same ? `Already added: ${same.path}`
         : listed.has(key) ? 'The same repository is in the list twice' : undefined;
       if (problem !== undefined) {
-        const err = new SettingsError(409, problem);
+        const err = new SettingsError(409, problem, same && { id: same.id });
         throw many ? naming(err, dir) : err;
       }
       listed.add(key);
     }
+    const ids: string[] = [];
     this.changeFlow((flow) => {
-      for (const { root } of found) addRepo(flow, root);
+      for (const { root } of found) ids.push(addRepo(flow, root));
     });
+    return ids;
   }
 
   private async lookUp(typed: unknown): Promise<Repository> {

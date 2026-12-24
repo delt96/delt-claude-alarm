@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { AGENT_CAPS, aiInstalled, confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
+import { flowCard } from '../flow/card.js';
 import { FlowCatalog } from '../flow/catalog.js';
 import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition } from '../flow/def-store.js';
 import { mainPath } from '../flow/definition.js';
@@ -19,7 +20,7 @@ import { readSavedFlow } from '../shared/config.js';
 import { CONFIG_FILE, FLOW_DIR } from '../shared/constants.js';
 import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
-import type { ChannelMessage, FlowConfigInput, FlowRunSummary } from '../shared/types.js';
+import type { ChannelMessage, FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
 
 type FlowUpdate = Extract<ChannelMessage, { type: 'flow_run' }>;
@@ -137,9 +138,9 @@ function limitChoice({ visit, taskId, action: name, picks, on }: Body): LimitCho
 
 const FLOW_STATUS = { bad_request: 400, not_found: 404, conflict: 409, forbidden: 403 } as const;
 
-function publicError(err: unknown): { status: number; error: string } {
+function publicError(err: unknown): { status: number; error: string; details?: Record<string, unknown> } {
   if (err instanceof FlowError && Object.hasOwn(FLOW_STATUS, err.code)) {
-    return { status: FLOW_STATUS[err.code], error: err.message };
+    return { status: FLOW_STATUS[err.code], error: err.message, details: err.details };
   }
   logger.error('Flow request failed:', err);
   return { status: 500, error: 'Internal server error' };
@@ -151,12 +152,8 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 }
 
 export function sendFlowError(res: ServerResponse, err: unknown): void {
-  const { status, error } = publicError(err);
-  json(res, status, { error });
-}
-
-function summarize({ id, rev, defName, repoId, status, current, createdAt, updatedAt }: FlowRun): FlowRunSummary {
-  return { id, rev, defName, repoId, status, current, createdAt, updatedAt };
+  const { status, error, details } = publicError(err);
+  json(res, status, { error, ...details });
 }
 
 export function resolveCliScript(baseDir: string): string | undefined {
@@ -258,7 +255,7 @@ export class FlowManager {
   }
 
   snapshot(): FlowRuns {
-    return { type: 'flow_runs', runs: this.store.list().map(summarize) };
+    return { type: 'flow_runs', runs: this.store.list().map(flowCard), pauseAt: this.readPolicy().pauseAt(), problems: this.store.problems() };
   }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
@@ -299,7 +296,7 @@ export class FlowManager {
         json(res, 201, { run });
         return;
       }
-      const match = /^\/api\/flows\/runs\/([^/]+)\/(chat\/confirm|chat|resolve|limit|cancel|cleanup)$/.exec(pathname);
+      const match = /^\/api\/flows\/runs\/([^/]+)\/(chat\/confirm|chat|resolve|limit|cancel|cleanup|close)$/.exec(pathname);
       if (!match) throw notFound();
       const runId = id(match[1], 'runId');
       const action = match[2];
@@ -336,6 +333,9 @@ export class FlowManager {
           break;
         case 'cleanup':
           await this.engine.cleanup(runId);
+          break;
+        case 'close':
+          this.engine.closeCard(runId);
           break;
       }
       json(res, action === 'chat' ? 202 : 200, { ok: true });
@@ -441,6 +441,7 @@ export class FlowManager {
         geminiWrite: this.caps.gemini.fullWrite,
         disabledAis: policy.disabledAis(),
         pauseAt: policy.pauseAt(),
+        allowFullAccess: policy.allowFullAccess(),
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         models: this.modelLists(policy),
         repos: policy.repoIds(), docDirs: policy.docDirIds(),
@@ -507,7 +508,7 @@ export class FlowManager {
     const timer = setTimeout(() => {
       const latest = this.pending.get(run.id)!;
       this.pending.delete(run.id);
-      this.broadcast({ type: 'flow_run', run: latest.run });
+      this.broadcast({ type: 'flow_run', run: latest.run, card: flowCard(latest.run) });
     }, RUN_EVENT_DELAY_MS);
     this.pending.set(run.id, { run, timer });
   };

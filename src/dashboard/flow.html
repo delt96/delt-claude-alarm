@@ -2932,7 +2932,7 @@
     flash: null, decisionBusy: null, confirmRelease: null, preview: null, previewRaw: false, openTasks: new Set(), connected: false,
     defs: null, defsError: '', defNotice: null, edit: null, editNode: null, editBusy: false, editMsg: null,
     view: localStorage.getItem('claude-alarm-flow-view') === 'runs' ? 'runs' : 'edit',
-    implementTab: null, rulingPicks: new Map(), limitPicks: new Map(), flowOff: false, readFlash: null,
+    implementTab: null, rulingPicks: new Map(), limitPicks: new Map(), flowOff: false, readFlash: null, flowCards: false,
   };
   let socket = null;
   const rowMarkup = new WeakMap();
@@ -2995,6 +2995,7 @@
 
   // A tab can reconnect to a hub with Flow off, and its reads may fail before the hub says so; those errors go too.
   function applyHubInfo(features) {
+    state.flowCards = Array.isArray(features) && features.includes('flow_cards');
     const change = flowOffChange(state.flowOff, features);
     if (!change) return;
     state.flowOff = change === 'off';
@@ -3318,6 +3319,11 @@
     else renderSide();
   }
 
+  // A hub from before cards refuses a chat answer with a field it does not know.
+  function chatVisit(run, nodeId) {
+    return state.flowCards ? { visit: run.steps[nodeId].pause.visit } : {};
+  }
+
   async function sendChat() {
     const run = currentRun();
     const c = chatComposer(run, state.chatPending);
@@ -3326,7 +3332,7 @@
     state.chatPending = { runId: run.id, rev: run.rev };
     renderChat();
     try {
-      await api('POST', '/api/flows/runs/' + encodeURIComponent(run.id) + '/chat', { nodeId: c.nodeId, text });
+      await api('POST', '/api/flows/runs/' + encodeURIComponent(run.id) + '/chat', { nodeId: c.nodeId, text, ...chatVisit(run, c.nodeId) });
       $('#chatInput').value = '';
     } catch (err) {
       state.chatPending = null;
@@ -3342,7 +3348,7 @@
     state.chatPending = { runId: run.id, rev: run.rev };
     renderChat();
     try {
-      await api('POST', '/api/flows/runs/' + encodeURIComponent(run.id) + '/chat/confirm', { nodeId: c.nodeId });
+      await api('POST', '/api/flows/runs/' + encodeURIComponent(run.id) + '/chat/confirm', { nodeId: c.nodeId, ...chatVisit(run, c.nodeId) });
     } catch (err) {
       state.chatPending = null;
       setFlash(run.id, err.message);

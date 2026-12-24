@@ -401,7 +401,7 @@ export class FlowEngine extends EventEmitter {
       throw err;
     }
     const holders = this.reservations.get(repoKey);
-    if (holders?.size) throw conflict(`같은 저장소에서 끝나지 않은 실행이 있음: ${[...holders].join(', ')}`);
+    if (holders?.size) throw new FlowError('conflict', `같은 저장소에서 끝나지 않은 실행이 있음: ${[...holders].join(', ')}`, { runs: [...holders] });
     const runId = this.newId();
     this.reserve(repoKey, runId);
     const now = this.deps.now();

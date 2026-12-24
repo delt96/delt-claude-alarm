@@ -11,6 +11,7 @@ import { test, type TestContext } from 'node:test';
 import WebSocket from 'ws';
 import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
+import { flowCard } from '../src/flow/card.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../src/flow/engine.js';
@@ -84,6 +85,7 @@ function fixture(t: TestContext, opts: { clone?: boolean } = {}) {
   };
 }
 
+const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: 'pipe' });
 const get = (url: string, headers: Record<string, string> = AUTH) =>
@@ -290,8 +292,9 @@ test('start, list and detail round-trip with increasing revisions and local-only
   const started = await startRun();
   const first = await until(() => local.inbox.find((m) => m.type === 'flow_run'), Boolean);
   const paused = await until(() => detail(started.id), (r) => r.steps.chat.pause?.kind === 'chat');
-  const { id, rev, defName, repoId, status, current, createdAt, updatedAt } = paused;
-  assert.deepEqual((await (await get(RUNS)).json()).runs, [{ id, rev, defName, repoId, status, current, createdAt, updatedAt }]);
+  const { id } = paused;
+  assert.deepEqual((await (await get(RUNS)).json()).runs, [plain(flowCard(paused))]);
+  assert.deepEqual([initial.pauseAt, initial.problems], [{ claude: 80, codex: 80, gemini: 85 }, []]);
   assert.equal(paused.instruction, INPUT.instruction);
 
   const turn = deferred();
@@ -303,14 +306,40 @@ test('start, list and detail round-trip with increasing revisions and local-only
     const newer = await until(() => local.inbox.find((m) => m.type === 'flow_run' && said(m)), Boolean);
     assert.equal(newer.run.id, id);
     assert.ok(newer.run.rev > first.run.rev);
+    assert.deepEqual(newer.card, plain(flowCard(newer.run)));
+    assert.equal('steps' in newer.card, false);
     assert.equal(remote.inbox.some((m) => m.type === 'flow_runs' || m.type === 'flow_run'), false);
     const reconnected = await socket(t);
     const snapshot = await until(() => reconnected.inbox.find((m) => m.type === 'flow_runs'), Boolean);
     assert.equal(snapshot.runs[0].id, id);
     assert.ok(snapshot.runs[0].rev >= newer.run.rev);
+    assert.deepEqual(Object.keys(snapshot.runs[0]), Object.keys(newer.card));
   } finally {
     turn.resolve();
   }
+});
+
+test('a finished run is closed for every local dashboard, and a refused start names the run in the way', async (t) => {
+  await fixture(t, { clone: true }).start();
+  const locals = [await socket(t), await socket(t)];
+  const remote = await socket(t, REMOTE);
+  const { id } = await startRun();
+  await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat');
+  assert.equal((await post(`${RUNS}/${id}/close`)).status, 409);
+  const again = await post(RUNS, INPUT);
+  assert.equal(again.status, 409);
+  const refusal = await again.json();
+  assert.deepEqual(Object.keys(refusal), ['error', 'runs']);
+  assert.deepEqual(refusal.runs, [id]);
+
+  assert.equal((await post(`${RUNS}/${id}/cancel`)).status, 200);
+  const lastCard = (sock: (typeof locals)[number]) => sock.inbox.findLast((m) => m.type === 'flow_run')?.card;
+  for (const local of locals) await until(() => lastCard(local), (card) => card?.status === 'cancelled' && card.shown);
+  assert.equal((await post(`${RUNS}/${id}/close`, { nodeId: 'chat' })).status, 400);
+  const closed = await post(`${RUNS}/${id}/close`);
+  assert.deepEqual([closed.status, await closed.json()], [200, { ok: true }]);
+  for (const local of locals) await until(() => lastCard(local), (card) => card?.shown === false);
+  assert.equal(remote.inbox.some((m) => String(m.type).startsWith('flow_')), false);
 });
 
 test('only a local cookie-only dashboard can approve, and each decision result is private', async (t) => {
@@ -877,6 +906,9 @@ test('a malformed run is reported and does not block recovery or later writes', 
   await fx.start();
   assert.equal((await detail(run.id)).status, 'aborted');
   assert.ok((await (await get(META)).json()).problems.some((p: string) => p.includes('broken.json')));
+  const local = await socket(t);
+  const { problems } = await until(() => local.inbox.find((m) => m.type === 'flow_runs'), Boolean);
+  assert.ok(problems.length === 1 && problems[0].includes('broken.json'), String(problems));
   assert.ok((await startRun()).id);
 });
 

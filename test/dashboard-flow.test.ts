@@ -4609,6 +4609,22 @@ test('an answer to a step names the stop it answers', async () => {
   assert.deepEqual(await answers({ ...run.steps.check, pause: undefined }, 'recheck'), [{ nodeId: 'check', action: 'recheck' }]);
 });
 
+test('a chat answer names its stop only to a hub that knows the field', async () => {
+  const run = sddRun();
+  paused(run, 'chat', { visit: 3, kind: 'chat' });
+  for (const [features, visit] of [[['flow'], {}], [['flow', 'flow_cards'], { visit: 3 }]] as const) {
+    const page = await openRun(run);
+    page.info(...features);
+    page.$('#chatInput').value = '말';
+    page.$('#chatSend').onclick();
+    const sent = page.pending(RUNS + '/run1/chat');
+    assert.deepEqual(sent.body, { nodeId: 'chat', text: '말', ...visit });
+    await sent.reply(409, { error: 'x' });
+    page.$('#chatConfirm').onclick();
+    assert.deepEqual(page.pending(RUNS + '/run1/chat/confirm').body, { nodeId: 'chat', ...visit });
+  }
+});
+
 test('two waiting reviewers are picked in one box', async () => {
   const blocked = [{ roles: [SOL, NEON], writes: false }, { roles: [NEON], writes: false }];
   const page = await openLimitRun(limitRun({ blocked }, {

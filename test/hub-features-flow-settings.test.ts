@@ -42,16 +42,16 @@ async function flowState(fx: Fixture) {
   return res.json.flow;
 }
 
-async function refused(fx: Fixture, url: string, body: unknown, status: number, error: string): Promise<void> {
+async function refused(fx: Fixture, url: string, body: unknown, status: number, error: string, id?: string): Promise<void> {
   const bytes = fx.bytes();
   const res = await fx.post(url, body);
-  assert.deepEqual([res.status, res.json], [status, { error }], JSON.stringify(body));
+  assert.deepEqual([res.status, res.json], [status, { error, ...(id !== undefined && { id }) }], JSON.stringify(body));
   assert.deepEqual(fx.bytes(), bytes, JSON.stringify(body));
 }
 
-async function accepted(fx: Fixture, url: string, body: unknown): Promise<void> {
+async function accepted(fx: Fixture, url: string, body: unknown, ids?: string[]): Promise<void> {
   const res = await fx.post(url, body);
-  assert.deepEqual([res.status, res.json], [200, { ok: true }], res.text);
+  assert.deepEqual([res.status, res.json], [200, { ok: true, ...(ids && { ids }) }], res.text);
 }
 
 function gatedLookup() {
@@ -75,7 +75,7 @@ test('a pasted path is cleaned and saved as the repository root', async (t) => {
   const remote = await fx.socket(REMOTE);
   const seen = local.inbox.length;
 
-  await accepted(fx, REPOS, { path: `\u3000 " ${path.join(repo, 'sub')}${path.sep} "\u00a0 ` });
+  await accepted(fx, REPOS, { path: `\u3000 " ${path.join(repo, 'sub')}${path.sep} "\u00a0 ` }, ['my-app']);
   const { flow } = fx.saved();
   assert.deepEqual(flow, { ...config, repos: [{ id: 'my-app', path: flow.repos[0].path }] });
   assert.equal(flow.repos[0].path, path.resolve(flow.repos[0].path));
@@ -90,7 +90,7 @@ test('a pasted path is cleaned and saved as the repository root', async (t) => {
 
 test('folders with Korean names get usable ids', async (t) => {
   const { fx } = await startHub(t, { repos: undefined });
-  for (const name of ['흐름', '작업']) await accepted(fx, REPOS, { path: gitRepo(path.join(fx.dir, name)) });
+  for (const [name, id] of [['흐름', 'repo'], ['작업', 'repo-2']]) await accepted(fx, REPOS, { path: gitRepo(path.join(fx.dir, name)) }, [id]);
   const { repos } = fx.saved().flow;
   assert.deepEqual(repos.map((r: { id: string }) => r.id), ['repo', 'repo-2']);
   assert.deepEqual(repos.map((r: { path: string }) => path.basename(r.path)), ['흐름', '작업']);
@@ -143,13 +143,13 @@ test('the same repository is not added twice', async (t) => {
   const { fx } = await startHub(t);
   const added = `Already added: ${fx.repo}`;
   // The folder of a saved repository is still missing here, which must not get in the way of another one.
-  await accepted(fx, REPOS, { path: gitRepo(path.join(fx.dir, 'other')) });
+  await accepted(fx, REPOS, { path: gitRepo(path.join(fx.dir, 'other')) }, ['other']);
   gitRepo(fx.repo);
   const sub = path.join(fx.repo, 'sub');
   const linked = path.join(fx.dir, 'linked');
   fs.mkdirSync(sub);
   git(fx.repo, 'worktree', 'add', '--quiet', '-b', 'side', linked);
-  for (const dir of [fx.repo, sub, linked, ...(WINDOWS ? [fx.repo.toUpperCase()] : [])]) await refused(fx, REPOS, { path: dir }, 409, added);
+  for (const dir of [fx.repo, sub, linked, ...(WINDOWS ? [fx.repo.toUpperCase()] : [])]) await refused(fx, REPOS, { path: dir }, 409, added, 'repo');
   assert.deepEqual(fx.saved().flow.repos.map((r: { id: string }) => r.id), ['repo', 'other']);
 });
 
@@ -157,7 +157,7 @@ test('a repository saved while the saved ones are being read is not added again'
   const { fx } = await startHub(t, { repos: [] });
   const repo = gitRepo(path.join(fx.dir, 'wanted'));
   // Reading this one takes a git call, and the other requests save meanwhile.
-  await accepted(fx, REPOS, { path: gitRepo(path.join(fx.dir, 'saved')) });
+  await accepted(fx, REPOS, { path: gitRepo(path.join(fx.dir, 'saved')) }, ['saved']);
   const statuses = (await Promise.all(Array.from({ length: 5 }, () => fx.post(REPOS, { path: repo })))).map((res) => res.status);
   assert.deepEqual(statuses.sort(), [200, 409, 409, 409, 409]);
   assert.equal((await flowState(fx)).repos.length, 2);
@@ -303,9 +303,10 @@ test('full access needs a confirmation to turn on and none to turn off', async (
 test('existing settings without the key show full access as on', async (t) => {
   const { fx, config } = await startHub(t);
   assert.equal('allowFullAccessImplement' in config, false);
-  assert.equal((await flowState(fx)).fullAccess, true);
+  const seen = async () => [(await flowState(fx)).fullAccess, (await fx.get(META)).json.allowFullAccess];
+  assert.deepEqual(await seen(), [true, true]);
   await accepted(fx, FULL_ACCESS, { enabled: false });
-  assert.equal((await flowState(fx)).fullAccess, false);
+  assert.deepEqual(await seen(), [false, false]);
   assert.deepEqual(fx.saved().flow, { ...config, allowFullAccessImplement: false });
 });
 
@@ -313,7 +314,9 @@ test('the pause percentages are saved and used without a restart', async (t) => 
   const { fx, config } = await startHub(t);
   assert.deepEqual((await flowState(fx)).pauseAt, { claude: 80, codex: 80, gemini: 85 });
   const at = { claude: 70, codex: 20, gemini: 100 };
+  const local = await fx.socket();
   await accepted(fx, PAUSE_AT, at);
+  assert.deepEqual(await until(() => local.inbox.find((m) => m.type === 'flow_config')), { type: 'flow_config', pauseAt: at });
   assert.deepEqual(fx.saved().flow, { ...config, pauseAt: at });
   assert.deepEqual((await flowState(fx)).pauseAt, at);
   assert.deepEqual((await fx.get(META)).json.pauseAt, at);
@@ -497,7 +500,7 @@ test('a folder that only holds repositories offers the ones inside', async (t) =
   // The saved path is a linked worktree: the same repository to Flow, at another path.
   const elsewhere = path.join(fx.dir, 'manual-side');
   git(manual, 'worktree', 'add', '--quiet', '-b', 'other-side', elsewhere);
-  await accepted(fx, REPOS, { path: elsewhere });
+  await accepted(fx, REPOS, { path: elsewhere }, ['manual-side']);
 
   const local = await fx.socket();
   const seen = local.inbox.length;
@@ -593,7 +596,7 @@ test('several repositories are added with one save', async (t) => {
   const local = await fx.socket();
   const seen = local.inbox.length;
 
-  await accepted(fx, REPOS, { paths: [one, ` "${path.join(two, 'sub')}" `] });
+  await accepted(fx, REPOS, { paths: [one, ` "${path.join(two, 'sub')}" `] }, ['app', 'app-2']);
   const { flow } = fx.saved();
   assert.deepEqual({ ...flow, repos: undefined }, { ...config, repos: undefined });
   assert.deepEqual(flow.repos.map((r: { id: string }) => r.id), ['repo', 'app', 'app-2']);
@@ -616,8 +619,8 @@ test('one bad path in a list saves nothing and is named', async (t) => {
   await refused(fx, REPOS, { paths: [good, 'work/app'] }, 400, 'work/app: Enter a full path');
   await refused(fx, REPOS, { paths: [good, missing, 'work/app'] }, 400, `Folder not found: ${missing}`);
   await refused(fx, REPOS, { paths: [parent, good] }, 400, `Not a git repository: ${parent}`);
-  await refused(fx, REPOS, { paths: [good, fx.repo] }, 409, `Already added: ${fx.repo}`);
-  await refused(fx, REPOS, { paths: [good, sub] }, 409, `${sub}: Already added: ${fx.repo}`);
+  await refused(fx, REPOS, { paths: [good, fx.repo] }, 409, `Already added: ${fx.repo}`, 'repo');
+  await refused(fx, REPOS, { paths: [good, sub] }, 409, `${sub}: Already added: ${fx.repo}`, 'repo');
   await refused(fx, REPOS, { paths: [good, goodSub] }, 409, `${goodSub}: The same repository is in the list twice`);
 });
 

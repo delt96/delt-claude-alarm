@@ -111,7 +111,7 @@ test('a flow-enabled hub serves a local dashboard the tab page with its content 
 });
 
 test('on a flow-enabled hub only the local dashboard socket gets the flow feature; channel sockets keep the old list', async () => {
-  assert.deepEqual(await dashboardFeatures(ON), [...HUB_FEATURES, 'flow']);
+  assert.deepEqual(await dashboardFeatures(ON), [...HUB_FEATURES, 'flow', 'flow_cards']);
 
   const ch = await openSocket(ON, '/ws/channel');
   ch.ws.send(JSON.stringify({ type: 'register', session: { id: 'flow-gate-ch', name: 'ch', status: 'idle', connectedAt: 0, lastActivity: 0, cwd: '/w', channelEnabled: true } }));

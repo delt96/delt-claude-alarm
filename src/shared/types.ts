@@ -1,11 +1,10 @@
 import type { ControlKind } from './control-protocol.js';
 import type { Language, LanguageSetting } from './language.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
+import type { FlowCard } from '../flow/card.js';
 import type { DecisionInput } from '../flow/engine.js';
 import type { SwitchableAi } from '../flow/policy.js';
 import type { Ai, FlowRun, PauseAt } from '../flow/types.js';
-
-export type FlowRunSummary = Pick<FlowRun, 'id' | 'rev' | 'defName' | 'repoId' | 'status' | 'current' | 'createdAt' | 'updatedAt'>;
 
 export const SESSION_STATUSES = ['idle', 'working', 'waiting_input'] as const;
 
@@ -95,11 +94,13 @@ export type QuestionState = 'answered' | 'closed' | 'expired' | 'dismissed';
 
 /** Messages sent between channel server and hub */
 export type ChannelMessage =
-  | { type: 'flow_runs'; runs: FlowRunSummary[] }
-  | { type: 'flow_run'; run: FlowRun }
+  /** `problems` names the run files that could not be read. */
+  | { type: 'flow_runs'; runs: FlowCard[]; pauseAt: PauseAt; problems: string[] }
+  | { type: 'flow_run'; run: FlowRun; card: FlowCard }
   | ({ type: 'flow_decision'; runId: string } & DecisionInput)
   | { type: 'flow_decision_result'; runId: string; nodeId: string; ok: boolean; error?: string }
-  | { type: 'flow_config' }
+  /** `pauseAt` comes when the settings changed. */
+  | { type: 'flow_config'; pauseAt?: PauseAt }
   | { type: 'language'; setting: LanguageSetting }
   | { type: 'dashboard_language'; language: Language }
   | { type: 'features_changed' }

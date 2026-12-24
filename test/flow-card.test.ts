@@ -1,0 +1,140 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { flowCard, titleOf } from '../src/flow/card.js';
+import type { FlowRun, LimitWait, Pause, StepStatus, TaskPause, TaskState, TaskStatus } from '../src/flow/types.js';
+import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
+
+const task = (status: TaskStatus, pause?: TaskPause, over: Partial<TaskState> = {}): TaskState =>
+  ({ status, failures: 0, conflictRounds: 0, keptBranches: [], ...(pause && { pause }), ...over });
+const limit = (over: Partial<LimitWait> = {}): LimitWait =>
+  ({ kind: 'limit_wait', ai: 'codex', reason: 'r', threshold: 't', resetsAt: 900, blocked: [], autoResume: true, ...over });
+
+function plannedRun(over: Partial<FlowRun> = {}): FlowRun {
+  const definition = linearDef('flow', [
+    { id: 'chat', kind: 'chat', phase: '설계' }, { id: 'plan', kind: 'write' }, { id: 'approve', kind: 'approve' },
+    { id: 'implement', kind: 'implement', implement: { mode: 'parallel' } }, { id: 'review', kind: 'review' },
+  ]);
+  const status = (id: string): StepStatus => (['chat', 'plan', 'approve'].includes(id) ? 'done' : 'pending');
+  return {
+    id: 'run1', rev: 3, defId: 'flow', defName: 'Flow', definition, instruction: '작업', repoId: 'repo', repoKey: 'k', docDirId: 'docs',
+    worktree: 'wt', status: 'running', current: 'implement', card: 'open',
+    steps: Object.fromEntries(definition.nodes.map(({ id }) => [id, emptyStep(id, { status: status(id) })])),
+    artifacts: [{
+      id: 'plan1', nodeId: 'plan', version: 1, file: 'f', kind: 'plan', active: true, createdAt: 1,
+      tasks: ['T1', 'T2', 'T3'].map((id) => ({ id, title: id, body: '', done: '' })),
+    }],
+    chat: [], decisions: [], pauseSeq: 9, createdAt: 1, updatedAt: 40, ...over,
+  };
+}
+
+function stopped(pause: Pause, over: Partial<FlowRun['steps'][string]> = {}): FlowRun {
+  const run = plannedRun({ status: 'awaiting' });
+  Object.assign(run.steps.implement, { status: pause.kind === 'limit_wait' ? 'limit_wait' : 'awaiting', pause, ...over });
+  return run;
+}
+const fillOf = (run: FlowRun, id: string) => flowCard(run).path.find((step) => step.id === id)!.fill;
+
+test('the card says what waits for a person and since when', () => {
+  const run = plannedRun();
+  run.steps.implement.status = 'running';
+  run.steps.implement.tasks = {
+    T3: task('failed', { visit: 8, kind: 'failure', error: 'x', since: 60, judging: true }),
+    T1: task('merged'), T2: task('awaiting', { visit: 7, kind: 'merge_conflict', files: ['a'], since: 50 }),
+  };
+  const card = flowCard(run);
+  assert.deepEqual(card.waits, [{ key: '7', kind: 'merge_conflict', nodeId: 'implement', taskId: 'T2', since: 50 }]);
+  assert.equal(card.judging, undefined);
+  assert.deepEqual(card.path.map((s) => s.fill), ['done', 'done', 'done', 'wait', 'todo']);
+  assert.deepEqual(card.path[0], { id: 'chat', label: 'chat', phase: '설계', kind: 'chat', fill: 'done' });
+  assert.deepEqual(card.tasks, { done: 1, total: 3 });
+
+  delete run.steps.implement.tasks.T3.pause!.judging;
+  assert.deepEqual(flowCard(run).waits.map((w) => w.taskId), ['T2', 'T3'], 'in the order of the plan');
+  run.steps.implement.tasks.T3.pause!.judging = true;
+  run.steps.implement.tasks.T2.pause!.judging = true;
+  assert.deepEqual([flowCard(run).waits, flowCard(run).judging, fillOf(run, 'implement')], [[], true, 'run']);
+
+  const own = stopped({ visit: 9, kind: 'failure', error: 'x', permission: true }, { tasks: { T1: task('awaiting', { visit: 5, kind: 'merge_conflict', files: [], since: 30 }) } });
+  assert.deepEqual(flowCard(own).waits.map(({ key, since, permission }) => ({ key, since, permission })),
+    [{ key: '9', since: 40, permission: true }, { key: '5', since: 30, permission: undefined }], 'the step comes first');
+});
+
+test('tasks are counted only while an implementation that has them is the current step', () => {
+  const run = plannedRun();
+  run.steps.implement.tasksDone = ['T1', 'T2'];
+  const { implement } = run.definition.nodes[3];
+  implement!.mode = 'sequential';
+  assert.deepEqual(flowCard(run).tasks, { done: 2, total: 3 });
+  implement!.mode = 'loop';
+  assert.equal(flowCard(run).tasks, undefined);
+  implement!.mode = 'sequential';
+  run.current = 'review';
+  assert.equal(flowCard(run).tasks, undefined);
+});
+
+test('the title is the first line with something in it', () => {
+  assert.equal(titleOf('\n\n## 버전 번호를 바꾼다\n본문'), '버전 번호를 바꾼다');
+  assert.equal(titleOf(' ###\r\n 다음 줄 \r\n'), '다음 줄');
+  assert.equal(titleOf('가'.repeat(300)).length, 200);
+  assert.equal(titleOf(`${'가'.repeat(199)}😀`), '가'.repeat(199));
+  assert.equal(flowCard(plannedRun({ instruction: '#\n' })).title, 'run1');
+});
+
+test('a limit wait keeps its key while it is checked again', () => {
+  const first = flowCard(stopped({ visit: 5, since: 30, ...limit() })).waits;
+  assert.deepEqual(first, [{ key: 'limit:implement::30', kind: 'limit_wait', nodeId: 'implement', since: 30, resetsAt: 900, auto: true }]);
+  assert.equal(flowCard(stopped({ visit: 8, since: 30, ...limit() })).waits[0].key, first[0].key);
+  assert.notEqual(flowCard(stopped({ visit: 8, since: 31, ...limit() })).waits[0].key, first[0].key);
+
+  const run = plannedRun();
+  run.steps.implement.status = 'running';
+  run.steps.implement.tasks = { T1: task('limit_wait', { visit: 5, since: 30, ...limit() }) };
+  assert.equal(flowCard(run).waits[0].key, 'limit:implement:T1:30');
+
+  const old = flowCard(stopped({ visit: 5, ...limit({ autoResume: undefined }) })).waits[0];
+  assert.deepEqual([old.key, old.since, old.auto], ['5', 40, false], 'saved before the start was recorded');
+});
+
+test('three checks in a row that failed are told', () => {
+  const wait = (autoResume: boolean, checks: number) =>
+    flowCard(stopped({ visit: 5, since: 30, ...limit({ autoResume }) }, { limitAuto: { checks } })).waits[0];
+  assert.deepEqual([wait(false, 3).auto, wait(false, 3).autoOff], [false, true]);
+  assert.equal(wait(false, 2).autoOff, undefined, 'a person turned it off');
+  assert.equal(wait(true, 3).autoOff, undefined, 'a person turned it on again');
+});
+
+test('a wait copied onto the step by 1.20.0 is not told twice', () => {
+  const pause = limit({ blocked: undefined });
+  const run = stopped({ visit: 5, ...pause }, { tasks: { T1: task('limit_wait', { visit: 4, ...pause }) } });
+  assert.deepEqual(flowCard(run).waits.map((w) => w.taskId), ['T1']);
+  assert.equal(fillOf(run, 'implement'), 'wait');
+});
+
+test('which runs have a card', () => {
+  const recovery: Pause = { visit: 1, kind: 'recovery', reason: 'x' };
+  const restarted = { ...stopped(recovery, { status: 'aborted' }), status: 'aborted' as const, worktree: undefined };
+  const shown = [
+    plannedRun({ worktree: undefined }),
+    plannedRun({ worktree: undefined, status: 'aborted', finishedAt: 5, card: 'closed' }),
+    plannedRun({ status: 'done', finishedAt: 5, card: 'closed' }),
+    plannedRun({ status: 'done', finishedAt: 5, card: undefined }),
+    restarted,
+    plannedRun({ worktree: undefined, status: 'cancelled', finishedAt: 5 }),
+  ].map((run) => flowCard(run).shown);
+  assert.deepEqual(shown, [false, false, false, false, true, true]);
+});
+
+test('fills of a run that ended', () => {
+  const ended = (status: FlowRun['status'], step: StepStatus) => {
+    const run = plannedRun({ status, finishedAt: 50 });
+    run.steps.plan.status = 'skipped';
+    run.steps.implement.status = step;
+    const { path, waits, finishedAt } = flowCard(run);
+    assert.deepEqual([waits, finishedAt], [[], 50]);
+    return path.map((s) => s.fill);
+  };
+  assert.deepEqual(ended('done', 'done'), ['done', 'skip', 'done', 'done', 'todo']);
+  assert.deepEqual(ended('cancelled', 'cancelled'), ['done', 'skip', 'done', 'todo', 'todo']);
+  assert.deepEqual(ended('aborted', 'aborted'), ['done', 'skip', 'done', 'fail', 'todo']);
+  assert.deepEqual(ended('aborted', 'failed'), ['done', 'skip', 'done', 'fail', 'todo']);
+});

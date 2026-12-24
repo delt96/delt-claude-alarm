@@ -25,6 +25,9 @@ export const WS_PATH_CODEX = '/ws/codex';
 export const HUB_FEATURES: readonly string[] = ['questions', 'context_tokens', 'session_control', WORKFLOWS_FEATURE, 'terminal_answers'];
 // Sent only to local dashboard sockets while Flow is on, never to channels, so it stays out of HUB_FEATURES.
 export const FLOW_FEATURE = 'flow';
+// Goes with FLOW_FEATURE. A hub that was not restarted after an update serves the new pages without it:
+// its lists have no cards, and it refuses a chat answer that names its visit.
+export const FLOW_CARDS_FEATURE = 'flow_cards';
 // Sent only to dashboard sockets that may use /api/settings, so it stays out of HUB_FEATURES too.
 export const FEATURE_SETTINGS = 'feature_settings';
 

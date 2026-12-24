@@ -17,6 +17,7 @@ import {
   UPLOADS_DIR,
   HUB_FEATURES,
   FEATURE_SETTINGS,
+  FLOW_CARDS_FEATURE,
   FLOW_FEATURE,
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
@@ -193,7 +194,7 @@ export class HubServer {
       stopFlow: () => this.stopFlow(),
       flowConfigChanged: () => {
         this.flowManager?.configChanged();
-        this.sendToLocalDashboards({ type: 'flow_config' });
+        this.sendToLocalDashboards({ type: 'flow_config', pauseAt: this.flowManager?.currentPolicy().pauseAt() });
       },
       changed: () => this.featuresChanged(),
       stopping: () => this.stopping !== undefined,
@@ -1134,7 +1135,7 @@ export class HubServer {
     const flow = this.flowManager && this.token && this.dashboardSocketInfo.get(ws)?.isLocal;
     this.sendToSocket(ws, {
       type: 'hub_info',
-      features: [...HUB_FEATURES, ...(flow ? [FLOW_FEATURE] : []), ...(this.settingsSockets.has(ws) ? [FEATURE_SETTINGS] : [])],
+      features: [...HUB_FEATURES, ...(flow ? [FLOW_FEATURE, FLOW_CARDS_FEATURE] : []), ...(this.settingsSockets.has(ws) ? [FEATURE_SETTINGS] : [])],
     });
   }
 
