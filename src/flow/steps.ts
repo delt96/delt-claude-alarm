@@ -237,8 +237,8 @@ export function ruledBy(
   findings: ReviewFinding[], rulings: Array<Omit<Ruling, 'reason'> & { reason?: string }>, by: RuledFinding['by'],
 ): RuledFinding[] {
   const byId = new Map(rulings.map((r) => [r.id, r]));
-  return findings.flatMap(({ id, ...finding }): RuledFinding[] => {
-    const ruling = byId.get(id!);
+  return findings.flatMap((finding): RuledFinding[] => {
+    const ruling = byId.get(finding.id!);
     if (!ruling || ruling.action === 'ask') return [];
     const { action, reason, dupOf } = ruling;
     // Told as kept, a duplicate would keep the reviewer from saying that its representative was not fixed.
@@ -247,12 +247,15 @@ export function ruledBy(
   });
 }
 
+// findings: those ruled on in this round, also the ones ruled leaves out.
 export function recordRuled(step: StepState, findings: ReviewFinding[], ruled: RuledFinding[]): void {
   const textOf = (f: ReviewFinding) => JSON.stringify([f.title, f.detail, f.file ?? null]);
   // The same finding can be ruled again, also of the same round after a restart; the latest ruling stands.
   const again = new Set(findings.map(textOf));
   const kept = (step.ruled ?? []).filter((r) => r.action === 'keep' && !again.has(textOf(r.finding)));
-  step.ruled = [...kept, ...ruled];
+  // An id counts within its own round only, and the next review is told what was found, not who found it.
+  const plain = ruled.map(({ finding: { id: _id, by: _by, ...finding }, ...ruling }): RuledFinding => ({ finding, ...ruling }));
+  step.ruled = [...kept, ...plain];
 }
 
 function ruledSection(ruled: RuledFinding[]): string {
@@ -1155,7 +1158,8 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   const reworkTo = node.review?.reworkTo;
   if (reworkTo === undefined) return DONE;
   let fix = verdict.verdict === 'pass' ? null : verdict.findings;
-  let ruled = (fix ?? []).map((finding): RuledFinding => ({ finding, action: 'fix', by: '검토자' }));
+  const ruledOn = conducted ? verdict.findings : fix ?? [];
+  let ruled = ruledOn.map((finding): RuledFinding => ({ finding, action: 'fix', by: '검토자' }));
   if (conducted && verdict.findings.length > 0) {
     const judged = await judgeFindings(ctx, verdict.findings, input.where);
     if (!judged) return STALE;
@@ -1164,7 +1168,7 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
     ruled = ruledBy(verdict.findings, judged.rulings, '지휘자');
   }
   if (ofDocument && (verdict.findings.length > 0 || ctx.run().steps[node.id].ruled)
-    && !ctx.progress((s) => recordRuled(s, verdict.findings, ruled))) return STALE;
+    && !ctx.progress((s) => recordRuled(s, ruledOn, ruled))) return STALE;
   if (fix === null) return DONE;
   const step = ctx.run().steps[node.id];
   const max = node.review?.maxRework ?? 2;

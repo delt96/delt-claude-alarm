@@ -20,10 +20,13 @@ function hasRunShape(run: Record<string, unknown>): boolean {
     && Array.isArray(run.definition.edges) && run.definition.edges.every((e) => isRecord(e) && isSafeId(e.from) && isSafeId(e.to))
     && isRecord(run.steps) && Object.values(run.steps).every((s) => isRecord(s)
       && isSafeId(s.nodeId) && Array.isArray(s.tasksDone) && isRecord(s.taskRework)
+      && (s.tasks === undefined || (isRecord(s.tasks) && Object.values(s.tasks).every(isRecord)))
       && (s.pause === undefined || (isRecord(s.pause) && (s.pause.kind !== 'recovery' || typeof s.pause.reason === 'string')))
       && Array.isArray(s.attempts) && s.attempts.every((a) => isRecord(a) && Array.isArray(a.handles)
         && isRecord(a.checkpoint) && Array.isArray(a.checkpoint.commits) && Array.isArray(a.checkpoint.artifactIds)));
 }
+
+export const unreadableRun = (id: string): string => `실행 파일을 읽지 못함: ${id}.json`;
 
 const REASON_RESTART = '허브 재시작으로 중단';
 const REASON_WORKTREE = 'worktree 생성 중 중단';
@@ -109,7 +112,7 @@ export class RunStore {
       if (!isSafeId(id)) continue;
       const read = readJsonObject(this.file(id));
       if (!read.ok || !read.value || read.value.id !== id || !hasRunShape(read.value)) {
-        this.loadProblems.push(`실행 파일을 읽지 못함: ${name}`);
+        this.loadProblems.push(unreadableRun(id));
         continue;
       }
       const run = read.value as FlowRun & { busy?: unknown };

@@ -42,7 +42,10 @@ export function writeJsonAtomic(file: string, value: unknown, space?: number, mo
   try {
     fs.writeFileSync(tmp, JSON.stringify(value, null, space) + (space ? '\n' : ''), { mode });
     renameWithRetry(tmp, file, deps);
-  } finally {
-    fs.rmSync(tmp, { force: true });
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch { /* Whatever holds the file must not hide why the save failed. */ }
+    throw err;
   }
 }

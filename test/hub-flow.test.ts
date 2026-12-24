@@ -902,16 +902,27 @@ test('a hub that cannot bind leaves a live run file and its handles alone, inclu
 test('a malformed run is reported and does not block recovery or later writes', async (t) => {
   const fx = fixture(t, { clone: true });
   const run = seedInterrupted(fx.dir);
+  const sdd = PRESETS.find(({ id }) => id === 'sdd')!;
+  const plan = { id: 'plan-v1', nodeId: 'plan', kind: 'plan', version: 1, file: 'plan.md', active: true };
+  const inPlan = { ...run, definition: sdd, status: 'awaiting', current: 'implement' };
+  const odd = {
+    'a-task': { ...inPlan, steps: { implement: { ...emptyStep('implement', { status: 'awaiting' }), tasks: { T1: null } } } },
+    'a-plan': { ...inPlan, artifacts: [{ ...plan, tasks: 'T1' }], steps: { implement: emptyStep('implement', { status: 'awaiting', tasks: {} }) } },
+  };
+  for (const [id, value] of Object.entries(odd)) fs.writeFileSync(path.join(fx.dir, 'runs', `${id}.json`), JSON.stringify({ ...value, id }));
   for (const [id, lost] of [['broken', 'steps'], ['wordless', 'instruction']]) {
     fs.writeFileSync(path.join(fx.dir, 'runs', `${id}.json`), JSON.stringify({ ...run, id, [lost]: undefined }));
   }
   await fx.start();
   assert.equal((await detail(run.id)).status, 'aborted');
-  const reported = ['broken', 'wordless'].map((id) => `실행 파일을 읽지 못함: ${id}.json`);
+  const reported = ['a-plan', 'a-task', 'broken', 'wordless'].map((id) => `실행 파일을 읽지 못함: ${id}.json`);
   assert.deepEqual((await (await get(META)).json()).problems.filter((p: string) => p.includes('.json')).sort(), reported);
   const local = await socket(t);
-  const { problems } = await until(() => local.inbox.find((m) => m.type === 'flow_runs'), Boolean);
+  const { problems, runs } = await until(() => local.inbox.find((m) => m.type === 'flow_runs'), Boolean);
   assert.deepEqual(problems.sort(), reported);
+  assert.deepEqual(runs.map((card: { id: string }) => card.id), [run.id]);
+  const told = await until(() => fs.existsSync(path.join(fx.dir, 'notices.json')) && JSON.parse(fs.readFileSync(path.join(fx.dir, 'notices.json'), 'utf8')), Boolean);
+  assert.deepEqual(Object.keys(told), [run.id]);
   assert.ok((await startRun()).id);
 });
 

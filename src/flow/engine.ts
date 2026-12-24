@@ -870,7 +870,8 @@ export class FlowEngine extends EventEmitter {
         const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, this.deps.now());
         const keepRuling = (r: FlowRun) => {
           if (reviewTargetOf(r.definition, node) !== 'artifact') return;
-          const ruled = pause.rulings.map(({ id, dupOf }) => ({ id, action: rulings[id], dupOf }));
+          // Without the conductor's dupOf: a person keeps a duplicate on purpose.
+          const ruled = pause.findings.map(({ id }) => ({ id: id!, action: rulings[id!] }));
           recordRuled(r.steps[d.nodeId], pause.findings, ruledBy(pause.findings, ruled, '사람'));
         };
         if (pause.taskId !== undefined) {

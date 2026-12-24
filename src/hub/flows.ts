@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { AGENT_CAPS, aiInstalled, confirmEnded, endHandle, makeAgentRunner } from '../flow/agents.js';
-import { flowCard } from '../flow/card.js';
+import { flowCard, type FlowCard } from '../flow/card.js';
 import { FlowCatalog } from '../flow/catalog.js';
 import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition } from '../flow/def-store.js';
 import { mainPath } from '../flow/definition.js';
@@ -13,7 +13,7 @@ import { defaultModelSources, emptyModels, ModelBook, type AiModels, type ModelS
 import { writeContainedDoc } from '../flow/paths.js';
 import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
-import { RunStore } from '../flow/run-store.js';
+import { RunStore, unreadableRun } from '../flow/run-store.js';
 import { isBlank } from '../flow/text.js';
 import type { Ai, FlowRun } from '../flow/types.js';
 import { readSavedFlow } from '../shared/config.js';
@@ -227,7 +227,7 @@ export class FlowManager {
       logger.error('Flow recovery failed:', err);
     }).finally(() => {
       this.recovering = false;
-      if (!this.stopping) this.notices.start(this.store.list().map(flowCard));
+      if (!this.stopping) this.notices.start(this.readCards().cards);
     });
   }
 
@@ -260,7 +260,29 @@ export class FlowManager {
   }
 
   snapshot(): FlowRuns {
-    return { type: 'flow_runs', runs: this.store.list().map(flowCard), pauseAt: this.readPolicy().pauseAt(), problems: this.store.problems() };
+    const { cards, problems } = this.readCards();
+    return { type: 'flow_runs', runs: cards, pauseAt: this.readPolicy().pauseAt(), problems };
+  }
+
+  private readCards(): { cards: FlowCard[]; problems: string[] } {
+    const cards: FlowCard[] = [];
+    const problems = this.store.problems();
+    for (const run of this.store.list()) {
+      const card = this.cardOf(run);
+      if (card) cards.push(card);
+      else problems.push(unreadableRun(run.id));
+    }
+    return { cards, problems };
+  }
+
+  // A field of a wrong type can pass the check at loading and fail only here.
+  private cardOf(run: FlowRun): FlowCard | null {
+    try {
+      return flowCard(run);
+    } catch (err) {
+      logger.warn(`Could not make the card of run ${run.id}: ${errorMessage(err)}`);
+      return null;
+    }
   }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
@@ -438,7 +460,7 @@ export class FlowManager {
         ...entry,
         preflight: this.engine.preflight(entry.def, mainPath(entry.def)[0]),
       }));
-      const problems = [...policy.problems(), ...this.catalog.problems(), ...this.store.problems()];
+      const problems = [...policy.problems(), ...this.catalog.problems(), ...this.readCards().problems];
       if (this.recoveryProblem) problems.push(this.recoveryProblem);
       if (this.policyProblem) problems.push(this.policyProblem);
       json(res, 200, {
@@ -513,7 +535,8 @@ export class FlowManager {
     const timer = setTimeout(() => {
       const latest = this.pending.get(run.id)!;
       this.pending.delete(run.id);
-      const card = flowCard(latest.run);
+      const card = this.cardOf(latest.run);
+      if (!card) return;
       this.broadcast({ type: 'flow_run', run: latest.run, card });
       // What stopping cuts off is told by the next start, when the notice can still go out.
       if (!this.stopping) this.notices.observe(card);

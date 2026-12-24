@@ -8,13 +8,13 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { TelegramBot } from '../src/hub/telegram.js';
-import { deferred, linearDef } from './helpers/flow-engine-fixture.js';
+import { FakeAgent, deferred, linearDef } from './helpers/flow-engine-fixture.js';
 
 const PORT = 7950;
 // Longer than the hub gathers the changes of a run before it sends them.
 const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
 
-test('a failure the conductor settles is not told outside, one left to a person is told once', async (t) => {
+test('a failure the conductor settles is not told outside, one left to a person and one a restart cut off are told once', async (t) => {
   const received: Array<{ title: string; message: string; level: string }> = [];
   const webhook = http.createServer((req, res) => {
     let body = '';
@@ -38,14 +38,22 @@ test('a failure the conductor settles is not told outside, one left to a person 
   fs.writeFileSync(path.join(fx.dir, 'definitions.json'), JSON.stringify([def]));
   let decision = deferred<string>();
   let writes = 0;
-  fx.agent.script = async (_req, role) => {
+  fx.agent.script = async (req, role) => {
     if (role === 'conductor') return { text: JSON.stringify({ decision: await decision.promise, reason: '이유' }) };
-    if (role === 'write' && ++writes !== 2) return { status: 'failed', text: null, error: '초안 실패' };
+    if (role !== 'write' || ++writes === 2) return undefined;
+    if (writes === 4) {
+      // Keeps the stopping hub waiting past the moment it sends the changes of a run.
+      const ended = await FakeAgent.untilAborted(req);
+      await settle();
+      return ended;
+    }
+    return { status: 'failed', text: null, error: '초안 실패' };
   };
-  await fx.start({ config: {
+  const options = { config: {
     flow: fx.flowConfig, webhooks: [{ url: `http://127.0.0.1:${(webhook.address() as AddressInfo).port}/` }],
     telegram: { enabled: true, botToken: '1:test', chatId: '1' },
-  } });
+  } };
+  const hub = await fx.start(options);
   const judging = (id: string) => until(() => fx.run(id), (run) => run.steps.draft.pause?.judging);
 
   const settled = await fx.startRun(def.id);
@@ -68,4 +76,15 @@ test('a failure the conductor settles is not told outside, one left to a person 
   const failed = { title: '[drafting] Stopped after a failure', message: 'repo · draft', level: 'error' };
   assert.deepEqual(received, [done, failed]);
   assert.deepEqual(telegram.mock.calls.map((c) => c.arguments), [done, failed].map(({ title, message }) => [title, message]));
+
+  const { visit } = (await fx.run(left.id)).steps.draft.pause!;
+  assert.equal((await fx.post(`/api/flows/runs/${left.id}/resolve`, { nodeId: 'draft', action: 'retry', visit })).status, 200);
+  await until(() => writes === 4);
+  await hub.stop();
+  await settle();
+  assert.deepEqual(received, [done, failed]);
+  await fx.start(options);
+  await until(() => received.length > 2);
+  await settle();
+  assert.deepEqual(received.slice(2), [{ title: '[drafting] Cut off by a restart of the hub', message: 'repo · draft', level: 'warning' }]);
 });

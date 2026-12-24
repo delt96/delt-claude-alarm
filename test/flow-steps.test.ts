@@ -2010,11 +2010,11 @@ const LOCK = { severity: 'critical', title: '잠금 없음', detail: '두 창이
 const OLD_SCRIPT = { severity: 'minor', title: '옛 스크립트', detail: '아직 옛 경로를 쓴다', file: null };
 const NEW_FIELD = { severity: 'important', title: '빠진 필드', detail: '계획에 없다', file: null };
 const reviewBriefs = (fx: { agent: FakeAgent }) => fx.agent.calls.filter((c) => roleOf(c) === 'review').map((c) => c.brief);
-const rulingsText = (...rulings: Array<[string, 'fix' | 'keep' | 'ask', string]>) => ({
-  text: JSON.stringify({ rulings: rulings.map(([id, action, reason]) => ({ id, action, reason, dupOf: '' })), summary: '판정 요약' }),
+const rulingsText = (...rulings: Array<[id: string, action: 'fix' | 'keep' | 'ask', reason: string, dupOf?: string]>) => ({
+  text: JSON.stringify({ rulings: rulings.map(([id, action, reason, dupOf = '']) => ({ id, action, reason, dupOf })), summary: '판정 요약' }),
 });
 
-// The review rejects twice and then passes. The conductor's first ruling leaves the old script to the person when askFirst is set.
+// The review rejects twice and then passes. With askFirst the conductor's first ruling leaves the old script to the person and calls the lock a duplicate of it.
 async function startPlanReview(
   t: Parameters<typeof setup>[0], { conductor, askFirst = false, maxRework = 2 }: { conductor: boolean; askFirst?: boolean; maxRework?: number },
 ) {
@@ -2032,7 +2032,7 @@ async function startPlanReview(
     if (role === 'conductor') {
       if (!req.brief.includes('리뷰 지적 판정')) return { text: JSON.stringify({ decision: 'proceed', reason: '구현에서 다룸' }) };
       return ++rulings === 1
-        ? rulingsText(['F1', 'fix', '꼭 필요함'], ['F2', askFirst ? 'ask' : 'keep', '이번 범위 밖'])
+        ? askFirst ? rulingsText(['F1', 'keep', '겹침', 'F2'], ['F2', 'ask', '이번 범위 밖']) : rulingsText(['F1', 'fix', '꼭 필요함'], ['F2', 'keep', '이번 범위 밖'])
         : rulingsText(['F1', 'fix', '계획에 넣어야 함']);
     }
     const round = role === 'review' ? reviewBriefs(fx).length : 0;
@@ -2086,6 +2086,30 @@ test('findings left over by going on past the limit are handed on as kept', asyn
   }
 });
 
+test('without a conductor, a kept finding is handed on without its reviewer and stays when a review that passes repeats it', async (t) => {
+  const def = linearDef('two-reviewers', [
+    { id: 'plan', kind: 'write', ai: 'claude' },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan', maxRework: 0, more: [[{ ai: 'claude' }]] } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+  ], [['check', 'plan'], ['approve', 'plan']]);
+  const fx = setup(t, { defs: [def] });
+  let verdict = 'reject';
+  fx.agent.script = (req, role) => (role === 'review' ? { structured: { verdict, findings: [req.ai === 'codex' ? LOCK : OLD_SCRIPT] } } : undefined);
+  const { id } = await fx.start({ defId: 'two-reviewers' });
+  await fx.pauseOf(id, 'review_exhausted');
+  await fx.engine.decide(id, { nodeId: 'check', visit: fx.pause(id).visit, action: 'proceed' });
+  await fx.pauseOf(id, 'approve');
+  const kept = fx.get(id).steps.check.ruled;
+  verdict = 'pass';
+  await fx.engine.decide(id, { nodeId: 'approve', visit: fx.pause(id).visit, action: 'reject', comment: '다시', reworkTo: 'plan' });
+  await fx.pauseOf(id, 'approve');
+  const briefs = reviewBriefs(fx);
+  assert.equal(briefs.length, 4);
+  assert.match(briefs[2], /## 그대로 두기로 한 지적\n.*\n- \[critical\] 잠금 없음: 두 창이 함께 쓴다\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다\n/);
+  assert.equal(kept?.length, 2);
+  assert.deepEqual(fx.get(id).steps.check.ruled, kept);
+});
+
 test('sending the work back behind the document forgets the rulings', async (t) => {
   const { fx, id } = await startPlanReview(t, { conductor: true });
   const sendBack = async (reworkTo: string) => {
@@ -2127,7 +2151,7 @@ test('a duplicate of a finding to fix is not handed on as kept, and a round rule
   const step = { nodeId: 'check', status: 'running' as const, attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
   recordRuled(step, findings, ruled);
   recordRuled(step, findings, ruled);
-  assert.deepEqual((step as FlowRun['steps'][string]).ruled, ruled);
+  assert.deepEqual((step as FlowRun['steps'][string]).ruled?.map((r) => [r.finding.title, r.action]), [['대표', 'fix'], ['둘 것', 'keep']]);
 });
 
 test('a run saved without reports is summed up as before', async (t) => {

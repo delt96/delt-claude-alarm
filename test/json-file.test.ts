@@ -47,3 +47,9 @@ test('any other error is not tried again', () => {
   assert.equal(tries, 1);
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), []);
 });
+
+test('a temporary file that cannot be removed does not hide why the rename failed', (t) => {
+  const { file } = scratch();
+  t.mock.method(fs, 'rmSync', () => { throw busy('EPERM'); }, { times: 1 });
+  assert.throws(() => writeJsonAtomic(file, {}, 2, undefined, { rename: () => { throw busy('ENOSPC'); } }), { code: 'ENOSPC' });
+});
