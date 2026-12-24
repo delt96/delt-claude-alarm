@@ -17,6 +17,7 @@ const asking = { kind: 'conductor_ask', summary: EVIL, findings: [finding], ruli
 const STEP_STOPS: object[] = [
   { kind: 'approve', artifactId: 'plan-v1', artifactVersion: 1 },
   { kind: 'failure', error: EVIL, opinion },
+  { kind: 'failure', error: EVIL, permission: true },
   { kind: 'recovery', reason: EVIL },
   { kind: 'repo_changed', before: EVIL, after: EVIL },
   { kind: 'review_exhausted', findings: [finding], reworkCount: 1, maxRework: 1 },
@@ -50,6 +51,15 @@ function evilRun(over: object = {}): FlowRun {
 function stoppedStep(pause: object): FlowRun {
   const run = evilRun();
   Object.assign(run.steps.approve, { pause: { ...pause, visit: 3, since: run.updatedAt } });
+  return run;
+}
+
+/** The design step has answered and waits for the person */
+function talkingStep(): FlowRun {
+  const run = evilRun({ current: 'chat' });
+  Object.assign(run.steps.approve, { status: 'pending', pause: undefined });
+  Object.assign(run.steps.chat, { status: 'awaiting', pause: { kind: 'chat', visit: 3, since: run.updatedAt } });
+  run.chat.reverse(); // the answer that is waited on is the last one, and is shown whole
   return run;
 }
 
@@ -99,6 +109,8 @@ async function look(name: string, run: FlowRun, isSaidInDock = true) {
 
 test('markup in what people and AIs wrote is text, whatever the run waits for', async () => {
   for (const pause of STEP_STOPS) await look((pause as { kind: string }).kind, stoppedStep(pause));
+  const talk = await look('chat', talkingStep());
+  assert.equal(talk.$('#sayBox').hidden, false);
   const page = await look('tasks', stoppedTasks(TASK_STOPS));
   assert.equal(page.$('#runCards').children.length, TASK_STOPS.length);
   await page.key('Escape');
