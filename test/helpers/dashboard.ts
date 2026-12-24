@@ -25,6 +25,8 @@ interface Options {
   features?: string[];
   sessions?: object[];
   storage?: Record<string, unknown>;
+  /** What the hub sends after its usual greeting, on each connection */
+  greet?: () => object[];
   /** Answers that already hold while the page starts; the rest is set with reply() */
   replies?: Replies;
 }
@@ -77,7 +79,7 @@ export function session(over: object = {}): object {
  * '/ws/dashboard' answers for the socket: 400 and above refuses it, and so does a 401 from '/api/status'.
  */
 export async function openDashboard(options: Options = {}) {
-  const { language, browser = 'en-US', width = 1440, features = [], sessions = [], storage = {} } = options;
+  const { language, browser = 'en-US', width = 1440, features = [], sessions = [], storage = {}, greet = () => [] } = options;
   trackTimers();
   const window: any = new Window({ url: 'http://hub.test/', width, height: 900 });
   const { document } = window;
@@ -106,6 +108,7 @@ export async function openDashboard(options: Options = {}) {
     { type: 'usage_limits', limits: { claude: null, codex: null, gemini: null } },
     { type: 'workflows_list', workflows: [] },
     { type: 'hub_info', features: [...HUB_FEATURES, ...features] },
+    ...greet(),
   ];
   const refused = () => ((answerTo('GET', '/ws/dashboard') ?? answerTo('GET', '/api/status'))?.().status ?? 200) >= 400;
 

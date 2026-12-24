@@ -3,6 +3,9 @@
 .row.sel { background: var(--active); }
 .row.sel::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 2px; background: var(--focus); }
 #sessionsEmpty { padding: 7px 16px; }
+#waitingGroup[hidden] + .group { margin-top: 4px; }
+.past { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px; border: 0; border-top: 1px solid var(--rule); background: none; color: var(--muted); }
+.past:hover { background: var(--raised); color: var(--text); }
 
 .row-name { overflow: hidden; padding: 0; border: 0; background: none; text-align: left; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
 .row-side { color: var(--muted); font-size: var(--fs-s); line-height: 21px; text-align: right; white-space: nowrap; }
@@ -44,4 +47,5 @@
 }
 @media (max-width: 720px) {
   .row { padding-block: 12px; }
+  .past { min-height: 44px; }
 }

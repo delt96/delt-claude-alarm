@@ -1,0 +1,171 @@
+import { formatDuration } from './format.js';
+import { t } from './i18n.js';
+import { placeRuns } from './list.js';
+import { dropRunNotes, flashTitle, markRunRead, notify } from './notifications.js';
+import { refresh } from './render.js';
+import { request } from './request.js';
+import { CROSS } from './sessions.js';
+import { on } from './socket.js';
+import { state } from './state.js';
+import { miniStripHtml } from './strip.js';
+import { STRINGS } from './strings.js';
+import { esc } from './text.js';
+import { leaveRun, onView, showConversation } from './views.js';
+import { reasonOf } from './waiting.js';
+
+const LEVELS = { failure: 'error', merge_conflict: 'error' };
+
+const redraw = () => refresh('sessions', 'conversation', 'commands', 'composer', 'context', 'workflows', 'notifications', 'run');
+
+export function routineName({ defId, defName }) {
+  const key = `preset.${defId}`;
+  return Object.hasOwn(STRINGS, key) ? t(key) : defName;
+}
+
+export function runResult({ status }) {
+  return { done: 'run.done', cancelled: 'run.cancelled' }[status] ?? 'run.aborted';
+}
+
+const sourceOf = (card) => `${routineName(card)} · ${card.repoId}`;
+
+function doingOf({ path, current, judging, tasks }) {
+  const step = path.find(({ id }) => id === current)?.label ?? '';
+  if (judging) return t('run.judging', { step });
+  return [t('run.working', { step }), tasks && t('run.tasks', tasks)].filter(Boolean).join(' · ');
+}
+
+function placeHtml({ path, current }) {
+  const at = path.findIndex(({ id }) => id === current) + 1;
+  return at ? `<span class="row-side num" role="img" aria-label="${esc(t('run.stepAt', { at, n: path.length }))}">${at}/${path.length}</span>` : '';
+}
+
+export function runRowHtml(card, { id, wait, grip }) {
+  const ended = card.finishedAt !== undefined;
+  const line = (text) => `<span class="row-line">${esc(text)}</span>`;
+  const name = `<button class="row-name" type="button" title="${esc(card.title)}">${esc(card.title)}</button>`;
+  let rest;
+  if (ended) {
+    const close = esc(t('run.close'));
+    rest = `<span class="row-side">${esc(t(runResult(card)))}</span>
+    ${line(`${sourceOf(card)} · ${formatDuration(card.finishedAt - card.createdAt)}`)}
+    <button class="row-close" type="button" title="${close}" aria-label="${close}">${CROSS}</button>`;
+  } else {
+    rest = (wait
+      ? `<span class="row-side num" data-wait="${wait.since}"></span><span class="row-state" title="${esc(wait.text)}">${esc(wait.text)}</span>${placeHtml(card)}`
+      : placeHtml(card) + line(doingOf(card)))
+      + miniStripHtml(card.path) + line(sourceOf(card));
+  }
+  return `<div class="row run${wait ? ' wait' : ''}${ended ? ' done' : ''}" data-id="${esc(id)}">${grip}${name}${rest}</div>`;
+}
+
+export const chosenRun = () => state.fullRuns[state.selectedRun]?.run ?? null;
+
+const isWanted = (id) => id === state.selectedRun;
+
+export function dropUnwantedRuns() {
+  for (const id of Object.keys(state.fullRuns)) if (!isWanted(id)) delete state.fullRuns[id];
+}
+
+export async function readRunAgain(id) {
+  const full = { run: state.fullRuns[id]?.run ?? null, error: null, reading: true };
+  state.fullRuns[id] = full;
+  refresh('run');
+  const { run, error = null } = await request(`/api/flows/runs/${encodeURIComponent(id)}`);
+  if (state.fullRuns[id] !== full) return;
+  // An update can have come while it was read.
+  if (run && !(full.run?.rev > run.rev)) full.run = run;
+  Object.assign(full, { error, reading: false });
+  refresh('run');
+}
+
+export function needRun(id) {
+  const full = state.fullRuns[id];
+  if (!full?.run && !full?.reading) void readRunAgain(id);
+}
+
+// Returns false, and changes nothing, when the Routines page keeps an unsaved edit or is only going to ask about it.
+export function selectRun(id) {
+  const { selectedSession, selectedRun } = state;
+  Object.assign(state, { selectedSession: null, selectedRun: id });
+  if (!showConversation(() => { if (state.runs[id]) selectRun(id); })) {
+    Object.assign(state, { selectedSession, selectedRun });
+    return false;
+  }
+  Object.assign(state, { pendingSelect: null, opensCreated: false });
+  dropUnwantedRuns();
+  needRun(id);
+  markRunRead(id);
+  redraw();
+  return true;
+}
+
+// The hub sends the closed card itself, so a refusal leaves the row as it is.
+export function closeCard(id) {
+  void request(`/api/flows/runs/${encodeURIComponent(id)}/close`, {});
+}
+
+// A limit that is checked again makes the wait go and come back with the same key.
+const noteKey = ({ key, autoOff }) => (autoOff ? `${key}:off` : key);
+
+function tellWaits(card) {
+  for (const wait of card.waits) {
+    const key = noteKey(wait);
+    if (state.runNotes.has(`${card.id} ${key}`)) continue;
+    state.runNotes.add(`${card.id} ${key}`);
+    const title = reasonOf(card, wait);
+    notify({
+      runId: card.id, title, message: card.title, source: sourceOf(card), level: LEVELS[wait.kind] ?? 'warning',
+      time: wait.autoOff ? card.updatedAt : wait.since, inChat: true,
+      isOver: () => !state.runs[card.id]?.waits.some((other) => noteKey(other) === key),
+    });
+    flashTitle(title, true);
+  }
+}
+
+function tellDone(before, card) {
+  if (!before || before.finishedAt !== undefined || card.finishedAt === undefined || card.status !== 'done') return;
+  notify({ runId: card.id, title: t('wait.done'), message: card.title, source: sourceOf(card), level: 'success', time: card.finishedAt, inChat: true });
+}
+
+function takeRuns({ runs, pauseAt, problems }) {
+  if (!state.runsOffered) return;
+  const before = state.runs;
+  Object.assign(state, { runs: Object.fromEntries(runs.map((card) => [card.id, card])), runsKnown: true, runProblems: problems, pauseAt });
+  placeRuns();
+  for (const card of runs) {
+    tellDone(before[card.id], card);
+    tellWaits(card);
+  }
+  if (state.selectedRun !== null) void readRunAgain(state.selectedRun);
+  refresh('sessions', 'notifications');
+}
+
+function takeRun({ run, card }) {
+  if (!state.runsOffered) return;
+  const before = state.runs[card.id];
+  if (card.rev < before?.rev) return;
+  state.runs[card.id] = card;
+  if (isWanted(card.id)) (state.fullRuns[card.id] ??= { error: null, reading: false }).run = run;
+  placeRuns();
+  tellDone(before, card);
+  tellWaits(card);
+  refresh('sessions', 'notifications', 'run');
+}
+
+// The saved order keeps the runs: they have their places again once routines are back on.
+export function offerRuns(offered) {
+  if (offered === state.runsOffered) return;
+  state.runsOffered = offered;
+  if (!offered) {
+    Object.assign(state, { runs: {}, runsKnown: false, runProblems: [], pauseAt: null, selectedRun: null, fullRuns: {}, runNotes: new Set() });
+    dropRunNotes();
+    leaveRun();
+  }
+  redraw();
+}
+
+export function initRuns() {
+  onView('run', () => markRunRead(state.selectedRun));
+  on('flow_runs', takeRuns);
+  on('flow_run', takeRun);
+}

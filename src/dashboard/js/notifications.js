@@ -3,11 +3,12 @@ import { t } from './i18n.js';
 import { answerPermission, findPermission, sawExpiry } from './permissions.js';
 import { guardClicks, keepFocus, restClicks } from './presses.js';
 import { refresh, register } from './render.js';
+import { selectRun } from './runs.js';
 import { CROSS, displayName, selectSession } from './sessions.js';
 import { on } from './socket.js';
 import { state } from './state.js';
 import { esc, stripMarkdown } from './text.js';
-import { conversationVisible, railVisible } from './views.js';
+import { conversationVisible, railVisible, runVisible } from './views.js';
 
 const SHOWN = 50;
 const FLASH_MS = 500;
@@ -23,25 +24,41 @@ export function notify({ inChat = false, isOver, ...note }) {
   refresh('notifications');
 }
 
-// For a session whose conversation has come into sight. What only a notification tells stays until it was on the screen.
+// What only a notification tells stays until it was on the screen.
+function dropRead(isAbout) {
+  state.notifications = state.notifications.filter((note) => note.isOver || !isAbout(note) || !(note.inChat || note.seen));
+}
+
+// For a session, and below for a run, whose conversation has come into sight
 export function markRead(sessionId) {
   state.unread[sessionId] = 0;
-  state.notifications = state.notifications.filter((note) => note.isOver || note.sessionId !== sessionId || !(note.inChat || note.seen));
+  dropRead((note) => note.sessionId === sessionId);
   refresh('sessions', 'notifications');
 }
 
-const isInSight = ({ sessionId }) => sessionId === state.selectedSession && conversationVisible();
+export function markRunRead(runId) {
+  dropRead((note) => note.runId === runId);
+  refresh('notifications');
+}
+
+export function dropRunNotes() {
+  state.notifications = state.notifications.filter(({ runId }) => runId === undefined);
+  if (state.flash?.ofRun) state.flash.stop();
+  refresh('notifications');
+}
+
+const isInSight = ({ sessionId, runId }) => (runId === undefined ? sessionId === state.selectedSession && conversationVisible() : runVisible(runId));
 const current = () => state.notifications.filter((note) => !note.isOver || !(note.isOver() || isInSight(note)));
 const shown = () => current().slice(0, SHOWN);
 
-export function flashTitle(text) {
+export function flashTitle(text, ofRun = false) {
   // While it flashes, document.title may hold the flashing text: only a flash that starts anew reads the real title.
   if (state.flash) {
-    state.flash.text = text;
+    Object.assign(state.flash, { text, ofRun });
     return;
   }
   const title = document.title;
-  const flash = { text };
+  const flash = { text, ofRun };
   let lit = false;
   const blink = setInterval(() => {
     lit = !lit;
@@ -56,6 +73,7 @@ export function flashTitle(text) {
   };
   const end = setTimeout(stop, FLASHES_FOR_MS);
   addEventListener('focus', stop);
+  flash.stop = stop;
   state.flash = flash;
 }
 
@@ -74,16 +92,23 @@ function requestHtml(request) {
     + `<button class="btn bad note-perm-deny" type="button" data-act="deny"${off}>${esc(t('perm.deny'))}</button></div>`;
 }
 
-function noteHtml({ id, sessionId, title, message, level, time, permRequestId }) {
+function aboutHtml({ sessionId, runId, message, source, permRequestId }) {
+  if (runId !== undefined) return `<p class="note-text note-run">${esc(message)}</p> <p class="note-text">${esc(source)}</p>`;
   const session = state.sessions[sessionId];
   const name = session ? displayName(session) : sessionId.slice(0, 8);
+  return `<p class="note-text">${esc(name)}: ${esc(permRequestId ? message : stripMarkdown(message))}</p>`;
+}
+
+function noteHtml(note) {
+  const { id, sessionId, runId, title, level, time, permRequestId } = note;
+  const opens = (runId === undefined ? state.sessions[sessionId] : state.runs[runId]) !== undefined;
   const request = permRequestId && findPermission({ sessionId, requestId: permRequestId });
   const dismiss = esc(t('note.dismiss'));
-  return `<li class="note${session ? ' opens' : ''}" data-key="${id}" data-level="${esc(level)}">
-    <p class="note-top">${session ? `<button class="note-title" type="button" data-act="open">${esc(title)}</button>` : `<b class="note-title">${esc(title)}</b>`}
+  return `<li class="note${opens ? ' opens' : ''}" data-key="${id}" data-level="${esc(level)}">
+    <p class="note-top">${opens ? `<button class="note-title" type="button" data-act="open">${esc(title)}</button>` : `<b class="note-title">${esc(title)}</b>`}
       <time class="num" data-ago="${esc(time)}"></time>
       <button class="note-dismiss" type="button" data-act="dismiss" title="${dismiss}" aria-label="${dismiss}">${CROSS}</button></p>
-    <p class="note-text">${esc(name)}: ${esc(permRequestId ? message : stripMarkdown(message))}</p>
+    ${aboutHtml(note)}
     ${request ? requestHtml(request) : ''}
   </li>`;
 }
@@ -125,11 +150,12 @@ function press(target) {
   const key = target.closest('.note')?.dataset.key;
   const note = state.notifications.find(({ id }) => String(id) === key);
   if (!note) return;
-  const { sessionId, permRequestId } = note;
+  const { sessionId, runId, permRequestId } = note;
   if (act === 'dismiss') {
     state.notifications = state.notifications.filter((other) => other !== note);
     refresh('notifications');
   } else if (act === 'allow' || act === 'deny') answerPermission(sessionId, permRequestId, act);
+  else if (state.runs[runId]) selectRun(runId);
   else if (state.sessions[sessionId]) selectSession(sessionId);
 }
 

@@ -5,6 +5,7 @@ import { initConversation } from './conversation.js';
 import { initDock } from './dock.js';
 import { $, refreshTimes, setText } from './dom.js';
 import { applyLanguage, setLanguageSetting, t } from './i18n.js';
+import { initList } from './list.js';
 import { checkAuth, initLogin, showLogin } from './login.js';
 import { initNew } from './new.js';
 import { initNotifications } from './notifications.js';
@@ -12,6 +13,7 @@ import { initPermissions } from './permissions.js';
 import { initPresses } from './presses.js';
 import { initQuestions } from './questions.js';
 import { refresh, refreshAll, register } from './render.js';
+import { initRuns, offerRuns } from './runs.js';
 import { initSessions } from './sessions.js';
 import { allowSettings, initSettings, openSettings } from './settings.js';
 import { connect, on, send } from './socket.js';
@@ -57,6 +59,7 @@ function takeLanguage({ setting }) {
 function takeFeatures({ features }) {
   const has = (name) => Array.isArray(features) && features.includes(name);
   allowSettings(has('feature_settings'));
+  offerRuns(has('flow_cards'));
   offerRoutines(has('flow'));
 }
 
@@ -78,6 +81,8 @@ export function start() {
   setInterval(() => refresh('times', 'usage', 'workflows'), TIMES_MS);
 
   initSessions();
+  initRuns();
+  initList();
   initPermissions();
   initQuestions();
   initConversation();

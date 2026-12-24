@@ -1,0 +1,50 @@
+import { flowCard } from '../../src/flow/card.js';
+import { DEFAULT_PAUSE_AT } from '../../src/flow/limits.js';
+import { PRESETS } from '../../src/flow/presets.js';
+import type { FlowRun, PauseAt } from '../../src/flow/types.js';
+import { openDashboard } from './dashboard.js';
+import { emptyStep } from './flow-engine-fixture.js';
+
+const MINUTE = 60_000;
+
+/** Waits for the approval of plan v1 since a minute after it was created */
+export function sddRun(over: Partial<FlowRun> = {}): FlowRun {
+  const definition = structuredClone(PRESETS.find(({ id }) => id === 'sdd')!);
+  const createdAt = over.createdAt ?? Date.now() - 10 * MINUTE;
+  const since = createdAt + MINUTE;
+  const steps = Object.fromEntries(definition.nodes.map(({ id }) => [id, emptyStep(id)]));
+  Object.assign(steps.chat, { status: 'done', startedAt: createdAt, endedAt: createdAt + MINUTE / 2 });
+  Object.assign(steps.plan, { status: 'done', startedAt: createdAt + MINUTE / 2, endedAt: since });
+  Object.assign(steps.approve, {
+    status: 'awaiting', startedAt: since, pause: { kind: 'approve', visit: 3, since, artifactId: 'plan-v1', artifactVersion: 1 },
+  });
+  return {
+    id: 'r1', rev: 1, defId: 'sdd', defName: 'SDD', definition, instruction: 'Show the last activity', repoId: 'app', repoKey: 'k',
+    docDirId: 'docs', worktree: 'C:/wt/r1', branch: 'flow/r1', status: 'awaiting', current: 'approve', card: 'open', steps,
+    artifacts: [{
+      id: 'plan-v1', nodeId: 'plan', version: 1, kind: 'plan', file: 'plan-v1.md', active: true, createdAt: since,
+      tasks: ['T1', 'T2'].map((id) => ({ id, title: `Task ${id}`, body: '', done: '' })),
+    }],
+    chat: [], decisions: [], pauseSeq: 3, createdAt, updatedAt: since, ...over,
+  };
+}
+
+/** A dashboard that shows routines. The hub answers for a run with the last one that was pushed. */
+export async function openRoutines({ runs = [], pauseAt = DEFAULT_PAUSE_AT, ...options }: { runs?: FlowRun[]; pauseAt?: PauseAt } & Parameters<typeof openDashboard>[0] = {}) {
+  const known = new Map(runs.map((run) => [run.id, structuredClone(run)]));
+  const replies = { ...options.replies };
+  const answerFor = (id: string) => () => ({ body: { run: structuredClone(known.get(id)) } });
+  for (const id of known.keys()) replies[`GET /api/flows/runs/${id}`] ??= answerFor(id);
+  const page = await openDashboard({
+    ...options, replies, features: ['flow', 'flow_cards', ...(options.features ?? [])],
+    greet: () => [{ type: 'flow_runs', runs: [...known.values()].map(flowCard), pauseAt, problems: [] }, ...(options.greet?.() ?? [])],
+  });
+  return {
+    ...page,
+    async push(run: FlowRun) {
+      if (!known.has(run.id)) page.reply(`GET /api/flows/runs/${run.id}`, answerFor(run.id));
+      known.set(run.id, structuredClone(run));
+      await page.receive({ type: 'flow_run', run, card: flowCard(run) });
+    },
+  };
+}

@@ -4,7 +4,7 @@ import { onceEnterIsUp } from './presses.js';
 import { refresh } from './render.js';
 import { state } from './state.js';
 
-const VIEWS = ['chat', 'new', 'routines', 'settings'];
+const VIEWS = ['chat', 'run', 'new', 'routines', 'settings'];
 
 // The same limits as in css/layout.css.
 const isFolded = () => matchMedia('(max-width: 1180px)').matches;
@@ -17,24 +17,27 @@ export function onView(name, opened) {
   openers().set(name, [...(openers().get(name) ?? []), opened]);
 }
 
-export function conversationVisible() {
-  return state.view === 'chat' && !(isPhone() && state.pane === 'list') && !(isFolded() && state.railOpen);
-}
+// The conversation of a session or of a run
+const isTalk = (view) => view === 'chat' || view === 'run';
+const isUncovered = () => !(isPhone() && state.pane === 'list') && !(isFolded() && state.railOpen);
+
+export const conversationVisible = () => state.view === 'chat' && isUncovered();
+export const runVisible = (id) => state.view === 'run' && state.selectedRun === id && isUncovered();
 
 // Beside the conversation it is always there, except that Routines take its place.
 export const railVisible = () => state.railOpen || (!isFolded() && state.view !== 'routines');
 
-// null while the conversation is chosen but hidden
-const visibleView = () => (state.view === 'chat' && !conversationVisible() ? null : state.view);
+// null while a conversation is chosen but hidden
+const visibleView = () => (isTalk(state.view) && !isUncovered() ? null : state.view);
 
 const holdsFocus = (view) => view !== 'chat' && $(`#${view}View`).contains(document.activeElement);
 
 // The focus of a view that has closed would go to the page as a whole, where Enter and Esc answer a request in the dock,
-// or stay in the hidden Routines page, which would go on taking the keys. It goes to the button of the view instead, or
+// or stay in the hidden Routines page, which would go on taking the keys. It goes to the button of the view, if any, or
 // else to the dock, which takes no keys. A phone that shows another view has neither of them on the screen.
 function moveFocus(from) {
-  const button = $(`#${state.view === 'chat' ? from : state.view}Button`);
-  for (const el of button.hidden ? [$('#dock')] : [button, $('#dock')]) {
+  const button = $(`#${isTalk(state.view) ? from : state.view}Button`);
+  for (const el of !button || button.hidden ? [$('#dock')] : [button, $('#dock')]) {
     el.focus({ preventScroll: true });
     if (document.activeElement === el) return;
   }
@@ -117,18 +120,26 @@ export function closeView() {
   const from = state.view;
   backToChat();
   // Not every browser gives a pressed button the focus.
-  if (from !== 'chat') moveFocus(from);
+  if (!isTalk(from)) moveFocus(from);
   return true;
 }
 
+const talk = () => (state.selectedRun === null ? 'chat' : 'run');
+
 export function showConversation(again) {
   if (!mayLeave('chat', again)) return false;
-  show({ view: 'chat', pane: 'main', railOpen: false });
+  show({ view: talk(), pane: 'main', railOpen: false });
   return true;
 }
 
 function backToChat() {
-  show({ view: 'chat', pane: isPhone() || !state.selectedSession ? 'list' : 'main', railOpen: false });
+  const isChosen = state.selectedSession !== null || state.selectedRun !== null;
+  show({ view: talk(), pane: isPhone() || !isChosen ? 'list' : 'main', railOpen: false });
+}
+
+// The chosen run is gone.
+export function leaveRun() {
+  if (state.view === 'run') backToChat();
 }
 
 export function setRail(open) {

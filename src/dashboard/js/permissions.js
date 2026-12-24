@@ -181,7 +181,7 @@ function tellFound(requests) {
 
 // Nobody has pressed anything, so the view and the focus stay where they are.
 function chooseIfNone({ sessionId }) {
-  if (state.selectedSession !== null || !state.sessions[sessionId]) return;
+  if (state.selectedSession !== null || state.selectedRun !== null || !state.sessions[sessionId]) return;
   state.selectedSession = sessionId;
   state.scrollToEnd = true;
   if (conversationVisible()) markRead(sessionId);

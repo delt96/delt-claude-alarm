@@ -35,6 +35,14 @@ function fresh() {
     usageLimits: null,
     knownModels: null,  // the models each AI offers, for telling apart two with the same short name
     workflows: [],
+    runsOffered: false,
+    runs: {},  // run id -> its card, as the hub sends it
+    runsKnown: false,  // the hub has sent its list of runs
+    runProblems: [],
+    pauseAt: null,
+    selectedRun: null,  // never together with selectedSession
+    fullRuns: {},  // run id -> { run, error, reading }, only for a run that is looked at
+    runNotes: new Set(),  // the waits that a notification was made for
     canConfigure: false,
     routinesOffered: false,
     settingsPane: undefined,  // the tab: 'general' | 'routine' | 'webhook' | 'telegram'
@@ -62,12 +70,12 @@ function fresh() {
     language: 'en',
     languageSetting: 'auto',
     connected: false,
-    view: 'chat',  // 'chat' | 'new' | 'routines' | 'settings'
+    view: 'chat',  // 'chat' | 'run' | 'new' | 'routines' | 'settings'
     pane: 'list',  // 'list' | 'main'
     railOpen: false,
     railOpener: null,  // the button that opened the right column
     lastNotification: 0,  // the id of the newest one
-    flash: null,  // what flashes in the title: { text }
+    flash: null,  // what flashes in the title: { text, ofRun, stop }
     drafts: {},  // sessionId -> { text, image }
     boxSession: null,  // whose draft is in the message box
     boxImage: null,

@@ -1,0 +1,14 @@
+.row-line { grid-column: 1 / -1; overflow: hidden; color: var(--muted); font-size: var(--fs-s); text-overflow: ellipsis; white-space: nowrap; }
+.row.run.wait .row-state { grid-column: 1; }
+.row.done .row-name { color: var(--muted); font-weight: 450; }
+.row.done .row-line { grid-column: 1; }
+
+.mini { grid-column: 1 / -1; display: flex; gap: 3px; margin-top: 5px; }
+.mini i { flex: var(--n) 1 0; display: flex; gap: 1px; }
+.mini b { flex: 1; height: 5px; background: color-mix(in srgb, var(--text) 13%, transparent); }
+.mini b.done { background: color-mix(in srgb, var(--text) 42%, transparent); }
+.mini b.run { background: var(--run); }
+.mini b.wait { background: var(--wait); }
+.mini b.fail { background: var(--fail); }
+
+.note-run { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,3 +1,4 @@
+import { resetText } from './flow-limits.js';
 import { t } from './i18n.js';
 import { formatToolName, openPermissions } from './permissions.js';
 import { openQuestions } from './questions.js';
@@ -23,6 +24,26 @@ export function waitingOf(id) {
   }
   if (!unanswered.length) return null;
   return { ...unanswered[0], since: Math.min(...unanswered.map((w) => w.since)) };
+}
+
+export function reasonOf({ path }, { kind, nodeId, taskId, permission, autoOff }) {
+  const step = taskId ?? path.find(({ id }) => id === nodeId)?.label ?? nodeId;
+  return t(`wait.${autoOff ? 'auto_off' : permission ? 'permission' : kind}`, { step });
+}
+
+function resumeOf({ kind, auto, resetsAt }) {
+  if (kind !== 'limit_wait' || !auto) return '';
+  return typeof resetsAt === 'number' ? t('run.resumesAt', { time: resetText(resetsAt, Date.now()) }) : t('run.resetUnknown');
+}
+
+export function waitingOfRun(card) {
+  const { waits } = card;
+  if (!waits.length) return null;
+  const ofStep = waits.find(({ taskId }) => taskId === undefined);
+  const told = ofStep ?? waits[0];
+  const text = !ofStep && waits.length > 1 ? t('wait.tasks', { n: waits.length })
+    : [reasonOf(card, told), resumeOf(told)].filter(Boolean).join(' · ');
+  return { kind: told.kind, since: Math.min(...waits.map((w) => w.since)), text };
 }
 
 export function waitingTitle(id, { kind, text }) {

@@ -1,14 +1,15 @@
 import { composerIsEmpty } from './composer.js';
-import { $, keyed, setText } from './dom.js';
+import { $, setText } from './dom.js';
 import { formatTokens } from './format.js';
 import { t } from './i18n.js';
+import { isRunRow, rowOf } from './list.js';
 import { markRead } from './notifications.js';
-import { refresh, register } from './render.js';
+import { refresh } from './render.js';
+import { dropUnwantedRuns } from './runs.js';
 import { on } from './socket.js';
 import { saveMessages, saveSessionMeta, state } from './state.js';
 import { esc } from './text.js';
 import { isPhone, showConversation } from './views.js';
-import { waitingOf } from './waiting.js';
 
 const FORGET_MS = 60_000;
 const CLOSE_MS = 3000;
@@ -16,7 +17,6 @@ const DOUBLE_TAP_MS = 400;
 // claude-jev-advisor's default minTokens, for sessions whose channel server sends no advisor levels.
 const ADVISOR_MIN_TOKENS = 250_000;
 
-const GRIP = '<svg width="8" height="14" viewBox="0 0 8 14" fill="currentColor" aria-hidden="true"><path d="M1 2h2v2H1zM5 2h2v2H5zM1 6h2v2H1zM5 6h2v2H5zM1 10h2v2H1zM5 10h2v2H5z"/></svg>';
 export const CROSS = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>';
 
 export const folderName = (session) => session.displayName || session.name;
@@ -48,17 +48,18 @@ export function closeStep(armedAt, now) {
   return now - armedAt < DOUBLE_TAP_MS ? 'wait' : 'close';
 }
 
-const redraw = () => refresh('sessions', 'conversation', 'commands', 'composer', 'context', 'workflows', 'notifications');
+const redraw = () => refresh('sessions', 'conversation', 'commands', 'composer', 'context', 'workflows', 'notifications', 'run');
 
 // Returns false, and changes nothing, when the Routines page keeps an unsaved edit or is only going to ask about it.
 function openSession(id) {
-  const before = state.selectedSession;
+  const { selectedSession, selectedRun } = state;
   // Chosen before the conversation is shown: what runs when it comes into view looks at the chosen session.
-  state.selectedSession = id;
+  Object.assign(state, { selectedSession: id, selectedRun: null });
   if (!showConversation(() => { if (state.sessions[id]) selectSession(id); })) {
-    state.selectedSession = before;
+    Object.assign(state, { selectedSession, selectedRun });
     return false;
   }
+  dropUnwantedRuns();
   state.scrollToEnd = true;
   state.messages[id] ??= [];
   markRead(id);
@@ -86,13 +87,15 @@ function openPending() {
   const id = state.pendingSelect;
   if (!state.sessions[id]) return;
   state.pendingSelect = null;
+  if (state.view === 'run') return;
   // The rest of what is being written, and its Enter, would go to the new chat, which runs without asking for permission.
   if (state.view === 'chat' || state.view === 'new') {
     if (!isWriting()) openSession(id);
     return;
   }
   // Whoever has gone on to Routines or Settings meanwhile stays there and finds the new chat behind it.
-  state.selectedSession = id;
+  Object.assign(state, { selectedSession: id, selectedRun: null });
+  dropUnwantedRuns();
   state.scrollToEnd = true;
   redraw();
 }
@@ -103,9 +106,6 @@ export function openCreated(id) {
   state.pendingSelect = id;
   openPending();
 }
-
-// Includes sessions that are away for less than a minute, which keep their place.
-const savedOrder = () => [...new Set([...state.sessionMeta.order, ...Object.keys(state.sessions)])];
 
 export const percentLeft = (tokens, compactAt) => Math.max(0, Math.round(((compactAt - tokens) / compactAt) * 100));
 
@@ -138,16 +138,15 @@ function closeHtml(armed) {
     : `<button class="row-close" type="button" title="${title}" aria-label="${title}">${CROSS}</button>`;
 }
 
-function rowHtml(session) {
-  const { id, status, control, closable } = session;
+export function sessionRowHtml(session, { id, wait, grip }) {
+  const { status, control, closable } = session;
   const name = esc(displayName(session));
-  const wait = waitingOf(id);
   const head = state.renaming === id
     ? `<input class="row-rename" type="text" value="${name}" aria-label="${esc(t('row.renameField'))}" autocomplete="off" spellcheck="false">`
     : `<button class="row-name" type="button" title="${esc(t('row.rename'))}">${name}</button>`;
   const side = wait ? `<span class="num" data-wait="${wait.since}"></span>` : esc(t(status === 'idle' && !control?.busy ? 'row.idle' : 'row.working'));
   return `<div class="row${wait ? ' wait' : ''}" data-id="${esc(id)}">
-    <span class="row-grip" title="${esc(t('row.drag'))}">${GRIP}</span>
+    ${grip}
     ${head}
     <span class="row-side"><span class="row-unread num" role="img" hidden></span>${side}</span>
     ${state.renaming === id ? '<span class="row-error" role="alert"></span>' : ''}
@@ -155,47 +154,6 @@ function rowHtml(session) {
     <span class="row-sub">${detailsHtml(session)}</span>
     ${closable ? closeHtml(state.closeArmed?.id === id) : ''}
   </div>`;
-}
-
-const rowOf = (id) => [...$('#sessionsList').children].find((row) => row.dataset.id === id);
-
-// Written into the row that is there: a click changes both, and a new row would break off a double click.
-function markRow(row) {
-  const { id } = row.dataset;
-  const chosen = id === state.selectedSession;
-  row.classList.toggle('sel', chosen);
-  const name = row.querySelector('.row-name');
-  if (chosen) name?.setAttribute('aria-current', 'true');
-  else name?.removeAttribute('aria-current');
-  const unread = state.unread[id] || 0;
-  const count = row.querySelector('.row-unread');
-  count.hidden = !unread;
-  setText(count, unread ? String(unread) : '');
-  count.setAttribute('aria-label', t('row.unread', { n: unread }));
-}
-
-function drawSessions() {
-  if (!state.sessions[state.renaming]) state.renaming = null;
-  if (state.dragging !== null && !state.sessions[state.dragging]) {
-    // The row that is dragged leaves the page, and no dragend comes from it.
-    state.dragging = null;
-    showDrop(null);
-  }
-  const sessions = savedOrder().map((id) => state.sessions[id]).filter(Boolean);
-  $('#sessionsEmpty').hidden = !state.sessionsKnown || sessions.length > 0;
-
-  const list = $('#sessionsList');
-  const held = list.contains(document.activeElement) ? document.activeElement : null;
-  const heldId = held?.closest('.row').dataset.id;
-  keyed(list, sessions, {
-    key: (session) => session.id,
-    html: rowHtml,
-    busy: (row) => row.dataset.id === state.dragging || (row.dataset.id === state.renaming && row.querySelector('.row-rename') !== null),
-  });
-  [...list.children].forEach(markRow);
-  if (held && !held.isConnected) {
-    rowOf(heldId)?.querySelector(held.matches('.row-close') ? '.row-close' : '.row-name')?.focus({ preventScroll: true });
-  }
 }
 
 export const normName = (name) => String(name).normalize('NFC').trim().toLowerCase();
@@ -242,9 +200,10 @@ function endRename(input, { save, leaving = false }) {
   redraw();
 }
 
-function initRename(list) {
+export function initRename(list) {
   list.addEventListener('dblclick', ({ target }) => {
-    if (target.closest('.row-name')) startRename(target.closest('.row').dataset.id);
+    const { id } = target.closest('.row')?.dataset ?? {};
+    if (target.closest('.row-name') && !isRunRow(id)) startRename(id);
   });
   list.addEventListener('keydown', (event) => {
     if (!event.target.matches('.row-rename') || event.isComposing) return;
@@ -261,70 +220,7 @@ function initRename(list) {
   });
 }
 
-function moveSession(id, target, side) {
-  const order = savedOrder().filter((other) => other !== id);
-  order.splice(order.indexOf(target) + (side === 'after' ? 1 : 0), 0, id);
-  state.sessionMeta.order = order;
-  saveSessionMeta();
-}
-
-function showDrop(over, side) {
-  for (const row of $('#sessionsList').children) {
-    row.classList.toggle('drop-before', row === over && side === 'before');
-    row.classList.toggle('drop-after', row === over && side === 'after');
-  }
-}
-
-function initDrag(list) {
-  // Firefox tells of a drag over a text node.
-  const rowAt = ({ target }) => (target.closest ? target : target.parentElement)?.closest('.row');
-  const sideAt = (row, y) => {
-    const { top, height } = row.getBoundingClientRect();
-    return y - top > height / 2 ? 'after' : 'before';
-  };
-  const press = (event) => {
-    if (event.target.closest('.row-grip')) rowAt(event).setAttribute('draggable', 'true');
-  };
-  const end = () => {
-    showDrop(null);
-    for (const row of list.children) {
-      row.classList.remove('dragging');
-      row.removeAttribute('draggable');
-    }
-    state.dragging = null;
-    refresh('sessions');
-  };
-
-  list.addEventListener('mousedown', press);
-  list.addEventListener('touchstart', press, { passive: true });
-  list.addEventListener('mouseup', (event) => rowAt(event)?.removeAttribute('draggable'));
-  list.addEventListener('dragstart', (event) => {
-    const row = rowAt(event);
-    if (row?.getAttribute('draggable') !== 'true') return;
-    state.dragging = row.dataset.id;
-    row.classList.add('dragging');
-    event.dataTransfer.effectAllowed = 'move';
-    event.dataTransfer.setData('text/plain', row.dataset.id);
-  });
-  list.addEventListener('dragover', (event) => {
-    const row = rowAt(event);
-    if (!state.dragging || !row) return;
-    if (row.dataset.id === state.dragging) return showDrop(null);
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'move';
-    showDrop(row, sideAt(row, event.clientY));
-  });
-  list.addEventListener('drop', (event) => {
-    const row = rowAt(event);
-    if (!state.dragging || !row) return;
-    event.preventDefault();
-    if (row.dataset.id !== state.dragging) moveSession(state.dragging, row.dataset.id, sideAt(row, event.clientY));
-    end();
-  });
-  list.addEventListener('dragend', end);
-}
-
-function pressClose(id) {
+export function pressClose(id) {
   const now = Date.now();
   const step = closeStep(state.closeArmed?.id === id ? state.closeArmed.at : null, now);
   if (step === 'wait') return;
@@ -378,7 +274,7 @@ function takeList({ sessions }) {
   state.sessions = Object.fromEntries(sessions.map((session) => [session.id, session]));
   state.sessionsKnown = true;
   const { names, order } = state.sessionMeta;
-  for (const id of new Set([...Object.keys(names), ...order, ...Object.keys(state.messages), ...Object.keys(state.sessions)])) {
+  for (const id of new Set([...Object.keys(names), ...order.filter((other) => !isRunRow(other)), ...Object.keys(state.messages), ...Object.keys(state.sessions)])) {
     if (state.sessions[id]) stay(id);
     else forgetLater(id);
   }
@@ -403,17 +299,6 @@ function dropSession({ sessionId }) {
 }
 
 export function initSessions() {
-  const list = $('#sessionsList');
-  register('sessions', drawSessions);
-  list.addEventListener('click', ({ target }) => {
-    const row = target.closest('.row');
-    if (!row || target.closest('.row-grip, .row-rename')) return;
-    if (target.closest('.row-close')) pressClose(row.dataset.id);
-    else selectSession(row.dataset.id);
-  });
-  initRename(list);
-  initDrag(list);
-
   on('sessions_list', takeList);
   on('session_connected', takeSession);
   on('session_updated', takeSession);
