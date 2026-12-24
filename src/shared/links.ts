@@ -34,7 +34,7 @@ function splitTrailing(url: string): [string, string] {
   return [url.slice(0, end), url.slice(end)];
 }
 
-// The dashboard keeps a JS copy of these rules (src/dashboard/index.html, linkify); test/helpers/link-cases.ts runs both.
+// The dashboard has two JS copies of these rules (linkify in src/dashboard/js/text.js and flow.html); test/helpers/link-cases.ts runs all three.
 export function linkify(text: string, keep: (href: string, label: string) => string): string {
   return text.replace(LINK, (match: string, title: string | undefined, href: string | undefined, bare: string | undefined) => {
     if (bare === undefined) return WEB.test(href!) ? keep(href!, title!) : match;

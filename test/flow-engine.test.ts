@@ -471,12 +471,12 @@ test('a run stops with the reason when its AI was turned off meanwhile', async (
   const template = PRESETS.find((p) => p.id === 'design-then-implement')!;
   const reasons = fx.engine.preflight(template, 'implement');
   assert.deepEqual(reasons, ['Implement', 'Review'].map((name) =>
-    `단계 "${name}" roles(codex): Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)`));
+    `단계 "${name}" roles(codex): Codex(GPT)가 꺼져 있음(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬)`));
 });
 
 test('a permission turned off while the call is being prepared stops it', async (t) => {
   for (const [change, reason] of [
-    [{ allowFullAccessImplement: false }, /구현 단계 전체 권한이 꺼져 있음\(설정 화면의 Allow implementation에서 켬\)/],
+    [{ allowFullAccessImplement: false }, /구현 단계 전체 권한이 꺼져 있음\(설정 > 작업 루틴의 "구현 허용"에서 켬\)/],
     [{ disabledAis: ['codex'] }, /Codex\(GPT\)가 꺼져 있음/],
   ] as const) {
     const gate = deferred();

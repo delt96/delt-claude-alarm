@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { parsePlanTasks } from '../src/flow/tasks.js';
+import { assertOnlyAllowedMarkup, BLOCK_INPUTS, INLINE_EXTRA, INLINE_INPUTS } from './helpers/markdown-cases.js';
 
 const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
 
@@ -18,9 +19,8 @@ function loadHelpers(html: string) {
 
 const { inlineMarkdown, renderMarkdown, previewHtml, tasksHtml } = loadHelpers(FLOW_HTML);
 
-const INLINE_INPUTS: string[] = [];
 function inline(text: string): string {
-  INLINE_INPUTS.push(text);
+  assert.ok(INLINE_INPUTS.includes(text), `add to helpers/markdown-cases.ts: ${JSON.stringify(text)}`);
   return inlineMarkdown(text);
 }
 
@@ -136,21 +136,12 @@ test('inline: no italic conversion', () => {
   assert.equal(inline('*x*'), '*x*');
 });
 
-const INLINE_EXTRA = [
-  '<a href="javascript:alert(1)">x</a>',
-  '[<img src=x onerror=1>](http://h/)',
-  '`</code><script>x</script>`',
-  'https://h/<script>',
-  '**<script>**',
-];
-
 test('inline: no active HTML in any result', () => {
   for (const input of [...INLINE_INPUTS, ...INLINE_EXTRA]) assertNoActiveHtml(inlineMarkdown(input));
 });
 
-const BLOCK_INPUTS: string[] = [];
 function md(text: string): string {
-  BLOCK_INPUTS.push(text);
+  assert.ok(BLOCK_INPUTS.includes(text), `add to helpers/markdown-cases.ts: ${JSON.stringify(text)}`);
   return renderMarkdown(text);
 }
 
@@ -361,24 +352,6 @@ test('block: HTML mixed into every kind of block stays text', () => {
   assert.doesNotMatch(html, /<b>|<iframe/);
   assert.doesNotMatch(html, /[\uE000\uE001]/);
 });
-
-const ALLOWED_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'pre', 'code', 'a', 'strong', 'hr']);
-
-function assertOnlyAllowedMarkup(html: string, input: string) {
-  const tags = [...html.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9]*)([^>]*)>/g)];
-  assert.equal(tags.length, (html.match(/</g) || []).length, `stray "<" for ${JSON.stringify(input)}: ${html}`);
-  for (const [whole, closing, name, attrs] of tags) {
-    assert.ok(ALLOWED_TAGS.has(name), `tag ${whole} for ${JSON.stringify(input)}`);
-    if (closing || name !== 'a') {
-      assert.equal(attrs, '', `attributes on ${whole} for ${JSON.stringify(input)}`);
-      continue;
-    }
-    const pairs = [...attrs.matchAll(/ ([a-z]+)="([^"]*)"/g)];
-    assert.equal(pairs.map((p) => p[0]).join(''), attrs, `unparsed attributes in ${whole}`);
-    assert.deepEqual(pairs.map((p) => p[1]), ['href', 'target', 'rel'], whole);
-    assert.match(pairs[0][2], /^https?:\/\//i, whole);
-  }
-}
 
 test('invariant: rendered output only uses allowed tags and link attributes', () => {
   const inputs = [...BLOCK_INPUTS, ...INLINE_INPUTS, ...INLINE_EXTRA];

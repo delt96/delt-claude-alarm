@@ -244,7 +244,7 @@ test('every role list gets defaults and its own AI in the reason', () => {
 
 test('a flow that uses a disabled AI gives that one reason per role', () => {
   const codexOff = new FlowPolicy({ combos: [claude, codex], disabledAis: ['codex'] });
-  const off = 'Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
+  const off = 'Codex(GPT)가 꺼져 있음(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬)';
   const unread = '모델 목록을 아직 읽지 못해 off-list high를 확인할 수 없음';
   const preset = resolveDefinition(PRESETS.find(({ id }) => id === 'design-then-implement')!, codexOff);
   assert.deepEqual(preset.ok ? [] : preset.reasons, [

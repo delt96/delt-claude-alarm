@@ -239,7 +239,7 @@ export class FlowManager {
   }
 
   offProblem(): string | null {
-    if (this.recovering) return 'Flow is still recovering earlier runs. Try again in a moment.';
+    if (this.recovering) return 'Routine is still recovering earlier runs. Try again in a moment.';
     const running = this.store.list().find((run) => run.finishedAt === undefined && run.status === 'running');
     if (running) return `A run is in progress (${running.defName}). Cancel it or wait until it stops.`;
     return this.engine.hasLiveWork() ? 'An AI call is still ending. Try again in a moment.' : null;

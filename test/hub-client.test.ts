@@ -4,6 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { HubServer } from '../src/hub/server.js';
 import { HubClient } from '../src/channel/hub-client.js';
+import { TerminalAnswers } from '../src/channel/terminal-answers.js';
 import { until } from './helpers/fake-codex-daemon.js';
 
 const PORT = 7993;
@@ -38,6 +39,178 @@ test('registration extras are sent and can be refreshed', async () => {
     await until(async () => (await sessions()).find((s) => s.id === 'x1' && s.displayName === 'Second'));
   } finally {
     client.disconnect();
+  }
+});
+
+test('registering again keeps the last status until something answers the session', async () => {
+  const id = 'st1';
+  const client = new HubClient(id, id, '127.0.0.1', PORT, TOKEN);
+  const seen = () => (hub as any).sessions.get(id);
+  // Sent on the channel socket directly, so the hub itself does not end the wait.
+  const deliver = (msg: object) => (hub as any).channelSockets.get(id).send(JSON.stringify(msg));
+  const got: any[] = [];
+  client.onMessage((m) => { got.push(m); });
+  const infos = () => got.filter((m) => m.type === 'hub_info').length;
+  const again = async () => {
+    const before = infos();
+    client.reregister();
+    await until(() => infos() > before);
+    return seen();
+  };
+  client.connect();
+  try {
+    await until(() => infos() === 1);
+    assert.equal(seen().status, 'idle');
+    client.send({ type: 'status', sessionId: id, status: 'waiting_input' });
+    const { status, waitingSince } = await again();
+    assert.equal(status, 'waiting_input');
+    assert.equal(typeof waitingSince, 'number');
+    assert.equal((await again()).waitingSince, waitingSince);
+
+    client.send({ type: 'question_delivery', sessionId: id, requestId: 'q', ok: false });
+    deliver({ type: 'message_to_session', sessionId: 'someone-else', content: 'hi' });
+    await until(() => got.some((m) => m.type === 'message_to_session'));
+    assert.equal((await again()).status, 'waiting_input');
+
+    const ways: Array<[string, () => void]> = [
+      ['message', () => deliver({ type: 'message_to_session', sessionId: id, content: 'hi' })],
+      ['image', () => deliver({ type: 'image_to_session', sessionId: id, imagePath: 'x.png', mimeType: 'image/png' })],
+      ['answer', () => client.send({ type: 'question_delivery', sessionId: id, requestId: 'q', ok: true })],
+      ['terminal', () => client.send({ type: 'terminal_prompt', sessionId: id })],
+      ['away', () => client.endWaiting()],
+    ];
+    for (const [name, act] of ways) {
+      client.send({ type: 'status', sessionId: id, status: 'waiting_input' });
+      const count = got.length;
+      act();
+      if (name === 'message' || name === 'image') await until(() => got.length > count);
+      assert.equal((await again()).status, 'working', name);
+    }
+
+    client.send({ type: 'status', sessionId: id, status: 'idle' });
+    client.endWaiting();
+    client.disconnect();
+    client.connect();
+    const before = infos();
+    await until(() => infos() > before);
+    assert.equal(seen().status, 'idle');
+  } finally {
+    client.disconnect();
+  }
+});
+
+test('a registration with its own status is not changed by the statuses that were sent', async () => {
+  const id = 'codex:st2';
+  const client = new HubClient(id, id, '127.0.0.1', PORT, TOKEN, () => undefined, () => ({ agentKind: 'codex', status: 'idle' }));
+  let infos = 0;
+  client.onMessage((m) => { if (m.type === 'hub_info') infos++; });
+  client.connect();
+  try {
+    await until(() => infos === 1);
+    client.send({ type: 'status', sessionId: id, status: 'waiting_input' });
+    client.reregister();
+    await until(() => infos === 2);
+    assert.equal((hub as any).sessions.get(id).status, 'idle');
+  } finally {
+    client.disconnect();
+  }
+});
+
+function terminal(id: string) {
+  const client = new HubClient(id, id, '127.0.0.1', PORT, TOKEN);
+  const answers = new TerminalAnswers(client, id);
+  let infos = 0;
+  client.onMessage((m) => { if (m.type === 'hub_info') { infos++; answers.resend(); } });
+  return {
+    client,
+    answers,
+    // The hub answers a registration only after it handled everything sent before it.
+    async flush() {
+      const before = infos;
+      if (client.isConnected()) client.reregister();
+      else client.connect();
+      await until(() => infos > before);
+    },
+    ask(requestId: string) {
+      client.send({ type: 'question', sessionId: id, requestId, timestamp: Date.now(), questions: [{ id: 'q1', question: 'Which?', options: null, allowOther: true }] });
+      client.send({ type: 'status', sessionId: id, status: 'waiting_input' });
+    },
+    atHub: () => ({
+      status: (hub as any).sessions.get(id).status,
+      questions: (hub as any).questions.forSession(id).map((q: any) => q.request.requestId),
+    }),
+  };
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+test('a wait that starts right after the user typed is not taken for answered', async () => {
+  for (const [name, first] of [['typed before', { promptedAt: 1000 }], ['never typed', {}]] as const) {
+    const id = `late-${name}`;
+    const s = terminal(id);
+    try {
+      await s.flush();
+      s.answers.observe(first);
+      const typedAt = Date.now();
+      await tick();
+      s.ask('q');
+      s.answers.observe({ promptedAt: typedAt });
+      await s.flush();
+      assert.deepEqual(s.atHub(), { status: 'waiting_input', questions: ['q'] }, name);
+
+      await tick();
+      s.answers.observe({ promptedAt: Date.now() });
+      await s.flush();
+      assert.deepEqual(s.atHub(), { status: 'working', questions: [] }, name);
+
+      const typedAgainAt = Date.now();
+      await tick();
+      s.client.send({ type: 'status', sessionId: id, status: 'waiting_input' });
+      s.answers.observe({ promptedAt: typedAgainAt });
+      await s.flush();
+      assert.equal(s.atHub().status, 'waiting_input', name);
+    } finally {
+      s.client.disconnect();
+    }
+  }
+});
+
+test('a wait answered in the terminal while the hub was away does not come back with the queue', async (t) => {
+  const id = 'away-answered';
+  const s = terminal(id);
+  const received = t.mock.method(hub as any, 'handleChannelMessage');
+  s.answers.observe({ promptedAt: 1000 });
+  s.client.send({ type: 'status', sessionId: id, status: 'working' });
+  s.client.send({ type: 'reply', sessionId: id, content: 'one' });
+  s.ask('q');
+  s.client.send({ type: 'notify', sessionId: id, title: 'two', message: 'x' });
+  await tick();
+  s.answers.observe({ promptedAt: Date.now() });
+  try {
+    await s.flush();
+    assert.deepEqual(s.atHub(), { status: 'working', questions: [] });
+    await s.flush();
+    const types = received.mock.calls.map((c) => (c.arguments as any[])[2].type);
+    assert.deepEqual(types, ['register', 'status', 'reply', 'notify', 'register']);
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('a wait that is still open while the hub is away reaches it with the queue', async () => {
+  const id = 'away-open';
+  const s = terminal(id);
+  s.answers.observe({ promptedAt: 1000 });
+  const typedAt = Date.now();
+  await tick();
+  s.ask('q2');
+  s.answers.observe({ promptedAt: typedAt });
+  s.client.send({ type: 'question_delivery', sessionId: id, requestId: 'q1', ok: true });
+  try {
+    await s.flush();
+    assert.deepEqual(s.atHub(), { status: 'waiting_input', questions: ['q2'] });
+  } finally {
+    s.client.disconnect();
   }
 });
 

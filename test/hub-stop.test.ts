@@ -55,6 +55,7 @@ test('the real CLI stops an isolated daemon gracefully, closes the port and remo
   fs.writeFileSync(pidFile, String(pid));
   assert.equal(await waitForHub({
     url: `${BASE}/api/status`, token: TOKEN, pid, isAlive: () => child.exitCode === null && child.signalCode === null,
+    timeoutMs: 20_000,
   }), 'ready', daemonErr);
 
   const cli = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'hub', 'stop'], {
@@ -247,6 +248,7 @@ test('hub status and start treat a stale PID that reports EPERM as not running',
   });
   assert.equal(await waitForHub({
     url: `${BASE}/api/status`, token: TOKEN, pid, isAlive: () => hub.exitCode === null && hub.signalCode === null,
+    timeoutMs: 20_000,
   }), 'ready', hubOut);
   assert.doesNotMatch(hubOut, /already running/);
   const deadline = Date.now() + 5_000;

@@ -16,7 +16,7 @@ const SWITCHABLE_NAMES: Record<SwitchableAi, string> = { codex: 'Codex(GPT)', ge
 
 export function aiOffReason(ai: Ai): string {
   if (ai === 'claude') return 'Claude 조합이 없음(config.json의 flow.combos)';
-  return `${SWITCHABLE_NAMES[ai]}가 꺼져 있음(설정 화면의 Models in Flow에서 켬)`;
+  return `${SWITCHABLE_NAMES[ai]}가 꺼져 있음(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬)`;
 }
 
 export function aiMissingReason(ai: SwitchableAi): string {

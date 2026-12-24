@@ -1,3 +1,5 @@
+import { hubText } from './hub-text.js';
+import type { Language } from './language.js';
 import type { Question, QuestionAnswers, QuestionOption, QuestionRequest } from './types.js';
 
 export const QUESTION_LIMITS = {
@@ -126,8 +128,8 @@ export function answerText(questions: Question[], answers: QuestionAnswers): str
   return [head, ...questions.map((q) => `- ${firstLine(q.question)} → ${answers[q.id] ?? ''}`)].join('\n');
 }
 
-export function questionSummary(request: QuestionRequest): string {
+export function questionSummary(request: QuestionRequest, language: Language = 'en'): string {
   const first = firstLine(request.questions[0]?.question ?? '');
   const more = request.questions.length - 1;
-  return more > 0 ? `${first} (+${more} more)` : first;
+  return more > 0 ? `${first} ${hubText(language, 'more', { n: more })}` : first;
 }

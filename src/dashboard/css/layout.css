@@ -1,0 +1,82 @@
+.app { position: relative; height: 100%; display: grid; grid-template-columns: 272px minmax(0, 1fr) 304px; grid-template-rows: minmax(0, 1fr); }
+:is(.side-list, .stream, .rail-scroll, .page) { scrollbar-width: thin; scrollbar-color: var(--control) transparent; }
+
+.side { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 10px 0 12px; border-right: 1px solid var(--border); }
+.brand { display: flex; align-items: center; gap: 7px; }
+.brand svg { flex: none; }
+.brand b { font-size: 15px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
+.side .brand { padding: 0 14px 12px 16px; }
+.side .brand .btn { gap: 4px; margin-left: auto; padding: 0 9px; }
+.logo { position: relative; display: inline-grid; }
+#logo[data-on="true"] .lamp { fill: var(--wait); }
+#logo[data-on="true"] .rays { stroke: var(--wait); }
+/* The name and the line under it are as high as the button beside them, so losing the connection moves nothing. */
+.brand-name b, .lost { display: block; line-height: 16px; }
+.lost { color: var(--bad-text); font-size: 12px; line-height: 14px; font-weight: 500; }
+
+.side-list { flex: 1; min-height: 0; overflow: hidden auto; }
+.group { margin: 14px 16px 6px; color: var(--muted); font-size: var(--fs-s); font-weight: 400; }
+.group:first-child { margin-top: 4px; }
+.app .usage:empty { display: none; }
+.side .usage { display: none; padding: 10px 16px; border-top: 1px solid var(--rule); }
+/* Where the names do not fit into one line, the notifications and the theme go to the next one together. */
+.foot { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 6px 8px 0; border-top: 1px solid var(--rule); }
+.foot-end { flex: 1 0 auto; display: flex; align-items: center; }
+.foot button { padding: 6px 8px; border: 0; border-radius: var(--r-ctl); background: none; color: var(--muted); white-space: nowrap; }
+.foot button:hover { background: var(--raised); color: var(--text); }
+.foot .icon { margin-left: auto; }
+.brand .btn[aria-current="page"], .foot button[aria-current="page"] { background: var(--active); color: var(--text); }
+.foot button[aria-current="page"] { padding-bottom: 4px; border-bottom: 2px solid var(--focus); border-radius: var(--r-ctl) var(--r-ctl) 0 0; }
+[data-theme="light"] .sun, [data-theme="dark"] .moon { display: none; }
+
+.main { min-width: 0; min-height: 0; background: var(--surface); }
+.main > section { height: 100%; display: flex; flex-direction: column; }
+.col { width: 100%; padding-inline: var(--gut); }
+
+.head { padding-top: 12px; }
+.ttl-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 16px; align-items: start; }
+.head h1 { font-size: var(--fs-title); line-height: 1.35; font-weight: 650; letter-spacing: -.012em; text-wrap: balance; }
+.head .sub { color: var(--muted); }
+.head .tools { grid-row: 1 / span 2; grid-column: 2; display: flex; gap: 4px; }
+.back, #railOpen { display: none; }
+
+.stream { flex: 1; min-height: 0; overflow-y: auto; }
+/* 100cqw is the width of .talk, so the difference is the scrollbar: the messages end where the head and the message box end. */
+.stream .col { padding-block: 20px 28px; padding-right: calc(var(--gut) - 100cqw + 100%); }
+.lostline { padding: 7px var(--gut); border-top: 1px solid var(--border); color: var(--bad-text); }
+.dock { flex: none; border-top: 1px solid var(--border); }
+.dock-body { padding: 14px var(--gut) 16px; }
+.chatbox { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: end; }
+.chatbox :is(.field, .btn, .icon) { min-height: 42px; }
+
+.rail { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--rule); background: var(--surface); }
+.railclose { display: none; }
+.rail-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 20px; }
+.rail .usage { flex: none; margin: 0 20px; padding: 12px 0 18px; border-top: 1px solid var(--border); }
+
+/* js/views.js uses the same two widths. */
+@media (max-width: 1180px) {
+  .app { grid-template-columns: 264px minmax(0, 1fr); }
+  .side .usage { display: block; }
+  #railOpen { display: inline-grid; }
+  .rail { display: none; }
+  [data-rail="open"] .rail { position: absolute; inset: 0 0 0 auto; z-index: 3; width: min(320px, 100%); display: flex; border-left-color: var(--border); }
+  .railclose { display: flex; justify-content: flex-end; padding: 8px 8px 0; }
+  .rail-scroll { padding-top: 0; }
+  .rail .usage { display: none; }
+}
+@media (max-width: 720px) {
+  :root { --gut: 16px; }
+  .app { grid-template-columns: minmax(0, 1fr); }
+  [data-pane="main"] .side, [data-pane="list"] .main { display: none; }
+  .side { border-right: 0; }
+  .foot button { min-height: 44px; }
+  .ttl-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 4px; }
+  .back { display: inline-grid; margin: -2px 0 0 -8px; }
+  .head h1 { grid-column: 2; }
+  .head .sub { grid-column: 2 / -1; font-size: 12px; }
+  .head .tools { grid-column: 3; grid-row: 1; }
+  .dock-body { padding-block: 12px; }
+  .chatbox :is(.field, .btn, .icon) { min-height: 44px; }
+  [data-rail="open"] .rail { width: 100%; border-left: 0; }
+}

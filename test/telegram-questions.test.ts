@@ -143,7 +143,7 @@ test('closed and expired results say so, and an answer from Telegram carries no 
   await bot.resolveQuestion('s1', 'b', 'expired');
   await bot.resolveQuestion('s1', 'c', 'answered', { q2: 'Probe' }, 'telegram');
   const [a, b, c] = edits(calls);
-  assert.match(a.text, /\n\n<i>Closed — a message was sent instead<\/i>$/);
+  assert.match(a.text, /\n\n<i>Closed: a message was sent instead<\/i>$/);
   assert.match(b.text, /\n\n⌛ <b>Expired<\/b>$/);
   assert.match(c.text, /\n\n✅ <b>Probe<\/b>$/);
 });

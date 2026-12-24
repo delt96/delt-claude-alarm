@@ -1,0 +1,146 @@
+const MSG_STORAGE_KEY = 'claude-alarm-messages';
+const MSG_LIMIT = 5;
+const META_STORAGE_KEY = 'claude-alarm-session-meta';
+
+function fresh() {
+  return {
+    ws: null,
+    sessions: {},
+    selectedSession: null,
+    messages: {},
+    notifications: [],
+    unread: {},
+    waitingReply: {},
+    permissionRequests: {},  // sessionId -> [{ requestId, toolName, description, inputPreview, timestamp, resolved, outcome }]
+    sessionMeta: { names: {}, order: [] },  // custom names + order, keyed by volatile sessionId
+    codexAdapters: [],
+    creating: null,  // the folder of the Codex chat that is being created
+    createError: null,  // why it could not be: { text } from the hub, or { key, params }
+    opensCreated: false,  // nobody has chosen a session since Create was pressed
+    pendingSelect: null,  // the created chat whose session has not arrived yet
+    copied: null,  // the command that was just copied: { id }
+    scrollToEnd: false,
+    scrollPinned: true,
+    closeArmed: null,
+    controlPending: {},
+    clearArmed: null,
+    questionDrafts: {},  // requestId -> { questionId: { choice, other } }
+    composing: null,  // the message box, answer field or folder box with text that is still being composed
+    mousePress: false,  // a button in the dock or a notification is being pressed with the mouse
+    rests: {},  // the timers that run while the clicks of a place ('dock', 'notes') or the 'keys' are not taken
+    outdatedPresses: {},  // place -> it rested when the mouse or finger went down, or has changed since
+    keyRequest: null,  // the request that Enter and Esc answer once they are taken
+    lostField: null,  // the answer field that had the focus when it went: { key, act, caret }
+    readingImages: {},  // sessionId -> FileReader
+    usageLimits: null,
+    workflows: [],
+    canConfigure: false,
+    routinesOffered: false,
+    settingsPane: undefined,  // the tab: 'general' | 'routine' | 'webhook' | 'telegram'
+    // What goes wrong there is kept as { text } from the hub, or { key, params }: see request.js.
+    settings: {
+      language: null,  // the one that was chosen, until the hub tells it
+      savingLanguage: false,
+      languageError: null,
+      features: null,  // null until they are read
+      logins: null,
+      featuresRead: 0,  // the newest read: the answer to an older one is dropped
+      loginsRead: 0,
+      loadError: null,
+      busy: new Map(),  // row -> the value that was pressed, while its request is out
+      ended: new Set(),  // rows whose request has ended, but whose result has not been read yet
+      errors: new Map(),
+      pauseEdits: {},  // only the percentages typed over the saved ones, so that a push does not undo them
+      picker: null,  // the repositories found inside a typed folder: { rows, picked, note }
+    },
+    webhook: { rows: null, lastRow: 0, read: 0, ready: false, failed: false, saving: false, edits: 0, status: null },
+    telegram: { step: 1, read: 0, ready: false, failed: null, loadError: null, saving: false, status: null, detect: null, chats: [] },
+    lockedFocus: null,  // the control that had the focus when it was locked
+    enterDown: false,
+    afterEnter: null,  // what is done once Enter is let go
+    language: 'en',
+    languageSetting: 'auto',
+    connected: false,
+    view: 'chat',  // 'chat' | 'new' | 'routines' | 'settings'
+    pane: 'list',  // 'list' | 'main'
+    railOpen: false,
+    railOpener: null,  // the button that opened the right column
+    lastNotification: 0,  // the id of the newest one
+    flash: null,  // what flashes in the title: { text }
+    drafts: {},  // sessionId -> { text, image }
+    boxSession: null,  // whose draft is in the message box
+    boxImage: null,
+    mention: null,  // the open @ list: { ids, index, start }
+    mentionLost: false,  // the list closed by itself, because the chosen session is gone
+    shownSession: null,
+    sessionsKnown: false,  // the hub has sent its list
+    forgetTimers: {},  // sessionId -> timer that clears what is kept of a session that is gone
+    renaming: null,
+    renamingTitle: null,
+    dragging: null,
+    drawings: new Map(),
+    handlers: new Map(),
+    viewOpeners: new Map(),
+    visibleView: null,
+  };
+}
+
+export const state = fresh();
+
+export function resetState() {
+  for (const key of Object.keys(state)) delete state[key];
+  Object.assign(state, fresh());
+}
+
+export function saveMessages() {
+  try {
+    const data = {};
+    for (const [sid, msgs] of Object.entries(state.messages)) {
+      if (msgs.length) {
+        // Exclude imageData to save localStorage space
+        data[sid] = msgs.slice(-MSG_LIMIT).map(m => {
+          if (m.imageData) return { ...m, imageData: null, imageName: m.imageName ? '[image] ' + m.imageName : null };
+          return m;
+        });
+      }
+    }
+    localStorage.setItem(MSG_STORAGE_KEY, JSON.stringify(data));
+  } catch {}
+}
+
+export function saveSessionMeta() {
+  try { localStorage.setItem(META_STORAGE_KEY, JSON.stringify(state.sessionMeta)); } catch {}
+}
+
+function loadMessages() {
+  try {
+    const raw = localStorage.getItem(MSG_STORAGE_KEY);
+    if (raw) {
+      const data = JSON.parse(raw);
+      for (const [sid, msgs] of Object.entries(data)) {
+        if (Array.isArray(msgs) && msgs.length) state.messages[sid] = msgs;
+      }
+    }
+  } catch {}
+}
+
+// Keyed by sessionId, which is volatile: same id survives a browser refresh
+// (terminal stays alive) but changes on reconnect/server restart, so renamed
+// names and custom order naturally reset when a session truly ends.
+function loadSessionMeta() {
+  try {
+    const raw = localStorage.getItem(META_STORAGE_KEY);
+    if (raw) {
+      const data = JSON.parse(raw);
+      state.sessionMeta = {
+        names: (data && typeof data.names === 'object' && data.names) || {},
+        order: Array.isArray(data && data.order) ? data.order : [],
+      };
+    }
+  } catch {}
+}
+
+export function loadStored() {
+  loadMessages();
+  loadSessionMeta();
+}

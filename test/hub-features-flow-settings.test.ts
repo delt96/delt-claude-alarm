@@ -378,7 +378,7 @@ test('sub-settings need Flow on', async (t) => {
     [FULL_ACCESS, { enabled: true, confirmed: true }],
     [REPOS, { path: fx.repo }],
     [REMOVE, { id: 'repo' }],
-  ] as const) await refused(fx, url, body, 409, 'Turn Flow on first');
+  ] as const) await refused(fx, url, body, 409, 'Turn Routine on first');
   assert.deepEqual(await flowState(fx), { enabled: false });
 });
 
@@ -417,7 +417,7 @@ test('a config.json the settings cannot change is left as it is', async (t) => {
   const { fx } = await startHub(t);
   gitRepo(fx.repo);
   const hub = { token: TOKEN };
-  const missing = 'flow is missing from config.json. Turn Flow off and on again to write it';
+  const missing = 'flow is missing from config.json. Turn Routine off and on again to write it';
 
   fx.write({ hub, flow: { ...fx.flowConfig, repos: {} } });
   await refused(fx, REPOS, { path: fx.repo }, 409, 'flow.repos in config.json must be an array');
@@ -452,7 +452,7 @@ test('a repository looked up while Flow is turned off is not saved', async (t) =
   const bytes = fx.bytes();
   gate.resolve();
   const res = await adding;
-  assert.deepEqual([res.status, res.json], [409, { error: 'Turn Flow on first' }]);
+  assert.deepEqual([res.status, res.json], [409, { error: 'Turn Routine on first' }]);
   assert.deepEqual(fx.bytes(), bytes);
 });
 
@@ -645,7 +645,7 @@ test('a list looked up while Flow is turned off is not saved', async (t) => {
   const bytes = fx.bytes();
   gate.resolve();
   const res = await adding;
-  assert.deepEqual([res.status, res.json], [409, { error: 'Turn Flow on first' }]);
+  assert.deepEqual([res.status, res.json], [409, { error: 'Turn Routine on first' }]);
   assert.deepEqual(fx.bytes(), bytes);
 });
 

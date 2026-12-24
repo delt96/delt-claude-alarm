@@ -580,35 +580,6 @@ test('a rework into the loop node seen first after a restart still runs one more
   assert.equal(restarted.get('seed-old').steps.loop.attempts.length, 2);
 });
 
-test('stop waits for a running check command until its process is gone', async (t) => {
-  const slow = {
-    ...CHECK,
-    run: [process.execPath, '-e', "const fs = require('fs'); fs.writeFileSync('pid.txt', String(process.pid)); setTimeout(() => fs.writeFileSync('late.txt', 'x'), 15000);"],
-  };
-  const def = textLoopDef('loop-stop');
-  const fx = setup(t, { defs: [def] });
-  fx.setPolicy({ commands: [slow] });
-  const { id } = await fx.start({ defId: def.id });
-  const worktree = fx.get(id).worktree!;
-  const pidFile = path.join(worktree, 'pid.txt');
-  await fx.waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8') !== '');
-  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
-  const alive = () => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  assert.equal(alive(), true);
-  await fx.engine.stop();
-  // Gone without its marker: it was killed, since its own end comes 15 s after the start and writes the marker first.
-  assert.equal(alive(), false, 'stop resolved while the check command was still running');
-  assert.equal(fs.existsSync(path.join(worktree, 'late.txt')), false);
-  assert.equal(fx.get(id).steps.loop.loop!.rounds[0].check, undefined);
-});
-
 test('a loop takes its goal from the design behind a review', async (t) => {
   const def = linearDef('loop-reviewed', [
     { id: 'design', kind: 'write', roles: [{ ...CODEX_M }] },

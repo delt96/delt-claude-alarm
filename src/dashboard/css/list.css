@@ -1,0 +1,47 @@
+.row { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 10px; padding: var(--row-pad); border-top: 1px solid var(--rule); cursor: pointer; }
+.row:hover { background: var(--raised); }
+.row.sel { background: var(--active); }
+.row.sel::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 2px; background: var(--focus); }
+#sessionsEmpty { padding: 7px 16px; }
+
+.row-name { overflow: hidden; padding: 0; border: 0; background: none; text-align: left; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.row-side { color: var(--muted); font-size: var(--fs-s); line-height: 21px; text-align: right; white-space: nowrap; }
+.row-unread { margin-right: 8px; padding: 0 4px; border: 1px solid var(--control); border-radius: var(--r-ctl); color: var(--text); font-weight: 600; }
+.row.wait .row-state { grid-column: 1 / -1; justify-self: start; max-width: 100%; overflow: hidden; padding: 0 6px; background: var(--wait); color: var(--wait-ink); text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
+/* The folder gives way first, so that the note at the end stays readable. */
+.row-sub { display: flex; min-width: 0; overflow: hidden; color: var(--muted); font-size: var(--fs-s); white-space: pre; }
+.row-sub:last-child { grid-column: 1 / -1; }
+.row-sub > * { flex: none; }
+.row-sub > :is(.row-folder, .row-flows) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row-sub > .row-folder { flex-shrink: 1000; min-width: 1em; }
+.row-note { color: var(--note); font-weight: 600; }
+
+.row-rename { width: calc(100% + 6px); height: 22px; margin: -1px 0 -1px -6px; padding: 0 5px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); font-weight: 550; }
+.row-rename:focus-visible { outline-offset: -1px; }
+.row-rename[aria-invalid="true"] { border-color: var(--bad-text); }
+.row-error { grid-column: 1 / -1; color: var(--bad-text); font-size: var(--fs-s); }
+.row-error:empty { display: none; }
+
+/* The handle lies in the space left of the text. */
+.row-grip { position: absolute; inset: 0 auto 0 0; display: grid; place-items: center; width: 16px; color: var(--muted); cursor: grab; }
+.row-grip:hover { color: var(--text); }
+.row-grip:active { cursor: grabbing; }
+.row.dragging { opacity: .4; }
+.row:is(.drop-before, .drop-after)::before { content: ""; position: absolute; inset: -2px 0 auto; z-index: 1; height: 2px; background: var(--focus); pointer-events: none; }
+.row.drop-after::before { inset: auto 0 -2px; }
+
+.row-close { position: relative; justify-self: end; display: grid; place-items: center; min-width: 22px; height: 18px; margin-right: -4px; border: 0; border-radius: var(--r-ctl); background: none; color: var(--muted); font-size: var(--fs-s); }
+.row-close::before { content: ""; position: absolute; inset: -3px 0 -6px; }
+.row-close:hover { color: var(--text); }
+.row-close.armed { margin-right: 0; color: var(--bad-text); font-weight: 600; }
+
+@media (hover: hover) and (min-width: 721px) {
+  .row:not(:hover) .row-grip, .row:not(:hover, :focus-within) .row-close:not(.armed) { opacity: 0; }
+}
+@media (hover: none), (max-width: 720px) {
+  .row-close { min-width: 44px; margin-right: -16px; }
+  .row-close::before { inset: -14px 0 -12px; }
+}
+@media (max-width: 720px) {
+  .row { padding-block: 12px; }
+}

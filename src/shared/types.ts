@@ -1,4 +1,5 @@
 import type { ControlKind } from './control-protocol.js';
+import type { Language, LanguageSetting } from './language.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
 import type { DecisionInput } from '../flow/engine.js';
 import type { SwitchableAi } from '../flow/policy.js';
@@ -24,14 +25,15 @@ export interface PermissionChoice {
   label: string;
 }
 
-export interface PendingChoiceRequest {
+export interface PendingPermission {
   sessionId: string;
   requestId: string;
   toolName: string;
   description: string;
   inputPreview: string;
   timestamp: number;
-  choices: PermissionChoice[];
+  /** Codex only */
+  choices?: PermissionChoice[];
 }
 
 export interface SessionControlState {
@@ -48,6 +50,8 @@ export interface SessionInfo {
   name: string;
   displayName?: string;
   status: SessionStatus;
+  /** Set by the hub while status is waiting_input */
+  waitingSince?: number;
   connectedAt: number;
   lastActivity: number;
   cwd?: string;
@@ -87,7 +91,7 @@ export interface QuestionRequest {
 
 export type QuestionAnswers = Record<string, string>;
 
-export type QuestionState = 'answered' | 'closed' | 'expired';
+export type QuestionState = 'answered' | 'closed' | 'expired' | 'dismissed';
 
 /** Messages sent between channel server and hub */
 export type ChannelMessage =
@@ -96,6 +100,8 @@ export type ChannelMessage =
   | ({ type: 'flow_decision'; runId: string } & DecisionInput)
   | { type: 'flow_decision_result'; runId: string; nodeId: string; ok: boolean; error?: string }
   | { type: 'flow_config' }
+  | { type: 'language'; setting: LanguageSetting }
+  | { type: 'dashboard_language'; language: Language }
   | { type: 'features_changed' }
   | { type: 'register'; session: SessionInfo }
   | { type: 'hub_info'; features: string[] }
@@ -120,10 +126,12 @@ export type ChannelMessage =
   | { type: 'session_updated'; session: SessionInfo }
   | { type: 'notification'; sessionId: string; title: string; message: string; level?: NotifyLevel; timestamp: number }
   | { type: 'reply_from_session'; sessionId: string; content: string; timestamp: number }
-  | { type: 'permission_request'; sessionId: string; requestId: string; toolName: string; description: string; inputPreview: string; timestamp: number; choices?: PermissionChoice[] }
+  /** `restored`: the channel server sent it again after a reconnect. */
+  | ({ type: 'permission_request'; restored?: true } & PendingPermission)
   | { type: 'permission_response'; sessionId: string; requestId: string; behavior?: 'allow' | 'deny'; choiceId?: string }
-  | { type: 'permission_resolved'; sessionId: string; requestId: string; state: 'resolved' | 'expired' }
-  | { type: 'permission_pending'; requests: PendingChoiceRequest[] }
+  | { type: 'permission_resolved'; sessionId: string; requestId: string; state: 'resolved' | 'expired' | 'dismissed' }
+  | { type: 'permission_dismiss'; sessionId: string; requestId: string }
+  | { type: 'permission_pending'; requests: PendingPermission[] }
   | { type: 'codex_adapters'; adapters: CodexAdapterInfo[] }
   | { type: 'codex_close'; sessionId: string }
   | { type: 'usage_limits'; limits: UsageLimits }
@@ -134,6 +142,9 @@ export type ChannelMessage =
   | { type: 'question_sending'; sessionId: string; requestId: string; answers: QuestionAnswers; source: MessageSource }
   | { type: 'question_resolved'; sessionId: string; requestId: string; state: QuestionState; answers?: QuestionAnswers; source?: MessageSource }
   | { type: 'question_rejected'; sessionId: string; requestId: string; reason: string }
+  | { type: 'question_dismiss'; sessionId: string; requestId: string }
+  /** The person typed in the session's own terminal. */
+  | { type: 'terminal_prompt'; sessionId: string }
   | { type: 'error'; message: string };
 
 export interface CodexAdapterInfo {
@@ -208,6 +219,8 @@ export interface AppConfig {
   telegram?: TelegramConfig;
   codex?: CodexConfig;
   flow?: FlowConfigInput;
+  /** As written by hand: read it through readLanguageSetting. */
+  language?: unknown;
 }
 
 /** The `flow` block exactly as written in config.json; FlowPolicy validates and normalizes it. */

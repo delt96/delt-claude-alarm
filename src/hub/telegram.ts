@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { logger } from '../shared/logger.js';
-import { UPLOADS_DIR, AGY_NO_MESSAGES } from '../shared/constants.js';
+import { UPLOADS_DIR } from '../shared/constants.js';
+import { hubText, type HubTextKey } from '../shared/hub-text.js';
+import type { Language } from '../shared/language.js';
 import type { TelegramConfig, SessionInfo, PermissionChoice, MessageSource, Question, QuestionAnswers, QuestionRequest, QuestionState } from '../shared/types.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { permissionKey } from '../shared/permission-key.js';
@@ -13,14 +15,11 @@ const TELEGRAM_API = 'https://api.telegram.org/bot';
 const MAX_CHOICE_MESSAGES = 200;
 const MAX_SELECTIONS = 20;
 const MAX_VISIBLE_CHARS = 4000;
-const TRUNCATED = '…(truncated)';
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
-const NO_LONGER_CONNECTED = 'the session is no longer connected';
 const MAX_QUESTION_REQUESTS = 100;
 const SHOWN_ANSWER = 300;
 // Room kept free in a question message for the "Selected" or result line added when it is edited.
 const QUESTION_EDIT_ROOM = 400;
-const SOURCE_NAMES: Record<MessageSource, string> = { dashboard: 'Dashboard', telegram: 'Telegram', api: 'API' };
 
 // Telegram's 4096 limit counts the text left after parsing entities: tags are free and each escape is one character.
 export function visibleLength(html: string): number {
@@ -89,6 +88,8 @@ interface TelegramUpdate {
   callback_query?: TelegramCallbackQuery;
 }
 
+type ReasonKey = 'gone' | 'agyNoMessages' | 'tooLarge' | 'noFile' | 'downloadFailed';
+
 export class TelegramBot {
   private config: TelegramConfig;
   private offset = 0;
@@ -120,8 +121,12 @@ export class TelegramBot {
   // Keyed by prompt, not by chat: buttons from an older prompt must still send that prompt's message.
   private selections = new Map<string, PendingSelection>();
 
-  constructor(config: TelegramConfig) {
+  constructor(config: TelegramConfig, private language: () => Language = () => 'en') {
     this.config = config;
+  }
+
+  private t(key: HubTextKey, params?: Record<string, string | number>): string {
+    return hubText(this.language(), key, params);
   }
 
   private get apiUrl(): string {
@@ -156,7 +161,7 @@ export class TelegramBot {
     const cut = (n: number) => {
       // Cutting between the halves of a surrogate pair would send invalid UTF-16.
       const end = n > 0 && /[\uD800-\uDBFF]/.test(body[n - 1]) ? n - 1 : n;
-      return render(`${body.slice(0, end)}\n${TRUNCATED}`);
+      return render(`${body.slice(0, end)}\n${this.t('cut')}`);
     };
     let lo = 0;
     let hi = body.length;
@@ -267,7 +272,7 @@ export class TelegramBot {
     if (hasPhoto) {
       const size = msg.photo![msg.photo!.length - 1].file_size;
       if (size !== undefined && size > MAX_PHOTO_BYTES) {
-        this.photoNotDelivered('it is larger than 10 MB');
+        this.photoNotDelivered('tooLarge');
         return;
       }
     }
@@ -297,9 +302,9 @@ export class TelegramBot {
           this.selections.delete(latest);
           const session = this.pendingSession(pending, parseInt(selectMatch[1], 10) - 1);
           if (session) {
-            if (await this.deliverPending(session.id, pending)) this.sendMessage(`Sent to [${this.getLabel(session)}]`);
+            if (await this.deliverPending(session.id, pending)) this.sendMessage(this.t('sentTo', { session: `[${this.getLabel(session)}]` }));
           } else {
-            this.sendMessage('Invalid session number.');
+            this.sendMessage(this.t('badNumber'));
           }
           return;
         }
@@ -310,7 +315,7 @@ export class TelegramBot {
     const sessions = (this.getSessions?.() ?? []).filter((s) => s.agentKind !== 'agy');
 
     if (sessions.length === 0) {
-      this.sendMessage('No active sessions connected.');
+      this.sendMessage(this.t('noSessions'));
       return;
     }
 
@@ -342,16 +347,16 @@ export class TelegramBot {
     for (let i = 0; i < buttons.length; i += 2) {
       rows.push(buttons.slice(i, i + 2));
     }
-    this.sendMessage('Multiple sessions active. Select one:', undefined, { inline_keyboard: rows });
+    this.sendMessage(this.t('pickSession'), undefined, { inline_keyboard: rows });
   }
 
   private deliverToSession(sessionId: string, content: string): boolean {
     if (this.isAgySession(sessionId)) {
-      void this.sendMessage(`Not delivered: ${AGY_NO_MESSAGES}`);
+      void this.sendMessage(this.t('notDelivered', { reason: this.t('agyNoMessages') }));
       return false;
     }
     const delivered = this.onMessageToSession?.(sessionId, content) === true;
-    if (!delivered) void this.sendMessage(`Not delivered: ${NO_LONGER_CONNECTED}`);
+    if (!delivered) void this.sendMessage(this.t('notDelivered', { reason: this.t('gone') }));
     return delivered;
   }
 
@@ -368,26 +373,26 @@ export class TelegramBot {
 
   private async deliverPhotoToSessionByFileId(sessionId: string, fileId: string, caption?: string): Promise<boolean> {
     if (this.isAgySession(sessionId)) {
-      this.photoNotDelivered(AGY_NO_MESSAGES);
+      this.photoNotDelivered('agyNoMessages');
       return false;
     }
     try {
       const fileRes = await fetch(`${this.apiUrl}/getFile?file_id=${fileId}`);
       const fileData = fileRes.ok ? ((await fileRes.json()) as { ok: boolean; result?: { file_path: string } }) : undefined;
       if (!fileData?.ok || !fileData.result) {
-        this.photoNotDelivered('Telegram did not return the file');
+        this.photoNotDelivered('noFile');
         return false;
       }
 
       const downloadUrl = `https://api.telegram.org/file/bot${this.config.botToken}/${fileData.result.file_path}`;
       const imgRes = await fetch(downloadUrl);
       if (!imgRes.ok) {
-        this.photoNotDelivered('the download failed');
+        this.photoNotDelivered('downloadFailed');
         return false;
       }
       const buffer = Buffer.from(await imgRes.arrayBuffer());
       if (buffer.length > MAX_PHOTO_BYTES) {
-        this.photoNotDelivered('it is larger than 10 MB');
+        this.photoNotDelivered('tooLarge');
         return false;
       }
 
@@ -408,7 +413,7 @@ export class TelegramBot {
       }
       if (!accepted) {
         try { fs.unlinkSync(filePath); } catch {}
-        this.photoNotDelivered(NO_LONGER_CONNECTED);
+        this.photoNotDelivered('gone');
         return false;
       }
 
@@ -416,14 +421,14 @@ export class TelegramBot {
       return true;
     } catch (err) {
       logger.warn(`Telegram photo download failed: ${(err as Error).message}`);
-      this.photoNotDelivered('the download failed');
+      this.photoNotDelivered('downloadFailed');
       return false;
     }
   }
 
-  private photoNotDelivered(reason: string): void {
-    logger.warn(`Telegram photo not delivered: ${reason}`);
-    void this.sendMessage(`Photo not delivered: ${reason}`);
+  private photoNotDelivered(reason: ReasonKey): void {
+    logger.warn(`Telegram photo not delivered: ${hubText('en', reason)}`);
+    void this.sendMessage(this.t('photoNotDelivered', { reason: this.t(reason) }));
   }
 
   // Buttons are numbered against the list shown when they were sent; Codex sessions come and go, so the live list may have shifted.
@@ -472,7 +477,7 @@ export class TelegramBot {
       else if (contentMatch) preview = contentMatch[1].slice(0, 3000);
     }
 
-    const truncNote = truncated ? '\n\n<i>...truncated</i>' : '';
+    const truncNote = truncated ? `\n\n<i>${this.t('cut')}</i>` : '';
     const previewSlice = preview.slice(0, 3000);
     // Short single-line commands read better inline; anything longer gets a code block
     const isShort = !previewSlice.includes('\n') && previewSlice.length < 100;
@@ -494,14 +499,14 @@ export class TelegramBot {
       if (mcpMatch) displayTool = mcpMatch[1].charAt(0).toUpperCase() + mcpMatch[1].slice(1);
     }
 
-    const text = `⚠️ <b>Permission Request</b> — ${this.escHtml(sessionLabel)}\n\n` +
+    const text = `⚠️ <b>${this.t('permission')}</b> — ${this.escHtml(sessionLabel)}\n\n` +
       `🔧 <b>${this.escHtml(displayTool)}</b>\n` +
       `${previewHtml}${truncNote}`;
 
     const replyMarkup = {
       inline_keyboard: [[
-        { text: '✅ Allow', callback_data: `perm:allow:${sessionId}:${requestId}` },
-        { text: '❌ Deny', callback_data: `perm:deny:${sessionId}:${requestId}` },
+        { text: `✅ ${this.t('allow')}`, callback_data: `perm:allow:${sessionId}:${requestId}` },
+        { text: `❌ ${this.t('deny')}`, callback_data: `perm:deny:${sessionId}:${requestId}` },
       ]],
     };
 
@@ -525,11 +530,11 @@ export class TelegramBot {
     } catch {}
     const slice = preview.slice(0, 3000);
     const html =
-      `⚠️ <b>Permission Request</b> — ${this.escHtml(sessionLabel)}\n\n` +
+      `⚠️ <b>${this.t('permission')}</b> — ${this.escHtml(sessionLabel)}\n\n` +
       `🔧 <b>${this.escHtml(toolName)}</b>` +
       (description ? `\n${this.escHtml(description)}` : '') +
       (slice ? `\n<pre>${this.escHtml(slice)}</pre>` : '') +
-      (preview.length > slice.length ? '\n<i>...truncated</i>' : '');
+      (preview.length > slice.length ? `\n<i>${this.t('cut')}</i>` : '');
 
     const entry: ChoiceMessage = { html };
     this.choiceMessages.set(permissionKey(sessionId, requestId), entry);
@@ -552,7 +557,7 @@ export class TelegramBot {
     const entry = this.choiceMessages.get(key);
     if (!entry) return;
     this.choiceMessages.delete(key);
-    entry.outcome = state === 'resolved' ? '\n\n✅ <b>Resolved</b>' : '\n\n⌛ <b>Expired</b>';
+    entry.outcome = state === 'resolved' ? `\n\n✅ <b>${this.t('resolved')}</b>` : `\n\n⌛ <b>${this.t('expired')}</b>`;
     if (entry.messageId !== undefined) await this.editMessageText(this.config.chatId, entry.messageId, entry.html + entry.outcome);
   }
 
@@ -564,10 +569,10 @@ export class TelegramBot {
     }
     this.dropChoiceTokens(choice.sessionId, choice.requestId);
     this.onChoiceVerdict?.(choice.sessionId, choice.requestId, choice.choiceId);
-    await this.answerCallbackQuery(query.id, `Sent: ${choice.label}`);
+    await this.answerCallbackQuery(query.id, this.t('sentChoice', { choice: choice.label }));
     const entry = this.choiceMessages.get(permissionKey(choice.sessionId, choice.requestId));
     if (entry?.messageId !== undefined && !entry.outcome) {
-      await this.editMessageText(this.config.chatId, entry.messageId, `${entry.html}\n\n⏳ <b>Sent: ${this.escHtml(choice.label)}</b>`);
+      await this.editMessageText(this.config.chatId, entry.messageId, `${entry.html}\n\n⏳ <b>${this.t('sentChoice', { choice: this.escHtml(choice.label) })}</b>`);
     }
   }
 
@@ -592,7 +597,7 @@ export class TelegramBot {
     this.questionRequests.set(key, entry);
     this.trimQuestions();
     const count = request.questions.length;
-    const head = `❓ <b>${count === 1 ? 'Question' : `Questions (${count})`}</b> — ${this.escHtml(sessionLabel)}`;
+    const head = `❓ <b>${count === 1 ? this.t('question') : this.t('questions', { n: count })}</b> — ${this.escHtml(sessionLabel)}`;
     const context = request.context ?? '';
     if (count > 1) {
       const heading = await this.sendMessage(this.fit((body) => (body ? `${head}\n\n${this.mdToHtml(body)}` : head), context));
@@ -600,7 +605,7 @@ export class TelegramBot {
     }
     const budget = MAX_VISIBLE_CHARS - QUESTION_EDIT_ROOM;
     for (const [i, q] of request.questions.entries()) {
-      const hint = q.options ? (q.allowOther ? 'Or reply to this message with your own answer.' : '') : 'Reply to this message with your answer.';
+      const hint = q.options ? (q.allowOther ? this.t('orReply') : '') : this.t('replyHere');
       const bodyWith = (lines: string) => `${q.header ? `<b>[${this.escHtml(q.header)}]</b> ` : ''}${this.mdToHtml(q.question)}${lines}${hint ? `\n\n<i>${hint}</i>` : ''}`;
       const render = (body: string) => count === 1
         ? this.fit((ctx) => `${head}${ctx ? `\n\n${this.mdToHtml(ctx)}` : ''}\n\n${body}`, context, budget)
@@ -655,16 +660,16 @@ export class TelegramBot {
     for (const message of entry.messages.values()) {
       if (message.id !== undefined) await this.editMessageText(this.config.chatId, message.id, message.html, message.keyboard ? { inline_keyboard: message.keyboard } : undefined);
     }
-    await this.sendMessage(`Not delivered: ${this.escHtml(reason)}`);
+    await this.sendMessage(this.t('notDelivered', { reason: this.escHtml(reason) }));
   }
 
   private finalHtml(entry: TelegramQuestion, qid: string, message: QuestionMessage): string {
     const final = entry.final!;
     if (final.state === 'answered') {
-      const from = final.source && final.source !== 'telegram' ? ` (${SOURCE_NAMES[final.source]})` : '';
+      const from = final.source && final.source !== 'telegram' ? ` (${this.t(`source.${final.source}`)})` : '';
       return `${message.html}\n\n✅ <b>${this.shown(final.answers?.[qid] ?? '')}</b>${from}`;
     }
-    return `${message.html}\n\n${final.state === 'closed' ? '<i>Closed — a message was sent instead</i>' : '⌛ <b>Expired</b>'}`;
+    return `${message.html}\n\n${final.state === 'expired' ? `⌛ <b>${this.t('expired')}</b>` : `<i>${this.t(final.state)}</i>`}`;
   }
 
   private shown(answer: string): string {
@@ -679,11 +684,11 @@ export class TelegramBot {
       return;
     }
     if (entry.state !== 'open') {
-      await this.answerCallbackQuery(query.id, 'Sending…');
+      await this.answerCallbackQuery(query.id, this.t('sending'));
       return;
     }
     const result = await this.recordAnswer(entry, token.qid, token.label);
-    await this.answerCallbackQuery(query.id, result === 'sending' ? 'Sending…' : result === 'failed' ? 'Not delivered' : 'Selected');
+    await this.answerCallbackQuery(query.id, this.t(result === 'sending' ? 'sending' : result === 'failed' ? 'notDeliveredShort' : 'selected'));
   }
 
   private async answerByReply(messageId: number, text: string): Promise<boolean> {
@@ -699,7 +704,7 @@ export class TelegramBot {
     entry.answers.set(qid, answer);
     const message = entry.messages.get(qid);
     if (message?.id !== undefined) {
-      await this.editMessageText(this.config.chatId, message.id, `${message.html}\n\n☑️ <b>Selected:</b> ${this.shown(answer)}`, message.keyboard ? { inline_keyboard: message.keyboard } : undefined);
+      await this.editMessageText(this.config.chatId, message.id, `${message.html}\n\n☑️ <b>${this.t('selected')}:</b> ${this.shown(answer)}`, message.keyboard ? { inline_keyboard: message.keyboard } : undefined);
     }
     if (entry.answers.size < entry.questions.length || entry.state !== 'open') return 'selected';
     entry.state = 'sending';
@@ -707,7 +712,7 @@ export class TelegramBot {
     const outcome = read.ok ? (this.onQuestionAnswer?.(entry.sessionId, entry.requestId, read.answers) ?? 'the hub is not listening') : read.error;
     if (outcome === 'ok') return 'sending';
     if (entry.state === 'sending') entry.state = 'open';
-    await this.sendMessage(`Not delivered: ${this.escHtml(outcome)}`);
+    await this.sendMessage(this.t('notDelivered', { reason: this.escHtml(outcome) }));
     return 'failed';
   }
 
@@ -761,13 +766,14 @@ export class TelegramBot {
     }
 
     // Answer callback to remove loading state
-    await this.answerCallbackQuery(query.id, behavior === 'allow' ? '✅ Allowed' : '❌ Denied');
+    const outcome = behavior === 'allow' ? this.t('allowed') : this.t('denied');
+    const mark = behavior === 'allow' ? '✅' : '❌';
+    await this.answerCallbackQuery(query.id, `${mark} ${outcome}`);
 
     // Update message to show result (use escaped original text since it's plain)
     if (query.message) {
-      const label = behavior === 'allow' ? '✅ <b>Allowed</b>' : '❌ <b>Denied</b>';
       const original = this.escHtml(query.message.text || '');
-      await this.editMessageText(query.message.chat.id, query.message.message_id, original + `\n\n${label}`);
+      await this.editMessageText(query.message.chat.id, query.message.message_id, original + `\n\n${mark} <b>${outcome}</b>`);
     }
   }
 
@@ -780,21 +786,21 @@ export class TelegramBot {
     }
     const session = this.pendingSession(pending, parseInt(idxStr, 10));
     if (!session) {
-      await this.answerCallbackQuery(query.id, 'Session not found');
+      await this.answerCallbackQuery(query.id, this.t('noSession'));
       return;
     }
     this.selections.delete(selectionId);
 
     if (!(await this.deliverPending(session.id, pending))) {
-      await this.answerCallbackQuery(query.id, pending.photoFileId ? 'Photo not delivered' : 'Not delivered');
+      await this.answerCallbackQuery(query.id, this.t(pending.photoFileId ? 'photoNotDeliveredShort' : 'notDeliveredShort'));
       if (query.message) await this.removeButtons(query.message.chat.id, query.message.message_id);
       return;
     }
 
-    await this.answerCallbackQuery(query.id, `Sent to ${this.getLabel(session)}`);
+    await this.answerCallbackQuery(query.id, this.t('sentTo', { session: this.getLabel(session) }));
     // Update message to show which session was selected
     if (query.message) {
-      await this.editMessageText(query.message.chat.id, query.message.message_id, `✅ Sent to <b>${this.escHtml(this.getLabel(session))}</b>`);
+      await this.editMessageText(query.message.chat.id, query.message.message_id, `✅ ${this.t('sentTo', { session: `<b>${this.escHtml(this.getLabel(session))}</b>` })}`);
     }
   }
 
@@ -811,7 +817,7 @@ export class TelegramBot {
   }
 
   private async expire(query: TelegramCallbackQuery): Promise<void> {
-    await this.answerCallbackQuery(query.id, 'Expired');
+    await this.answerCallbackQuery(query.id, this.t('expired'));
     if (query.message) await this.removeButtons(query.message.chat.id, query.message.message_id);
   }
 

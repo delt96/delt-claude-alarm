@@ -1,3 +1,6 @@
+import { hubText } from './hub-text.js';
+import type { Language } from './language.js';
+
 export const WORKFLOWS_FEATURE = 'workflows';
 export const WORKFLOWS_PER_MESSAGE = 50;
 export const MAX_WORKFLOW_PARTS = 20;
@@ -44,16 +47,16 @@ function isNonNegativeNumber(n: unknown): n is number {
   return typeof n === 'number' && Number.isFinite(n) && n >= 0;
 }
 
-export function formatDuration(ms: unknown): string {
+export function formatDuration(ms: unknown, language: Language = 'en'): string {
   if (!isNonNegativeNumber(ms)) return '';
   const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
+  if (s < 60) return hubText(language, 'seconds', { n: s });
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+  if (m < 60) return hubText(language, 'minutes', { n: m });
+  return hubText(language, 'hours', { h: Math.floor(m / 60), m: m % 60 });
 }
 
-// Same rules as formatTokens in src/dashboard/index.html, so the CLI, notices and the token chip agree.
+// Same rules as formatTokens in src/dashboard/js/format.js, so the CLI, notices and the dashboard agree.
 export function formatTokenCount(n: unknown): string {
   if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '';
   if (n < 1000) return String(Math.round(n));

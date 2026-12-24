@@ -13,7 +13,6 @@ import { nameKey } from '../src/flow/text.js';
 import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, StepState } from '../src/flow/types.js';
 
 const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
-const INDEX_HTML = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8');
 
 // The screens are inline-script HTML files; evaluate the marked helper block in a sandbox.
 // Top-level consts stay out of the sandbox global; list them in `expose` to read them.
@@ -437,16 +436,6 @@ function paused(run: FlowRun, nodeId: string, pause: any, extra: Partial<StepSta
 function attempt(termination: string, handles: unknown[] = []) {
   return { no: 1, id: 'a1', ai: 'codex', startedAt: NOW - MIN, handles, termination, checkpoint: { commits: [], artifactIds: [] } } as any;
 }
-
-test('the Flow tab shows only when the hub lists the flow feature', () => {
-  const { flowTabVisible } = loadHelpers(INDEX_HTML);
-  assert.equal(flowTabVisible(['flow']), true);
-  assert.equal(flowTabVisible(['codex', 'flow']), true);
-  assert.equal(flowTabVisible([]), false);
-  assert.equal(flowTabVisible(['codex', 'agy']), false);
-  assert.equal(flowTabVisible(undefined), false);
-  assert.equal(flowTabVisible('flow'), false);
-});
 
 test('artifact links accept only safe ids and always point at the flow artifact API', () => {
   const { artifactUrl } = loadHelpers(FLOW_HTML);
@@ -1290,7 +1279,7 @@ test('a combination warning names the model', () => {
     code: 'combo_not_allowed', nodeId: 'implement', message: 'hub context',
     combo: { ai: 'codex', model: 'gpt-6.1-astra', effort: 'high', reason },
   }));
-  const off = '단계 "Implement"(gemini): Gemini가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
+  const off = '단계 "Implement"(gemini): Gemini가 꺼져 있음(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬)';
   const rows = issueRows([], { implement: [...warnings, { code: 'combo_not_allowed', message: off }] }, [{ id: 'implement' }]);
   assert.deepEqual(plain(rows.map((r: any) => r.text)), [...reasons, off]);
 });
@@ -1391,18 +1380,6 @@ test('leaving an edit asks only when it has changes', () => {
   edit.name = 'A';
   edit.nodes[0].x = 40;
   assert.equal(needsLeaveConfirm(edit), true);
-});
-
-test('the dashboard keeps the Flow tab open when the flow page refuses to drop an edit', () => {
-  const { flowCanClose } = loadHelpers(INDEX_HTML);
-  let asked = 0;
-  assert.equal(flowCanClose({ flowCanLeave: () => { asked++; return false; } }), false);
-  assert.equal(flowCanClose({ flowCanLeave: () => { asked++; return true; } }), true);
-  assert.equal(asked, 2);
-  assert.equal(flowCanClose(undefined), true, 'no iframe yet');
-  assert.equal(flowCanClose({}), true, 'the flow page has not loaded its script yet');
-  const blocked = { get flowCanLeave() { throw new Error('cross-origin'); } };
-  assert.equal(flowCanClose(blocked), true);
 });
 
 test('leaving is refused while a save or reload is out, asks with changes, and is free otherwise', () => {
@@ -2523,7 +2500,7 @@ const META = '/api/flows/meta';
 const DEFS = '/api/flows/definitions';
 const RUNS = '/api/flows/runs';
 const NOT_FOUND = { error: 'Not found' };
-const OFF_TEXT = 'Flow가 꺼졌습니다. 대시보드의 Settings &gt; Features에서 다시 켤 수 있습니다.';
+const OFF_TEXT = '작업 루틴이 꺼졌습니다. 설정 &gt; 작업 루틴에서 다시 켤 수 있습니다.';
 const KEPT_TEXT = '저장하지 않은 편집은 이 화면에 남아 있습니다.';
 
 function myFlow() {
@@ -3500,8 +3477,8 @@ test('flowOffChange reports only a change', () => {
 
 test('settingsHints points to the settings a flow still needs', () => {
   const { settingsHints } = loadHelpers(FLOW_HTML);
-  const noRepo = '등록된 저장소가 없습니다. 설정 화면의 Repositories에서 추가하세요.';
-  const noAccess = '구현 단계가 있는 흐름을 실행하려면 설정 화면의 Allow implementation (full access)을 켜세요.';
+  const noRepo = '등록된 저장소가 없습니다. 설정 > 작업 루틴의 "저장소"에서 추가하세요.';
+  const noAccess = '구현 단계가 있는 흐름을 실행하려면 설정 > 작업 루틴의 "구현 허용(전체 권한)"을 켜세요.';
   const hints = (meta: unknown, defs: unknown) => plain(settingsHints(meta, defs));
   assert.deepEqual(hints(flowMeta({ repos: [] }), flowDefs()), [noRepo]);
   assert.deepEqual(hints(flowMeta(), flowDefs(false)), [noAccess]);
@@ -3716,7 +3693,7 @@ test('a chosen run that cannot be read because Flow went off shows no error', as
   }
 });
 
-test('the settings button shows only where the dashboard may open Features', async () => {
+test('the settings button shows only where the dashboard may open the settings of Routine', async () => {
   let opened = 0;
   const host = (allowed: unknown) => ({ canOpenFeatureSettings: () => allowed, openFeatureSettings: () => { opened++; } });
   const meta = flowMeta({ repos: [] });
@@ -3780,13 +3757,13 @@ test('the implement form offers the models of this PC', async () => {
 });
 
 test('the implement form says where full access is set', () => {
-  assert.ok(FLOW_HTML.includes('설정 화면의 Allow implementation (full access) 하나로 모든 구현 단계에 걸립니다.'), 'the new text');
+  assert.ok(FLOW_HTML.includes('설정 &gt; 작업 루틴의 "구현 허용(전체 권한)" 하나로 모든 구현 단계에 걸립니다.'), 'the new text');
   assert.ok(!FLOW_HTML.includes('config.json의 flow.allowFullAccessImplement'), 'the old text');
 });
 
 test('the Flow notice folds AI availability reasons within each flow and keeps other reasons', async () => {
-  const gptOff = 'Codex(GPT)가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
-  const geminiOff = 'Gemini가 꺼져 있음(설정 화면의 Models in Flow에서 켬)';
+  const gptOff = 'Codex(GPT)가 꺼져 있음(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬)';
+  const geminiOff = 'Gemini가 꺼져 있음(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬)';
   const catalogGpt = 'Node "implement" (codex). roles[0]: ' + gptOff;
   const catalogGemini = 'Conductor (gemini). conductor.roles[0]: ' + geminiOff;
   const claudeMissing = 'Claude 조합이 없음(config.json의 flow.combos)';
@@ -3800,9 +3777,8 @@ test('the Flow notice folds AI availability reasons within each flow and keeps o
   const another = { ...meta.flows[0], id: 'another', name: 'Another', reasons: [catalogGpt], preflight: [] };
   const page = await openFlowPage({ meta: { ...meta, flows: [...meta.flows, another] } });
   const markup = page.notice();
-  assert.equal(markup.split(gptOff).length - 1, 2);
-  assert.equal(markup.split(geminiOff).length - 1, 1);
-  assert.equal(markup.split(claudeMissing).length - 1, 1);
+  const count = (reason: string) => markup.split(reason.replaceAll('>', '&gt;').replaceAll('"', '&quot;')).length - 1;
+  assert.deepEqual([gptOff, geminiOff, claudeMissing].map(count), [2, 1, 1]);
   assert.match(markup, /단계 &quot;implement&quot; roles\(codex\)/);
   assert.match(markup, /Another: Node &quot;implement&quot; \(codex\)/);
   assert.match(markup, /Conductor \(gemini\)/);

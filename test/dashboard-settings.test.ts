@@ -1,88 +1,28 @@
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import vm from 'node:vm';
-
-const html = fs.readFileSync(new URL('../src/dashboard/index.html', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-
-function slice(from: string, to: string): string {
-  const start = html.indexOf(from);
-  const end = html.indexOf(to, start);
-  assert.ok(start > 0 && end > start, 'anchors not found: ' + from);
-  return html.slice(start, end);
-}
-
-class FakeClassList {
-  private names = new Set<string>();
-  add(name: string) { this.names.add(name); }
-  remove(name: string) { this.names.delete(name); }
-  contains(name: string) { return this.names.has(name); }
-  toggle(name: string, on = !this.names.has(name)) {
-    if (on) this.names.add(name); else this.names.delete(name);
-    return on;
-  }
-  list() { return [...this.names].sort(); }
-}
-
-class FakeElement {
-  classList = new FakeClassList();
-  style: Record<string, string> = {};
-  dataset: Record<string, string> = {};
-  attributes: Record<string, string> = {};
-  children: any[] = [];
-  value = '';
-  textContent = '';
-  hidden = false;
-  checked = false;
-  indeterminate = false;
-  static focused: FakeElement | null = null;
-  private locked = false;
-  contentWindow: any;
-  private listeners: Record<string, ((e: any) => unknown)[]> = {};
-  private markup = '';
-  private parsed: FakeElement[] = [];
-  constructor(readonly tag = 'div') {}
-  get disabled() { return this.locked; }
-  // As in a browser: a control that gets disabled loses the focus and cannot take it.
-  set disabled(value: boolean) {
-    this.locked = value;
-    if (value && FakeElement.focused === this) FakeElement.focused = null;
-  }
-  focus() { if (!this.disabled) FakeElement.focused = this; }
-  get innerHTML() { return this.markup; }
-  set innerHTML(value: string) {
-    this.markup = value;
-    this.parsed = [...value.matchAll(/<(input|button|span)\b([^>]*)>/g)].map(([, tag, attrs]) => {
-      const el = new FakeElement(tag);
-      for (const [, name, text] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
-        el.attributes[name] = unescapeText(text);
-        if (name === 'value') el.value = unescapeText(text);
-        if (name.startsWith('data-')) el.dataset[name.slice(5)] = text;
-      }
-      return el;
-    });
-  }
-  querySelectorAll(selector: string) {
-    const data = /^\[data-(\w+)\]$/.exec(selector)?.[1];
-    return this.parsed.filter((el) => (data ? data in el.dataset : el.tag === selector));
-  }
-  setAttribute(name: string, value: string) { this.attributes[name] = value; }
-  removeAttribute(name: string) { delete this.attributes[name]; }
-  appendChild(child: any) { this.children.push(child); }
-  replaceChildren(...children: any[]) { this.children = children; }
-  addEventListener(type: string, fn: (e: any) => unknown) { (this.listeners[type] ??= []).push(fn); }
-  fire(type: string, event: Record<string, unknown> = {}) {
-    for (const fn of this.listeners[type] ?? []) fn({ target: this, preventDefault() {}, ...event });
-  }
-  click() { if (!this.disabled) this.fire('click'); }
-}
+import { openDashboard, session } from './helpers/dashboard.js';
+// @ts-expect-error plain browser module without types
+import { featureView, openSettings, settingsTab } from '../src/dashboard/js/settings.js';
+// @ts-expect-error plain browser module without types
+import { resetState } from '../src/dashboard/js/state.js';
 
 type Reply = { status?: number; body?: unknown };
 const FEATURES = '/api/settings/features';
 const LOGINS = '/api/settings/logins';
+const LANGUAGE = '/api/language';
 const PARENT = 'C:\\work\\uzb';
-const escapeText = (s: string) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const unescapeText = (s: string) => s.replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
+const OFFLINE = 'Could not reach the hub';
+const BROKEN = "config.json can't be read: it must contain an object";
+const REST = 400;
+const SWITCHES = ['codex', 'agy', 'flow', 'gpt', 'gemini', 'fullAccess'];
+const PERCENTS = ['#pauseAtClaude', '#pauseAtCodex', '#pauseAtGemini'];
+
+const broken = () => ({ status: 409, body: { error: BROKEN } });
+const lost = () => { throw new TypeError('Failed to fetch'); };
+const korean = { type: 'language', setting: 'ko' };
+const same = (a: unknown, b: unknown, why = 'not the same element') => assert.ok(a === b, why);
+const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done)); };
 
 function featureState(): any {
   return {
@@ -98,575 +38,726 @@ function featureState(): any {
   };
 }
 
-const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)); };
+function deferred() {
+  let resolve!: (reply: Reply) => void;
+  const promise = new Promise<Reply>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
-function load() {
-  const elements = new Map<string, FakeElement>();
-  const $ = (selector: string): any => {
-    if (selector === '#flowView iframe') return $('#flowView').children[0] ?? null;
-    let el = elements.get(selector);
-    if (!el) {
-      assert.match(selector, /^#[\w-]+$/);
-      const tag = html.match(new RegExp('<(\\w+)[^>]*\\bid="' + selector.slice(1) + '"[^>]*>'));
-      assert.ok(tag, selector + ' is not in the page');
-      el = new FakeElement(tag[1]);
-      el.hidden = /\shidden[\s>]/.test(tag[0]);
-      elements.set(selector, el);
-    }
-    return el;
-  };
-  const body = new FakeElement('body');
-  FakeElement.focused = null;
+/** The page with a hub whose settings the test may change. Every answer in replies can be replaced, also while the page runs. */
+async function load(over: Record<string, unknown> = {}) {
   const server = {
     webhooks: [{ url: 'https://hooks.test/saved' }] as unknown,
     telegram: { botToken: '12345678...', chatId: '42', enabled: true } as Record<string, unknown>,
     features: featureState(),
     logins: { claude: 'in', codex: 'in', gemini: 'in' } as Record<string, string>,
   };
-  const calls: { method: string; url: string; body?: any }[] = [];
+  const done = () => ({ body: { ok: true } });
   const replies: Record<string, () => Reply | Promise<Reply>> = {
     'GET /api/webhooks': () => ({ body: { webhooks: server.webhooks } }),
     'GET /api/telegram': () => ({ body: { telegram: server.telegram } }),
-    'POST /api/webhooks': () => ({ body: { ok: true } }),
-    'POST /api/telegram': () => ({ body: { ok: true } }),
+    'POST /api/webhooks': done,
+    'POST /api/telegram': done,
+    'POST /api/telegram/test': done,
+    'POST /api/telegram/detect': done,
+    ['POST ' + LANGUAGE]: done,
     ['GET ' + FEATURES]: () => ({ body: server.features }),
     ['GET ' + LOGINS]: () => ({ body: server.logins }),
   };
   for (const path of ['codex', 'agy', 'flow', 'flow/ai', 'flow/full-access', 'flow/pause-at', 'flow/repos', 'flow/repos/delete']) {
-    replies[`POST ${FEATURES}/${path}`] = () => ({ body: { ok: true } });
+    replies['POST ' + FEATURES + '/' + path] = done;
   }
-  const page = new FakeElement('window');
-  const sockets: any[] = [];
-  const captured: ((e: any) => void)[] = [];
-  const answers: any[] = [];
-  const ctx: Record<string, any> = {
-    $,
-    state: {
-      canConfigure: false, settingsPane: undefined, selectedSession: null, permissionRequests: {},
-      ws: { send: (data: string) => answers.push(JSON.parse(data)) },
-    },
-    document: {
-      get activeElement() { return FakeElement.focused ?? body; },
-      body, createElement: (tag: string) => new FakeElement(tag),
-      addEventListener: (type: string, fn: (e: any) => void, capture: unknown) => {
-        assert.deepEqual([type, capture], ['keydown', true]);
-        captured.push(fn);
-      },
-    },
-    renderNotifications() {},
-    renderMarkdown: (text: string) => text,
-    window: page,
-    location: { protocol: 'http:', host: '127.0.0.1:7900' },
-    WebSocket: class { constructor() { sockets.push(this); } },
-    hideTokenForm() {},
-    confirm: () => assert.fail('nothing should be asked'),
-    esc: escapeText,
-    setTimeout: () => assert.fail('the settings screen must not leave by itself'),
-    fetch: async (url: string, options: { method?: string; body?: string } = {}) => {
-      const method = options.method ?? 'GET';
-      calls.push({ method, url, ...(options.body && { body: JSON.parse(options.body) }) });
-      const { status = 200, body } = await replies[method + ' ' + url]();
-      return { ok: status < 400, status, json: async () => JSON.parse(JSON.stringify(body)) };
-    },
-  };
-  vm.createContext(ctx);
-  vm.runInContext(slice('  function escAttr(', '  function formatDuration('), ctx);
-  vm.runInContext(slice('  // --- WebSocket ---', '  // --- flow helpers ---'), ctx);
-  vm.runInContext(slice('  // --- flow helpers ---', '  // --- Render ---'), ctx);
-  vm.runInContext(slice('  // --- Permission relay ---', '  // Flash title for attention'), ctx);
-  vm.runInContext(slice('  // --- Settings screen ---', '  // Refresh relative times'), ctx);
-  const posts = () => calls.filter((c) => c.method === 'POST');
-  const reads = (url: string) => calls.filter((c) => c.method === 'GET' && c.url === url).length;
-  const urls = () => $('#webhookList').querySelectorAll('input').map((el: FakeElement) => el.value);
-  const visiblePanes = () => ['Features', 'Webhook', 'Telegram'].filter((name) => !$('#pane' + name).hidden);
-  const currentNav = () => ['Features', 'Webhook', 'Telegram'].filter((name) => $('#nav' + name).attributes['aria-current'] === 'page');
-  const open = async () => { $('#settingsToggle').click(); await settle(); };
-  const openFeatures = async () => { ctx.applySettingsAccess(['feature_settings']); await open(); };
-  const push = async () => { ctx.handleMessage({ type: 'features_changed' }); await settle(); };
-  const press = async (row: string) => { $('#feature-' + row).click(); await settle(); };
-  // As a browser does it: the document's capture listeners, then the element's own, then a button's click.
-  const key = async (selector: string, name: string) => {
-    let stopped = false;
-    let prevented = false;
-    const target = $(selector);
-    const event = { target, key: name, shiftKey: false, stopPropagation() { stopped = true; }, preventDefault() { prevented = true; } };
-    for (const fn of captured) fn(event);
-    if (!stopped) target.fire('keydown', event);
-    if (name === 'Enter' && !prevented && target.tag === 'button') target.click();
-    await settle();
-  };
-  const askPermission = () => {
-    ctx.state.selectedSession = 's1';
-    ctx.state.permissionRequests = { s1: [{ requestId: 'r1', toolName: 'Bash', description: '', inputPreview: '{"command":"ls"}', resolved: false, choices: null }] };
-  };
-  const type = (path: string) => { $('#repoPath').value = path; $('#repoPath').fire('input'); };
-  const answerRepos = (status: number, body: unknown) => { replies[`POST ${FEATURES}/flow/repos`] = () => ({ status, body }); };
+  // Copied: the page must not see what the test changes before it reads again.
+  const routes = Object.fromEntries(Object.keys(replies).map((route) => [route, async () => structuredClone(await replies[route]())]));
+  const page: any = await openDashboard({ language: 'en', features: ['feature_settings'], replies: routes as any, ...over });
+  page.window.confirm = () => assert.fail('nothing should be asked');
+
+  const { $ } = page;
+  const all = (selector: string): any[] => [...page.document.querySelectorAll(selector)];
+  const posts = () => page.calls.filter((c: any) => c.method === 'POST');
+  const reads = (url: string) => page.calls.filter((c: any) => c.method === 'GET' && c.url === url).length;
+  const open = () => page.click('#settingsButton');
+  const close = () => page.click('#settingsView [data-close]');
+  const tab = (name: string) => page.click('#' + name + 'Tab');
+  const openRoutine = async () => { await open(); await tab('routine'); };
+  const focusWindow = async () => { page.window.dispatchEvent(new page.window.Event('focus')); await settle(); };
+  const push = () => page.receive({ type: 'features_changed' });
+  const press = (row: string) => page.click('#feature-' + row);
+  const change = async (el: any) => { el.dispatchEvent(new page.window.Event('change', { bubbles: true })); await settle(); };
+  const answerRepos = (status: number, body: unknown) => { replies['POST ' + FEATURES + '/flow/repos'] = () => ({ status, body }); };
   /** Presses Add for a parent folder; the hub answers with these repositories inside it. */
   const openPicker = async (names = ['internal\\api', 'manual', 'web'], extra: Record<string, unknown> = {}, added: string[] = []) => {
     answerRepos(400, {
       error: 'Not a git repository: ' + PARENT, ...extra,
       candidates: names.map((name) => ({ path: PARENT + '\\' + name, name, added: added.includes(name) })),
     });
-    type(PARENT);
-    $('#repoAdd').click();
-    await settle();
+    page.type('#repoPath', PARENT);
+    await page.click('#repoAdd');
   };
-  const boxes = (): FakeElement[] => $('#repoChoices').querySelectorAll('[data-pick]');
-  const pick = (index: number, on = true) => { boxes()[index].checked = on; boxes()[index].fire('change'); };
-  const picker = () => ({
-    open: !$('#repoPicker').hidden,
-    picked: boxes().map((box) => box.checked),
-    disabled: boxes().map((box) => box.disabled),
-    added: $('#repoChoices').querySelectorAll('[data-added]').map((tag: FakeElement) => tag.textContent),
-    add: !$('#repoPickAdd').disabled,
-  });
-  const shown = (row: string) => ({
-    on: $('#feature-' + row).attributes['aria-checked'] === 'true',
-    disabled: $('#feature-' + row).disabled,
-    error: $(`#feature-${row}-error`).textContent,
-  });
+  const boxes = () => all('#repoChoices [data-pick]');
   return {
-    ctx, $, body, server, calls, replies, posts, reads, urls, visiblePanes, currentNav, open,
-    elements, page, sockets, openFeatures, push, press, shown, key, askPermission, answers,
-    type, answerRepos, openPicker, boxes, pick, picker,
+    page, $, server, replies, all, posts, reads, open, close, tab, openRoutine, focusWindow, push, press, change, answerRepos, openPicker, boxes,
+    urls: () => all('#webhookList input').map((el) => el.value),
+    panes: () => all('#settingsBody [role="tabpanel"]').filter((el) => !el.hidden).map((el) => el.id.replace('Pane', '')),
+    tabs: () => all('#settingsBody [role="tab"]').filter((el) => !el.hidden).map((el) => el.textContent),
+    step: () => all('#telegramPane [id^="tgStep"]').filter((el) => !el.hidden).map((el) => el.id).join(),
+    shown: (row: string) => ({
+      on: $('#feature-' + row).getAttribute('aria-checked') === 'true',
+      disabled: $('#feature-' + row).disabled,
+      error: page.text('#feature-' + row + '-error'),
+    }),
+    async pick(index: number, on = true) { boxes()[index].checked = on; await change(boxes()[index]); },
+    picker: () => ({
+      open: !$('#repoPicker').hidden,
+      picked: boxes().map((box) => box.checked),
+      disabled: boxes().map((box) => box.disabled),
+      added: all('#repoChoices [data-added]').map((el) => el.textContent),
+      add: !$('#repoPickAdd').disabled,
+    }),
+    async choose(language: string) { $('#language').value = language; await change($('#language')); },
+    // A browser takes the focus away from a control that gets disabled; happy-dom leaves it there, and does not blur it either.
+    dropFocus() {
+      const el = page.document.activeElement;
+      if (!el.disabled) return;
+      el.disabled = false;
+      el.blur();
+      el.disabled = true;
+    },
+    values: () => PERCENTS.map((selector) => $(selector).value),
+    locked: () => PERCENTS.map((selector) => $(selector).disabled),
+    canSave: () => !$('#pauseAtSave').disabled,
   };
 }
 
-function deferred() {
-  let resolve!: (reply: Reply) => void;
-  const promise = new Promise<Reply>((r) => { resolve = r; });
-  return { promise, resolve };
-}
+const viewOf = (features: any, logins: any = null, busy = new Map<string, boolean>()) => {
+  resetState();
+  return featureView(features, logins, busy);
+};
 
-const BROKEN = "config.json can't be read: it must contain an object";
-const broken = () => ({ status: 409, body: { error: BROKEN } });
+mock.timers.enable({ apis: ['setTimeout'] });
 
-test('the settings dialog is gone and the gear opens Settings', () => {
-  assert.ok(!/settingsOverlay|settings-tab/.test(html));
-  assert.ok(/<button[^>]*id="settingsToggle"[^>]*title="Settings"/.test(html));
-  assert.ok(!/setFlowOpen/.test(html));
+test('choosing a language saves it and redraws without touching what is typed', async () => {
+  const page = await openDashboard({ language: 'en', features: ['feature_settings'], sessions: [session()] });
+  await page.click('[data-id="s1"]');
+  page.type('#msgInput', 'half a sentence');
+  await page.click('#settingsButton');
+  page.$('#language').value = 'ko';
+  page.$('#language').dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  await page.receive({ type: 'language', setting: 'ko' });
+  assert.deepEqual(page.calls.find((c) => c.method === 'POST'), { method: 'POST', url: '/api/language', body: { language: 'ko' } });
+  assert.equal(page.text('#settingsView h1'), '설정');
+  await page.click('#settingsView [data-close]');
+  assert.equal(page.$('#msgInput').value, 'half a sentence');
 });
 
-test('the gear and the Flow button both look active while their view is open', () => {
-  const rule = html.match(/^ *([^\n{}]*\.active) \{ border-color: var\(--accent\); color: var\(--accent\); \}$/m);
-  assert.ok(rule, 'no accent rule for an active header button');
-  const needed = rule[1].split('.').filter((name) => name && name !== 'active');
-  for (const id of ['settingsToggle', 'flowTab']) {
-    const classes = html.match(new RegExp('<button class="([^"]*)" id="' + id + '"'))![1].split(' ');
-    assert.ok(needed.every((name) => classes.includes(name)), rule[1] + ' does not apply to #' + id);
-  }
-});
-
-test('settingsPane shows Features only where it may be used', () => {
-  const ctx: Record<string, any> = {};
-  vm.createContext(ctx);
-  vm.runInContext(slice('  // --- settings helpers ---', '  // --- end settings helpers ---'), ctx);
-  const { settingsPane } = ctx;
-  assert.equal(settingsPane('features', false), 'webhook');
-  assert.equal(settingsPane('features', true), 'features');
-  assert.equal(settingsPane(undefined, true), 'features');
-  assert.equal(settingsPane(undefined, false), 'webhook');
-  assert.equal(settingsPane('telegram', false), 'telegram');
-  assert.equal(settingsPane('toString', false), 'webhook');
-});
-
-test('one view at a time, and Flow is asked before it is left', async () => {
-  const { ctx, $, body } = load();
-  assert.equal(ctx.currentView(), 'dashboard');
-  assert.equal(ctx.showView('flow'), true);
-  assert.equal(ctx.currentView(), 'flow');
-  assert.deepEqual(body.classList.list(), ['flow-open']);
-  assert.equal($('#flowTab').classList.contains('active'), true);
-
-  let asked = 0;
-  let answer = false;
-  $('#flowView iframe').contentWindow = { flowCanLeave: () => { asked++; return answer; } };
-  assert.equal(ctx.showView('settings'), false);
-  assert.deepEqual(body.classList.list(), ['flow-open']);
-  assert.equal(ctx.showView('flow'), true);
-  assert.equal(asked, 1, 'staying in Flow asks nothing');
-
-  answer = true;
-  assert.equal(ctx.showView('settings'), true);
-  assert.equal(asked, 2);
-  assert.deepEqual(body.classList.list(), ['settings-open']);
-  assert.equal($('#flowTab').classList.contains('active'), false);
-  assert.equal($('#settingsToggle').classList.contains('active'), true);
-
-  $('#settingsToggle').click();
-  assert.equal(ctx.currentView(), 'dashboard');
-  assert.deepEqual(body.classList.list(), []);
-  assert.equal($('#settingsToggle').classList.contains('active'), false);
-  assert.equal(asked, 2);
-
-  $('#flowTab').click();
-  assert.equal(ctx.currentView(), 'flow');
-  assert.equal($('#flowView').children.length, 1, 'the frame is kept');
-  $('#flowTab').click();
-  assert.equal(ctx.currentView(), 'dashboard');
-  await settle();
-});
-
-test('Flow going away closes only the Flow view', async () => {
-  const { ctx, $ } = load();
-  ctx.applyFlowFeature(['flow']);
-  ctx.showView('flow');
-  $('#flowView iframe').contentWindow = { flowCanLeave: () => assert.fail('must not ask') };
-  ctx.applyFlowFeature([]);
-  assert.equal(ctx.currentView(), 'dashboard');
-  assert.equal($('#flowTab').hidden, true);
-  assert.equal($('#flowView').children.length, 0);
-
-  ctx.applyFlowFeature(['flow']);
-  ctx.showView('settings');
-  ctx.applyFlowFeature([]);
-  assert.equal(ctx.currentView(), 'settings');
-  await settle();
-});
-
-test('the menu picks the pane and Features follows the access', async () => {
-  const { ctx, $, open, visiblePanes, currentNav } = load();
-  assert.equal($('#navFeatures').hidden, true, 'hidden until the hub allows it');
-  ctx.applySettingsAccess(['codex', 'feature_settings']);
-  assert.equal(ctx.state.canConfigure, true);
-  assert.equal($('#navFeatures').hidden, false);
+test('the chosen language shows while it is saved, and the page follows the hub', async () => {
+  const { page, $, replies, posts, open, choose, dropFocus } = await load({ language: undefined });
+  assert.deepEqual([...$('#language').options].map((o: any) => [o.value, o.textContent]), [['auto', 'Auto'], ['ko', '한국어'], ['en', 'English']]);
   await open();
-  assert.deepEqual(visiblePanes(), ['Features']);
-  assert.deepEqual(currentNav(), ['Features']);
-
-  ctx.applySettingsAccess(['codex']);
-  assert.equal(ctx.state.canConfigure, false);
-  assert.equal($('#navFeatures').hidden, true);
-  assert.deepEqual(visiblePanes(), ['Webhook']);
-  assert.deepEqual(currentNav(), ['Webhook']);
-
-  $('#navTelegram').click();
-  assert.deepEqual(visiblePanes(), ['Telegram']);
-  ctx.applySettingsAccess(['feature_settings']);
-  assert.deepEqual(visiblePanes(), ['Telegram'], 'getting the access back moves nothing');
-  $('#navFeatures').click();
-  assert.deepEqual(visiblePanes(), ['Features']);
-
-  $('#navDashboard').click();
-  assert.equal(ctx.currentView(), 'dashboard');
+  assert.equal($('#language').value, 'auto');
+  const post = deferred();
+  replies['POST ' + LANGUAGE] = () => post.promise;
+  $('#language').focus();
+  await choose('ko');
+  assert.deepEqual([$('#language').value, $('#language').disabled], ['ko', true]);
+  dropFocus();
+  post.resolve({ body: { ok: true } });
+  await settle();
+  assert.deepEqual([$('#language').value, $('#language').disabled], ['ko', false], 'the hub has not told it yet');
+  same(page.document.activeElement, $('#language'));
+  assert.equal(page.text('#settingsView h1'), 'Settings');
+  await page.receive(korean);
+  assert.equal(page.text('#settingsView h1'), '설정');
+  assert.equal($('#language').value, 'ko');
+  assert.equal($('#language').options[0].textContent, '자동');
+  await page.receive({ type: 'language', setting: 'en' });
+  assert.equal($('#language').value, 'en', 'another dashboard changed it');
+  assert.equal(posts().length, 1);
 });
 
-test('a hub_info while the settings are closed opens nothing', () => {
-  const { ctx, calls } = load();
-  ctx.applySettingsAccess(['feature_settings']);
-  assert.equal(ctx.currentView(), 'dashboard');
-  assert.deepEqual(calls, []);
+test('a language that is not saved goes back and says why', async () => {
+  const { page, $, replies, open, choose } = await load();
+  await open();
+  const post = 'POST ' + LANGUAGE;
+  for (const [reply, reason] of [[broken, BROKEN], [lost, OFFLINE], [() => ({ status: 502 }), 'Request failed (502)']] as const) {
+    replies[post] = reply;
+    await choose('ko');
+    assert.deepEqual([$('#language').value, page.text('#languageError')], ['en', reason]);
+  }
+  await page.receive(korean);
+  assert.equal(page.text('#languageError'), '', 'it belonged to the language before');
+  replies[post] = lost;
+  await choose('auto');
+  assert.equal(page.text('#languageError'), '허브에 연결할 수 없습니다');
+  replies[post] = () => ({ body: { ok: true } });
+  await choose('en');
+  assert.equal(page.text('#languageError'), '');
+});
+
+test('a new language keeps what is typed in Settings and rewords the rest', async () => {
+  const { page, $, all, replies, openRoutine, press, openPicker, pick } = await load();
+  await openRoutine();
+  replies['POST ' + FEATURES + '/flow/ai'] = lost;
+  await press('gemini');
+  await openPicker(undefined, {}, ['manual']);
+  await pick(0);
+  page.type('#pauseAtClaude', '5');
+  await page.click('#webhookAdd');
+  const hook = all('#webhookList input')[1];
+  page.type(hook, 'https://hooks.test/half');
+  page.type('#tgBotToken', '99999999:typed');
+  page.type('#repoPath', PARENT);
+  await openPicker(undefined, {}, ['manual']);
+  await pick(0);
+  hook.focus();
+  hook.setSelectionRange(3, 5);
+
+  await page.receive(korean);
+  same(page.document.activeElement, hook);
+  assert.deepEqual([hook.value, hook.selectionStart, hook.selectionEnd], ['https://hooks.test/half', 3, 5]);
+  assert.equal(hook.getAttribute('aria-label'), 'Webhook 주소');
+  assert.deepEqual(['#tgBotToken', '#repoPath', '#pauseAtClaude'].map((selector) => $(selector).value), ['99999999:typed', PARENT, '5']);
+  assert.deepEqual(all('#repoChoices [data-pick]').map((box) => box.checked), [true, false, false]);
+  assert.equal(page.text('#feature-gemini-error'), '허브에 연결할 수 없습니다');
+  assert.equal(page.text('#repoPickerTitle'), '이 폴더는 저장소가 아니지만 안에 저장소가 3개 있습니다');
+  assert.deepEqual(all('#repoChoices [data-added]').map((el) => el.textContent), ['', '이미 있음', '']);
+  assert.equal(page.text('#feature-ais-note'), 'Claude는 늘 쓸 수 있습니다 · Claude 로그인됨');
+  const remove = $('#repoList [data-rm]');
+  assert.deepEqual([remove.textContent, remove.getAttribute('aria-label')], ['빼기', 'C:\\work\\alarm 빼기']);
+  assert.doesNotMatch(page.text('#settingsBody'), /\b(Add|Remove|Save|Cancel|Next|Back|Sign|Running|Shows)\b/);
+});
+
+test('settingsTab shows Routine only where it may be used', () => {
+  assert.equal(settingsTab('routine', false), 'general');
+  assert.equal(settingsTab('routine', true), 'routine');
+  assert.equal(settingsTab(undefined, true), 'general');
+  assert.equal(settingsTab(undefined, false), 'general');
+  assert.equal(settingsTab('telegram', false), 'telegram');
+  assert.equal(settingsTab('toString', false), 'general');
+});
+
+test('the tabs pick the pane and Routine follows the access', async () => {
+  const { page, $, all, open, tab, panes, tabs, reads } = await load();
+  const current = () => all('#settingsBody [role="tab"][aria-selected="true"]').map((el) => el.id);
+  await open();
+  assert.deepEqual(tabs(), ['General', 'Routine', 'Webhook', 'Telegram']);
+  assert.deepEqual([panes(), current()], [['general'], ['generalTab']], 'General at first');
+  await tab('routine');
+  assert.deepEqual([panes(), current()], [['routine'], ['routineTab']]);
+
+  await page.receive({ type: 'hub_info', features: ['flow'] });
+  assert.deepEqual(tabs(), ['General', 'Webhook', 'Telegram']);
+  assert.deepEqual([panes(), current()], [['general'], ['generalTab']]);
+  assert.equal($('#generalFeatures').hidden, true);
+  const before = reads(FEATURES);
+  await page.receive({ type: 'hub_info', features: ['feature_settings'] });
+  assert.deepEqual(panes(), ['general'], 'getting the access back moves nothing');
+  assert.equal($('#generalFeatures').hidden, false);
+  assert.equal(reads(FEATURES), before + 1, 'its rows are on screen again');
+
+  await tab('telegram');
+  await page.receive({ type: 'hub_info', features: [] });
+  assert.deepEqual(panes(), ['telegram']);
+});
+
+test('Settings open on the tab that was seen last', async () => {
+  const { page, open, close, tab, panes } = await load();
+  await open();
+  await tab('webhook');
+  await close();
+  assert.equal(page.state.view, 'chat');
+  await open();
+  assert.deepEqual(panes(), ['webhook']);
+  assert.equal(openSettings('routine'), true);
+  await settle();
+  assert.deepEqual(panes(), ['routine'], 'also when they are open');
+});
+
+test('the arrow keys move between the tabs that are there', async () => {
+  const { page, $, open, panes } = await load();
+  await open();
+  const to = async (key: string) => { await page.key(key); return [page.document.activeElement.id, ...panes()]; };
+  $('#generalTab').focus();
+  assert.deepEqual(await to('ArrowRight'), ['routineTab', 'routine']);
+  assert.deepEqual(await to('End'), ['telegramTab', 'telegram']);
+  assert.deepEqual(await to('ArrowRight'), ['generalTab', 'general']);
+  assert.deepEqual(await to('ArrowLeft'), ['telegramTab', 'telegram']);
+  assert.deepEqual(await to('Home'), ['generalTab', 'general']);
+  await page.key('ArrowRight', { altKey: true });
+  assert.deepEqual(panes(), ['general'], 'a shortcut of the browser');
+  await page.receive({ type: 'hub_info', features: [] });
+  assert.deepEqual(await to('ArrowRight'), ['webhookTab', 'webhook']);
+  assert.deepEqual(['general', 'routine', 'webhook', 'telegram'].map((name) => $('#' + name + 'Tab').tabIndex), [-1, -1, 0, -1]);
+});
+
+test('a dashboard that may not change features sees three tabs', async () => {
+  const { $, open, tab, tabs, panes, reads, focusWindow, push } = await load({ features: ['flow'] });
+  await open();
+  assert.deepEqual(tabs(), ['General', 'Webhook', 'Telegram']);
+  assert.deepEqual(panes(), ['general']);
+  assert.equal($('#generalFeatures').hidden, true);
+  assert.equal($('#language').disabled, false);
+  for (const name of ['webhook', 'telegram', 'general']) {
+    await tab(name);
+    assert.deepEqual(panes(), [name]);
+  }
+  await push();
+  await focusWindow();
+  assert.deepEqual([reads(FEATURES), reads(LOGINS)], [0, 0]);
+});
+
+test('a hub_info while the settings are closed opens nothing', async () => {
+  const { page, reads } = await load({ features: [] });
+  await page.receive({ type: 'hub_info', features: ['feature_settings'] });
+  assert.equal(page.state.view, 'chat');
+  assert.equal(reads(FEATURES), 0);
 });
 
 test('webhooks that cannot be read are never saved over', async () => {
-  const { $, open, posts, replies, urls } = load();
+  const { page, $, open, tab, posts, replies, urls } = await load();
   replies['GET /api/webhooks'] = broken;
   await open();
-  assert.equal($('#webhookStatus').textContent, BROKEN);
-  assert.equal($('#webhookStatus').style.display, 'block');
+  await tab('webhook');
+  assert.equal(page.text('#webhookStatus'), BROKEN);
   assert.equal($('#webhookSave').disabled, true);
   assert.equal($('#webhookAdd').disabled, true);
-  assert.equal($('#webhookList').innerHTML, '', 'an unread list is not shown as an empty one');
-  $('#webhookSave').click();
-  await settle();
+  assert.equal($('#webhookEmpty').hidden, true, 'an unread list is not shown as an empty one');
+  assert.deepEqual(urls(), []);
+  await page.click('#webhookSave');
   assert.deepEqual(posts(), []);
 
-  replies['GET /api/webhooks'] = () => { throw new TypeError('Failed to fetch'); };
-  $('#settingsCancel1').click();
-  await settle();
-  assert.equal($('#webhookStatus').textContent, 'Connection error.');
+  replies['GET /api/webhooks'] = lost;
+  await page.click('#webhookCancel');
+  assert.equal(page.text('#webhookStatus'), OFFLINE);
   assert.equal($('#webhookSave').disabled, true);
 
+  replies['GET /api/webhooks'] = () => ({ body: {} });
+  await page.click('#webhookCancel');
+  assert.equal(page.text('#webhookStatus'), 'The saved webhooks could not be read');
+
   replies['GET /api/webhooks'] = () => ({ body: { webhooks: [{ url: 'https://hooks.test/back' }] } });
-  $('#settingsCancel1').click();
-  await settle();
+  await page.click('#webhookCancel');
   assert.deepEqual(urls(), ['https://hooks.test/back']);
   assert.equal($('#webhookSave').disabled, false);
   assert.equal($('#webhookAdd').disabled, false);
-  assert.equal($('#webhookStatus').style.display, 'none');
+  assert.equal(page.text('#webhookStatus'), '');
 });
 
 test('Save stays disabled until the webhooks are read', async () => {
-  const { $, open, replies, posts } = load();
+  const { page, $, open, replies, posts } = await load();
   const read = deferred();
   replies['GET /api/webhooks'] = () => read.promise;
   await open();
   assert.equal($('#webhookSave').disabled, true);
-  $('#webhookSave').click();
+  assert.equal($('#webhookEmpty').hidden, true);
+  await page.click('#webhookSave');
   read.resolve({ body: { webhooks: [] } });
   await settle();
   assert.equal($('#webhookSave').disabled, false);
+  assert.equal($('#webhookEmpty').hidden, false);
   assert.deepEqual(posts(), []);
 });
 
 test('saving webhooks stays on the settings screen and shows the result', async () => {
-  const { ctx, $, open, posts, replies, urls } = load();
+  const { page, $, all, server, open, posts, replies, urls, dropFocus } = await load();
+  server.webhooks = [{ url: 'https://hooks.test/saved', headers: { 'X-Kept': 'yes' } }];
   await open();
   assert.deepEqual(urls(), ['https://hooks.test/saved']);
-  $('#webhookAdd').click();
-  const added = $('#webhookList').querySelectorAll('input')[1];
-  added.value = 'https://hooks.test/new';
-  added.fire('input');
-  $('#webhookAdd').click();
+  await page.click('#webhookAdd');
+  assert.equal(all('#webhookList input')[1].getAttribute('aria-label'), 'Webhook address');
+  assert.equal(page.text(all('#webhookList button')[1]), 'Remove');
+  page.type(all('#webhookList input')[1], 'https://hooks.test/new');
+  await page.click('#webhookAdd');
 
   replies['POST /api/webhooks'] = broken;
-  $('#webhookSave').click();
-  await settle();
-  assert.equal($('#webhookStatus').textContent, BROKEN);
-  assert.equal(ctx.currentView(), 'settings');
+  await page.click('#webhookSave');
+  assert.equal(page.text('#webhookStatus'), BROKEN);
+  assert.equal(page.state.view, 'settings');
   assert.equal($('#webhookSave').disabled, false, 'a refused save can be tried again');
 
   const post = deferred();
   replies['POST /api/webhooks'] = () => post.promise;
-  $('#webhookSave').click();
-  await settle();
+  $('#webhookSave').focus();
+  await page.click('#webhookSave');
   assert.equal($('#webhookSave').disabled, true);
+  dropFocus();
   post.resolve({ body: { ok: true } });
   await settle();
-  assert.equal($('#webhookStatus').textContent, 'Saved');
-  assert.equal(ctx.currentView(), 'settings');
-  assert.deepEqual(posts().at(-1)!.body, { webhooks: [{ url: 'https://hooks.test/saved' }, { url: 'https://hooks.test/new' }] });
+  assert.equal(page.text('#webhookStatus'), 'Saved');
+  same(page.document.activeElement, $('#webhookSave'));
+  assert.equal(page.state.view, 'settings');
+  assert.deepEqual(posts().at(-1).body, {
+    webhooks: [{ url: 'https://hooks.test/saved', headers: { 'X-Kept': 'yes' } }, { url: 'https://hooks.test/new' }],
+  });
 });
 
 test('Saved goes away once the webhooks are changed again', async () => {
-  const { $, open, replies } = load();
+  const { page, all, open, replies } = await load();
   await open();
-  const boxes = () => $('#webhookList').querySelectorAll('input');
-  const status = $('#webhookStatus');
-  const edits: Record<string, () => void> = {
-    add: () => $('#webhookAdd').click(),
-    edit: () => { boxes()[0].value = 'https://hooks.test/edited'; boxes()[0].fire('input'); },
-    remove: () => $('#webhookList').querySelectorAll('[data-rm]')[0].click(),
+  const status = () => page.text('#webhookStatus');
+  const edits: Record<string, () => unknown> = {
+    add: () => page.click('#webhookAdd'),
+    edit: () => page.type(all('#webhookList input')[0], 'https://hooks.test/edited'),
+    remove: () => page.click('#webhookList button'),
   };
-  for (const [name, change] of Object.entries(edits)) {
-    $('#webhookSave').click();
-    await settle();
-    assert.deepEqual([status.textContent, status.style.display], ['Saved', 'block'], name);
-    change();
-    assert.equal(status.style.display, 'none', name);
+  for (const [name, edit] of Object.entries(edits)) {
+    await page.click('#webhookSave');
+    assert.equal(status(), 'Saved', name);
+    await edit();
+    assert.equal(status(), '', name);
   }
 
-  $('#webhookAdd').click();
-  for (const [name, change] of Object.entries(edits)) {
+  await page.click('#webhookAdd');
+  for (const [name, edit] of Object.entries(edits)) {
     const post = deferred();
     replies['POST /api/webhooks'] = () => post.promise;
-    $('#webhookSave').click();
-    change();
+    await page.click('#webhookSave');
+    await edit();
     post.resolve({ body: { ok: true } });
     await settle();
-    assert.equal(status.style.display, 'none', name + ' during the save');
+    assert.equal(status(), '', name + ' during the save');
   }
   const refused = deferred();
   replies['POST /api/webhooks'] = () => refused.promise;
-  $('#webhookSave').click();
-  edits.add();
+  await page.click('#webhookSave');
+  await edits.add();
   refused.resolve(broken());
   await settle();
-  assert.deepEqual([status.textContent, status.style.display], [BROKEN, 'block'], 'a refusal is still shown');
+  assert.equal(status(), BROKEN, 'a refusal is still shown');
 });
 
 test('a saved webhook URL with quotes shows as text and adds no attribute', async () => {
-  const { $, open, server, urls } = load();
-  const names = () => Object.keys($('#webhookList').querySelectorAll('input')[0].attributes);
+  const { page, all, open, server, urls } = await load();
+  const names = () => all('#webhookList input')[0].getAttributeNames();
   await open();
   const plain = names();
   const url = 'https://hooks.test/x" onfocus="alert(1)" autofocus="';
   server.webhooks = [{ url }];
-  $('#settingsCancel1').click();
-  await settle();
+  await page.click('#webhookCancel');
   assert.deepEqual(urls(), [url]);
   assert.deepEqual(names(), plain);
 });
 
 test('Cancel reads the saved webhooks again', async () => {
-  const { ctx, $, open, reads, urls, posts } = load();
+  const { page, $, open, reads, urls, posts } = await load();
   await open();
-  $('#webhookList').querySelectorAll('[data-rm]')[0].click();
+  await page.click('#webhookList button');
   assert.deepEqual(urls(), []);
-  $('#webhookAdd').click();
-  $('#settingsCancel1').click();
-  await settle();
+  assert.equal($('#webhookEmpty').hidden, false);
+  await page.click('#webhookAdd');
+  assert.equal($('#webhookEmpty').hidden, true);
+  await page.click('#webhookCancel');
   assert.equal(reads('/api/webhooks'), 2);
   assert.deepEqual(urls(), ['https://hooks.test/saved']);
-  assert.equal(ctx.currentView(), 'settings');
+  assert.equal(page.state.view, 'settings');
   assert.deepEqual(posts(), []);
 });
 
 test('a late first read does not replace a newer one', async () => {
-  const { $, open, replies, urls } = load();
+  const { page, $, open, replies, urls } = await load();
   const first = deferred();
   replies['GET /api/webhooks'] = () => first.promise;
   await open();
   replies['GET /api/webhooks'] = () => ({ body: { webhooks: [{ url: 'https://hooks.test/newer' }] } });
-  $('#settingsCancel1').click();
-  await settle();
+  await page.click('#webhookCancel');
   first.resolve(broken());
   await settle();
   assert.deepEqual(urls(), ['https://hooks.test/newer']);
   assert.equal($('#webhookSave').disabled, false);
-  assert.equal($('#webhookStatus').style.display, 'none');
+  assert.equal(page.text('#webhookStatus'), '');
 });
 
 test('opening the settings again during a save keeps what is being saved', async () => {
-  const { $, open, replies, urls } = load();
+  const { page, $, open, close, replies, urls } = await load();
   await open();
   const post = deferred();
   replies['POST /api/webhooks'] = () => post.promise;
-  $('#webhookList').querySelectorAll('[data-rm]')[0].click();
-  $('#webhookSave').click();
-  $('#settingsToggle').click();
+  await page.click('#webhookList button');
+  await page.click('#webhookSave');
+  await close();
   await open();
   assert.deepEqual(urls(), []);
   assert.equal($('#webhookSave').disabled, true);
   post.resolve({ body: { ok: true } });
   await settle();
-  assert.equal($('#webhookStatus').textContent, 'Saved');
+  assert.equal(page.text('#webhookStatus'), 'Saved');
   assert.equal($('#webhookSave').disabled, false);
 });
 
 test('Telegram settings that cannot be read are never saved over', async () => {
-  const { $, open, posts, replies } = load();
+  const { page, $, open, posts, replies, step } = await load();
   replies['GET /api/telegram'] = broken;
   await open();
-  assert.equal($('#tgLoadError').textContent, BROKEN);
-  assert.equal($('#tgLoadError').style.display, 'block');
+  assert.equal(page.text('#tgLoadError'), BROKEN);
+  assert.equal(step(), 'tgStep1');
   assert.equal($('#tgSave').disabled, true);
-  $('#tgBotToken').value = '99999999:typed';
-  $('#tgNextStep2').click();
-  $('#tgChatId').value = '7';
-  $('#tgNextStep3').click();
-  $('#tgSave').click();
-  await settle();
+  page.type('#tgBotToken', '99999999:typed');
+  await page.click('#tgNextStep2');
+  page.type('#tgChatId', '7');
+  await page.click('#tgNextStep3');
+  assert.equal(step(), 'tgStep3');
+  await page.click('#tgSave');
   assert.deepEqual(posts(), []);
-  assert.equal($('#tgLoadError').style.display, 'block', 'the reason stays while Save is disabled');
+  assert.equal(page.text('#tgLoadError'), BROKEN, 'the reason stays while Save is disabled');
 });
 
 test('saving Telegram stays on the settings screen and shows the result', async () => {
-  const { ctx, $, open, posts, replies } = load();
+  const { page, open, posts, replies, step } = await load();
   await open();
-  assert.equal($('#tgLoadError').style.display, 'none');
-  assert.equal($('#tgStep3').style.display, 'block');
+  assert.equal(page.text('#tgLoadError'), '');
+  assert.equal(step(), 'tgStep3');
   replies['POST /api/telegram'] = broken;
-  $('#tgSave').click();
-  await settle();
-  assert.equal($('#tgStatus').textContent, BROKEN);
+  await page.click('#tgSave');
+  assert.equal(page.text('#tgStatus'), BROKEN);
   replies['POST /api/telegram'] = () => ({ body: { ok: true } });
-  $('#tgSave').click();
+  await page.click('#tgSave');
+  assert.equal(page.text('#tgStatus'), 'Saved');
+  assert.equal(page.state.view, 'settings');
+  assert.deepEqual(posts().at(-1).body, { telegram: { botToken: '12345678...', chatId: '42', enabled: true } });
+});
+
+test('a Telegram save that is still out is neither read over nor cancelled', async () => {
+  const { page, $, open, close, reads, replies } = await load();
+  await open();
+  const post = deferred();
+  replies['POST /api/telegram'] = () => post.promise;
+  $('#tgEnabled').checked = false;
+  await page.click('#tgSave');
+  await page.click('#tgCancel');
+  await close();
+  await open();
+  assert.equal(reads('/api/telegram'), 1);
+  assert.deepEqual([$('#tgBotToken').value, $('#tgEnabled').checked, $('#tgSave').disabled], ['12345678...', false, true]);
+  post.resolve({ body: { ok: true } });
   await settle();
-  assert.equal($('#tgStatus').textContent, 'Saved');
-  assert.equal(ctx.currentView(), 'settings');
-  assert.deepEqual(posts().at(-1)!.body, { telegram: { botToken: '12345678...', chatId: '42', enabled: true } });
+  assert.equal(page.text('#tgStatus'), 'Saved');
+  assert.equal($('#tgSave').disabled, false);
+});
+
+test('a late first read of Telegram does not replace a newer one', async () => {
+  const { page, $, open, close, replies, step } = await load();
+  const first = deferred();
+  replies['GET /api/telegram'] = () => first.promise;
+  await open();
+  await close();
+  replies['GET /api/telegram'] = () => ({ body: { telegram: { botToken: '12345678...', chatId: '7', enabled: true } } });
+  await open();
+  first.resolve(broken());
+  await settle();
+  assert.equal(page.text('#tgLoadError'), '');
+  assert.deepEqual([$('#tgChatId').value, step(), $('#tgSave').disabled], ['7', 'tgStep3', false]);
+
+  replies['GET /api/telegram'] = broken;
+  await close();
+  await open();
+  assert.deepEqual([page.text('#tgLoadError'), step(), $('#tgSave').disabled], [BROKEN, 'tgStep1', true], 'an unread one starts over');
+});
+
+test('the dashboard sends the masked token to the hub instead of refusing to save', async () => {
+  const { page, $, open, posts } = await load();
+  await open();
+  assert.equal($('#tgBotToken').value, '12345678...');
+  $('#tgEnabled').checked = false;
+  await page.click('#tgSave');
+  assert.deepEqual(posts(), [{ method: 'POST', url: '/api/telegram', body: { telegram: { botToken: '12345678...', chatId: '42', enabled: false } } }]);
+  assert.equal(page.text('#tgStatus'), 'Saved');
 });
 
 test('Telegram Cancel puts the saved values, the typed token and the step back', async () => {
-  const { ctx, $, open, reads, server } = load();
+  const { page, $, open, reads, server, step } = await load();
   server.telegram = { botToken: '12345678...', chatId: '', enabled: false };
   await open();
-  assert.equal($('#tgStep2').style.display, 'block');
-  $('#tgBotToken').value = '99999999:typed';
-  $('#tgChatId').value = '7';
-  $('#tgNextStep3').click();
+  assert.equal(step(), 'tgStep2');
+  page.type('#tgBotToken', '99999999:typed');
+  page.type('#tgChatId', '7');
+  await page.click('#tgNextStep3');
   $('#tgEnabled').checked = true;
-  $('#settingsCancel2').click();
-  await settle();
+  $('#tgCancel').focus();
+  await page.click('#tgCancel');
   assert.equal(reads('/api/telegram'), 2);
   assert.equal($('#tgBotToken').value, '12345678...');
   assert.equal($('#tgChatId').value, '');
   assert.equal($('#tgEnabled').checked, false);
-  assert.equal($('#tgStep2').style.display, 'block');
-  assert.equal($('#tgStep3').style.display, 'none');
-  assert.equal(ctx.currentView(), 'settings');
+  assert.equal(step(), 'tgStep2');
+  same(page.document.activeElement, $('#tgStep2'), 'the pressed button is gone');
+  assert.equal(page.state.view, 'settings');
+});
+
+test('the Telegram steps go on only with a value, and the summary never shows the whole token', async () => {
+  const { page, $, open, server, step } = await load();
+  server.telegram = { chatId: '', enabled: false };
+  await open();
+  assert.equal(step(), 'tgStep1');
+  await page.click('#tgNextStep2');
+  assert.deepEqual([step(), $('#tgBotToken').getAttribute('aria-invalid')], ['tgStep1', 'true']);
+  page.type('#tgBotToken', ' 99999999:typed ');
+  await page.click('#tgNextStep2');
+  assert.deepEqual([step(), $('#tgBotToken').getAttribute('aria-invalid')], ['tgStep2', 'false']);
+  same(page.document.activeElement, $('#tgStep2'), 'the pressed button is gone');
+  await page.click('#tgNextStep3');
+  assert.deepEqual([step(), $('#tgChatId').getAttribute('aria-invalid')], ['tgStep2', 'true']);
+  page.type('#tgChatId', ' -1007 ');
+  await page.click('#tgNextStep3');
+  assert.equal(step(), 'tgStep3');
+  assert.equal(page.text('#tgSummary'), 'Bot token 99999999... Chat ID -1007');
+  assert.doesNotMatch(page.text('#tgStep3'), /typed/);
+  await page.click('#tgSave');
+  assert.equal(page.text('#tgStatus'), 'Saved');
+  await page.click('#tgBackStep2');
+  await page.click('#tgNextStep3');
+  assert.equal(page.text('#tgStatus'), '', 'what was saved may be another one now');
+  await page.click('#tgBackStep2');
+  await page.click('#tgBackStep1');
+  assert.equal(step(), 'tgStep1');
+});
+
+test('Detect lists the chats and a press fills in the chat ID', async () => {
+  const { page, $, all, open, server, replies, posts, step } = await load();
+  server.telegram = { botToken: '12345678...', chatId: '', enabled: false };
+  await open();
+  assert.equal(step(), 'tgStep2');
+  const status = () => page.text('#tgDetectStatus');
+  const detect = 'POST /api/telegram/detect';
+  await page.click('#tgDetect');
+  assert.equal(status(), 'Enter the full bot token first', 'the saved one is masked');
+  $('#tgBotToken').value = '';
+  await page.click('#tgDetect');
+  assert.equal(status(), 'Enter the full bot token first');
+  assert.deepEqual(posts(), []);
+
+  $('#tgBotToken').value = '99999999:typed';
+  const answer = deferred();
+  replies[detect] = () => answer.promise;
+  await page.click('#tgDetect');
+  assert.equal(status(), 'Detecting…');
+  answer.resolve({ body: { ok: true, chats: [{ id: '42', name: '<b>Me</b>', type: 'private' }, { id: '-7', name: 'Team', type: 'group' }] } });
+  await settle();
+  assert.deepEqual(posts().map((c: any) => c.body), [{ botToken: '99999999:typed' }]);
+  assert.equal(status(), 'Found 2 chat(s). Pick one');
+  const chats = all('#tgChatList button');
+  assert.equal(chats[0].querySelectorAll('b').length, 1, 'the name is text');
+  assert.match(chats[0].textContent, /<b>Me<\/b>.*private.*42/s);
+  await page.click(chats[1]);
+  assert.equal($('#tgChatId').value, '-7');
+  assert.deepEqual(all('#tgChatList button').map((el) => el.getAttribute('aria-pressed')), ['false', 'true']);
+
+  const older = deferred();
+  replies[detect] = () => older.promise;
+  await page.click('#tgDetect');
+  replies[detect] = lost;
+  await page.click('#tgDetect');
+  older.resolve({ body: { ok: true, chats: [{ id: '1', name: 'Old', type: 'private' }] } });
+  await settle();
+  assert.deepEqual([status(), all('#tgChatList button').length], [OFFLINE, 0], 'the newer press counts');
+
+  for (const [reply, reason] of [
+    [() => ({ body: { ok: true, chats: [] } }), 'No messages found. Send your bot a message first'],
+    [() => ({ status: 400, body: { error: 'Unauthorized' } }), 'Unauthorized'],
+    [lost, OFFLINE],
+  ] as const) {
+    replies[detect] = reply;
+    await page.click('#tgDetect');
+    assert.equal(status(), reason);
+    assert.equal(all('#tgChatList button').length, 0);
+  }
+});
+
+test('the Telegram test says what came of it', async () => {
+  const { page, $, open, replies, posts } = await load();
+  await open();
+  const sending = 'POST /api/telegram/test';
+  for (const [reply, reason] of [
+    [() => ({ body: { ok: true } }), 'Test sent. Check your Telegram'],
+    [() => ({ status: 400, body: { error: 'chat not found' } }), 'chat not found'],
+    [() => ({ status: 500, body: {} }), 'The test failed'],
+    [lost, OFFLINE],
+  ] as const) {
+    replies[sending] = reply;
+    await page.click('#tgTest');
+    assert.equal(page.text('#tgStatus'), reason);
+  }
+  assert.deepEqual(posts()[0].body, { botToken: '12345678...', chatId: '42' });
+  const before = posts().length;
+  $('#tgChatId').value = ' ';
+  for (const button of ['#tgTest', '#tgSave']) {
+    await page.click(button);
+    assert.equal(page.text('#tgStatus'), 'Enter both the bot token and the chat ID');
+  }
+  assert.equal(posts().length, before);
 });
 
 test('focus retries the visible failed pane and leaves healthy panes and their drafts alone', async () => {
-  const { $, page, replies, open, reads, urls } = load();
+  const { page, $, all, replies, open, close, tab, reads, urls, focusWindow } = await load();
   const webhook = '/api/webhooks';
   const telegram = '/api/telegram';
   replies['GET ' + webhook] = broken;
   replies['GET ' + telegram] = broken;
-  const focus = async () => { page.fire('focus'); await settle(); };
   await open();
-  $('#settingsToggle').click();
-  await focus();
+  await tab('webhook');
+  await close();
+  await focusWindow();
   assert.deepEqual([reads(webhook), reads(telegram)], [1, 1]);
   await open();
 
   const retry = deferred();
   replies['GET ' + webhook] = () => retry.promise;
-  await focus();
-  await focus();
+  await focusWindow();
+  await focusWindow();
   assert.deepEqual([reads(webhook), reads(telegram)], [3, 2]);
   assert.equal($('#webhookSave').disabled, true);
   retry.resolve({ body: { webhooks: [{ url: 'https://hooks.test/repaired' }] } });
   await settle();
-  assert.equal($('#webhookStatus').style.display, 'none');
+  assert.equal(page.text('#webhookStatus'), '');
   assert.equal($('#webhookSave').disabled, false);
   assert.equal($('#webhookAdd').disabled, false);
   assert.deepEqual(urls(), ['https://hooks.test/repaired']);
-  const draft = $('#webhookList').querySelectorAll('input')[0];
-  draft.value = 'https://hooks.test/draft';
-  draft.fire('input');
-  await focus();
+  page.type(all('#webhookList input')[0], 'https://hooks.test/draft');
+  await focusWindow();
   assert.deepEqual([reads(webhook), reads(telegram)], [3, 2]);
   assert.deepEqual(urls(), ['https://hooks.test/draft']);
 });
 
 test('Telegram focus recovery preserves edits from before and during the retry', async () => {
-  const { $, page, replies, open, reads, posts, server } = load();
+  const { page, $, replies, open, tab, reads, posts, server, step, focusWindow } = await load();
   const telegram = '/api/telegram';
   replies['GET ' + telegram] = broken;
   await open();
-  $('#navTelegram').click();
+  await tab('telegram');
   assert.equal($('#tgSave').disabled, true);
-  $('#tgBotToken').value = '99999999:typed';
-  $('#tgNextStep2').click();
-  $('#tgChatId').value = '7';
-  $('#tgNextStep3').click();
-  $('#tgEnabled').checked = true;
+  page.type('#tgBotToken', '99999999:typed');
+  await page.click('#tgNextStep2');
+  page.type('#tgChatId', '7');
+  await page.click('#tgNextStep3');
+  $('#tgEnabled').checked = false;
 
-  page.fire('focus');
-  await settle();
+  await focusWindow();
   assert.equal(reads(telegram), 2);
   assert.equal($('#tgSave').disabled, true);
-  assert.equal($('#tgStep3').style.display, 'block');
+  assert.equal(step(), 'tgStep3');
   const retry = deferred();
   replies['GET ' + telegram] = () => retry.promise;
-  page.fire('focus');
+  await focusWindow();
+  await page.click('#tgBackStep2');
+  page.type('#tgChatId', '8');
+  await page.click('#tgNextStep3');
+  retry.resolve({ body: { telegram: { ...server.telegram, enabled: true } } });
   await settle();
-  $('#tgBackStep2').click();
-  $('#tgChatId').value = '8';
-  $('#tgNextStep3').click();
-  retry.resolve({ body: { telegram: { ...server.telegram, enabled: false } } });
-  await settle();
-  assert.equal($('#tgLoadError').style.display, 'none');
+  assert.equal(page.text('#tgLoadError'), '');
   assert.equal($('#tgSave').disabled, false);
-  assert.equal($('#tgStep3').style.display, 'block');
-  assert.equal($('#tgSummaryChatId').textContent, '8');
-  assert.equal($('#tgSummaryToken').textContent, '99999999...');
-  assert.deepEqual([$('#tgBotToken').value, $('#tgChatId').value, $('#tgEnabled').checked], ['99999999:typed', '8', true]);
+  assert.equal(step(), 'tgStep3');
+  assert.equal(page.text('#tgSummary'), 'Bot token 99999999... Chat ID 8');
+  assert.deepEqual([$('#tgBotToken').value, $('#tgChatId').value, $('#tgEnabled').checked], ['99999999:typed', '8', false]);
 
-  $('#tgBackStep2').click();
-  $('#tgChatId').value = '9';
-  page.fire('focus');
-  await settle();
+  await page.click('#tgBackStep2');
+  page.type('#tgChatId', '9');
+  await focusWindow();
   assert.deepEqual([reads(telegram), reads('/api/webhooks')], [3, 1]);
   assert.equal($('#tgChatId').value, '9');
-  assert.equal($('#tgStep2').style.display, 'block');
+  assert.equal(step(), 'tgStep2');
   assert.deepEqual(posts(), []);
 });
 
-function loadFeatureView() {
-  const ctx: Record<string, any> = {};
-  vm.createContext(ctx);
-  vm.runInContext(slice('  // --- settings helpers ---', '  // --- end settings helpers ---'), ctx);
-  // Copied out of the sandbox: its objects have other prototypes.
-  return (features: any, logins: any = null, busy = new Map<string, boolean>()) =>
-    JSON.parse(JSON.stringify(ctx.featureView(features, logins, busy)));
-}
-const SWITCHES = ['codex', 'agy', 'flow', 'gpt', 'gemini', 'fullAccess'];
-
 test('featureView words every Codex status and the sign-in', () => {
-  const view = loadFeatureView();
   const notes: Record<string, string> = {
     off: 'Off',
     running: 'Running',
@@ -678,42 +769,41 @@ test('featureView words every Codex status and the sign-in', () => {
   };
   for (const [status, text] of Object.entries(notes)) {
     const enabled = !['off', 'stopping'].includes(status);
-    const { codex } = view({ ...featureState(), codex: { enabled, status } });
-    assert.deepEqual(codex, { on: enabled, disabled: false, note: 'Show Codex chats on the dashboard · ' + text });
+    const { codex } = viewOf({ ...featureState(), codex: { enabled, status } });
+    assert.deepEqual(codex, { on: enabled, disabled: false, note: 'Shows Codex chats on the dashboard · ' + text });
   }
-  const signedOut = view(featureState(), { claude: 'in', codex: 'out', gemini: 'out' });
-  assert.equal(signedOut.codex.note, 'Show Codex chats on the dashboard · Running · Not signed in: run codex login');
+  const signedOut = viewOf(featureState(), { claude: 'in', codex: 'out', gemini: 'out' });
+  assert.equal(signedOut.codex.note, 'Shows Codex chats on the dashboard · Running · Not signed in. Run codex login');
   assert.equal(signedOut.agy.note,
-    'Show agy windows on the dashboard · Restart open agy windows after changing · Not signed in: run agy login');
-  const codexRunning = 'Show Codex chats on the dashboard · Running';
-  const agyRestart = 'Show agy windows on the dashboard · Restart open agy windows after changing';
+    'Shows agy windows on the dashboard · Restart open agy windows after changing this · Not signed in. Run agy login');
+  const codexRunning = 'Shows Codex chats on the dashboard · Running';
+  const agyRestart = 'Shows agy windows on the dashboard · Restart open agy windows after changing this';
   for (const [login, text] of [['in', ' · Signed in'], ['unknown', ' · Sign-in status unavailable'], ['missing', '']]) {
-    const { codex, agy } = view(featureState(), { claude: 'in', codex: login, gemini: login });
+    const { codex, agy } = viewOf(featureState(), { claude: 'in', codex: login, gemini: login });
     assert.deepEqual([codex.note, agy.note], [codexRunning + text, agyRestart + text], login);
   }
-  const unread = view(featureState(), null);
+  const unread = viewOf(featureState(), null);
   assert.deepEqual([unread.codex.note, unread.agy.note], [codexRunning, agyRestart], 'nothing before the first read');
+  assert.equal(viewOf({ ...featureState(), codex: { enabled: true, status: 'of a newer hub' } }).codex.note, 'Shows Codex chats on the dashboard');
 });
 
-test('featureView words the Claude sign-in in the Models in Flow line', () => {
-  const view = loadFeatureView();
+test('featureView words the Claude sign-in in the line of the AIs', () => {
   const notes: Record<string, string> = {
     in: ' · Claude is signed in',
     unknown: ' · Claude sign-in status unavailable',
-    out: ' · Claude is not signed in: run claude auth login',
+    out: ' · Claude is not signed in. Run claude auth login',
     missing: ' · Claude Code was not found on this PC',
   };
   for (const [claude, text] of Object.entries(notes)) {
-    assert.equal(view(featureState(), { claude, codex: 'in', gemini: 'in' }).models.note, 'Claude is always available' + text);
+    assert.equal(viewOf(featureState(), { claude, codex: 'in', gemini: 'in' }).ais.note, 'Claude is always available' + text);
   }
-  assert.equal(view(featureState(), null).models.note, 'Claude is always available');
+  assert.equal(viewOf(featureState(), null).ais.note, 'Claude is always available');
 });
 
 test('featureView words the agy setup and only blocks what the hub refuses', () => {
-  const view = loadFeatureView();
-  const agy = (state: any) => view({ ...featureState(), agy: { enabled: state.setup === 'on', installed: true, ...state } }).agy;
-  const text = (rest: string) => 'Show agy windows on the dashboard · ' + rest;
-  const restart = text('Restart open agy windows after changing');
+  const agy = (state: any) => viewOf({ ...featureState(), agy: { enabled: state.setup === 'on', installed: true, ...state } }).agy;
+  const text = (rest: string) => 'Shows agy windows on the dashboard · ' + rest;
+  const restart = text('Restart open agy windows after changing this');
   assert.deepEqual(agy({ setup: 'on' }), { on: true, disabled: false, note: restart });
   assert.deepEqual(agy({ setup: 'off' }), { on: false, disabled: false, note: restart });
   assert.deepEqual(agy({ setup: 'partial' }), { on: false, disabled: false, note: text('Partly set up. Turn it on to repair') });
@@ -724,107 +814,123 @@ test('featureView words the agy setup and only blocks what the hub refuses', () 
   assert.deepEqual(agy({ setup: 'off', installed: false }), { on: false, disabled: true, note: missing });
   assert.deepEqual(agy({ setup: 'on', installed: false }), { on: true, disabled: false, note: missing });
   assert.deepEqual(agy({ setup: 'partial', installed: false }),
-    { on: false, disabled: true, note: missing + '. Run claude-alarm agy uninstall to remove what is left' });
+    { on: false, disabled: true, note: missing + ' · Run claude-alarm agy uninstall to remove what is left' });
 });
 
-test('featureView shows the Flow rows only while Flow is on', () => {
-  const view = loadFeatureView();
-  const off = view({ ...featureState(), flow: { enabled: false } });
+test('featureView shows the rows of Routine only while it is on', () => {
+  const off = viewOf({ ...featureState(), flow: { enabled: false } });
   assert.deepEqual(Object.keys(off).sort(), ['agy', 'codex', 'flow']);
-  assert.deepEqual(off.flow, { on: false, disabled: false, note: 'Run multi-step work from the dashboard' });
+  assert.deepEqual(off.flow, { on: false, disabled: false, note: 'Hands multi-step work to Claude, Codex and Gemini' });
 
   const state = featureState();
-  const on = view(state);
+  const on = viewOf(state);
   assert.equal(on.flow.on, true);
-  assert.equal(on.models.note, 'Claude is always available');
+  assert.equal(on.ais.note, 'Claude is always available');
   assert.equal(on.repos.note, '');
   assert.deepEqual(on.fullAccess,
-    { on: false, disabled: false, note: 'Agents run commands without asking and can change files outside the worktree' });
+    { on: false, disabled: false, note: 'AIs run commands without asking and can change files outside the worktree' });
   state.flow.repos = [];
-  assert.equal(view(state).repos.note, 'No repositories yet. Add one to start a flow.');
+  assert.equal(viewOf(state).repos.note, 'No repositories yet. Add one to start a routine');
 
   state.flow.ais = { codex: { on: true, installed: false }, gemini: { on: false, installed: false } };
-  const missing = view(state, { claude: 'out', codex: 'missing', gemini: 'missing' });
+  const missing = viewOf(state, { claude: 'out', codex: 'missing', gemini: 'missing' });
   assert.equal(missing.gpt.on, true);
   assert.equal(missing.gpt.disabled, false, 'one that is on can still be turned off');
   assert.equal(missing.gemini.disabled, true);
-  assert.equal(missing.models.note,
-    'Claude is always available · Claude is not signed in: run claude auth login · GPT is not installed · Gemini is not installed');
-  assert.equal(view(featureState(), { claude: 'missing' }).models.note,
+  assert.equal(missing.ais.note,
+    'Claude is always available · Claude is not signed in. Run claude auth login · GPT is not installed · Gemini is not installed');
+  assert.equal(viewOf(featureState(), { claude: 'missing' }).ais.note,
     'Claude is always available · Claude Code was not found on this PC');
 });
 
 test('featureView locks everything before the first read and while config.json is broken', () => {
-  const view = loadFeatureView();
-  const unread = view(null);
-  assert.deepEqual(unread.codex, { on: false, disabled: true, note: 'Show Codex chats on the dashboard' });
+  const unread = viewOf(null);
+  assert.deepEqual(unread.codex, { on: false, disabled: true, note: 'Shows Codex chats on the dashboard' });
   for (const row of ['agy', 'flow']) assert.equal(unread[row].disabled, true, row);
-  const locked = view({ ...featureState(), configProblem: BROKEN });
-  for (const row of [...SWITCHES, 'repos']) assert.equal(locked[row].disabled, true, row);
+  const locked = viewOf({ ...featureState(), configProblem: BROKEN });
+  for (const row of [...SWITCHES, 'pauseAt', 'repos']) assert.equal(locked[row].disabled, true, row);
   assert.equal(locked.codex.on, true);
 });
 
 test('featureView keeps the pressed value of a busy row', () => {
-  const rows = loadFeatureView()(featureState(), null, new Map([['codex', false], ['gemini', true]]));
+  const rows = viewOf(featureState(), null, new Map([['codex', false], ['gemini', true]]));
   assert.deepEqual([rows.codex.on, rows.codex.disabled], [false, true]);
   assert.deepEqual([rows.gemini.on, rows.gemini.disabled], [true, true]);
   assert.equal(rows.flow.disabled, false);
 });
 
-test('every switch is a named switch in the page', () => {
+test('every switch is a named switch in the page', async () => {
+  const { page, $, openRoutine } = await load();
   const names: Record<string, string> = {
-    codex: 'Codex (GPT)', agy: 'Gemini (agy)', flow: 'Flow',
-    gpt: 'Models in Flow: GPT', gemini: 'Models in Flow: Gemini', fullAccess: 'Allow implementation (full access)',
+    codex: 'Codex (GPT)', agy: 'Gemini (agy)', flow: 'Use Routine',
+    gpt: 'AIs to use GPT', gemini: 'AIs to use Gemini', fullAccess: 'Allow implementation (full access)',
   };
+  const texts = (el: any, name: string) => el.getAttribute(name).split(' ').map((id: string) => page.text('#' + id)).join(' ');
   for (const [row, name] of Object.entries(names)) {
-    const tag = html.match(new RegExp('<button[^>]*\\bid="feature-' + row + '"[^>]*>'))![0];
-    for (const attr of ['type="button"', 'role="switch"', 'aria-checked="false"', `aria-label="${name}"`, ' disabled']) {
-      assert.ok(tag.includes(attr), row + ' has no ' + attr);
-    }
+    const el = $('#feature-' + row);
+    assert.deepEqual(['type', 'role', 'aria-checked'].map((attr) => el.getAttribute(attr)), ['button', 'switch', 'false'], row);
+    assert.equal(el.disabled, true, row);
+    assert.equal(texts(el, 'aria-labelledby'), name);
+    assert.ok(el.getAttribute('aria-describedby').split(' ').includes('feature-' + row + '-error'), row);
   }
+  await openRoutine();
+  assert.match(texts($('#feature-fullAccess'), 'aria-describedby'), /^AIs run commands without asking/);
 });
 
-test('opening Features shows the state and the sign-ins', async () => {
-  const { $, server, reads, openFeatures, shown } = load();
+test('opening Settings shows the state and the sign-ins', async () => {
+  const { page, $, server, reads, open, tab, shown } = await load();
   server.logins.codex = 'out';
   assert.deepEqual(shown('codex'), { on: false, disabled: true, error: '' }, 'locked before it is read');
-  await openFeatures();
+  await open();
   assert.deepEqual(shown('codex'), { on: true, disabled: false, error: '' });
+  assert.match(page.text('#feature-codex-note'), /Running · Not signed in\. Run codex login$/);
+  assert.deepEqual([reads(FEATURES), reads(LOGINS)], [1, 1]);
+  await tab('routine');
   assert.deepEqual(shown('gemini'), { on: false, disabled: false, error: '' });
-  assert.match($('#feature-codex-note').textContent, /Running · Not signed in: run codex login$/);
-  assert.equal($('#featureFlowRows').hidden, false);
-  assert.match($('#repoList').innerHTML, /title="alarm"[\s\S]*C:\\work\\alarm/);
-  assert.equal(reads(FEATURES), 1);
-  assert.equal(reads(LOGINS), 1);
+  assert.equal($('#routineRows').hidden, false);
+  assert.equal(page.text('#repoList'), 'C:\\work\\alarmRemove');
+  assert.equal($('#repoList').firstElementChild.title, 'alarm');
+});
+
+test('while Routine is off its tab shows only the switch', async () => {
+  const { page, $, all, server, openRoutine, press, shown } = await load();
+  const { flow } = server.features;
+  server.features.flow = { enabled: false };
+  await openRoutine();
+  assert.equal($('#routineRows').hidden, true);
+  assert.equal(all('#routinePane .set').filter((row) => !row.closest('[hidden]')).length, 1);
+  assert.deepEqual(shown('flow'), { on: false, disabled: false, error: '' });
+  server.features.flow = flow;
+  await press('flow');
+  assert.equal($('#routineRows').hidden, false);
+  assert.equal(page.text('#routineRows b'), 'AIs to use');
 });
 
 test('the features show while the sign-ins are still being read', async () => {
-  const { replies, openFeatures, shown } = load();
+  const { replies, open, shown } = await load();
   replies['GET ' + LOGINS] = () => new Promise<Reply>(() => {});
-  await openFeatures();
+  await open();
   assert.equal(shown('codex').disabled, false);
 });
 
-test('nothing is read while Features is not on screen, and opening it again shows the new state', async () => {
-  const { $, page, server, reads, open, openFeatures, push, shown } = load();
-  await openFeatures();
-  $('#navWebhook').click();
+test('nothing is read while the features are not on screen, and opening them again shows the new state', async () => {
+  const { server, reads, open, close, tab, push, shown, focusWindow } = await load();
+  await open();
+  await tab('webhook');
   await push();
-  page.fire('focus');
-  $('#settingsToggle').click();
+  await focusWindow();
+  await close();
   server.features.codex = { enabled: false, status: 'off' };
   await push();
-  page.fire('focus');
-  await settle();
+  await focusWindow();
   assert.equal(reads(FEATURES), 1);
   assert.equal(reads(LOGINS), 1);
 
   await open();
-  assert.equal(reads(FEATURES), 1, 'Webhook is still the open pane');
-  $('#navFeatures').click();
-  await settle();
+  assert.equal(reads(FEATURES), 1, 'Webhook is still the open tab');
+  await tab('general');
   assert.equal(shown('codex').on, false);
-  $('#settingsToggle').click();
+  await close();
   server.features.codex = { enabled: true, status: 'waiting' };
   await push();
   await open();
@@ -832,24 +938,24 @@ test('nothing is read while Features is not on screen, and opening it again show
 });
 
 test('a push reads the state; focus and a reconnect read the sign-ins too', async () => {
-  const { ctx, page, sockets, reads, openFeatures, push } = load();
-  await openFeatures();
+  const { page, reads, open, push, focusWindow } = await load();
+  await open();
   await push();
   assert.deepEqual([reads(FEATURES), reads(LOGINS)], [2, 1]);
-  page.fire('focus');
-  await settle();
+  await focusWindow();
   assert.deepEqual([reads(FEATURES), reads(LOGINS)], [3, 2]);
-  ctx.connect();
-  sockets[0].onopen();
-  await settle();
+  await page.drop();
+  await page.reconnect();
   assert.deepEqual([reads(FEATURES), reads(LOGINS)], [4, 3]);
+  await page.receive({ type: 'hub_info', features: ['flow', 'feature_settings'] });
+  assert.deepEqual([reads(FEATURES), reads(LOGINS)], [4, 3], 'also sent when Routine is turned on or off');
 });
 
 test('an older read never replaces a newer one', async () => {
-  const { server, replies, openFeatures, push, shown } = load();
+  const { server, replies, open, push, shown } = await load();
   const first = deferred();
   replies['GET ' + FEATURES] = () => first.promise;
-  await openFeatures();
+  await open();
   const newer = featureState();
   newer.codex = { enabled: false, status: 'off' };
   replies['GET ' + FEATURES] = () => ({ body: newer });
@@ -861,8 +967,8 @@ test('an older read never replaces a newer one', async () => {
 });
 
 test('a switch does not flip back while a newer read is pending', async () => {
-  const { server, replies, posts, openFeatures, push, press, shown } = load();
-  await openFeatures();
+  const { server, replies, posts, open, push, press, shown } = await load();
+  await open();
   const own = deferred();
   const newer = deferred();
   replies['GET ' + FEATURES] = () => own.promise;
@@ -878,34 +984,52 @@ test('a switch does not flip back while a newer read is pending', async () => {
   assert.deepEqual(shown('codex'), { on: false, disabled: false, error: '' });
 });
 
-test('a push during the request keeps the pressed value', async () => {
-  const { $, server, replies, openFeatures, push, press, shown } = load();
-  await openFeatures();
+test('a push during the request keeps the pressed value and gives the focus back', async () => {
+  const { page, $, server, replies, open, push, press, shown, dropFocus } = await load();
+  await open();
   const post = deferred();
-  replies[`POST ${FEATURES}/codex`] = () => post.promise;
+  replies['POST ' + FEATURES + '/codex'] = () => post.promise;
+  $('#feature-codex').focus();
   await press('codex');
+  dropFocus();
   server.features.codex.status = 'waiting';
   await push();
-  assert.match($('#feature-codex-note').textContent, /Waiting for Codex/, 'the new state is on screen');
+  assert.match(page.text('#feature-codex-note'), /Waiting for Codex/, 'the new state is on screen');
   assert.deepEqual(shown('codex'), { on: false, disabled: true, error: '' });
-  assert.equal(shown('flow').disabled, false, 'only the pressed row waits');
+  assert.equal(shown('agy').disabled, false, 'only the pressed row waits');
   server.features.codex = { enabled: false, status: 'off' };
   post.resolve({ body: { ok: true } });
   await settle();
   assert.deepEqual(shown('codex'), { on: false, disabled: false, error: '' });
+  same(page.document.activeElement, $('#feature-codex'));
+
+  for (const leave of [() => $('#language').focus(), () => { $('#language').focus(); $('#language').blur(); }]) {
+    const again = deferred();
+    replies['POST ' + FEATURES + '/codex'] = () => again.promise;
+    $('#feature-codex').focus();
+    await press('codex');
+    dropFocus();
+    leave();
+    const left = page.document.activeElement;
+    again.resolve({ body: { ok: true } });
+    await settle();
+    assert.equal(shown('codex').disabled, false);
+    same(page.document.activeElement, left, 'whoever has gone on is not called back');
+  }
 });
 
 test('a refused switch goes back and shows the reason', async () => {
-  const { replies, reads, openFeatures, press, shown } = load();
+  const { replies, reads, openRoutine, press, shown } = await load();
   const reason = 'A run is in progress (SDD). Cancel it or wait until it stops.';
-  await openFeatures();
-  replies[`POST ${FEATURES}/flow`] = () => ({ status: 409, body: { error: reason } });
+  await openRoutine();
+  const before = reads(FEATURES);
+  replies['POST ' + FEATURES + '/flow'] = () => ({ status: 409, body: { error: reason } });
   await press('flow');
   assert.deepEqual(shown('flow'), { on: true, disabled: false, error: reason });
-  assert.equal(reads(FEATURES), 2, 'the state is read again after a refusal too');
+  assert.equal(reads(FEATURES), before + 1, 'the state is read again after a refusal too');
 
   const post = deferred();
-  replies[`POST ${FEATURES}/flow`] = () => post.promise;
+  replies['POST ' + FEATURES + '/flow'] = () => post.promise;
   await press('flow');
   assert.deepEqual(shown('flow'), { on: false, disabled: true, error: '' }, 'pressing again clears the reason');
   post.resolve({ body: { ok: true } });
@@ -913,57 +1037,77 @@ test('a refused switch goes back and shows the reason', async () => {
 });
 
 test('a lost connection frees the switch, says so and keeps the last state', async () => {
-  const { $, replies, openFeatures, push, press, shown } = load();
-  const lost = () => { throw new TypeError('Failed to fetch'); };
-  await openFeatures();
+  const { page, replies, open, tab, push, press, shown } = await load();
+  await open();
   const read = replies['GET ' + FEATURES];
-  replies[`POST ${FEATURES}/codex`] = lost;
+  replies['POST ' + FEATURES + '/codex'] = lost;
   replies['GET ' + FEATURES] = lost;
   await press('codex');
-  assert.deepEqual(shown('codex'), { on: true, disabled: false, error: 'Connection error' });
-  assert.equal($('#featuresLoadError').textContent, 'Connection error');
+  assert.deepEqual(shown('codex'), { on: true, disabled: false, error: OFFLINE });
+  assert.equal(page.text('#settingsLoadError'), OFFLINE);
+  await tab('webhook');
+  assert.equal(page.text('#settingsLoadError'), '', 'it is about the first two tabs');
+  replies['GET ' + FEATURES] = () => ({ status: 403, body: { error: 'Not from here' } });
+  await tab('routine');
+  assert.equal(page.text('#settingsLoadError'), 'Not from here');
   replies['GET ' + FEATURES] = read;
   await push();
-  assert.equal($('#featuresLoadError').textContent, '');
+  assert.equal(page.text('#settingsLoadError'), '');
 });
 
 test('a failed read during a request does not free the switch', async () => {
-  const { replies, openFeatures, push, press, shown } = load();
-  await openFeatures();
-  replies[`POST ${FEATURES}/codex`] = () => new Promise<Reply>(() => {});
+  const { replies, open, push, press, shown } = await load();
+  await open();
+  replies['POST ' + FEATURES + '/codex'] = () => new Promise<Reply>(() => {});
   await press('codex');
-  replies['GET ' + FEATURES] = () => { throw new TypeError('Failed to fetch'); };
+  replies['GET ' + FEATURES] = lost;
   await push();
   assert.deepEqual(shown('codex'), { on: false, disabled: true, error: '' });
 });
 
 test('a broken config.json locks the switches and says why', async () => {
-  const { $, server, posts, openFeatures, push, press, shown } = load();
+  const { page, $, server, posts, openRoutine, push, press, shown, locked } = await load();
   server.features.configProblem = BROKEN;
-  await openFeatures();
-  assert.equal($('#featuresProblem').textContent, BROKEN + '. Nothing is saved until the file is fixed.');
+  await openRoutine();
   for (const row of SWITCHES) {
     assert.equal(shown(row).disabled, true, row);
     await press(row);
   }
+  assert.deepEqual(locked(), [true, true, true]);
   assert.equal($('#repoAdd').disabled, true);
-  assert.equal($('#repoList').querySelectorAll('[data-rm]')[0].disabled, true);
-  $('#repoPath').value = 'C:\\work\\new';
-  $('#repoPath').fire('keydown', { key: 'Enter' });
-  await settle();
+  assert.equal($('#repoList [data-rm]').disabled, true);
+  page.type('#repoPath', 'C:\\work\\new');
+  await page.key('Enter');
   assert.deepEqual(posts(), []);
   delete server.features.configProblem;
   await push();
-  assert.equal($('#featuresProblem').textContent, '');
+  assert.equal(page.text('#settingsProblem'), '');
   assert.equal($('#repoAdd').disabled, false);
-  assert.equal($('#repoList').querySelectorAll('[data-rm]')[0].disabled, false);
+  assert.equal($('#repoList [data-rm]').disabled, false);
+});
+
+test('a broken config.json is told on both tabs', async () => {
+  const { page, server, open, tab } = await load();
+  server.features.configProblem = BROKEN;
+  await open();
+  const told = BROKEN + '. Nothing is saved until the file is fixed';
+  assert.equal(page.text('#settingsProblem'), told);
+  await tab('routine');
+  assert.equal(page.text('#settingsProblem'), told);
+  await tab('webhook');
+  assert.equal(page.text('#settingsProblem'), '', 'Webhook and Telegram tell it themselves');
+  await tab('general');
+  await page.receive(korean);
+  assert.equal(page.text('#settingsProblem'), BROKEN + '. 파일을 고칠 때까지 아무것도 저장하지 않습니다');
+  await page.receive({ type: 'hub_info', features: [] });
+  assert.equal(page.text('#settingsProblem'), '', 'nothing of it is left to change here');
 });
 
 test('every switch asks for the opposite of what it shows', async () => {
-  const { posts, openFeatures, press } = load();
-  await openFeatures();
+  const { posts, openRoutine, press } = await load();
+  await openRoutine();
   for (const row of ['codex', 'agy', 'flow', 'gpt', 'gemini']) await press(row);
-  assert.deepEqual(posts().map(({ url, body }) => [url.slice(FEATURES.length), body]), [
+  assert.deepEqual(posts().map(({ url, body }: any) => [url.slice(FEATURES.length), body]), [
     ['/codex', { enabled: false }],
     ['/agy', { enabled: true }],
     ['/flow', { enabled: false }],
@@ -973,181 +1117,184 @@ test('every switch asks for the opposite of what it shows', async () => {
 });
 
 test('full access asks first', async () => {
-  const { ctx, server, posts, openFeatures, press, shown } = load();
-  await openFeatures();
+  const { page, server, posts, openRoutine, press, shown } = await load();
+  await openRoutine();
   const asked: string[] = [];
-  ctx.confirm = (text: string) => { asked.push(text); return false; };
+  page.window.confirm = (text: string) => { asked.push(text); return false; };
   await press('fullAccess');
-  assert.deepEqual(asked, ['Allow implementation with full access?\n\nImplementation agents run commands without asking and can change files outside the worktree.']);
+  assert.deepEqual(asked, ['Allow implementation with full access?\n\nAIs run commands without asking and can change files outside the worktree']);
   assert.deepEqual(posts(), []);
   assert.deepEqual(shown('fullAccess'), { on: false, disabled: false, error: '' });
 
-  ctx.confirm = () => true;
+  page.window.confirm = () => true;
   server.features.flow.fullAccess = true;
   await press('fullAccess');
   assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/full-access', body: { enabled: true, confirmed: true } }]);
-  ctx.confirm = () => assert.fail('turning it off asks nothing');
+  page.window.confirm = () => assert.fail('turning it off asks nothing');
   await press('fullAccess');
   assert.deepEqual(posts()[1].body, { enabled: false });
 });
 
-const PERCENTS = ['#pauseAtClaude', '#pauseAtCodex', '#pauseAtGemini'];
-function percentRow($: (selector: string) => any) {
-  return {
-    type(selector: string, value: string) { $(selector).value = value; $(selector).fire('input'); },
-    values: () => PERCENTS.map((selector) => $(selector).value),
-    locked: () => PERCENTS.map((selector) => $(selector).disabled),
-    save: () => !$('#pauseAtSave').disabled,
-  };
-}
-
 test('the percentages show, and Save waits for a valid change', async () => {
-  const { $, server, posts, replies, openFeatures } = load();
-  const row = percentRow($);
-  await openFeatures();
-  assert.deepEqual(row.values(), ['80', '80', '85']);
-  assert.deepEqual(row.locked(), [false, false, false]);
-  assert.equal(row.save(), false);
-  row.type('#pauseAtCodex', '20');
-  assert.equal(row.save(), true);
+  const { page, server, posts, replies, openRoutine, open, close, values, locked, canSave } = await load();
+  await openRoutine();
+  assert.deepEqual(values(), ['80', '80', '85']);
+  assert.deepEqual(locked(), [false, false, false]);
+  assert.equal(canSave(), false);
+  page.type('#pauseAtCodex', '20');
+  assert.equal(canSave(), true);
   for (const wrong of ['0', '101', '50.5', '']) {
-    row.type('#pauseAtCodex', wrong);
-    assert.equal(row.save(), false, wrong);
+    page.type('#pauseAtCodex', wrong);
+    assert.equal(canSave(), false, wrong);
   }
-  row.type('#pauseAtCodex', '80');
-  assert.equal(row.save(), false, 'back to the saved value');
-  row.type('#pauseAtCodex', '20');
+  page.type('#pauseAtCodex', '80');
+  assert.equal(canSave(), false, 'back to the saved value');
+  page.type('#pauseAtCodex', '20');
 
   const post = deferred();
-  replies[`POST ${FEATURES}/flow/pause-at`] = () => post.promise;
-  $('#pauseAtSave').click();
-  assert.deepEqual(row.locked(), [true, true, true]);
-  assert.equal(row.save(), false);
-  assert.deepEqual(posts().map(({ url, body }) => [url, body]),
+  replies['POST ' + FEATURES + '/flow/pause-at'] = () => post.promise;
+  await page.click('#pauseAtSave');
+  assert.deepEqual(locked(), [true, true, true]);
+  assert.equal(canSave(), false);
+  assert.deepEqual(posts().map(({ url, body }: any) => [url, body]),
     [[FEATURES + '/flow/pause-at', { claude: 80, codex: 20, gemini: 85 }]]);
   server.features.flow.pauseAt = { claude: 80, codex: 20, gemini: 85 };
+  const read = deferred();
+  const answer = replies['GET ' + FEATURES];
+  replies['GET ' + FEATURES] = () => read.promise;
   post.resolve({ body: { ok: true } });
   await settle();
-  assert.deepEqual(row.values(), ['80', '20', '85']);
-  assert.deepEqual(row.locked(), [false, false, false]);
-  assert.equal(row.save(), false);
+  assert.deepEqual(values(), ['80', '20', '85'], 'also before they are read again');
+  read.resolve(await answer());
+  replies['GET ' + FEATURES] = answer;
+  await settle();
+  assert.deepEqual(values(), ['80', '20', '85']);
+  assert.deepEqual(locked(), [false, false, false]);
+  assert.equal(canSave(), false);
 
   server.features.flow.pauseAt = { claude: 60, codex: 50, gemini: 85 };
-  $('#settingsToggle').click();
-  $('#settingsToggle').click();
-  await settle();
-  assert.deepEqual(row.values(), ['60', '50', '85'], 'nothing typed is left over');
+  await close();
+  await open();
+  assert.deepEqual(values(), ['60', '50', '85'], 'nothing typed is left over');
 });
 
 test('a push does not overwrite a percentage being typed', async () => {
-  const { $, server, openFeatures, push } = load();
-  const row = percentRow($);
-  await openFeatures();
-  row.type('#pauseAtClaude', '2');
-  $('#pauseAtClaude').focus();
+  const { page, server, openRoutine, push, values, canSave } = await load();
+  await openRoutine();
+  page.type('#pauseAtClaude', '2');
   server.features.flow.pauseAt = { claude: 90, codex: 70, gemini: 85 };
   await push();
-  assert.deepEqual(row.values(), ['2', '70', '85']);
-  assert.equal(row.save(), true);
+  assert.deepEqual(values(), ['2', '70', '85']);
+  assert.equal(canSave(), true);
 });
 
 test('a refused save keeps what was typed and says why', async () => {
-  const { $, replies, openFeatures } = load();
-  const row = percentRow($);
-  await openFeatures();
-  row.type('#pauseAtGemini', '30');
-  replies[`POST ${FEATURES}/flow/pause-at`] = () => ({ status: 409, body: { error: 'Turn Flow on first' } });
-  $('#pauseAtSave').click();
-  await settle();
-  assert.equal($('#feature-pauseAt-error').textContent, 'Turn Flow on first');
-  assert.deepEqual(row.values(), ['80', '80', '30']);
-  assert.deepEqual(row.locked(), [false, false, false]);
-  assert.equal(row.save(), true);
+  const { page, replies, openRoutine, values, locked, canSave } = await load();
+  await openRoutine();
+  page.type('#pauseAtGemini', '30');
+  replies['POST ' + FEATURES + '/flow/pause-at'] = () => ({ status: 409, body: { error: 'Turn Routine on first' } });
+  await page.click('#pauseAtSave');
+  assert.equal(page.text('#feature-pauseAt-error'), 'Turn Routine on first');
+  assert.deepEqual(values(), ['80', '80', '30']);
+  assert.deepEqual(locked(), [false, false, false]);
+  assert.equal(canSave(), true);
 });
 
-test('turning Flow off asks about an unsaved edit first', async () => {
-  const { ctx, $, server, posts, openFeatures, press, shown } = load();
-  ctx.showView('flow');
-  await openFeatures();
-  let answer = false;
-  $('#flowView iframe').contentWindow = { flowCanLeave: () => answer };
+test('turning Routine off asks about an unsaved edit first', async () => {
+  const { page, $, server, posts, openRoutine, press, shown } = await load({ features: ['flow', 'feature_settings'] });
+  await page.click('#routinesButton');
+  let answer = true;
+  page.setFlowPage({ flowCanLeave: () => answer });
+  await openRoutine();
+  answer = false;
   await press('flow');
   assert.deepEqual(posts(), []);
   assert.equal(shown('flow').on, true);
   answer = true;
   server.features.flow = { enabled: false };
   await press('flow');
-  assert.deepEqual(posts().map((c) => c.body), [{ enabled: false }]);
-  assert.equal($('#featureFlowRows').hidden, true);
-  $('#flowView iframe').contentWindow = { flowCanLeave: () => assert.fail('turning it on drops nothing') };
+  assert.deepEqual(posts().map((c: any) => c.body), [{ enabled: false }]);
+  assert.equal($('#routineRows').hidden, true);
+  page.setFlowPage({ flowCanLeave: () => assert.fail('turning it on drops nothing') });
   await press('flow');
   assert.deepEqual(posts()[1].body, { enabled: true });
 });
 
+test('the question about an unsaved edit waits until Enter is let go', async () => {
+  const { page, $, server, posts, openRoutine, shown } = await load({ features: ['flow', 'feature_settings'] });
+  await page.click('#routinesButton');
+  let asked = 0;
+  page.setFlowPage({ flowCanLeave: () => { asked++; return true; } });
+  await openRoutine();
+  asked = 0;
+  $('#feature-flow').focus();
+  await page.holdEnter();
+  assert.equal(asked, 0);
+  assert.deepEqual(shown('flow'), { on: true, disabled: false, error: '' });
+  server.features.flow = { enabled: false };
+  await page.letGo('Enter');
+  assert.equal(asked, 1);
+  assert.deepEqual(posts().map((c: any) => c.body), [{ enabled: false }]);
+  await page.holdEnter();
+  assert.deepEqual(posts()[1].body, { enabled: true }, 'turning it on asks nothing');
+});
+
 test('a push while typing keeps the path in the box', async () => {
-  const { $, server, elements, openFeatures, push } = load();
-  await openFeatures();
+  const { page, $, server, openRoutine, push } = await load();
+  await openRoutine();
   const box = $('#repoPath');
-  box.value = 'C:\\work\\half';
+  page.type(box, 'C:\\work\\half');
+  box.setSelectionRange(2, 4);
   server.features.flow.repos.push({ id: 'other', path: 'C:\\work\\other' });
   await push();
-  assert.match($('#repoList').innerHTML, /C:\\work\\other/);
-  assert.equal($('#repoPath'), box);
-  assert.equal(box.value, 'C:\\work\\half');
-  assert.equal(box.disabled, false);
-  const pane = slice('<div id="paneFeatures"', '<div class="settings-form" id="paneWebhook"');
-  assert.match(pane, /<input[^>]*id="repoPath"[^>]*placeholder="C:\\path\\to\\git\\repo"/);
-  for (const [selector, el] of elements) {
-    if (selector === '#repoList' || !pane.includes(`id="${selector.slice(1)}"`)) continue;
-    assert.equal(el.innerHTML, '', selector + ' was drawn again');
-    assert.equal(el.children.length, 0, selector + ' was drawn again');
-  }
+  assert.match(page.text('#repoList'), /C:\\work\\other/);
+  same($('#repoPath'), box);
+  assert.deepEqual([box.value, box.selectionStart, box.selectionEnd, box.disabled], ['C:\\work\\half', 2, 4, false]);
+  same(page.document.activeElement, box);
+  assert.equal(box.placeholder, 'C:\\path\\to\\git\\repo');
 });
 
 test('a push that changes no repository keeps the drawn list', async () => {
-  const { $, server, openFeatures, push } = load();
-  await openFeatures();
-  const button = $('#repoList').querySelectorAll('[data-rm]')[0];
+  const { $, server, openRoutine, push } = await load();
+  await openRoutine();
+  const button = $('#repoList [data-rm]');
   server.features.codex.status = 'waiting';
   await push();
-  assert.equal($('#repoList').querySelectorAll('[data-rm]')[0], button, 'its focus would be lost');
+  same($('#repoList [data-rm]'), button, 'its focus would be lost');
 });
 
 test('a refused repository stays in the box', async () => {
-  const { $, replies, posts, openFeatures } = load();
-  await openFeatures();
+  const { page, $, answerRepos, posts, openRoutine } = await load();
+  await openRoutine();
   const typed = '"C:\\work\\없음"';
-  $('#repoPath').value = typed;
-  replies[`POST ${FEATURES}/flow/repos`] = () => ({ status: 400, body: { error: 'Folder not found' } });
-  $('#repoAdd').click();
-  await settle();
+  page.type('#repoPath', typed);
+  answerRepos(400, { error: 'Folder not found' });
+  await page.click('#repoAdd');
   assert.deepEqual(posts()[0].body, { path: typed });
   assert.equal($('#repoPath').value, typed);
-  assert.equal($('#feature-repos-error').textContent, 'Folder not found');
+  assert.equal(page.text('#feature-repos-error'), 'Folder not found');
 
-  replies[`POST ${FEATURES}/flow/repos`] = () => ({ body: { ok: true } });
-  $('#repoAdd').click();
-  await settle();
+  answerRepos(200, { ok: true });
+  await page.click('#repoAdd');
   assert.equal($('#repoPath').value, '');
-  assert.equal($('#feature-repos-error').textContent, '');
+  assert.equal(page.text('#feature-repos-error'), '');
 });
 
 test('one repository request at a time, and a path typed meanwhile stays', async () => {
-  const { $, replies, posts, openFeatures } = load();
-  await openFeatures();
+  const { page, $, replies, posts, openRoutine } = await load();
+  await openRoutine();
   const box = $('#repoPath');
-  const enter = async (isComposing = false) => { box.fire('keydown', { key: 'Enter', isComposing }); await settle(); };
-  box.value = 'C:\\work\\한글';
-  await enter(true);
+  page.type(box, 'C:\\work\\한글');
+  await page.key('Enter', { isComposing: true });
   assert.deepEqual(posts(), [], 'Enter that ends a composition adds nothing');
   const post = deferred();
-  replies[`POST ${FEATURES}/flow/repos`] = () => post.promise;
-  await enter();
+  replies['POST ' + FEATURES + '/flow/repos'] = () => post.promise;
+  await page.key('Enter');
   assert.equal($('#repoAdd').disabled, true);
-  assert.equal($('#repoList').querySelectorAll('[data-rm]')[0].disabled, true);
+  assert.equal($('#repoList [data-rm]').disabled, true);
   assert.equal(box.disabled, false);
-  box.value = 'C:\\work\\next';
-  await enter();
+  page.type(box, 'C:\\work\\next');
+  await page.key('Enter');
   assert.equal(posts().length, 1);
   post.resolve({ body: { ok: true } });
   await settle();
@@ -1155,260 +1302,300 @@ test('one repository request at a time, and a path typed meanwhile stays', async
   assert.equal($('#repoAdd').disabled, false);
 });
 
-test('Enter and Esc in Settings answer no permission request', async () => {
-  const { $, answers, askPermission, key, openFeatures, posts } = load();
-  askPermission();
-  await openFeatures();
-  $('#repoPath').value = 'C:\\work\\new';
-  await key('#repoPath', 'Enter');
-  assert.deepEqual(answers, []);
-  assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/repos', body: { path: 'C:\\work\\new' } }]);
-  await key('#feature-codex', 'Enter');
-  assert.deepEqual(posts()[1], { method: 'POST', url: FEATURES + '/codex', body: { enabled: false } });
-  await key('#repoPath', 'Escape');
-  await key('#feature-codex', 'Escape');
-  assert.deepEqual(answers, []);
+test('Enter in the path box adds, on a switch it turns the switch, and neither answers a request', async () => {
+  const { page, $, posts, openRoutine } = await load({ sessions: [session()] });
+  await page.receive({ type: 'permission_request', sessionId: 's1', requestId: 'r1', toolName: 'Bash', description: 'List files', inputPreview: '{"command":"ls"}', timestamp: 1 });
+  await page.click('[data-id="s1"]');
+  mock.timers.tick(REST);
+  assert.equal(page.state.keyRequest?.requestId, 'r1', 'the keys answer it in the conversation');
+  await openRoutine();
+  page.type('#repoPath', 'C:\\work\\new');
+  mock.timers.tick(REST);
+  await page.key('Enter');
+  assert.deepEqual(posts().map(({ url, body }: any) => [url, body]), [[FEATURES + '/flow/repos', { path: 'C:\\work\\new' }]]);
+
+  for (const selector of ['#repoPath', '#feature-gemini', '#pauseAtClaude', '#language', '#routineTab']) {
+    $(selector).focus();
+    mock.timers.tick(REST);
+    if (selector !== '#repoPath') assert.equal(await page.key('Enter'), false, 'the browser presses ' + selector);
+    assert.equal(await page.key('Escape'), false, selector);
+  }
+  assert.deepEqual(page.sent.filter((m: any) => m.type === 'permission_response'), []);
+  $('#feature-gemini').focus();
+  await page.click('#feature-gemini');
+  assert.deepEqual(posts().at(-1).body, { ai: 'gemini', enabled: true });
 });
 
-test('Enter and Esc answer a permission request on the dashboard, not while Flow is shown', async () => {
-  const { ctx, answers, askPermission, key } = load();
-  askPermission();
-  ctx.showView('flow');
-  for (const name of ['Enter', 'Escape']) await key('#flowView', name);
-  assert.deepEqual(answers, []);
-  ctx.showView('dashboard');
-  await key('#msgInput', 'Enter');
-  assert.deepEqual(answers, [{ type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'allow' }]);
-  askPermission();
-  await key('#msgInput', 'Escape');
-  assert.equal(answers[1].behavior, 'deny');
+test('Enter that is held down turns a switch once and adds a repository once', async () => {
+  const { page, $, posts, openRoutine, shown } = await load();
+  await openRoutine();
+  $('#feature-gemini').focus();
+  await page.holdEnter();
+  assert.deepEqual(posts().map((c: any) => c.body), [{ ai: 'gemini', enabled: true }]);
+  same(page.document.activeElement, $('#feature-gemini'), 'it still gets its focus back');
+  assert.equal(shown('gemini').disabled, false);
+
+  page.type('#repoPath', 'C:\\work\\new');
+  await page.holdEnter();
+  assert.deepEqual(posts().slice(1).map((c: any) => c.body), [{ path: 'C:\\work\\new' }], 'the emptied box is not sent');
+
+  const asked: string[] = [];
+  page.window.confirm = (text: string) => { asked.push(text); return false; };
+  $('#feature-fullAccess').focus();
+  await page.holdEnter();
+  await page.letGo('Enter');
+  assert.equal(asked.length, 1, 'whoever says no is not asked again');
+});
+
+// The window that asks takes Enter for its OK, also one that is only still held down.
+test('the question about full access waits until Enter is let go', async () => {
+  const { page, $, posts, openRoutine, press, shown } = await load();
+  await openRoutine();
+  let asked = 0;
+  page.window.confirm = () => { asked++; return true; };
+  $('#feature-fullAccess').focus();
+  await page.holdEnter();
+  assert.equal(asked, 0);
+  assert.deepEqual(shown('fullAccess'), { on: false, disabled: false, error: '' }, 'nothing is locked meanwhile');
+  await page.letGo('Shift');
+  assert.equal(asked, 0);
+  await page.letGo('Enter');
+  assert.equal(asked, 1);
+  assert.deepEqual(posts().map((c: any) => c.body), [{ enabled: true, confirmed: true }]);
+  await page.letGo('Enter');
+  assert.equal(asked, 1, 'once for each press');
+
+  await page.key(' ');
+  await page.letGo(' ');
+  await press('fullAccess');
+  assert.equal(asked, 2, 'Space presses when it is let go');
+});
+
+test('turning full access off does not wait for anything', async () => {
+  const { page, $, server, posts, openRoutine } = await load();
+  server.features.flow.fullAccess = true;
+  await openRoutine();
+  $('#feature-fullAccess').focus();
+  await page.holdEnter();
+  assert.deepEqual(posts().map((c: any) => c.body), [{ enabled: false }]);
+});
+
+test('full access is not asked about once the window, the screen or the switch is another one', async () => {
+  const changes: Record<string, (it: any) => Promise<void> | void> = {
+    'the window is left': ({ page }) => { page.window.dispatchEvent(new page.window.Event('blur')); },
+    'Settings are closed': ({ close }) => close(),
+    'Settings are closed and opened again': async ({ close, open }) => { await close(); await open(); },
+    'another tab': ({ tab }) => tab('general'),
+    'another tab and back': async ({ tab }) => { await tab('general'); await tab('routine'); },
+    'no longer offered': ({ page }) => page.receive({ type: 'hub_info', features: [] }),
+    'turned on elsewhere': async ({ server, push }) => { server.features.flow.fullAccess = true; await push(); },
+    'Routine turned off elsewhere': async ({ server, push }) => { server.features.flow = { enabled: false }; await push(); },
+    'locked': async ({ server, push }) => { server.features.configProblem = BROKEN; await push(); },
+  };
+  for (const [what, change] of Object.entries(changes)) {
+    const it = await load();
+    await it.openRoutine();
+    let asked = 0;
+    it.page.window.confirm = () => { asked++; return true; };
+    it.$('#feature-fullAccess').focus();
+    await it.page.holdEnter();
+    await change(it);
+    await it.page.letGo('Enter');
+    assert.deepEqual([asked, it.posts()], [0, []], what);
+  }
+});
+
+test('an Enter whose end was never seen does not hold up the mouse', async () => {
+  const { page, $, openRoutine, press } = await load();
+  await openRoutine();
+  let asked = 0;
+  page.window.confirm = () => { asked++; return false; };
+  $('#feature-fullAccess').focus();
+  await page.holdEnter();
+  $('#feature-fullAccess').dispatchEvent(new page.window.Event('pointerdown', { bubbles: true }));
+  await press('fullAccess');
+  assert.equal(asked, 1);
+  await page.letGo('Enter');
+  assert.equal(asked, 1, 'the mouse has pressed it anew');
 });
 
 test('a failed sign-in read keeps the last note', async () => {
-  const { $, page, server, replies, openFeatures, reads } = load();
+  const { page, server, replies, open, reads, focusWindow } = await load();
   server.logins.codex = 'out';
-  await openFeatures();
+  await open();
   replies['GET ' + LOGINS] = () => ({ status: 500, body: { error: 'Unexpected error' } });
-  page.fire('focus');
-  await settle();
+  await focusWindow();
   assert.equal(reads(LOGINS), 2);
-  assert.match($('#feature-codex-note').textContent, /Not signed in: run codex login$/);
+  assert.match(page.text('#feature-codex-note'), /Not signed in\. Run codex login$/);
 });
 
 test('an older sign-in read never replaces a newer one', async () => {
-  const { $, page, server, replies, openFeatures } = load();
+  const { page, server, replies, open, focusWindow } = await load();
   const first = deferred();
   replies['GET ' + LOGINS] = () => first.promise;
-  await openFeatures();
+  await open();
   replies['GET ' + LOGINS] = () => ({ body: { ...server.logins, codex: 'out' } });
-  page.fire('focus');
-  await settle();
+  await focusWindow();
   first.resolve({ body: server.logins });
   await settle();
-  assert.match($('#feature-codex-note').textContent, /Not signed in: run codex login$/);
+  assert.match(page.text('#feature-codex-note'), /Not signed in\. Run codex login$/);
 });
 
 test('Remove sends the id and an emptied list says what to do', async () => {
-  const { $, server, posts, openFeatures } = load();
-  await openFeatures();
+  const { page, $, server, posts, openRoutine } = await load();
+  await openRoutine();
   server.features.flow.repos = [];
-  $('#repoList').querySelectorAll('[data-rm]')[0].click();
-  await settle();
+  await page.click('#repoList [data-rm]');
   assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/repos/delete', body: { id: 'alarm' } }]);
-  assert.equal($('#repoList').innerHTML, '');
-  assert.equal($('#feature-repos-note').textContent, 'No repositories yet. Add one to start a flow.');
+  assert.equal($('#repoList').children.length, 0);
+  assert.equal(page.text('#feature-repos-note'), 'No repositories yet. Add one to start a routine');
 });
 
 test('a path with markup is listed as text', async () => {
-  const { $, server, openFeatures } = load();
-  server.features.flow.repos = [{ id: 'x', path: '/tmp/"<img src=x onerror=alert(1)>' }];
-  await openFeatures();
-  const list = $('#repoList').innerHTML;
-  assert.doesNotMatch(list, /<img/);
-  assert.match(list, /&lt;img src=x onerror=alert\(1\)&gt;/);
-  assert.match(list, /aria-label="Remove \/tmp\/&quot;&lt;img/);
+  const { page, $, all, server, openRoutine } = await load();
+  const path = '/tmp/"<img src=x onerror=alert(1)>{path}$&';
+  server.features.flow.repos = [{ id: 'x"y', path }];
+  await openRoutine();
+  assert.equal(all('#repoList img').length, 0);
+  assert.equal($('#repoList span').textContent, path);
+  assert.equal($('#repoList').firstElementChild.title, 'x"y');
+  assert.equal($('#repoList [data-rm]').getAttribute('aria-label'), 'Remove ' + path);
+  await page.click('#repoList [data-rm]');
+  assert.deepEqual(page.calls.findLast((c: any) => c.method === 'POST').body, { id: 'x"y' });
 });
 
-test('Flow going away keeps an unsaved edit until the user leaves it', async () => {
-  const { ctx, $ } = load();
-  const frames = () => $('#flowView').children.length;
-  const openEdit = () => {
-    ctx.handleMessage({ type: 'hub_info', features: ['flow'] });
-    ctx.showView('flow');
-    $('#flowView iframe').contentWindow = { flowHasUnsaved: () => true, flowCanLeave: () => leave };
-  };
-  let leave = false;
-  openEdit();
-  ctx.handleMessage({ type: 'hub_info', features: [] });
-  assert.equal(ctx.currentView(), 'flow');
-  assert.equal($('#flowTab').hidden, false);
-  assert.equal(frames(), 1);
-  assert.equal(ctx.showView('dashboard'), false);
-  assert.equal(frames(), 1, 'staying keeps the page');
-  leave = true;
-  assert.equal(ctx.showView('settings'), true);
-  assert.equal(ctx.currentView(), 'settings');
-  assert.equal(frames(), 0);
-  assert.equal($('#flowTab').hidden, true);
-
-  openEdit();
-  ctx.handleMessage({ type: 'hub_info', features: [] });
-  ctx.handleMessage({ type: 'hub_info', features: ['flow'] });
-  assert.equal(ctx.showView('dashboard'), true);
-  assert.equal(frames(), 1, 'Flow is back, so the page stays');
-  assert.equal($('#flowTab').hidden, false);
-  await settle();
-});
-
-test('Flow going away without an unsaved edit closes at once', async () => {
-  const { ctx, $ } = load();
-  for (const contentWindow of [{ flowHasUnsaved: () => false }, {}, { get flowHasUnsaved() { throw new Error('cross-origin'); } }]) {
-    ctx.applyFlowFeature(['flow']);
-    ctx.showView('flow');
-    $('#flowView iframe').contentWindow = contentWindow;
-    ctx.applyFlowFeature([]);
-    assert.equal(ctx.currentView(), 'dashboard');
-    assert.equal($('#flowView').children.length, 0);
-    assert.equal($('#flowTab').hidden, true);
-  }
-  ctx.applyFlowFeature(['flow']);
-  ctx.showView('flow');
-  $('#flowView iframe').contentWindow = { flowHasUnsaved: () => true };
-  ctx.showView('settings');
-  ctx.applyFlowFeature([]);
-  assert.equal(ctx.currentView(), 'settings');
-  assert.equal($('#flowView').children.length, 0, 'only the open Flow view is kept');
-  await settle();
-});
-
-test('the Flow page opens Features only where it may be used', async () => {
-  const { ctx, $, page, reads, visiblePanes } = load();
-  const host = page as any;
+test('the Routines page opens the Routine tab only where it may be used', async () => {
+  const { page, open, tab, reads, panes } = await load({ features: ['flow'] });
+  const host = page.window;
   assert.equal(host.canOpenFeatureSettings(), false);
   host.openFeatureSettings();
-  assert.equal(ctx.currentView(), 'dashboard');
+  assert.equal(page.state.view, 'chat');
 
-  ctx.applySettingsAccess(['feature_settings']);
+  await page.receive({ type: 'hub_info', features: ['flow', 'feature_settings'] });
   assert.equal(host.canOpenFeatureSettings(), true);
-  $('#settingsToggle').click();
-  $('#navWebhook').click();
-  ctx.showView('flow');
+  await open();
+  await tab('webhook');
+  await page.click('#routinesButton');
   let leave = false;
-  $('#flowView iframe').contentWindow = { flowCanLeave: () => leave };
+  page.setFlowPage({ flowCanLeave: () => leave });
   host.openFeatureSettings();
-  assert.equal(ctx.currentView(), 'flow', 'an unsaved edit is asked about first');
+  assert.equal(page.state.view, 'routines', 'an unsaved edit is asked about first');
+  assert.equal(page.state.settingsPane, 'webhook');
   leave = true;
   const before = reads(FEATURES);
   host.openFeatureSettings();
-  assert.equal(ctx.currentView(), 'settings');
-  assert.deepEqual(visiblePanes(), ['Features']);
-  assert.equal(reads(FEATURES), before + 1);
   await settle();
+  assert.equal(page.state.view, 'settings');
+  assert.deepEqual(panes(), ['routine']);
+  assert.equal(reads(FEATURES), before + 1);
 });
 
 test('a parent folder shows the repositories inside instead of the error', async () => {
-  const { $, posts, openFeatures, openPicker, picker } = load();
-  await openFeatures();
+  const { page, $, posts, openRoutine, openPicker, picker } = await load();
+  await openRoutine();
   assert.equal(picker().open, false);
   await openPicker(undefined, {}, ['manual']);
-  assert.deepEqual(posts().map((c) => c.body), [{ path: PARENT }]);
+  assert.deepEqual(posts().map((c: any) => c.body), [{ path: PARENT }]);
   assert.deepEqual(picker(), { open: true, picked: [false, false, false], disabled: [false, true, false], added: ['', 'Added', ''], add: false });
-  assert.equal($('#repoPickerTitle').textContent, 'This folder is not a repository, but it has 3 inside:');
-  assert.equal($('#repoPickerNote').textContent, '');
-  assert.equal($('#feature-repos-error').textContent, '');
+  assert.equal(page.text('#repoPickerTitle'), 'This folder is not a repository, but it has 3 inside');
+  assert.equal(page.text('#repoPickerNote'), '');
+  assert.equal(page.text('#feature-repos-error'), '');
   assert.equal($('#repoPath').value, PARENT);
   assert.equal($('#repoPickCancel').disabled, false);
 
   await openPicker(['web'], { note: 'Only the first 100 are listed.' });
-  assert.equal($('#repoPickerTitle').textContent, 'This folder is not a repository, but it has at least 1 inside:');
-  assert.equal($('#repoPickerNote').textContent, 'Only the first 100 are listed.');
+  assert.equal(page.text('#repoPickerTitle'), 'This folder is not a repository, but it has at least 1 inside');
+  assert.equal(page.text('#repoPickerNote'), 'Only the first 100 are listed.');
 });
 
 test('Select all covers the rows that can be picked and follows single picks', async () => {
-  const { $, openFeatures, openPicker, pick, picker } = load();
-  await openFeatures();
+  const { $, openRoutine, openPicker, pick, picker, change } = await load();
+  await openRoutine();
   await openPicker(undefined, {}, ['manual']);
-  const all = $('#repoPickAll');
-  const state = () => [all.checked, all.indeterminate, picker().add];
+  const every = $('#repoPickAll');
+  const state = () => [every.checked, every.indeterminate, picker().add];
   assert.deepEqual(state(), [false, false, false]);
-  pick(0);
+  await pick(0);
   assert.deepEqual(state(), [false, true, true]);
-  pick(2);
+  await pick(2);
   assert.deepEqual(state(), [true, false, true]);
   assert.deepEqual(picker().picked, [true, false, true]);
-  all.checked = false;
-  all.fire('change');
+  every.checked = false;
+  await change(every);
   assert.deepEqual(picker().picked, [false, false, false]);
   assert.deepEqual(state(), [false, false, false]);
-  all.checked = true;
-  all.fire('change');
+  every.checked = true;
+  await change(every);
   assert.deepEqual(picker().picked, [true, false, true]);
-  pick(2, false);
+  await pick(2, false);
   assert.deepEqual(state(), [false, true, true]);
 
   await openPicker(['manual'], {}, ['manual']);
-  assert.deepEqual([all.checked, all.disabled, picker().add], [false, true, false], 'nothing left to pick');
+  assert.deepEqual([every.checked, every.disabled, picker().add], [false, true, false], 'nothing left to pick');
 });
 
 test('Add selected sends the picks at once, empties the box and closes the list', async () => {
-  const { $, ctx, server, posts, answerRepos, openFeatures, openPicker, pick, picker } = load();
-  await openFeatures();
+  const { page, $, server, posts, answerRepos, openRoutine, openPicker, pick, picker, dropFocus } = await load();
+  await openRoutine();
   await openPicker();
-  pick(2);
-  pick(0);
+  await pick(2);
+  await pick(0);
   answerRepos(200, { ok: true });
   server.features.flow.repos.push({ id: 'api', path: PARENT + '\\internal\\api' }, { id: 'web', path: PARENT + '\\web' });
   $('#repoPickAdd').focus();
-  $('#repoPickAdd').click();
-  await settle();
+  await page.click('#repoPickAdd');
+  dropFocus();
   assert.deepEqual(posts()[1].body, { paths: [PARENT + '\\internal\\api', PARENT + '\\web'] });
   assert.equal(posts().length, 2);
   assert.equal($('#repoPath').value, '');
   assert.equal(picker().open, false);
-  assert.match($('#repoList').innerHTML, /uzb\\internal\\api[\s\S]*uzb\\web/);
-  assert.equal(ctx.document.activeElement, $('#repoPath'), 'the pressed button is gone');
+  assert.match(page.text('#repoList'), /uzb\\internal\\api.*uzb\\web/);
+  same(page.document.activeElement, $('#repoPath'), 'the pressed button is gone');
 });
 
 test('a refused selection keeps the list, the picks and the focus and shows the reason', async () => {
-  const { $, ctx, answerRepos, openFeatures, openPicker, pick, picker } = load();
-  await openFeatures();
+  const { page, $, replies, openRoutine, openPicker, pick, picker, dropFocus } = await load();
+  await openRoutine();
   await openPicker();
-  pick(1);
+  await pick(1);
   const reason = 'Folder not found: ' + PARENT + '\\manual';
-  answerRepos(400, { error: reason });
+  const post = deferred();
+  replies['POST ' + FEATURES + '/flow/repos'] = () => post.promise;
   $('#repoPickAdd').focus();
-  $('#repoPickAdd').click();
+  await page.click('#repoPickAdd');
+  dropFocus();
+  post.resolve({ status: 400, body: { error: reason } });
   await settle();
-  assert.equal($('#feature-repos-error').textContent, reason);
+  assert.equal(page.text('#feature-repos-error'), reason);
   assert.deepEqual(picker(), { open: true, picked: [false, true, false], disabled: [false, false, false], added: ['', '', ''], add: true });
   assert.equal($('#repoPath').value, PARENT);
-  assert.equal(ctx.document.activeElement, $('#repoPickAdd'));
-  $('#repoPickCancel').click();
-  assert.equal($('#feature-repos-error').textContent, '', 'the reason belonged to the list');
+  same(page.document.activeElement, $('#repoPickAdd'));
+  await page.click('#repoPickCancel');
+  assert.equal(page.text('#feature-repos-error'), '', 'the reason belonged to the list');
 });
 
 test('Cancel keeps the typed path and typing another one closes the list', async () => {
-  const { $, ctx, posts, type, openFeatures, openPicker, pick, picker } = load();
-  await openFeatures();
+  const { page, $, posts, openRoutine, openPicker, pick, picker } = await load();
+  await openRoutine();
   await openPicker();
-  pick(0);
-  $('#repoPickCancel').click();
+  await pick(0);
+  await page.click('#repoPickCancel');
   assert.equal(picker().open, false);
   assert.equal($('#repoPath').value, PARENT);
-  assert.equal(ctx.document.activeElement, $('#repoPath'));
+  same(page.document.activeElement, $('#repoPath'));
   await openPicker();
   assert.deepEqual(picker().picked, [false, false, false], 'a new list starts without picks');
-  type(PARENT + '\\web');
+  page.type('#repoPath', PARENT + '\\web');
   assert.equal(picker().open, false);
   assert.equal(posts().length, 2);
 });
 
 test('a push keeps the list with its picks and focus, and a repository added meanwhile turns into Added', async () => {
-  const { $, ctx, server, openFeatures, openPicker, push, boxes, pick, picker } = load();
-  await openFeatures();
+  const { page, $, server, openRoutine, openPicker, push, boxes, pick, picker, change } = await load();
+  await openRoutine();
   await openPicker();
-  pick(0);
-  pick(1);
+  await pick(0);
+  await pick(1);
   const drawn = boxes();
   drawn[0].focus();
   server.features.codex.status = 'waiting';
@@ -1417,10 +1604,10 @@ test('a push keeps the list with its picks and focus, and a repository added mea
   server.features.flow.repos.push({ id: 'manual', path: 'c:/work/UZB/manual' });
   await push();
   assert.ok(boxes().every((box, i) => box === drawn[i]), 'the rows were drawn again');
-  assert.equal(ctx.document.activeElement, drawn[0]);
+  same(page.document.activeElement, drawn[0]);
   assert.deepEqual(picker(), { open: true, picked: [true, false, false], disabled: [false, true, false], added: ['', 'Added', ''], add: true });
   $('#repoPickAll').checked = true;
-  $('#repoPickAll').fire('change');
+  await change($('#repoPickAll'));
   assert.deepEqual(picker().picked, [true, false, true]);
 
   server.features.flow.repos.pop();
@@ -1429,8 +1616,8 @@ test('a push keeps the list with its picks and focus, and a repository added mea
 });
 
 test('a repository registered at another path stays Added', async () => {
-  const { server, openFeatures, openPicker, push, picker } = load();
-  await openFeatures();
+  const { server, openRoutine, openPicker, push, picker } = await load();
+  await openRoutine();
   await openPicker(undefined, {}, ['manual']);
   server.features.flow.repos = [];
   await push();
@@ -1438,18 +1625,18 @@ test('a repository registered at another path stays Added', async () => {
 });
 
 test('the whole list is locked during a request and while config.json cannot be read', async () => {
-  const { $, server, replies, posts, openFeatures, openPicker, push, pick, picker } = load();
-  await openFeatures();
+  const { page, $, server, replies, posts, openRoutine, openPicker, push, pick, picker } = await load();
+  await openRoutine();
   await openPicker();
-  pick(0);
+  await pick(0);
   const controls = ['#repoPickAll', '#repoPickAdd', '#repoPickCancel'];
   const locked = () => [...picker().disabled, ...controls.map((selector) => $(selector).disabled)];
   const post = deferred();
-  replies[`POST ${FEATURES}/flow/repos`] = () => post.promise;
-  $('#repoPickAdd').click();
+  replies['POST ' + FEATURES + '/flow/repos'] = () => post.promise;
+  await page.click('#repoPickAdd');
   await push();
   assert.deepEqual(locked(), Array(6).fill(true));
-  $('#repoPickAdd').click();
+  await page.click('#repoPickAdd');
   assert.equal(posts().length, 2);
   post.resolve({ status: 409, body: { error: 'no' } });
   await settle();
@@ -1464,9 +1651,9 @@ test('the whole list is locked during a request and while config.json cannot be 
   assert.deepEqual(locked(), Array(6).fill(false));
 });
 
-test('the list goes away when Flow is turned off', async () => {
-  const { server, openFeatures, openPicker, push, picker } = load();
-  await openFeatures();
+test('the list goes away when Routine is turned off', async () => {
+  const { server, openRoutine, openPicker, push, picker } = await load();
+  await openRoutine();
   await openPicker();
   const { flow } = server.features;
   server.features.flow = { enabled: false };
@@ -1478,30 +1665,30 @@ test('the list goes away when Flow is turned off', async () => {
 });
 
 test('a late answer for an older path opens no list', async () => {
-  const { $, replies, type, openFeatures, picker } = load();
-  await openFeatures();
+  const { page, $, replies, openRoutine, picker } = await load();
+  await openRoutine();
   const post = deferred();
-  replies[`POST ${FEATURES}/flow/repos`] = () => post.promise;
-  type(PARENT);
-  $('#repoAdd').click();
-  type('C:\\work\\next');
+  replies['POST ' + FEATURES + '/flow/repos'] = () => post.promise;
+  page.type('#repoPath', PARENT);
+  await page.click('#repoAdd');
+  page.type('#repoPath', 'C:\\work\\next');
   const error = 'Not a git repository: ' + PARENT;
   post.resolve({ status: 400, body: { error, candidates: [{ path: PARENT + '\\web', name: 'web', added: false }] } });
   await settle();
   assert.equal(picker().open, false);
-  assert.equal($('#feature-repos-error').textContent, error);
+  assert.equal(page.text('#feature-repos-error'), error);
   assert.equal($('#repoPath').value, 'C:\\work\\next');
 });
 
 test('a path typed while a selection is being added stays', async () => {
-  const { $, replies, type, openFeatures, openPicker, pick, picker } = load();
-  await openFeatures();
+  const { page, $, replies, openRoutine, openPicker, pick, picker } = await load();
+  await openRoutine();
   await openPicker();
-  pick(0);
+  await pick(0);
   const post = deferred();
-  replies[`POST ${FEATURES}/flow/repos`] = () => post.promise;
-  $('#repoPickAdd').click();
-  type('C:\\work\\next');
+  replies['POST ' + FEATURES + '/flow/repos'] = () => post.promise;
+  await page.click('#repoPickAdd');
+  page.type('#repoPath', 'C:\\work\\next');
   assert.equal(picker().open, false);
   post.resolve({ body: { ok: true } });
   await settle();
@@ -1509,25 +1696,38 @@ test('a path typed while a selection is being added stays', async () => {
 });
 
 test('Enter in the path box still means Add while the list is open', async () => {
-  const { $, posts, answerRepos, key, openFeatures, openPicker, pick, picker } = load();
-  await openFeatures();
+  const { page, $, posts, answerRepos, openRoutine, openPicker, pick, picker } = await load();
+  await openRoutine();
   await openPicker();
-  pick(0);
+  await pick(0);
   answerRepos(409, { error: 'Already added: ' + PARENT });
-  await key('#repoPath', 'Enter');
-  assert.deepEqual(posts().map((c) => c.body), [{ path: PARENT }, { path: PARENT }]);
+  $('#repoPath').focus();
+  await page.key('Enter');
+  assert.deepEqual(posts().map((c: any) => c.body), [{ path: PARENT }, { path: PARENT }]);
   assert.equal(picker().open, false);
-  assert.equal($('#feature-repos-error').textContent, 'Already added: ' + PARENT);
+  assert.equal(page.text('#feature-repos-error'), 'Already added: ' + PARENT);
 });
 
 test('names and paths in the list are text, and each checkbox sits in its label', async () => {
-  const { $, openFeatures, openPicker } = load();
-  await openFeatures();
-  await openPicker(['"><img src=x onerror=alert(1)>', 'web']);
-  const list = $('#repoChoices').innerHTML;
-  assert.doesNotMatch(list, /<img/);
-  assert.match(list, /title="C:\\work\\uzb\\&quot;&gt;&lt;img/);
-  assert.match(list, /<label[^>]*>\s*<input type="checkbox"[^>]*>\s*<span[^>]*>web<\/span>/);
-  assert.match(html, /<label[^>]*>\s*<input type="checkbox" id="repoPickAll"[^>]*>\s*Select all\s*<\/label>/);
-  assert.match(html, /id="repoPicker" role="group" aria-labelledby="repoPickerTitle" hidden/);
+  const { page, $, all, openRoutine, openPicker } = await load();
+  await openRoutine();
+  const name = '"><img src=x onerror=alert(1)>';
+  await openPicker([name, 'web']);
+  assert.equal(all('#repoChoices img').length, 0);
+  const labels = all('#repoChoices > label');
+  assert.equal(labels[0].title, PARENT + '\\' + name);
+  assert.deepEqual(labels.map((label) => label.querySelector('span').textContent), [name, 'web']);
+  assert.deepEqual(labels.map((label) => label.querySelectorAll('input[type="checkbox"]').length), [1, 1]);
+  assert.equal($('#repoPickAll').closest('label').textContent.trim(), 'Select all');
+  assert.equal($('#repoPicker').getAttribute('role'), 'group');
+  assert.match(page.text('#' + $('#repoPicker').getAttribute('aria-labelledby')), /has 2 inside$/);
+});
+
+test('no old menu name is left', () => {
+  const root = new URL('../src/', import.meta.url);
+  const files = fs.readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .filter((name) => /\.(ts|js|html)$/.test(name));
+  assert.ok(files.some((name) => name.endsWith('flow.html')) && files.length > 50, 'the folder is read');
+  const left = files.filter((name) => /Models in Flow|설정 화면의/.test(fs.readFileSync(new URL(name.replaceAll('\\', '/'), root), 'utf8')));
+  assert.deepEqual(left, []);
 });

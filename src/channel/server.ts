@@ -19,6 +19,7 @@ import { POLL_MS, isControlKind } from '../shared/control-protocol.js';
 import { ContextTokenReporter } from './context-reporter.js';
 import { WorkflowReporter } from './workflow-reporter.js';
 import { WorkflowScanner, readWorkflows } from './workflows.js';
+import { OPEN_REQUEST_POLL_MS, TerminalAnswers, readSessionActivity } from './terminal-answers.js';
 import { ASK_DROPPED, ASK_TOOL, ASK_UNSUPPORTED, askRequest, askResultText } from './ask.js';
 import { answerText } from '../shared/questions.js';
 import { AGY_INSTRUCTIONS, agyRegistration, serveMode } from '../agy/serve-mode.js';
@@ -85,8 +86,10 @@ const hubClient = new HubClient(
   hubPort,
   hubToken,
   () => peerName,
-  mode.agy ? () => agyRegistration(mode, process.ppid) : undefined,
+  // agy hooks also change the status, at the hub, so the last one sent from here can be out of date.
+  mode.agy ? () => ({ ...agyRegistration(mode, process.ppid), status: 'idle' }) : undefined,
 );
+const terminalAnswers = new TerminalAnswers(hubClient, sessionId);
 
 // --- Tools ---
 
@@ -244,8 +247,7 @@ if (!mode.agy) {
     async (notification) => {
       const { request_id, tool_name, description, input_preview } = notification.params;
       logger.info(`Permission request [${request_id}]: ${tool_name} - ${description}`);
-      hubClient.send({
-        type: 'permission_request',
+      terminalAnswers.requested({
         sessionId,
         requestId: request_id,
         toolName: tool_name,
@@ -291,6 +293,11 @@ function startClaudeSession() {
     claudeSessionId: () => resolveClaudeSession()?.sessionId,
   });
   setInterval(() => sessionControl.refresh(), POLL_MS).unref();
+  let ticks = 0;
+  setInterval(() => {
+    const due = ++ticks % (POLL_MS / OPEN_REQUEST_POLL_MS) === 0;
+    if (due || terminalAnswers.hasOpen()) terminalAnswers.observe(readSessionActivity());
+  }, OPEN_REQUEST_POLL_MS).unref();
 
   // Listen for messages from hub and forward to Claude via channel notification
   hubClient.onMessage(async (msg) => {
@@ -301,6 +308,7 @@ function startClaudeSession() {
       workflows.refresh();
       sessionControl.reset();
       sessionControl.refresh();
+      terminalAnswers.resend();
       return;
     }
     if (msg.type === 'message_to_session' && msg.sessionId === sessionId) {
@@ -312,6 +320,7 @@ function startClaudeSession() {
           meta: { sender: 'dashboard', timestamp: String(Date.now()) },
         },
       });
+      terminalAnswers.delivered();
     } else if (msg.type === 'image_to_session' && msg.sessionId === sessionId) {
       logger.info(`Image from dashboard: ${msg.imagePath}`);
       const textPart = msg.content ? `\n${msg.content}` : '';
@@ -322,6 +331,7 @@ function startClaudeSession() {
           meta: { sender: 'dashboard', timestamp: String(Date.now()), imagePath: msg.imagePath, mimeType: msg.mimeType },
         },
       });
+      terminalAnswers.delivered();
     } else if (msg.type === 'question_answer' && msg.sessionId === sessionId) {
       logger.info(`Answer for question ${msg.requestId}`);
       try {
@@ -332,6 +342,7 @@ function startClaudeSession() {
             meta: { sender: msg.source ?? 'dashboard', timestamp: String(Date.now()), questionId: msg.requestId },
           },
         });
+        terminalAnswers.delivered();
         hubClient.send({ type: 'question_delivery', sessionId, requestId: msg.requestId, ok: true });
       } catch (err) {
         hubClient.send({ type: 'question_delivery', sessionId, requestId: msg.requestId, ok: false, reason: (err as Error).message });
@@ -350,6 +361,7 @@ function startClaudeSession() {
           behavior: msg.behavior,
         },
       });
+      terminalAnswers.answered(msg.requestId);
     }
   });
 }
