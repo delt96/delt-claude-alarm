@@ -54,6 +54,9 @@ function fresh() {
     decisionsSent: [],  // those the hub has not answered yet: { runId, nodeId, resolve }
     runErrors: {},  // run id -> why its last answer was not taken
     fixes: {},  // run id -> { open, visit, text, reworkTo }: what has to be changed, open only for the stop with that visit
+    limitPicks: {},  // run id and the key of a limit wait -> { the blocked list of models, as JSON: the one that was picked, as JSON }
+    rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }
+    routineMeta: { value: null, error: null, reading: false, outdated: true },  // GET /api/flows/meta: see routine-meta.js
     armed: null,  // what was pressed once and asks once more: { key, at }
     runDockShown: null,  // what the buttons there were for
     runNotes: new Set(),  // the waits that a notification was made for

@@ -102,6 +102,29 @@
 .answerbox .acts > .next { flex: 1 1 200px; margin-left: 0; }
 .answerbox .acts label { display: flex; align-items: center; gap: 8px; }
 .answerbox .bare { margin: 0; }
+/* Among several cards, buttons that stay in sight would stand under the text of another one. */
+#runCards > .ask:not(:only-child) > .acts { position: static; }
+.ask + .ask { padding-top: 14px; }
+.check { display: flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; }
+.check input { flex: none; width: 16px; height: 16px; accent-color: var(--primary); }
+.opts { margin-top: 6px; border-top: 1px solid var(--rule); }
+.opt { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.opt b { font-weight: 600; }
+.opt span { display: block; color: var(--muted); font-size: var(--fs-s); }
+.opt > .btn { grid-column: 3; }
+.opt > .muted { grid-column: 1 / -1; }
+.picks { display: grid; gap: 8px; max-width: 320px; }
+.pick select { width: 100%; }
+.ask:has(.opts) .acts .bare { margin: 0; }
+.ask:has(.opts) .acts .bare:first-child { margin-left: -12px; }
+.rulings { border-top: 1px solid var(--rule); list-style: none; }
+.rulings > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; align-items: start; padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.rulings .sev { font-size: var(--fs-s); }
+.rulings b { font-weight: 600; }
+.rule { display: flex; }
+.rule .btn { min-width: 60px; }
+.rule .btn + .btn { margin-left: -1px; }
+.rule .btn[aria-pressed="true"] { position: relative; border-color: var(--text); background: var(--active); font-weight: 600; }
 /* The way to approve it is under the field in the meantime. */
 .dock:has(#fixBox:not([hidden])) .ask { padding-bottom: 2px; }
 
@@ -110,6 +133,11 @@
   .facts > dt { grid-column: 1 / -1; max-width: none; }
   .facts > dt:empty { display: none; }
   .facts .btn, .facts .txt, .ended .txt { min-height: 44px; }
+  .check { min-height: 44px; }
+  .picks { grid-row: 2; grid-column: 1 / -1; max-width: none; }
+  .opt { grid-template-columns: minmax(0, 1fr) auto; }
+  .opt > .btn { grid-column: 2; }
+  .rulings > li { grid-template-columns: minmax(0, 1fr); }
   .ended-acts { flex-basis: 100%; margin: 0; }
   .acts > .next { flex-basis: 100%; margin: 0; }
   .answerbox .acts > .next { flex-basis: 100%; }

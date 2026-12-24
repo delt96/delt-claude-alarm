@@ -185,6 +185,7 @@
 | `rule.fix` | 지적 판정 버튼 | 고침 | Fix |
 | `rule.keep` | 지적 판정 버튼 | 둠 | Keep |
 | `rule.same` | 겹치는 지적 | {id}와 같은 지적 | Same as {id} |
+| `rule.why` | 지적 아래 | 지휘자: {reason} | Conductor: {reason} |
 
 ## 버튼의 이름
 

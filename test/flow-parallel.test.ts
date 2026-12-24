@@ -1645,6 +1645,21 @@ test('a conductor_ask pauses only its task', async (t) => {
   assert.deepEqual(done.conductor?.log.filter((e) => e.kind === 'findings').map((e) => [e.taskId, e.applied]), [['T1', 'auto'], ['T1', 'person']]);
 });
 
+test('a ruling for a task that a permission check stopped is refused', async (t) => {
+  const { fx, id } = await startParallel(t, [{ id: 'T1' }], {
+    implement: { taskReview: { reviewers: [[{ ai: 'codex' }]] } },
+    conductor: CONDUCTOR,
+    script: (req, role) => (isJudge(req, role) ? askAll : role === 'review' && !isFinal(req) ? REJECT : undefined),
+  });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  fx.setPolicy({ allowFullAccessImplement: false });
+  const ruling = { nodeId: 'implement', visit: taskPause(waiting, 'T1').visit, action: 'rule_findings', rulings: { F1: 'fix' }, taskId: 'T1' } as const;
+  await rejectsWith(fx.engine.decide(id, ruling), 'conflict', /답을 적용하지 못함/);
+  const stop = taskPause(fx.get(id), 'T1');
+  assert.ok(stop.kind === 'failure' && stop.permission === true);
+  assert.equal(fx.get(id).decisions.some(({ action }) => action === 'rule_findings'), false);
+});
+
 test('a ruling made after the other tasks drained wakes the step', async (t) => {
   let rejected = false;
   const { fx, id } = await startParallel(t, T1_T2, {

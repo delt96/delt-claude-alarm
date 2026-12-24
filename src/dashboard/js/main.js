@@ -15,6 +15,7 @@ import { initQuestions } from './questions.js';
 import { closeReader, initReader } from './reader.js';
 import { refresh, refreshAll, register } from './render.js';
 import { initAnswers } from './run-answers.js';
+import { initRoutineMeta } from './routine-meta.js';
 import { initRunDock } from './run-dock.js';
 import { initRunView } from './run-view.js';
 import { initRuns, offerRuns } from './runs.js';
@@ -79,6 +80,7 @@ export function start() {
   initTheme();
   initPresses();
   initViews();
+  initRoutineMeta();
   const beginQuiet = initConnection();
   beginQuiet();
   initLogin(() => { beginQuiet(); connect(); });
@@ -93,6 +95,8 @@ export function start() {
   initQuestions();
   initConversation();
   initRunView();
+  // Its card of a limit shows the usage, which is taken there first.
+  initUsage();
   initRunDock();
   initReader();
   initCommands();
@@ -101,7 +105,6 @@ export function start() {
   initContext();
   initWorkflows();
   initNotifications();
-  initUsage();
   initNew();
   initSettings();
   answerRoutinesPage();
