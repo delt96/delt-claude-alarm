@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dueWaits, mergeWaits, openWait, overrideFor, putOverride, sameRoles, servingEach, servingRoles, waitLists } from '../src/flow/limit-wait.js';
+import { dueWaits, mergeWaits, openWait, overrideFor, putOverride, sameRoles, servingEach, servingRoles, sinceOf, waitLists } from '../src/flow/limit-wait.js';
 import type { FlowRun, LimitAuto, LimitWait, RoleList, RoleOverride, StepNode, StepState, TaskState } from '../src/flow/types.js';
 import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
@@ -102,6 +102,14 @@ test('a new wait goes on by itself until three checks in a row went without an a
   assert.deepEqual(opened({ checks: 2, lastAt: 7 }), [true, { limitAuto: { checks: 2, lastAt: 7 } }]);
   assert.deepEqual(opened({ checks: 3, lastAt: 7 }), [false, { limitAuto: { checks: 3, lastAt: 7, off: true } }]);
   assert.deepEqual(opened({ checks: 0, off: true }), [false, { limitAuto: { checks: 0, off: true } }]);
+});
+
+test('a limit wait keeps its start until another kind of stop', () => {
+  const spot: { limitSince?: number } = {};
+  assert.deepEqual([sinceOf(spot, 'limit_wait', 5), sinceOf(spot, 'limit_wait', 9)], [5, 5]);
+  assert.equal(sinceOf(spot, 'failure', 12), 12);
+  assert.equal('limitSince' in spot, false);
+  assert.equal(sinceOf(spot, 'limit_wait', 20), 20);
 });
 
 const RESET = 5_000_000;

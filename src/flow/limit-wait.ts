@@ -81,6 +81,13 @@ export function openWait(spot: { limitAuto?: LimitAuto }, wait: LimitWait): Limi
   return { ...wait, autoResume: !auto?.off };
 }
 
+// When the stop being made began. A check that finds the limit still in the way makes a new stop but not a new wait.
+export function sinceOf(spot: { limitSince?: number }, kind: string, now: number): number {
+  if (kind === 'limit_wait') return (spot.limitSince ??= now);
+  delete spot.limitSince;
+  return now;
+}
+
 // 1.20.0 copied the wait of a task onto its step, without lists. A step waits for itself only once every task is merged.
 export function isCopiedWait(step: StepState): boolean {
   return step.pause?.kind === 'limit_wait' && !step.pause.blocked && Object.values(step.tasks ?? {}).some(({ pause }) => pause?.kind === 'limit_wait');

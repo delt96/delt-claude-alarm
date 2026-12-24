@@ -5,6 +5,7 @@ import { readJsonObject, writeJsonAtomic } from '../shared/json-file.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
+import { sinceOf } from './limit-wait.js';
 import type { FlowRun, StepState } from './types.js';
 
 const RUN_STATUSES = new Set(['running', 'awaiting', 'done', 'failed', 'cancelled', 'aborted']);
@@ -121,6 +122,7 @@ export class RunStore {
         s.currentAttemptIds = [s.currentAttemptId];
         delete s.currentAttemptId;
       }
+      if (run.finishedAt === undefined) run.card ??= 'open';
       this.runs.set(id, run);
     }
   }
@@ -158,5 +160,5 @@ function abortRun(run: FlowRun): void {
 function pauseForRecovery(run: FlowRun, step: StepState, reason: string): void {
   run.pauseSeq += 1;
   step.status = 'aborted';
-  step.pause = { visit: run.pauseSeq, kind: 'recovery', reason };
+  step.pause = { visit: run.pauseSeq, since: sinceOf(step, 'recovery', Date.now()), kind: 'recovery', reason };
 }

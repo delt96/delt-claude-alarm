@@ -303,17 +303,18 @@ export class FlowManager {
       if (!match) throw notFound();
       const runId = id(match[1], 'runId');
       const action = match[2];
-      const fields = action === 'chat' ? ['nodeId', 'text']
-        : action === 'chat/confirm' ? ['nodeId'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
+      const fields = action === 'chat' ? ['nodeId', 'text', 'visit']
+        : action === 'chat/confirm' ? ['nodeId', 'visit'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
           : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on'] : [];
       const body = await readFlowBody(req, fields);
       this.requireWritable();
+      const chatVisit = () => (body.visit === undefined ? undefined : integer(body.visit, 'visit', 0));
       switch (action) {
         case 'chat':
-          await this.engine.chatSend(runId, id(body.nodeId, 'nodeId'), nonblank(body.text, 'text'));
+          await this.engine.chatSend(runId, id(body.nodeId, 'nodeId'), nonblank(body.text, 'text'), chatVisit());
           break;
         case 'chat/confirm':
-          await this.engine.chatConfirm(runId, id(body.nodeId, 'nodeId'));
+          await this.engine.chatConfirm(runId, id(body.nodeId, 'nodeId'), chatVisit());
           break;
         case 'resolve': {
           const nodeId = id(body.nodeId, 'nodeId');

@@ -1,5 +1,5 @@
 import { logger } from '../shared/logger.js';
-import { openWait, sameRoles } from './limit-wait.js';
+import { openWait, sameRoles, sinceOf } from './limit-wait.js';
 import { taskReviewOf } from './roles.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
 import {
@@ -50,7 +50,7 @@ function pauseTask(ctx: StepContext, taskId: string, status: TaskState['status']
     const t = s.tasks![taskId];
     t.status = status;
     r.pauseSeq += 1;
-    t.pause = { ...(pause.kind === 'limit_wait' ? openWait(t, pause) : pause), visit: r.pauseSeq } as TaskPause;
+    t.pause = { ...(pause.kind === 'limit_wait' ? openWait(t, pause) : pause), visit: r.pauseSeq, since: sinceOf(t, pause.kind, ctx.now()) } as TaskPause;
   });
   if (paused) ctx.pausedTask(taskId);
   return paused;
@@ -222,7 +222,7 @@ async function mergeOne(ctx: StepContext, task: PlanTask): Promise<StepOutcome |
       const t = s.tasks![task.id];
       t.status = 'awaiting';
       r.pauseSeq += 1;
-      t.pause = { kind: 'merge_conflict', files, visit: r.pauseSeq };
+      t.pause = { kind: 'merge_conflict', files, visit: r.pauseSeq, since: sinceOf(t, 'merge_conflict', ctx.now()) };
       (s.taskEvents ??= []).push({ at: ctx.now(), taskId: task.id, kind: 'conflict', detail: files.join(', ') });
     });
     if (paused) ctx.pausedTask(task.id);

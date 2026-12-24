@@ -4261,6 +4261,8 @@ test('the history tells an automatic resume and a skip apart from a person', () 
     { ...base, action: 'auto_resume', by: 'auto', at: NOW + 3 },
     { ...base, action: 'skip', detail: '한도로 건너뜀(Codex 5시간 90% 사용)', at: NOW + 4 },
     { ...base, action: 'skip', detail: '실패해 자동으로 건너뜀(bad json)', by: 'auto', at: NOW + 5 },
+    { ...base, action: 'recheck', at: NOW + 6 },
+    { ...base, action: 'cancel', at: NOW + 7 },
   );
   assert.deepEqual(plain(runHistory(run)).filter((r: any) => r.kind === 'decision').map((r: any) => r.text), [
     '계획 검토 다른 모델로 진행: Sol xhigh → Opus xhigh',
@@ -4268,6 +4270,8 @@ test('the history tells an automatic resume and a skip apart from a person', () 
     '계획 검토 초기화되어 자동으로 이음',
     '계획 검토 건너뜀: 한도로 건너뜀(Codex 5시간 90% 사용)',
     '계획 검토 건너뜀: 실패해 자동으로 건너뜀(bad json)',
+    '계획 검토 다시 확인',
+    '계획 검토 취소',
   ]);
 });
 
@@ -4538,7 +4542,7 @@ test('a limit wait offers another model, going past the limit and skipping', asy
   await refused(RESOLVE_URL, { nodeId: 'check', visit: 1, action: 'recheck' });
   page.confirmAnswers.push(true);
   page.$('#side').querySelectorAll('[data-pause-action]')[1].onclick();
-  await refused(RESOLVE_URL, { nodeId: 'check', action: 'abort' });
+  await refused(RESOLVE_URL, { nodeId: 'check', visit: 1, action: 'abort' });
 
   const select = box().querySelector('[data-limit-pick]');
   select.value = '';
@@ -4592,7 +4596,7 @@ test('picks go with the stop they were made for', () => {
   assert.deepEqual([...state.limitPicks.keys()], [...keys('T2:6'), 'other:check::1']);
 });
 
-test('a recheck and a skip of a step name the stop they answer', async () => {
+test('an answer to a step names the stop it answers', async () => {
   const { pauseAction, posts } = loadRunView();
   const run = limitRun();
   const answers = async (step: StepState, ...actions: string[]) => {
@@ -4600,9 +4604,8 @@ test('a recheck and a skip of a step name the stop they answer', async () => {
     for (const id of actions) await pauseAction(run, step, { id, via: 'resolve', blocked: null });
     return plain(posts).map(([path, body]: any) => { assert.equal(path, RESOLVE_URL); return body; });
   };
-  assert.deepEqual(await answers(paused(run, 'check', { visit: 3, kind: 'failure', error: 'x' }), 'recheck', 'skip', 'retry'), [
-    { nodeId: 'check', action: 'recheck', visit: 3 }, { nodeId: 'check', action: 'skip', visit: 3 }, { nodeId: 'check', action: 'retry' },
-  ]);
+  assert.deepEqual(await answers(paused(run, 'check', { visit: 3, kind: 'failure', error: 'x' }), 'recheck', 'skip', 'retry'),
+    ['recheck', 'skip', 'retry'].map((action) => ({ nodeId: 'check', action, visit: 3 })));
   assert.deepEqual(await answers({ ...run.steps.check, pause: undefined }, 'recheck'), [{ nodeId: 'check', action: 'recheck' }]);
 });
 

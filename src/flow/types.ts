@@ -128,7 +128,8 @@ export type RuledFinding = { finding: ReviewFinding; action: 'fix' | 'keep'; rea
 export type Opinion = { decision: string; reason: string; by: string };
 
 // person on a failure: only a person goes on from it, so the conductor is not asked.
-export type Pause = { visit: number; judging?: true; opinion?: Opinion } & (
+// since: when the wait began. Absent in runs saved before it was recorded.
+export type Pause = { visit: number; since?: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'chat' }
   | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[]; skipped?: Array<{ nodeId: string; detail: string }> }
   | LimitWait
@@ -155,7 +156,7 @@ export type ArtifactRecord = {
 
 export type TaskStatus = 'queued' | 'running' | 'reviewing' | 'merge_wait' | 'merged' | 'awaiting' | 'failed' | 'limit_wait';
 
-export type TaskPause = { visit: number; judging?: true; opinion?: Opinion } & (
+export type TaskPause = { visit: number; since?: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'merge_conflict'; files: string[] }
   | { kind: 'failure'; error: string; permission?: boolean; person?: true }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number }
@@ -179,6 +180,7 @@ export type TaskState = {
   keptBranches: string[];
   rework?: { files: string[]; keptBranch?: string; keptBase?: string };
   limitAuto?: LimitAuto;
+  limitSince?: number;
 };
 
 export type TaskEvent = { at: number; taskId: string; kind: 'merged' | 'merged_empty' | 'conflict' | 'rework'; detail: string };
@@ -229,6 +231,7 @@ export type StepState = {
   taskThreads?: Record<string, ThreadRef[]>;
   overrides?: RoleOverride[];
   limitAuto?: LimitAuto;
+  limitSince?: number; // When the limit wait began that no completed call has ended yet.
   loop?: LoopState;
   tasksDone: string[];
   threadRef?: ThreadRef;
@@ -292,6 +295,7 @@ export type FlowRun = {
     rulings?: Record<string, 'fix' | 'keep'>;
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };
+  card?: 'open' | 'closed'; // Absent only in runs that ended before it was recorded.
   pauseSeq: number;
   createdAt: number;
   updatedAt: number;

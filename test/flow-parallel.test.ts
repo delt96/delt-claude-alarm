@@ -421,7 +421,9 @@ test('a merge conflict pauses only that task while the others run and merge', as
   assert.equal(paused.status, 'running');
   assert.equal(paused.steps.implement.status, 'running');
   assert.equal(paused.steps.implement.tasks!.T2.status, 'running');
-  assert.deepEqual(taskPause(paused, 'T1'), { kind: 'merge_conflict', files: ['same.txt'], visit: paused.pauseSeq });
+  const { since, ...conflict } = taskPause(paused, 'T1');
+  assert.equal(typeof since, 'number');
+  assert.deepEqual(conflict, { kind: 'merge_conflict', files: ['same.txt'], visit: paused.pauseSeq });
   gate.resolve();
   const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
   assert.equal(waiting.status, 'awaiting');
@@ -600,13 +602,14 @@ test('a failed task pauses alone; retry with its visit runs it again', async (t)
   const task = waiting.steps.implement.tasks!.T1;
   assert.equal(task.status, 'failed');
   assert.ok(task.pause?.kind === 'failure' && /boom/.test(task.pause.error));
+  assert.equal(typeof task.pause.since, 'number');
   assert.equal(waiting.steps.implement.tasks!.T2.status, 'merged');
 
   fx.setPolicy({ combos: [] });
   await fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: task.pause.visit });
   const denied = fx.get(id);
   const again = taskPause(denied, 'T1');
-  assert.ok(again.kind === 'failure' && again.permission === true && again.visit > task.pause.visit);
+  assert.ok(again.kind === 'failure' && again.permission === true && again.visit > task.pause.visit && again.since! > task.pause.since!);
   assert.equal(denied.steps.implement.tasks!.T1.status, 'failed');
   assert.equal(denied.steps.implement.status, 'awaiting');
   fx.setPolicy({});
@@ -615,6 +618,8 @@ test('a failed task pauses alone; retry with its visit runs it again', async (t)
   const done = await fx.until(id, (r) => r.status === 'done');
   assert.equal(done.steps.implement.tasks!.T1.status, 'merged');
   assert.equal(done.steps.implement.tasks!.T1.failures, 0);
+  assert.deepEqual(done.decisions.filter((d) => d.taskId).map((d) => [d.action, d.taskId, d.visit, d.by]),
+    [['retry', 'T1', task.pause.visit, undefined], ['retry', 'T1', again.visit, undefined]]);
   assert.deepEqual(fx.agent.calls.filter((c) => roleOf(c) === 'implement').map(taskOf).toSorted(), ['T1', 'T1', 'T2']);
   assert.deepEqual(fx.wt.merged.map((m) => m.taskId), ['T2', 'T1']);
 });
@@ -1315,7 +1320,7 @@ test('a retried task looks at the limit again after a failure past it', async (t
   await fx.engine.chooseLimit(id, 'implement', { taskId: 'T1', visit, action: 'ignore' });
   const failed = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
   const stop = taskPause(failed, 'T1');
-  assert.deepEqual(stop, { visit: stop.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' });
+  assert.deepEqual(stop, { visit: stop.visit, since: stop.since, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' });
   assert.deepEqual(failed.steps.implement.overrides, []);
 
   await fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: stop.visit });
@@ -1903,6 +1908,8 @@ test('a task that was turned off stays off when a recheck is blocked again', asy
   const again = await fx.until(id, (r) => r.steps.implement.status === 'limit_wait' && taskPause(r, 'T1').visit > visit);
   const [T1, T2] = ['T1', 'T2'].map((taskId) => taskPause(again, taskId));
   assert.ok(T1.kind === 'limit_wait' && T1.autoResume === false, JSON.stringify(T1));
+  assert.equal(T1.since, taskPause(waiting, 'T1').since);
+  assert.deepEqual(again.decisions.filter((d) => d.taskId).map((d) => [d.action, d.taskId, d.visit]), [['recheck', 'T1', visit]]);
   assert.ok(T2.kind === 'limit_wait' && T2.autoResume === true, JSON.stringify(T2));
 
   fx.passTime(RESET + 60_000);
@@ -1953,8 +1960,9 @@ test('another request in progress only delays it', async (t) => {
   const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
   const rechecking = fx.engine.resolve(id, 'implement', 'recheck', { taskId: 'T1', visit: taskPause(waiting, 'T1').visit });
   await fx.waitFor(() => fx.confirmCalls.length === 1);
+  const checking = fx.get(id);
   fx.passTime(RESET + 60_000);
-  assert.deepEqual(fx.get(id), waiting);
+  assert.deepEqual(fx.get(id), checking);
   assert.ok(fx.timerMs()! > 4_900 && fx.timerMs()! <= 5_000, String(fx.timerMs()));
   gate.resolve('ended');
   await rechecking;

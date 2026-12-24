@@ -1052,7 +1052,7 @@ test('a reviewer that failed past the limit is not hidden by one that waits', as
   await fx.engine.chooseLimit(id, 'check', { visit, action: 'ignore' });
   const run = await fx.until(id, (r) => r.steps.check.pause !== undefined && r.steps.check.pause.visit > visit);
   assert.deepEqual(run.steps.check.pause, {
-    visit: run.steps.check.pause!.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom',
+    visit: run.steps.check.pause!.visit, since: run.steps.check.pause!.since, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom',
   });
   assert.deepEqual(reviewsBy(fx), ['claude', 'codex', 'gemini']);
 });
@@ -1736,7 +1736,7 @@ test('a skipped review without an answer leaves only the reason', async (t) => {
   const run = await fx.pauseOf(id, 'approve');
   const pause = fx.pause(id);
   assert.deepEqual(pause, {
-    visit: pause.visit, kind: 'approve', artifactId: 'plan-v1', artifactVersion: 1,
+    visit: pause.visit, since: pause.since, kind: 'approve', artifactId: 'plan-v1', artifactVersion: 1,
     skipped: [{ nodeId: 'check', detail: '한도로 건너뜀(codex-m high: Codex 5시간 90% 사용)' }],
   });
   assert.deepEqual(run.artifacts.map((a) => a.id), ['plan-v1']);
@@ -1833,7 +1833,7 @@ test('a skip that cannot save the answers does not skip', async (t) => {
   const b = await failing.start({ defId: SKIPPABLE.id });
   const stopped = await failing.pauseOf(b.id, 'failure');
   const pause = failing.pause(b.id);
-  assert.deepEqual(pause, { visit: pause.visit, kind: 'failure', error: `AI 호출 실패: 끊김\n${reason}` });
+  assert.deepEqual(pause, { visit: pause.visit, since: pause.since, kind: 'failure', error: `AI 호출 실패: 끊김\n${reason}` });
   assert.equal(stopped.steps.check.status, 'failed');
   assert.deepEqual([skipsOf(stopped), stopped.artifacts.map((x) => x.id)], [[], ['plan-v1']]);
   broken = false;
@@ -1920,7 +1920,7 @@ test('a rejected approval reviews again and drops the skip', async (t) => {
   await fx.engine.decide(id, { nodeId: 'approve', visit, action: 'reject', comment: '다시' });
   const run = await fx.until(id, (r) => (r.steps.approve.pause?.visit ?? 0) > visit);
   const pause = fx.pause(id);
-  assert.deepEqual(pause, { visit: pause.visit, kind: 'approve', artifactId: 'plan-v2', artifactVersion: 2, reviews: ['check-v2'] });
+  assert.deepEqual(pause, { visit: pause.visit, since: pause.since, kind: 'approve', artifactId: 'plan-v2', artifactVersion: 2, reviews: ['check-v2'] });
   assert.equal(run.steps.check.status, 'done');
   assert.deepEqual(skipsOf(run).map((d) => d.active), [false]);
   assert.deepEqual(run.artifacts.filter((a) => a.nodeId === 'check').map((a) => [a.id, a.active, a.review?.verdict]), [

@@ -14,7 +14,7 @@ import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, EXECUTORS, commitBase, reworkNotes } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import { markFormatLine } from '../src/flow/tiers.js';
-import type { ConductorSetup, FlowRun, HelperRule, ImplementSetup, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
+import type { ConductorSetup, FlowRun, HelperRule, ImplementSetup, Pause, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
 import {
   ALL_CAPS, COMBOS, PLAN_TEXT, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup, ticketOf,
@@ -870,6 +870,7 @@ test('(n) stop() first saves what markInterrupted() would, then records the runn
   await fx.engine.stop();
   const saved = events.find((r) => r.status === 'aborted');
   assert.ok(saved);
+  saved.steps.chat.pause!.since = expected.steps.chat.pause!.since;
   const shape = (r: FlowRun) => ({ status: r.status, current: r.current, pauseSeq: r.pauseSeq, steps: r.steps, finishedAt: r.finishedAt });
   assert.deepEqual(shape(saved), shape(expected));
   assert.equal(saved.steps.chat.attempts[0].termination, 'running');
@@ -1131,6 +1132,7 @@ test('(q) release frees a finished run whose attempt has no handle, after abort 
     assert.ok(closed.finishedAt);
     await fx.engine.resolve(id, 'implement', 'recheck');
     assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'unconfirmed');
+    assert.deepEqual(fx.get(id).decisions.slice(1).map((d) => [d.action, d.nodeId, d.visit]), [[close, 'implement', closed.pauseSeq], ['recheck', 'implement', closed.pauseSeq]]);
     await rejectsWith(fx.start(), 'conflict');
     await rejectsWith(fx.engine.cleanup(id), 'conflict');
 
@@ -3789,7 +3791,7 @@ test('a list that ran out past its limit is named whole and goes back to its own
   await fx.engine.chooseLimit(id, 'work', { visit: first.visit, action: 'ignore' });
   const again = await limitWaitOf(fx, id, 'work', first.visit);
   assert.deepEqual(again, {
-    visit: again.visit, kind: 'limit_wait', ai: 'codex',
+    visit: again.visit, since: first.since, kind: 'limit_wait', ai: 'codex',
     reason: 'codex-m high: Codex 5시간 100% 사용 / claude-m low: Claude 5시간 90% 사용', threshold: '5시간 사용 100% 이상이면 차단',
     resetsAt: 5_000_000, blocked: [{ roles, writes: false }], autoResume: true,
   });
@@ -3825,7 +3827,7 @@ test('a list that ran out past its limit goes on as soon as any of its models ma
     const again = await limitWaitOf(fx, id, 'work', first.visit);
     await settle();
     assert.deepEqual(again, {
-      visit: again.visit, kind: 'limit_wait', ai: 'codex', reason, threshold: '5시간 사용 100% 이상이면 차단',
+      visit: again.visit, since: first.since, kind: 'limit_wait', ai: 'codex', reason, threshold: '5시간 사용 100% 이상이면 차단',
       resetsAt: again.resetsAt, blocked: [{ roles, writes: false }], autoResume: true,
     }, name);
     if (claude.fiveHour.usedPercent === 90) assert.equal(again.resetsAt, reset);
@@ -3886,7 +3888,7 @@ test('a failure past the limit goes to a person at once', async (t) => {
       const run = await fx.until(id, (r) => r.steps.work.pause?.kind === 'failure' && r.steps.work.pause.visit > after);
       await settle();
       const pause = run.steps.work.pause!;
-      assert.deepEqual(fx.pause(id), { visit: pause.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' }, name);
+      assert.deepEqual(fx.pause(id), { visit: pause.visit, since: pause.since, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' }, name);
       return pause.visit;
     };
     const first = await stopped(visit);
@@ -3951,7 +3953,7 @@ test('a task that fails past the limit is not called again on its own', async (t
   await fx.until(id, (r) => r.steps.work.tasks?.T1?.pause !== undefined);
   await settle();
   const task = fx.get(id).steps.work.tasks!.T1;
-  assert.deepEqual(task.pause, { visit: task.pause!.visit, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' });
+  assert.deepEqual(task.pause, { visit: task.pause!.visit, since: task.pause!.since, kind: 'failure', person: true, error: '한도를 무시하고 부른 호출이 실패함: boom' });
   assert.deepEqual([task.status, task.failures], ['failed', 0]);
   assert.equal(fx.agent.roles().filter((role) => role === 'implement').length, 1);
   assert.deepEqual(fx.get(id).conductor?.log.filter((entry) => entry.kind === 'failure') ?? [], []);
@@ -3983,7 +3985,7 @@ test('a failure past the limit whose end is not confirmed is handled as before',
   await fx.engine.chooseLimit(id, 'work', { visit, action: 'ignore' });
   await fx.pauseOf(id, 'failure');
   const pause = fx.pause(id);
-  assert.deepEqual(pause, { visit: pause.visit, kind: 'failure', error: 'AI 호출 실패: boom' });
+  assert.deepEqual(pause, { visit: pause.visit, since: pause.since, kind: 'failure', error: 'AI 호출 실패: boom' });
   assert.equal(fx.agent.calls.length, 1);
   assert.equal(fx.get(id).steps.work.overrides?.[0].ignoreLimit, true);
 });
@@ -4451,7 +4453,7 @@ test('nothing goes on from a limit wait while an earlier call may still run', as
     const stopped = fx.get(id);
     const pause = fx.pause(id);
     assert.deepEqual(pause, {
-      visit: pause.visit, kind: 'failure',
+      visit: pause.visit, since: pause.since, kind: 'failure',
       error: 'codex-m high: Codex 5시간 90% 사용\n이전 AI 호출의 종료를 확인하지 못함(draft 호출 1): AI 호출 1의 종료를 확인하지 못함',
     }, going);
     assert.ok(pause.visit > visit);
@@ -4558,4 +4560,127 @@ test('a step answer with an old visit is refused', async (t) => {
   await fx.engine.resolve(id, 'check', 'abort', { visit: next.visit });
   assert.equal(fx.get(id).status, 'aborted');
   await rejectsWith(fx.engine.resolve(id, 'check', 'recheck', { visit: next.visit }), 'conflict', /^정지가 바뀌었음/);
+});
+
+test('a limit wait that comes back before any call completed keeps its start', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start();
+  fx.limitValues.codex = { fiveHour: { usedPercent: 90, resetsAt: null }, updatedAt: 1 };
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'limit_wait');
+  const first = fx.pause(id);
+  await fx.engine.resolve(id, 'implement', 'recheck', { visit: first.visit });
+  await fx.until(id, (r) => (r.steps.implement.pause?.visit ?? 0) > first.visit);
+  assert.equal(typeof first.since, 'number');
+  assert.equal(fx.pause(id).since, first.since);
+  assert.deepEqual(fx.get(id).decisions.map((d) => [d.action, d.by]), [['confirm', undefined], ['recheck', undefined]]);
+});
+
+test('a limit wait after finished work begins anew', async (t) => {
+  const def = linearDef('two-tasks', [
+    { id: 'plan', kind: 'write', roles: [{ ...CLAUDE_M }], write: { plan: true } },
+    { id: 'implement', kind: 'implement', roles: [{ ...CODEX_M }], implement: { mode: 'sequential' } },
+    { id: 'report', kind: 'report' },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  fx.limitValues.codex = BUSY_CODEX;
+  fx.agent.script = (_req, role) => {
+    if (role === 'plan') return { text: PLAN_TEXT };
+    fx.limitValues.codex = BUSY_CODEX;
+    return undefined;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const first = await limitWaitOf(fx, id, 'implement');
+  fx.limitValues.codex = null;
+  await fx.engine.resolve(id, 'implement', 'recheck', { visit: first.visit });
+  const second = await limitWaitOf(fx, id, 'implement', first.visit);
+  assert.deepEqual(fx.get(id).steps.implement.tasksDone, ['T1']);
+  assert.ok(second.since! > first.since!);
+});
+
+test('every kind of stop says when it began', async (t) => {
+  const since = async (fx: ReturnType<typeof setup>, id: string, kind: Pause['kind']) => {
+    await fx.pauseOf(id, kind);
+    assert.equal(typeof fx.pause(id).since, 'number', kind);
+  };
+  const def = finalReviewDef('stops', 0);
+  const fx = setup(t, { defs: [REVIEW_WAIT, def] });
+  const approval = await fx.start({ defId: REVIEW_WAIT.id });
+  await since(fx, approval.id, 'approve');
+  await fx.engine.cancel(approval.id);
+
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (isNext(req, role)) return nextAnswer('ask');
+    return role === 'review' ? REJECT : undefined;
+  };
+  const reviewed = await fx.start({ defId: def.id });
+  await since(fx, reviewed.id, 'review_exhausted');
+  await fx.engine.cancel(reviewed.id);
+
+  fx.agent.script = () => FAIL('boom');
+  const { id } = await fx.start({ defId: REVIEW_WAIT.id });
+  await since(fx, id, 'failure');
+  fx.store.update(id, (r) => {
+    r.status = 'running';
+    r.steps.plan.status = 'running';
+    delete r.steps.plan.pause;
+  });
+  await fx.engine.stop();
+  const fx2 = fx.restart();
+  await fx2.engine.recover();
+  await since(fx2, id, 'recovery');
+});
+
+test('retry and cancel of a person are kept, those of the conductor are not repeated', async (t) => {
+  const def = nextDef('person-did');
+  const fx = setup(t, { defs: [def] });
+  let judged = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: ONE_FILE_REPLAN };
+    if (role === 'implement') return FAIL('구현 실패');
+    if (isNext(req, role)) return nextAnswer(++judged === 1 ? 'retry' : 'ask');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const asked = (after: number) => fx.until(id, (r) => r.steps.implement.pause?.opinion?.decision === 'ask' && r.steps.implement.pause.visit > after);
+  const first = (await asked(0)).steps.implement.pause!.visit;
+  assert.deepEqual(fx.get(id).decisions, []);
+  await fx.engine.resolve(id, 'implement', 'retry', { visit: first });
+  const second = (await asked(first)).steps.implement.pause!.visit;
+  await fx.engine.cancel(id);
+  assert.deepEqual(fx.get(id).decisions.map(({ at, ...d }) => d), [
+    { nodeId: 'implement', visit: first, action: 'retry', active: true }, { nodeId: 'implement', visit: second, action: 'cancel', active: true },
+  ]);
+
+  const between = await fx.start();
+  await fx.pauseOf(between.id, 'chat');
+  fx.store.update(between.id, (r) => { r.current = null; });
+  await fx.engine.cancel(between.id);
+  assert.deepEqual(fx.get(between.id).decisions.map((d) => [d.action, d.nodeId]), [['cancel', 'report']]);
+});
+
+test('a card is open from the start, closes once the run ended, and a start that failed has none', async (t) => {
+  const fx = setup(t);
+  const { id, card } = await fx.start();
+  assert.equal(card, 'open');
+  assert.throws(() => fx.engine.closeCard(id), { code: 'conflict', message: '끝나지 않은 실행의 카드는 닫을 수 없음' });
+  await fx.engine.cancel(id);
+  assert.equal(fx.get(id).card, 'open');
+  fx.engine.closeCard(id);
+  assert.equal(fx.get(id).card, 'closed');
+
+  fx.wt.createError = new Error('disk full');
+  await assert.rejects(fx.start(), /disk full/);
+  assert.equal(fx.store.list().find((r) => r.id !== id)!.card, 'closed');
+});
+
+test('an answer to a stop that has gone is refused', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  const { visit } = fx.pause(id);
+  await fx.engine.chatSend(id, 'chat', '첫 말', visit);
+  await fx.until(id, (r) => (r.steps.chat.pause?.visit ?? 0) > visit);
+  await assert.rejects(fx.engine.chatSend(id, 'chat', '늦은 말', visit), /정지가 바뀌었음/);
+  await assert.rejects(fx.engine.chatConfirm(id, 'chat', visit), /정지가 바뀌었음/);
 });

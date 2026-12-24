@@ -408,6 +408,7 @@
     rule_findings: '지적 판정', loop_more: '더 돌림', loop_next_model: '다음 모델로', retry: '다시 시도',
     tier_up: '등급 올려 다시', ask: '사람에게', use_model: '다른 모델로 진행', ignore_limit: '한도 무시하고 진행',
     auto_resume: '초기화되어 자동으로 이음', skip: '건너뜀',
+    recheck: '다시 확인', cancel: '취소',
   };
   const TASK_STATUS = {
     queued: '대기', running: '진행', reviewing: '리뷰', merge_wait: '합치기 대기', merged: '합침',
@@ -3297,8 +3298,7 @@
       return;
     }
     if (action.id === 'abort' && !confirm('이 실행을 중단할까요?')) return;
-    const checksVisit = step.pause && (action.id === 'recheck' || action.id === 'skip');
-    await sendAnswer(run, step, 'resolve', { action: action.id, ...(checksVisit && { visit: step.pause.visit }) });
+    await sendAnswer(run, step, 'resolve', { action: action.id, ...(step.pause && { visit: step.pause.visit }) });
   }
 
   // The hub takes one request of a run at a time, so every box of the run waits for the answer.

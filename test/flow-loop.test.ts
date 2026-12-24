@@ -282,7 +282,7 @@ test('loop_max pauses after maxRounds and loop_more gives more rounds', async (t
   const { id } = await fx.start({ defId: def.id });
   await fx.pauseOf(id, 'loop_max');
   const pause = fx.pause(id);
-  assert.deepEqual({ ...pause, visit: 0 }, { kind: 'loop_max', rounds: 2, remaining: ['x2'], visit: 0 });
+  assert.deepEqual({ ...pause, visit: 0 }, { kind: 'loop_max', rounds: 2, remaining: ['x2'], visit: 0, since: pause.since });
   assert.equal(fx.get(id).steps.loop.status, 'awaiting');
   await rejectsWith(fx.engine.decide(id, { nodeId: 'loop', visit: pause.visit, action: 'proceed' }), 'bad_request');
   await rejectsWith(fx.engine.decide(id, { nodeId: 'loop', visit: pause.visit + 1, action: 'loop_more' }), 'conflict');

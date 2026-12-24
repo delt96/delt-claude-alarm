@@ -627,6 +627,20 @@ test('release accepts visit zero for a run cancelled during its first attempt', 
   assert.equal(next.repoId, run.repoId);
 });
 
+test('a chat answer passes on the stop it names', async (t) => {
+  const sent: unknown[][] = [];
+  t.mock.method(FlowEngine.prototype, 'chatSend', async (...args: unknown[]) => { sent.push(args); });
+  t.mock.method(FlowEngine.prototype, 'chatConfirm', async (...args: unknown[]) => { sent.push(args); });
+  await fixture(t).start();
+  const url = `${RUNS}/run1/chat`;
+  assert.equal((await post(url, { nodeId: 'chat', text: '말', visit: -1 })).status, 400);
+  assert.equal((await post(`${url}/confirm`, { nodeId: 'chat', visit: 'x' })).status, 400);
+  assert.equal((await post(url, { nodeId: 'chat', text: '말', visit: 2 })).status, 202);
+  assert.equal((await post(`${url}/confirm`, { nodeId: 'chat', visit: 3 })).status, 200);
+  assert.equal((await post(`${url}/confirm`, { nodeId: 'chat' })).status, 200);
+  assert.deepEqual(sent, [['run1', 'chat', '말', 2], ['run1', 'chat', 3], ['run1', 'chat', undefined]]);
+});
+
 test('flow_decision carries taskId and resolve needs visit with taskId', async (t) => {
   const fx = fixture(t, { clone: true });
   const decisions: Array<{ runId: string; d: Record<string, unknown> }> = [];

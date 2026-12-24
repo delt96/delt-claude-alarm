@@ -31,7 +31,7 @@ function makeRun(id: string, extra: Partial<FlowRun> = {}): FlowRun {
     worktree: 'c:/wt/run', branch: 'flow/' + id,
     status: 'running', current: 'design',
     steps: { design: step('design', 'pending') },
-    artifacts: [], chat: [], decisions: [], pauseSeq: 0, createdAt: 0, updatedAt: 0,
+    artifacts: [], chat: [], decisions: [], card: 'open', pauseSeq: 0, createdAt: 0, updatedAt: 0,
     ...extra,
   };
 }
@@ -176,6 +176,7 @@ test('markInterrupted aborts running steps with a recovery pause and keeps waiti
   assert.equal(mixed.finishedAt, undefined);
   assert.equal(mixed.steps.design.status, 'aborted');
   assert.equal(mixed.steps.design.pause?.kind, 'recovery');
+  assert.equal(typeof mixed.steps.design.pause?.since, 'number');
   assert.deepEqual(mixed.steps.design.attempts, [runningAttempt]);
   assert.deepEqual(mixed.steps.build, step('build', 'awaiting', { pause: { visit: 1, kind: 'chat' } }));
   assert.deepEqual(readFile(dir, 'mixed'), mixed);
@@ -238,7 +239,7 @@ for (const finished of ['done', 'skipped'] as const) {
     assert.equal(run.status, 'aborted');
     assert.deepEqual(run.steps.design, step('design', finished, { attempts: [doneAttempt], endedAt: 2 }));
     assert.equal(run.current, 'build');
-    assert.deepEqual(run.steps.build, step('build', 'aborted', { pause: { visit: 4, kind: 'recovery', reason: '단계 사이에서 중단' } }));
+    assert.deepEqual(run.steps.build, step('build', 'aborted', { pause: { visit: 4, since: run.steps.build.pause!.since, kind: 'recovery', reason: '단계 사이에서 중단' } }));
     assert.equal(run.pauseSeq, 4);
     assert.deepEqual(readFile(dir, 'next'), run);
   });
@@ -263,4 +264,13 @@ test('an old run file with currentAttemptId loads as currentAttemptIds', (t) => 
   const loaded = new RunStore(dir).get('old')!.steps.design;
   assert.deepEqual(loaded.currentAttemptIds, ['a1']);
   assert.equal('currentAttemptId' in loaded, false);
+});
+
+test('an old run file without a card opens as open unless the run ended', (t) => {
+  const dir = runsDir(t);
+  const { card, ...ended } = makeRun('ended', { status: 'done', finishedAt: 5 });
+  const { card: _, ...stopped } = makeRun('stopped', { status: 'awaiting' });
+  for (const run of [ended, stopped]) fs.writeFileSync(path.join(dir, run.id + '.json'), JSON.stringify(run));
+  const store = new RunStore(dir);
+  assert.deepEqual([store.get('ended')!.card, store.get('stopped')!.card], [undefined, 'open']);
 });
