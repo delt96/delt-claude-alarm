@@ -38,11 +38,20 @@ export function approvalOf(runId, artifactId, version) {
   return { ...stop.pause, nodeId: stop.nodeId };
 }
 
+// What was written for one version is not sent for the next one by a field that is still open.
+export const isFixing = (runId, visit) => state.fixes[runId]?.open === true && state.fixes[runId].visit === visit;
+
 const docOf = (run, { artifactId }) => run.artifacts.find(({ id }) => id === artifactId);
+
+// A damaged file can name a document that it does not have. The hub refuses to approve that.
+function nameOfDoc(run, pause) {
+  const doc = docOf(run, pause);
+  return doc ? artifactName(run, doc) : pause.artifactId;
+}
 
 function titleOf(run, { step, nodeId, pause }) {
   const name = dotted([stepLabel(run, nodeId), pause.taskId]);
-  if (pause.kind === 'approve') return t('dock.approve', { name: artifactName(run, docOf(run, pause)), n: pause.artifactVersion });
+  if (pause.kind === 'approve') return t('dock.approve', { name: nameOfDoc(run, pause), n: pause.artifactVersion });
   if (pause.kind === 'failure' && pause.permission) return t('dock.permission', { step: name });
   return t(`dock.${pause.kind}`, { step: name, n: pause.reworkCount ?? pause.rounds });
 }
@@ -85,6 +94,7 @@ function historyRows(run, nodeId) {
 
 function approveHtml(run, { nodeId, pause }) {
   const doc = docOf(run, pause);
+  if (!doc) return '';
   const roles = timeline(run).find(({ artifactId }) => artifactId === doc.id)?.roles ?? [];
   const about = dotted([
     `<b>${esc(`${artifactName(run, doc)} v${doc.version}`)}</b>`,
@@ -130,7 +140,7 @@ function stopHtml(run, stop) {
     : pauseActions(step, run).filter(({ id }) => !IN_DETAILS.includes(id));
   const opinion = pause.opinion ? `<p class="lines">${esc(t('dock.opinion', { ...pause.opinion, decision: actionName(pause.opinion.decision) }))}</p>` : '';
   const next = isApproval ? `<span class="muted next">${esc(nextText(run, nodeId, 'dock.approveNext'))}</span>` : '';
-  const acts = isApproval && state.fixes[run.id]?.open ? '' : `<div class="acts">${actions.map((action, at) => buttonHtml(action, at, stop)).join('')}${next}</div>`;
+  const acts = isApproval && isFixing(run.id, pause.visit) ? '' : `<div class="acts">${actions.map((action, at) => buttonHtml(action, at, stop)).join('')}${next}</div>`;
   return `<div class="ask">${STOPS[pause.kind](run, stop)}${opinion}${blockedHtml(actions)}${acts}</div>`;
 }
 
@@ -248,7 +258,7 @@ export function drawFix() {
   const box = $('#fixBox');
   const home = $(inReader ? '#readerFix' : '#runFix');
   if (box.parentElement !== home) home.append(box);
-  box.hidden = !approval || !fix?.open;
+  box.hidden = !approval || !isFixing(run.id, approval.visit);
   const input = $('#fixInput');
   const text = fix?.text ?? '';
   if (input.value !== text) input.value = text;
@@ -323,7 +333,8 @@ function isConfirmed(key) {
 }
 
 export function openFix(runId) {
-  state.fixes[runId] = { text: '', ...state.fixes[runId], open: true };
+  const { visit } = stopOf(state.fullRuns[runId].run).pause;
+  state.fixes[runId] = { text: '', ...state.fixes[runId], open: true, visit };
   refresh('runDock', 'reader');
   $('#fixInput').focus();
 }
@@ -334,13 +345,14 @@ function closeFix(runId) {
   $(state.reader ? '#readerFixOpen' : '#runCards [data-act="fix"]')?.focus({ preventScroll: true });
 }
 
+// Something more can have been written until the hub answered.
+const unsent = (now, sent) => (now.startsWith(sent) ? now.slice(sent.length) : now);
+
 async function sendText({ node, visit }) {
   const runId = state.selectedRun;
   const text = draftOf(runId);
   if (!text.trim() || !(await say(runId, node, Number(visit), text))) return;
-  // Something more can have been written until the hub answered.
-  const now = draftOf(runId);
-  keepDraft(runId, now.startsWith(text) ? now.slice(text.length) : now);
+  keepDraft(runId, unsent(draftOf(runId), text));
   refresh('runDock');
 }
 
@@ -364,8 +376,13 @@ export async function pressAnswer(target, runId) {
   else if (act === 'closeFix') closeFix(runId);
   else if (act === 'approve') leavePage(await decide(...at, 'approve', approved));
   else if (act === 'sendFix') {
-    const taken = await decide(...at, 'reject', { ...approved, comment: state.fixes[runId].text, reworkTo: $('#fixTo').value });
-    if (taken) delete state.fixes[runId];
+    const comment = state.fixes[runId].text;
+    const taken = await decide(...at, 'reject', { ...approved, comment, reworkTo: $('#fixTo').value });
+    if (taken) {
+      const text = unsent(state.fixes[runId].text, comment);
+      if (text) state.fixes[runId] = { text, open: false };
+      else delete state.fixes[runId];
+    }
     refresh('runDock', 'reader');
     leavePage(taken);
   } else if (act === 'say') void sendText(button.dataset);

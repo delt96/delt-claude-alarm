@@ -4,13 +4,27 @@ import { request, wordsOf } from './request.js';
 import { on, send } from './socket.js';
 import { state } from './state.js';
 
-// The hub tells of the changed run about 0.1 s after it took the answer. Until then the buttons on screen are those of the
-// stop that has just been answered.
 const LOCK_MS = 5000;
+
+// When the run shows what an answer has done. The hub tells of it about 0.1 s after it took the answer, and until then the
+// buttons on screen are those of the stop that was answered. A newer rev alone does not tell: other tasks go on meanwhile,
+// and an update from before the answer can come after it.
+const stopIsOver = (nodeId, visit, taskId) => (run) => {
+  const step = run.steps[nodeId];
+  return (taskId === undefined ? step : step?.tasks?.[taskId])?.pause?.visit !== visit;
+};
+const runHasEnded = (run) => run.finishedAt !== undefined;
+
+// For what can leave the same stop there
+function runHasChanged(runId) {
+  const rev = state.runs[runId]?.rev ?? 0;
+  return (run) => run.rev > rev;
+}
 
 export function isAnswering(runId) {
   const sent = state.answering[runId];
-  return sent !== undefined && !(sent.done && state.runs[runId]?.rev > sent.rev);
+  const run = state.fullRuns[runId]?.run;
+  return sent !== undefined && !(sent.done && (!run || sent.isOver(run)));
 }
 
 const redraw = () => refresh('runDock', 'reader');
@@ -19,7 +33,7 @@ function unlock(runId, sent) {
   if (state.answering[runId] === sent) delete state.answering[runId];
 }
 
-async function answer(runId, ask) {
+async function answer(runId, isOver, ask) {
   if (isAnswering(runId)) return false;
   if (!state.connected) {
     state.runErrors[runId] = t('fail.noHub');
@@ -27,7 +41,7 @@ async function answer(runId, ask) {
     return false;
   }
   delete state.runErrors[runId];
-  const sent = { rev: state.runs[runId]?.rev ?? 0, done: false };
+  const sent = { isOver, done: false };
   state.answering[runId] = sent;
   setTimeout(() => { unlock(runId, sent); redraw(); }, LOCK_MS);
   redraw();
@@ -46,19 +60,28 @@ function ask(message) {
   return new Promise((resolve) => { state.decisionsSent.push({ runId: message.runId, nodeId: message.nodeId, resolve }); });
 }
 
-const post = (runId, path, body = {}) => answer(runId, () => request(`/api/flows/runs/${encodeURIComponent(runId)}/${path}`, body));
+const post = (runId, isOver, path, body = {}) => answer(runId, isOver, () => request(`/api/flows/runs/${encodeURIComponent(runId)}/${path}`, body));
 
 export function decide(runId, nodeId, visit, action, extra = {}) {
-  return answer(runId, () => ask({ type: 'flow_decision', runId, nodeId, visit, action, ...extra }));
+  return answer(runId, stopIsOver(nodeId, visit, extra.taskId), () => ask({ type: 'flow_decision', runId, nodeId, visit, action, ...extra }));
 }
 
-export const resolvePause = (runId, nodeId, visit, action, taskId) => post(runId, 'resolve', { nodeId, action, visit, taskId });
+export function resolvePause(runId, nodeId, visit, action, taskId) {
+  const isOver = action === 'recheck' ? runHasChanged(runId) : stopIsOver(nodeId, visit, taskId);
+  return post(runId, isOver, 'resolve', { nodeId, action, visit, taskId });
+}
+
+
 // choice: { action, picks } or { action, on }
-export const chooseLimit = (runId, nodeId, visit, choice, taskId) => post(runId, 'limit', { nodeId, visit, taskId, ...choice });
-export const say = (runId, nodeId, visit, text) => post(runId, 'chat', { nodeId, visit, text });
-export const confirmTalk = (runId, nodeId, visit) => post(runId, 'chat/confirm', { nodeId, visit });
-export const cancelRun = (runId) => post(runId, 'cancel');
-export const cleanUp = (runId) => post(runId, 'cleanup');
+export function chooseLimit(runId, nodeId, visit, choice, taskId) {
+  const isOver = choice.action === 'auto' ? runHasChanged(runId) : stopIsOver(nodeId, visit, taskId);
+  return post(runId, isOver, 'limit', { nodeId, visit, taskId, ...choice });
+}
+
+export const say = (runId, nodeId, visit, text) => post(runId, stopIsOver(nodeId, visit), 'chat', { nodeId, visit, text });
+export const confirmTalk = (runId, nodeId, visit) => post(runId, stopIsOver(nodeId, visit), 'chat/confirm', { nodeId, visit });
+export const cancelRun = (runId) => post(runId, runHasEnded, 'cancel');
+export const cleanUp = (runId) => post(runId, runHasChanged(runId), 'cleanup');
 
 function takeResult({ runId, nodeId, ok, error }) {
   const at = state.decisionsSent.findIndex((sent) => sent.runId === runId && sent.nodeId === nodeId);

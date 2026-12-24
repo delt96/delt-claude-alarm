@@ -107,6 +107,7 @@ export function timeline(run) {
 // first. What was reviewed before a step ahead of the document was done again is left out: it was about another design.
 export function reviewHistory(run, nodeId) {
   const work = run.artifacts.find(({ id }) => id === run.steps[nodeId].pause.artifactId);
+  if (!work) return [];
   const path = mainPathOf(run.definition);
   const placeOf = (id) => path.indexOf(id);
   const from = work.kind === 'prior' ? -1 : placeOf(work.nodeId);
@@ -127,6 +128,7 @@ export function reviewHistory(run, nodeId) {
       .map(({ action, by }) => ({ action, by: by ? 'conductor' : 'person' }));
     return [doc.createdAt, {
       type: 'round', nodeId: doc.nodeId, artifactId: doc.id, round: doc.version, verdict: doc.review?.verdict, findings: doc.review?.findings,
+      roles: (doc.review?.by ?? []).map(roleOfLabel),
       ...(counts && { ruled: { by: ruling.applied === 'person' ? 'person' : 'conductor', fix: counts.fix, keep: counts.keep } }),
       ...(after.length > 0 && { after }),
     }];

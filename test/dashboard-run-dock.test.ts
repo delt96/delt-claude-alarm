@@ -87,6 +87,8 @@ test('an approval sends the version on screen, waits for the hub and keeps a ref
   assert.equal(page.$('#runError').hidden, true, 'the next answer clears it');
   await page.receive(taken);
   assert.equal(approve().disabled, true, 'the run has not changed yet');
+  await page.push(later(run));
+  assert.equal(approve().disabled, true, 'an update from before the answer');
   delete run.steps.approve.pause;
   Object.assign(run.steps.approve, { status: 'done' });
   Object.assign(run.steps.implement, { status: 'running', startedAt: Date.now() });
@@ -215,6 +217,50 @@ test('an answer cut off by a lost connection is not taken as given', async () =>
   assert.deepEqual([page.$('#fixInput').value, page.$('#fixSend').disabled, page.$('#runLostLine').hidden], ['split T2 now', false, true]);
   await page.push(nextVersion(run));
   assert.equal(page.$('#runError').hidden, true, 'the stop is another one');
+  assert.deepEqual([page.$('#fixBox').hidden, page.$('#runCards [data-act="approve"]').dataset.version], [true, '2']);
+  await press(page, '#runCards [data-act="fix"]');
+  assert.deepEqual([page.$('#fixBox').hidden, page.$('#fixInput').value], [false, 'split T2 now']);
+});
+
+test('a field left open is closed for the next version when somebody else has answered', async () => {
+  const run = sddRun();
+  const page = await openRun(run, { replies: PLAN });
+  await press(page, '#runCards [data-doc]');
+  await press(page, '#readerFixOpen');
+  page.type('#fixInput', 'split T2');
+  await page.push(nextVersion(run));
+  assert.deepEqual([page.$('#fixBox').hidden, page.$('#readerGone').hidden], [true, false]);
+  await page.key('Escape');
+  await press(page, '#runEntries [data-doc="plan-v2"]');
+  assert.deepEqual([page.$('#fixBox').hidden, page.$('#readerAsk').hidden, page.$('#fixInput').value], [true, false, 'split T2']);
+  assert.equal(total(page), 0);
+});
+
+test('changes that the hub did not apply are kept for the next approval', async () => {
+  const run = sddRun();
+  const page = await openRun(run);
+  await press(page, '#runCards [data-act="fix"]');
+  page.type('#fixInput', 'split T2');
+  await press(page, '#fixSend');
+  await page.receive(refuse('권한 검사에 걸려 답을 적용하지 못함'));
+  run.steps.approve.pause = { kind: 'failure', error: 'x', permission: true, visit: 4 };
+  await page.push(later(run));
+  assert.equal(page.text('#runWaitTitle'), 'Approve plan is not allowed to start');
+  run.steps.approve.pause = { kind: 'approve', visit: 5, artifactId: 'plan-v1', artifactVersion: 1 };
+  await page.push(later(run));
+  assert.equal(page.$('#fixBox').hidden, true);
+  await press(page, '#runCards [data-act="fix"]');
+  assert.equal(page.$('#fixInput').value, 'split T2');
+  await press(page, '#fixSend');
+  page.type('#fixInput', 'split T2 and T3');
+  await page.receive(taken);
+  assert.equal(page.$('#fixInput').value, ' and T3', 'written after it was sent');
+});
+
+test('an approval of a document that the file does not have is drawn', async () => {
+  const page = await openRun(sddRun({ artifacts: [] }));
+  assert.equal(page.text('#runWaitTitle'), 'Approve plan-v1 v1?');
+  assert.equal(page.$('#runCards [data-act="approve"]').disabled, false);
 });
 
 test('no key alone answers a stop', async () => {

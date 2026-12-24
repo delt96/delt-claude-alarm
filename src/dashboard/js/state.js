@@ -50,10 +50,10 @@ function fresh() {
     pressedOutside: false,
     readerAsked: null,  // the document in the reader that a run waited for: { runId, artifactId }
     readerFootShown: null,  // what the buttons under it were for
-    answering: {},  // run id -> { rev, done }: an answer was sent when the run had that rev, and done once the hub took it
+    answering: {},  // run id -> { isOver, done }: an answer was sent, done once the hub took it; isOver(run) once the run shows it
     decisionsSent: [],  // those the hub has not answered yet: { runId, nodeId, resolve }
     runErrors: {},  // run id -> why its last answer was not taken
-    fixes: {},  // run id -> { open, text, reworkTo }: what has to be changed in the document that waits
+    fixes: {},  // run id -> { open, visit, text, reworkTo }: what has to be changed, open only for the stop with that visit
     armed: null,  // what was pressed once and asks once more: { key, at }
     runDockShown: null,  // what the buttons there were for
     runNotes: new Set(),  // the waits that a notification was made for

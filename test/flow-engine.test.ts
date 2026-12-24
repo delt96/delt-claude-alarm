@@ -455,6 +455,40 @@ test('(i) a step start rechecks the policy, and preflight reports combinations a
   assert.deepEqual(fx2.agent.roles(), ['summary']);
 });
 
+test('an answer that a permission check stopped is refused, and what was said in a chat is kept', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'approve');
+  const { visit } = fx.pause(id);
+  fx.setPolicy({ allowFullAccessImplement: false });
+  const rejection = { nodeId: 'approve', visit, action: 'reject', artifactVersion: 1, comment: '고칠 점' } as const;
+  await rejectsWith(fx.engine.decide(id, rejection), 'conflict', /답을 적용하지 못함/);
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure' && pause.permission === true);
+  assert.equal(fx.get(id).decisions.some(({ action }) => action === 'reject'), false);
+  fx.setPolicy({});
+  await fx.engine.resolve(id, 'approve', 'retry', { visit: pause.visit });
+  await fx.pauseOf(id, 'approve');
+
+  const def = linearDef('write-only', [{ id: 'write', kind: 'write', ai: 'claude' }, { id: 'report', kind: 'report' }]);
+  const written = setup(t, { defs: [def] });
+  written.agent.script = () => FAIL('x');
+  const failed = await written.start({ defId: def.id });
+  await written.pauseOf(failed.id, 'failure');
+  written.setPolicy({ repos: [] });
+  await rejectsWith(written.engine.resolve(failed.id, 'write', 'skip'), 'conflict', /답을 적용하지 못함/);
+  assert.equal(written.get(failed.id).steps.write.status, 'failed');
+
+  const chat = setup(t);
+  const talk = await chat.start();
+  await chat.pauseOf(talk.id, 'chat');
+  chat.setPolicy({ disabledAis: ['codex', 'gemini'], combos: [] });
+  await chat.engine.chatSend(talk.id, 'chat', '이어서');
+  await chat.pauseOf(talk.id, 'failure');
+  assert.equal(chat.get(talk.id).chat.at(-1)?.text, '이어서', 'a retry answers it, so sending it again would say it twice');
+});
+
 test('a run stops with the reason when its AI was turned off meanwhile', async (t) => {
   const fx = setup(t);
   const { id } = await fx.start();
@@ -2006,7 +2040,7 @@ test('an exhausted recheck keeps its scope when the step comes back at the same 
   const reviewsBefore = callsOfRole(fx, 'review').length;
 
   fx.setPolicy({ combos: COMBOS.filter((c) => c.ai !== 'codex').map((c) => ({ ...c })) });
-  await fx.engine.decide(id, { nodeId: 'implement', visit: first.visit, action: 'proceed' });
+  await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: first.visit, action: 'proceed' }), 'conflict', /답을 적용하지 못함/);
   const blocked = fx.pause(id);
   assert.ok(blocked.kind === 'failure' && blocked.permission === true);
   fx.setPolicy({});

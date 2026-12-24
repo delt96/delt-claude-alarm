@@ -146,6 +146,7 @@ const ASK_DRAIN_MS = 5_000;
 const HELPER_TIMEOUT_MS = 9 * 60_000;
 // Definitions fill askLimit only next to askable; a node asked through the conductor alone gets the same default.
 const DEFAULT_ASK_LIMIT = 3;
+const NOT_APPLIED = '권한 검사에 걸려 답을 적용하지 못함(이유는 새 정지에 있음)';
 const ASK_GONE = '이 표가 없거나 끝난 호출의 것임';
 const ASK_CUT: Record<AskCut, string> = { parent: '묻던 호출이 끝나 끊김', timeout: '도움 호출 시간 초과', request: '묻기 요청이 끊김' };
 const cutOf = (signal: AbortSignal) => new Promise<null>((resolve) => {
@@ -779,7 +780,12 @@ export class FlowEngine extends EventEmitter {
       delete r.steps[d.nodeId].pause;
       r.decisions.push({ ...record, ...extra, active: true, at: this.deps.now() });
     };
-    const resumeBlocked = () => this.blockResume(runId, run, d.nodeId);
+    // The new stop stays. A person is told that the answer did not count; the conductor reads it from the stop.
+    const resumeBlocked = () => {
+      const isBlocked = this.blockResume(runId, run, d.nodeId);
+      if (isBlocked && !by) throw conflict(NOT_APPLIED);
+      return isBlocked;
+    };
 
     switch (d.action) {
       case 'approve': {
@@ -1044,7 +1050,7 @@ export class FlowEngine extends EventEmitter {
     }
     const refusal = this.skipRefusal(run, nodeId, pause);
     if (refusal) throw bad(refusal);
-    if (this.blockPaths(runId, run, nodeId)) return;
+    if (this.blockPaths(runId, run, nodeId)) throw conflict(NOT_APPLIED);
     const unsaved = this.skipStep(runId, nodeId, { visit: pause.visit, detail: skipDetailOf(pause) }, pause);
     if (unsaved !== null) throw conflict(unsaved);
     this.wake(runId);
@@ -1246,7 +1252,7 @@ export class FlowEngine extends EventEmitter {
             const s = r.steps[d.nodeId];
             stop(s, s.tasks![taskId], r);
           });
-          return;
+          throw conflict(NOT_APPLIED);
         }
       }
       const max = taskReviewOf(nodeOf(run.definition, d.nodeId)?.implement)?.maxRework ?? 2;

@@ -8,7 +8,7 @@ import { guardClicks, lock, restClicks } from './presses.js';
 import { refresh, register } from './render.js';
 import { requestText, wordsOf } from './request.js';
 import { isAnswering } from './run-answers.js';
-import { approvalOfPage, drawFix, pressAnswer } from './run-dock.js';
+import { approvalOfPage, drawFix, isFixing, pressAnswer } from './run-dock.js';
 import { timeline } from './run-timeline.js';
 import { state } from './state.js';
 import { esc } from './text.js';
@@ -146,10 +146,10 @@ function drawFoot({ title }) {
   const approval = approvalOfPage(topPage());
   if (approval) state.readerAsked = { runId, artifactId };
   const isGone = !approval && state.readerAsked?.runId === runId && state.readerAsked.artifactId === artifactId;
-  const isFixing = approval !== null && state.fixes[runId]?.open === true;
+  const writes = approval !== null && isFixing(runId, approval.visit);
   const isHeld = $('#readerFoot').contains(document.activeElement);
   $('#readerFoot').hidden = !approval && !isGone;
-  $('#readerAsk').hidden = !approval || isFixing;
+  $('#readerAsk').hidden = !approval || writes;
   $('#readerGone').hidden = !isGone;
   const error = (approval && state.runErrors[runId]) ?? '';
   $('#readerError').hidden = !error;
@@ -162,7 +162,7 @@ function drawFoot({ title }) {
   drawFix();
   if (isHeld && !$('#readerFoot').contains(document.activeElement) && !state.lockedFocus) $('#readerBody').focus({ preventScroll: true });
 
-  const shown = JSON.stringify([runId, artifactId, approval?.visit, isFixing]);
+  const shown = JSON.stringify([runId, artifactId, approval?.visit, writes]);
   if (state.readerFootShown === shown) return;
   state.readerFootShown = shown;
   restClicks('run');

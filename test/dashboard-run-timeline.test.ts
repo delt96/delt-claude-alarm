@@ -117,11 +117,13 @@ const reviewed = (at: number, version: number, verdict: 'pass' | 'reject' | 'ski
   doc(at, `plan-review-v${version}`, { review: { verdict, findings, by: [] } });
 const ruling = (at: number, text: string, applied: ConductorEntry['applied']) => log(at, { nodeId: 'plan-review', kind: 'findings', decision: text, applied });
 const round = (version: number, verdict: string, findings: number, over: object = {}) =>
-  ({ type: 'round', nodeId: 'plan-review', artifactId: `plan-review-v${version}`, round: version, verdict, findings, ...over });
+  ({ type: 'round', nodeId: 'plan-review', artifactId: `plan-review-v${version}`, round: version, verdict, findings, roles: [], ...over });
 
 test('the history of an approval has each round of the reviews before it and who ruled on them', () => {
   const run = reviewedRun(plan(10, 1), reviewed(20, 1, 'reject', 7), plan(30, 2), reviewed(40, 2, 'reject', 4), plan(50, 3), reviewed(60, 3, 'reject', 2), plan(70, 4), reviewed(80, 4, 'pass', 0));
-  assert.deepEqual(reviewHistory(run, 'approve'), [round(1, 'reject', 7), round(2, 'reject', 4), round(3, 'reject', 2), round(4, 'pass', 0)], 'without a conductor');
+  run.artifacts.at(-1)!.review!.by = ['gpt-6.2-sol xhigh'];
+  const passed = round(4, 'pass', 0, { roles: [{ ai: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' }] });
+  assert.deepEqual(reviewHistory(run, 'approve'), [round(1, 'reject', 7), round(2, 'reject', 4), round(3, 'reject', 2), passed], 'without a conductor');
   run.conductor = { log: [
     ruling(21, '고침 6 · 둠 1 · 사람에게 0', 'auto'),
     ruling(41, '고침 1 · 둠 1 · 사람에게 2', 'opinion'), ruling(45, '고침 1 · 둠 3', 'person'),
@@ -135,7 +137,7 @@ test('the history of an approval has each round of the reviews before it and who
     round(1, 'reject', 7, { ruled: { by: 'conductor', fix: 6, keep: 1 } }),
     round(2, 'reject', 4, { ruled: { by: 'person', fix: 1, keep: 3 } }),
     round(3, 'reject', 2, { after: [{ action: 'extra_rework', by: 'conductor' }] }),
-    round(4, 'pass', 0),
+    passed,
   ]);
 });
 
