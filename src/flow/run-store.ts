@@ -11,7 +11,7 @@ import type { FlowRun, StepState } from './types.js';
 const RUN_STATUSES = new Set(['running', 'awaiting', 'done', 'failed', 'cancelled', 'aborted']);
 
 function hasRunShape(run: Record<string, unknown>): boolean {
-  return typeof run.repoKey === 'string' && typeof run.status === 'string' && RUN_STATUSES.has(run.status)
+  return typeof run.repoKey === 'string' && typeof run.instruction === 'string' && typeof run.status === 'string' && RUN_STATUSES.has(run.status)
     && Number.isSafeInteger(run.pauseSeq) && typeof run.rev === 'number'
     && (run.current === null || isSafeId(run.current))
     && Array.isArray(run.artifacts) && Array.isArray(run.chat) && Array.isArray(run.decisions)

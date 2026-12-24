@@ -902,13 +902,16 @@ test('a hub that cannot bind leaves a live run file and its handles alone, inclu
 test('a malformed run is reported and does not block recovery or later writes', async (t) => {
   const fx = fixture(t, { clone: true });
   const run = seedInterrupted(fx.dir);
-  fs.writeFileSync(path.join(fx.dir, 'runs', 'broken.json'), JSON.stringify({ ...run, id: 'broken', steps: undefined }));
+  for (const [id, lost] of [['broken', 'steps'], ['wordless', 'instruction']]) {
+    fs.writeFileSync(path.join(fx.dir, 'runs', `${id}.json`), JSON.stringify({ ...run, id, [lost]: undefined }));
+  }
   await fx.start();
   assert.equal((await detail(run.id)).status, 'aborted');
-  assert.ok((await (await get(META)).json()).problems.some((p: string) => p.includes('broken.json')));
+  const reported = ['broken', 'wordless'].map((id) => `실행 파일을 읽지 못함: ${id}.json`);
+  assert.deepEqual((await (await get(META)).json()).problems.filter((p: string) => p.includes('.json')).sort(), reported);
   const local = await socket(t);
   const { problems } = await until(() => local.inbox.find((m) => m.type === 'flow_runs'), Boolean);
-  assert.ok(problems.length === 1 && problems[0].includes('broken.json'), String(problems));
+  assert.deepEqual(problems.sort(), reported);
   assert.ok((await startRun()).id);
 });
 
