@@ -2,6 +2,7 @@ import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { openDashboard, session } from './helpers/dashboard.js';
+import { callOf, openRoutines, sddRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { flashTitle, notify } from '../src/dashboard/js/notifications.js';
 // @ts-expect-error plain browser module without types
@@ -80,7 +81,7 @@ const styles = (sheet: string, selector: string) => {
 
 test('the usage stays at the top and the column scrolls below it', async () => {
   const page = await openDashboard();
-  assert.deepEqual([...page.$('#railBody').children].map((el: any) => el.id), ['context', 'workflows', 'notes']);
+  assert.deepEqual([...page.$('#railBody').children].map((el: any) => el.id), ['steps', 'context', 'workflows', 'notes']);
   same(page.$('#railBody').previousElementSibling, page.$('#rail .usage'));
   assert.match(styles('layout.css', '.rail-scroll'), /flex: 1; min-height: 0; overflow-y: auto;/);
   assert.match(styles('layout.css', '.rail .usage'), /flex: none;.*border-bottom: 1px solid var\(--border\);/);
@@ -917,4 +918,114 @@ test('a flash after the last one stopped starts again from the real title', asyn
   assert.deepEqual(flashed(page, 2), ['** B **', TITLE]);
   comeBack(page);
   assert.equal(page.document.title, TITLE);
+});
+
+const usage = (ais: Record<string, { five: number; week: number }>) => limits(Object.fromEntries(Object.entries(ais).map(([ai, { five, week }]) => [ai, {
+  fiveHour: { usedPercent: five, resetsAt: Date.now() + HOUR }, sevenDay: { usedPercent: week, resetsAt: Date.now() + DAY }, updatedAt: Date.now(),
+}])));
+
+test('the five hours turn red where routines pause, the week where it is nearly used up', async () => {
+  const reading = usage({ claude: { five: 80, week: 80 }, codex: { five: 79, week: 90 } });
+  const hot = (page: any) => all(page, '#rail .usage .hot').map(clean);
+  const tips = (page: any) => all(page, '#rail .usage td[title]').map((cell) => cell.title.split('\n').slice(1));
+  const routines = await openRoutines({ language: 'en', pauseAt: { claude: 80, codex: 80, gemini: 85 } });
+  await routines.receive(reading);
+  assert.deepEqual(hot(routines), ['80%', '90%']);
+  assert.deepEqual(tips(routines), [['Routines pause at 80%'], [], ['Routines pause at 80%'], []]);
+  await routines.receive({ type: 'flow_config', pauseAt: { claude: 95, codex: 70, gemini: 85 } });
+  assert.deepEqual(hot(routines), ['79%', '90%']);
+  const plain = await open();
+  await plain.receive(reading);
+  assert.deepEqual(hot(plain), ['90%']);
+  assert.deepEqual(tips(plain), [[], [], [], []]);
+});
+
+const steps = (page: any) => all(page, '#stepsList > li');
+const stepOf = (page: any, id: string) => page.$('#stepsList li[data-node="' + id + '"]');
+const part = (page: any, id: string, selector: string) => [...stepOf(page, id).querySelectorAll(selector)].map(clean);
+
+function workedRun() {
+  const start = Date.now() - HOUR;
+  const run = sddRun({ status: 'running', current: 'implement', createdAt: start });
+  const call = (id: string, over: object = {}) => callOf(id, { role: 'implement', model: 'sonnet', ...over });
+  Object.assign(run.steps.plan, {
+    startedAt: start, endedAt: start + 15 * MINUTE,
+    attempts: [
+      callOf('p1', { model: 'haiku', fellBack: [{ ai: 'codex', model: 'gpt-6-sol', effort: 'xhigh', reason: 'limit' }] }),
+      callOf('p2', { model: 'haiku', ignoredLimit: true }),
+      callOf('h1', { model: 'fable', role: 'helper', side: true }),
+    ],
+  });
+  Object.assign(run.steps.approve, { status: 'done', pause: undefined, endedAt: start + 20 * MINUTE });
+  Object.assign(run.steps.implement, {
+    status: 'running', startedAt: Date.now() - 7 * MINUTE,
+    attempts: [
+      call('t1', { taskId: 'T1' }), call('t2', { taskId: 'T2' }), call('t3', { taskId: 'T3' }), call('t4', { taskId: 'T4' }),
+      call('t5', { taskId: 'T5', model: 'opus' }), call('t5f', { taskId: 'T5', role: 'fix' }),
+      call('t6', { taskId: 'T6', model: 'opus' }),
+      call('r1', { taskId: 'T1', role: 'review', model: 'haiku' }),
+      call('c1', { role: 'conductor', model: 'fable', side: true }),
+      call('t7', { taskId: 'T7', model: 'haiku', outcome: undefined, termination: 'running' }),
+    ],
+  });
+  Object.assign(run.steps['final-review'], { status: 'skipped' });
+  run.artifacts.push({ id: 'plan-v2', nodeId: 'plan', version: 2, kind: 'plan', file: 'plan-v2.md', active: true, createdAt: start + MINUTE });
+  const back = { visit: 1, action: 'reject', active: false, reworkTo: 'plan' };
+  run.decisions = [{ ...back, nodeId: 'approve', at: start + 1 }, { ...back, nodeId: 'approve', at: start + 2 }];
+  return run;
+}
+
+test('the steps say who worked, for how long and what came of it', async () => {
+  const run = workedRun();
+  const page = await openRoutines({ language: 'ko', runs: [run] });
+  await page.click('[data-id="run:r1"]');
+  assert.deepEqual(steps(page).map((li) => li.dataset.node), run.definition.nodes.map(({ id }) => id));
+  assert.deepEqual(steps(page).slice(0, 5).map((li) => li.className.split(' ')[0]), ['done', 'done', 'done', 'run', 'skip']);
+  assert.equal(page.text('#steps h2'), '단계');
+
+  assert.deepEqual(part(page, 'plan', '.t'), ['15분']);
+  assert.deepEqual(part(page, 'plan', '.by'), ['Haiku high']);
+  assert.deepEqual(part(page, 'plan', '[data-doc]'), ['Write plan v2', 'v1']);
+  assert.deepEqual(part(page, 'plan', '.note'), ['한도 때문에 Sol xhigh 대신 일함', '한도 기준을 무시함', '2번 되돌아옴']);
+  assert.deepEqual(part(page, 'implement', '.by'), ['Sonnet high 5개 · Opus high 1개']);
+  assert.deepEqual(part(page, 'implement', '.t'), ['7분']);
+  assert.equal(all(page, '#stepsList li[data-node="implement"] .planned').length, 0);
+  assert.deepEqual(part(page, 'final-review', '.note'), ['건너뜀']);
+  assert.deepEqual(part(page, 'final-review', '.by'), []);
+  assert.deepEqual([part(page, 'report', '.planned'), part(page, 'report', '.t')], [[], ['']]);
+
+  wait(2 * MINUTE);
+  assert.deepEqual(part(page, 'implement', '.t'), ['9분']);
+
+  await page.click(stepOf(page, 'plan').querySelector('[data-doc="plan-v1"]'));
+  const shown = () => page.state.reader.pages.at(-1);
+  assert.deepEqual([shown().kind, shown().artifactId], ['doc', 'plan-v1']);
+  await page.click('#readerClose');
+  await page.click(stepOf(page, 'plan').querySelector('.note'));
+  assert.deepEqual([shown().kind, shown().nodeId], ['run', 'plan']);
+});
+
+test('a step that waits says now, and one that has not started says who is to do it', async () => {
+  const page = await openRoutines({ language: 'en', runs: [sddRun()] });
+  await page.click('[data-id="run:r1"]');
+  assert.deepEqual([part(page, 'approve', '.t'), stepOf(page, 'approve').className.split(' ')[0]], [['now'], 'wait']);
+  assert.equal(part(page, 'implement', '.planned').length, 1);
+  assert.equal(part(page, 'implement', '.t')[0], '');
+});
+
+test('the steps give way to the context of a session and to the other views', async () => {
+  const page = await openRoutines({ language: 'en', runs: [sddRun()], sessions: [session({ contextTokens: 96_000 })] });
+  const shown = () => [!page.$('#steps').hidden, !page.$('#context').hidden];
+  await page.click('[data-id="s1"]');
+  assert.deepEqual(shown(), [false, true]);
+  await page.click('[data-id="run:r1"]');
+  assert.deepEqual(shown(), [true, false]);
+  for (const name of ['new', 'routines', 'settings']) {
+    await page.click('#' + name + 'Button');
+    assert.deepEqual(shown(), [false, false], name);
+    await page.click('#' + name + 'View [data-close]');
+    assert.deepEqual(shown(), [true, false], name);
+  }
+  await page.receive({ type: 'hub_info', features: ['flow'] });
+  assert.deepEqual(shown(), [false, false]);
 });

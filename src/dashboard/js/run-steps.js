@@ -1,0 +1,89 @@
+import { $, keyed, setText } from './dom.js';
+import { artifactName, mainPathOf, nodeOf, rolesOfNode, roleText } from './flow-model.js';
+import { stepRoleText } from './flow-text.js';
+import { formatDuration } from './format.js';
+import { t } from './i18n.js';
+import { openReader } from './reader.js';
+import { register } from './render.js';
+import { modelsText } from './run-view.js';
+import { state } from './state.js';
+import { esc } from './text.js';
+
+const isWrite = (a) => a.role === 'implement' || a.role === 'fix' || (a.role === undefined && a.checkpoint.headBefore !== undefined);
+const callsOf = (step) => (step?.attempts ?? []).filter((a) => a.ai && a.role !== 'conductor' && a.role !== 'helper');
+
+// A task that several models wrote counts for the last one.
+function tasksByModel(calls) {
+  const writers = new Map(calls.filter((a) => isWrite(a) && (a.lane ?? a.taskId) !== undefined).map((a) => [a.lane ?? a.taskId, roleText(a)]));
+  const counts = new Map();
+  for (const model of writers.values()) counts.set(model, (counts.get(model) ?? 0) + 1);
+  return [...counts].sort(([, a], [, b]) => b - a);
+}
+
+function whoOf(node, step) {
+  const done = callsOf(step).filter((a) => a.outcome !== undefined);
+  if (done.length) {
+    const tasks = node.kind === 'implement' ? tasksByModel(done) : [];
+    if (tasks.length > 1) return { text: tasks.map(([model, n]) => t('rail.modelTasks', { model, n })).join(' · ') };
+    return { text: tasks[0]?.[0] ?? modelsText(done) };
+  }
+  const isOver = step?.status === 'done' || step?.status === 'skipped';
+  const planned = !isOver && (node.kind === 'review' || rolesOfNode(node).length > 0);
+  return { text: planned ? stepRoleText(node) : '', planned };
+}
+
+function notesOf(run, nodeId) {
+  const step = run.steps[nodeId];
+  const calls = callsOf(step);
+  const replaced = calls.flatMap((a) => [...(a.fellBack ?? []), ...(a.insteadOf ? [a.insteadOf] : [])]);
+  const back = run.decisions.filter(({ reworkTo }) => reworkTo === nodeId).length;
+  return [
+    replaced.length > 0 && t('rail.swapped', { from: modelsText(replaced) }),
+    calls.some((a) => a.ignoredLimit) && t('rail.ignored'),
+    step?.status === 'skipped' && t('rail.skipped'),
+    back > 0 && t('rail.back', { n: back }),
+  ].filter(Boolean);
+}
+
+// The newest one with the name of the step, the earlier ones only with their version.
+function docsOf(run, nodeId) {
+  return run.artifacts.filter((doc) => doc.nodeId === nodeId && doc.kind !== 'prior').sort((a, b) => b.version - a.version)
+    .map((doc, at) => `<button class="txt" type="button" data-doc="${esc(doc.id)}">${esc(`${at ? '' : artifactName(run, doc) + ' '}v${doc.version}`)}</button>`);
+}
+
+function stepHtml(run, { id, fill }) {
+  const node = nodeOf(run.definition, id);
+  const who = whoOf(node, run.steps[id]);
+  const said = [who.text && `<span class="${who.planned ? 'planned' : 'by'}">${esc(who.text)}</span>`, docsOf(run, id).join(', ')].filter(Boolean).join(' · ');
+  const notes = notesOf(run, id).map((note) => `<span class="note">${esc(note)}</span>`).join('');
+  return `<li class="${fill} opens" data-node="${esc(id)}"><span class="mk" aria-hidden="true"></span><button class="nm" type="button">${esc(node.label || id)}</button><span class="t num"></span>`
+    + (said || notes ? `<div class="d">${said}${notes}</div>` : '') + '</li>';
+}
+
+function timeOf(step, fill, now) {
+  if (fill === 'wait') return t('rail.now');
+  const end = step?.endedAt ?? (fill === 'run' ? now : undefined);
+  return step?.startedAt === undefined || fill === 'skip' ? '' : formatDuration(end - step.startedAt);
+}
+
+function drawSteps() {
+  const run = state.view === 'run' ? state.fullRuns[state.selectedRun]?.run : null;
+  const fills = new Map(state.runs[run?.id]?.path.map(({ id, fill }) => [id, fill]));
+  const path = run ? mainPathOf(run.definition).map((id) => ({ id, fill: fills.get(id) ?? 'todo' })) : [];
+  $('#steps').hidden = !path.length;
+  keyed($('#stepsList'), path, { key: ({ id }) => id, html: (step) => stepHtml(run, step) });
+  // Set apart from the line, so that a button in it keeps the focus while the time goes on.
+  const now = Date.now();
+  path.forEach(({ id, fill }, at) => setText($('#stepsList').children[at].querySelector('.t'), timeOf(run.steps[id], fill, now)));
+}
+
+export function initSteps() {
+  register('steps', drawSteps);
+  $('#stepsList').addEventListener('click', ({ target }) => {
+    const step = target.closest('li');
+    if (!step) return;
+    const doc = target.closest('[data-doc]')?.dataset.doc;
+    const runId = state.selectedRun;
+    openReader(doc === undefined ? { kind: 'run', runId, nodeId: step.dataset.node } : { kind: 'doc', runId, artifactId: doc });
+  });
+}

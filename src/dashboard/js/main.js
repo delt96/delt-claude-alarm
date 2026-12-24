@@ -17,6 +17,7 @@ import { refresh, refreshAll, register } from './render.js';
 import { initAnswers } from './run-answers.js';
 import { initRoutineMeta } from './routine-meta.js';
 import { initRunDock } from './run-dock.js';
+import { initSteps } from './run-steps.js';
 import { initRunView } from './run-view.js';
 import { initRuns, offerRuns } from './runs.js';
 import { initSessions } from './sessions.js';
@@ -67,6 +68,7 @@ function takeFeatures({ features }) {
   if (!has('flow_cards')) closeReader();
   offerRuns(has('flow_cards'));
   offerRoutines(has('flow'));
+  refresh('usage');
 }
 
 // The Routines page calls these from inside its iframe.
@@ -85,7 +87,7 @@ export function start() {
   beginQuiet();
   initLogin(() => { beginQuiet(); connect(); });
   register('times', () => refreshTimes(document, Date.now()));
-  setInterval(() => refresh('times', 'usage', 'workflows'), TIMES_MS);
+  setInterval(() => refresh('times', 'usage', 'steps', 'workflows'), TIMES_MS);
 
   initSessions();
   initAnswers();
@@ -103,6 +105,7 @@ export function start() {
   initComposer();
   initDock();
   initContext();
+  initSteps();
   initWorkflows();
   initNotifications();
   initNew();

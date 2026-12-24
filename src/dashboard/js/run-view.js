@@ -264,7 +264,7 @@ function drawRun() {
   refresh('runDock');
   if (id !== null && (state.scrollToEnd || stream.scrollHeight !== height)) settleMessagesScroll(stream);
   else offerBottom(stream);
-  refresh('reader');
+  refresh('steps', 'reader');
 }
 
 export function initRunView() {

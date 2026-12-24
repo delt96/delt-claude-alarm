@@ -4,6 +4,21 @@
 #railBody:focus { outline: none; }
 .rh { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
 .rh h2 { font-size: 14px; font-weight: 650; }
+.sl { list-style: none; }
+.sl li { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; gap: 0 10px; padding: 7px 0; }
+.sl li + li { border-top: 1px solid var(--rule); }
+.sl .mk { width: 8px; height: 8px; margin-top: 6px; background: var(--todo); box-shadow: inset 0 0 0 1px var(--control); }
+.sl .done .mk { background: var(--done); box-shadow: none; }
+.sl .run .mk { background: var(--run); box-shadow: none; }
+.sl .wait .mk { background: var(--wait); box-shadow: none; }
+.sl .fail .mk { background: var(--fail); box-shadow: none; }
+.sl .nm { min-width: 0; overflow-wrap: anywhere; }
+.sl .todo .nm { font-weight: 400; color: var(--muted); }
+.sl .t { color: var(--muted); }
+.sl .d { grid-column: 2 / -1; color: var(--muted); overflow-wrap: anywhere; }
+.sl .planned { opacity: .7; }
+.sl .d .note { display: block; color: var(--note); }
+
 .bar { height: 6px; margin: 8px 0 5px; background: var(--todo); }
 .bar i { display: block; height: 100%; background: var(--run); }
 .bar i.near { background: var(--note); }
@@ -14,8 +29,8 @@
 :is(.note, .wf) { padding: 8px 0; }
 :is(.note, .wf) + li { border-top: 1px solid var(--rule); }
 .opens { cursor: pointer; }
-:is(.note-title, .wf-name) { padding: 0; border: 0; background: none; text-align: left; font-weight: 550; }
-.opens:hover :is(.note-title, .wf-name) { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
+:is(.note-title, .wf-name, .sl .nm) { padding: 0; border: 0; background: none; text-align: left; font-weight: 550; }
+.opens:hover :is(.note-title, .wf-name, .nm) { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
 
 .wf-name { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wf-session { overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
@@ -62,6 +77,10 @@
   #notesButton { display: block; }
 }
 @media (max-width: 720px) {
-  .rh .txt { min-height: 44px; }
+  .rh .txt, .sl :is(.nm, .txt) { min-height: 44px; }
+  .sl .d .txt { min-width: 44px; }
+  .sl li { padding-block: 4px 10px; }
+  .sl .mk { margin-top: 18px; }
+  .sl .t { align-self: center; }
   :is(.note, .wf) { padding-block: 12px; }
 }

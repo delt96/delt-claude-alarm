@@ -303,6 +303,13 @@ export const STRINGS = {
   'source.telegram': ['텔레그램', 'Telegram'],
   'source.api': ['API', 'API'],
 
+  'rail.steps': ['단계', 'Steps'],
+  'rail.now': ['지금', 'now'],
+  'rail.modelTasks': ['{model} {n}개', '{model} {n}'],
+  'rail.swapped': ['한도 때문에 {from} 대신 일함', 'in place of {from}, over its limit'],
+  'rail.ignored': ['한도 기준을 무시함', 'went past the limit'],
+  'rail.skipped': ['건너뜀', 'skipped'],
+  'rail.back': ['{n}번 되돌아옴', 'came back {n} times'],
   'context.title': ['컨텍스트', 'Context'],
   'context.tokens': ['{n} 토큰', '{n} tokens'],
   'context.delta': ['지난번보다 {n}', '{n} since the last update'],
@@ -325,6 +332,7 @@ export const STRINGS = {
   'usage.week': ['주간', 'Week'],
   'usage.reset': ['초기화됨', 'reset'],
   'usage.resetsAt': ['{time}에 초기화', 'Resets {time}'],
+  'usage.pauseAt': ['작업 루틴은 {n}%에서 멈춥니다', 'Routines pause at {n}%'],
   'usage.readAt': ['마지막으로 읽음: {list}', 'Last read: {list}'],
 
   'new.title': ['새로 만들기', 'New session'],
