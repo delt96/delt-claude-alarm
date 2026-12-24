@@ -18,8 +18,8 @@ import { onView } from './views.js';
 const COMMIT_SHOWN = 8;
 const WORKING = ['running', 'reviewing', 'merge_wait'];
 
-const dotted = (parts) => parts.filter(Boolean).join(' · ');
-const modelsText = (roles) => [...new Set(roles.map(roleText))].join(', ');
+export const dotted = (parts) => parts.filter(Boolean).join(' · ');
+export const modelsText = (roles) => [...new Set(roles.map(roleText))].join(', ');
 // The first line has its date only while it is not today, which refreshTimes() sees to. Where the day changes it always stands.
 const DAYS = { first: (at) => `<span class="day" data-day="${esc(at)}"></span> `, next: (at) => `<span class="day">${esc(formatDate(at))}</span> ` };
 const timeHtml = ({ at, day }) =>
@@ -31,7 +31,7 @@ const mineHtml = (body) => `<span class="sr">${esc(t('chat.you'))}</span><div cl
 const clipped = (body) => `<div class="clip">${body}</div>`;
 const openHtml = (what) => `<button class="txt" type="button" ${what}>${esc(t('talk.open'))}</button>`;
 const whoHtml = (name, about, button = '') => `<div class="who"><b>${esc(name)}</b><span>${esc(about)}</span>${button}</div>`;
-const toneHtml = (tone, text) => `<span class="${tone}">${esc(text)}</span>`;
+export const toneHtml = (tone, text) => `<span class="${tone}">${esc(text)}</span>`;
 
 function docHtml(run, artifactId) {
   const doc = run.artifacts.find(({ id }) => id === artifactId);
@@ -250,6 +250,8 @@ function drawRun() {
   const height = stream.scrollHeight;
   keyed($('#runEntries'), itemsOf(state.fullRuns[id] ?? {}), { key: ([key]) => key, html: ([, html]) => html() });
   markCut($('#runEntries'));
+  // It takes its height from the conversation, so it comes before the place in there is settled.
+  refresh('runDock');
   if (id !== null && (state.scrollToEnd || stream.scrollHeight !== height)) settleMessagesScroll(stream);
   else offerBottom(stream);
   refresh('reader');

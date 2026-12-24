@@ -1,5 +1,5 @@
 #reader { width: min(1240px, 100vw - 56px); height: calc(100vh - 56px); height: calc(100dvh - 56px); max-width: none; max-height: none; margin: auto; border: 1px solid var(--control); border-radius: var(--r-card); background: var(--surface); color: var(--text); box-shadow: 0 18px 48px rgb(0 0 0 / .24); overflow: hidden; }
-#reader[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+#reader[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
 #reader::backdrop { background: var(--scrim); }
 #runDock:focus { outline: none; }
 
@@ -29,6 +29,11 @@
 #readerBody > * { --fs-read: 16px; max-width: 760px; }
 .reader-asis { font-size: var(--fs-read); line-height: var(--lh-read); white-space: pre-wrap; }
 .reader-raw { font: 13px/1.6 var(--mono); white-space: pre-wrap; }
+
+#readerFoot { border-top: 1px solid var(--rule); }
+.reader-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px var(--gut); }
+.reader-ask b { flex: 1 1 200px; font-weight: 600; }
+#readerGone { padding: 12px var(--gut); }
 
 @media (max-width: 720px) {
   #reader { width: 100vw; height: 100vh; height: 100dvh; border: 0; }

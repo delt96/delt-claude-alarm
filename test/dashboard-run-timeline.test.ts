@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { ArtifactRecord, ConductorEntry, FlowRun } from '../src/flow/types.js';
 import { callOf, sddRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
-import { countsOf, timeline } from '../src/dashboard/js/run-timeline.js';
+import { countsOf, reviewHistory, timeline } from '../src/dashboard/js/run-timeline.js';
 
 const log = (at: number, over: Partial<ConductorEntry>): ConductorEntry =>
   ({ at, nodeId: 'implement', kind: 'failure', decision: 'retry', reason: '', by: 'opus high', applied: 'auto', ...over });
@@ -99,4 +99,59 @@ test('the table of tasks stands where the implementation began last', () => {
   assert.deepEqual(order(), [['person', 10, undefined], ['step', 25, undefined], ['tasks', 40, undefined]], 'the older document does not get the count of now');
   run.artifacts.push(doc(50, 'implement-v2'));
   assert.deepEqual(order().at(-1), ['step', 50, 2]);
+});
+
+/** SDD with a review between the plan and its approval, and one of the design before that */
+function reviewedRun(...artifacts: ArtifactRecord[]): FlowRun {
+  const run = sddRun({ createdAt: 1 });
+  const review = (id: string) => ({ id, kind: 'review' as const, label: id, x: 0, y: 0, ai: 'codex' as const });
+  run.definition.nodes.push(review('plan-review'), review('design-review'));
+  run.definition.edges = run.definition.edges.filter(({ from, kind }) => kind !== 'next' || !['chat', 'plan'].includes(from));
+  for (const [from, to] of [['chat', 'design-review'], ['design-review', 'plan'], ['plan', 'plan-review'], ['plan-review', 'approve']]) run.definition.edges.push({ from, to, kind: 'next' });
+  run.artifacts = [doc(5, 'design-review-v1', { review: { verdict: 'reject', findings: 3, by: [] } }), ...artifacts];
+  run.steps.approve.pause = { kind: 'approve', visit: 3, artifactId: artifacts.findLast(({ kind }) => kind === 'plan')!.id, artifactVersion: 1 };
+  return run;
+}
+const plan = (at: number, version: number) => doc(at, `plan-v${version}`, { kind: 'plan' });
+const reviewed = (at: number, version: number, verdict: 'pass' | 'reject' | 'skipped', findings: number) =>
+  doc(at, `plan-review-v${version}`, { review: { verdict, findings, by: [] } });
+const ruling = (at: number, text: string, applied: ConductorEntry['applied']) => log(at, { nodeId: 'plan-review', kind: 'findings', decision: text, applied });
+const round = (version: number, verdict: string, findings: number, over: object = {}) =>
+  ({ type: 'round', nodeId: 'plan-review', artifactId: `plan-review-v${version}`, round: version, verdict, findings, ...over });
+
+test('the history of an approval has each round of the reviews before it and who ruled on them', () => {
+  const run = reviewedRun(plan(10, 1), reviewed(20, 1, 'reject', 7), plan(30, 2), reviewed(40, 2, 'reject', 4), plan(50, 3), reviewed(60, 3, 'reject', 2), plan(70, 4), reviewed(80, 4, 'pass', 0));
+  assert.deepEqual(reviewHistory(run, 'approve'), [round(1, 'reject', 7), round(2, 'reject', 4), round(3, 'reject', 2), round(4, 'pass', 0)], 'without a conductor');
+  run.conductor = { log: [
+    ruling(21, '고침 6 · 둠 1 · 사람에게 0', 'auto'),
+    ruling(41, '고침 1 · 둠 1 · 사람에게 2', 'opinion'), ruling(45, '고침 1 · 둠 3', 'person'),
+    ruling(61, '고침 2 · 둠 0 · 사람에게 0', 'failed'), log(62, { nodeId: 'plan-review', taskId: 'T1', kind: 'findings', decision: '고침 9 · 둠 9' }),
+  ] };
+  run.decisions = [
+    decision(22, { reworkTo: 'plan' }), decision(46, { action: 'rule_findings', reworkTo: 'plan', rulings: { F1: 'fix' } }),
+    decision(63, { action: 'extra_rework', reworkTo: 'plan', by: 'conductor' }),
+  ];
+  assert.deepEqual(reviewHistory(run, 'approve'), [
+    round(1, 'reject', 7, { ruled: { by: 'conductor', fix: 6, keep: 1 } }),
+    round(2, 'reject', 4, { ruled: { by: 'person', fix: 1, keep: 3 } }),
+    round(3, 'reject', 2, { after: [{ action: 'extra_rework', by: 'conductor' }] }),
+    round(4, 'pass', 0),
+  ]);
+});
+
+test('sending the plan back keeps the rounds before, sending the design back drops them', () => {
+  const run = reviewedRun(plan(10, 1), reviewed(20, 1, 'pass', 1), plan(40, 2), reviewed(50, 2, 'pass', 0));
+  run.decisions = [decision(30, { nodeId: 'approve', action: 'reject', reworkTo: 'plan', comment: 'x' })];
+  assert.deepEqual(reviewHistory(run, 'approve'), [round(1, 'pass', 1), { type: 'sentBack', at: 30, reworkTo: 'plan' }, round(2, 'pass', 0)]);
+  run.decisions[0].reworkTo = 'chat';
+  assert.deepEqual(reviewHistory(run, 'approve'), [round(2, 'pass', 0)]);
+});
+
+test('a skipped review says why, with the answers it already had', () => {
+  const run = reviewedRun(plan(10, 1), reviewed(20, 1, 'reject', 7), plan(30, 2), reviewed(40, 2, 'skipped', 2));
+  run.decisions = [decision(41, { action: 'skip', detail: 'partly' })];
+  const skipped = { type: 'skipped', nodeId: 'plan-review', detail: 'partly' };
+  assert.deepEqual(reviewHistory(run, 'approve'), [round(1, 'reject', 7), { ...skipped, artifactId: 'plan-review-v2' }]);
+  run.artifacts.pop();
+  assert.deepEqual(reviewHistory(run, 'approve'), [round(1, 'reject', 7), skipped]);
 });

@@ -18,7 +18,7 @@ function fresh() {
     createError: null,  // why it could not be: { text } from the hub, or { key, params }
     opensCreated: false,  // nobody has chosen a session since Create was pressed
     pendingSelect: null,  // the created chat whose session has not arrived yet
-    copied: null,  // the command or path that was just copied: { id } or { path }
+    copied: null,  // the command or path that was just copied: { id } or { path, failed }
     scrollToEnd: false,
     scrollPinned: true,
     closeArmed: null,
@@ -48,6 +48,14 @@ function fresh() {
     readerOpener: null,
     readerShown: null,  // what the text in it was made from
     pressedOutside: false,
+    readerAsked: null,  // the document in the reader that a run waited for: { runId, artifactId }
+    readerFootShown: null,  // what the buttons under it were for
+    answering: {},  // run id -> { rev, done }: an answer was sent when the run had that rev, and done once the hub took it
+    decisionsSent: [],  // those the hub has not answered yet: { runId, nodeId, resolve }
+    runErrors: {},  // run id -> why its last answer was not taken
+    fixes: {},  // run id -> { open, text, reworkTo }: what has to be changed in the document that waits
+    armed: null,  // what was pressed once and asks once more: { key, at }
+    runDockShown: null,  // what the buttons there were for
     runNotes: new Set(),  // the waits that a notification was made for
     canConfigure: false,
     routinesOffered: false,
@@ -82,7 +90,7 @@ function fresh() {
     railOpener: null,  // the button that opened the right column
     lastNotification: 0,  // the id of the newest one
     flash: null,  // what flashes in the title: { text, ofRun, stop }
-    drafts: {},  // sessionId -> { text, image }
+    drafts: {},  // sessionId -> { text, image }, 'run:<run id>' -> { text }
     boxSession: null,  // whose draft is in the message box
     boxImage: null,
     mention: null,  // the open @ list: { ids, index, start }

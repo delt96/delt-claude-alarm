@@ -4,8 +4,11 @@ import { artifactName, roleText, stepLabel } from './flow-model.js';
 import { dateText, formatClock, messageTime } from './format.js';
 import { t } from './i18n.js';
 import { unwrapPlanFence } from './markdown.js';
+import { guardClicks, lock, restClicks } from './presses.js';
 import { refresh, register } from './render.js';
 import { requestText, wordsOf } from './request.js';
+import { isAnswering } from './run-answers.js';
+import { approvalOfPage, drawFix, pressAnswer } from './run-dock.js';
 import { timeline } from './run-timeline.js';
 import { state } from './state.js';
 import { esc } from './text.js';
@@ -133,7 +136,36 @@ function drawHead({ title, file, at, roles = [], asWritten }) {
   $('#readerRaw').hidden = asWritten === true;
   $('#readerRaw').setAttribute('aria-pressed', String(raw));
   $('#readerCopy').hidden = !file;
-  setText($('#readerCopy'), t(state.copied?.path !== undefined && state.copied.path === file ? 'new.copied' : 'reader.copyPath'));
+  const copied = state.copied?.path !== undefined && state.copied.path === file ? state.copied : null;
+  setText($('#readerCopy'), t(!copied ? 'reader.copyPath' : copied.failed ? 'reader.copyFailed' : 'new.copied'));
+}
+
+// The document can be approved where it is read, as long as the run waits for just this version of it.
+function drawFoot({ title }) {
+  const { runId, artifactId } = topPage();
+  const approval = approvalOfPage(topPage());
+  if (approval) state.readerAsked = { runId, artifactId };
+  const isGone = !approval && state.readerAsked?.runId === runId && state.readerAsked.artifactId === artifactId;
+  const isFixing = approval !== null && state.fixes[runId]?.open === true;
+  const isHeld = $('#readerFoot').contains(document.activeElement);
+  $('#readerFoot').hidden = !approval && !isGone;
+  $('#readerAsk').hidden = !approval || isFixing;
+  $('#readerGone').hidden = !isGone;
+  const error = (approval && state.runErrors[runId]) ?? '';
+  $('#readerError').hidden = !error;
+  setText($('#readerError'), error);
+  if (approval) setText($('#readerQuestion'), t('dock.approve', { name: title, n: approval.artifactVersion }));
+  for (const button of $('#readerAsk').querySelectorAll('button')) {
+    if (approval) Object.assign(button.dataset, { node: approval.nodeId, visit: approval.visit, version: approval.artifactVersion });
+    lock(button, !approval || !state.connected || isAnswering(runId));
+  }
+  drawFix();
+  if (isHeld && !$('#readerFoot').contains(document.activeElement) && !state.lockedFocus) $('#readerBody').focus({ preventScroll: true });
+
+  const shown = JSON.stringify([runId, artifactId, approval?.visit, isFixing]);
+  if (state.readerFootShown === shown) return;
+  state.readerFootShown = shown;
+  restClicks('run');
 }
 
 function drawReader() {
@@ -142,6 +174,7 @@ function drawReader() {
   drawHead(about);
   drawVersions(about);
   drawBody(about);
+  drawFoot(about);
 }
 
 function showPages(pages) {
@@ -156,7 +189,7 @@ function showPages(pages) {
 
 export function openReader(page) {
   if (state.reader) return showPages([...state.reader.pages, page]);
-  Object.assign(state, { readerOpener: document.activeElement, readerShown: null });
+  Object.assign(state, { readerOpener: document.activeElement, readerShown: null, readerAsked: null, readerFootShown: null });
   coverConversation({ pages: [page], raw: false });
   $('#reader').showModal();
   showPages([page]);
@@ -167,6 +200,9 @@ export function closeReader() {
   const places = [$('#stream'), $('#runStream')].map((stream) => [stream, stream.scrollTop]);
   coverConversation(null);
   $('#reader').close();
+  // The field for what has to be changed goes back there, and what was under the window is under the pointer now.
+  refresh('runDock');
+  restClicks('run');
   // A conversation that comes into sight again goes to its end when that is near. Behind the window it was never away.
   for (const [stream, top] of places) stream.scrollTop = top;
   for (const el of [state.readerOpener, $('#runDock'), $('#dock')]) {
@@ -177,11 +213,11 @@ export function closeReader() {
   state.readerOpener = null;
 }
 
-// Routines are shown only on this PC, where a page may always write to the clipboard.
 async function copyPath() {
   const path = $('#readerTitle').title;
-  await navigator.clipboard.writeText(path);
   const copied = { path };
+  // A browser refuses it while the page does not have the focus, or when the person has not allowed it.
+  try { await navigator.clipboard.writeText(path); } catch { copied.failed = true; }
   state.copied = copied;
   setTimeout(() => {
     if (state.copied !== copied) return;
@@ -226,4 +262,5 @@ export function initReader() {
     if (at >= 0) goToHeading(at);
   });
   $('#readerBody').addEventListener('scroll', markPlace);
+  guardClicks('run', $('#readerFoot'), (target) => void pressAnswer(target, topPage().runId));
 }

@@ -118,7 +118,7 @@ claude-alarm hub start -d</pre>
             <button class="icon back" id="runBack" type="button" data-t-title="common.back" data-t-label="common.back"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3.5 5 8l4.5 4.5"/></svg></button>
             <h1 id="runTitle"></h1>
             <p class="sub" id="runSub"></p>
-            <div class="tools"><button class="icon" id="runRailOpen" type="button" aria-controls="rail" aria-expanded="false" data-t-title="chat.details" data-t-label="chat.details"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4h2M7 4h6.5M2.5 8h2M7 8h6.5M2.5 12h2M7 12h6.5"/></svg></button></div>
+            <div class="tools"><button class="btn bare bad" id="runCancel" type="button" hidden></button><button class="icon" id="runRailOpen" type="button" aria-controls="rail" aria-expanded="false" data-t-title="chat.details" data-t-label="chat.details"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4h2M7 4h6.5M2.5 8h2M7 8h6.5M2.5 12h2M7 12h6.5"/></svg></button></div>
           </div>
           <div class="col" id="runStrip"></div>
         </header>
@@ -126,7 +126,25 @@ claude-alarm hub start -d</pre>
           <div class="stream" id="runStream"><div class="col" id="runEntries"></div></div>
           <button class="icon to-bottom" id="runToBottom" type="button" data-t-title="chat.toBottom" data-t-label="chat.toBottom" hidden><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5"/></svg></button>
         </div>
-        <div id="runDock" tabindex="-1"></div>
+        <p class="lostline" id="runLostLine" role="status" data-t="app.reconnecting" hidden></p>
+        <div class="dock" id="runDock" tabindex="-1">
+          <p class="run-error" id="runError" role="alert" hidden></p>
+          <div role="status">
+            <div class="dock-wait" id="runWait" hidden><b id="runWaitTitle"></b><span class="num" id="runSince" aria-live="off"></span></div>
+            <p class="quiet" id="runQuiet" hidden><i class="beat"></i><span id="runDoing"></span><span class="num" id="runBusySince" aria-live="off"></span></p>
+          </div>
+          <div class="asks" id="runCards" role="group" aria-labelledby="runWaitTitle"></div>
+          <div id="runFix">
+            <div class="dock-body answerbox" id="fixBox" hidden>
+              <textarea class="field" id="fixInput" rows="2" data-t-label="fix.open" data-t-placeholder="fix.placeholder"></textarea>
+              <div class="acts"><label><span data-t="fix.to"></span><select id="fixTo"></select></label><span class="muted next" id="fixAgain"></span><button class="btn bare" type="button" data-act="closeFix" data-t="common.close"></button><button class="btn go" id="fixSend" type="button" data-act="sendFix" data-t="fix.send"></button></div>
+            </div>
+          </div>
+          <div class="dock-body answerbox" id="sayBox" hidden>
+            <textarea class="field" id="sayInput" rows="2" data-t-label="dock.placeholder" data-t-placeholder="dock.placeholder"></textarea>
+            <div class="acts"><span class="muted next" id="sayNext" role="status"></span><button class="btn" id="sayConfirm" type="button" data-act="confirm" data-t="act.confirm"></button><button class="btn go" id="saySend" type="button" data-act="say" data-t="box.send"></button></div>
+          </div>
+        </div>
       </section>
       <section id="newView" hidden>
         <header class="pagehead">
@@ -309,6 +327,12 @@ claude-alarm hub start -d</pre>
     <nav id="readerToc" data-t-label="reader.toc" hidden></nav>
     <div id="readerBody" tabindex="0" autofocus></div>
   </div>
+  <footer id="readerFoot" hidden>
+    <p class="run-error" id="readerError" role="alert" hidden></p>
+    <div class="reader-ask" id="readerAsk"><b id="readerQuestion"></b><button class="btn" id="readerFixOpen" type="button" data-act="fix" data-t="fix.open"></button><button class="btn go" type="button" data-act="approve" data-t="act.approve"></button></div>
+    <p class="muted" id="readerGone" role="status" data-t="dock.gone" hidden></p>
+    <div id="readerFix"></div>
+  </footer>
 </dialog>
 </body>
 </html>

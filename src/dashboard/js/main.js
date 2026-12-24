@@ -14,6 +14,8 @@ import { initPresses } from './presses.js';
 import { initQuestions } from './questions.js';
 import { closeReader, initReader } from './reader.js';
 import { refresh, refreshAll, register } from './render.js';
+import { initAnswers } from './run-answers.js';
+import { initRunDock } from './run-dock.js';
 import { initRunView } from './run-view.js';
 import { initRuns, offerRuns } from './runs.js';
 import { initSessions } from './sessions.js';
@@ -40,8 +42,8 @@ function initConnection() {
     $('#logo').title = told;
     setText($('#logoStatus'), told);
     $('#lost').hidden = !lost;
-    $('#lostLine').hidden = !lost;
-    refresh('commands', 'composer', 'dock', 'notifications');
+    for (const line of [$('#lostLine'), $('#runLostLine')]) line.hidden = !lost;
+    refresh('commands', 'composer', 'dock', 'notifications', 'runDock', 'reader');
   });
   return () => {
     quiet = true;
@@ -84,12 +86,14 @@ export function start() {
   setInterval(() => refresh('times', 'usage', 'workflows'), TIMES_MS);
 
   initSessions();
+  initAnswers();
   initRuns();
   initList();
   initPermissions();
   initQuestions();
   initConversation();
   initRunView();
+  initRunDock();
   initReader();
   initCommands();
   initComposer();

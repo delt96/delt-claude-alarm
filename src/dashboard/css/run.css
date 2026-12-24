@@ -70,7 +70,50 @@
 .tag.wait { background: var(--wait); color: var(--wait-ink); font-weight: 600; }
 .tag.fail { background: var(--fail); color: var(--fail-ink); }
 
+/* As #dock: half of the screen at most, and only the cards scroll. Where the screen is low the field alone takes more. */
+#runDock { display: flex; flex-direction: column; max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
+#runDock > :not(.asks) { flex: none; }
+.run-error { flex: none; padding: 7px var(--gut); color: var(--bad-text); white-space: pre-wrap; }
+.quiet { display: flex; align-items: center; gap: 10px; padding: 11px var(--gut); color: var(--muted); }
+.quiet:has(+ .asks:not(:empty)) { border-bottom: 1px solid var(--rule); }
+.beat { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--run); animation: beat 1.6s ease-in-out infinite; }
+@keyframes beat { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .beat { animation: none; } }
+#runCards:has(> .ended) { min-height: 0; }
+#runCards .acts { padding-bottom: 14px; }
+#runCards .lines { white-space: pre-wrap; }
+#runCards code { font: 12px/1.6 var(--mono); }
+.facts { display: grid; grid-template-columns: minmax(92px, max-content) minmax(0, 1fr) auto; gap: 7px 12px; align-items: baseline; }
+.facts > dt { max-width: 160px; color: var(--muted); font-size: var(--fs-s); }
+.facts > dd b { font-weight: 600; }
+.facts > dd:nth-child(3n) { justify-self: end; }
+.facts .bad, .sev.critical { color: var(--bad-text); }
+.facts .note, .sev.important { color: var(--note); }
+.facts .sev { font-size: var(--fs-s); }
+.facts .btn { min-height: 28px; }
+.left { list-style: none; }
+.left li + li { margin-top: 8px; }
+.acts > .next { margin-left: auto; }
+.ended { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 10px var(--gut); }
+.ended > b { font-weight: 600; }
+.ended-acts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-left: auto; }
+.answerbox { display: grid; gap: 10px; }
+.answerbox .field { min-height: 62px; max-height: 24vh; field-sizing: content; }
+.answerbox .acts > .next { flex: 1 1 200px; margin-left: 0; }
+.answerbox .acts label { display: flex; align-items: center; gap: 8px; }
+.answerbox .bare { margin: 0; }
+/* The way to approve it is under the field in the meantime. */
+.dock:has(#fixBox:not([hidden])) .ask { padding-bottom: 2px; }
+
 @media (max-width: 720px) {
+  .facts { grid-template-columns: minmax(0, 1fr) auto; }
+  .facts > dt { grid-column: 1 / -1; max-width: none; }
+  .facts > dt:empty { display: none; }
+  .facts .btn, .facts .txt, .ended .txt { min-height: 44px; }
+  .ended-acts { flex-basis: 100%; margin: 0; }
+  .acts > .next { flex-basis: 100%; margin: 0; }
+  .answerbox .acts > .next { flex-basis: 100%; }
+  .answerbox .acts > .btn.go { margin-left: auto; }
   /* A thin bar, with the name of the present step alone. The border is part of the button, so that it stays 44px high. */
   .strip { gap: 3px; padding: 0 0 2px; }
   .strip, .segs { align-items: center; }

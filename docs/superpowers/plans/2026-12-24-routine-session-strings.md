@@ -265,6 +265,7 @@
 | `reader.now` | 고르는 칸 | v{n} (지금) | v{n} (current) |
 | `reader.raw` | 누르는 버튼 | 원문 | Source |
 | `reader.copyPath` | 버튼 | 경로 복사 | Copy path |
+| `reader.copyFailed` | 버튼, 복사하지 못했을 때 | 복사하지 못했습니다 | Could not copy |
 | `reader.toc` | 목차(화면 낭독기) | 목차 | Contents |
 | `reader.loading` | 읽는 동안 | 불러오는 중… | Loading… |
 | `reader.failed` | 읽지 못했을 때 | 문서를 읽지 못했습니다: {reason} | The document could not be read: {reason} |

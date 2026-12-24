@@ -1,4 +1,4 @@
-import { nodeOf, roleOfLabel } from './flow-model.js';
+import { mainPathOf, nodeOf, roleOfLabel } from './flow-model.js';
 
 const COUNTS = /^고침 (\d+) · 둠 (\d+)(?: · 사람에게 (\d+))?$/;
 const NOT_TOLD = ['brief', 'ask'];
@@ -101,4 +101,41 @@ export function timeline(run) {
     ...decisionsOf(run),
     ...tasksOf(run),
   ].sort((a, b) => a.at - b.at);
+}
+
+// The rounds of the reviews that stand between the step that made the document and the approval that waits for it, oldest
+// first. What was reviewed before a step ahead of the document was done again is left out: it was about another design.
+export function reviewHistory(run, nodeId) {
+  const work = run.artifacts.find(({ id }) => id === run.steps[nodeId].pause.artifactId);
+  const path = mainPathOf(run.definition);
+  const placeOf = (id) => path.indexOf(id);
+  const from = work.kind === 'prior' ? -1 : placeOf(work.nodeId);
+  const isBetween = ({ nodeId: id }) => placeOf(id) > from && placeOf(id) < placeOf(nodeId) && nodeOf(run.definition, id).kind === 'review';
+  const since = Math.max(0, ...run.decisions.filter(({ reworkTo }) => reworkTo !== undefined && placeOf(reworkTo) < from).map(({ at }) => at));
+
+  const docs = run.artifacts.filter((doc) => doc.kind !== 'prior' && isBetween(doc) && doc.createdAt > since);
+  const ownDecisions = run.decisions.filter((d) => d.taskId === undefined && d.at > since);
+  // What was decided on a document stands before the next one of the same step.
+  const isAbout = (doc, { nodeId: id, at }) =>
+    id === doc.nodeId && at >= doc.createdAt && !docs.some((next) => next.nodeId === id && next.createdAt > doc.createdAt && next.createdAt <= at);
+
+  const rounds = docs.filter(({ review }) => review?.verdict !== 'skipped').map((doc) => {
+    const rulings = (run.conductor?.log ?? []).filter((entry) => entry.kind === 'findings' && entry.taskId === undefined && isAbout(doc, entry));
+    const ruling = rulings.find(({ applied }) => applied === 'person') ?? rulings.findLast(({ applied }) => applied === 'auto');
+    const counts = ruling && countsOf(ruling.decision);
+    const after = ownDecisions.filter((d) => ['proceed', 'extra_rework'].includes(d.action) && isAbout(doc, d))
+      .map(({ action, by }) => ({ action, by: by ? 'conductor' : 'person' }));
+    return [doc.createdAt, {
+      type: 'round', nodeId: doc.nodeId, artifactId: doc.id, round: doc.version, verdict: doc.review?.verdict, findings: doc.review?.findings,
+      ...(counts && { ruled: { by: ruling.applied === 'person' ? 'person' : 'conductor', fix: counts.fix, keep: counts.keep } }),
+      ...(after.length > 0 && { after }),
+    }];
+  });
+  const skips = ownDecisions.filter((d) => d.action === 'skip' && isBetween(d)).map((d) => {
+    const answers = docs.find((doc) => doc.review?.verdict === 'skipped' && isAbout(doc, d));
+    return [d.at, { type: 'skipped', nodeId: d.nodeId, ...(answers && { artifactId: answers.id }), detail: d.detail ?? '' }];
+  });
+  const sentBack = ownDecisions.filter(({ action, by, reworkTo }) => action === 'reject' && !by && placeOf(reworkTo) < placeOf(nodeId))
+    .map(({ at, reworkTo }) => [at, { type: 'sentBack', at, reworkTo }]);
+  return [...rounds, ...skips, ...sentBack].sort(([a], [b]) => a - b).map(([, row]) => row);
 }

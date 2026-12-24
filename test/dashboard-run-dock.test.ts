@@ -1,0 +1,339 @@
+import { mock, test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { ArtifactRecord, FlowRun, Pause } from '../src/flow/types.js';
+import { callOf, openRoutines, sddRun, talkingRun } from './helpers/routines.js';
+
+// Clicks are not taken right after the buttons have changed, so every test says when time passes.
+const REST = 400;
+mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: new Date(2026, 11, 24, 13, 0).getTime() });
+const wait = (ms = REST) => mock.timers.tick(ms);
+const press = (page: any, target: any) => { wait(); return page.click(target); };
+// assert.equal would print the whole page when it fails, which takes minutes.
+const same = (a: unknown, b: unknown, why = 'not the same element') => assert.ok(a === b, why);
+const later = (run: FlowRun): FlowRun => Object.assign(run, { rev: run.rev + 1, updatedAt: run.updatedAt + 1 });
+const answers = (page: any): any[] => page.sent.filter(({ type }: any) => type === 'flow_decision');
+const posts = (page: any): any[] => page.calls.filter(({ method }: any) => method === 'POST').map(({ url, body }: any) => [url, body]);
+const lastAnswer = (page: any) => posts(page).at(-1) ?? answers(page).at(-1);
+const total = (page: any) => answers(page).length + posts(page).length;
+const refuse = (error: string) => ({ type: 'flow_decision_result', runId: 'r1', nodeId: 'approve', ok: false, error });
+const taken = { type: 'flow_decision_result', runId: 'r1', nodeId: 'approve', ok: true };
+
+type Stop = Pause extends infer P ? P extends { kind: string } ? Omit<P, 'visit'> : never : never;
+
+/** The plan step has stopped after a design was written, so it can be skipped. */
+function stoppedRun(pause: Stop, over: Partial<FlowRun> = {}): FlowRun {
+  const run = sddRun({ current: 'plan', ...over });
+  Object.assign(run.steps.plan, { status: 'awaiting', pause: { ...pause, visit: 3, since: run.updatedAt } });
+  run.steps.approve = { ...run.steps.approve, status: 'pending', pause: undefined };
+  run.artifacts = [{ id: 'chat-v1', nodeId: 'chat', version: 1, kind: 'doc', file: 'chat-v1.md', active: true, createdAt: run.createdAt }];
+  return run;
+}
+
+/** The same run once plan v2 waits, after v1 was sent back */
+function nextVersion(run: FlowRun): FlowRun {
+  const [first] = run.artifacts;
+  first.active = false;
+  run.artifacts.push({ ...first, id: 'plan-v2', version: 2, active: true, createdAt: first.createdAt + 1 });
+  run.steps.approve.pause = { kind: 'approve', visit: 4, since: run.updatedAt, artifactId: 'plan-v2', artifactVersion: 2 };
+  return later(run);
+}
+
+async function openRun(run: FlowRun, options: Parameters<typeof openRoutines>[0] = {}) {
+  const page = await openRoutines({ language: 'en', runs: [run], ...options });
+  await page.click('[data-id="run:r1"]');
+  return page;
+}
+
+test('each stop offers its buttons and names the stop it answers', async () => {
+  const resolve = (action: string) => ['/api/flows/runs/r1/resolve', { nodeId: 'plan', action, visit: 3 }];
+  const decision = (action: string) => ({ type: 'flow_decision', runId: 'r1', nodeId: 'plan', visit: 3, action });
+  const finding = { severity: 'important', title: 'x', detail: '' } as const;
+  const stops: [Stop, Record<string, unknown>][] = [
+    [{ kind: 'failure', error: 'x' }, { retry: resolve('retry'), skip: resolve('skip'), abort: resolve('abort') }],
+    [{ kind: 'repo_changed', before: 'a', after: 'b' }, { continue: decision('continue'), abort: resolve('abort') }],
+    [{ kind: 'review_exhausted', findings: [finding], reworkCount: 2, maxRework: 2 }, { proceed: decision('proceed'), extra_rework: decision('extra_rework'), abort: resolve('abort') }],
+    [{ kind: 'loop_max', rounds: 5, remaining: ['x'] }, { loop_more: decision('loop_more'), abort: resolve('abort') }],
+    [{ kind: 'recovery', reason: 'x' }, { retry: resolve('retry'), skip: resolve('skip'), abort: resolve('abort'), recheck: resolve('recheck') }],
+  ];
+  for (const [pause, expected] of stops) {
+    for (const [act, answer] of Object.entries(expected)) {
+      const page = await openRun(stoppedRun(pause));
+      await press(page, `#runCards [data-act="${act}"]`);
+      if (act === 'abort') {
+        assert.equal(total(page), 0);
+        assert.equal(page.text('#runCards [data-act="abort"]'), 'Stop the run?');
+        await press(page, '#runCards [data-act="abort"]');
+      }
+      assert.deepEqual(lastAnswer(page), answer, `${pause.kind} ${act}`);
+      assert.equal(total(page), 1);
+    }
+  }
+});
+
+test('an approval sends the version on screen, waits for the hub and keeps a refusal in sight', async () => {
+  const run = sddRun();
+  const page = await openRun(run);
+  assert.equal(page.text('#runWaitTitle'), 'Approve Write plan v1?');
+  assert.match(page.text('#runCards .facts'), /^To approveWrite plan v1 · 2 tasksRead/);
+  const approve = () => page.$('#runCards [data-act="approve"]');
+  await press(page, approve());
+  assert.deepEqual(page.sent.at(-1), { type: 'flow_decision', runId: 'r1', nodeId: 'approve', visit: 3, action: 'approve', artifactVersion: 1 });
+  assert.deepEqual([approve().disabled, page.$('#runCancel').disabled, page.text('#runSince')], [true, true, 'Sending…']);
+  await page.receive(refuse('정지가 바뀌었음'));
+  assert.equal(page.text('#runError'), '정지가 바뀌었음');
+  assert.equal(approve().disabled, false);
+
+  await press(page, approve());
+  assert.equal(page.$('#runError').hidden, true, 'the next answer clears it');
+  await page.receive(taken);
+  assert.equal(approve().disabled, true, 'the run has not changed yet');
+  delete run.steps.approve.pause;
+  Object.assign(run.steps.approve, { status: 'done' });
+  Object.assign(run.steps.implement, { status: 'running', startedAt: Date.now() });
+  Object.assign(run, { status: 'running', current: 'implement' });
+  await page.push(later(run));
+  assert.equal(page.$('#runCards').children.length, 0);
+  assert.equal(page.$('#runCancel').disabled, false);
+  assert.equal(page.text('#runDoing'), 'Working · Implement');
+});
+
+test('the buttons come back when the hub stays silent', async () => {
+  const page = await openRun(sddRun());
+  await press(page, '#runCards [data-act="approve"]');
+  wait(4999);
+  assert.equal(page.$('#runCards [data-act="approve"]').disabled, true);
+  wait(1);
+  assert.equal(page.$('#runCards [data-act="approve"]').disabled, false);
+});
+
+test('a press right after the document has changed approves nothing', async () => {
+  const run = sddRun();
+  const page = await openRun(run);
+  wait();
+  await page.push(nextVersion(run));
+  await page.click('#runCards [data-act="approve"]');
+  assert.equal(total(page), 0);
+  await press(page, '#runCards [data-act="approve"]');
+  assert.deepEqual([lastAnswer(page).visit, lastAnswer(page).artifactVersion], [4, 2]);
+});
+
+test('what is being written survives updates, a refusal and another run', async () => {
+  const run = sddRun();
+  const page = await openRoutines({ runs: [run, sddRun({ id: 'r2' })] });
+  await page.click('[data-id="run:r1"]');
+  await press(page, '#runCards [data-act="fix"]');
+  assert.equal(page.$('#fixSend').disabled, true, 'nothing is written');
+  page.type('#fixInput', 'T2를 나눌 것');
+  page.$('#fixInput').setSelectionRange(2, 2);
+  const box = page.$('#fixInput');
+  await page.push({ ...run, rev: run.rev + 1 });
+  same(page.$('#fixInput'), box);
+  assert.deepEqual([box.value, box.selectionStart], ['T2를 나눌 것', 2]);
+  await page.click('[data-id="run:r2"]');
+  assert.equal(page.$('#fixInput').value, '');
+  await page.click('[data-id="run:r1"]');
+  assert.equal(page.$('#fixInput').value, 'T2를 나눌 것');
+  await press(page, '#fixSend');
+  await page.receive(refuse('안 됨'));
+  assert.equal(page.$('#fixInput').value, 'T2를 나눌 것');
+});
+
+test('sending it back names the step, and closing the field keeps the text', async () => {
+  const page = await openRun(sddRun());
+  await press(page, '#runCards [data-act="fix"]');
+  same(page.document.activeElement, page.$('#fixInput'));
+  assert.deepEqual([...page.$('#fixTo').options].map((o: any) => o.textContent), ['Design', 'Write plan']);
+  assert.equal(page.text('#fixAgain'), 'Steps done again: Write plan → Approve plan');
+  page.type('#fixInput', 'split T2');
+  await page.key('Enter');
+  await press(page, '#fixBox [data-act="closeFix"]');
+  assert.equal(page.$('#fixBox').hidden, true);
+  assert.equal(total(page), 0);
+  await press(page, '#runCards [data-act="fix"]');
+  assert.equal(page.$('#fixInput').value, 'split T2');
+  page.$('#fixTo').value = 'chat';
+  page.$('#fixTo').dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  await press(page, '#fixSend');
+  assert.deepEqual(lastAnswer(page), { type: 'flow_decision', runId: 'r1', nodeId: 'approve', visit: 3, action: 'reject', artifactVersion: 1, comment: 'split T2', reworkTo: 'chat' });
+  await page.receive(taken);
+  assert.equal(page.$('#fixInput').value, '');
+});
+
+test('a chat answer goes with Enter, not while a syllable is composed or the key is held', async () => {
+  const run = talkingRun('What for?');
+  const page = await openRun(run);
+  wait();
+  page.type('#sayInput', '이렇게');
+  await page.key('Enter', { isComposing: true });
+  await page.key('Enter', { repeat: true });
+  await page.key('Enter', { shiftKey: true });
+  assert.equal(total(page), 0);
+  let answer: (value: object) => void = () => {};
+  page.reply('/api/flows/runs/r1/chat', () => new Promise((resolve) => { answer = resolve; }) as any);
+  assert.equal(await page.key('Enter'), true);
+  assert.deepEqual(lastAnswer(page), ['/api/flows/runs/r1/chat', { nodeId: 'chat', visit: 1, text: '이렇게' }]);
+  assert.equal(page.$('#sayInput').value, '이렇게', 'the hub has not taken it yet');
+  page.type('#sayInput', '이렇게 and more');
+  answer({ status: 202, body: { ok: true } });
+  await page.click('#runTitle');
+  assert.equal(page.$('#sayInput').value, ' and more');
+
+  delete run.steps.chat.pause;
+  Object.assign(run.steps.chat, { status: 'running', attempts: [callOf('a2', { termination: 'running', outcome: undefined })] });
+  run.status = 'running';
+  await page.push(later(run));
+  assert.equal(page.text('#sayNext'), 'Waiting for Opus high. You can write ahead');
+  assert.deepEqual([page.$('#sayInput').disabled, page.$('#saySend').disabled, page.$('#sayConfirm').disabled], [false, true, true]);
+  await page.key('Enter');
+  assert.equal(total(page), 1);
+  Object.assign(run.steps.chat, { status: 'awaiting', pause: { kind: 'chat', visit: 2, since: Date.now() } });
+  await page.push(later(run));
+  await page.key('Enter');
+  assert.equal(total(page), 1, 'the answer has only just come');
+});
+
+test('confirming asks for nothing that was not written', async () => {
+  const page = await openRun(talkingRun('Done?'));
+  assert.equal(page.text('#sayNext'), 'Confirming goes on to Write plan');
+  page.type('#sayInput', 'half a thou');
+  page.reply('/api/flows/runs/r1/chat/confirm', () => ({ body: { ok: true } }));
+  await press(page, '#sayConfirm');
+  assert.deepEqual(posts(page), [['/api/flows/runs/r1/chat/confirm', { nodeId: 'chat', visit: 1 }]]);
+});
+
+test('an answer cut off by a lost connection is not taken as given', async () => {
+  const run = sddRun();
+  const page = await openRun(run);
+  await press(page, '#runCards [data-act="fix"]');
+  page.type('#fixInput', 'split T2');
+  await press(page, '#fixSend');
+  await page.drop();
+  assert.deepEqual([page.$('#fixSend').disabled, page.$('#fixInput').disabled, page.$('#runLostLine').hidden], [true, false, false]);
+  page.type('#fixInput', 'split T2 now');
+  await page.reconnect();
+  assert.match(page.text('#runError'), /^It is not known whether your answer arrived/);
+  assert.deepEqual([page.$('#fixInput').value, page.$('#fixSend').disabled, page.$('#runLostLine').hidden], ['split T2 now', false, true]);
+  await page.push(nextVersion(run));
+  assert.equal(page.$('#runError').hidden, true, 'the stop is another one');
+});
+
+test('no key alone answers a stop', async () => {
+  for (const run of [sddRun(), stoppedRun({ kind: 'failure', error: 'x' }), talkingRun('x')]) {
+    const page = await openRun(run);
+    wait();
+    for (const place of ['#runDock', '#runStream', '#railBody']) {
+      page.$(place).focus();
+      for (const key of ['Enter', 'Escape']) await page.key(key);
+    }
+    page.document.activeElement.blur();
+    for (const key of ['Enter', 'Escape']) await page.key(key);
+    assert.equal(total(page), 0);
+  }
+});
+
+test('a run the conductor looks at can still be answered and is not yellow', async () => {
+  const run = stoppedRun({ kind: 'failure', error: '<b>x</b>', judging: true, opinion: { decision: 'retry', reason: 'worth it', by: 'x' } });
+  const page = await openRun(run);
+  assert.equal(page.$('#runWait').hidden, true);
+  assert.equal(page.text('#runDoing'), 'The conductor is deciding. You can answer first');
+  assert.match(page.text('#runCards'), /<b>x<\/b>The conductor suggests: Try again\. worth it/);
+  await press(page, '#runCards [data-act="retry"]');
+  assert.equal(total(page), 1);
+});
+
+test('a button that cannot be pressed says why, and without its folder a run can only be stopped', async () => {
+  const acts = (page: any) => [...page.document.querySelectorAll('#runCards [data-act]')].map((b: any) => [b.dataset.act, b.disabled, b.classList.contains('go')]);
+  const open = stoppedRun({ kind: 'failure', error: 'x' });
+  open.steps.plan.attempts = [callOf('a1', { termination: 'unconfirmed' })];
+  const page = await openRun(open);
+  assert.deepEqual(acts(page), [['retry', true, true], ['skip', true, false], ['abort', false, false], ['recheck', false, false]]);
+  assert.match(page.text('#runCards'), /Try again, Skip is not possible: Earlier AI calls/);
+
+  const bare = await openRun(stoppedRun({ kind: 'recovery', reason: 'x' }, { worktree: undefined }));
+  assert.deepEqual(acts(bare), [['abort', false, false]]);
+});
+
+test('cancelling asks once more', async () => {
+  const page = await openRun(sddRun());
+  await press(page, '#runCancel');
+  assert.equal(page.text('#runCancel'), 'Cancel it?');
+  wait(3000);
+  assert.equal(page.text('#runCancel'), 'Cancel');
+  await press(page, '#runCancel');
+  await page.click('#runCancel');
+  assert.equal(total(page), 0, 'a double press');
+  await press(page, '#runCancel');
+  assert.deepEqual(posts(page), [['/api/flows/runs/r1/cancel', {}]]);
+});
+
+test('a finished run offers its report and is not yellow', async () => {
+  const run = sddRun({ status: 'done', current: null });
+  run.finishedAt = run.createdAt + 125 * 60_000;
+  delete run.steps.approve.pause;
+  run.artifacts.push({ id: 'report-v1', nodeId: 'report', version: 1, kind: 'report', file: 'x', active: true, createdAt: run.finishedAt });
+  const page = await openRun(run, { replies: { '/api/flows/artifacts/r1/report-v1': () => ({ text: 'All done' }) } });
+  assert.deepEqual([page.$('#runWait').hidden, page.$('#runQuiet').hidden, page.$('#runCancel').hidden], [true, true, true]);
+  assert.equal(page.text('#runCards'), 'Finished2h 5mRead the reportClose the card');
+  await press(page, '#runCards [data-doc]');
+  assert.equal(page.$('#reader').open, true);
+  await page.key('Escape');
+  await press(page, '#runCards [data-act="close"]');
+  assert.deepEqual(posts(page), [['/api/flows/runs/r1/close', {}]]);
+});
+
+const PLAN = { '/api/flows/artifacts/r1/plan-v1': () => ({ text: '# Plan' }), '/api/flows/artifacts/r1/plan-v2': () => ({ text: '# Plan 2' }) };
+
+test('the document that waits can be approved where it is read, and says so when it is over', async () => {
+  const run = sddRun();
+  const page = await openRun(run, { replies: PLAN });
+  const foot = () => ['#readerFoot', '#readerAsk', '#readerGone', '#fixBox'].filter((at) => !page.$(at).hidden);
+  await press(page, '#runCards [data-doc]');
+  assert.deepEqual(foot(), ['#readerFoot', '#readerAsk']);
+  const approve = '#readerFoot [data-act="approve"]';
+  await page.click(approve);
+  assert.equal(total(page), 0, 'the second half of a double press');
+
+  await press(page, '#readerFixOpen');
+  page.type('#fixInput', 'split T2');
+  assert.deepEqual(foot(), ['#readerFoot', '#fixBox']);
+  assert.ok(page.$('#readerFoot').contains(page.$('#fixInput')));
+  await page.key('Escape');
+  assert.ok(page.$('#runDock').contains(page.$('#fixInput')));
+  assert.equal(page.$('#fixInput').value, 'split T2');
+  await press(page, '#fixBox [data-act="closeFix"]');
+
+  await press(page, '#runCards [data-doc]');
+  await press(page, approve);
+  await page.receive(refuse('no'));
+  assert.deepEqual([page.text('#readerError'), page.$('#reader').open], ['no', true]);
+  await press(page, approve);
+  await page.receive(taken);
+  assert.equal(page.$('#reader').open, false);
+  assert.deepEqual(answers(page).map(({ visit, artifactVersion }) => [visit, artifactVersion]), [[3, 1], [3, 1]]);
+
+  await press(page, '#runEntries [data-doc="plan-v1"]');
+  await page.push(nextVersion(run));
+  assert.deepEqual(foot(), ['#readerFoot', '#readerGone']);
+  assert.equal(page.text('#readerGone'), 'Already handled');
+  await page.key('Escape');
+  await page.click('#runEntries [data-doc="plan-v1"]');
+  assert.deepEqual(foot(), [], 'it is an older version now');
+});
+
+test('the rounds of the review stand in the approval, one below the other', async () => {
+  const run = sddRun();
+  run.definition.nodes.splice(2, 0, { id: 'plan-review', kind: 'review', label: '<i>Plan review', x: 0, y: 0, ai: 'codex', review: { reworkTo: 'plan' } });
+  run.definition.edges = run.definition.edges.flatMap((e) => (e.from === 'plan' && e.kind === 'next' ? [{ ...e, to: 'plan-review' }, { ...e, from: 'plan-review' }] : [e]));
+  const at = run.updatedAt;
+  const review = (version: number, verdict: 'pass' | 'reject', findings: number): ArtifactRecord =>
+    ({ id: `plan-review-v${version}`, nodeId: 'plan-review', version, kind: 'doc', file: 'x', active: true, createdAt: at + version * 10, review: { verdict, findings, by: [] } });
+  run.artifacts.push(review(1, 'reject', 7), review(2, 'pass', 0));
+  run.conductor = { log: [{ at: at + 11, nodeId: 'plan-review', kind: 'findings', decision: '고침 6 · 둠 1 · 사람에게 0', reason: '', by: 'x', applied: 'auto' }] };
+  run.decisions = [{ nodeId: 'plan-review', visit: 2, action: 'extra_rework', reworkTo: 'plan', by: 'conductor', active: false, at: at + 12 }];
+  const page = await openRun(run);
+  const facts = [...page.$('#runCards .facts').children].map((el: any) => el.textContent).slice(3);
+  assert.deepEqual(facts, [
+    '<i>Plan review', 'round 1 rejected · 7 findings · Conductor: fix 6, keep 1 · one more rework allowed', 'Read',
+    '', 'round 2 passed', 'Read',
+  ]);
+});

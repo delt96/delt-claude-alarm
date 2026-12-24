@@ -164,6 +164,7 @@ test('markup in a document is text', async () => {
   const evil = '<img src=x onerror=alert(1)>';
   const run = sddRun();
   run.artifacts = [planDoc(1, { id: evil, file: evil }), planDoc(2, { file: evil })];
+  Object.assign(run.steps.approve.pause!, { artifactId: evil });
   for (const node of run.definition.nodes) node.label = evil;
   const page = await openRoutines({ language: 'en', runs: [run], replies: {
     [`/api/flows/artifacts/r1/${encodeURIComponent(evil)}`]: () => ({ text: `# ${evil}\n\n# ${evil}\n\n# ${evil}` }),
@@ -175,5 +176,23 @@ test('markup in a document is text', async () => {
   await page.click('#readerRaw');
   openReader({ kind: 'answer', runId: 'r1', at: 0 });
   assert.equal(page.text('#readerPath button'), evil);
-  assert.equal(page.document.querySelectorAll('#reader img').length, 0);
+  assert.equal(page.document.querySelectorAll('#reader img, #runDock img').length, 0);
+});
+
+test('a path is copied, or it says that the browser refused', async () => {
+  const page = await openRoutines({ language: 'en', runs: [sddRun()], replies: { [PLAN]: () => ({ text: 'x' }) } });
+  await page.click('[data-id="run:r1"]');
+  await page.click('#runEntries [data-doc]');
+  const copied: string[] = [];
+  let refuses = true;
+  Object.defineProperty(page.window.navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => {
+    if (refuses) throw new Error('not allowed');
+    copied.push(text);
+  } } });
+  await page.click('#readerCopy');
+  assert.equal(page.text('#readerCopy'), 'Could not copy');
+  refuses = false;
+  await page.click('#readerCopy');
+  assert.equal(page.text('#readerCopy'), 'Copied');
+  assert.deepEqual(copied, ['plan-v1.md']);
 });
