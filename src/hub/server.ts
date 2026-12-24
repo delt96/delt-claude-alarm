@@ -1234,6 +1234,10 @@ export class HubServer {
     if (!pending || pending.choices) return;
     this.permissions.delete(key);
     this.broadcastToDashboards({ type: 'permission_resolved', sessionId, requestId, state: 'dismissed' });
+    const channelWs = this.channelSockets.get(sessionId);
+    if (channelWs?.readyState === WebSocket.OPEN) {
+      channelWs.send(JSON.stringify({ type: 'permission_dismissed', sessionId, requestId } satisfies ChannelMessage));
+    }
   }
 
   // "Answered" waits for the session to take the answer (a Claude channel notification, a Codex steer or turn), not for the model to read it.

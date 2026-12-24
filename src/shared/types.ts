@@ -132,6 +132,7 @@ export type ChannelMessage =
   | { type: 'permission_response'; sessionId: string; requestId: string; behavior?: 'allow' | 'deny'; choiceId?: string }
   | { type: 'permission_resolved'; sessionId: string; requestId: string; state: 'resolved' | 'expired' | 'dismissed' }
   | { type: 'permission_dismiss'; sessionId: string; requestId: string }
+  | { type: 'permission_dismissed'; sessionId: string; requestId: string }
   | { type: 'permission_pending'; requests: PendingPermission[] }
   | { type: 'codex_adapters'; adapters: CodexAdapterInfo[] }
   | { type: 'codex_close'; sessionId: string }

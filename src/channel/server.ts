@@ -352,6 +352,8 @@ function startClaudeSession() {
         logger.info(`Session command ${msg.kind} [${msg.requestId}]`);
         sessionControl.command(msg.requestId, msg.kind);
       }
+    } else if (msg.type === 'permission_dismissed' && msg.sessionId === sessionId) {
+      terminalAnswers.dismissed(msg.requestId);
     } else if (msg.type === 'permission_response' && msg.sessionId === sessionId) {
       logger.info(`Permission verdict [${msg.requestId}]: ${msg.behavior}`);
       await server.notification({

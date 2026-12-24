@@ -66,6 +66,12 @@ export class TerminalAnswers {
     this.open.delete(requestId);
   }
 
+  // Only stops the request from being sent again: a late verdict still reaches the session.
+  dismissed(requestId: string): void {
+    this.open.delete(requestId);
+    this.unreported.delete(requestId);
+  }
+
   // Hub messages leave promptedAt alone today; if a release counts them too, they must not pass for typing.
   delivered(): void {
     this.deliveredSinceRead = true;

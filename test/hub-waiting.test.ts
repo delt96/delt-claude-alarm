@@ -188,7 +188,7 @@ test('a Claude request answered in the terminal leaves the dashboards, and a lat
   assert.deepEqual(dash.rest('permission_response'), []);
 });
 
-test('dismissing sends nothing to the session and keeps the answer usable', async () => {
+test('dismissing sends the session no answer, tells it the request is gone and keeps the answer usable', async () => {
   const claude = await channel('dis');
   const codex = await channel('codex:dis', { agentKind: 'codex' });
   claude.send(request('dis', 'r1'));
@@ -201,8 +201,10 @@ test('dismissing sends nothing to the session and keeps the answer usable', asyn
   }
   a.send({ type: 'permission_dismiss', sessionId: 'codex:dis', requestId: 'r2' });
   a.send({ type: 'permission_dismiss', sessionId: 'dis', requestId: 'r1' });
+  assert.deepEqual(await claude.next('permission_dismissed'), { type: 'permission_dismissed', sessionId: 'dis', requestId: 'r1' });
   await settle();
-  for (const c of [claude, codex]) assert.deepEqual([...c.rest('permission_response'), ...c.rest('permission_dismiss'), ...c.rest('permission_resolved')], []);
+  for (const c of [claude, codex]) assert.deepEqual([...c.rest('permission_response'), ...c.rest('permission_resolved')], []);
+  assert.deepEqual([...claude.rest('permission_dismissed'), ...codex.rest('permission_dismissed')], []);
   for (const dash of [a, b]) assert.deepEqual(dash.rest('permission_resolved'), []);
   assert.deepEqual(await listed(), ['r2']);
 

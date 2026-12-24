@@ -181,6 +181,25 @@ test('an older hub gets permission requests only', () => {
   ]);
 });
 
+test('a request that was marked as answered is not sent again', () => {
+  const { sent, answers } = setup();
+  answers.requested(request('r1'));
+  answers.requested(request('r2'));
+  answers.dismissed('r1');
+  answers.resend();
+  assert.deepEqual(sent.slice(2).map((m) => [m.type, m.requestId, m.restored]), [['permission_request', 'r2', true]]);
+});
+
+test('a request marked as answered while its report waits for the hub is not reported either', () => {
+  const { sent, answers, link } = setup([]);
+  answers.requested(request('r1'));
+  for (const status of ['waiting', 'busy', 'busy']) answers.observe({ status });
+  answers.dismissed('r1');
+  link.features = ['terminal_answers'];
+  answers.resend();
+  assert.equal(sent.length, 1);
+});
+
 const configDirs: string[] = [];
 function configDir(files: Record<string, unknown>): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'terminal-answers-'));
@@ -295,11 +314,16 @@ describe('the channel server', { concurrency: true }, () => {
     await client.callTool({ name: 'status', arguments: { status: 'waiting_input' } });
     const [, asked] = await until(() => of('claude', 'permission_request').length === 2 && of('claude', 'permission_request'), 10_000);
     await until(() => of('claude', 'status').length === 1, 10_000);
+    await ask('r3');
+    await until(() => of('claude', 'permission_request').length === 3, 10_000);
+    sockets.get('claude')!.send(JSON.stringify({ type: 'permission_dismissed', sessionId: first.session.id, requestId: 'r3' }));
+    await sleep(500);
     sockets.get('claude')!.terminate();
     const [, again] = await until(() => of('claude', 'register').length === 2 && of('claude', 'register'), 20_000);
     assert.equal(again.session.status, 'waiting_input');
-    const restored = await until(() => of('claude', 'permission_request')[2], 10_000);
-    assert.deepEqual(restored, { ...asked, restored: true });
+    await until(() => of('claude', 'permission_request')[3], 10_000);
+    await sleep(500);
+    assert.deepEqual(of('claude', 'permission_request').slice(3), [{ ...asked, restored: true }]);
   });
 
   test('an agy session still registers again as idle', async () => {
