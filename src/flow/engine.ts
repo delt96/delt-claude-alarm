@@ -814,6 +814,9 @@ export class FlowEngine extends EventEmitter {
             delete s.taskRework[pause.taskId]?.recheckOf;
             s.status = 'running';
           } else {
+            const reason = by && pause.opinion?.reason;
+            if (s.ruled) s.ruled = s.ruled.map((left) => (left.action === 'keep' ? left
+              : { finding: left.finding, action: 'keep', ...(reason && !isBlank(reason) && { reason }), by: by ? '지휘자' : '사람' }));
             s.status = 'done';
             s.endedAt = this.deps.now();
           }

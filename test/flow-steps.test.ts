@@ -2015,19 +2015,22 @@ const rulingsText = (...rulings: Array<[string, 'fix' | 'keep' | 'ask', string]>
 });
 
 // The review rejects twice and then passes. The conductor's first ruling leaves the old script to the person when askFirst is set.
-async function startPlanReview(t: Parameters<typeof setup>[0], { conductor, askFirst = false }: { conductor: boolean; askFirst?: boolean }) {
+async function startPlanReview(
+  t: Parameters<typeof setup>[0], { conductor, askFirst = false, maxRework = 2 }: { conductor: boolean; askFirst?: boolean; maxRework?: number },
+) {
   const plain = linearDef('plan-rounds', [
     { id: 'chat', kind: 'chat', ai: 'claude' },
     { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
-    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan' } },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan', maxRework } },
     { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
     { id: 'implement', kind: 'implement', ai: 'codex' },
     { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'implement' } },
   ], [['check', 'plan'], ['approve', 'plan'], ['review', 'implement']]);
   const fx = setup(t, { defs: [conductor ? conducted(plain, 'plan-rounds') : plain] });
   let rulings = 0;
-  fx.agent.script = (_req, role) => {
+  fx.agent.script = (req, role) => {
     if (role === 'conductor') {
+      if (!req.brief.includes('리뷰 지적 판정')) return { text: JSON.stringify({ decision: 'proceed', reason: '구현에서 다룸' }) };
       return ++rulings === 1
         ? rulingsText(['F1', 'fix', '꼭 필요함'], ['F2', askFirst ? 'ask' : 'keep', '이번 범위 밖'])
         : rulingsText(['F1', 'fix', '계획에 넣어야 함']);
@@ -2038,7 +2041,7 @@ async function startPlanReview(t: Parameters<typeof setup>[0], { conductor, askF
   };
   const { id } = await fx.start({ defId: 'plan-rounds' });
   await fx.confirmChat(id);
-  await fx.pauseOf(id, askFirst ? 'conductor_ask' : 'approve');
+  await fx.pauseOf(id, askFirst ? 'conductor_ask' : !conductor && maxRework === 0 ? 'review_exhausted' : 'approve');
   return { fx, id };
 }
 
@@ -2063,6 +2066,24 @@ test('the ruling of a person is handed on too', async (t) => {
   const rounds = reviewBriefs(fx);
   assert.match(rounds[1], /## 고치기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다\n\n## 그대로 두기로 한 지적\n.*\n- \[critical\] 잠금 없음: 두 창이 함께 쓴다\n\n# 답 형식/);
   assert.deepEqual(fx.get(id).steps.check.ruled?.map((r) => [r.finding.title, r.action, r.by]), [['잠금 없음', 'keep', '사람']]);
+});
+
+test('findings left over by going on past the limit are handed on as kept', async (t) => {
+  for (const conductor of [true, false]) {
+    const { fx, id } = await startPlanReview(t, { conductor, maxRework: 0 });
+    if (!conductor) {
+      await fx.engine.decide(id, { nodeId: 'check', visit: fx.pause(id).visit, action: 'proceed' });
+      await fx.pauseOf(id, 'approve');
+    }
+    const lock = fx.get(id).steps.check.ruled?.find((r) => r.finding.title === '잠금 없음');
+    assert.deepEqual([lock?.action, lock?.by, lock?.reason], conductor ? ['keep', '지휘자', '구현에서 다룸'] : ['keep', '사람', undefined]);
+    await fx.engine.decide(id, { nodeId: 'approve', visit: fx.pause(id).visit, action: 'reject', comment: '다시', reworkTo: 'plan' });
+    await fx.waitFor(() => reviewBriefs(fx).length === 2);
+    const brief = reviewBriefs(fx)[1];
+    assert.doesNotMatch(brief, /## 고치기로 한 지적/);
+    assert.match(brief, conductor ? /- \[critical\] 잠금 없음: 두 창이 함께 쓴다 \(이유: 구현에서 다룸\)\n/ : /- \[critical\] 잠금 없음: 두 창이 함께 쓴다\n/);
+    assert.match(brief, /- \[minor\] 옛 스크립트: /);
+  }
 });
 
 test('sending the work back behind the document forgets the rulings', async (t) => {
