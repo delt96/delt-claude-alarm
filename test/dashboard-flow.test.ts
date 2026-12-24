@@ -1208,7 +1208,7 @@ test('a review with no reject line saves, and one with a broken line is a blocki
   assert.ok(saved.ok, JSON.stringify(saved));
   (input.edges as any[]).push({ from: 'final-review', to: 'implement-2', kind: 'reject' });
   assert.deepEqual(plain(issueRows(refused(input), {}, input.nodes)), [{
-    level: 'error', code: 'unknown_endpoint', nodeId: null, where: '흐름 전체', text: '되돌릴 단계가 지워졌습니다. 다시 고르세요',
+    level: 'error', code: 'unknown_endpoint', nodeId: null, where: '작업 루틴 전체', text: '되돌릴 단계가 지워졌습니다. 다시 고르세요',
   }]);
 });
 
@@ -1246,7 +1246,7 @@ test('a cycle is a blocking error for the whole flow, while the nodes it breaks 
   const errors = refused(input);
   const rows = plain(issueRows(errors, {}, input.nodes));
   assert.deepEqual(rows.find((r: any) => r.code === 'cycle'), {
-    level: 'error', code: 'cycle', nodeId: null, where: '흐름 전체', text: '다음 선이 고리를 만듭니다',
+    level: 'error', code: 'cycle', nodeId: null, where: '작업 루틴 전체', text: '다음 선이 고리를 만듭니다',
   });
   // implement gets a merge error and report an orphan error; the cycle itself has no node.
   assert.deepEqual(plain(nodeErrorMap(errors, {})), { implement: 'error', report: 'error' });
@@ -1314,8 +1314,8 @@ test('issue rows fall back to the hub message, name removed nodes, and keep erro
   assert.deepEqual(rows.map((r: any) => [r.level, r.nodeId, r.where, r.text]), [
     ['error', 'a', 'a', 'Something new.'],
     ['error', null, 'gone (지운 노드)', '값이 허용 범위를 벗어났습니다 — x'],
-    ['error', null, '흐름 전체', 'Hub text.'],
-    ['warning', null, '흐름 전체', '허용된 모델·effort 조합이 아닙니다(경고)'],
+    ['error', null, '작업 루틴 전체', 'Hub text.'],
+    ['warning', null, '작업 루틴 전체', '허용된 모델·effort 조합이 아닙니다(경고)'],
     ['warning', '__proto__', 'Proto', '허용된 모델·effort 조합이 아닙니다(경고)'],
   ]);
   assert.deepEqual(plain(issueRows(undefined, undefined, nodes)), []);
@@ -2600,7 +2600,7 @@ test('saving a built-in flow asks for a name and leaves the original', async () 
   page.promptAnswers.push(' SDD ', null);
   await page.$('#editSave').onclick();
   assert.deepEqual(page.promptDefaults, ['SDD 사본', ' SDD ']);
-  assert.match(page.prompts[1], /같은 이름의 흐름이 있습니다/);
+  assert.match(page.prompts[1], /같은 이름의 작업 루틴이 있습니다/);
   assert.deepEqual(page.calls, []);
   assert.equal(page.window.flowHasUnsaved(), true);
   page.promptAnswers.push('SDD 사본');
@@ -2673,7 +2673,7 @@ test('a file changed elsewhere replaces a clean edit and keeps a changed one', a
   assert.equal(reopenPlan(draft, gone), 'keep');
   for (const name of ['\u200B Sdd\u2060', '\u2060 ', '내 흐름', '새 이름']) {
     const key = nameKey(name);
-    assert.equal(nameProblem(name, own, defs), !key ? '이름을 적으세요' : key === 'sdd' ? '같은 이름의 흐름이 있습니다' : '');
+    assert.equal(nameProblem(name, own, defs), !key ? '이름을 적으세요' : key === 'sdd' ? '같은 이름의 작업 루틴이 있습니다' : '');
   }
   const previouslyDuplicated = { ...defs, defs: [{ ...myFlow(), name: 'SDD' }] };
   assert.equal(nameProblem(' sdd ', own, previouslyDuplicated), '');
@@ -2738,9 +2738,9 @@ test('the flow being changed cannot be run until it is saved', async () => {
 test('a new flow starts with chat, implement and report', async () => {
   const page = await openFlowPage({ meta: flowMeta({
     disabledAis: ['claude'], combos: { claude: [{ model: 'c' }], codex: [{ model: 'g' }], gemini: [] },
-  }), defs: { ...flowDefs(), defs: [{ ...myFlow(), name: '새 흐름' }] } });
+  }), defs: { ...flowDefs(), defs: [{ ...myFlow(), name: '새 작업 루틴' }] } });
   page.$('#flowNew').fire('click');
-  assert.match(page.$('#flowList').innerHTML, /새 흐름 2/);
+  assert.match(page.$('#flowList').innerHTML, /새 작업 루틴 2/);
   assert.equal(page.window.flowHasUnsaved(), true);
   assert.equal(page.window.fire('beforeunload').defaultPrevented, true);
   page.confirmAnswers.push(false);
@@ -2749,7 +2749,7 @@ test('a new flow starts with chat, implement and report', async () => {
   assert.equal(page.window.flowHasUnsaved(), true);
   page.$('#editSave').fire('click');
   const body = page.pending(DEFS).body as EntryInput;
-  assert.equal(body.name, '새 흐름 2');
+  assert.equal(body.name, '새 작업 루틴 2');
   assert.deepEqual(body.nodes.map((n) => [n.kind, n.label, n.roles?.[0]?.ai]), [
     ['chat', '대화', 'codex'], ['implement', '구현', 'codex'], ['report', '보고', undefined],
   ]);
@@ -2986,7 +2986,7 @@ test('delete refuses an outside change that was hidden by field focus when press
   assert.match(clean.$('#flowList').innerHTML, /새 이름/);
   clean.confirmAnswers.push(true);
   clean.$('#flowDelete').fire('click');
-  assert.match(clean.confirms[0], /흐름 "새 이름"을 지울까요/);
+  assert.match(clean.confirms[0], /작업 루틴 "새 이름"을 지울까요/);
   assert.doesNotMatch(clean.confirms[0], /다른 곳에서/);
   assert.deepEqual(clean.pending(DEFS + '/mine/delete').body, { baseHash: 'h2' });
 });
@@ -3347,7 +3347,7 @@ test('copying a changed flow moves every change to the copy and says so', async 
   const input = openRowName(page, 0, '기획');
   page.confirmAnswers.push(false, true, true);
   page.$('#flowCopy').fire('click');
-  assert.match(page.confirms[0], /저장하지 않은 변경은 사본으로 옮기고, 원래 흐름은 저장된 내용 그대로/);
+  assert.match(page.confirms[0], /저장하지 않은 변경은 사본으로 옮기고, 원래 작업 루틴은 저장된 내용 그대로/);
   assert.doesNotMatch(page.confirms[0], /버리고/);
   assert.equal(page.$('#laneNameInput'), input);
   assert.equal(input.value, '기획');
@@ -3478,7 +3478,7 @@ test('flowOffChange reports only a change', () => {
 test('settingsHints points to the settings a flow still needs', () => {
   const { settingsHints } = loadHelpers(FLOW_HTML);
   const noRepo = '등록된 저장소가 없습니다. 설정 > 작업 루틴의 "저장소"에서 추가하세요.';
-  const noAccess = '구현 단계가 있는 흐름을 실행하려면 설정 > 작업 루틴의 "구현 허용(전체 권한)"을 켜세요.';
+  const noAccess = '구현 단계가 있는 작업 루틴을 실행하려면 설정 > 작업 루틴의 "구현 허용(전체 권한)"을 켜세요.';
   const hints = (meta: unknown, defs: unknown) => plain(settingsHints(meta, defs));
   assert.deepEqual(hints(flowMeta({ repos: [] }), flowDefs()), [noRepo]);
   assert.deepEqual(hints(flowMeta(), flowDefs(false)), [noAccess]);
@@ -4857,4 +4857,21 @@ test('names and reasons in the limit box are escaped', async () => {
   tasks.steps[nodeId].tasks!.T1.pause = { visit: 5, ...limitWait({ reason: '<img src=x>' }) };
   const taskPage = await openLimitRun(tasks);
   assert.doesNotMatch(taskPage.$('#side').innerHTML, /<img/);
+});
+
+function sources(folder: string) {
+  const root = new URL(`../${folder}/`, import.meta.url);
+  return fs.readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .filter((name) => /\.(ts|js|html)$/.test(name))
+    .map((name) => name.replaceAll('\\', '/'))
+    .map((name) => ({ file: `${folder}/${name}`, lines: fs.readFileSync(new URL(name, root), 'utf8').split(/\r?\n/) }));
+}
+
+test('no screen or notice calls a routine 흐름', () => {
+  const AI_TEXT = ['src/flow/conductor.ts', 'src/flow/steps.ts'];
+  const files = sources('src');
+  assert.ok(files.some(({ file }) => file === 'src/dashboard/flow.html'), 'the folder is read');
+  const left = files.filter(({ file }) => !AI_TEXT.includes(file)).flatMap(({ file, lines }) =>
+    lines.filter((line) => line.includes('흐름') && !line.includes('이 흐름에는 지휘자가 없음')).map((line) => `${file}: ${line.trim()}`));
+  assert.deepEqual(left, []);
 });

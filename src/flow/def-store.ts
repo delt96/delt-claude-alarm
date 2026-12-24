@@ -319,7 +319,7 @@ function entryId(entry: unknown): string | undefined {
 // with the same id earlier in the file must stay untouched.
 function targetIndex(entries: unknown[], id: string): number {
   const index = isSafeId(id) ? entries.findIndex((entry, at) => entryId(entry) === id && checkStoredEntry(entry, at).ok) : -1;
-  if (index < 0) throw new FlowError('not_found', `흐름이 없음: ${id}`);
+  if (index < 0) throw new FlowError('not_found', `작업 루틴이 없음: ${id}`);
   return index;
 }
 

@@ -320,7 +320,7 @@
 <div class="app" id="flowApp" data-view="edit">
   <header class="topbar">
     <nav class="view-tabs" aria-label="작업 루틴 화면">
-      <button id="viewEdit" type="button" aria-pressed="true">흐름 편집</button>
+      <button id="viewEdit" type="button" aria-pressed="true">작업 루틴 편집</button>
       <button id="viewRuns" type="button" aria-pressed="false">실행 기록</button>
     </nav>
     <div class="editbar" id="editBar" hidden>
@@ -330,7 +330,7 @@
       <button id="editSave" type="button" class="primary">저장</button>
     </div>
     <div class="start" id="runStart" hidden>
-      <label>흐름 <select id="flowSelect" aria-label="흐름"></select></label>
+      <label>작업 루틴 <select id="flowSelect" aria-label="작업 루틴"></select></label>
       <label>저장소 <select id="repoSelect" aria-label="대상 저장소"></select></label>
       <label>문서 폴더 <select id="docSelect" aria-label="문서 저장 폴더"></select></label>
       <textarea id="instruction" rows="1" placeholder="작업 지시" aria-label="작업 지시"></textarea>
@@ -342,14 +342,14 @@
   <div class="notice" id="notice" hidden></div>
   <div class="runbar" id="runBar" hidden></div>
   <main id="editMain">
-    <section class="panel flow-sidebar" aria-label="흐름 목록과 지휘자">
-      <div class="flow-list-head"><h2>흐름 목록</h2><button type="button" id="flowNew">새 흐름</button></div>
+    <section class="panel flow-sidebar" aria-label="작업 루틴 목록과 지휘자">
+      <div class="flow-list-head"><h2>작업 루틴 목록</h2><button type="button" id="flowNew">새 작업 루틴</button></div>
       <div id="flowList"></div>
       <section id="conductor" hidden></section>
     </section>
-    <section class="panel flow-panel" aria-label="흐름 단계">
+    <section class="panel flow-panel" aria-label="작업 루틴 단계">
       <div id="editRows"></div>
-      <div class="flow-empty" id="editGraphEmpty">흐름을 고르면 단계가 보입니다</div>
+      <div class="flow-empty" id="editGraphEmpty">작업 루틴을 고르면 단계가 보입니다</div>
     </section>
     <aside class="panel side" id="editSide" aria-label="선택한 단계"></aside>
   </main>
@@ -366,9 +366,9 @@
         </div>
       </div>
     </section>
-    <section class="panel flow-panel" aria-label="흐름 단계">
+    <section class="panel flow-panel" aria-label="작업 루틴 단계">
       <div id="flowRows"></div>
-      <div class="flow-empty" id="graphEmpty">흐름을 고르면 단계가 보입니다</div>
+      <div class="flow-empty" id="graphEmpty">작업 루틴을 고르면 단계가 보입니다</div>
     </section>
     <aside class="panel side" id="side" aria-label="선택한 단계"></aside>
   </main>
@@ -707,7 +707,7 @@
   }
 
   function runBlockedReasons(metaFlow) {
-    if (!metaFlow) return ['흐름을 고르세요'];
+    if (!metaFlow) return ['작업 루틴을 고르세요'];
     const seenAiReasons = new Set();
     const keepReason = (line) => {
       const reason = line.match(/: ((?:Codex\(GPT\)|Gemini)가 꺼져 있음\(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬\)|Claude 조합이 없음\(config\.json의 flow\.combos\))$/)?.[1];
@@ -1437,13 +1437,13 @@
 
   const DEF_ERROR_TEXT = {
     duplicate_id: '노드 id가 겹칩니다',
-    duplicate_name: '같은 이름의 흐름이 있습니다',
+    duplicate_name: '같은 이름의 작업 루틴이 있습니다',
     unknown_endpoint: '되돌릴 단계가 지워졌습니다. 다시 고르세요',
     no_start: '시작 노드가 없습니다',
     multiple_start: '시작 노드가 여러 개입니다',
     no_end: '끝 노드가 없습니다',
     multiple_end: '끝 노드가 여러 개입니다',
-    orphan: '흐름에 연결되지 않은 노드입니다',
+    orphan: '작업 루틴에 연결되지 않은 노드입니다',
     cycle: '다음 선이 고리를 만듭니다',
     branch: '다음 선은 하나만 나가야 합니다',
     merge: '다음 선은 하나만 들어와야 합니다',
@@ -1753,7 +1753,7 @@
         || issue.message || code || '알 수 없는 문제';
       rows.push({
         level, code, nodeId: node ? node.id : null,
-        where: id === null ? '흐름 전체' : node ? node.label || node.id : id + ' (지운 노드)',
+        where: id === null ? '작업 루틴 전체' : node ? node.label || node.id : id + ' (지운 노드)',
         text: code === 'bad_value' && issue.message ? text + ' — ' + issue.message : text,
       });
     };
@@ -1869,7 +1869,7 @@
     if (ai && !Object.values(combos).some((list) => list?.length)) {
       for (const node of nodes) if (node.roles) node.roles = [{ ai }];
     }
-    return { name: availableFlowName('새 흐름', names), nodes, edges: chainEdges(nodes, []) };
+    return { name: availableFlowName('새 작업 루틴', names), nodes, edges: chainEdges(nodes, []) };
   }
 
   function nameProblem(name, edit, defs) {
@@ -1879,7 +1879,7 @@
     if (own && nameKey(sourceFor(defs, edit)?.name ?? edit.baseName ?? '') === key) return '';
     const used = [...(defs?.defs || []), ...(defs?.presets || [])]
       .some((def) => (!own || def.id !== edit.id) && nameKey(def.name) === key);
-    return used ? '같은 이름의 흐름이 있습니다' : '';
+    return used ? '같은 이름의 작업 루틴이 있습니다' : '';
   }
 
   function reopenPlan(edit, defs) {
@@ -1909,7 +1909,7 @@
     const hints = [];
     if (!meta.repos.length) hints.push('등록된 저장소가 없습니다. 설정 > 작업 루틴의 "저장소"에서 추가하세요.');
     if (defs && defs.allowFullAccess === false && meta.flows.some((f) => ((f.def && f.def.nodes) || []).some((n) => n.kind === 'implement'))) {
-      hints.push('구현 단계가 있는 흐름을 실행하려면 설정 > 작업 루틴의 "구현 허용(전체 권한)"을 켜세요.');
+      hints.push('구현 단계가 있는 작업 루틴을 실행하려면 설정 > 작업 루틴의 "구현 허용(전체 권한)"을 켜세요.');
     }
     return hints;
   }
@@ -3351,10 +3351,10 @@
   }
 
   // --- definition editing ---
-  function confirmLeavingEdit(question = '저장하지 않은 흐름 편집이 있습니다. 버리고 나갈까요?') {
+  function confirmLeavingEdit(question = '저장하지 않은 작업 루틴 편집이 있습니다. 버리고 나갈까요?') {
     const check = leaveCheck(state.edit, state.editBusy, laneRenameDirty());
     if (check === 'busy') {
-      alert('흐름 정의를 저장하거나 다시 읽는 중입니다. 끝난 뒤 다시 시도하세요.');
+      alert('작업 루틴 정의를 저장하거나 다시 읽는 중입니다. 끝난 뒤 다시 시도하세요.');
       return false;
     }
     return check !== 'confirm' || confirm(question);
@@ -3386,7 +3386,7 @@
     const plan = reopenPlan(edit, defs);
     if (plan === 'keep') return;
     if (plan === 'gone') {
-      state.defNotice = { text: '흐름 "' + edit.name + '"이 파일에서 사라졌습니다', ok: false };
+      state.defNotice = { text: '작업 루틴 "' + edit.name + '"이 파일에서 사라졌습니다', ok: false };
       openEdit(null);
     } else if (edit.origin === 'preset') {
       edit.hash = defs.hash;
@@ -3424,7 +3424,7 @@
   function copyFlow() {
     const edit = state.edit;
     if (!edit || edit.origin === 'new' || state.flowOff
-      || !confirmLeavingEdit('저장하지 않은 변경은 사본으로 옮기고, 원래 흐름은 저장된 내용 그대로 둡니다. 복제할까요?')
+      || !confirmLeavingEdit('저장하지 않은 변경은 사본으로 옮기고, 원래 작업 루틴은 저장된 내용 그대로 둡니다. 복제할까요?')
       || !applyOpenLaneRename()) return;
     const name = availableFlowName(edit.name + ' 사본', flowNames());
     state.defNotice = null;
@@ -3462,7 +3462,7 @@
     }
     const { name, hash } = edit.deleteTarget || { name: edit.baseName, hash: edit.hash };
     const extra = edit.deleteTarget ? ' 다른 곳에서 바뀐 내용까지 지웁니다.' : '';
-    if (!confirm('흐름 "' + name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.' + extra)) return;
+    if (!confirm('작업 루틴 "' + name + '"을 지울까요? 이미 도는 실행은 영향을 받지 않습니다.' + extra)) return;
     state.editBusy = true;
     renderEditBar();
     try {
@@ -3472,7 +3472,7 @@
         ...state.defs, hash: state.defs.hash === hash ? deleted.hash : state.defs.hash,
         defs: state.defs.defs.filter((def) => def.id !== edit.id),
       };
-      state.defNotice = { text: '흐름 "' + name + '"을 지웠습니다', ok: true };
+      state.defNotice = { text: '작업 루틴 "' + name + '"을 지웠습니다', ok: true };
       openEdit(null);
     } catch (err) {
       if (err.status === 409 || err.status === 404) {
@@ -3483,10 +3483,10 @@
         } else if (fresh) {
           state.defNotice = { text: '지우지 못함: ' + err.message, ok: false };
         } else if (defs) {
-          state.defNotice = { text: '흐름 "' + name + '"은 이미 지워졌습니다', ok: true };
+          state.defNotice = { text: '작업 루틴 "' + name + '"은 이미 지워졌습니다', ok: true };
           openEdit(null);
         } else {
-          state.defNotice = { text: '지우지 못함: 흐름 정의를 확인할 수 없습니다', ok: false };
+          state.defNotice = { text: '지우지 못함: 작업 루틴 정의를 확인할 수 없습니다', ok: false };
         }
         return;
       }
@@ -3505,7 +3505,7 @@
     let name = edit.name;
     if (edit.origin === 'preset') {
       name = edit.name + ' 사본';
-      let message = '새 흐름 이름';
+      let message = '새 작업 루틴 이름';
       for (;;) {
         name = prompt(message, name);
         if (name === null) return;
@@ -3587,7 +3587,7 @@
         state.defNotice = null;
         openEdit(editFrom(source, edit.origin === 'preset'), state.editNode);
       } else {
-        state.defNotice = { text: '흐름 "' + edit.name + '"이 파일에서 사라졌습니다', ok: false };
+        state.defNotice = { text: '작업 루틴 "' + edit.name + '"이 파일에서 사라졌습니다', ok: false };
         openEdit(null);
       }
     }
@@ -3679,7 +3679,7 @@
       parts.push('<div class="warn">작업 루틴이 꺼졌습니다. 설정 &gt; 작업 루틴에서 다시 켤 수 있습니다.'
         + '<span id="offKept"' + (hasUnsavedEdit() ? '' : ' hidden') + '> 저장하지 않은 편집은 이 화면에 남아 있습니다.</span></div>');
     }
-    if (state.metaError) parts.push('<div class="err">흐름 정보를 읽지 못함: ' + esc(state.metaError) + '</div>');
+    if (state.metaError) parts.push('<div class="err">작업 루틴 정보를 읽지 못함: ' + esc(state.metaError) + '</div>');
     if (meta) {
       fillSelect($('#flowSelect'), meta.flows.map((f) => {
         const why = runBlockedReasons(f);
@@ -3695,13 +3695,13 @@
       const blockedFlows = meta.flows.map((f) => ({ name: f.name, reasons: runBlockedReasons(f) })).filter((f) => f.reasons.length);
       if ((hints.length || blockedFlows.length) && canOpenSettings()) parts.push('<button type="button" id="openSettings">설정 열기</button>');
       if (blockedFlows.length && !meta.empty) {
-        parts.push('<div class="blocked-flows" role="region" tabindex="0" aria-label="쓸 수 없는 흐름"><div>쓸 수 없는 흐름</div><ul>'
+        parts.push('<div class="blocked-flows" role="region" tabindex="0" aria-label="쓸 수 없는 작업 루틴"><div>쓸 수 없는 작업 루틴</div><ul>'
           + blockedFlows.map((f) => '<li>' + esc(f.name) + ': ' + esc(f.reasons.join(' / ')) + '</li>').join('') + '</ul></div>');
       }
     }
     const problems = [...new Set([...(meta?.problems || []), ...(state.defs?.problems || [])])];
     if (problems.length) parts.push('<div class="warn">설정 문제</div><ul>' + problems.map((p) => '<li>' + esc(p) + '</li>').join('') + '</ul>');
-    if (state.defsError) parts.push('<div class="err">흐름 정의를 읽지 못함: ' + esc(state.defsError) + '</div>');
+    if (state.defsError) parts.push('<div class="err">작업 루틴 정의를 읽지 못함: ' + esc(state.defsError) + '</div>');
     if (state.defNotice) parts.push('<div class="' + (!state.defNotice.ok ? 'err' : state.defNotice.warn ? 'warn' : 'dim') + '">' + esc(state.defNotice.text) + '</div>');
     if (state.view === 'runs' && state.editMsg) parts.push('<div class="' + (state.editMsg.ok ? 'dim' : 'err') + '">' + esc(state.editMsg.text) + '</div>');
     if (state.startError) parts.push('<div class="err">실행을 시작하지 못함: ' + esc(state.startError) + '</div>');
@@ -3761,7 +3761,7 @@
           const select = '<button type="button" class="flow-choice" aria-pressed="' + selected + '" data-flow-id="' + esc(row.id ?? '')
             + '" data-preset="' + row.preset + '"><b>' + esc(row.name) + '</b><span class="dim">' + row.steps + '단계'
             + (selected ? '<span id="activeFlowDirty" class="warn"></span>' : '') + '</span></button>';
-          const input = renaming ? '<div class="flow-name"><input id="editName" type="text" aria-label="흐름 이름" aria-describedby="editNameProblem" value="'
+          const input = renaming ? '<div class="flow-name"><input id="editName" type="text" aria-label="작업 루틴 이름" aria-describedby="editNameProblem" value="'
             + esc(edit.name) + '"><span id="editNameProblem" class="err" aria-live="polite"></span></div>' : '';
           const actions = (preset ? '' : '<button id="flowRename" type="button">이름 바꾸기</button>')
             + (draft ? '' : '<button id="flowCopy" type="button">복제</button>')
@@ -3769,7 +3769,7 @@
           return '<div>' + select + (selected ? input + '<div class="flow-row-tools">' + actions + '</div>' : '') + '</div>';
         }).join('') + '</div>';
       };
-      const html = group(false, '내 흐름') + group(true, '기본 흐름');
+      const html = group(false, '내 작업 루틴') + group(true, '기본 작업 루틴');
       if (html !== listMarkup) {
         listMarkup = html;
         box.innerHTML = html;
@@ -3829,7 +3829,7 @@
     $('#editSave').title = problem;
     $('#editCancel').disabled = state.editBusy || !dirty;
     $('#editDirty').hidden = !dirty;
-    $('#viewEdit').textContent = '흐름 편집' + (dirty ? ' ●' : '');
+    $('#viewEdit').textContent = '작업 루틴 편집' + (dirty ? ' ●' : '');
     const kept = $('#offKept');
     if (kept) kept.hidden = !dirty;
     const msg = state.editMsg;
@@ -3932,7 +3932,7 @@
     const composer = $('#composer');
     if (!run || !run.steps) {
       $('#chatTitle').textContent = '대화';
-      list.innerHTML = '<div class="dim">위에서 흐름을 골라 실행하거나, 아래 목록에서 실행을 고르세요.</div>';
+      list.innerHTML = '<div class="dim">위에서 작업 루틴을 골라 실행하거나, 아래 목록에서 실행을 고르세요.</div>';
       composer.hidden = true;
       return;
     }
@@ -4555,7 +4555,7 @@
     side.dataset.selectionSeq = String(selection.seq);
     const src = graphSource();
     const run = currentRun();
-    if (!src) { side.innerHTML = '<div class="dim">흐름을 고르거나 실행을 고르세요.</div>'; return; }
+    if (!src) { side.innerHTML = '<div class="dim">작업 루틴을 고르거나 실행을 고르세요.</div>'; return; }
     // After a save or delete the selection may name a node of the flow that was shown before.
     const node = nodeOf(src.def, state.selectedNode) || nodeOf(src.def, defaultNode());
     if (!node) { side.innerHTML = ''; return; }
@@ -4714,7 +4714,7 @@
     if (has('implement.mode')) {
       const mode = node.implement?.mode ?? 'sequential';
       parts.push('<fieldset><div class="pair"><label>방식<select data-field="implement.mode">'
-        + optionsHtml([{ value: 'parallel', text: '동시에 (flow)' }, { value: 'sequential', text: '하나씩 (sdd)' },
+        + optionsHtml([{ value: 'parallel', text: '동시에 (오케스트레이션)' }, { value: 'sequential', text: '하나씩 (sdd)' },
           { value: 'loop', text: '반복 (loop)' }], mode) + '</select></label>'
         + (has('implement.maxParallel') ? numberHtml('implement.maxParallel', node.implement.maxParallel, '최대 동시 수(2~5)', '기본 3') : '')
         + '</div>' + (has('implement.maxParallel')
@@ -5017,7 +5017,7 @@
     const runs = Object.values(state.runs).sort((a, b) => b.createdAt - a.createdAt);
     if (!runs.length) { $('#runs').innerHTML = '<div class="dim">아직 실행이 없습니다.</div>'; return; }
     const sel = selectedRunId();
-    $('#runs').innerHTML = '<table><thead><tr><th>ID</th><th>흐름</th><th>저장소</th><th>상태</th><th>시각</th></tr></thead><tbody>'
+    $('#runs').innerHTML = '<table><thead><tr><th>ID</th><th>작업 루틴</th><th>저장소</th><th>상태</th><th>시각</th></tr></thead><tbody>'
       + runs.map((r) => {
         const cur = r.current && r.definition ? (nodeOf(r.definition, r.current) || {}).label : '';
         return '<tr data-run="' + esc(r.id) + '"' + (r.id === sel ? ' class="sel"' : '') + '><td>' + esc(r.id) + '</td><td>' + esc(r.defName) + '</td><td>' + esc(r.repoId)

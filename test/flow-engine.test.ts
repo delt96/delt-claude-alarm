@@ -1594,7 +1594,7 @@ test('an AI without a combination is reported as off', async (t) => {
     ]);
     const fx = setup(t, { defs: [def], combos: COMBOS.filter((c) => c.ai !== ai) });
     const refused = await rejectsWith(fx.start({ defId: def.id }), 'bad_request');
-    assert.equal(refused.message, `흐름을 쓸 수 없음: 단계 "이야기"(${ai}): ${reason}`);
+    assert.equal(refused.message, `작업 루틴을 쓸 수 없음: 단계 "이야기"(${ai}): ${reason}`);
     assert.deepEqual(fx.engine.preflight(def, 'talk'), Array(2).fill(`단계 "이야기" roles(${ai}): ${reason}`));
   }
 });

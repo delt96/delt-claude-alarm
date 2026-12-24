@@ -3,7 +3,7 @@ import type { FlowDefinition } from './types.js';
 export const PRESETS: FlowDefinition[] = [
   {
     id: 'design-then-implement',
-    name: 'Design then implement',
+    name: '설계 후 바로 구현',
     preset: true,
     nodes: [
       { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },
@@ -44,7 +44,7 @@ export const PRESETS: FlowDefinition[] = [
   },
   {
     id: 'flow',
-    name: 'Flow',
+    name: '오케스트레이션',
     preset: true,
     nodes: [
       { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },

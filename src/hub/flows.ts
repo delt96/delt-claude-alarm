@@ -222,7 +222,7 @@ export class FlowManager {
   recover(): void {
     this.recoveryStarted = true;
     void this.engine.recover().catch((err) => {
-      this.recoveryProblem = `흐름 복구 실패: ${err instanceof Error ? err.message : String(err)}`;
+      this.recoveryProblem = `작업 루틴 복구 실패: ${err instanceof Error ? err.message : String(err)}`;
       logger.error('Flow recovery failed:', err);
     }).finally(() => {
       this.recovering = false;
@@ -473,7 +473,7 @@ export class FlowManager {
 
   private requireWritable(): void {
     if (this.recovering) throw new FlowError('conflict', '복구 중');
-    if (this.stopping) throw new FlowError('conflict', '흐름 엔진이 멈춰 있음');
+    if (this.stopping) throw new FlowError('conflict', '작업 루틴 엔진이 멈춰 있음');
   }
 
   private readPolicy(): FlowPolicy {

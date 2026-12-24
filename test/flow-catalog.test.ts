@@ -343,3 +343,8 @@ test('every reviewer is checked', () => {
   assert.ok(!result.ok);
   assert.deepEqual(result.issues.map(({ code, nodeId, combo }) => [code, nodeId, combo?.model]), [['combo_not_allowed', 'review', 'gone']]);
 });
+
+test('the built-in routines have their new names under the old ids', () => {
+  assert.deepEqual(PRESETS.map(({ id, name }) => [id, name]),
+    [['design-then-implement', '설계 후 바로 구현'], ['sdd', 'SDD'], ['flow', '오케스트레이션']]);
+});

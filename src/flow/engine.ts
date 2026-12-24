@@ -363,10 +363,10 @@ export class FlowEngine extends EventEmitter {
   }
 
   async start(input: StartInput): Promise<FlowRun> {
-    if (this.stopped) throw conflict('흐름 엔진이 멈춰 있음');
+    if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
     const policy = this.deps.policy();
     const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = isRecord(input) ? input : ({} as Partial<StartInput>);
-    if (!isSafeId(defId)) throw bad('흐름 id가 올바르지 않음');
+    if (!isSafeId(defId)) throw bad('작업 루틴 id가 올바르지 않음');
     if (!isSafeId(repoId) || !isSafeId(docDirId)) throw bad('저장소·문서 폴더 id가 올바르지 않음');
     if (typeof instruction !== 'string' || isBlank(instruction)) throw bad('작업 지시가 비어 있음');
     if (startKind !== undefined && startKind !== 'chat' && startKind !== 'write' && startKind !== 'implement') throw bad('시작 단계 종류가 올바르지 않음');
@@ -374,7 +374,7 @@ export class FlowEngine extends EventEmitter {
     if (policy.isEmpty()) throw bad('허용 목록이 비어 있음: config.json의 flow에 조합·저장소·문서 폴더를 넣어야 함');
 
     const resolved = this.deps.catalog.resolve(defId);
-    if (!resolved.ok) throw bad(`흐름을 쓸 수 없음: ${resolved.reasons.join(' ')}`);
+    if (!resolved.ok) throw bad(`작업 루틴을 쓸 수 없음: ${resolved.reasons.join(' ')}`);
     const def = structuredClone(resolved.def);
     const order = mainPath(def);
     let startId = order[0];
@@ -2613,7 +2613,7 @@ export class FlowEngine extends EventEmitter {
   }
 
   private acquire(runId: string): () => void {
-    if (this.stopped) throw conflict('흐름 엔진이 멈춰 있음');
+    if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
     if (this.busy.has(runId)) throw conflict('같은 실행의 다른 요청을 처리하는 중');
     this.busy.add(runId);
     return () => this.busy.delete(runId);

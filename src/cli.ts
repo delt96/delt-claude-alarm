@@ -842,7 +842,7 @@ async function main() {
       get store() { return new RunStore(path.join(FLOW_DIR, 'runs')); },
       get policy() {
         const saved = readSavedFlow();
-        if (!saved.ok) throw new Error(`config.json의 흐름 정책을 읽지 못함 (${saved.error})`);
+        if (!saved.ok) throw new Error(`config.json의 작업 루틴 정책을 읽지 못함 (${saved.error})`);
         return new FlowPolicy(saved.flow);
       },
       readFile: (file) => fs.readFileSync(file, 'utf8'),
