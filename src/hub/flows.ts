@@ -22,6 +22,7 @@ import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import type { ChannelMessage, FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
+import { FlowNotices, type FlowNotice } from './flow-notices.js';
 
 type FlowUpdate = Extract<ChannelMessage, { type: 'flow_run' }>;
 type FlowRuns = Extract<ChannelMessage, { type: 'flow_runs' }>;
@@ -33,6 +34,7 @@ export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits'
   askKeepaliveMs?: number;
   models?: ModelSources;
   onChange?: () => void;
+  onNotice?: (notice: FlowNotice) => void;
 };
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
@@ -170,6 +172,7 @@ export class FlowManager {
   private readonly askKeepaliveMs: number;
   private readonly models: ModelBook;
   private readonly onChange: () => void;
+  private readonly notices: FlowNotices;
   private readonly pending = new Map<string, { run: FlowRun; timer: ReturnType<typeof setTimeout> }>();
   private policy: FlowPolicy;
   private policyMtime?: number;
@@ -185,6 +188,7 @@ export class FlowManager {
     // A stand-in agent needs no CLI on this PC.
     const installed = options.aiInstalled ?? (options.agent ? undefined : aiInstalled);
     this.onChange = options.onChange ?? (() => {});
+    this.notices = new FlowNotices(path.join(dir, 'notices.json'), options.onNotice ?? (() => {}));
     this.models = new ModelBook({
       file: path.join(dir, 'models.json'),
       sources: options.models ?? (options.agent || options.aiInstalled ? undefined : defaultModelSources),
@@ -223,6 +227,7 @@ export class FlowManager {
       logger.error('Flow recovery failed:', err);
     }).finally(() => {
       this.recovering = false;
+      if (!this.stopping) this.notices.start(this.store.list().map(flowCard));
     });
   }
 
@@ -508,7 +513,10 @@ export class FlowManager {
     const timer = setTimeout(() => {
       const latest = this.pending.get(run.id)!;
       this.pending.delete(run.id);
-      this.broadcast({ type: 'flow_run', run: latest.run, card: flowCard(latest.run) });
+      const card = flowCard(latest.run);
+      this.broadcast({ type: 'flow_run', run: latest.run, card });
+      // What stopping cuts off is told by the next start, when the notice can still go out.
+      if (!this.stopping) this.notices.observe(card);
     }, RUN_EVENT_DELAY_MS);
     this.pending.set(run.id, { run, timer });
   };

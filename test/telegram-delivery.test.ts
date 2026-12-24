@@ -3,6 +3,9 @@ import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { SentMessages } from '../src/hub/sent-messages.js';
 import { TelegramBot } from '../src/hub/telegram.js';
 
 const GONE = 'Not delivered: the session is no longer connected';
@@ -10,7 +13,7 @@ const PHOTO_GONE = 'Photo not delivered: the session is no longer connected';
 
 const s = (id: string) => ({ id, name: id, displayName: id, status: 'idle' as const, connectedAt: 0, lastActivity: 0 });
 
-function setup(t: any, sessions: ReturnType<typeof s>[], accept: boolean) {
+function setup(t: any, sessions: ReturnType<typeof s>[], accept: boolean, routineNotices?: SentMessages, config: object = {}) {
   const calls: Array<{ api: string; body: any }> = [];
   t.mock.method(globalThis, 'fetch', async (url: string, init?: { body?: string }) => {
     const u = String(url);
@@ -19,7 +22,7 @@ function setup(t: any, sessions: ReturnType<typeof s>[], accept: boolean) {
     calls.push({ api: u.split('/').pop()!, body: init?.body ? JSON.parse(init.body) : undefined });
     return new Response(JSON.stringify({ ok: true, result: { message_id: 7 } }));
   });
-  const bot = new TelegramBot({ botToken: 'x', chatId: '111', enabled: true } as any);
+  const bot = new TelegramBot({ botToken: 'x', chatId: '111', enabled: true, ...config } as any, undefined, routineNotices);
   bot.getSessions = () => sessions;
   const texts: string[] = [];
   const photos: string[] = [];
@@ -31,8 +34,8 @@ function setup(t: any, sessions: ReturnType<typeof s>[], accept: boolean) {
 const sent = (calls: Array<{ api: string; body: any }>) => calls.filter((c) => c.api === 'sendMessage').map((c) => c.body.text);
 const say = (bot: TelegramBot, text: string, extra: Record<string, unknown> = {}) =>
   (bot as any).handleIncomingMessage({ message_id: 1, chat: { id: 111 }, text, ...extra });
-const sendPhoto = (bot: TelegramBot) =>
-  (bot as any).handleIncomingMessage({ message_id: 1, chat: { id: 111 }, photo: [{ file_id: 'f', file_unique_id: 'u', width: 1, height: 1, file_size: 10 }] });
+const sendPhoto = (bot: TelegramBot, extra: Record<string, unknown> = {}) =>
+  (bot as any).handleIncomingMessage({ message_id: 1, chat: { id: 111 }, photo: [{ file_id: 'f', file_unique_id: 'u', width: 1, height: 1, file_size: 10 }], ...extra });
 const press = (bot: TelegramBot, data: string) =>
   (bot as any).handleCallbackQuery({ id: 'q', data, message: { chat: { id: 111 }, message_id: 7, text: '' } });
 const firstButton = (calls: Array<{ api: string; body: any }>) =>
@@ -141,4 +144,44 @@ test('a photo whose hub callback throws is deleted at once and reported as not c
   await sendPhoto(bot);
   assert.equal(fs.existsSync(photos[0]), false);
   assert.deepEqual(sent(calls), [PHOTO_GONE]);
+});
+
+function noticesFile(t: any): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'telegram-messages-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, 'telegram-messages.json');
+}
+
+test('a reply to a routine notice goes to no session, also after a restart', async (t) => {
+  const file = noticesFile(t);
+  const { bot, calls, texts } = setup(t, [s('a')], true, new SentMessages(file));
+  await bot.sendRoutineNotice('[SDD] 승인을 기다립니다', 'repo · 계획 <승인> *x*');
+  assert.deepEqual(sent(calls), ['<b>[SDD] 승인을 기다립니다</b>\nrepo · 계획 &lt;승인&gt; *x*']);
+  const later = setup(t, [s('a')], true, new SentMessages(file));
+  const reply = { message_id: 2, reply_to_message: { message_id: 7 } };
+  await say(later.bot, '승인', reply);
+  await sendPhoto(later.bot, reply);
+  assert.deepEqual([texts, later.texts, later.photos], [[], [], []]);
+  assert.deepEqual(sent(later.calls), Array(2).fill('Answer routines in the dashboard.'));
+});
+
+test('another bot or chat with the same message number is not held back', async (t) => {
+  const file = noticesFile(t);
+  await setup(t, [], true, new SentMessages(file), { botToken: '1:secret' }).bot.sendRoutineNotice('t', 'm');
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /secret/);
+  const reply = { message_id: 2, reply_to_message: { message_id: 7 } };
+  for (const [config, chat, reaches] of [
+    [{ botToken: '1:renewed' }, 111, false], [{ botToken: '2:secret' }, 111, true], [{ botToken: '1:secret', chatId: '222' }, 222, true],
+  ] as const) {
+    const { bot, texts } = setup(t, [s('a')], true, new SentMessages(file), config);
+    await say(bot, 'hi', { ...reply, chat: { id: chat } });
+    assert.deepEqual(texts, reaches ? ['a:hi'] : []);
+  }
+});
+
+test('only the newest sent messages are kept', (t) => {
+  const file = noticesFile(t);
+  const messages = new SentMessages(file, 2);
+  for (const key of ['1', '2', '3']) messages.add(key);
+  for (const kept of [messages, new SentMessages(file, 2)]) assert.deepEqual(['1', '2', '3'].map((key) => kept.has(key)), [false, true, true]);
 });

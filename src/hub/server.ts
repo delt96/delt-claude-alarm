@@ -18,6 +18,7 @@ import {
   HUB_FEATURES,
   FEATURE_SETTINGS,
   FLOW_CARDS_FEATURE,
+  FLOW_DIR,
   FLOW_FEATURE,
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
@@ -29,6 +30,7 @@ import { assetName, serveAsset } from './assets.js';
 import { AgyConversations, agyHookEffect, readAgyHookReport, type AgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
+import { SentMessages } from './sent-messages.js';
 import { TelegramBot } from './telegram.js';
 import { CodexControl, codexCommandReader } from './codex-control.js';
 import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-supervisor.js';
@@ -40,6 +42,7 @@ import { installCrashGuard, logStartup } from '../shared/crash-guard.js';
 import type { ChannelMessage, AppConfig, SessionInfo, WebhookConfig, TelegramConfig, PermissionChoice, NotifyLevel, PendingPermission, CodexAdapterInfo, CodexCall, CodexConfig, CodexLinkMessage, FlowConfigInput, MessageSource, QuestionAnswers, QuestionState, UsageLimits, AgentLimits } from '../shared/types.js';
 import { readUsageLimits } from './usage-limits.js';
 import { readAgyLimits } from '../agy/usage.js';
+import { noticeText } from './flow-notices.js';
 import { decisionResult, FlowManager, readFlowBody, sendFlowError, type FlowManagerOptions } from './flows.js';
 import { FeatureSettings, type FeatureOptions } from './features.js';
 import { permissionKey } from '../shared/permission-key.js';
@@ -118,6 +121,7 @@ export class HubServer {
   private settingsSockets = new Set<WebSocket>();
 
   private telegramBot?: TelegramBot;
+  private routineMessages: SentMessages;
   private heartbeatInterval?: ReturnType<typeof setInterval>;
   private channelAlive = new Map<string, boolean>(); // sessionId -> alive flag
   private socketOwners = new WeakMap<WebSocket, string>();
@@ -183,6 +187,7 @@ export class HubServer {
     this.token = config?.hub?.token;
     this.languageSetting = readLanguageSetting(config?.language);
     this.flowOptions = { aiInstalled: options.features?.aiInstalled, ...options.flow };
+    this.routineMessages = new SentMessages(path.join(this.flowOptions.dir ?? FLOW_DIR, 'telegram-messages.json'));
     this.onShutdown = options.onShutdown;
     this.fixedDashboardDir = options.dashboardDir;
     if (config?.flow?.enabled === true) this.flowManager = this.makeFlowManager(config.flow);
@@ -498,6 +503,11 @@ export class HubServer {
         }
       }),
       onChange: () => this.sendToLocalDashboards({ type: 'flow_config' }),
+      onNotice: (notice) => {
+        const { title, message, level } = noticeText(notice, this.language());
+        void this.notifier.notifyWithSession(undefined, undefined, title, message, level);
+        void this.telegramBot?.sendRoutineNotice(title, message);
+      },
     }, (msg) => this.sendToLocalDashboards(msg));
   }
 
@@ -1442,7 +1452,7 @@ export class HubServer {
   }
 
   private initTelegram(config: TelegramConfig): void {
-    this.telegramBot = new TelegramBot(config, () => this.language());
+    this.telegramBot = new TelegramBot(config, () => this.language(), this.routineMessages);
     this.wireTelegram(this.telegramBot);
     this.telegramBot.startPolling();
     logger.info('Telegram bot initialized');

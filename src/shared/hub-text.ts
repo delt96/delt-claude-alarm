@@ -48,6 +48,20 @@ export const HUB_TEXT = {
   noSession: ['세션을 찾지 못했습니다', 'Session not found'],
   sentTo: ['{session}에 보냈습니다', 'Sent to {session}'],
   test: ['Claude Alarm 테스트 알림입니다. 잘 연결되었습니다.', 'Claude Alarm test message! Connection successful.'],
+  'routine.approve': ['승인을 기다립니다', 'Waiting for your approval'],
+  'routine.conductor_ask': ['지적 판정을 기다립니다', 'Waiting for your ruling'],
+  'routine.limit_wait': ['사용량 한도에서 멈췄습니다', 'Paused at a usage limit'],
+  'routine.auto_off': ['자동으로 잇지 못해 멈춰 있습니다', 'Could not continue by itself'],
+  'routine.recovery': ['허브가 재시작되어 멈췄습니다', 'Cut off by a restart of the hub'],
+  'routine.repo_changed': ['원본 저장소가 바뀌어 멈췄습니다', 'Paused: the source repository changed'],
+  'routine.failure': ['실패해서 멈췄습니다', 'Stopped after a failure'],
+  'routine.review_exhausted': ['되돌릴 횟수를 다 써서 멈췄습니다', 'Paused: out of reworks'],
+  'routine.merge_conflict': ['작업을 합치다 충돌했습니다', 'A task could not be merged'],
+  'routine.loop_max': ['반복 횟수를 다 써서 멈췄습니다', 'Paused: out of rounds'],
+  'routine.done': ['끝났습니다', 'Finished'],
+  'routine.answerThere': ['작업 루틴에는 대시보드에서 답하세요.', 'Answer routines in the dashboard.'],
+  'preset.flow': ['오케스트레이션', 'Orchestration'],
+  'preset.design-then-implement': ['설계 후 바로 구현', 'Design, then implement'],
 } as const satisfies Record<string, readonly [ko: string, en: string]>;
 
 export type HubTextKey = keyof typeof HUB_TEXT;

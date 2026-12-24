@@ -10,6 +10,7 @@ import { sessionLabel } from '../shared/session-label.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { readAnswers } from '../shared/questions.js';
 import { linkify } from '../shared/links.js';
+import type { SentMessages } from './sent-messages.js';
 
 const TELEGRAM_API = 'https://api.telegram.org/bot';
 const MAX_CHOICE_MESSAGES = 200;
@@ -90,6 +91,9 @@ interface TelegramUpdate {
 
 type ReasonKey = 'gone' | 'agyNoMessages' | 'tooLarge' | 'noFile' | 'downloadFailed';
 
+// The part of the token before the colon is the id of the bot, not a secret.
+const sentKey = ({ botToken, chatId }: TelegramConfig, messageId: number): string => `${botToken.split(':')[0]}:${chatId}:${messageId}`;
+
 export class TelegramBot {
   private config: TelegramConfig;
   private offset = 0;
@@ -121,7 +125,7 @@ export class TelegramBot {
   // Keyed by prompt, not by chat: buttons from an older prompt must still send that prompt's message.
   private selections = new Map<string, PendingSelection>();
 
-  constructor(config: TelegramConfig, private language: () => Language = () => 'en') {
+  constructor(config: TelegramConfig, private language: () => Language = () => 'en', private routineNotices?: SentMessages) {
     this.config = config;
   }
 
@@ -138,6 +142,13 @@ export class TelegramBot {
     const text = this.fitNotification(title, message);
     const result = await this.sendMessage(text);
     if (result?.message_id) this.rememberSession(result.message_id, sessionId);
+  }
+
+  /** Routines are answered in the dashboard only, so the message is remembered to keep a reply to it from a session. */
+  async sendRoutineNotice(title: string, message: string): Promise<void> {
+    const { config } = this;
+    const result = await this.sendMessage(this.fit((body) => `<b>${this.escHtml(title)}</b>\n${this.escHtml(body)}`, message));
+    if (result?.message_id) this.routineNotices?.add(sentKey(config, result.message_id));
   }
 
   private rememberSession(messageId: number, sessionId: string): void {
@@ -264,6 +275,11 @@ export class TelegramBot {
   private async handleIncomingMessage(msg: TelegramMessage): Promise<void> {
     // Only process messages from the configured chat
     if (String(msg.chat.id) !== String(this.config.chatId)) return;
+
+    if (msg.reply_to_message && this.routineNotices?.has(sentKey(this.config, msg.reply_to_message.message_id))) {
+      await this.sendMessage(this.t('routine.answerThere'));
+      return;
+    }
 
     const hasPhoto = msg.photo && msg.photo.length > 0;
     const text = (msg.text || msg.caption || '').trim();
