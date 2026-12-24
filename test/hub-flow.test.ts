@@ -299,9 +299,10 @@ test('start, list and detail round-trip with increasing revisions and local-only
   try {
     assert.equal((await post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: '추가 입력' })).status, 202);
     assert.equal((await post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: '중복' })).status, 409);
-    const newer = await until(() => local.inbox.find((m) => m.type === 'flow_run' && m.run.rev > first.run.rev), Boolean);
+    const said = ({ run: { chat } }: any) => chat.some((m: { text: string }) => m.text === '추가 입력');
+    const newer = await until(() => local.inbox.find((m) => m.type === 'flow_run' && said(m)), Boolean);
     assert.equal(newer.run.id, id);
-    assert.ok(newer.run.chat.some((m: { text: string }) => m.text === '추가 입력'));
+    assert.ok(newer.run.rev > first.run.rev);
     assert.equal(remote.inbox.some((m) => m.type === 'flow_runs' || m.type === 'flow_run'), false);
     const reconnected = await socket(t);
     const snapshot = await until(() => reconnected.inbox.find((m) => m.type === 'flow_runs'), Boolean);
