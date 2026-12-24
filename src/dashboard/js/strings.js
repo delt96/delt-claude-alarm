@@ -127,7 +127,7 @@ export const STRINGS = {
   'note.clearAll': ['모두 지우기', 'Clear all'],
   'note.empty': ['알림이 없습니다', 'No notifications'],
   'note.dismiss': ['이 알림 지우기', 'Dismiss'],
-  'note.reply': ['답', 'Reply'],
+  'note.reply': ['답변 도착', 'Reply'],
   'usage.title': ['사용량', 'Usage'],
   'usage.fiveHour': ['5시간', '5h'],
   'usage.resets': ['초기화', 'Resets'],

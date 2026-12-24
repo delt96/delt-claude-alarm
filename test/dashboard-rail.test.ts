@@ -685,7 +685,7 @@ test('a notification keeps the language it came in', async () => {
   wait(3 * MINUTE);
   assert.deepEqual(all(page, '#notesList time').map(clean), ['3분 전', '3분 전', '3분 전']);
   await page.receive(speak('en'));
-  assert.deepEqual(titles(page), ['워크플로 완료: build', '답', '권한 요청']);
+  assert.deepEqual(titles(page), ['워크플로 완료: build', '답변 도착', '권한 요청']);
   assert.deepEqual(all(page, '#notesList time').map(clean), ['3m ago', '3m ago', '3m ago']);
   assert.deepEqual([act(page, 2, 'allow').textContent, page.text('#notesTitle')], ['Allow', 'Notifications']);
   await page.receive({ type: 'reply_from_session', sessionId: 's2', content: 'hello', timestamp: Date.now() });

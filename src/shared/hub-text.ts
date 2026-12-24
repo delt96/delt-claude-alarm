@@ -1,7 +1,7 @@
 import type { Language } from './language.js';
 
 export const HUB_TEXT = {
-  reply: ['답', 'Reply'],
+  reply: ['답변 도착', 'Reply'],
   question: ['질문', 'Question'],
   questions: ['질문 {n}개', 'Questions ({n})'],
   more: ['(외 {n}개)', '(+{n} more)'],
