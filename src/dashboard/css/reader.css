@@ -108,6 +108,7 @@
   .past-unread { padding-inline: 16px; }
   /* The thin bar names the step that is shown below it, and not the present one. */
   #readerBody .seg[aria-pressed="true"] { flex: 0 0 auto; max-width: 60vw; padding: 0 8px; border-block-width: 10px; text-indent: 0; }
+  #readerBody .seg[aria-pressed="true"]:only-child { flex-grow: 1; max-width: none; }
   #readerBody .seg[aria-current]:not([aria-pressed="true"]) { flex: 1 1 0; padding: 0; border-block-width: 17px; text-indent: -999px; }
   .detail-parts .txt, .hist summary { min-height: 44px; }
   .hist summary { align-items: center; }
