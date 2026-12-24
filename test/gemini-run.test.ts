@@ -56,6 +56,12 @@ test('a finished task returns the answer and marks the run for the dashboard', a
   assert.equal(entry.env.CLAUDE_ALARM_AGY_RUN, '1');
 });
 
+test('a call of a routine is marked as one', async () => {
+  const log = path.join(tmp, `log-${logCount++}.jsonl`);
+  await runGeminiTask({ ...base, owner: 'flow', spawnFn: fakeSpawn('ok', log) });
+  assert.equal(JSON.parse(fs.readFileSync(log, 'utf-8').trim()).env.CLAUDE_ALARM_AGY_RUN, 'flow');
+});
+
 test('a schema answer lands in result', async () => {
   const r = await runGeminiTask({ ...base, args: ['-p=', '--json-schema', 'x'], spawnFn: fakeSpawn('schema') });
   assert.deepEqual(r.result, { answer: '4' });

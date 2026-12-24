@@ -10,6 +10,7 @@ export interface CodexRunOptions {
   cwd: string;
   threadId?: string;
   name?: string;
+  threadSource?: string;
   outputSchema?: unknown;
   yolo?: boolean;
   readOnly?: boolean;
@@ -176,7 +177,7 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     } else {
       const res = await rpc.request<{ thread: { id: string } }>('thread/start', {
         cwd: opts.cwd,
-        threadSource: RUN_THREAD_SOURCE,
+        threadSource: opts.threadSource ?? RUN_THREAD_SOURCE,
         ...(access ?? { sandbox: 'workspace-write', approvalPolicy: 'on-request' }),
         ...config,
       });

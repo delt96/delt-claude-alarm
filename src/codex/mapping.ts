@@ -39,11 +39,12 @@ export function codexSessionId(threadId: string): string {
 }
 
 export function isTrackable(thread: CodexThread): boolean {
-  return !thread.parentThreadId && !thread.ephemeral && thread.status.type !== 'notLoaded';
+  return !thread.parentThreadId && !thread.ephemeral && thread.status.type !== 'notLoaded' && thread.threadSource !== FLOW_THREAD_SOURCE;
 }
 
 // Not originator: the daemon stamps every thread with the first client that initialized it, whoever started the thread.
 export const RUN_THREAD_SOURCE = 'claude-alarm-run';
+export const FLOW_THREAD_SOURCE = 'claude-alarm-flow';
 
 // A conversation `codex run` started answers the session that ran it, so its replies need not reach the user directly.
 export function isDelegated(thread: CodexThread): boolean {

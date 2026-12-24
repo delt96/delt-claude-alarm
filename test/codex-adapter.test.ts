@@ -1211,6 +1211,20 @@ const finishTurn = (d: FakeDaemon, threadId: string, turnId: string, text: strin
   d.notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed', items: [], error: null } });
 };
 
+test('a conversation of a routine gets no session, whether it was loaded before or starts later', async () => {
+  const ofRoutine = (id: string) => thread(id, { threadSource: 'claude-alarm-flow', status: { type: 'active', activeFlags: [] } });
+  const d = await startAdapter([ofRoutine('f1'), thread('t1')]);
+  await session('codex:t1');
+  d.notify('thread/started', { thread: ofRoutine('f2') });
+  d.notify('thread/status/changed', { threadId: 'f1', status: { type: 'active', activeFlags: [] } });
+  d.notify('thread/started', { thread: thread('t2') });
+  await session('codex:t2');
+  await until(() => d.calls('thread/read').filter((c) => c.params.threadId === 'f1').length === 2);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual((await sessions()).map((s) => s.id).filter((id) => id.startsWith('codex:')).sort(), ['codex:t1', 'codex:t2']);
+  assert.deepEqual(d.calls('thread/resume'), []);
+});
+
 test('a reply from a conversation codex run started is quiet', async () => {
   const d = await startAdapter([delegated('t1')]);
   await session('codex:t1');

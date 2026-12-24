@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanFolder, codexSessionId, finalAnswer, hubStatus, isTrackable, threadTitle, withSourcePrefix, type CodexThread } from '../src/codex/mapping.js';
+import { FLOW_THREAD_SOURCE, RUN_THREAD_SOURCE, cleanFolder, codexSessionId, finalAnswer, hubStatus, isTrackable, threadTitle, withSourcePrefix, type CodexThread } from '../src/codex/mapping.js';
 
 const thread = (extra: Partial<CodexThread> = {}): CodexThread => ({ id: '01a0f656-434c', name: null, preview: '', cwd: 'C:\\tmp\\codex-test', status: { type: 'idle' }, ...extra });
 
@@ -14,6 +14,11 @@ test('only loaded top-level persistent threads are tracked', () => {
   assert.equal(isTrackable(thread({ status: { type: 'notLoaded' } })), false);
   assert.equal(isTrackable(thread({ parentThreadId: 'parent' })), false);
   assert.equal(isTrackable(thread({ ephemeral: true })), false);
+});
+
+test('a conversation of a routine is not followed', () => {
+  assert.equal(isTrackable(thread({ threadSource: FLOW_THREAD_SOURCE })), false);
+  assert.equal(isTrackable(thread({ threadSource: RUN_THREAD_SOURCE })), true);
 });
 
 test('threadTitle prefers the name, then a trimmed preview, then the folder', () => {

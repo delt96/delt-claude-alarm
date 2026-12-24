@@ -153,6 +153,7 @@ test('a non-writing Codex call is read-only on a new and a resumed thread, with 
   assert.equal(fresh.outputSchema, schema);
   assert.equal(fresh.timeoutMs, 30_000);
   assert.equal(fresh.signal, req.signal);
+  assert.equal(fresh.threadSource, 'claude-alarm-flow');
   assert.equal(resumed.readOnly, true);
   assert.equal('yolo' in resumed, false);
   assert.equal(resumed.threadId, 'th-9');
@@ -250,6 +251,7 @@ test('a Gemini plan call passes exactly the agyRunArgs array, leaving out an eff
   assert.equal(call.brief, 'Do the task');
   assert.equal(call.timeoutMs, 30_000);
   assert.equal(call.signal, req.signal);
+  assert.equal(call.owner, 'flow');
   assert.equal(r.status, 'completed');
   assert.deepEqual(r.threadRef, { ai: 'gemini', id: 'conv-1' });
 });

@@ -51,7 +51,7 @@ const server = new Server(
           },
           tools: {},
         },
-    instructions: mode.agy ? AGY_INSTRUCTIONS : `Messages from the claude-alarm dashboard arrive as <channel source="claude-alarm" sender="...">. Read the message and act on it.
+    instructions: mode.flow ? undefined : mode.agy ? AGY_INSTRUCTIONS : `Messages from the claude-alarm dashboard arrive as <channel source="claude-alarm" sender="...">. Read the message and act on it.
 
 REPLYING:
 - The dashboard user ONLY sees messages sent via the reply tool — your terminal output is invisible to them. You MUST call reply with your response.
@@ -94,7 +94,7 @@ const terminalAnswers = new TerminalAnswers(hubClient, sessionId);
 // --- Tools ---
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [
+  tools: mode.flow ? [] : [
     {
       name: 'notify',
       description:
@@ -370,7 +370,7 @@ async function main() {
   logger.info(`Starting MCP channel server (session: ${sessionId})`);
 
   // Connect to hub (non-blocking, will retry)
-  hubClient.connect();
+  if (!mode.flow) hubClient.connect();
   if (!mode.agy) startClaudeSession();
 
   const transport = new StdioServerTransport();

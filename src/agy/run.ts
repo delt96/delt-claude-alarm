@@ -116,6 +116,7 @@ export async function runGeminiTask(opts: {
   cwd: string;
   args: string[];
   timeoutMs: number;
+  owner?: 'run' | 'flow';
   signal?: AbortSignal;
   spawnFn?: (cmd: string, args: string[], o: SpawnOptions) => ChildProcess;
   command?: string;
@@ -133,7 +134,7 @@ export async function runGeminiTask(opts: {
     cwd: opts.cwd,
     windowsHide: true,
     stdio: 'pipe',
-    env: { ...process.env, CLAUDE_ALARM_AGY_RUN: '1' },
+    env: { ...process.env, CLAUDE_ALARM_AGY_RUN: opts.owner === 'flow' ? 'flow' : '1' },
   });
   void killTree.track?.(child)?.catch(() => {});
 

@@ -70,6 +70,12 @@ test('a new task starts a writable thread that asks before leaving the sandbox, 
   assert.equal(r.codex.userAgent, 'codex_cli_rs/0.160.0');
 });
 
+test('a caller can give a new thread its own source', async () => {
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  await run(d, { threadSource: 'claude-alarm-flow' });
+  assert.equal(d.calls('thread/start')[0].params.threadSource, 'claude-alarm-flow');
+});
+
 test('an output schema is passed to the turn and the final answer is parsed', async () => {
   const schema = { type: 'object', properties: { status: { type: 'string' } } };
   const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', '{"status":"DONE"}'));

@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { findAgy } from '../agy/command.js';
 import { agyRunArgs, runGeminiTask } from '../agy/run.js';
+import { FLOW_THREAD_SOURCE } from '../codex/mapping.js';
 import { RpcClient } from '../codex/rpc.js';
 import { runCodexTask, TurnStartUnconfirmed } from '../codex/run.js';
 import { closeWithinLimit } from '../codex/shutdown.js';
@@ -319,6 +320,7 @@ async function runCodexAgent(req: AgentRequest, d: Resolved): Promise<AgentResul
       brief: req.brief,
       cwd: req.cwd,
       threadId: resumeId(req),
+      threadSource: FLOW_THREAD_SOURCE,
       model: req.model,
       effort: req.effort,
       outputSchema: req.outputSchema,
@@ -376,6 +378,7 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
       brief: req.brief,
       cwd: req.cwd,
       args,
+      owner: 'flow',
       timeoutMs: req.timeoutMs,
       signal: req.signal,
       progress: req.onProgress,
