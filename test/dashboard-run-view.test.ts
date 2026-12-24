@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { FlowRun } from '../src/flow/types.js';
+import type { FlowRun, TaskState } from '../src/flow/types.js';
 import { session } from './helpers/dashboard.js';
 import { callOf, openRoutines, sddRun, talkingRun } from './helpers/routines.js';
+// @ts-expect-error plain browser module without types
+import { refreshTimes } from '../src/dashboard/js/dom.js';
 // @ts-expect-error plain browser module without types
 import { markCut } from '../src/dashboard/js/run-view.js';
 
@@ -109,14 +111,72 @@ test('the tasks are a table that is brought up to date in its place', async () =
   assert.equal(table()[1].at(-1), 'tag wait');
   same(entries(page)[0], request);
 
+  const failedCheck = { ok: false, code: 2, tail: '', timedOut: false };
   run.definition.nodes.find(({ id }) => id === 'implement')!.implement = { mode: 'loop', loop: { goal: { text: 'x' } } };
   run.steps.implement.loop = { roleIndex: 0, budget: 5, remaining: [], rounds: [
-    { no: 1, commit: '0123456789ab', check: { ok: false, code: 2, tail: '', timedOut: false }, judge: { achieved: false, remaining: ['a', '<b>'] }, outcome: 'not_yet' },
-    { no: 2 },
+    { no: 1, commit: '0123456789ab', check: failedCheck, judge: { achieved: false, remaining: ['a', '<b>'] }, outcome: 'not_yet' }, { no: 2 },
   ] };
   await page.push(later(run));
   const rounds = [...page.document.querySelectorAll('#runEntries .tasks tbody tr')].map((row: any) => [...row.cells].map((cell: any) => cell.textContent));
-  assert.deepEqual(rounds, [['1', 'Codex', '01234567', 'failed (code 2)', 'not yet', 'a<b>'], ['2', 'Codex', '–', '–', '–', '']]);
+  assert.deepEqual(rounds, [['1', '–', '01234567', 'failed (code 2)', 'not yet', 'a<b>'], ['2', '–', '–', '–', '–', '']]);
+});
+
+test('tasks that run at the same time tell their tier and why one has stopped', async () => {
+  const run = sddRun({ status: 'running', current: 'implement' });
+  run.artifacts[0].tasks!.push({ id: 'T3', title: 'Task T3', body: '', done: '' });
+  run.definition.nodes.find(({ id }) => id === 'implement')!.implement = { mode: 'parallel' };
+  const task = (status: TaskState['status'], pause?: TaskState['pause']): TaskState => ({ status, failures: 0, conflictRounds: 0, keptBranches: [], ...(pause && { pause }) });
+  Object.assign(run.steps.implement, {
+    status: 'running', startedAt: run.updatedAt + 1, taskTiers: { T1: { tier: '상', by: 'rule' } },
+    tasks: { T1: task('awaiting', { kind: 'merge_conflict', files: [], visit: 4 }), T2: task('failed'), T3: task('running') },
+  });
+  const page = await openRun(run);
+  const table = [...page.document.querySelectorAll('#runEntries .tasks tr')].map((row: any) => [...row.cells].map(clean).concat(row.querySelector('.tag')?.className ?? ''));
+  assert.deepEqual(table, [
+    ['Task', 'Tier', 'By', 'Status', 'Calls', ''],
+    ['T1', 'Task T1', '상', '–', 'Merge conflict', '–', 'tag wait'],
+    ['T2', 'Task T2', '–', '–', 'Failed', '–', 'tag fail'],
+    ['T3', 'Task T3', '–', '–', 'Running', '–', 'tag run'],
+  ]);
+});
+
+test('a round names the model that ran it', async () => {
+  const run = sddRun({ status: 'running', current: 'implement' });
+  const node = run.definition.nodes.find(({ id }) => id === 'implement')!;
+  Object.assign(node, { roles: [{ ai: 'claude', model: 'haiku' }, { ai: 'claude', model: 'sonnet' }], implement: { mode: 'loop', loop: { goal: { text: 'x' } } } });
+  const start = run.updatedAt + 100;
+  const call = (id: string, round: number, model: string, over: object = {}) => callOf(id, { role: 'implement', round, model, effort: undefined, startedAt: start + round, ...over });
+  Object.assign(run.steps.implement, {
+    status: 'running', startedAt: start,
+    attempts: [
+      call('kept', 1, 'fable', { startedAt: start - 2, checkpoint: { commits: ['c1'], artifactIds: [] } }),
+      call('older', 2, 'fable', { startedAt: start - 1 }),
+      call('picked', 3, 'opus', { roleIndex: 0 }),
+      call('next', 4, 'sonnet', { termination: 'running', outcome: undefined }), call('judge', 4, 'opus', { role: 'judge' }),
+    ],
+    loop: { roleIndex: 1, budget: 5, remaining: [], rounds: [{ no: 1, roleIndex: 0, commit: 'c1' }, { no: 2, roleIndex: 1 }, { no: 3, roleIndex: 0 }, { no: 4 }, { no: 5 }] },
+  });
+  const page = await openRun(run);
+  const names = [...page.document.querySelectorAll('#runEntries .tasks tbody tr')].map((row: any) => row.cells[1].textContent);
+  assert.deepEqual(names, ['Fable', 'Sonnet', 'Opus', 'Sonnet', '–']);
+});
+
+test('every line shows the clock, and the first one of an earlier day its date', async (tc) => {
+  tc.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 24, 15, 0).getTime() });
+  const at = (day: number, hour: number) => new Date(2026, 11, day, hour, 5).getTime();
+  const run = talkingRun('x', { createdAt: at(22, 13) });
+  run.chat = [at(22, 14), at(23, 9), at(23, 10), at(24, 8)].map((time) => ({ nodeId: 'chat', role: 'user' as const, text: 'y', at: time, attemptId: '' }));
+  const page = await openRun(run);
+  const times = () => entries(page).map((entry) => [...entry.querySelectorAll('time span')].map((el) => el.textContent).filter(Boolean).join(' '));
+  assert.deepEqual(times(), ['12/22 13:05', '14:05', '12/23 09:05', '10:05', '08:05']);
+  assert.match(page.text('#runSub'), /started 12\/22 13:05$/);
+  tc.mock.timers.setTime(at(25, 0));
+  refreshTimes(page.document, Date.now());
+  assert.equal(times().at(-1), '12/24 08:05', 'today has become an earlier day');
+
+  tc.mock.timers.setTime(at(22, 15));
+  await page.push(later(run));
+  assert.match(page.text('#runSub'), /started 13:05$/);
 });
 
 test('markup in a request, an answer and a finding is text', async () => {

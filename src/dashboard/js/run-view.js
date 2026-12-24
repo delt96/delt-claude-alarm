@@ -2,7 +2,7 @@ import { initScroller, notePlace, offerBottom, readingHtml, settleMessagesScroll
 import { $, keyed, setText } from './dom.js';
 import { artifactName, isOpenAttempt, nodeOf, planTasksOf, rolesOfNode, roleText, stepLabel } from './flow-model.js';
 import { actionName, implementText, pauseName, taskRows } from './flow-text.js';
-import { messageTime } from './format.js';
+import { dateText, formatClock, isSameDay, messageTime } from './format.js';
 import { t } from './i18n.js';
 import { refresh, register } from './render.js';
 import { requestText, wordsOf } from './request.js';
@@ -19,9 +19,11 @@ const WORKING = ['running', 'reviewing', 'merge_wait'];
 
 const dotted = (parts) => parts.filter(Boolean).join(' · ');
 const modelsText = (roles) => [...new Set(roles.map(roleText))].join(', ');
-const entryHtml = (at, body) => `<div class="ent"><time class="num" data-at="${esc(at)}"></time>${body}</div>`;
-const logHtml = (at, subject, parts, below = '') =>
-  `<div class="ent log"><time class="num" data-at="${esc(at)}"></time><div class="log-line"><b>${esc(subject)}</b> ${dotted(parts)}${below}</div></div>`;
+const timeHtml = ({ at, opensDay }) =>
+  `<time class="num" title="${esc(messageTime(at, at).title)}">${opensDay ? `<span data-day="${esc(at)}"></span> ` : ''}<span>${esc(formatClock(at))}</span></time>`;
+const entryHtml = (entry, body) => `<div class="ent">${timeHtml(entry)}${body}</div>`;
+const logHtml = (entry, subject, parts, below = '') =>
+  `<div class="ent log">${timeHtml(entry)}<div class="log-line"><b>${esc(subject)}</b> ${dotted(parts)}${below}</div></div>`;
 const mineHtml = (body) => `<span class="sr">${esc(t('chat.you'))}</span><div class="me">${body}</div>`;
 const clipped = (body) => `<div class="clip">${body}</div>`;
 const openHtml = (what) => `<button class="txt" type="button" ${what}>${esc(t('talk.open'))}</button>`;
@@ -45,8 +47,8 @@ function outcomeHtml({ kind, version, review, tasks }) {
 }
 
 function stepHtml(run, entry) {
-  const { at, nodeId, artifactId, roles, confirmed, review, back } = entry;
-  return logHtml(at, stepLabel(run, nodeId), [
+  const { nodeId, artifactId, roles, confirmed, review, back } = entry;
+  return logHtml(entry, stepLabel(run, nodeId), [
     outcomeHtml(entry),
     review?.findings > 0 && esc(t('talk.findings', { n: review.findings })),
     back && esc(t('talk.back', { step: stepLabel(run, back) })),
@@ -67,7 +69,7 @@ function didText(run, { action, reworkTo, detail, counts }) {
 function personHtml(run, entry) {
   // Any other action carries the findings here, which are in the document of the review.
   const said = entry.action === 'reject' && entry.comment ? `<p class="said">${esc(entry.comment)}</p>` : '';
-  return logHtml(entry.at, subjectOf(run, entry), [esc(didText(run, entry))], said);
+  return logHtml(entry, subjectOf(run, entry), [esc(didText(run, entry))], said);
 }
 
 function ruledText({ decision, counts, failed, opinion }) {
@@ -79,31 +81,33 @@ function ruledText({ decision, counts, failed, opinion }) {
 
 function conductorHtml(run, entry) {
   const why = entry.reason && `<details><summary class="txt">${esc(t('talk.why'))}</summary><p>${esc(entry.reason)}</p></details>`;
-  return logHtml(entry.at, subjectOf(run, entry), [esc(ruledText(entry)), why]);
+  return logHtml(entry, subjectOf(run, entry), [esc(ruledText(entry)), why]);
 }
 
 function autoHtml(run, entry) {
   const told = entry.action === 'skip' && entry.detail ? toneHtml('note', entry.detail) : esc(actionName(entry.action));
-  return logHtml(entry.at, subjectOf(run, entry), [told]);
+  return logHtml(entry, subjectOf(run, entry), [told]);
 }
 
-function swapHtml(run, { at, nodeId, from, to }) {
-  return logHtml(at, stepLabel(run, nodeId), [toneHtml('note', t('talk.fellBack', { from: modelsText(from), to: roleText(to) }))]);
+function swapHtml(run, entry) {
+  const { nodeId, from, to } = entry;
+  return logHtml(entry, stepLabel(run, nodeId), [toneHtml('note', t('talk.fellBack', { from: modelsText(from), to: roleText(to) }))]);
 }
 
-function requestHtml(run, { at, text }) {
-  return entryHtml(at, mineHtml(`<div class="clip lines">${esc(text)}</div><button class="txt" type="button" data-request>${esc(t('talk.readAll'))}</button>`));
+function requestHtml(run, entry) {
+  return entryHtml(entry, mineHtml(`<div class="clip lines">${esc(entry.text)}</div><button class="txt" type="button" data-request>${esc(t('talk.readAll'))}</button>`));
 }
 
-function answerHtml(run, { at, nodeId, role, text, live }) {
+function answerHtml(run, entry) {
+  const { at, nodeId, role, text, live } = entry;
   const said = readingHtml(text);
-  return entryHtml(at, `<div>${whoHtml(stepLabel(run, nodeId), role ? roleText(role) : '', openHtml(`data-answer="${esc(at)}"`))}${live ? said : clipped(said)}</div>`);
+  return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), role ? roleText(role) : '', openHtml(`data-answer="${esc(at)}"`))}${live ? said : clipped(said)}</div>`);
 }
 
-function reportHtml(run, { at, artifactId }, doc) {
+function reportHtml(run, entry, doc) {
   const said = doc?.text !== undefined ? clipped(readingHtml(doc.text))
     : `<p class="muted">${esc(doc?.error ? t('reader.failed', { reason: wordsOf(doc.error) }) : t('reader.loading'))}</p>`;
-  return entryHtml(at, `<div>${whoHtml(t('talk.report'), '', openHtml(`data-doc="${esc(artifactId)}"`))}${said}</div>`);
+  return entryHtml(entry, `<div>${whoHtml(t('talk.report'), '', openHtml(`data-doc="${esc(entry.artifactId)}"`))}${said}</div>`);
 }
 
 async function readReport(key, runId, artifactId) {
@@ -132,9 +136,17 @@ function checkText({ ok, code, timedOut }) {
   return ok ? t('table.checkOk') : t('table.checkFailed', { code });
 }
 
+// roleIndex comes only once the call has completed, and does not tell of a model that a person picked.
+// The commit finds the call of a round that was kept when the step started again.
+function callOfRound(step, { no, commit }) {
+  return step.attempts.findLast((a) => a.ai && a.role === 'implement' && a.round === no
+    && (a.startedAt >= step.startedAt || (commit !== undefined && a.checkpoint.commits.includes(commit))));
+}
+
 function roundsOf(node, step) {
-  return step.loop.rounds.map(({ no, roleIndex = 0, commit, check, judge, outcome }) => {
-    const role = rolesOfNode(node)[roleIndex];
+  return step.loop.rounds.map((round) => {
+    const { no, roleIndex, commit, check, judge, outcome } = round;
+    const role = callOfRound(step, round) ?? rolesOfNode(node)[roleIndex];
     return {
       no, who: role ? roleText(role) : '', commit: commit?.slice(0, COMMIT_SHOWN) ?? '', check: check ? checkText(check) : '',
       verdict: outcome ? t(outcome === 'achieved' ? 'table.achieved' : 'table.notYet') : '', left: judge?.remaining ?? [],
@@ -176,15 +188,16 @@ function roundsTable(rounds) {
   return `<table class="tasks"><thead><tr>${head}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
 }
 
-function tasksHtml(run, { at, nodeId }, { rows, rounds }) {
+function tasksHtml(run, entry, { rows, rounds }) {
+  const { nodeId } = entry;
   const how = implementText(nodeOf(run.definition, nodeId));
   const count = rows && t('run.tasks', { done: rows.filter(({ fill }) => fill === 'done').length, total: rows.length });
   const table = rows ? tasksTable(rows) : rounds.length ? roundsTable(rounds) : '';
-  return entryHtml(at, `<div>${whoHtml(stepLabel(run, nodeId), dotted([how, count]))}${table}</div>`);
+  return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), dotted([how, count]))}${table}</div>`);
 }
 
 const LINES = {
-  request: requestHtml, me: (run, { at, text }) => entryHtml(at, mineHtml(esc(text))), answer: answerHtml, report: reportHtml,
+  request: requestHtml, me: (run, entry) => entryHtml(entry, mineHtml(esc(entry.text))), answer: answerHtml, report: reportHtml,
   step: stepHtml, person: personHtml, conductor: conductorHtml, auto: autoHtml, swap: swapHtml, tasks: tasksHtml,
 };
 // What a line shows that is not in its entry.
@@ -211,7 +224,8 @@ function keepLinesOf(id) {
 }
 
 function itemsOf({ run, error, reading }) {
-  const items = run ? timeline(run).map((entry) => [entry.key, () => lineHtml(run, entry)]) : [];
+  const entries = run ? timeline(run).map((entry, no, all) => ({ ...entry, opensDay: no === 0 || !isSameDay(all[no - 1].at, entry.at) })) : [];
+  const items = entries.map((entry) => [entry.key, () => lineHtml(run, entry)]);
   if (reading && !run) items.push(['reading', () => `<p class="muted">${esc(t('talk.reading'))}</p>`]);
   if (error) {
     items.push(['failed', () => `<div class="talk-failed" role="alert"><p>${esc(t('talk.failed', { reason: wordsOf(error) }))}</p><button class="btn" type="button" data-again>${esc(t('talk.again'))}</button></div>`]);
@@ -229,7 +243,7 @@ export function markCut(root) {
 function drawHead(card) {
   setText($('#runTitle'), card?.title ?? '');
   $('#runTitle').title = card?.title ?? '';
-  const time = card && messageTime(card.createdAt, Date.now()).text;
+  const time = card && [dateText(card.createdAt, Date.now()), formatClock(card.createdAt)].filter(Boolean).join(' ');
   setText($('#runSub'), card ? dotted([routineName(card), card.repoId, t('talk.startedAt', { time })]) : '');
   keyed($('#runStrip'), card ? [card.path] : [], { key: () => 'strip', html: stripHtml });
 }

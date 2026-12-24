@@ -38,8 +38,8 @@ export function notePlace(stream) {
   if (stream.clientHeight) state.scrollPinned = below(stream) < FOLLOW_PX;
 }
 
-// One place is kept for all conversations, of sessions and of runs, so after a switch the old position means nothing: scrollToEnd leads to
-// the end from anywhere. Both it and scrollPinned wait while the conversation is hidden.
+// One place is kept for all conversations, of sessions and of runs, so after a switch the old position means nothing:
+// scrollToEnd leads to the end from anywhere. Both it and scrollPinned wait while the conversation is hidden.
 export function settleMessagesScroll(stream) {
   if (!stream.clientHeight) return;
   if (state.scrollToEnd || state.scrollPinned) {

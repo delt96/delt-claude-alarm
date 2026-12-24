@@ -1,4 +1,4 @@
-import { agoText, messageTime, waitingText } from './format.js';
+import { agoText, dateText, messageTime, waitingText } from './format.js';
 
 export function $(selector) {
   return document.querySelector(selector);
@@ -14,7 +14,7 @@ const made = new WeakMap();  // child -> { key, markup } it was made from
 // One child per key. A child is replaced only when its markup differs from last time and it is not busy, and only
 // children that changed their place are moved: moving a node takes away its focus and breaks off text input. A busy child
 // stays where it is and the others are moved around it.
-// The markup holds no relative time, which would make it differ every time: it carries data-ago, data-wait or data-at instead.
+// The markup holds no relative time, which would make it differ every time: it carries data-ago, data-wait, data-at or data-day instead.
 export function keyed(container, items, { key, html, busy }) {
   const old = new Map();
   for (const child of [...container.children]) {
@@ -65,6 +65,7 @@ export function refreshTimes(root, now) {
     const since = stamp(el.dataset.wait);
     setText(el, Number.isNaN(since) ? '' : waitingText(since, now));
   }
+  for (const el of marked(root, '[data-day]')) setText(el, dateText(stamp(el.dataset.day), now));
   for (const el of marked(root, '[data-at]')) {
     const { text, title } = messageTime(stamp(el.dataset.at), now);
     setText(el, text);

@@ -40,9 +40,18 @@ export function waitingText(since, now) {
   return t('time.waiting', { time: formatDuration(Math.max(0, now - since)) });
 }
 
+export function isSameDay(a, b) {
+  return new Date(a).toDateString() === new Date(b).toDateString();
+}
+
+// '' for today
+export function dateText(at, now) {
+  if (typeof at !== 'number' || !Number.isFinite(at) || isSameDay(at, now)) return '';
+  const d = new Date(at);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
 export function messageTime(at, now) {
   if (typeof at !== 'number' || !Number.isFinite(at)) return { text: '', title: '' };
-  const d = new Date(at);
-  const today = d.toDateString() === new Date(now).toDateString();
-  return { text: today ? formatClock(at) : `${d.getMonth() + 1}/${d.getDate()}`, title: d.toLocaleString(locale()) };
+  return { text: dateText(at, now) || formatClock(at), title: new Date(at).toLocaleString(locale()) };
 }
