@@ -8,10 +8,10 @@ import path from 'node:path';
 import type { AgentResult } from '../src/flow/agents.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
 import { RunStore } from '../src/flow/run-store.js';
-import { BRIEF_HEAD, REVIEW_DIFF_LIMIT, workBefore } from '../src/flow/steps.js';
+import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import type { FlowRun } from '../src/flow/types.js';
-import { FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup } from './helpers/flow-engine-fixture.js';
+import { COMBOS, FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup } from './helpers/flow-engine-fixture.js';
 
 const FAIL = (error: string): Partial<AgentResult> => ({ status: 'failed', text: null, error });
 const finding = (title: string, detail: string) => ({ severity: 'important', title, detail, file: null });
@@ -1952,4 +1952,70 @@ test('an approval tells only of the reviews skipped after the work it shows', as
   assert.deepEqual(await skippedAt({ startKind: 'implement', priorArtifact: '세션에서 끝낸 설계' }, ['review', 'implement']), {
     shown: 'prior-v1', skipped: ['second', 'third'], passed: 'skipped',
   });
+});
+
+test('what the worker reports reaches the review of the task and the result document', async (t) => {
+  const fx = setup(t);
+  const said = '통과 12, 실패 0\nDB 테스트는 계정이 없어 돌리지 못함';
+  fx.agent.script = (_req, role) => (role === 'implement' ? { text: said } : undefined);
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const review = fx.agent.calls.find((req) => roleOf(req) === 'review')!;
+  assert.match(review.brief, /# 작업자 보고\n.*\n\n## 구현 \(codex-m high\)\n통과 12, 실패 0/);
+  const doc = fx.readDoc(run.artifacts.find((a) => a.nodeId === 'implement')!.file);
+  assert.match(doc, /## 작업자 보고\n\n### T1 첫 작업 · 구현 \(codex-m high\)\n\n통과 12/);
+});
+
+test('a long report is cut and does not swallow what follows', () => {
+  const text = clipReport('```\n' + 'x'.repeat(7_000));
+  assert.ok(text.length < REPORT_MAX + 40);
+  assert.equal((text.match(/^```/gm) ?? []).length % 2, 0);
+  assert.match(text, /뒤 생략/);
+  assert.equal(clipReport('짧은 글'), '짧은 글');
+});
+
+test('a fix adds its own report, and the implementation keeps its one', async (t) => {
+  const def = linearDef('reported', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'implement', kind: 'implement', ai: 'codex', implement: { mode: 'sequential', taskReview: { reviewers: [[COMBOS[1]]], recheck: [COMBOS[1]] } } },
+    { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'implement' } },
+    { id: 'report', kind: 'report' },
+  ], [['review', 'implement']]);
+  const fx = setup(t, { defs: [def] });
+  let reviews = 0;
+  let finals = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') return { text: '처음 만든 것' };
+    if (role === 'fix') return { text: req.brief.includes('# 작업 T1:') ? '지적을 고친 것' : '전체를 고친 것' };
+    if (role !== 'review') return undefined;
+    if (isFinal(req.brief)) return ++finals === 1 ? REJECT() : undefined;
+    return ++reviews === 1 ? REJECT() : undefined;
+  };
+  const { id } = await fx.start({ defId: 'reported' });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const recheck = fx.agent.calls.find((req) => req.brief.includes('# 재검토'))!;
+  assert.match(recheck.brief, /# 작업 T1: [\s\S]*## 구현 \(codex-m high\)\n처음 만든 것\n\n## 수정 \(codex-m high\)\n지적을 고친 것\n\n# 수정 변경/);
+  const docs = run.artifacts.filter((a) => a.nodeId === 'implement').map((a) => fx.readDoc(a.file));
+  assert.match(docs[0], /### T1 첫 작업 · 구현 \(codex-m high\)\n\n처음 만든 것\n\n### T1 첫 작업 · 수정 \(codex-m high\)\n\n지적을 고친 것\n\n### T2 /);
+  assert.match(docs[1], /## 작업자 보고\n\n### 전체 수정 \(codex-m high\)\n\n전체를 고친 것$/);
+});
+
+test('a run saved without reports is summed up as before', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (req, role) => (role === 'review' && req.brief.includes('# 작업 T2:') ? FAIL('리뷰 실패') : undefined);
+  const { id } = await fx.start({ defId: 'sdd', startKind: 'write' });
+  await fx.approve(id);
+  await fx.pauseOf(id, 'failure');
+  await fx.engine.stop();
+  assert.ok(fx.get(id).steps.implement.attempts.some((a) => a.report !== undefined));
+  fx.store.update(id, (r) => { for (const a of r.steps.implement.attempts) delete a.report; });
+  const resumed = fx.restart();
+  resumed.wt.head = fx.wt.head;
+  await resumed.engine.recover();
+  await resumed.engine.resolve(id, 'implement', 'retry');
+  const run = await resumed.until(id, (r) => r.status === 'done');
+  const doc = resumed.readDoc(run.artifacts.find((a) => a.nodeId === 'implement')!.file);
+  assert.match(doc, /^# 구현 결과: .*\n\n- T1 첫 작업: 완료, 커밋 c1\n- T2 둘째 작업: 완료, 커밋 c2$/);
 });

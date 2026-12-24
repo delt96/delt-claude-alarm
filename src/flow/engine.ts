@@ -23,7 +23,7 @@ import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, skippedReview, unendedFailure, waitOrFailure,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, skippedReview, unendedFailure, waitOrFailure,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
@@ -2317,6 +2317,7 @@ export class FlowEngine extends EventEmitter {
         a.outcome = 'stale';
         return;
       }
+      if (call.writes && result.status === 'completed' && result.text && !isBlank(result.text)) a.report = clipReport(result.text.trim());
       if (call.commitMessage && result.status === 'completed' && !call.side) a.pendingCommit = call.commitMessage;
       else {
         a.outcome = result.status;

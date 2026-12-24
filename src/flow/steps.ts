@@ -313,6 +313,22 @@ export const taskThreads = (step: StepState, taskId: string, lane?: string): Thr
 };
 export const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\n');
 
+export const REPORT_MAX = 6_000;
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+export function clipReport(text: string): string {
+  const cut = text.length > REPORT_MAX;
+  const body = cut ? text.slice(0, REPORT_MAX - 20) : text;
+  let open: string | undefined;
+  for (const line of body.split('\n')) {
+    const fence = FENCE.exec(line);
+    if (!fence) continue;
+    if (open === undefined) open = fence[1];
+    else if (fence[1][0] === open[0] && fence[1].length >= open.length && fence[2].trim() === '') open = undefined;
+  }
+  return [body, ...(open === undefined ? [] : [open]), ...(cut ? ['… (뒤 생략)'] : [])].join('\n');
+}
+
 export function folderSection(task: PlanTask): string {
   const files = task.files === undefined ? '정해지지 않음' : task.files.length === 0 ? '없음' : task.files.join(', ');
   return [
@@ -521,6 +537,21 @@ export function implementationAttempts(step: StepState, taskId: string): Attempt
     && a.startedAt >= (step.startedAt ?? 0));
 }
 
+// Without a task id: the calls made for no task, a fix of the whole work or a round of a loop, of which only the last one counts.
+export function workerReports(step: StepState, taskId?: string): Array<{ role: 'implement' | 'fix'; by: string; text: string }> {
+  const done = step.attempts.filter((a) => a.taskId === taskId && a.outcome === 'completed' && (a.role === 'implement' || a.role === 'fix')
+    && a.startedAt >= (step.startedAt ?? 0));
+  let picked = done.slice(-1);
+  if (taskId !== undefined) {
+    const built = done.filter((a) => a.role === 'implement').at(-1);
+    const fix = done.slice(built ? done.indexOf(built) + 1 : 0).filter((a) => a.role === 'fix').at(-1);
+    picked = [built, fix].filter((a) => a !== undefined);
+  }
+  return picked.flatMap((a) => (a.report === undefined ? [] : [{
+    role: a.role as 'implement' | 'fix', by: roleLabel({ ai: a.ai!, model: a.model, effort: a.effort }), text: a.report,
+  }]));
+}
+
 // Sequential runs keep the last checkpoint as the base so a retry also records commits a failed attempt's AI made itself.
 // A parallel run cannot: its last checkpoint may sit on another task's branch, so each attempt commits from the HEAD it started at.
 export function commitBase(run: FlowRun, attempt: Attempt | undefined): string | undefined {
@@ -593,6 +624,17 @@ function taskFixAssignee(ctx: StepContext, review: TaskReview, task: PlanTask, r
   return { roles: by, keepThread: false, round };
 }
 
+const REPORT_NAME = { implement: '구현', fix: '수정' };
+
+function reportSection(step: StepState, taskId: string): string {
+  const reports = workerReports(step, taskId);
+  if (reports.length === 0) return '';
+  return join([
+    '# 작업자 보고\n작업자가 쓴 글이다. 그대로 믿지 말고 변경과 맞는지 확인한다.',
+    ...reports.map((r) => `## ${REPORT_NAME[r.role]} (${r.by})\n${r.text}`),
+  ]);
+}
+
 const RECHECK_HEAD = '# 재검토\n아래 직전 지적이 고쳐졌는지만 본다. 고쳐지지 않은 지적만 findings에 다시 적는다.';
 
 async function taskReviewBrief(ctx: StepContext, task: PlanTask, headBefore: string, head: string, place: Place): Promise<string> {
@@ -601,6 +643,7 @@ async function taskReviewBrief(ctx: StepContext, task: PlanTask, headBefore: str
     BRIEF_HEAD.review,
     '# 작업별 리뷰\n이 작업 하나의 변경만 본다.',
     taskSection(task),
+    reportSection(ctx.run().steps[ctx.node.id], task.id),
     `# 변경 (${short(headBefore)}..${short(head)})\n${diff || '(변경 없음)'}`,
     REVIEW_FORMAT,
   ]);
@@ -614,6 +657,7 @@ async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFi
     BRIEF_HEAD.review,
     `${RECHECK_HEAD}\n${findingsText(findings)}`,
     taskSection(task),
+    reportSection(ctx.run().steps[ctx.node.id], task.id),
     `# 수정 변경 (${short(from)}..${short(head)})\n${diff || '(변경 없음)'}`,
     REVIEW_FORMAT,
   ]);
@@ -889,16 +933,27 @@ function taskResultLine(step: StepState, task: PlanTask, parallel: boolean): str
   return `${prefix}${state}${commits.length ? `, 커밋 ${commits.map(short).join(', ')}` : ''}`;
 }
 
+function summaryReports(step: StepState, tasks: PlanTask[], loop: boolean): string {
+  const blocks = [
+    ...tasks.flatMap((task) => workerReports(step, task.id).map((r) => ({ head: `${task.id} ${task.title} · ${REPORT_NAME[r.role]}`, ...r }))),
+    ...workerReports(step).map((r) => ({ head: loop ? '마지막 바퀴' : '전체 수정', ...r })),
+  ];
+  return blocks.length === 0 ? '' : join(['## 작업자 보고', ...blocks.map((b) => `### ${b.head} (${b.by})\n\n${b.text}`)]);
+}
+
 function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]): string {
   const step = run.steps[node.id];
-  if (node.implement?.mode === 'loop') return [`# 구현 결과: ${node.label}`, '', ...(step.loop?.rounds ?? []).map(roundSummaryLine)].join('\n');
+  if (node.implement?.mode === 'loop') {
+    const rounds = [`# 구현 결과: ${node.label}`, '', ...(step.loop?.rounds ?? []).map(roundSummaryLine)].join('\n');
+    return join([rounds, summaryReports(step, [], true)]);
+  }
   const parallel = node.implement?.mode === 'parallel';
   const lines = [`# 구현 결과: ${node.label}`, '', ...tasks.map((task) => taskResultLine(step, task, parallel))];
   const fixes = step.attempts.filter((a) => a.taskId === undefined).flatMap((a) => a.checkpoint.commits);
   if (fixes.length) lines.push(`- 수정 커밋: ${fixes.map(short).join(', ')}`);
   const kept = parallel ? Object.values(step.tasks ?? {}).flatMap((t) => t.keptBranches) : [];
   if (kept.length) lines.push(`- 합치지 않고 남긴 커밋: ${kept.join(', ')}`);
-  return lines.join('\n');
+  return join([lines.join('\n'), summaryReports(step, tasks, false)]);
 }
 
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {

@@ -152,6 +152,21 @@ test('a loop runs rounds until the command and the judge both pass', async (t) =
   assert.match(text, /^- 바퀴 2: c2 · 확인 통과 · 판정 달성$/m);
 });
 
+test('the result of a loop has the report of the last round', async (t) => {
+  const def = textLoopDef('loop-report', { command: undefined });
+  const fx = setup(t, { defs: [def] });
+  let rounds = 0;
+  let judges = 0;
+  fx.agent.script = (_req, role) => {
+    if (role === 'loop') return { text: `${++rounds}번째 보고` };
+    if (role === 'judge') return ++judges === 1 ? judged(false, ['b']) : judged(true);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const doc = fx.readDoc(run.artifacts.find((a) => a.nodeId === 'loop')!.file);
+  assert.match(doc, /- 바퀴 2: .*\n\n## 작업자 보고\n\n### 마지막 바퀴 \(claude-m low\)\n\n2번째 보고$/);
+});
+
 test('a direct-text loop runs without a plan', async (t) => {
   const def = textLoopDef('loop-text', { command: undefined });
   const fx = setup(t, { defs: [def] });

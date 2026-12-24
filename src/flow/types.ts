@@ -107,6 +107,8 @@ export type Attempt = {
   endedAt?: number;
   outcome?: 'completed' | 'failed' | 'interrupted' | 'timedOut' | 'stale';
   error?: string;
+  // What a writing call answered at its end, cut to REPORT_MAX.
+  report?: string;
   denied?: Array<{ tool: string | null; detail: string }>;
   handles: AgentHandle[];
   // task id of a parallel implementation; absent elsewhere

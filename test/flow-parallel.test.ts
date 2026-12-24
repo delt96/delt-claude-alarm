@@ -485,6 +485,23 @@ test('rework_task keeps the old branch and redoes the task on a new thread with 
   assert.ok(report.includes('| T2 | 합침 | m1 | - |'));
 });
 
+test('a task done again after a conflict shows the report of the new work', async (t) => {
+  let built = 0;
+  const { fx, id } = await startParallel(t, [{ id: 'T1', deps: '없음', files: 'a.txt' }], {
+    implement: { reviewEach: { ai: 'codex' } },
+    script: (_req, role) => (role === 'implement' ? { text: ++built === 1 ? '처음 보고' : '다시 한 보고' } : undefined),
+    before: conflictOnT1,
+  });
+  const waiting = await fx.until(id, (r) => r.steps.implement.status === 'awaiting');
+  await fx.engine.decide(id, { nodeId: 'implement', visit: taskPause(waiting, 'T1').visit, action: 'rework_task', taskId: 'T1' });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  const review = fx.agent.calls.filter((c) => roleOf(c) === 'review' && !isFinal(c)).at(-1)!;
+  for (const text of [review.brief, fx.readDoc(done.artifacts.find((a) => a.nodeId === 'implement')!.file)]) {
+    assert.match(text, /다시 한 보고/);
+    assert.doesNotMatch(text, /처음 보고/);
+  }
+});
+
 test('a task whose context dies right after its old branch is kept still starts again', async (t) => {
   const gates = { T2: deferred(), keep: deferred() };
   let t2Calls = 0;
