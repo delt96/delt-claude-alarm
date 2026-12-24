@@ -134,6 +134,7 @@ type LiveContext = StepContext & CallRegistry & {
 const STOP_WAIT_MS = 8_000;
 // A timer set for longer would wake late by however long the PC slept meanwhile.
 const TIMER_MAX_MS = 60_000;
+const MAX_CONDUCTOR_EXTRA = 1;
 const DUE_RETRY_MS = 5_000;
 const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
@@ -1652,7 +1653,11 @@ export class FlowEngine extends EventEmitter {
   private nextChoices(run: FlowRun, nodeId: string, pause: NextPause, taskId: string | undefined, lane?: string): NextChoice[] {
     switch (pause.kind) {
       case 'failure': return ['retry', ...this.higherTierChoices(run, nodeId, taskId, lane), 'ask'];
-      case 'review_exhausted': return ['proceed', 'extra_rework', 'ask'];
+      case 'review_exhausted': {
+        const extra = (run.conductor?.log ?? []).filter((e) => e.nodeId === nodeId && e.taskId === taskId
+          && e.kind === 'review_exhausted' && e.decision === 'extra_rework' && e.applied === 'auto').length;
+        return ['proceed', ...(extra < MAX_CONDUCTOR_EXTRA ? ['extra_rework' as const] : []), 'ask'];
+      }
       case 'merge_conflict': return ['rework_task', 'ask'];
       case 'loop_max': {
         const node = nodeOf(run.definition, nodeId);

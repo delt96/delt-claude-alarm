@@ -2549,6 +2549,10 @@ test('three decisions at the same spot hand the fourth to the person', async (t)
   assert.deepEqual(nextLog(done).map((e) => e.applied), ['auto', 'auto', 'auto', 'person', 'auto']);
 });
 
+const offeredNext = (brief: string) => [...brief.matchAll(/^- (proceed|extra_rework|ask):/gm)].map((m) => m[1]);
+const ALL_NEXT = ['proceed', 'extra_rework', 'ask'];
+const CAPPED_NEXT = ['proceed', 'ask'];
+
 test('a conductor cannot extend a final review forever', async (t) => {
   const def = finalReviewDef('next-review-streak', 0);
   const fx = setup(t, { defs: [def] });
@@ -2559,13 +2563,71 @@ test('a conductor cannot extend a final review forever', async (t) => {
   };
   const { id } = await fx.start({ defId: def.id });
   const waiting = await fx.until(id, (r) => r.steps.review.pause?.opinion?.decision === 'ask');
-  const pause = waiting.steps.review.pause!;
-  assert.equal(pause.kind, 'review_exhausted');
-  assert.equal(pause.opinion?.reason, '같은 자리에서 3번 결정해 사람에게 넘김');
-  assert.equal(fx.agent.calls.filter((req) => isNext(req, roleOf(req))).length, 3);
+  assert.equal(waiting.steps.review.pause?.kind, 'review_exhausted');
+  assert.equal(fx.agent.calls.filter((req) => isNext(req, roleOf(req))).length, 2);
+  assert.equal(callsOfRole(fx, 'review').length, 2);
+  assert.deepEqual(waiting.decisions.map((d) => [d.action, d.by]), [['extra_rework', 'conductor']]);
+});
+
+test('after its one extra rework the conductor may only go on or ask', async (t) => {
+  const def = finalReviewDef('next-review-cap', 0);
+  const fx = setup(t, { defs: [def] });
+  const offered: string[][] = [];
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (isNext(req, role)) {
+      offered.push(offeredNext(req.brief));
+      return nextAnswer(offered.length === 1 ? 'extra_rework' : 'proceed');
+    }
+    if (role === 'review') return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(offered, [ALL_NEXT, CAPPED_NEXT]);
+});
+
+test('a person may allow as many extra reworks as they want', async (t) => {
+  const def = finalReviewDef('next-review-person', 0);
+  const fx = setup(t, { defs: [def] });
+  const offered: string[][] = [];
+  fx.agent.script = (req, role) => {
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (isNext(req, role)) {
+      offered.push(offeredNext(req.brief));
+      return nextAnswer(offered.length === 1 ? 'extra_rework' : 'ask');
+    }
+    if (role === 'review') return REJECT;
+  };
+  const { id } = await fx.start({ defId: def.id });
+  let visit = 0;
+  for (let i = 0; i < 2; i++) {
+    const waiting = await fx.until(id, (r) => r.steps.review.pause?.opinion?.decision === 'ask' && r.steps.review.pause.visit > visit);
+    visit = waiting.steps.review.pause!.visit;
+    await fx.engine.decide(id, { nodeId: 'review', visit, action: 'extra_rework' });
+  }
+  await fx.until(id, (r) => r.steps.review.pause?.opinion?.decision === 'ask' && r.steps.review.pause.visit > visit);
+  assert.deepEqual(offered, [ALL_NEXT, CAPPED_NEXT, CAPPED_NEXT, CAPPED_NEXT]);
   assert.equal(callsOfRole(fx, 'review').length, 4);
-  assert.deepEqual(nextLog(waiting).map((e) => [e.kind, e.decision, e.applied]), Array.from({ length: 3 }, () => ['review_exhausted', 'extra_rework', 'auto']));
-  assert.deepEqual(waiting.decisions.map((d) => [d.action, d.by]), Array.from({ length: 3 }, () => ['extra_rework', 'conductor']));
+});
+
+test('the cap counts each task on its own', async (t) => {
+  const def = nextDef('next-cap-tasks', { taskReview: { reviewers: [[{ ai: 'codex' }]], maxRework: 0 } });
+  const fx = setup(t, { defs: [def] });
+  const offered: [string | undefined, string[]][] = [];
+  fx.agent.script = (req, role) => {
+    if (role === 'plan') return { text: `${ONE_FILE_REPLAN}\n\n### T2: 둘째 작업\n완료 조건: 둘째 작업이 끝남\n파일: b.txt` };
+    if (isJudge(req, role)) return rulingsAnswer(['F1', 'fix']);
+    if (isNext(req, role)) {
+      const taskId = /^작업: (T\d+)$/m.exec(req.brief)?.[1];
+      const first = !offered.some(([id]) => id === taskId);
+      offered.push([taskId, offeredNext(req.brief)]);
+      return nextAnswer(first ? 'extra_rework' : 'proceed');
+    }
+    if (role === 'review') return reviewWith('reject', '첫째');
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(offered, [['T1', ALL_NEXT], ['T1', CAPPED_NEXT], ['T2', ALL_NEXT], ['T2', CAPPED_NEXT]]);
 });
 
 test('final review exhaustion: the conductor proceeds and the log says auto', async (t) => {
