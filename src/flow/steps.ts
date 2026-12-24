@@ -13,7 +13,7 @@ import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
 import type {
   ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, LimitWait, Pause, PlanTask, ReviewFinding,
-  ReviewRound, RoleList, Ruling, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
+  ReviewRound, RoleList, RuledFinding, Ruling, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
 
@@ -231,6 +231,42 @@ async function judgeFindings(ctx: StepContext, findings: ReviewFinding[], where:
   })) return null;
   const fixIds = new Set(rulings.filter((r) => r.action === 'fix').map((r) => r.id));
   return { ask: opinion || failure !== null || count('ask') > 0, rulings, summary, fix: findings.filter((f) => fixIds.has(f.id!)) };
+}
+
+export function ruledBy(
+  findings: ReviewFinding[], rulings: Array<Omit<Ruling, 'reason'> & { reason?: string }>, by: RuledFinding['by'],
+): RuledFinding[] {
+  const byId = new Map(rulings.map((r) => [r.id, r]));
+  return findings.flatMap(({ id, ...finding }): RuledFinding[] => {
+    const ruling = byId.get(id!);
+    if (!ruling || ruling.action === 'ask') return [];
+    const { action, reason, dupOf } = ruling;
+    // Told as kept, a duplicate would keep the reviewer from saying that its representative was not fixed.
+    if (action === 'keep' && dupOf !== undefined && byId.get(dupOf)?.action === 'fix') return [];
+    return [{ finding, action, ...(reason !== undefined && !isBlank(reason) && { reason }), by }];
+  });
+}
+
+export function recordRuled(step: StepState, findings: ReviewFinding[], ruled: RuledFinding[]): void {
+  const textOf = (f: ReviewFinding) => JSON.stringify([f.title, f.detail, f.file ?? null]);
+  // The same finding can be ruled again, also of the same round after a restart; the latest ruling stands.
+  const again = new Set(findings.map(textOf));
+  const kept = (step.ruled ?? []).filter((r) => r.action === 'keep' && !again.has(textOf(r.finding)));
+  step.ruled = [...kept, ...ruled];
+}
+
+function ruledSection(ruled: RuledFinding[]): string {
+  if (ruled.length === 0) return '';
+  const group = (action: RuledFinding['action'], head: string) => {
+    const lines = ruled.filter((r) => r.action === action)
+      .map((r) => `${findingsText([r.finding])}${r.reason !== undefined && action === 'keep' ? ` (이유: ${r.reason})` : ''}`);
+    return lines.length === 0 ? '' : `${head}\n${lines.join('\n')}`;
+  };
+  return join([
+    '# 앞선 검토\n이 문서는 아래 지적을 받고 고친 것이다. 문서 전체를 다시 검토한다.',
+    group('fix', '## 고치기로 한 지적\n고쳐졌는지 먼저 확인한다.'),
+    group('keep', '## 그대로 두기로 한 지적\n새로 확인한 사실이 없으면 다시 적지 않는다.'),
+  ]);
 }
 
 const positionIn = (order: string[], a: ArtifactRecord) => (a.kind === 'prior' ? -1 : order.indexOf(a.nodeId));
@@ -1055,7 +1091,10 @@ function documentInput(ctx: StepContext): ReviewInput | StepOutcome {
   if (!work) return fail('검토할 산출물이 없음');
   return {
     head: `artifact:${work.id}`,
-    brief: join([BRIEF_HEAD.reviewDoc, inputText(ctx, run, false), REVIEW_FORMAT, '다음 단계에 필요한 자료를 찾았으면 detail에 내용과 출처를 적는다.']),
+    brief: join([
+      BRIEF_HEAD.reviewDoc, inputText(ctx, run, false), ruledSection(run.steps[ctx.node.id].ruled ?? []), REVIEW_FORMAT,
+      '다음 단계에 필요한 자료를 찾았으면 detail에 내용과 출처를 적는다.',
+    ]),
     where: `# 단계: ${ctx.node.label}\n검토 대상: ${work.file}`,
   };
 }
@@ -1100,7 +1139,8 @@ function publishReview(ctx: StepContext, text: string, review: ReviewSummary): S
 async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
   const definition = ctx.run().definition;
-  const input = reviewTargetOf(definition, node) === 'artifact' ? documentInput(ctx) : await changesInput(ctx);
+  const ofDocument = reviewTargetOf(definition, node) === 'artifact';
+  const input = ofDocument ? documentInput(ctx) : await changesInput(ctx);
   if ('type' in input) return input;
   const reviewers = reviewersOf(node);
   const round = await reviewRound(ctx, '', reviewers, 'full', input.head, input.brief, { worktree: ctx.worktree });
@@ -1115,12 +1155,16 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   const reworkTo = node.review?.reworkTo;
   if (reworkTo === undefined) return DONE;
   let fix = verdict.verdict === 'pass' ? null : verdict.findings;
+  let ruled = (fix ?? []).map((finding): RuledFinding => ({ finding, action: 'fix', by: '검토자' }));
   if (conducted && verdict.findings.length > 0) {
     const judged = await judgeFindings(ctx, verdict.findings, input.where);
     if (!judged) return STALE;
     if (judged.ask) return { type: 'pause', pause: { kind: 'conductor_ask', findings: verdict.findings, rulings: judged.rulings, summary: judged.summary } };
     fix = judged.fix.length > 0 ? judged.fix : null;
+    ruled = ruledBy(verdict.findings, judged.rulings, '지휘자');
   }
+  if (ofDocument && (verdict.findings.length > 0 || ctx.run().steps[node.id].ruled)
+    && !ctx.progress((s) => recordRuled(s, verdict.findings, ruled))) return STALE;
   if (fix === null) return DONE;
   const step = ctx.run().steps[node.id];
   const max = node.review?.maxRework ?? 2;

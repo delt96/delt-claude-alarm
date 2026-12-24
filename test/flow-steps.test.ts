@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { AgentResult } from '../src/flow/agents.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
 import { RunStore } from '../src/flow/run-store.js';
-import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, workBefore } from '../src/flow/steps.js';
+import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, recordRuled, ruledBy, workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import type { FlowRun } from '../src/flow/types.js';
 import { COMBOS, FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup } from './helpers/flow-engine-fixture.js';
@@ -2004,6 +2004,109 @@ test('a fix adds its own report, and the implementation keeps its one', async (t
   const docs = run.artifacts.filter((a) => a.nodeId === 'implement').map((a) => fx.readDoc(a.file));
   assert.match(docs[0], /### T1 첫 작업 · 구현 \(codex-m high\)\n\n처음 만든 것\n\n### T1 첫 작업 · 수정 \(codex-m high\)\n\n지적을 고친 것\n\n### T2 /);
   assert.match(docs[1], /## 작업자 보고\n\n### 전체 수정 \(codex-m high\)\n\n전체를 고친 것$/);
+});
+
+const LOCK = { severity: 'critical', title: '잠금 없음', detail: '두 창이 함께 쓴다', file: null };
+const OLD_SCRIPT = { severity: 'minor', title: '옛 스크립트', detail: '아직 옛 경로를 쓴다', file: null };
+const NEW_FIELD = { severity: 'important', title: '빠진 필드', detail: '계획에 없다', file: null };
+const reviewBriefs = (fx: { agent: FakeAgent }) => fx.agent.calls.filter((c) => roleOf(c) === 'review').map((c) => c.brief);
+const rulingsText = (...rulings: Array<[string, 'fix' | 'keep' | 'ask', string]>) => ({
+  text: JSON.stringify({ rulings: rulings.map(([id, action, reason]) => ({ id, action, reason, dupOf: '' })), summary: '판정 요약' }),
+});
+
+// The review rejects twice and then passes. The conductor's first ruling leaves the old script to the person when askFirst is set.
+async function startPlanReview(t: Parameters<typeof setup>[0], { conductor, askFirst = false }: { conductor: boolean; askFirst?: boolean }) {
+  const plain = linearDef('plan-rounds', [
+    { id: 'chat', kind: 'chat', ai: 'claude' },
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'check', kind: 'review', ai: 'codex', review: { reworkTo: 'plan' } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+    { id: 'implement', kind: 'implement', ai: 'codex' },
+    { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'implement' } },
+  ], [['check', 'plan'], ['approve', 'plan'], ['review', 'implement']]);
+  const fx = setup(t, { defs: [conductor ? conducted(plain, 'plan-rounds') : plain] });
+  let rulings = 0;
+  fx.agent.script = (_req, role) => {
+    if (role === 'conductor') {
+      return ++rulings === 1
+        ? rulingsText(['F1', 'fix', '꼭 필요함'], ['F2', askFirst ? 'ask' : 'keep', '이번 범위 밖'])
+        : rulingsText(['F1', 'fix', '계획에 넣어야 함']);
+    }
+    const round = role === 'review' ? reviewBriefs(fx).length : 0;
+    if (round !== 1 && round !== 2) return undefined;
+    return { structured: { verdict: 'reject', findings: round === 1 ? [LOCK, OLD_SCRIPT] : [NEW_FIELD] } };
+  };
+  const { id } = await fx.start({ defId: 'plan-rounds' });
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, askFirst ? 'conductor_ask' : 'approve');
+  return { fx, id };
+}
+
+test('a document that comes back is reviewed with what was decided about it', async (t) => {
+  const { fx, id } = await startPlanReview(t, { conductor: true });
+  const rounds = reviewBriefs(fx);
+  assert.equal(rounds.length, 3);
+  assert.doesNotMatch(rounds[0], /# 앞선 검토/);
+  assert.match(rounds[1], /## 고치기로 한 지적\n고쳐졌는지 먼저 확인한다\.\n- \[critical\] 잠금 없음/);
+  assert.match(rounds[1], /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: .* \(이유: 이번 범위 밖\)\n\n# 답 형식/);
+  assert.match(rounds[2], /옛 스크립트/, 'a kept finding stays known in every later round');
+  assert.match(rounds[2], /- \[important\] 빠진 필드/);
+  assert.doesNotMatch(rounds[2], /잠금 없음/);
+  assert.deepEqual(fx.get(id).steps.check.ruled?.map((r) => [r.finding.title, r.action, r.by]), [['옛 스크립트', 'keep', '지휘자']]);
+});
+
+test('the ruling of a person is handed on too', async (t) => {
+  const { fx, id } = await startPlanReview(t, { conductor: true, askFirst: true });
+  assert.equal(fx.get(id).steps.check.ruled, undefined);
+  await fx.engine.decide(id, { nodeId: 'check', visit: fx.pause(id).visit, action: 'rule_findings', rulings: { F1: 'keep', F2: 'fix' } });
+  await fx.pauseOf(id, 'approve');
+  const rounds = reviewBriefs(fx);
+  assert.match(rounds[1], /## 고치기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다\n\n## 그대로 두기로 한 지적\n.*\n- \[critical\] 잠금 없음: 두 창이 함께 쓴다\n\n# 답 형식/);
+  assert.deepEqual(fx.get(id).steps.check.ruled?.map((r) => [r.finding.title, r.action, r.by]), [['잠금 없음', 'keep', '사람']]);
+});
+
+test('sending the work back behind the document forgets the rulings', async (t) => {
+  const { fx, id } = await startPlanReview(t, { conductor: true });
+  const sendBack = async (reworkTo: string) => {
+    await fx.engine.decide(id, { nodeId: 'approve', visit: fx.pause(id).visit, action: 'reject', comment: '다시', reworkTo });
+    if (reworkTo === 'chat') await fx.confirmChat(id);
+    await fx.pauseOf(id, 'approve');
+    return reviewBriefs(fx).at(-1)!;
+  };
+  const again = await sendBack('plan');
+  assert.match(again, /옛 스크립트/);
+  assert.doesNotMatch(again, /## 고치기로 한 지적/, 'the round before had no findings');
+  assert.doesNotMatch(await sendBack('chat'), /# 앞선 검토/);
+  assert.equal(reviewBriefs(fx).length, 5);
+});
+
+test('a review of code changes gets no such section', async (t) => {
+  const { fx, id } = await startPlanReview(t, { conductor: false });
+  const [, second, third] = reviewBriefs(fx);
+  assert.match(second, /## 고치기로 한 지적\n.*\n- \[critical\] 잠금 없음: .*\n- \[minor\] 옛 스크립트: /);
+  assert.doesNotMatch(second, /## 그대로 두기로 한 지적/);
+  assert.doesNotMatch(third, /옛 스크립트/);
+  let finals = 0;
+  fx.agent.script = (_req, role) => (role === 'review' && ++finals === 1 ? REJECT() : undefined);
+  await fx.approve(id);
+  const run = await fx.until(id, (r) => r.status === 'done');
+  const changes = reviewBriefs(fx).filter(isFinal);
+  assert.equal(changes.length, 2);
+  for (const brief of changes) assert.doesNotMatch(brief, /# 앞선 검토/);
+  assert.equal(run.steps.review.ruled, undefined);
+});
+
+test('a duplicate of a finding to fix is not handed on as kept, and a round ruled twice counts once', () => {
+  const findings = [{ ...finding('대표', 'd'), id: 'F1' }, { ...finding('겹침', 'd'), id: 'F2' }, { ...finding('둘 것', 'd'), id: 'F3' }]
+    .map((f) => ({ ...f, severity: 'minor' as const, file: undefined }));
+  const ruled = ruledBy(findings, [
+    { id: 'F1', action: 'fix', reason: '' }, { id: 'F2', action: 'keep', reason: '', dupOf: 'F1' }, { id: 'F3', action: 'keep', reason: '범위 밖' },
+  ], '지휘자');
+  assert.deepEqual(ruled.map((r) => [r.finding.title, r.action]), [['대표', 'fix'], ['둘 것', 'keep']]);
+  const step = { nodeId: 'check', status: 'running' as const, attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
+  recordRuled(step, findings, ruled);
+  recordRuled(step, findings, ruled);
+  assert.deepEqual((step as FlowRun['steps'][string]).ruled, ruled);
 });
 
 test('a run saved without reports is summed up as before', async (t) => {

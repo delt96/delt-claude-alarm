@@ -23,7 +23,8 @@ import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, skippedReview, unendedFailure, waitOrFailure,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, recordRuled, ruledBy, skippedReview, unendedFailure, waitOrFailure,
+  workBefore,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
@@ -857,6 +858,11 @@ export class FlowEngine extends EventEmitter {
         const rulings = rulingsOf(d.rulings, pause.findings);
         const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
         const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, this.deps.now());
+        const keepRuling = (r: FlowRun) => {
+          if (reviewTargetOf(r.definition, node) !== 'artifact') return;
+          const ruled = pause.rulings.map(({ id, dupOf }) => ({ id, action: rulings[id], dupOf }));
+          recordRuled(r.steps[d.nodeId], pause.findings, ruledBy(pause.findings, ruled, '사람'));
+        };
         if (pause.taskId !== undefined) {
           if (fixes.length > 0 && resumeBlocked()) return;
           const taskId = pause.taskId;
@@ -882,6 +888,7 @@ export class FlowEngine extends EventEmitter {
           if (resumeBlocked()) return;
           const exhausted = step.reworkCount >= (node.review?.maxRework ?? 2) + step.reworkExtra;
           this.write(runId, (r) => {
+            keepRuling(r);
             this.reworkInPlace(r, d.nodeId, target!, { ...record, comment: findingsText(fixes), reworkTo: target, rulings });
             const s = r.steps[d.nodeId];
             s.reworkCount += 1;
@@ -891,6 +898,7 @@ export class FlowEngine extends EventEmitter {
         } else {
           this.write(runId, (r) => {
             consume(r, { rulings });
+            keepRuling(r);
             const s = r.steps[d.nodeId];
             s.status = 'done';
             s.endedAt = this.deps.now();
@@ -1423,6 +1431,11 @@ export class FlowEngine extends EventEmitter {
   private reworkInPlace(r: FlowRun, decisionNode: string, target: string, decision: Omit<FlowRun['decisions'][number], 'active' | 'at'>): void {
     const order = mainPath(r.definition);
     const range = new Set(order.slice(order.indexOf(target), order.indexOf(decisionNode) + 1));
+    // Read before the artifacts below are put away. A review past decisionNode can hold rulings of an earlier visit.
+    for (const id of order.slice(order.indexOf(target) + 1)) {
+      const reviewed = r.steps[id]?.ruled && workBefore(r, id);
+      if (reviewed && reviewed.kind !== 'prior' && order.indexOf(target) < order.indexOf(reviewed.nodeId)) delete r.steps[id].ruled;
+    }
     for (const id of range) {
       const s = r.steps[id];
       s.status = 'pending';

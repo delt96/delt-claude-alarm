@@ -124,6 +124,7 @@ export type Attempt = {
 export type ReviewFinding = { severity: 'critical' | 'important' | 'minor'; title: string; detail: string; file?: string; id?: string; by?: string };
 // dupOf identifies the representative finding of a duplicate.
 export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string };
+export type RuledFinding = { finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; by: '지휘자' | '사람' | '검토자' };
 export type Opinion = { decision: string; reason: string; by: string };
 
 // person on a failure: only a person goes on from it, so the conductor is not asked.
@@ -222,6 +223,8 @@ export type StepState = {
   helperNotes?: Record<string, string[]>;
   asks?: Record<string, number>;
   reviewRounds?: Record<string, ReviewRound>; // Keyed by task id; a review step's own round is under ''.
+  // Document reviews only: the fixes of the latest round and every finding let be so far.
+  ruled?: RuledFinding[];
   // Keyed by task id: the latest thread of each model (ai, model, effort) that implemented or fixed the task.
   taskThreads?: Record<string, ThreadRef[]>;
   overrides?: RoleOverride[];
