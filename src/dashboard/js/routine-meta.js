@@ -13,7 +13,7 @@ async function readMeta(meta) {
     meta.value = value;
     setKnownModels(value.models);
   }
-  refresh('run');
+  refresh('run', 'new');
 }
 
 // For whatever draws with it, each time it does. After a failure the next one that asks does not read it again at once.
@@ -25,7 +25,7 @@ export function needMeta() {
 export function initRoutineMeta() {
   const outdate = () => {
     state.routineMeta.outdated = true;
-    refresh('runDock');
+    refresh('runDock', 'new');
   };
   on('flow_config', ({ pauseAt }) => {
     if (pauseAt) state.pauseAt = pauseAt;

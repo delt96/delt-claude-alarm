@@ -152,11 +152,45 @@ claude-alarm hub start -d</pre>
           <button class="icon" type="button" data-close data-t-title="common.close" data-t-label="common.close"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
         </header>
         <div class="page"><div class="col" id="newBody">
-          <h2>Claude</h2>
-          <p class="muted" data-t="new.connect"></p>
-          <div class="cmd"><span id="connectCommand">claude --dangerously-load-development-channels server:claude-alarm</span><button class="txt" type="button" data-copy="connectCommand" aria-describedby="connectCommand" aria-live="polite"></button></div>
-          <p class="muted" data-t="new.noAsk"></p>
-          <div class="cmd"><span id="noAskCommand">claude --dangerously-load-development-channels server:claude-alarm --dangerously-skip-permissions</span><button class="txt" type="button" data-copy="noAskCommand" aria-describedby="noAskCommand" aria-live="polite"></button></div>
+          <div class="tabs" id="newTabs" role="tablist" data-t-label="new.title" hidden></div>
+          <div id="newRoutine" hidden>
+            <div class="start-notes" id="startNotes" hidden>
+              <p class="set-error" id="startUnread" role="alert"></p>
+              <div id="startProblems"><p data-t="start.problems"></p><ul id="startProblemList"></ul></div>
+              <p id="startLacks" data-t="start.nothingAllowed"></p>
+              <button class="txt" id="startSettings" type="button" data-t="start.openSettings"></button>
+            </div>
+            <label class="lb" for="startRequest" data-t="start.request"></label>
+            <textarea class="field" id="startRequest" rows="6" data-t-placeholder="start.requestHint" aria-describedby="startFirstLine" autocomplete="off"></textarea>
+            <p class="muted" id="startFirstLine" data-t="start.firstLine"></p>
+            <div class="lb" id="startRoutineName" data-t="start.routine"></div>
+            <div id="startRoutines" role="radiogroup" aria-labelledby="startRoutineName"></div>
+            <div class="lbrow"><label class="lb" for="startRepo" data-t="start.repo"></label><button class="txt" id="startAddRepo" type="button" data-t="start.addRepo"></button></div>
+            <div class="addrepo" id="startRepoAdd" hidden>
+              <div class="line"><input class="field path" data-repo="path" type="text" data-t-label="routine.repoPath" placeholder="C:\path\to\git\repo" aria-describedby="startRepoHint startRepoError" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn" data-repo="add" type="button" data-t="common.add"></button><button class="btn bare" id="startAddClose" type="button" data-t="common.cancel"></button></div>
+              <p class="muted" id="startRepoHint" data-t="start.repoHint"></p>
+              <div class="found" data-repo="picker" role="group" aria-labelledby="startFoundTitle" hidden>
+                <p id="startFoundTitle" data-repo="title" role="status"></p>
+                <div class="found-list" data-repo="choices"></div>
+                <p class="muted" data-repo="note"></p>
+                <div class="set-acts"><label><input data-repo="all" type="checkbox"><span data-t="routine.pickAll"></span></label><button class="btn go" data-repo="addPicked" type="button" data-t="routine.addPicked"></button></div>
+              </div>
+              <p class="set-error" id="startRepoError" data-repo="error" role="alert"></p>
+            </div>
+            <div class="start-line">
+              <select id="startRepo"></select>
+              <div id="startDocs" hidden><label class="lb" for="startDoc" data-t="start.docs"></label><select id="startDoc"></select></div>
+              <button class="btn go" id="startGo" type="button" disabled></button>
+            </div>
+            <p class="codex-error" id="startError" role="alert" hidden><span id="startWhy"></span> <span id="startHolders"></span></p>
+          </div>
+          <div id="newClaude">
+            <h2>Claude</h2>
+            <p class="muted" data-t="new.connect"></p>
+            <div class="cmd"><span id="connectCommand">claude --dangerously-load-development-channels server:claude-alarm</span><button class="txt" type="button" data-copy="connectCommand" aria-describedby="connectCommand" aria-live="polite"></button></div>
+            <p class="muted" data-t="new.noAsk"></p>
+            <div class="cmd"><span id="noAskCommand">claude --dangerously-load-development-channels server:claude-alarm --dangerously-skip-permissions</span><button class="txt" type="button" data-copy="noAskCommand" aria-describedby="noAskCommand" aria-live="polite"></button></div>
+          </div>
           <form id="newCodex" hidden>
             <h2>Codex</h2>
             <div class="codex-line">
@@ -237,17 +271,17 @@ claude-alarm hub start -d</pre>
                 </div>
                 <p class="set-error" id="feature-pauseAt-error" role="alert"></p>
               </div>
-              <div class="set">
+              <div class="set" id="repoRow">
                 <div class="wide"><b data-t="routine.repos"></b><p class="muted" id="feature-repos-note"></p></div>
                 <ul class="repos wide" id="repoList"></ul>
-                <div class="set-line wide"><input class="field path" id="repoPath" type="text" data-t-label="routine.repoPath" placeholder="C:\path\to\git\repo" aria-describedby="feature-repos-error" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn" id="repoAdd" type="button" data-t="common.add" disabled></button></div>
-                <div class="found wide" id="repoPicker" role="group" aria-labelledby="repoPickerTitle" hidden>
-                  <p id="repoPickerTitle" role="status"></p>
-                  <div id="repoChoices"></div>
-                  <p class="muted" id="repoPickerNote"></p>
-                  <div class="set-acts"><label><input id="repoPickAll" type="checkbox"><span data-t="routine.pickAll"></span></label><button class="btn" id="repoPickCancel" type="button" data-t="common.cancel"></button><button class="btn go" id="repoPickAdd" type="button" data-t="routine.addPicked"></button></div>
+                <div class="set-line wide"><input class="field path" id="repoPath" data-repo="path" type="text" data-t-label="routine.repoPath" placeholder="C:\path\to\git\repo" aria-describedby="feature-repos-error" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn" id="repoAdd" data-repo="add" type="button" data-t="common.add" disabled></button></div>
+                <div class="found wide" id="repoPicker" data-repo="picker" role="group" aria-labelledby="repoPickerTitle" hidden>
+                  <p id="repoPickerTitle" data-repo="title" role="status"></p>
+                  <div class="found-list" id="repoChoices" data-repo="choices"></div>
+                  <p class="muted" id="repoPickerNote" data-repo="note"></p>
+                  <div class="set-acts"><label><input id="repoPickAll" data-repo="all" type="checkbox"><span data-t="routine.pickAll"></span></label><button class="btn" id="repoPickCancel" data-repo="cancel" type="button" data-t="common.cancel"></button><button class="btn go" id="repoPickAdd" data-repo="addPicked" type="button" data-t="routine.addPicked"></button></div>
                 </div>
-                <p class="set-error" id="feature-repos-error" role="alert"></p>
+                <p class="set-error" id="feature-repos-error" data-repo="error" role="alert"></p>
               </div>
               <div class="set">
                 <div><b id="fullAccessName" data-t="routine.fullAccess"></b><p class="muted" id="feature-fullAccess-note"></p></div>

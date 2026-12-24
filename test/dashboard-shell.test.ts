@@ -535,11 +535,11 @@ test('a file that cannot be read shows the notice instead of the page', () => {
   assert.deepEqual(displays(true), ['block', 'none']);
 });
 
-test('no stylesheet loads from outside or draws a gradient other than the fading end of a long text', () => {
+test('no stylesheet loads from outside or draws a gradient other than the fading end of a long text and the hatch of a review', () => {
   for (const name of fs.readdirSync(new URL('css/', DASHBOARD))) {
     const css = read(`css/${name}`);
     assert.doesNotMatch(css, /url\(\s*["']?(?:https?:)?\/\//i, name);
-    assert.doesNotMatch(css.replaceAll('mask-image: linear-gradient(', ''), /gradient/i, name);
+    assert.doesNotMatch(css.replace(/mask-image: linear-gradient\(|\.review \{ background: repeating-linear-gradient\(/g, ''), /gradient/i, name);
     assert.doesNotMatch(css, /@import/i, name);
   }
 });

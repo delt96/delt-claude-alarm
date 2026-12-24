@@ -75,7 +75,7 @@ export function selectSession(id) {
   state.opensCreated = false;
 }
 
-function isWriting() {
+export function isWriting() {
   const { activeElement } = document;
   const inField = activeElement.matches('input, textarea') && (activeElement.value !== '' || state.composing === activeElement);
   // The unsent text of the chosen session is not being written there, and the folder that Create was pressed for is done.

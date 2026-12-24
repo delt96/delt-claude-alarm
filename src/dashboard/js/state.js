@@ -2,6 +2,16 @@ const MSG_STORAGE_KEY = 'claude-alarm-messages';
 const MSG_LIMIT = 5;
 const META_STORAGE_KEY = 'claude-alarm-session-meta';
 
+const repoAdd = () => ({
+  open: false,  // only in New: the box was asked for
+  picker: null,  // the repositories found inside a typed folder: { rows, picked, note }
+  adding: false,
+  error: null,
+  parts: null,  // these three are given by initRepoAdd()
+  saved: null,
+  add: null,
+});
+
 function fresh() {
   return {
     ws: null,
@@ -25,7 +35,7 @@ function fresh() {
     controlPending: {},
     clearArmed: null,
     questionDrafts: {},  // requestId -> { questionId: { choice, other } }
-    composing: null,  // the message box, answer field or folder box with text that is still being composed
+    composing: null,  // the message box, answer field, folder or request box with text that is still being composed
     mousePress: false,  // a button in the dock or a notification is being pressed with the mouse
     rests: {},  // the timers that run while the clicks of a place ('dock', 'notes') or the 'keys' are not taken
     outdatedPresses: {},  // place -> it rested when the mouse or finger went down, or has changed since
@@ -78,7 +88,17 @@ function fresh() {
       ended: new Set(),  // rows whose request has ended, but whose result has not been read yet
       errors: new Map(),
       pauseEdits: {},  // only the percentages typed over the saved ones, so that a push does not undo them
-      picker: null,  // the repositories found inside a typed folder: { rows, picked, note }
+    },
+    repoAdds: { settings: repoAdd(), new: repoAdd() },
+    newTab: undefined,  // the tab seen last: 'routine' | 'claude' | 'codex'
+    newRun: {
+      defId: null,  // null until there is one to choose
+      repoId: null,
+      docDirId: null,
+      added: null,  // the ids of repositories just added, until the list that holds them has been read
+      starting: false,
+      error: null,
+      holders: [],  // the runs that keep the repository from being used
     },
     webhook: { rows: null, lastRow: 0, read: 0, ready: false, failed: false, saving: false, edits: 0, status: null },
     telegram: { step: 1, read: 0, ready: false, failed: null, loadError: null, saving: false, status: null, detect: null, chats: [] },

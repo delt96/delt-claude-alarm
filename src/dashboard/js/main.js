@@ -68,7 +68,7 @@ function takeFeatures({ features }) {
   if (!has('flow_cards')) closeReader();
   offerRuns(has('flow_cards'));
   offerRoutines(has('flow'));
-  refresh('usage');
+  refresh('usage', 'new');
 }
 
 // The Routines page calls these from inside its iframe.

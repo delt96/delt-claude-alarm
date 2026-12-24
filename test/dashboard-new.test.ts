@@ -68,11 +68,13 @@ test('adapters on PCs with the same name are told apart by their id', () => {
   assert.deepEqual(labels, ['pc (abcd)', 'pc (ef56)', 'other']);
 });
 
-test('the new screen shows both ways to connect without tabs', async () => {
-  const page = await openDashboard({ language: 'en' });
+test('the new screen without routines has no tabs', async () => {
+  // 'flow' alone is a hub that does not send the cards of runs.
+  const page = await openDashboard({ language: 'en', features: ['flow'] });
   await page.click('#newButton');
   assert.equal(page.$('#newView').hidden, false);
   assert.equal(page.document.querySelectorAll('#newView [role="tab"]').length, 0);
+  assert.equal(page.$('#newRoutine').hidden, true);
   assert.deepEqual([...page.document.querySelectorAll('#newBody .cmd span')].map((el: any) => el.textContent), [
     'claude --dangerously-load-development-channels server:claude-alarm',
     'claude --dangerously-load-development-channels server:claude-alarm --dangerously-skip-permissions',
