@@ -318,12 +318,15 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
 export function clipReport(text: string): string {
   const cut = text.length > REPORT_MAX;
-  const body = cut ? text.slice(0, REPORT_MAX - 20) : text;
+  const body = cut ? text.slice(0, REPORT_MAX - 20).replace(/[\uD800-\uDBFF]$/, '') : text;
   let open: string | undefined;
   for (const line of body.split('\n')) {
     const fence = FENCE.exec(line);
     if (!fence) continue;
-    if (open === undefined) open = fence[1];
+    // A backtick fence cannot have a backtick after it, so such a line is inline code and opens nothing.
+    if (open === undefined) {
+      if (fence[1][0] !== '`' || !fence[2].includes('`')) open = fence[1];
+    }
     else if (fence[1][0] === open[0] && fence[1].length >= open.length && fence[2].trim() === '') open = undefined;
   }
   return [body, ...(open === undefined ? [] : [open]), ...(cut ? ['… (뒤 생략)'] : [])].join('\n');

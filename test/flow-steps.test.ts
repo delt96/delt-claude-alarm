@@ -1974,6 +1974,10 @@ test('a long report is cut and does not swallow what follows', () => {
   assert.equal((text.match(/^```/gm) ?? []).length % 2, 0);
   assert.match(text, /뒤 생략/);
   assert.equal(clipReport('짧은 글'), '짧은 글');
+  const inline = '돌린 명령:\n```npm test```\n통과';
+  assert.equal(clipReport(inline), inline);
+  const split = clipReport('x'.repeat(REPORT_MAX - 21) + '😀'.repeat(20));
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(split));
 });
 
 test('a fix adds its own report, and the implementation keeps its one', async (t) => {
