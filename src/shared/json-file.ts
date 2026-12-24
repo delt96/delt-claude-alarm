@@ -14,12 +14,34 @@ export function readJsonObject(file: string): JsonObjectRead {
   }
 }
 
-export function writeJsonAtomic(file: string, value: unknown, space?: number, mode?: number): void {
+export interface RenameDeps { rename?: (from: string, to: string) => void; wait?: (ms: number) => void }
+
+// On Windows a virus scanner or indexer that has the file open makes the rename fail for a moment.
+const BUSY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RETRY_DELAYS_MS = [10, 25, 50, 100, 200];
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function renameWithRetry(from: string, to: string, { rename = fs.renameSync, wait = sleepSync }: RenameDeps): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rename(from, to);
+      return;
+    } catch (err) {
+      if (attempt === RETRY_DELAYS_MS.length || !BUSY_CODES.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
+      wait(RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
+export function writeJsonAtomic(file: string, value: unknown, space?: number, mode?: number, deps: RenameDeps = {}): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(value, null, space) + (space ? '\n' : ''), { mode });
-    fs.renameSync(tmp, file);
+    renameWithRetry(tmp, file, deps);
   } finally {
     fs.rmSync(tmp, { force: true });
   }
