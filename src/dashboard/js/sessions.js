@@ -139,13 +139,13 @@ function closeHtml(armed) {
 }
 
 function rowHtml(session) {
-  const { id, status, closable } = session;
+  const { id, status, control, closable } = session;
   const name = esc(displayName(session));
   const wait = waitingOf(id);
   const head = state.renaming === id
     ? `<input class="row-rename" type="text" value="${name}" aria-label="${esc(t('row.renameField'))}" autocomplete="off" spellcheck="false">`
     : `<button class="row-name" type="button" title="${esc(t('row.rename'))}">${name}</button>`;
-  const side = wait ? `<span class="num" data-wait="${wait.since}"></span>` : esc(t(status === 'idle' ? 'row.idle' : 'row.working'));
+  const side = wait ? `<span class="num" data-wait="${wait.since}"></span>` : esc(t(status === 'idle' && !control?.busy ? 'row.idle' : 'row.working'));
   return `<div class="row${wait ? ' wait' : ''}" data-id="${esc(id)}">
     <span class="row-grip" title="${esc(t('row.drag'))}">${GRIP}</span>
     ${head}

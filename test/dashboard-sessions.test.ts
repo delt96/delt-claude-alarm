@@ -420,6 +420,19 @@ test('a row tells the kind, the folder, the tokens and the running workflows', a
   assert.deepEqual(['c', 'x'].map((id) => row(page, id).querySelector('.row-side').textContent.trim()), ['Idle', 'Working']);
 });
 
+test('a session that is at work without having said so is not idle', async () => {
+  const page = await openDashboard({ language: 'en', sessions: [session({ control: { busy: true } })] });
+  const side = () => row(page, 's1').querySelector('.row-side').textContent.trim();
+  assert.equal(side(), 'Working');
+  await page.receive(ask('r1'));
+  assert.equal(waits(page, 's1'), true);
+  await page.receive({ type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'dismissed' });
+  assert.equal(waits(page, 's1'), false);
+  assert.equal(side(), 'Working', 'already answered was pressed, and the terminal may still ask');
+  await page.receive(updated({ control: { busy: false } }));
+  assert.equal(side(), 'Idle');
+});
+
 test('agentName calls an agy session agy', () => {
   assert.equal(agentName({ agentKind: 'agy' }), 'agy');
   assert.equal(agentName({ agentKind: 'codex' }), 'Codex');

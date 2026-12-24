@@ -141,6 +141,7 @@ If `config.json` can't be read (for example after a typo while editing it), the 
 
 - Run `claude-alarm mod install` once (needs a global install; `claude-alarm init` offers it). It adds the mod to `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json` next to any other entries, and only sessions started afterwards load it.
 - The buttons are greyed out while the session is answering; **/clear** turns into **Clear?** and runs on the second press. The result appears in the notifications.
+- While Claude answers, the session's row says **Working** even if Claude did not report its status.
 - With [claude-jev-advisor](https://www.npmjs.com/package/@delt/claude-jev-advisor) writing its advice, the suggested button is highlighted and the session's row says `/compact suggested` or `/clear suggested`.
 - `claude-alarm mod uninstall` takes it out again; open sessions keep it until they restart.
 
