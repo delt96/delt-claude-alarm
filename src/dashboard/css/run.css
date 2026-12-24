@@ -36,8 +36,8 @@
 .ent.log + .ent.log { margin-top: 6px; }
 /* The date stands above the time, which stays on the line of its text. */
 #runEntries time { position: relative; }
-[data-day] { position: absolute; bottom: 100%; left: 0; line-height: 18px; }
-.ent:has([data-day]:not(:empty)) { padding-top: 18px; }
+.day { position: absolute; bottom: 100%; left: 0; line-height: 18px; }
+.ent:has(.day:not(:empty)) { padding-top: 18px; }
 .log-line { max-width: var(--line); line-height: 22px; }
 .log-line b { font-weight: 600; }
 .log-line .bad { color: var(--bad-text); }
@@ -80,9 +80,9 @@
   .seg[aria-current] { flex: 0 0 auto; max-width: 60vw; padding: 0 8px; border-block-width: 10px; text-indent: 0; }
   .ent.log { grid-template-columns: 46px minmax(0, 1fr); }
   .ent.log > time { line-height: 22px; }
-  .ent:not(.log) [data-day] { position: static; }
-  .ent:not(.log):has([data-day]:not(:empty)) { padding-top: 0; }
-  [data-day]:empty { display: none; }
+  .ent:not(.log) .day { position: static; }
+  .ent:not(.log):has(.day:not(:empty)) { padding-top: 0; }
+  .day:empty { display: none; }
   /* The buttons in the text are pressed on 44px, for which the lines leave room. */
   .ent.log + .ent.log { margin-top: 22px; }
   #runEntries .txt { position: relative; }

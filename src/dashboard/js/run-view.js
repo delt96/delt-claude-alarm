@@ -2,7 +2,7 @@ import { initScroller, notePlace, offerBottom, readingHtml, settleMessagesScroll
 import { $, keyed, setText } from './dom.js';
 import { artifactName, isOpenAttempt, nodeOf, planTasksOf, rolesOfNode, roleText, stepLabel } from './flow-model.js';
 import { actionName, implementText, pauseName, taskRows } from './flow-text.js';
-import { dateText, formatClock, isSameDay, messageTime } from './format.js';
+import { dateText, formatClock, formatDate, isSameDay, messageTime } from './format.js';
 import { t } from './i18n.js';
 import { refresh, register } from './render.js';
 import { requestText, wordsOf } from './request.js';
@@ -19,8 +19,10 @@ const WORKING = ['running', 'reviewing', 'merge_wait'];
 
 const dotted = (parts) => parts.filter(Boolean).join(' · ');
 const modelsText = (roles) => [...new Set(roles.map(roleText))].join(', ');
-const timeHtml = ({ at, opensDay }) =>
-  `<time class="num" title="${esc(messageTime(at, at).title)}">${opensDay ? `<span data-day="${esc(at)}"></span> ` : ''}<span>${esc(formatClock(at))}</span></time>`;
+// The first line has its date only while it is not today, which refreshTimes() sees to. Where the day changes it always stands.
+const DAYS = { first: (at) => `<span class="day" data-day="${esc(at)}"></span> `, next: (at) => `<span class="day">${esc(formatDate(at))}</span> ` };
+const timeHtml = ({ at, day }) =>
+  `<time class="num" title="${esc(messageTime(at, at).title)}">${DAYS[day]?.(at) ?? ''}<span>${esc(formatClock(at))}</span></time>`;
 const entryHtml = (entry, body) => `<div class="ent">${timeHtml(entry)}${body}</div>`;
 const logHtml = (entry, subject, parts, below = '') =>
   `<div class="ent log">${timeHtml(entry)}<div class="log-line"><b>${esc(subject)}</b> ${dotted(parts)}${below}</div></div>`;
@@ -224,7 +226,8 @@ function keepLinesOf(id) {
 }
 
 function itemsOf({ run, error, reading }) {
-  const entries = run ? timeline(run).map((entry, no, all) => ({ ...entry, opensDay: no === 0 || !isSameDay(all[no - 1].at, entry.at) })) : [];
+  const dayOf = (at, before) => (!before ? 'first' : isSameDay(before.at, at) ? undefined : 'next');
+  const entries = run ? timeline(run).map((entry, no, all) => ({ ...entry, day: dayOf(entry.at, all[no - 1]) })) : [];
   const items = entries.map((entry) => [entry.key, () => lineHtml(run, entry)]);
   if (reading && !run) items.push(['reading', () => `<p class="muted">${esc(t('talk.reading'))}</p>`]);
   if (error) {

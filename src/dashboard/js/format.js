@@ -44,12 +44,14 @@ export function isSameDay(a, b) {
   return new Date(a).toDateString() === new Date(b).toDateString();
 }
 
-// '' for today
-export function dateText(at, now) {
-  if (typeof at !== 'number' || !Number.isFinite(at) || isSameDay(at, now)) return '';
+export function formatDate(at) {
+  if (typeof at !== 'number' || !Number.isFinite(at)) return '';
   const d = new Date(at);
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
+
+// '' for today
+export const dateText = (at, now) => (isSameDay(at, now) ? '' : formatDate(at));
 
 export function messageTime(at, now) {
   if (typeof at !== 'number' || !Number.isFinite(at)) return { text: '', title: '' };

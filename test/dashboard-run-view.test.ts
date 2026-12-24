@@ -161,22 +161,23 @@ test('a round names the model that ran it', async () => {
   assert.deepEqual(names, ['Fable', 'Sonnet', 'Opus', 'Sonnet', '–']);
 });
 
-test('every line shows the clock, and the first one of an earlier day its date', async (tc) => {
+test('every line shows the clock, and the first one of another day its date', async (tc) => {
   tc.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 24, 15, 0).getTime() });
   const at = (day: number, hour: number) => new Date(2026, 11, day, hour, 5).getTime();
   const run = talkingRun('x', { createdAt: at(22, 13) });
   run.chat = [at(22, 14), at(23, 9), at(23, 10), at(24, 8)].map((time) => ({ nodeId: 'chat', role: 'user' as const, text: 'y', at: time, attemptId: '' }));
   const page = await openRun(run);
-  const times = () => entries(page).map((entry) => [...entry.querySelectorAll('time span')].map((el) => el.textContent).filter(Boolean).join(' '));
-  assert.deepEqual(times(), ['12/22 13:05', '14:05', '12/23 09:05', '10:05', '08:05']);
+  const times = (of = page) => entries(of).map((entry) => [...entry.querySelectorAll('time span')].map((el) => el.textContent).filter(Boolean).join(' '));
+  assert.deepEqual(times(), ['12/22 13:05', '14:05', '12/23 09:05', '10:05', '12/24 08:05'], 'today too, after an earlier day');
   assert.match(page.text('#runSub'), /started 12\/22 13:05$/);
-  tc.mock.timers.setTime(at(25, 0));
-  refreshTimes(page.document, Date.now());
-  assert.equal(times().at(-1), '12/24 08:05', 'today has become an earlier day');
 
   tc.mock.timers.setTime(at(22, 15));
-  await page.push(later(run));
-  assert.match(page.text('#runSub'), /started 13:05$/);
+  run.chat = run.chat.slice(0, 1);
+  const today = await openRun(run);
+  assert.deepEqual(times(today), ['13:05', '14:05'], 'a run of today alone');
+  assert.match(today.text('#runSub'), /started 13:05$/);
+  refreshTimes(today.document, at(23, 0));
+  assert.deepEqual(times(today), ['12/22 13:05', '14:05'], 'after midnight');
 });
 
 test('markup in a request, an answer and a finding is text', async () => {
