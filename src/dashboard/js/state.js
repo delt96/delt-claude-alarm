@@ -18,7 +18,7 @@ function fresh() {
     createError: null,  // why it could not be: { text } from the hub, or { key, params }
     opensCreated: false,  // nobody has chosen a session since Create was pressed
     pendingSelect: null,  // the created chat whose session has not arrived yet
-    copied: null,  // the command that was just copied: { id }
+    copied: null,  // the command or path that was just copied: { id } or { path }
     scrollToEnd: false,
     scrollPinned: true,
     closeArmed: null,
@@ -44,6 +44,10 @@ function fresh() {
     fullRuns: {},  // run id -> { run, error, reading }, only for a run that is looked at
     runLines: { id: null, made: new Map() },  // the lines of the chosen run's conversation: key -> { about, markup }
     docs: new Map(),  // run id/document id -> { text } | { error }, or undefined while it is read
+    reader: null,  // the window over the page: { pages, raw }, the last page is the one that is shown
+    readerOpener: null,
+    readerShown: null,  // what the text in it was made from
+    pressedOutside: false,
     runNotes: new Set(),  // the waits that a notification was made for
     canConfigure: false,
     routinesOffered: false,

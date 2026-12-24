@@ -19,7 +19,7 @@ export function onView(name, opened) {
 
 // The conversation of a session or of a run
 const isTalk = (view) => view === 'chat' || view === 'run';
-const isUncovered = () => !(isPhone() && state.pane === 'list') && !(isFolded() && state.railOpen);
+const isUncovered = () => !state.reader && !(isPhone() && state.pane === 'list') && !(isFolded() && state.railOpen);
 
 export const conversationVisible = () => state.view === 'chat' && isUncovered();
 export const runVisible = (id) => state.view === 'run' && state.selectedRun === id && isUncovered();
@@ -140,6 +140,11 @@ function backToChat() {
 // The chosen run is gone.
 export function leaveRun() {
   if (state.view === 'run') backToChat();
+}
+
+// The window over the page: what it shows, or null once it is closed.
+export function coverConversation(reader) {
+  show({ reader });
 }
 
 export function setRail(open) {

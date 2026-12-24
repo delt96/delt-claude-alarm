@@ -4,8 +4,9 @@ import { artifactName, isOpenAttempt, nodeOf, planTasksOf, rolesOfNode, roleText
 import { actionName, implementText, pauseName, taskRows } from './flow-text.js';
 import { dateText, formatClock, formatDate, isSameDay, messageTime } from './format.js';
 import { t } from './i18n.js';
+import { openReader, readDoc } from './reader.js';
 import { refresh, register } from './render.js';
-import { requestText, wordsOf } from './request.js';
+import { wordsOf } from './request.js';
 import { timeline } from './run-timeline.js';
 import { readRunAgain, routineName } from './runs.js';
 import { state } from './state.js';
@@ -112,18 +113,6 @@ function reportHtml(run, entry, doc) {
   return entryHtml(entry, `<div>${whoHtml(t('talk.report'), '', openHtml(`data-doc="${esc(entry.artifactId)}"`))}${said}</div>`);
 }
 
-async function readReport(key, runId, artifactId) {
-  state.docs.set(key, undefined);
-  state.docs.set(key, await requestText(`/api/flows/artifacts/${encodeURIComponent(runId)}/${encodeURIComponent(artifactId)}`));
-  refresh('run');
-}
-
-function reportOf(run, { artifactId }) {
-  const key = `${run.id}/${artifactId}`;
-  if (!state.docs.has(key)) void readReport(key, run.id, artifactId);
-  return state.docs.get(key);
-}
-
 function fillOfTask(step, id, next) {
   if (step.tasksDone.includes(id)) return 'done';
   const pause = step.tasks ? step.tasks[id]?.pause : id === next && step.pause;
@@ -203,7 +192,7 @@ const LINES = {
   step: stepHtml, person: personHtml, conductor: conductorHtml, auto: autoHtml, swap: swapHtml, tasks: tasksHtml,
 };
 // What a line shows that is not in its entry.
-const MORE = { tasks: tableOf, report: reportOf };
+const MORE = { tasks: tableOf, report: (run, { artifactId }) => readDoc(run.id, artifactId) };
 
 // Updates come many times a second, and one answer can be 20,000 characters of Markdown.
 function lineHtml(run, entry) {
@@ -263,6 +252,7 @@ function drawRun() {
   markCut($('#runEntries'));
   if (id !== null && (state.scrollToEnd || stream.scrollHeight !== height)) settleMessagesScroll(stream);
   else offerBottom(stream);
+  refresh('reader');
 }
 
 export function initRunView() {
@@ -275,6 +265,13 @@ export function initRunView() {
     settleMessagesScroll(stream);
   });
   $('#runEntries').addEventListener('click', ({ target }) => {
-    if (target.closest('[data-again]')) void readRunAgain(state.selectedRun);
+    const button = target.closest('button');
+    if (!button) return;
+    const { doc, answer, request, again } = button.dataset;
+    const runId = state.selectedRun;
+    if (doc !== undefined) openReader({ kind: 'doc', runId, artifactId: doc });
+    else if (answer !== undefined) openReader({ kind: 'answer', runId, at: Number(answer) });
+    else if (request !== undefined) openReader({ kind: 'request', runId });
+    else if (again !== undefined) void readRunAgain(runId);
   });
 }

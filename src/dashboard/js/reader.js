@@ -1,0 +1,229 @@
+import { readingHtml } from './conversation.js';
+import { $, keyed, setText } from './dom.js';
+import { artifactName, roleText, stepLabel } from './flow-model.js';
+import { dateText, formatClock, messageTime } from './format.js';
+import { t } from './i18n.js';
+import { unwrapPlanFence } from './markdown.js';
+import { refresh, register } from './render.js';
+import { requestText, wordsOf } from './request.js';
+import { timeline } from './run-timeline.js';
+import { state } from './state.js';
+import { esc } from './text.js';
+import { coverConversation } from './views.js';
+
+const COPIED_MS = 2000;
+const TOC_FROM = 3;
+const HEADING_GAP = 16;
+
+const keyOf = (runId, artifactId) => `${runId}/${artifactId}`;
+
+async function read(key, runId, artifactId) {
+  state.docs.set(key, undefined);
+  state.docs.set(key, await requestText(`/api/flows/artifacts/${encodeURIComponent(runId)}/${encodeURIComponent(artifactId)}`));
+  refresh('run');
+}
+
+export function readDoc(runId, artifactId) {
+  const key = keyOf(runId, artifactId);
+  if (!state.docs.has(key)) void read(key, runId, artifactId);
+  return state.docs.get(key);
+}
+
+const topPage = () => state.reader.pages.at(-1);
+const runOf = ({ runId }) => state.fullRuns[runId]?.run ?? null;
+
+// A report is counted by itself, though it names the step that was the last one.
+function versionsOf(run, doc) {
+  const isReport = ({ kind }) => kind === 'report';
+  return run.artifacts.filter((other) => other.kind !== 'prior' && other.nodeId === doc.nodeId && isReport(other) === isReport(doc));
+}
+
+const ABOUT = {
+  request(run) {
+    return { title: t('reader.request'), at: run?.createdAt, asWritten: true, said: run && { text: run.instruction } };
+  },
+  answer(run, { at }) {
+    const entry = run && timeline(run).find((other) => other.type === 'answer' && other.at === at);
+    return { title: t('reader.answer', { step: entry ? stepLabel(run, entry.nodeId) : '' }), at, roles: [entry?.role].filter(Boolean), said: entry };
+  },
+  doc(run, { runId, artifactId }) {
+    const said = readDoc(runId, artifactId);
+    const doc = run?.artifacts.find(({ id }) => id === artifactId);
+    if (!doc) return { title: '', said };
+    return {
+      title: doc.kind === 'report' ? t('talk.report') : artifactName(run, doc), at: doc.createdAt, file: doc.file, versions: versionsOf(run, doc), said,
+      roles: timeline(run).find((entry) => entry.artifactId === artifactId)?.roles, isPlan: doc.kind === 'plan',
+    };
+  },
+};
+const aboutOf = (page) => ABOUT[page.kind](runOf(page), page);
+
+function bodyHtml({ said, asWritten, isPlan }) {
+  if (said?.text === undefined) {
+    return `<p class="muted">${esc(said?.error ? t('reader.failed', { reason: wordsOf(said.error) }) : t('reader.loading'))}</p>`;
+  }
+  if (asWritten) return `<div class="reader-asis">${esc(said.text)}</div>`;
+  if (state.reader.raw) return `<pre class="reader-raw">${esc(said.text)}</pre>`;
+  return readingHtml(isPlan ? unwrapPlanFence(said.text) : said.text);
+}
+
+const headings = () => [...$('#readerBody').querySelectorAll('h1, h2, h3')];
+
+function markPlace() {
+  const body = $('#readerBody');
+  const { top } = body.getBoundingClientRect();
+  const all = headings();
+  // The last ones never get to the top.
+  const isAtEnd = body.scrollTop > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 1;
+  const now = isAtEnd ? all.length - 1 : Math.max(0, all.findLastIndex((heading) => heading.getBoundingClientRect().top <= top + HEADING_GAP + 1));
+  const toc = $('#readerToc');
+  for (const [at, link] of [...toc.children].entries()) {
+    if (at === now) link.setAttribute('aria-current', 'true');
+    else link.removeAttribute('aria-current');
+  }
+  const link = toc.children[now];
+  if (!link) return;
+  const [box, place] = [toc.getBoundingClientRect(), link.getBoundingClientRect()];
+  if (place.top < box.top) toc.scrollTop -= box.top - place.top;
+  else if (place.bottom > box.bottom) toc.scrollTop += place.bottom - box.bottom;
+}
+
+function drawToc() {
+  const all = headings();
+  const level = ({ tagName }) => Number(tagName[1]);
+  const first = Math.min(...all.map(level));
+  const isShown = all.length >= TOC_FROM;
+  $('#readerToc').hidden = !isShown;
+  $('#readerToc').innerHTML = isShown ? all.map((heading) => `<a href="#" data-level="${level(heading) - first}">${esc(heading.textContent)}</a>`).join('') : '';
+  markPlace();
+}
+
+// Updates of the run come many times a second: the text is made again only when it is another one, or its place would be lost.
+function drawBody(about) {
+  const { said, isPlan } = about;
+  const shown = JSON.stringify([topPage(), state.reader.raw, isPlan, said?.text, said?.text === undefined && [said?.error, state.language]]);
+  if (state.readerShown === shown) return;
+  state.readerShown = shown;
+  const body = $('#readerBody');
+  body.innerHTML = bodyHtml(about);
+  body.scrollTop = 0;
+  drawToc();
+}
+
+function drawVersions({ versions = [] }) {
+  const select = $('#readerVersion');
+  select.hidden = versions.length < 2;
+  keyed(select, versions, {
+    key: ({ id }) => id,
+    html: ({ id, version, active }) => `<option value="${esc(id)}">${esc(active ? t('reader.now', { n: version }) : `v${version}`)}</option>`,
+  });
+  select.value = topPage().artifactId ?? '';
+}
+
+function drawHead({ title, file, at, roles = [], asWritten }) {
+  const { pages, raw } = state.reader;
+  const items = pages.map((page, no) => (no === pages.length - 1
+    ? `<li><b id="readerTitle" title="${esc(file)}">${esc(title)}</b></li>`
+    : `<li><button class="txt" type="button" data-page="${no}">${esc(aboutOf(page).title)}</button></li>`));
+  keyed($('#readerPath ol'), [...items.entries()], { key: ([no]) => no, html: ([, html]) => html });
+  const time = [dateText(at, Date.now()), formatClock(at)].filter(Boolean).join(' ');
+  setText($('#readerRoles'), [...new Set(roles.map(roleText))].map((role) => `${role} · `).join(''));
+  setText($('#readerTime'), time);
+  $('#readerTime').title = messageTime(at, at).title;
+  $('#readerRaw').hidden = asWritten === true;
+  $('#readerRaw').setAttribute('aria-pressed', String(raw));
+  $('#readerCopy').hidden = !file;
+  setText($('#readerCopy'), t(state.copied?.path !== undefined && state.copied.path === file ? 'new.copied' : 'reader.copyPath'));
+}
+
+function drawReader() {
+  if (!state.reader) return;
+  const about = aboutOf(topPage());
+  drawHead(about);
+  drawVersions(about);
+  drawBody(about);
+}
+
+function showPages(pages) {
+  const { runId, artifactId } = pages.at(-1);
+  // What could not be read is tried again.
+  if (state.docs.get(keyOf(runId, artifactId))?.error) state.docs.delete(keyOf(runId, artifactId));
+  state.reader.pages = pages;
+  drawReader();
+  // The control that was pressed can be gone with the page before.
+  if (!$('#reader').contains(document.activeElement)) $('#readerBody').focus({ preventScroll: true });
+}
+
+export function openReader(page) {
+  if (state.reader) return showPages([...state.reader.pages, page]);
+  Object.assign(state, { readerOpener: document.activeElement, readerShown: null });
+  coverConversation({ pages: [page], raw: false });
+  $('#reader').showModal();
+  showPages([page]);
+}
+
+export function closeReader() {
+  if (!state.reader) return;
+  const places = [$('#stream'), $('#runStream')].map((stream) => [stream, stream.scrollTop]);
+  coverConversation(null);
+  $('#reader').close();
+  // A conversation that comes into sight again goes to its end when that is near. Behind the window it was never away.
+  for (const [stream, top] of places) stream.scrollTop = top;
+  for (const el of [state.readerOpener, $('#runDock'), $('#dock')]) {
+    if (!el.isConnected) continue;
+    el.focus({ preventScroll: true });
+    if (document.activeElement === el) break;
+  }
+  state.readerOpener = null;
+}
+
+// Routines are shown only on this PC, where a page may always write to the clipboard.
+async function copyPath() {
+  const path = $('#readerTitle').title;
+  await navigator.clipboard.writeText(path);
+  const copied = { path };
+  state.copied = copied;
+  setTimeout(() => {
+    if (state.copied !== copied) return;
+    state.copied = null;
+    refresh('reader');
+  }, COPIED_MS);
+  refresh('reader');
+}
+
+function goToHeading(at) {
+  const body = $('#readerBody');
+  body.scrollTop += headings()[at].getBoundingClientRect().top - body.getBoundingClientRect().top - HEADING_GAP;
+}
+
+export function initReader() {
+  const reader = $('#reader');
+  register('reader', drawReader);
+  // The browser closes the window by itself on Esc, unless the key is taken here first.
+  reader.addEventListener('close', closeReader);
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing || !state.reader) return;
+    event.preventDefault();
+    closeReader();
+  });
+  // Outside the window a press is for the dialog itself. Text that is selected out over the edge began inside.
+  reader.addEventListener('mousedown', ({ target }) => { state.pressedOutside = target === reader; });
+  reader.addEventListener('click', ({ target }) => { if (target === reader && state.pressedOutside) closeReader(); });
+  $('#readerClose').addEventListener('click', closeReader);
+  $('#readerPath').addEventListener('click', ({ target }) => {
+    const button = target.closest('[data-page]');
+    if (button) showPages(state.reader.pages.slice(0, Number(button.dataset.page) + 1));
+  });
+  $('#readerVersion').addEventListener('change', ({ target }) => showPages(state.reader.pages.with(-1, { ...topPage(), artifactId: target.value })));
+  $('#readerRaw').addEventListener('click', () => {
+    state.reader.raw = !state.reader.raw;
+    drawReader();
+  });
+  $('#readerCopy').addEventListener('click', copyPath);
+  $('#readerToc').addEventListener('click', (event) => {
+    event.preventDefault();
+    const at = [...$('#readerToc').children].indexOf(event.target.closest('a'));
+    if (at >= 0) goToHeading(at);
+  });
+  $('#readerBody').addEventListener('scroll', markPlace);
+}

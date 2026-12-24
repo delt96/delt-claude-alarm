@@ -12,6 +12,7 @@ import { initNotifications } from './notifications.js';
 import { initPermissions } from './permissions.js';
 import { initPresses } from './presses.js';
 import { initQuestions } from './questions.js';
+import { closeReader, initReader } from './reader.js';
 import { refresh, refreshAll, register } from './render.js';
 import { initRunView } from './run-view.js';
 import { initRuns, offerRuns } from './runs.js';
@@ -60,6 +61,7 @@ function takeLanguage({ setting }) {
 function takeFeatures({ features }) {
   const has = (name) => Array.isArray(features) && features.includes(name);
   allowSettings(has('feature_settings'));
+  if (!has('flow_cards')) closeReader();
   offerRuns(has('flow_cards'));
   offerRoutines(has('flow'));
 }
@@ -88,6 +90,7 @@ export function start() {
   initQuestions();
   initConversation();
   initRunView();
+  initReader();
   initCommands();
   initComposer();
   initDock();
