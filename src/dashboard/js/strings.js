@@ -59,6 +59,7 @@ export const STRINGS = {
   'run.cancelled': ['취소', 'Cancelled'],
   'run.aborted': ['중단', 'Stopped'],
   'run.close': ['카드 닫기(지난 실행에는 남습니다)', 'Close (stays in Past runs)'],
+  'run.closeFailed': ['카드를 닫지 못했습니다: {reason}', 'The card could not be closed: {reason}'],
   'run.stepAt': ['{n}단계 가운데 {at}번째', 'Step {at} of {n}'],
   'wait.chat': ['{step}, 답을 기다림', '{step}: your answer'],
   'wait.approve': ['{step} 대기', '{step}: your approval'],
@@ -222,6 +223,7 @@ export const STRINGS = {
   'detail.outcome': ['결과', 'Outcome'],
   'detail.blocked': ['다시 시도가 막힌 이유', 'Why it cannot be tried again'],
   'detail.left': ['종료를 확인하지 못한 호출', 'Calls not confirmed to have ended'],
+  'detail.released': ['해제한 호출', 'Released calls'],
   'detail.leftover': ['이전 실행에서 남음', 'left from before a restart'],
   'detail.noHandle': ['확인할 방법 없음', 'no way to check'],
   'detail.conductor': ['지휘자 판단', 'Decisions of the conductor'],
@@ -305,6 +307,7 @@ export const STRINGS = {
 
   'rail.steps': ['단계', 'Steps'],
   'rail.now': ['지금', 'now'],
+  'rail.waiting': ['답을 기다림', 'Waiting for you'],
   'rail.modelTasks': ['{model} {n}개', '{model} {n}'],
   'rail.swapped': ['한도 때문에 {from} 대신 일함', 'in place of {from}, over its limit'],
   'rail.ignored': ['한도 기준을 무시함', 'went past the limit'],

@@ -1,6 +1,6 @@
 import {
-  AI_NAMES, artifactName, isOpenAttempt, isParallel, isWork, nodeOf, planTasksOf, reviewersOf, reviewTargetOf,
-  roleListText, roleModelText, rolesOfNode, roleText, stepsBefore, taskList, taskReviewOf,
+  artifactName, isOpenAttempt, isParallel, isWork, nodeOf, planTasksOf, reviewersOf, reviewTargetOf,
+  roleListText, roleModelText, rolesOfNode, roleText, stepsBefore, taskList, taskReviewOf, writerOf,
 } from './flow-model.js';
 import { t } from './i18n.js';
 import { STRINGS } from './strings.js';
@@ -105,7 +105,7 @@ export function taskSummaryText(step, tasks) {
 export function taskWho(step, taskId) {
   const calls = (step?.attempts || []).filter((a) => (a.lane ?? a.taskId) === taskId);
   const writes = calls.filter((a) => a.role === 'implement' || a.role === 'fix');
-  const last = writes.at(-1) ?? calls.filter((a) => a.role === undefined && a.checkpoint?.headBefore !== undefined).at(-1);
+  const last = writerOf(calls, taskId);
   const notes = writes.flatMap((a) => (a.fellBack || []).map((from) => t('who.fellBack', { model: roleText(from) })));
   notes.push(...new Set(writes.flatMap((a) => [
     ...(a.insteadOf ? [t('who.instead', { model: roleText(a.insteadOf) })] : []),
@@ -202,7 +202,7 @@ export function runHistory(run) {
   const rows = [];
   for (const s of Object.values(run.steps)) {
     for (const a of s.attempts || []) {
-      const who = [AI_NAMES[a.ai] || a.ai, a.model, a.effort].filter(Boolean).join(' ');
+      const who = a.ai && roleText(a);
       const what = [a.taskId || a.lane, roleKindName(a.role)].filter(Boolean).join(' ');
       const outcome = a.outcome ? outcomeName(a.outcome) : t('log.running');
       const end = terminationText(a);

@@ -1,7 +1,7 @@
 import { $, keyed } from './dom.js';
 import { formatTokens } from './format.js';
 import { t } from './i18n.js';
-import { refresh, register } from './render.js';
+import { register } from './render.js';
 import { chosenSession, percentLeft, tokenLevel } from './sessions.js';
 import { state } from './state.js';
 import { esc } from './text.js';
@@ -25,8 +25,6 @@ function drawContext() {
   const shown = session && formatTokens(session.contextTokens) ? [session] : [];
   $('#context').hidden = !shown.length;
   keyed($('#context'), shown, { key: () => 'context', html: contextHtml });
-  // The same place shows the steps of a run.
-  refresh('steps');
 }
 
 export function initContext() {

@@ -146,6 +146,51 @@ test('each choice sends its own request', async () => {
   }
 });
 
+test('a press on the check box that was meant for what was there before changes nothing', async () => {
+  const page = await openWaiting();
+  const box = () => page.$('#runCards [data-act="auto"]');
+  const label = () => box().closest('label');
+  const down = () => label().dispatchEvent(new page.window.Event('pointerdown', { bubbles: true }));
+  const up = async () => {
+    label().dispatchEvent(new page.window.MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+    await settle();
+  };
+  mock.timers.tick(REST);
+  down();
+  page.resized('#runCards');
+  mock.timers.tick(REST);
+  await up();
+  assert.deepEqual([box().checked, posts(page)], [true, []]);
+  down();
+  await up();
+  assert.equal(posts(page).length, 1);
+});
+
+test('a card that is drawn anew keeps the focus on the same button', async () => {
+  const run = limitedRun('final-review');
+  const page = await openRun(run);
+  const button = (act: string) => page.$(`#runCards [data-act="${act}"]`);
+  const old = button('ignore');
+  old.focus();
+  await page.receive(usage({ codex: 85 }));
+  assert.notEqual(old.isConnected, true);
+  same(page.document.activeElement, button('ignore'));
+
+  await press(page, button('recheck'));
+  run.steps['final-review'].pause!.visit = 6;
+  let answer: (value: object) => void = () => {};
+  page.reply(`POST ${RESOLVE}`, () => new Promise((resolve) => { answer = resolve; }) as any);
+  mock.timers.tick(5000);
+  button('recheck').focus();
+  await press(page, button('recheck'));
+  assert.equal(button('recheck').disabled, true);
+  await page.push(later(run));
+  answer({ body: { ok: true } });
+  await settle();
+  assert.equal(button('recheck').dataset.visit, '6');
+  same(page.document.activeElement, button('recheck'));
+});
+
 test('a pick lasts as long as its wait, for the models it was made for', async () => {
   const run = limitedRun('final-review');
   const page = await openRun(run);
@@ -217,6 +262,8 @@ test('rulings are sent once every finding has one', async () => {
   same(card(page, 'T1'), shown);
   assert.deepEqual([pressed(), send().disabled], [[['F1', 'fix'], ['F2', 'keep']], false]);
   await press(page, send());
+  const rules = [...page.document.querySelectorAll('#runCards [data-rule]')] as any[];
+  assert.ok(rules.every(({ disabled }) => disabled), 'what is on its way does not change');
   assert.deepEqual(decisions(page), [{
     type: 'flow_decision', runId: 'r1', nodeId: 'implement', visit: 7, action: 'rule_findings', taskId: 'T1', rulings: { F1: 'fix', F2: 'keep' },
   }]);

@@ -5,7 +5,7 @@
 .rh { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
 .rh h2 { font-size: 14px; font-weight: 650; }
 .sl { list-style: none; }
-.sl li { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; gap: 0 10px; padding: 7px 0; }
+.sl li { position: relative; display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; gap: 0 10px; padding: 7px 0; }
 .sl li + li { border-top: 1px solid var(--rule); }
 .sl .mk { width: 8px; height: 8px; margin-top: 6px; background: var(--todo); box-shadow: inset 0 0 0 1px var(--control); }
 .sl .done .mk { background: var(--done); box-shadow: none; }
@@ -16,7 +16,7 @@
 .sl .todo .nm { font-weight: 400; color: var(--muted); }
 .sl .t { color: var(--muted); }
 .sl .d { grid-column: 2 / -1; color: var(--muted); overflow-wrap: anywhere; }
-.sl .planned { opacity: .7; }
+.sl .planned { opacity: .88; }
 .sl .d .note { display: block; color: var(--note); }
 
 .bar { height: 6px; margin: 8px 0 5px; background: var(--todo); }

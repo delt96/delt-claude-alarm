@@ -99,7 +99,7 @@ function leftHtml(calls) {
     ]);
     return `<li>${esc(about)}${error ? `<p class="muted">${esc(error)}</p>` : ''}</li>`;
   });
-  return sectionHtml(t('detail.left'), `<ul class="left">${rows.join('')}</ul>`);
+  return sectionHtml(t(calls.every(({ kind }) => kind === 'abandoned') ? 'detail.released' : 'detail.left'), `<ul class="left">${rows.join('')}</ul>`);
 }
 
 function entryHtml({ at, text, detail, active = true, artifactId }) {
@@ -261,8 +261,7 @@ function pressPart(target) {
   else if (act === 'askRelease') {
     askRelease(releaseKey({ id: runId }, actionsOf(state.fullRuns[runId].run).release));
     $('#detailFolder').scrollIntoView({ block: 'nearest' });
-  }
-  else if (act === 'keep') askRelease(null);
+  } else if (act === 'keep') askRelease(null);
   else if (act === 'release') void release(runId, button.dataset);
 }
 

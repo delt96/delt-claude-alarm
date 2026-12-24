@@ -22,7 +22,7 @@ function fresh() {
     notifications: [],
     unread: {},
     waitingReply: {},
-    permissionRequests: {},  // sessionId -> [{ requestId, toolName, description, inputPreview, timestamp, resolved, outcome }]
+    permissionRequests: {},  // sessionId -> [{ requestId, toolName, description, inputPreview, timestamp, resolved, outcome, expirySeen }]
     sessionMeta: { names: {}, order: [] },  // custom names + order, keyed by volatile sessionId
     codexAdapters: [],
     creating: null,  // the folder of the Codex chat that is being created
@@ -35,6 +35,7 @@ function fresh() {
     closeArmed: null,
     controlPending: {},
     clearArmed: null,
+    questionNotes: new Set(),  // the questions that a notification was made for: session id and request id
     questionDrafts: {},  // requestId -> { questionId: { choice, other } }
     composing: null,  // the message box, answer field, folder or request box with text that is still being composed
     mousePress: false,  // a button in the dock or a notification is being pressed with the mouse
@@ -65,6 +66,7 @@ function fresh() {
     answering: {},  // run id -> { isOver, done }: an answer was sent, done once the hub took it; isOver(run) once the run shows it
     decisionsSent: [],  // those the hub has not answered yet: { runId, nodeId, resolve }
     runErrors: {},  // run id -> why its last answer was not taken
+    closeErrors: {},  // run id -> why its card could not be closed, as request() tells it
     fixes: {},  // run id -> { open, visit, text, reworkTo }: what has to be changed, open only for the stop with that visit
     limitPicks: {},  // run id and the key of a limit wait -> { the blocked list of models, as JSON: the one that was picked, as JSON }
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }

@@ -62,6 +62,8 @@ test('releasing shows the calls that are left and names the run as it is', async
     const page = await openRoutines({ language: 'en', runs: [run] });
     await page.click('[data-id="run:r1"]');
     await press(page, '#runCards [data-details]');
+    await press(page, '#readerBody [data-node="plan"]');
+    assert.match(page.text('#detailStep'), /Calls not confirmed to have ended/);
     assert.match(page.text('#detailFolder'), /Cannot be cleaned up|Can be cleaned up once/);
     assert.equal(page.$('#detailFolder [data-act="cleanup"]').disabled, true);
     await press(page, '#detailFolder [data-act="askRelease"]');
@@ -80,8 +82,28 @@ test('releasing shows the calls that are left and names the run as it is', async
     run.steps.plan.attempts[0].termination = 'abandoned';
     await page.push(later(run));
     assert.equal(page.$('#detailFolder [data-act="release"]'), null);
-    assert.match(page.text('#readerBody'), /released/);
+    assert.match(page.text('#detailStep'), /Released calls.*released/);
+    assert.doesNotMatch(page.text('#detailStep'), /Calls not confirmed/);
   }
+});
+
+test('the question about releasing is for one stop of one run', async () => {
+  const runs = ['r1', 'r2'].map((id) => withLeftCall(finishedRun({ id, status: 'cancelled', pauseSeq: 9 })));
+  const page = await openRoutines({ language: 'en', runs });
+  const asked = () => page.$('#detailFolder [data-act="release"]') !== null;
+  openReader({ kind: 'run', runId: 'r1', nodeId: 'plan' });
+  await page.click('#readerTitle');
+  await press(page, '#detailFolder [data-act="askRelease"]');
+  assert.equal(asked(), true);
+  await page.push(later(Object.assign(runs[0], { pauseSeq: 10 })));
+  assert.equal(asked(), false, 'another stop');
+  await press(page, '#detailFolder [data-act="askRelease"]');
+  assert.equal(asked(), true);
+  openReader({ kind: 'run', runId: 'r2', nodeId: 'plan' });
+  await page.click('#readerTitle');
+  assert.equal(asked(), false, 'another run');
+  await press(page, '#readerPath button');
+  assert.equal(asked(), false, 'and back');
 });
 
 test('cleaning up asks once more and a refusal stays in the window', async () => {
@@ -105,6 +127,39 @@ test('cleaning up asks once more and a refusal stays in the window', async () =>
   await page.push(later(run));
   assert.equal(page.text('#detailFolder'), 'WorktreeCleaned up');
   assert.equal(page.$('#readerError').hidden, true);
+});
+
+test('a clean-up that takes long is asked for once, and one that worked leaves no refusal', async () => {
+  const run = finishedRun({ id: 'r1', baseCommit: 'abc1234' });
+  const cleaned = later(structuredClone(run));
+  delete cleaned.worktree;
+  delete cleaned.branch;
+  let answer: (value: object) => void = () => {};
+  const replies = { 'POST /api/flows/runs/r1/cleanup': () => new Promise((resolve) => { answer = resolve; }) as any };
+  const cleanup = '#detailFolder [data-act="cleanup"]';
+  const open = async () => {
+    const page = await openRoutines({ language: 'en', runs: [run], replies });
+    openReader({ kind: 'run', runId: 'r1' });
+    await page.click('#readerTitle');
+    await press(page, cleanup);
+    await press(page, cleanup);
+    return page;
+  };
+  const page = await open();
+  mock.timers.tick(20_000);
+  assert.equal(page.$(cleanup).disabled, true);
+  answer({ body: { ok: true } });
+  await page.click('#readerTitle');
+  assert.equal(page.$(cleanup).disabled, true, 'the run has not changed yet');
+  mock.timers.tick(5000);
+  assert.equal(page.$(cleanup).disabled, false);
+
+  const other = await open();
+  answer({ status: 409, body: { error: 'in use' } });
+  await other.click('#readerTitle');
+  assert.equal(other.text('#readerError'), 'in use');
+  await other.push(cleaned);
+  assert.equal(other.$('#readerError').hidden, true, 'it was cleaned up elsewhere');
 });
 
 test('a run whose card was closed can be read again as a conversation', async () => {

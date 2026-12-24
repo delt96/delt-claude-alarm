@@ -82,7 +82,7 @@ function show(change) {
   }
   // Not before: a conversation that comes into sight takes away the notifications that were seen, and those that come into
   // sight together with it were not.
-  refresh('context', 'notifications');
+  refresh('context', 'steps', 'notifications');
 }
 
 const routinesFrame = () => $('#routinesView iframe');

@@ -514,6 +514,34 @@ test('the list of a phone and the opened column count as elsewhere', async () =>
   assert.deepEqual(titles(page), []);
 });
 
+test('of what was answered only the newest notes are kept to come back', async () => {
+  const page = await open();
+  await page.receive(ask('waits', { sessionId: 's2' }));
+  for (let no = 0; no < 60; no++) {
+    await page.receive(ask('r' + no, { sessionId: 's2' }));
+    await page.receive({ ...resolved('r' + no, 'resolved'), sessionId: 's2' });
+  }
+  await page.receive(told('after them'));
+  assert.deepEqual(titles(page), ['after them', 'Permission request'], 'what waits stays');
+  assert.equal(page.state.notifications.length, 52);
+  await page.receive({ type: 'permission_pending', requests: [ask('waits', { sessionId: 's2' }), ask('r59', { sessionId: 's2' })] });
+  assert.equal(notes(page).length, 3, 'the answer never arrived');
+});
+
+test('a question that is still open after a reload stands in the notifications without a flash', async () => {
+  const { type, ...asked } = question('q1');
+  const greet = () => [{ type: 'questions_pending', requests: [{ ...asked, sending: false }] }];
+  const before = await openDashboard({ language: 'en', sessions: two(), greet });
+  const stored = before.window.localStorage.getItem('claude-alarm-messages');
+  const page = await openDashboard({ language: 'en', sessions: two(), greet, storage: { 'claude-alarm-messages': stored } });
+  assert.deepEqual(titles(page), ['1 question(s) waiting']);
+  assert.equal(page.state.flash, null);
+  await press(page, '#notesClear');
+  await page.drop();
+  await page.reconnect();
+  assert.deepEqual(titles(page), [], 'it was dismissed');
+});
+
 test('a question and what was found after a reconnect follow the same rule', async () => {
   const { type, ...found } = question('q2');
   const ways: [object, string, object][] = [
@@ -952,7 +980,7 @@ function workedRun() {
     startedAt: start, endedAt: start + 15 * MINUTE,
     attempts: [
       callOf('p1', { model: 'haiku', fellBack: [{ ai: 'codex', model: 'gpt-6-sol', effort: 'xhigh', reason: 'limit' }] }),
-      callOf('p2', { model: 'haiku', ignoredLimit: true }),
+      callOf('p2', { model: 'haiku', ignoredLimit: true, insteadOf: { ai: 'gemini', model: 'gemini-4-neon-xhigh' } }),
       callOf('h1', { model: 'fable', role: 'helper', side: true }),
     ],
   });
@@ -962,14 +990,15 @@ function workedRun() {
     attempts: [
       call('t1', { taskId: 'T1' }), call('t2', { taskId: 'T2' }), call('t3', { taskId: 'T3' }), call('t4', { taskId: 'T4' }),
       call('t5', { taskId: 'T5', model: 'opus' }), call('t5f', { taskId: 'T5', role: 'fix' }),
-      call('t6', { taskId: 'T6', model: 'opus' }),
+      call('t6', { taskId: 'T6', model: 'opus' }), call('gone', { taskId: 'T9', model: 'opus' }),
       call('r1', { taskId: 'T1', role: 'review', model: 'haiku' }),
       call('c1', { role: 'conductor', model: 'fable', side: true }),
       call('t7', { taskId: 'T7', model: 'haiku', outcome: undefined, termination: 'running' }),
     ],
   });
   Object.assign(run.steps['final-review'], { status: 'skipped' });
-  run.artifacts.push({ id: 'plan-v2', nodeId: 'plan', version: 2, kind: 'plan', file: 'plan-v2.md', active: true, createdAt: start + MINUTE });
+  const tasks = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'].map((id) => ({ id, title: id, body: '', done: '' }));
+  run.artifacts.push({ id: 'plan-v2', nodeId: 'plan', version: 2, kind: 'plan', file: 'plan-v2.md', active: true, createdAt: start + MINUTE, tasks });
   const back = { visit: 1, action: 'reject', active: false, reworkTo: 'plan' };
   run.decisions = [{ ...back, nodeId: 'approve', at: start + 1 }, { ...back, nodeId: 'approve', at: start + 2 }];
   return run;
@@ -982,11 +1011,13 @@ test('the steps say who worked, for how long and what came of it', async () => {
   assert.deepEqual(steps(page).map((li) => li.dataset.node), run.definition.nodes.map(({ id }) => id));
   assert.deepEqual(steps(page).slice(0, 5).map((li) => li.className.split(' ')[0]), ['done', 'done', 'done', 'run', 'skip']);
   assert.equal(page.text('#steps h2'), '단계');
+  assert.deepEqual(steps(page).map((li) => clean(li.querySelector('.nm'))).slice(1, 5), ['Write plan, 완료', 'Approve plan, 완료', 'Implement, 진행', 'Final review'], 'the note says that it was skipped');
+  assert.deepEqual(all(page, '#stepsList [aria-current="step"]').map((name) => name.closest('li').dataset.node), ['implement']);
 
   assert.deepEqual(part(page, 'plan', '.t'), ['15분']);
   assert.deepEqual(part(page, 'plan', '.by'), ['Haiku high']);
   assert.deepEqual(part(page, 'plan', '[data-doc]'), ['Write plan v2', 'v1']);
-  assert.deepEqual(part(page, 'plan', '.note'), ['한도 때문에 Sol xhigh 대신 일함', '한도 기준을 무시함', '2번 되돌아옴']);
+  assert.deepEqual(part(page, 'plan', '.note'), ['한도 때문에 Sol xhigh, Neon xhigh 대신 일함', '한도 기준을 무시함', '2번 되돌아옴']);
   assert.deepEqual(part(page, 'implement', '.by'), ['Sonnet high 5개 · Opus high 1개']);
   assert.deepEqual(part(page, 'implement', '.t'), ['7분']);
   assert.equal(all(page, '#stepsList li[data-node="implement"] .planned').length, 0);
@@ -1009,6 +1040,8 @@ test('a step that waits says now, and one that has not started says who is to do
   const page = await openRoutines({ language: 'en', runs: [sddRun()] });
   await page.click('[data-id="run:r1"]');
   assert.deepEqual([part(page, 'approve', '.t'), stepOf(page, 'approve').className.split(' ')[0]], [['now'], 'wait']);
+  assert.deepEqual([part(page, 'approve', '.nm'), part(page, 'implement', '.nm')], [['Approve plan, Waiting for you'], ['Implement, Not started']]);
+  assert.equal(stepOf(page, 'approve').querySelector('.nm').getAttribute('aria-current'), 'step');
   assert.equal(part(page, 'implement', '.planned').length, 1);
   assert.equal(part(page, 'implement', '.t')[0], '');
 });

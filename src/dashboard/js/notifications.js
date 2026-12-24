@@ -11,6 +11,7 @@ import { esc, stripMarkdown } from './text.js';
 import { conversationVisible, railVisible, runVisible } from './views.js';
 
 const SHOWN = 50;
+const OVER_KEPT = 50;
 const FLASH_MS = 500;
 const FLASHES_FOR_MS = 30_000;
 
@@ -21,7 +22,14 @@ const FLASHES_FOR_MS = 30_000;
 export function notify({ inChat = false, isOver, ...note }) {
   if (inChat && !isOver && isInSight(note)) return;
   state.notifications.unshift({ id: ++state.lastNotification, seen: false, inChat, isOver, ...note });
+  dropOldOver();
   refresh('notifications');
+}
+
+// One that is over can come back, but not once this many newer ones are over too.
+function dropOldOver() {
+  let over = 0;
+  state.notifications = state.notifications.filter((note) => !note.isOver?.() || ++over <= OVER_KEPT);
 }
 
 // What only a notification tells stays until it was on the screen.
@@ -126,15 +134,17 @@ function drawNotes() {
 }
 
 // What comes while the column is in sight is seen at once, and what asks for an answer also in its conversation.
-function drawUnseen() {
+function markSeen() {
   for (const note of state.notifications) {
     if (!note.isOver || !isInSight(note)) continue;
     note.seen = true;
     if (note.permRequestId) sawExpiry({ sessionId: note.sessionId, requestId: note.permRequestId });
   }
-  const notes = current();
-  if (railVisible()) for (const note of notes) note.seen = true;
-  const count = notes.filter(({ seen }) => !seen).length;
+  if (railVisible()) for (const note of current()) note.seen = true;
+}
+
+function drawCount() {
+  const count = current().filter(({ seen }) => !seen).length;
   $('#notesCount').hidden = !count;
   setText($('#notesCount'), count ? String(count) : '');
 }
@@ -162,7 +172,8 @@ function press(target) {
 export function initNotifications() {
   register('notifications', () => {
     drawNotes();
-    drawUnseen();
+    markSeen();
+    drawCount();
   });
   // Whoever clears the list presses × again and again, each time right after a notification has gone.
   guardClicks('notes', $('#notes'), press, '[data-act="dismiss"], [data-act="clear"]');

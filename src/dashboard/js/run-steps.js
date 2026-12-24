@@ -1,5 +1,5 @@
 import { $, keyed, setText } from './dom.js';
-import { artifactName, mainPathOf, nodeOf, rolesOfNode, roleText } from './flow-model.js';
+import { artifactName, mainPathOf, nodeOf, planTasksOf, rolesOfNode, roleText, writerOf } from './flow-model.js';
 import { stepRoleText } from './flow-text.js';
 import { formatDuration } from './format.js';
 import { t } from './i18n.js';
@@ -7,23 +7,29 @@ import { openReader } from './reader.js';
 import { register } from './render.js';
 import { modelsText } from './run-view.js';
 import { state } from './state.js';
+import { isCurrent } from './strip.js';
 import { esc } from './text.js';
 
-const isWrite = (a) => a.role === 'implement' || a.role === 'fix' || (a.role === undefined && a.checkpoint.headBefore !== undefined);
+// For whoever does not see the colours. A step that was skipped has a note that says it.
+const STATES = { done: 'step.done', run: 'step.running', wait: 'rail.waiting', fail: 'step.failed', todo: 'step.pending' };
+
 const callsOf = (step) => (step?.attempts ?? []).filter((a) => a.ai && a.role !== 'conductor' && a.role !== 'helper');
 
 // A task that several models wrote counts for the last one.
-function tasksByModel(calls) {
-  const writers = new Map(calls.filter((a) => isWrite(a) && (a.lane ?? a.taskId) !== undefined).map((a) => [a.lane ?? a.taskId, roleText(a)]));
+function tasksByModel(calls, tasks) {
   const counts = new Map();
-  for (const model of writers.values()) counts.set(model, (counts.get(model) ?? 0) + 1);
+  for (const { id } of tasks) {
+    const writer = writerOf(calls, id);
+    if (writer) counts.set(roleText(writer), (counts.get(roleText(writer)) ?? 0) + 1);
+  }
   return [...counts].sort(([, a], [, b]) => b - a);
 }
 
-function whoOf(node, step) {
+function whoOf(run, node) {
+  const step = run.steps[node.id];
   const done = callsOf(step).filter((a) => a.outcome !== undefined);
   if (done.length) {
-    const tasks = node.kind === 'implement' ? tasksByModel(done) : [];
+    const tasks = node.kind === 'implement' ? tasksByModel(done, planTasksOf(run, node.id)) : [];
     if (tasks.length > 1) return { text: tasks.map(([model, n]) => t('rail.modelTasks', { model, n })).join(' · ') };
     return { text: tasks[0]?.[0] ?? modelsText(done) };
   }
@@ -53,10 +59,10 @@ function docsOf(run, nodeId) {
 
 function stepHtml(run, { id, fill }) {
   const node = nodeOf(run.definition, id);
-  const who = whoOf(node, run.steps[id]);
+  const who = whoOf(run, node);
   const said = [who.text && `<span class="${who.planned ? 'planned' : 'by'}">${esc(who.text)}</span>`, docsOf(run, id).join(', ')].filter(Boolean).join(' · ');
   const notes = notesOf(run, id).map((note) => `<span class="note">${esc(note)}</span>`).join('');
-  return `<li class="${fill} opens" data-node="${esc(id)}"><span class="mk" aria-hidden="true"></span><button class="nm" type="button">${esc(node.label || id)}</button><span class="t num"></span>`
+  return `<li class="${fill} opens" data-node="${esc(id)}"><span class="mk" aria-hidden="true"></span><button class="nm" type="button"${isCurrent({ fill }) ? ' aria-current="step"' : ''}>${esc(node.label || id)}${STATES[fill] ? `<span class="sr">, ${esc(t(STATES[fill]))}</span>` : ''}</button><span class="t num"></span>`
     + (said || notes ? `<div class="d">${said}${notes}</div>` : '') + '</li>';
 }
 

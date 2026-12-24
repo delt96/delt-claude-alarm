@@ -10,7 +10,7 @@ export function phasesOf(path) {
   return groups;
 }
 
-const isCurrent = ({ fill }) => fill === 'run' || fill === 'wait';
+export const isCurrent = ({ fill }) => fill === 'run' || fill === 'wait';
 
 export function miniStripHtml(path) {
   const groups = phasesOf(path).map(({ steps }) =>

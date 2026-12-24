@@ -84,6 +84,13 @@ export function taskList(step) {
   return Object.values((step && step.tasks) || {}).filter((t) => t && typeof t === 'object');
 }
 
+// The last call that wrote in the task. Runs from before roles were recorded have calls without one.
+export function writerOf(calls, taskId) {
+  const own = calls.filter((a) => (a.lane ?? a.taskId) === taskId);
+  return own.findLast(({ role }) => role === 'implement' || role === 'fix')
+    ?? own.findLast(({ role, checkpoint }) => role === undefined && checkpoint?.headBefore !== undefined);
+}
+
 export function isParallel(node) {
   return !!node && node.kind === 'implement' && !!node.implement && node.implement.mode === 'parallel';
 }

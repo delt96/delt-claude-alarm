@@ -17,6 +17,10 @@ export function openQuestions(sessionId) {
 const find = ({ sessionId, requestId }) =>
   state.messages[sessionId]?.find((m) => m.kind === 'question' && m.requestId === requestId);
 
+const noteKey = ({ sessionId, requestId }) => `${sessionId} ${requestId}`;
+// After the page was loaded again the questions in the browser's storage are known here, but no notification stands for them.
+const needsNote = (question) => !find(question) || !state.questionNotes.has(noteKey(question));
+
 const typedIn = (draft) => draft?.other?.trim() ?? '';
 
 function readyAnswers({ requestId, questions }) {
@@ -138,10 +142,11 @@ const firstLine = ({ questions }) => {
   return questions.length > 1 ? `${line} ${t('ask.more', { n: questions.length - 1 })}` : line;
 };
 
-function tell(questions, title, message) {
+function tell(questions, title, message, quiet) {
+  for (const question of questions) state.questionNotes.add(noteKey(question));
   const isOver = () => !questions.some((question) => isOpen(find(question) ?? {}));
   notify({ sessionId: questions[0].sessionId, title, message, level: 'warning', time: Date.now(), inChat: true, isOver });
-  flashTitle(title);
+  if (!quiet) flashTitle(title);
 }
 
 function take({ sessionId, requestId, context, questions, timestamp }) {
@@ -162,12 +167,14 @@ function take({ sessionId, requestId, context, questions, timestamp }) {
 export function initQuestions() {
   on('question', (message) => {
     const known = find(message) !== undefined;
+    const untold = needsNote(message);
     take(message);
-    if (!known) tell([message], t('ask.notice'), firstLine(message));
+    if (untold) tell([message], t('ask.notice'), firstLine(message), known);
     changed();
   });
   on('questions_pending', ({ requests }) => {
-    const found = requests.filter((request) => !find(request));
+    const isNew = requests.some((request) => !find(request));
+    const untold = requests.filter(needsNote);
     const listed = new Set(requests.map(find));
     for (const messages of Object.values(state.messages)) {
       for (const message of messages) if (isOpen(message) && !listed.has(message)) message.state = 'gone';
@@ -176,7 +183,7 @@ export function initQuestions() {
       const card = take(request);
       if (request.sending) Object.assign(card, { state: 'sending', answers: request.answers ?? null, source: request.source ?? null });
     }
-    if (found.length) tell(found, t('ask.restored', { n: found.length }), found.slice(0, 3).map(firstLine).join(' · '));
+    if (untold.length) tell(untold, t('ask.restored', { n: untold.length }), untold.slice(0, 3).map(firstLine).join(' · '), !isNew);
     clearAnswerError();
     changed();
   });

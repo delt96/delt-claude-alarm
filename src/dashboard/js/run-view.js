@@ -271,6 +271,8 @@ export function initRunView() {
   const stream = $('#runStream');
   const fit = () => markCut($('#runEntries'));
   register('run', drawRun);
+  // Also by itself: the day in it can change while nothing comes from the hub.
+  register('runHead', () => drawHead(state.runs[state.selectedRun]));
   initScroller(stream, fit);
   onView('run', () => {
     fit();

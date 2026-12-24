@@ -323,8 +323,13 @@ test('a finished run offers its report and is not yellow', async () => {
   await press(page, '#runCards [data-doc]');
   assert.equal(page.$('#reader').open, true);
   await page.key('Escape');
+  page.reply('/api/flows/runs/r1/close', () => { throw new Error('no network'); });
   await press(page, '#runCards [data-act="close"]');
   assert.deepEqual(posts(page), [['/api/flows/runs/r1/close', {}]]);
+  assert.match(page.text('#runError'), /^The card could not be closed: ./);
+  page.reply('/api/flows/runs/r1/close', () => ({ body: { ok: true } }));
+  await press(page, '#runCards [data-act="close"]');
+  assert.equal(page.$('#runError').hidden, true);
 });
 
 const PLAN = { '/api/flows/artifacts/r1/plan-v1': () => ({ text: '# Plan' }), '/api/flows/artifacts/r1/plan-v2': () => ({ text: '# Plan 2' }) };

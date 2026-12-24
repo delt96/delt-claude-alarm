@@ -111,8 +111,9 @@ function drawBody(about) {
   const { said, isPlan, draw } = about;
   const page = topPage();
   const { kind, runId, artifactId, at } = page;
-  const shown = JSON.stringify([kind, runId, artifactId, at, ...(draw ? [] : [state.reader.raw, isPlan, said?.text, said?.text === undefined && [said?.error, state.language]])]);
-  const isSame = state.readerShown === shown;
+  const isRead = said?.text !== undefined;
+  const shown = [kind, runId, artifactId, at, ...(draw ? [] : [state.reader.raw, isPlan, said?.text, !isRead && said?.error, !isRead && state.language])];
+  const isSame = shown.every((value, no) => value === state.readerShown?.[no]);
   if (isSame && !draw) return;
   state.readerShown = shown;
   const body = $('#readerBody');
@@ -226,8 +227,10 @@ function showPages(pages) {
   drawReader();
   // The second press of a double click is not for what has come up under it.
   restClicks('run');
+  const body = $('#readerBody');
   // The control that was pressed can be gone with the page before.
-  if (!$('#reader').contains(document.activeElement)) $('#readerBody').focus({ preventScroll: true });
+  if (!$('#reader').contains(document.activeElement)) body.focus({ preventScroll: true });
+  body.classList.toggle('opened', document.activeElement === body);
 }
 
 export function openReader(page) {
@@ -307,5 +310,7 @@ export function initReader() {
     if (at >= 0) goToHeading(at);
   });
   $('#readerBody').addEventListener('scroll', markPlace);
+  // It also loses the focus with its browser window, and gets it back with that.
+  $('#readerBody').addEventListener('blur', ({ target }) => { if (document.activeElement !== target) target.classList.remove('opened'); });
   guardClicks('run', $('#readerFoot'), (target) => void pressAnswer(target, topPage().runId));
 }

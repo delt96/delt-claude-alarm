@@ -22,6 +22,12 @@ test('a document opens over the page and leads back to where it was opened', asy
   await page.click(opener);
   assert.equal(page.$('#reader').open, true);
   assert.deepEqual(texts(page, '#readerToc a'), ['Plan', 'One', 'Two']);
+  const body = page.$('#readerBody');
+  same(page.document.activeElement, body);
+  assert.equal(body.classList.contains('opened'), true, 'no ring for the focus that nobody gave it');
+  page.$('#readerRaw').focus();
+  body.focus();
+  assert.equal(body.classList.contains('opened'), false);
   await page.click('#readerRaw');
   assert.match(page.$('#readerBody pre').textContent, /^# Plan/);
   assert.equal(page.$('#readerToc').hidden, true);

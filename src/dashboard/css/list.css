@@ -22,7 +22,7 @@
 .row-rename { width: calc(100% + 6px); height: 22px; margin: -1px 0 -1px -6px; padding: 0 5px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); font-weight: 550; }
 .row-rename:focus-visible { outline-offset: -1px; }
 .row-rename[aria-invalid="true"] { border-color: var(--bad-text); }
-.row-error { grid-column: 1 / -1; color: var(--bad-text); font-size: var(--fs-s); }
+:is(.row-error, .row-refused) { grid-column: 1 / -1; color: var(--bad-text); font-size: var(--fs-s); }
 .row-error:empty { display: none; }
 
 /* The handle lies in the space left of the text. */

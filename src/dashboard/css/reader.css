@@ -28,6 +28,8 @@
 #readerToc a[data-level="2"] { padding-left: 32px; }
 #readerBody { padding: 28px 40px 48px; }
 #readerBody:focus-visible { outline-offset: -2px; }
+/* The page itself gave it the focus as it opened. */
+#readerBody.opened:focus-visible { outline: none; }
 #readerBody > * { --fs-read: 16px; max-width: 760px; }
 .reader-asis { font-size: var(--fs-read); line-height: var(--lh-read); white-space: pre-wrap; }
 .reader-raw { font: 13px/1.6 var(--mono); white-space: pre-wrap; }

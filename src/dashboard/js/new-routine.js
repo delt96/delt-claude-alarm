@@ -33,9 +33,10 @@ function saveLast({ defId, repoId, docDirId }) {
 function fillChoices(meta) {
   const { newRun, routineMeta } = state;
   if (newRun.docDirId !== null && !meta.docDirs.includes(newRun.docDirId)) newRun.docsShown = true;
-  if (newRun.recheck && !routineMeta.outdated && !routineMeta.reading && !routineMeta.error) {
+  if (newRun.recheck && !routineMeta.outdated && !routineMeta.reading) {
     newRun.recheck = false;
-    dropGoneChoices(meta);
+    // After a failed read this is over too: the next one can come with a push, right before Start.
+    if (!routineMeta.error) dropGoneChoices(meta);
   }
   const added = newRun.added && meta.repos.find((id) => newRun.added.includes(id));
   if (added) Object.assign(newRun, { repoId: added, added: null });

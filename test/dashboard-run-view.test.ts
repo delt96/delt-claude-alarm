@@ -162,7 +162,7 @@ test('a round names the model that ran it', async () => {
 });
 
 test('every line shows the clock, and the first one of another day its date', async (tc) => {
-  tc.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 24, 15, 0).getTime() });
+  tc.mock.timers.enable({ apis: ['setInterval', 'Date'], now: new Date(2026, 11, 24, 15, 0).getTime() });
   const at = (day: number, hour: number) => new Date(2026, 11, day, hour, 5).getTime();
   const run = talkingRun('x', { createdAt: at(22, 13) });
   run.chat = [at(22, 14), at(23, 9), at(23, 10), at(24, 8)].map((time) => ({ nodeId: 'chat', role: 'user' as const, text: 'y', at: time, attemptId: '' }));
@@ -177,6 +177,9 @@ test('every line shows the clock, and the first one of another day its date', as
   assert.deepEqual(times(today), ['13:05', '14:05'], 'a run of today alone');
   assert.match(today.text('#runSub'), /started 13:05$/);
   refreshTimes(today.document, at(23, 0));
+  tc.mock.timers.setTime(at(23, 0));
+  tc.mock.timers.tick(30_000);
+  assert.match(today.text('#runSub'), /started 12\/22 13:05$/);
   assert.deepEqual(times(today), ['12/22 13:05', '14:05'], 'after midnight');
 });
 

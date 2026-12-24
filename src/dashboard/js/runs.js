@@ -3,7 +3,7 @@ import { t } from './i18n.js';
 import { placeRuns } from './list.js';
 import { dropRunNotes, flashTitle, markRunRead, notify } from './notifications.js';
 import { refresh } from './render.js';
-import { request } from './request.js';
+import { request, wordsOf } from './request.js';
 import { CROSS } from './sessions.js';
 import { on } from './socket.js';
 import { state } from './state.js';
@@ -46,9 +46,10 @@ export function runRowHtml(card, { id, wait, grip }) {
   let rest;
   if (ended) {
     const close = esc(t('run.close'));
+    const refused = closeErrorOf(card);
     rest = `<span class="row-side">${esc(t(runResult(card)))}</span>
     ${line(`${sourceOf(card)} · ${formatDuration(card.finishedAt - card.createdAt)}`)}
-    <button class="row-close" type="button" title="${close}" aria-label="${close}">${CROSS}</button>`;
+    <button class="row-close" type="button" title="${close}" aria-label="${close}">${CROSS}</button>${refused && `<span class="row-refused" role="alert">${esc(refused)}</span>`}`;
   } else {
     rest = (wait
       ? `<span class="row-side num" data-wait="${wait.since}"></span><span class="row-state" title="${esc(wait.text)}">${esc(wait.text)}</span>${placeHtml(card)}`
@@ -101,9 +102,17 @@ export function selectRun(id) {
   return true;
 }
 
-// The hub sends the closed card itself, so a refusal leaves the row as it is.
-export function closeCard(id) {
-  void request(`/api/flows/runs/${encodeURIComponent(id)}/close`, {});
+// The hub sends the closed card itself, so a refusal leaves the row there, with the reason in it.
+export async function closeCard(id) {
+  delete state.closeErrors[id];
+  const { error } = await request(`/api/flows/runs/${encodeURIComponent(id)}/close`, {});
+  if (error) state.closeErrors[id] = error;
+  refresh('sessions', 'runDock');
+}
+
+export function closeErrorOf({ id, shown }) {
+  const error = shown && state.closeErrors[id];
+  return error ? t('run.closeFailed', { reason: wordsOf(error) }) : '';
 }
 
 // A limit that is checked again makes the wait go and come back with the same key.
@@ -159,7 +168,7 @@ export function offerRuns(offered) {
   if (offered === state.runsOffered) return;
   state.runsOffered = offered;
   if (!offered) {
-    Object.assign(state, { runs: {}, runsKnown: false, runProblems: [], pauseAt: null, selectedRun: null, fullRuns: {}, runNotes: new Set() });
+    Object.assign(state, { runs: {}, runsKnown: false, runProblems: [], pauseAt: null, selectedRun: null, fullRuns: {}, runNotes: new Set(), closeErrors: {} });
     dropRunNotes();
     leaveRun();
   }

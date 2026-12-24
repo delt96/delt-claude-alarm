@@ -13,6 +13,7 @@ const stopIsOver = (nodeId, visit, taskId) => (run) => {
   const step = run.steps[nodeId];
   return (taskId === undefined ? step : step?.tasks?.[taskId])?.pause?.visit !== visit;
 };
+const hasFolder = (run) => run?.worktree !== undefined || run?.branch !== undefined;
 const runHasEnded = (run) => run.finishedAt !== undefined;
 
 // For what can leave the same stop there
@@ -33,7 +34,9 @@ function unlock(runId, sent) {
   if (state.answering[runId] === sent) delete state.answering[runId];
 }
 
-async function answer(runId, isOver, ask) {
+// isSlow: the hub answers only when it is done, which can take longer than the lock. Unlocked before that, a second press
+// would be refused, though the first one is going to succeed.
+async function answer(runId, isOver, ask, isSlow = false) {
   if (isAnswering(runId)) return false;
   if (!state.connected) {
     state.runErrors[runId] = t('fail.noHub');
@@ -43,13 +46,17 @@ async function answer(runId, isOver, ask) {
   delete state.runErrors[runId];
   const sent = { isOver, done: false };
   state.answering[runId] = sent;
-  setTimeout(() => { unlock(runId, sent); redraw(); }, LOCK_MS);
+  const unlockLater = () => setTimeout(() => { unlock(runId, sent); redraw(); }, LOCK_MS);
+  if (!isSlow) unlockLater();
   redraw();
   const { error } = await ask();
   if (error) {
     unlock(runId, sent);
     state.runErrors[runId] = wordsOf(error);
-  } else sent.done = true;
+  } else {
+    sent.done = true;
+    if (isSlow) unlockLater();
+  }
   redraw();
   return !error;
 }
@@ -60,7 +67,8 @@ function ask(message) {
   return new Promise((resolve) => { state.decisionsSent.push({ runId: message.runId, nodeId: message.nodeId, resolve }); });
 }
 
-const post = (runId, isOver, path, body = {}) => answer(runId, isOver, () => request(`/api/flows/runs/${encodeURIComponent(runId)}/${path}`, body));
+const post = (runId, isOver, path, body = {}, isSlow = false) =>
+  answer(runId, isOver, () => request(`/api/flows/runs/${encodeURIComponent(runId)}/${path}`, body), isSlow);
 
 export function decide(runId, nodeId, visit, action, extra = {}) {
   return answer(runId, stopIsOver(nodeId, visit, extra.taskId), () => ask({ type: 'flow_decision', runId, nodeId, visit, action, ...extra }));
@@ -71,7 +79,6 @@ export function resolvePause(runId, nodeId, visit, action, taskId) {
   return post(runId, isOver, 'resolve', { nodeId, action, visit, taskId });
 }
 
-
 // choice: { action, picks } or { action, on }
 export function chooseLimit(runId, nodeId, visit, choice, taskId) {
   const isOver = choice.action === 'auto' ? runHasChanged(runId) : stopIsOver(nodeId, visit, taskId);
@@ -81,7 +88,7 @@ export function chooseLimit(runId, nodeId, visit, choice, taskId) {
 export const say = (runId, nodeId, visit, text) => post(runId, stopIsOver(nodeId, visit), 'chat', { nodeId, visit, text });
 export const confirmTalk = (runId, nodeId, visit) => post(runId, stopIsOver(nodeId, visit), 'chat/confirm', { nodeId, visit });
 export const cancelRun = (runId) => post(runId, runHasEnded, 'cancel');
-export const cleanUp = (runId) => post(runId, runHasChanged(runId), 'cleanup');
+export const cleanUp = (runId) => post(runId, runHasChanged(runId), 'cleanup', {}, true);
 
 function takeResult({ runId, nodeId, ok, error }) {
   const at = state.decisionsSent.findIndex((sent) => sent.runId === runId && sent.nodeId === nodeId);
@@ -98,10 +105,11 @@ export function initAnswers() {
   on('connected', () => {
     for (const { resolve } of state.decisionsSent.splice(0)) resolve({ error: { key: 'dock.unsure' } });
   });
-  on('flow_run', ({ card }) => {
+  on('flow_run', ({ run, card }) => {
     // A hub from before the cards sends none.
     if (!state.runsOffered) return;
     const before = state.runs[card.id];
-    if (card.rev >= before?.rev && stopsOf(card) !== stopsOf(before)) delete state.runErrors[card.id];
+    const isCleaned = hasFolder(state.fullRuns[card.id]?.run) && !hasFolder(run);
+    if (card.rev >= before?.rev && (stopsOf(card) !== stopsOf(before) || isCleaned)) delete state.runErrors[card.id];
   });
 }

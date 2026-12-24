@@ -141,6 +141,20 @@ test('what was chosen never turns into something else before Start', async () =>
   assert.equal(page.$('#startGo').disabled, true);
 });
 
+test('a read that failed as New opened does not let a later push change the choice', async () => {
+  const page = await openNewRoutine({ meta: { flows: [entry('sdd'), entry('flow')] } });
+  page.type('#startRequest', 'New work');
+  await page.click('#settingsButton');
+  page.reply(META, () => ({ status: 500, body: { error: 'broken' } }));
+  await page.receive({ type: 'flow_config' });
+  await page.click('#newButton');
+  assert.match(page.text('#startUnread'), /broken/);
+  page.meta.flows[0].preflight = [OFF];
+  page.reply(META, () => ({ body: structuredClone(page.meta) }));
+  await page.receive({ type: 'flow_config' });
+  assert.deepEqual([checked(page), page.$('#startGo').disabled], [['sdd'], true]);
+});
+
 test('choices that went away while New was not shown are made anew', async () => {
   for (const way of ['Settings', 'the Claude tab']) {
     const page = await openNewRoutine({ meta: { flows: [entry('sdd'), entry('flow')], repos: ['app', 'web'], docDirs: ['docs', 'vault'] } });

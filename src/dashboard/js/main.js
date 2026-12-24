@@ -87,7 +87,7 @@ export function start() {
   beginQuiet();
   initLogin(() => { beginQuiet(); connect(); });
   register('times', () => refreshTimes(document, Date.now()));
-  setInterval(() => refresh('times', 'usage', 'steps', 'workflows'), TIMES_MS);
+  setInterval(() => refresh('times', 'usage', 'runHead', 'steps', 'workflows'), TIMES_MS);
 
   initSessions();
   initAnswers();

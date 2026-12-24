@@ -194,7 +194,8 @@ test('a finished card closes with one press and stays when the hub refuses', asy
   assert.equal(row(page, 'run:r1').matches('.wait'), false);
   await close();
   assert.deepEqual(closes(), ['/api/flows/runs/r1/close']);
-  assert.ok(row(page, 'run:r1'));
+  assert.equal(clean(row(page, 'run:r1').querySelector('[role="alert"]')), 'The card could not be closed: no');
+  assert.equal(row(page, 'run:r2').querySelector('[role="alert"]'), null);
   assert.equal(page.state.selectedRun, null, 'the button does not choose the run');
 
   selectRun('r1');

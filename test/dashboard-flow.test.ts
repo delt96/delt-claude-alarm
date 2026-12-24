@@ -2012,11 +2012,11 @@ test('the run history names each AI call by its task and kind, with the call num
   const label = run.definition.nodes.find((n) => n.id === nodeId)!.label;
   const rows = plain(runHistory(run)).filter((r: any) => r.kind === 'attempt');
   assert.deepEqual(rows.map((r: any) => r.text), [
-    label + ' · T2 구현 · Codex codex-m high · 완료 (호출 1)',
-    label + ' · T2 리뷰 · Codex codex-m high · 실패: bad json (호출 2)',
-    label + ' · 수정 · Codex codex-m high · 시간 초과 · 종료 미확인 (호출 3)',
-    label + ' · T5 · Codex codex-m high · 진행 중 (호출 4)',
-    label + ' · Codex codex-m high · 중단됨 · 해제함 (호출 5)',
+    label + ' · T2 구현 · M high · 완료 (호출 1)',
+    label + ' · T2 리뷰 · M high · 실패: bad json (호출 2)',
+    label + ' · 수정 · M high · 시간 초과 · 종료 미확인 (호출 3)',
+    label + ' · T5 · M high · 진행 중 (호출 4)',
+    label + ' · M high · 중단됨 · 해제함 (호출 5)',
   ]);
 });
 

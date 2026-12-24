@@ -4,14 +4,14 @@ import { isCopiedWait, pauseActions, rulingsReady, rulingValue, runActions, task
 import { actionName } from './flow-text.js';
 import { formatDuration } from './format.js';
 import { t } from './i18n.js';
-import { guardClicks, isResting, lock, restClicks } from './presses.js';
+import { guardClicks, isOutdated, isResting, lock, restClicks } from './presses.js';
 import { closeReader, openReader } from './reader.js';
 import { refresh, register } from './render.js';
 import { cancelRun, chooseLimit, confirmTalk, decide, isAnswering, resolvePause, say } from './run-answers.js';
 import { fillPicks, fillRulings, findingHtml, limitHtml, limitOf, picksOf, rulingsHtml, waitKey } from './run-limits.js';
 import { reviewHistory, timeline } from './run-timeline.js';
 import { dotted, modelsText, toneHtml } from './run-view.js';
-import { chosenRun, closeCard } from './runs.js';
+import { chosenRun, closeCard, closeErrorOf } from './runs.js';
 import { closeStep } from './sessions.js';
 import { on } from './socket.js';
 import { state } from './state.js';
@@ -195,10 +195,11 @@ function talkOf(run, stop) {
   return { nodeId: node.id, who: who ? roleText(who) : stepLabel(run, node.id) };
 }
 
-function drawError(selector, runId) {
-  const text = state.runErrors[runId] ?? '';
-  $(selector).hidden = !text;
-  setText($(selector), text);
+function drawError(runId) {
+  const card = state.runs[runId];
+  const text = state.runErrors[runId] ?? (card ? closeErrorOf(card) : '');
+  $('#runError').hidden = !text;
+  setText($('#runError'), text);
 }
 
 function drawWait(run, stops, talk) {
@@ -255,7 +256,7 @@ function isReady(run, act, card) {
 
 function drawButtons(run) {
   const off = !run || isOff(run.id);
-  for (const button of $('#runCards').querySelectorAll('[data-act]')) {
+  for (const button of $('#runCards').querySelectorAll('[data-act], [data-rule]')) {
     const { act, visit, blocked } = button.dataset;
     if (act === 'abort') drawArmed(button, abortKey(run.id, visit), 'act.abort', 'act.abortConfirm');
     lock(button, off || blocked !== undefined || !isReady(run, act, button.closest('.ask')));
@@ -327,6 +328,11 @@ export function drawFix() {
   lock($('#fixSend'), isOff(run.id) || !text.trim() || reworkTo === undefined);
 }
 
+// A card that is drawn anew for the same wait, as one of a limit is when the usage changes, has the same buttons.
+function sameButton({ dataset }, card) {
+  return card && dataset.act && cardOf(card.dataset.stop)?.querySelector(`[data-act="${dataset.act}"]`);
+}
+
 function drawDock() {
   const run = chosenRun();
   const dock = $('#runDock');
@@ -337,7 +343,7 @@ function drawDock() {
   const stops = run ? stopsOf(run) : [];
   const stop = stops.find(({ taskId }) => taskId === undefined) ?? null;
   const talk = run && talkOf(run, stop);
-  drawError('#runError', run?.id);
+  drawError(run?.id);
   drawWait(run, stops, talk);
   drawCards(run, stops);
   drawButtons(run);
@@ -350,8 +356,11 @@ function drawDock() {
   state.runDockShown = shown;
   if (!isSame) restClicks('run');
   if (held && (!held.isConnected || held.closest('[hidden]')) && !state.reader) {
+    const again = sameButton(held, held.closest('.ask'));
     state.lockedFocus = null;
-    dock.focus({ preventScroll: true });
+    (again && !again.disabled ? again : dock).focus({ preventScroll: true });
+    // It gets the focus with the lock gone, unless the person has gone on.
+    if (again?.disabled) state.lockedFocus = again;
   }
 }
 
@@ -466,7 +475,6 @@ function switchAuto(box) {
   const isOn = box.checked;
   // It shows what the hub has, which changes only with its answer.
   box.checked = !isOn;
-  if (isResting('run')) return;
   const { node, visit, task } = box.closest('.ask').querySelector('[data-act="recheck"]').dataset;
   void chooseLimit(state.selectedRun, node, Number(visit), { action: 'auto', on: isOn }, task);
 }
@@ -479,6 +487,10 @@ function initPicks() {
     state.limitPicks[stop] = { ...state.limitPicks[stop], [target.dataset.roles]: target.value };
     refresh('runDock');
   });
+  // Like guardClicks() for the buttons. Called off here, a press of the box or of its label changes nothing.
+  cards.addEventListener('click', (event) => {
+    if (event.target.closest('.check') && isOutdated('run', event)) event.preventDefault();
+  }, true);
   // Within the card the focus goes to the button that is being pressed, which has to stay. Afterwards, as drawing a card
   // can itself take the focus out of it.
   cards.addEventListener('focusout', ({ target, relatedTarget }) => {

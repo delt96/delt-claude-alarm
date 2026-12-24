@@ -18,6 +18,10 @@ export function rest(name, ended) {
   }, REST_MS);
 }
 
+// Whether a click was meant for what was there before. A button that is pressed with the keyboard sends one without a count,
+// also while the mouse is held down.
+export const isOutdated = (place, { detail }) => (detail > 0 ? state.outdatedPresses[place] === true : isResting(place));
+
 // For a place whose buttons have moved or have become other ones.
 export function restClicks(place, ended) {
   state.outdatedPresses[place] = true;
@@ -37,11 +41,10 @@ export function guardClicks(place, root, take, atOnce) {
     const button = event.target.closest('button');
     if (button && (refuses(button, state.outdatedPresses[place]) || button.matches('[class*="perm-"]'))) event.preventDefault();
   });
-  root.addEventListener('click', ({ target, detail }) => {
-    // A button that is pressed with the keyboard sends a click without a count, also while the mouse is held down.
-    const byMouse = detail > 0;
-    if (refuses(target, byMouse ? state.outdatedPresses[place] : isResting(place))) return;
-    state.mousePress = byMouse;
+  root.addEventListener('click', (event) => {
+    const { target, detail } = event;
+    if (refuses(target, isOutdated(place, event))) return;
+    state.mousePress = detail > 0;
     try { take(target); } finally { state.mousePress = false; }
   });
 }
