@@ -34,8 +34,9 @@ const FILE_INPUTS = [
 test('the markdown only uses allowed tags and attributes', () => {
   assert.ok(INPUTS.length > 40);
   for (const input of [...INPUTS, ...FILE_INPUTS]) {
-    assertOnlyAllowedMarkup(renderMarkdown(input), input, { fileRefs: true });
-    assertOnlyAllowedMarkup(inlineMarkdown(input), input, { fileRefs: true });
+    const fileRefs = input.includes('file:///');
+    assertOnlyAllowedMarkup(renderMarkdown(input), input, { fileRefs });
+    assertOnlyAllowedMarkup(inlineMarkdown(input), input, { fileRefs });
   }
 });
 

@@ -25,10 +25,11 @@ async function cliFixture(mode: string) {
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   child.stdin.end('Finish the fake task');
   let timer: ReturnType<typeof setTimeout>;
+  // With the start of the CLI, which is slow on a busy PC, and well below the minute for which the proxy holds the pipes.
   try {
     const exited = await Promise.race([
       new Promise<{ code: number | null }>((resolve) => child.once('exit', (code) => resolve({ code }))),
-      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 5000); }),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 20_000); }),
     ]);
     return { exited, stdout, stderr };
   } finally {

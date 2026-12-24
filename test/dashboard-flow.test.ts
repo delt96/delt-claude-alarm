@@ -110,9 +110,10 @@ function reviewChain() {
   return def;
 }
 
-test('the rules of the stops speak the chosen language', () => {
+test('the rules of the stops speak the chosen language', (tc) => {
   const { pauseActions } = rules;
   const { setLanguageSetting } = i18n;
+  tc.after(() => setLanguageSetting('ko'));
   const run = sddRun();
   paused(run, 'plan', { kind: 'failure', error: 'x' }, { status: 'failed' });
   setLanguageSetting('ko');

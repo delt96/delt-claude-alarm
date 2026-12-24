@@ -116,7 +116,7 @@ export const INLINE_EXTRA: string[] = [
 
 const ALLOWED_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'pre', 'code', 'a', 'strong', 'hr']);
 
-// fileRefs: the session page also turns file:// links into a span; the Flow page does not.
+// fileRefs: the input has a file:// link, which becomes a span.
 export function assertOnlyAllowedMarkup(html: string, input: string, { fileRefs = false } = {}) {
   const tags = [...html.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9]*)([^>]*)>/g)];
   assert.equal(tags.length, (html.match(/</g) || []).length, `stray "<" for ${JSON.stringify(input)}: ${html}`);
