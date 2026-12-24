@@ -341,7 +341,7 @@ When Claude wants to run a tool (Bash, Write, Edit, etc.), a permission request 
 - Works with Claude Code **v2.1.81+**
 - No extra setup needed — automatically enabled
 - Local terminal prompt stays open; whichever answer arrives first (local or dashboard) is applied
-- The preview shows every argument Claude Code passes on: Bash commands as `$ command`, edits with `-` and `+`. Claude Code itself (2.1.211 and later) joins spaces and line breaks in what it passes on, and leaves out the middle past 3,500 characters
+- The preview shows every argument Claude Code passes on: Bash commands as `$ command`, edits with `-` and `+`. Claude Code itself (2.1.211 and later) shortens every run of spaces to a single one, so indentation is not shown as it is, and leaves out the middle of an argument that is longer than 3,500 characters. In a request that was cut this way, line breaks and backslashes show as `\n` and `\\`
 
 ## Authentication
 
