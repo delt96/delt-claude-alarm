@@ -1,0 +1,176 @@
+import { t } from './i18n.js';
+import { state } from './state.js';
+
+export const AI_NAMES = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
+const ROLE_EFFORT = /^(minimal|low|medium|high|xhigh|max)$/;
+
+export function nodeOf(def, id) {
+  return ((def && def.nodes) || []).find((n) => n.id === id);
+}
+
+export function mainPathOf(def) {
+  const nodes = (def && def.nodes) || [];
+  const next = new Map();
+  const incoming = new Map(nodes.map((n) => [n.id, 0]));
+  for (const e of (def && def.edges) || []) {
+    if (e.kind !== 'next') continue;
+    if (next.has(e.from) || !incoming.has(e.to)) return [];
+    next.set(e.from, e.to);
+    incoming.set(e.to, incoming.get(e.to) + 1);
+  }
+  const starts = nodes.filter((n) => incoming.get(n.id) === 0);
+  if (starts.length !== 1) return [];
+  const path = [];
+  for (let at = starts[0].id; at !== undefined && !path.includes(at); at = next.get(at)) path.push(at);
+  return path;
+}
+
+export function reworkRange(mainPath, nodeId, reworkTo) {
+  const from = mainPath.indexOf(reworkTo);
+  const to = mainPath.indexOf(nodeId);
+  if (from < 0 || to < 0 || from >= to) return [];
+  return mainPath.slice(from, to + 1);
+}
+
+// Live side calls have their own watcher and never hold up a retry or release.
+export const isOpenAttempt = (a) => (a.termination === 'running' && !a.side) || a.termination === 'unconfirmed';
+export const attemptsOfRun = (run) => Object.values(run.steps || {}).flatMap((s) => (s.attempts || []).map((a) => ({ step: s, a })));
+export const describeHandle = (h) => (h.kind === 'process' ? t('handle.process', { pid: h.pid }) : t('handle.codex', { id: h.turnId }));
+
+// The engine creates every attempt as 'running'; only a running attempt that is no longer the step's current one
+// (left over from a hub restart) is a call whose end nobody is watching.
+export function openAttempts(step) {
+  const current = (step && step.currentAttemptIds) || (step && step.currentAttemptId ? [step.currentAttemptId] : []);
+  return ((step && step.attempts) || []).flatMap((a) => {
+    const base = { no: a.no, handles: (a.handles || []).map(describeHandle), error: a.error || '' };
+    if (a.termination === 'unconfirmed') return [{ ...base, kind: 'unconfirmed', warn: true }];
+    if (isOpenAttempt(a) && !current.includes(a.id)) return [{ ...base, kind: 'leftover', warn: true }];
+    if (a.termination === 'abandoned') return [{ ...base, kind: 'abandoned', warn: false }];
+    return [];
+  });
+}
+
+export function rolesOfNode(node) {
+  if (!node) return [];
+  if (node.roles !== undefined) return node.roles;
+  const { ai, model, effort } = node;
+  return ai ? [{ ai, ...(model !== undefined && { model }), ...(effort !== undefined && { effort }) }] : [];
+}
+
+export function reviewersOf(node) {
+  return [rolesOfNode(node), ...(node.review?.more || [])];
+}
+
+export function nodeAiOf(node) {
+  return (rolesOfNode(node)[0] || {}).ai;
+}
+
+export function taskReviewOf(implement) {
+  if (!implement) return undefined;
+  if (implement.taskReview) return implement.taskReview;
+  if (!implement.reviewEach) return undefined;
+  const { ai, model, effort, ...fields } = implement.reviewEach;
+  return { ...fields, reviewers: [rolesOfNode({ ai, model, effort })] };
+}
+
+// A person may have replaced the first model of the list, or the hub fallen back from it.
+export function answeringAi(step) {
+  const calls = (step.attempts || []).filter((a) => !a.side);
+  const call = calls.findLast((a) => step.currentAttemptIds?.includes(a.id)) || calls.findLast((a) => a.termination === 'running');
+  return call?.ai;
+}
+
+export function taskList(step) {
+  return Object.values((step && step.tasks) || {}).filter((t) => t && typeof t === 'object');
+}
+
+export function isParallel(node) {
+  return !!node && node.kind === 'implement' && !!node.implement && node.implement.mode === 'parallel';
+}
+
+export function planTasksOf(run, nodeId) {
+  const order = mainPathOf(run?.definition);
+  const before = order.slice(0, Math.max(0, order.indexOf(nodeId)));
+  const plans = (run?.artifacts || []).filter((a) => a.active && a.kind === 'plan' && before.includes(a.nodeId))
+    .sort((a, b) => before.indexOf(a.nodeId) - before.indexOf(b.nodeId) || a.version - b.version);
+  const tasks = plans.at(-1)?.tasks;
+  return tasks?.length ? tasks : [{ id: 'T1', title: t('show.wholeTask') }];
+}
+
+export function setKnownModels(models) {
+  state.knownModels = models;
+}
+
+export function modelFamily(ai, model) {
+  const parts = model.split('-');
+  return ai === 'gemini' && ROLE_EFFORT.test(parts.at(-1)) ? parts.slice(0, -1).join('-') : model;
+}
+
+export function shortModel(model) {
+  const name = model.split('-').filter((part) => part && !/^(gemini|gpt|claude|[0-9.]+)$/.test(part) && !ROLE_EFFORT.test(part)).at(-1);
+  return name ? name[0].toUpperCase() + name.slice(1) : model;
+}
+
+export function roleModelText(a) {
+  const family = modelFamily(a.ai, a.model);
+  const name = shortModel(a.model);
+  const first = state.knownModels?.[a.ai]?.list.flatMap((entry) => entry.options)
+    .find(({ model }) => shortModel(model) === name);
+  if (!first || modelFamily(a.ai, first.model) === family) return name;
+  const version = family.split('-').filter((part) => /^\d+(?:\.\d+)*$/.test(part)).join('.');
+  return version ? name + ' ' + version : family;
+}
+
+export function roleText(a) {
+  if (!a.model) return AI_NAMES[a.ai] || a.ai;
+  const embedded = a.ai === 'gemini' && a.model.split('-').find((part) => ROLE_EFFORT.test(part));
+  return [roleModelText(a), embedded || a.effort].filter(Boolean).join(' ');
+}
+
+export function roleListText(list) {
+  return list.map(roleText).join(' → ');
+}
+
+export function sameRole(a, b) {
+  return a.ai === b.ai && (a.model || '') === (b.model || '') && (a.effort || '') === (b.effort || '');
+}
+
+export const sameRoles = (a, b) => a.length === b.length && a.every((role, i) => sameRole(role, b[i]));
+
+export function orderedNodes(def) {
+  const nodes = def?.nodes || [];
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const path = mainPathOf(def);
+  const onPath = new Set(path);
+  return [...path.map((id) => byId.get(id)), ...nodes.filter((n) => !onPath.has(n.id))];
+}
+
+export function isWork(node) {
+  return ['chat', 'write', 'implement'].includes(node.kind);
+}
+
+export function stepsBefore(def, node) {
+  const nodes = orderedNodes(def);
+  return nodes.slice(0, Math.max(nodes.findIndex((n) => n.id === node.id), 0));
+}
+
+// Same rule as reviewTargetOf in src/flow/definition.ts.
+export function reviewTargetOf(def, node) {
+  return node.review?.target ?? (stepsBefore(def, node).some((n) => n.kind === 'implement') ? 'diff' : 'artifact');
+}
+
+export function artifactName(run, artifact) {
+  return artifact.kind === 'prior' ? t('reads.prior') : (nodeOf(run.definition, artifact.nodeId) || {}).label || artifact.nodeId;
+}
+
+export function stepLabel(run, nodeId) {
+  return nodeOf(run.definition, nodeId)?.label || nodeId;
+}
+
+// Reads what roleLabel in src/flow/roles.ts writes: a role without a model is only the name of its AI, and Gemini keeps the effort in the model.
+export function roleOfLabel(label) {
+  const [model, effort] = label.split(' ');
+  if (Object.hasOwn(AI_NAMES, model)) return { ai: model, ...(effort && { effort }) };
+  const ai = model.startsWith('gpt-') ? 'codex' : model.startsWith('gemini-') ? 'gemini' : 'claude';
+  return { ai, model, ...(effort && { effort }) };
+}

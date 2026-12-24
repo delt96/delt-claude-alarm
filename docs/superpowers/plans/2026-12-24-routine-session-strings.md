@@ -410,6 +410,7 @@
 | `action.loop_next_model` | 다음 모델로 | Next model |
 | `action.retry` | 다시 시도 | Try again |
 | `action.tier_up` | 등급 올려 다시({tier}) | Again, one tier up ({tier}) |
+| `action.tier_upAny` | 등급 올려 다시 | Again, one tier up |
 | `action.ask` | 사람에게 | Left to a person |
 | `action.use_model` | 다른 모델로 진행 | Another model |
 | `action.ignore_limit` | 한도 무시하고 진행 | Past the limit |

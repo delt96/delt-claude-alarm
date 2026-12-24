@@ -74,7 +74,7 @@ function mdFence(line) {
 }
 
 // Same as isBlank in src/flow/text.ts: the engine counts U+200B and U+2060 as blank, so a closing fence followed by them still closes.
-function isBlank(s) {
+export function isBlank(s) {
   return !/[^\s\u200B\u2060]/u.test(s);
 }
 
@@ -97,6 +97,22 @@ function mdColumns(s) {
   let width = 0;
   for (const c of s) width += c === '\t' ? 4 - (width % 4) : 1;
   return width;
+}
+
+// Same wrapper rule as parsePlanTasks in src/flow/tasks.ts: the engine parses a plan without its outer fence but stores the text as is.
+export function unwrapPlanFence(text) {
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+  const first = lines.findIndex((l) => !isBlank(l));
+  if (first === -1) return String(text ?? '');
+  let last = lines.length - 1;
+  while (last > first && isBlank(lines[last])) last--;
+  const opening = mdFence(lines[first].trim());
+  const closing = mdFence(lines[last].trim());
+  if (first < last && opening && opening.marker[0] === '`' && closing && ['', 'markdown', 'md'].includes(opening.info.toLowerCase())
+    && closing.marker.startsWith(opening.marker) && isBlank(closing.info)) {
+    return lines.slice(first + 1, last).join('\n');
+  }
+  return String(text ?? '');
 }
 
 function mdDedent(line, width) {

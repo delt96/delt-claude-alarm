@@ -8,19 +8,45 @@ import { FlowEngine } from '../src/flow/engine.js';
 import { isCopiedWait, servingRoles, waitLists } from '../src/flow/limit-wait.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
-import { reviewersOf } from '../src/flow/roles.js';
+import { reviewersOf, roleLabel } from '../src/flow/roles.js';
 import { nameKey } from '../src/flow/text.js';
 import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, StepState } from '../src/flow/types.js';
+// @ts-expect-error plain browser module without types
+import * as i18n from '../src/dashboard/js/i18n.js';
+// @ts-expect-error plain browser module without types
+import * as limits from '../src/dashboard/js/flow-limits.js';
+// @ts-expect-error plain browser module without types
+import * as markdown from '../src/dashboard/js/markdown.js';
+// @ts-expect-error plain browser module without types
+import * as model from '../src/dashboard/js/flow-model.js';
+// @ts-expect-error plain browser module without types
+import * as rules from '../src/dashboard/js/flow-rules.js';
+// @ts-expect-error plain browser module without types
+import * as flowText from '../src/dashboard/js/flow-text.js';
+// @ts-expect-error plain browser module without types
+import * as text from '../src/dashboard/js/text.js';
 
 const FLOW_HTML = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
 
-// The screens are inline-script HTML files; evaluate the marked helper block in a sandbox.
+const MODULES: Record<string, Record<string, unknown>> = {
+  'flow-limits.js': limits, 'flow-model.js': model, 'flow-rules.js': rules, 'flow-text.js': flowText,
+  'i18n.js': i18n, 'markdown.js': markdown, 'text.js': text,
+};
+
+// The modules live as long as this process, unlike those of a page that is opened anew.
+function resetModules() {
+  i18n.setLanguageSetting('ko');
+  model.setKnownModels(null);
+}
+
+// The page is an inline-script HTML file; evaluate the marked helper block in a sandbox that has the functions of the modules.
 // Top-level consts stay out of the sandbox global; list them in `expose` to read them.
 function loadHelpers(html: string, expose: string[] = []) {
   const start = html.indexOf('// --- flow helpers ---');
   const end = html.indexOf('// --- end flow helpers ---');
   assert.ok(start > 0 && end > start, 'flow helper anchors not found');
-  const ctx: Record<string, unknown> = {};
+  resetModules();
+  const ctx: Record<string, unknown> = Object.assign({}, ...Object.values(MODULES));
   vm.createContext(ctx);
   vm.runInContext(html.slice(start, end) + expose.map((name) => `;globalThis.${name} = ${name};`).join(''), ctx);
   return ctx as any;
@@ -83,6 +109,32 @@ function reviewChain() {
   def.edges.push({ from: 'review', to: 'implement', kind: 'reject' });
   return def;
 }
+
+test('the rules of the stops speak the chosen language', () => {
+  const { pauseActions } = rules;
+  const { setLanguageSetting } = i18n;
+  const run = sddRun();
+  paused(run, 'plan', { kind: 'failure', error: 'x' }, { status: 'failed' });
+  setLanguageSetting('ko');
+  assert.deepEqual(pauseActions(run.steps.plan, run).map((a: any) => a.label), ['다시 시도', '건너뛰기', '중단']);
+  setLanguageSetting('en');
+  assert.deepEqual(pauseActions(run.steps.plan, run).map((a: any) => a.label), ['Try again', 'Skip', 'Stop']);
+});
+
+test('the Flow page keeps no copy of what the modules have', () => {
+  const kept = [...FLOW_HTML.matchAll(/^ {2}(?:async )?function (\w+)|^ {2}const (\w+) = \(/gm)].map((m) => m[1] ?? m[2]);
+  const shared = Object.values(MODULES).flatMap(Object.keys);
+  assert.deepEqual(kept.filter((name) => shared.includes(name)), []);
+});
+
+test('a role label is read back', () => {
+  const roles = [
+    { ai: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' }, { ai: 'claude', model: 'opus', effort: 'high' },
+    { ai: 'gemini', model: 'gemini-4-neon-high' }, { ai: 'codex' },
+  ] as const;
+  assert.deepEqual(roles.map(roleLabel), ['gpt-6.2-sol xhigh', 'opus high', 'gemini-4-neon-high', 'codex']);
+  assert.deepEqual(roles.map((role) => model.roleOfLabel(roleLabel(role))), roles);
+});
 
 test('steps next to each other with the same phase share a row', () => {
   const { lanesOf } = loadHelpers(FLOW_HTML);
@@ -2330,6 +2382,21 @@ test('run history lists fallbacks and conductor lines', () => {
   assert.match(texts[4], / · 지휘 · /);
 });
 
+// The script without its import lines, and only the functions those lines name: one the page forgets to import is missing here too.
+function pageScript() {
+  const open = '<script type="module">';
+  const script = FLOW_HTML.slice(FLOW_HTML.indexOf(open) + open.length, FLOW_HTML.lastIndexOf('</script>'));
+  const imported: Record<string, unknown> = {};
+  const code = script.replace(/^import \{([^}]*)\} from '\/assets\/js\/([\w.-]+)';$/gm, (_, names: string, file: string) => {
+    for (const name of names.split(',').map((n) => n.trim()).filter(Boolean)) {
+      assert.ok(name in MODULES[file], `${file} has no ${name}`);
+      imported[name] = MODULES[file][name];
+    }
+    return '';
+  });
+  return { code: "'use strict';" + code, imported };
+}
+
 // Runs the whole inline script against a small fake page, so tests act only through the page, the socket and fetch.
 function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
   type El = ReturnType<typeof makeEl>;
@@ -2411,7 +2478,7 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
     };
     return el;
   };
-  const page = FLOW_HTML.slice(FLOW_HTML.indexOf('<body>'), FLOW_HTML.indexOf('<script'));
+  const page = FLOW_HTML.slice(FLOW_HTML.indexOf('<body>'), FLOW_HTML.indexOf('<script type="module">'));
   const fixed = new Map<string, El>();
   for (const [tag, id] of page.matchAll(/<[^>]*\bid="([^"]+)"[^>]*>/g)) fixed.set(id, makeEl(/\shidden[\s>]/.test(tag)));
   // Reassigning innerHTML replaces elements even when the new string is identical.
@@ -2452,8 +2519,10 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
   const window: any = eventTarget();
   window.parent = parent ?? window;
   const document = { ...eventTarget(), visibilityState: 'visible', documentElement: makeEl(), querySelector: $, createElement: () => makeEl(), activeElement: null as El | null };
-  vm.runInNewContext(FLOW_HTML.slice(FLOW_HTML.lastIndexOf('<script>') + 8, FLOW_HTML.lastIndexOf('</script>')), {
-    window, WebSocket: Socket, location: { protocol: 'http:', host: '127.0.0.1:7900' },
+  resetModules();
+  const { code, imported } = pageScript();
+  vm.runInNewContext(code, {
+    ...imported, window, WebSocket: Socket, location: { protocol: 'http:', host: '127.0.0.1:7900' },
     localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) },
     document,
     setInterval() {}, setTimeout: (fn: () => void) => { timers.push(fn); },

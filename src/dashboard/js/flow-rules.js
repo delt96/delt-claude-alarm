@@ -1,0 +1,205 @@
+import {
+  attemptsOfRun, describeHandle, isOpenAttempt, mainPathOf, nodeOf, reviewTargetOf, rolesOfNode, sameRoles, taskList,
+  taskReviewOf,
+} from './flow-model.js';
+import { t } from './i18n.js';
+
+// Same checks and order as FlowEngine.retryBlock: the engine refuses retry and skip for these.
+export function retryBlock(run, nodeId) {
+  const open = attemptsOfRun(run).filter(({ a }) => a.lane === undefined && (isOpenAttempt(a) || a.termination === 'abandoned'))
+    .map(({ step, a }) => t('block.call', { node: step.nodeId, n: a.no }));
+  const reason = run.steps[nodeId] && run.steps[nodeId].retryBlockedReason;
+  if (open.length > 0) return t('block.calls', { calls: open.join(', ') }) + (reason ? ': ' + reason : '');
+  return reason || null;
+}
+
+// Same checks as FlowEngine.skipRefusal.
+export function skipRefusal(run, step) {
+  const def = run.definition;
+  const pause = step.pause;
+  const node = nodeOf(def, step.nodeId);
+  if (node && node.kind === 'approve') return t('block.approve');
+  if (node && node.kind === 'implement' && node.implement && node.implement.mode === 'parallel') return t('block.parallel');
+  if ((step.attempts || []).some((a) => a.pendingCommit)) return t('block.commit');
+  if (pause && pause.kind === 'failure' && pause.permission) return t('block.permission');
+  if (pause && pause.kind === 'limit_wait' && !(node && node.kind === 'review')) return t('block.limit');
+  if (pause && pause.kind === 'recovery' && !run.worktree) return t('block.noFolder');
+  const order = mainPathOf(def);
+  const at = order.indexOf(step.nodeId);
+  const next = nodeOf(def, order[at + 1]);
+  const hasOtherWork = (before) => (run.artifacts || []).some((a) => a.active && (a.kind === 'prior'
+    || (a.nodeId !== step.nodeId && order.indexOf(a.nodeId) >= 0 && order.indexOf(a.nodeId) < order.indexOf(before)
+      && (nodeOf(def, a.nodeId) || {}).kind !== 'review')));
+  if (next && next.kind === 'approve' && !hasOtherWork(next.id)) return t('block.nothingToApprove');
+  if (!next || next.kind !== 'review') return null;
+  if (reviewTargetOf(def, next) === 'artifact') return hasOtherWork(next.id) ? null : t('block.nothingToReview');
+  if (!order.slice(0, at).some((id) => (nodeOf(def, id) || {}).kind === 'implement' && run.steps[id] && run.steps[id].status === 'done')) {
+    return t('block.nothingBuilt');
+  }
+  return null;
+}
+
+export function releaseAction(open, extra) {
+  const handles = open.flatMap(({ a }) => (a.handles || []).map(describeHandle));
+  const reasons = open.map(({ step, a }) => t('block.call', { node: step.nodeId, n: a.no }) + (a.error ? ': ' + a.error : ''));
+  const confirm = t('release.text', { n: open.length, handles: handles.length ? handles.join(', ') : t('release.noHandles') });
+  return { id: 'release', label: t('act.release'), via: 'decision', blocked: null, handles, reasons, confirm, ...extra };
+}
+
+export function rulingKey(runId, nodeId, visit, taskId) {
+  return runId + ':' + nodeId + ':' + (taskId ?? '') + ':' + visit;
+}
+
+export function rulingValue(pause, picks, id) {
+  const action = picks && Object.hasOwn(picks, id) ? picks[id] : pause.rulings.find((r) => r.id === id)?.action;
+  return action === 'fix' || action === 'keep' ? action : '';
+}
+
+export function rulingsReady(pause, picks) {
+  return pause.findings.every((f) => !!rulingValue(pause, picks, f.id));
+}
+
+export function conductorAskActions(pause) {
+  if (pause.kind !== 'conductor_ask') return [];
+  return [
+    { id: 'rule_findings', label: t('act.rule_findings'), via: 'decision', blocked: null },
+    { id: 'abort', label: t('act.abort'), via: 'resolve', blocked: null },
+  ];
+}
+
+export function pauseActions(step, run) {
+  const pause = step && step.pause;
+  if (!pause || !run) return [];
+  const act = (id, label, via, blocked) => ({ id, label, via, blocked: blocked || null });
+  switch (pause.kind) {
+    case 'limit_wait':
+      return [act('recheck', t('act.recheck'), 'resolve'), act('abort', t('act.abort'), 'resolve')];
+    case 'repo_changed':
+      return [act('continue', t('act.continue'), 'decision'), act('abort', t('act.abort'), 'resolve')];
+    case 'review_exhausted':
+      return [act('proceed', t('act.proceed'), 'decision'), act('extra_rework', t('act.extra_rework'), 'decision'), act('abort', t('act.abort'), 'resolve')];
+    case 'conductor_ask':
+      return conductorAskActions(pause);
+    case 'loop_max': {
+      const next = (step.loop?.rounds.at(-1)?.roleIndex ?? step.loop?.roleIndex ?? 0) + 1;
+      const blocked = next >= rolesOfNode(nodeOf(run.definition, step.nodeId)).length ? t('block.lastModel') : null;
+      return [act('loop_more', t('act.loop_more'), 'decision'), act('loop_next_model', t('act.loop_next_model'), 'decision', blocked), act('abort', t('act.abort'), 'resolve')];
+    }
+    case 'failure':
+    case 'recovery': {
+      if (pause.kind === 'recovery' && !run.worktree) {
+        return [act('abort', t('act.abort'), 'resolve'), act('cleanup', t('act.cleanup'), 'cleanup', run.finishedAt === undefined ? t('block.cleanLater') : null)];
+      }
+      const blocked = retryBlock(run, step.nodeId);
+      const actions = [
+        act('retry', t('act.retry'), 'resolve', blocked),
+        act('skip', t('act.skip'), 'resolve', blocked || skipRefusal(run, step)),
+        act('abort', t('act.abort'), 'resolve'),
+      ];
+      const open = attemptsOfRun(run).filter(({ a }) => isOpenAttempt(a));
+      if (open.length > 0 || pause.kind === 'recovery' || (step.attempts || []).some((a) => a.pendingCommit && blocked)) {
+        actions.push(act('recheck', t('act.recheckEnd'), 'resolve'));
+      }
+      if (open.length > 0) actions.push(releaseAction(open, { visit: pause.visit, nodeId: step.nodeId }));
+      return actions;
+    }
+    default:
+      return [];
+  }
+}
+
+export function runActions(run) {
+  if (!run || !run.steps) return [];
+  if (run.finishedAt === undefined) return [{ id: 'cancel', label: t('act.cancel'), via: 'cancel', blocked: null }];
+  const open = attemptsOfRun(run).filter(({ a }) => isOpenAttempt(a));
+  const actions = [];
+  // A finished run has no pause; the engine takes its pauseSeq as the visit so an old screen cannot release it.
+  if (open.length > 0) actions.push(releaseAction(open, { visit: run.pauseSeq, nodeId: open[0].step.nodeId }));
+  if (run.worktree || run.branch) {
+    actions.push({ id: 'cleanup', label: t('act.cleanup'), via: 'cleanup', blocked: open.length > 0 ? t('block.openCalls') : null });
+  }
+  return actions;
+}
+
+export function runBlockedReasons(metaFlow) {
+  if (!metaFlow) return [t('start.pickRoutine')];
+  const seenAiReasons = new Set();
+  const keepReason = (line) => {
+    const reason = line.match(/: ((?:Codex\(GPT\)|Gemini)가 꺼져 있음\(설정 > 작업 루틴의 "일을 맡길 AI"에서 켬\)|Claude 조합이 없음\(config\.json의 flow\.combos\))$/)?.[1];
+    if (!reason) return true;
+    if (seenAiReasons.has(reason)) return false;
+    seenAiReasons.add(reason);
+    return true;
+  };
+  const preflight = (metaFlow.preflight || []).filter(keepReason);
+  const reasons = (metaFlow.reasons || []).filter(keepReason);
+  return [...reasons, ...preflight];
+}
+
+// Same rule as taskRetryBlock in src/flow/parallel.ts.
+export function taskRetryBlock(step, taskId) {
+  const open = ((step && step.attempts) || []).filter((a) => a.lane === taskId && (isOpenAttempt(a) || a.termination === 'abandoned'))
+    .map((a) => t('block.taskCall', { n: a.no }));
+  const reason = step && step.tasks && step.tasks[taskId] && step.tasks[taskId].retryBlockedReason;
+  if (open.length > 0) return t('block.taskCalls', { task: taskId, calls: open.join(', ') }) + (reason ? ': ' + reason : '');
+  return reason || null;
+}
+
+export function taskPauseActions(run, step, taskId) {
+  const task = step && step.tasks && step.tasks[taskId];
+  const pause = task && task.pause;
+  if (!pause) return [];
+  const act = (id, label, via, blocked) => ({ id, label, via, taskId, visit: pause.visit, blocked: blocked || null });
+  switch (pause.kind) {
+    case 'conductor_ask':
+      return conductorAskActions(pause).map((a) => ({ ...a, taskId, visit: pause.visit }));
+    case 'merge_conflict':
+      return [act('rework_task', t('act.rework_task'), 'decision'), act('abort', t('act.abort'), 'resolve')];
+    case 'failure': {
+      const blocked = taskRetryBlock(step, taskId);
+      return [act('retry', t('act.retry'), 'resolve', blocked), ...(blocked ? [act('recheck', t('act.recheckEnd'), 'resolve')] : []), act('abort', t('act.abort'), 'resolve')];
+    }
+    case 'review_exhausted':
+      return [act('proceed', t('act.proceed'), 'decision'), act('extra_rework', t('act.extra_rework'), 'decision'), act('abort', t('act.abort'), 'resolve')];
+    case 'limit_wait':
+      return [act('recheck', t('act.recheck'), 'resolve'), act('abort', t('act.abort'), 'resolve')];
+    default:
+      return [];
+  }
+}
+
+export const pickedFor = (step, roles) => step.overrides?.find((o) => sameRoles(o.roles, roles))?.use;
+
+export function isCopiedWait(step) {
+  return step.pause?.kind === 'limit_wait' && !step.pause.blocked && taskList(step).some(({ pause }) => pause?.kind === 'limit_wait');
+}
+
+// Same rule as src/flow/limit-wait.ts: the hub refuses a choice that names other lists.
+export function waitLists(run, nodeId, pause) {
+  if (pause.blocked) return pause.blocked;
+  const lists = [];
+  for (const { roles, writes } of stepRoleLists(nodeOf(run.definition, nodeId))) {
+    const same = lists.find((l) => sameRoles(l.roles, roles));
+    if (same) same.writes ||= writes;
+    else lists.push({ roles, writes });
+  }
+  return lists.length === 1 ? lists : null;
+}
+
+// Same lists as roleLists in src/flow/roles.ts without the helpers, which a person's choice never changes.
+export function stepRoleLists(node) {
+  const works = node.kind === 'implement';
+  const { implement } = node;
+  const review = taskReviewOf(implement);
+  const lists = [];
+  const add = (roles, writes) => { if (roles !== undefined) lists.push({ roles, writes }); };
+  if (node.roles !== undefined || node.ai !== undefined) add(rolesOfNode(node), works);
+  if (node.kind === 'review') node.review?.more?.forEach((roles) => add(roles, false));
+  for (const roles of Object.values(implement?.tiers?.roles || {})) add(roles, works);
+  add(implement?.fixAll, works);
+  review?.reviewers.forEach((roles) => add(roles, false));
+  add(review?.recheck, false);
+  review?.fixRounds?.forEach(({ by }) => { if (Array.isArray(by)) add(by, works); });
+  add(implement?.loop?.judge, false);
+  return lists;
+}

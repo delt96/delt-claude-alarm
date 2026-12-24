@@ -1,4 +1,4 @@
-// Shared by test/dashboard-flow-markdown.test.ts (flow.html) and test/dashboard-markdown.test.ts (js/markdown.js): both run these inputs.
+// The inputs of test/dashboard-markdown.test.ts: every one of them is also checked for markup that is not allowed.
 import assert from 'node:assert/strict';
 
 export const BLOCK_INPUTS: string[] = [

@@ -33,6 +33,7 @@ function fresh() {
     lostField: null,  // the answer field that had the focus when it went: { key, act, caret }
     readingImages: {},  // sessionId -> FileReader
     usageLimits: null,
+    knownModels: null,  // the models each AI offers, for telling apart two with the same short name
     workflows: [],
     canConfigure: false,
     routinesOffered: false,
