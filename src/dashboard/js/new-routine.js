@@ -5,7 +5,7 @@ import { stepRoleText } from './flow-text.js';
 import { t } from './i18n.js';
 import { lock } from './presses.js';
 import { refresh } from './render.js';
-import { drawRepoAdd, initRepoAdd } from './repo-add.js';
+import { drawRepoAdd, dropRepoAdd, initRepoAdd } from './repo-add.js';
 import { request, wordsOf } from './request.js';
 import { needMeta } from './routine-meta.js';
 import { routineName, selectRun } from './runs.js';
@@ -31,21 +31,23 @@ function saveLast({ defId, repoId, docDirId }) {
 
 // Only what has not been chosen yet is filled in: a push must not turn the choice into another one right before Start.
 function fillChoices(meta) {
-  const { newRun } = state;
+  const { newRun, routineMeta } = state;
+  if (newRun.docDirId !== null && !meta.docDirs.includes(newRun.docDirId)) newRun.docsShown = true;
+  if (newRun.recheck && !routineMeta.outdated && !routineMeta.reading && !routineMeta.error) {
+    newRun.recheck = false;
+    dropGoneChoices(meta);
+  }
   const added = newRun.added && meta.repos.find((id) => newRun.added.includes(id));
   if (added) Object.assign(newRun, { repoId: added, added: null });
   const last = readLast();
   const first = (ids, wanted) => (ids.includes(wanted) ? wanted : ids[0] ?? null);
   newRun.defId ??= first(startableIds(meta), last.defId);
   if (!newRun.added) newRun.repoId ??= first(meta.repos, last.repoId);
-  // There is no place to choose the only one.
-  if (meta.docDirs.length < 2) newRun.docDirId = meta.docDirs[0] ?? null;
   newRun.docDirId ??= first(meta.docDirs, last.docDirId);
 }
 
-function dropGoneChoices() {
-  const { newRun, routineMeta: { value: meta } } = state;
-  if (!meta) return;
+function dropGoneChoices(meta) {
+  const { newRun } = state;
   if (!startableIds(meta).includes(newRun.defId)) newRun.defId = null;
   if (!meta.repos.includes(newRun.repoId)) newRun.repoId = null;
   if (!meta.docDirs.includes(newRun.docDirId)) newRun.docDirId = null;
@@ -53,9 +55,9 @@ function dropGoneChoices() {
 
 // What Start would send, or null while it cannot start
 function startBody() {
-  const { newRun: { defId, repoId, docDirId, starting }, routineMeta: { value: meta } } = state;
+  const { newRun: { defId, repoId, docDirId, starting, recheck }, routineMeta: { value: meta, reading } } = state;
   const instruction = $('#startRequest').value;
-  if (starting || !meta || !instruction.trim() || !startableIds(meta).includes(defId)) return null;
+  if (starting || (recheck && reading) || !meta || !instruction.trim() || !startableIds(meta).includes(defId)) return null;
   return meta.repos.includes(repoId) && meta.docDirs.includes(docDirId) ? { defId, instruction, repoId, docDirId } : null;
 }
 
@@ -136,11 +138,11 @@ export function drawNewRoutine() {
   drawNotes(routineMeta);
   drawChoices(meta?.flows ?? []);
   drawRepoBox(meta);
-  const { repoId, docDirId } = state.newRun;
+  const { repoId, docDirId, docsShown } = state.newRun;
   drawSelect($('#startRepo'), meta?.repos ?? [], repoId);
   $('#startRepo').hidden = !meta?.repos.length;
   drawSelect($('#startDoc'), meta?.docDirs ?? [], docDirId);
-  $('#startDocs').hidden = !(meta?.docDirs.length > 1);
+  $('#startDocs').hidden = !(meta?.docDirs.length > (docsShown ? 0 : 1));
   drawStart();
 }
 
@@ -165,33 +167,37 @@ async function start() {
   const box = $('#startRequest');
   if (!error) {
     saveLast(body);
+    newRun.docsShown = false;
     if (box.value === body.instruction) box.value = '';
   }
   refresh('new');
-  if (!error && state.runsOffered && state.view === 'new' && !state.reader && !isWriting()) openRun(run.id);
+  const isHere = state.view === 'new' && !$('#newRoutine').hidden && !state.reader;
+  if (!error && state.runsOffered && isHere && !isWriting()) openRun(run.id);
 }
 
-async function addRepo(body) {
+async function addRepo(body, isDropped) {
   const { newRun, repoAdds, routineMeta } = state;
+  newRun.repoChosen = false;
   const answer = await request('/api/settings/features/flow/repos', body);
   // Whoever typed one that is there already wanted to use it. Of several that were picked none has been added then.
   const ids = answer.error ? body.path !== undefined && answer.id !== undefined && [answer.id] : answer.ids;
   if (!ids) return answer;
-  choose({ repoId: null, added: ids });
-  repoAdds.new.open = false;
+  if (!isDropped()) {
+    if (!newRun.repoChosen) choose({ repoId: null, added: ids });
+    repoAdds.new.open = false;
+  }
   // A read that goes on is followed by another one: the hub tells of the change before it answers.
-  if (!routineMeta.reading && newRun.added) routineMeta.outdated = true;
+  if (!routineMeta.reading && !ids.every((id) => routineMeta.value?.repos.includes(id))) routineMeta.outdated = true;
   refresh('new');
-  if ([document.body, ...$('#startRepoAdd').querySelectorAll('*')].includes(document.activeElement)) {
+  // Whoever has opened the box again meanwhile is writing in it.
+  if (!isDropped() && [document.body, ...$('#startRepoAdd').querySelectorAll('*')].includes(document.activeElement)) {
     $($('#startRepo').hidden ? '#startAddRepo' : '#startRepo').focus();
   }
   return { ids };
 }
 
 function closeRepoAdd() {
-  Object.assign(state.repoAdds.new, { open: false, picker: null, error: null });
-  state.repoAdds.new.parts.path.value = '';
-  refresh('new');
+  dropRepoAdd('new');
   $('#startAddRepo').focus();
 }
 
@@ -210,7 +216,7 @@ function moveChoice(event) {
 export function initNewRoutine() {
   onView('new', () => {
     if (state.routineMeta.error) state.routineMeta.outdated = true;
-    dropGoneChoices();
+    state.newRun.recheck = true;
     refresh('new');
   });
   initRepoAdd('new', { root: $('#startRepoAdd'), saved: () => [], add: addRepo });
@@ -228,7 +234,7 @@ export function initNewRoutine() {
     state.repoAdds.new.parts.path.focus();
   });
   $('#startAddClose').addEventListener('click', closeRepoAdd);
-  $('#startRepo').addEventListener('change', ({ target }) => choose({ repoId: target.value, added: null }));
+  $('#startRepo').addEventListener('change', ({ target }) => choose({ repoId: target.value, added: null, repoChosen: true }));
   $('#startDoc').addEventListener('change', ({ target }) => choose({ docDirId: target.value }));
   $('#startGo').addEventListener('click', start);
   $('#startHolders').addEventListener('click', ({ target }) => {

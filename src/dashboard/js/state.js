@@ -6,6 +6,7 @@ const repoAdd = () => ({
   open: false,  // only in New: the box was asked for
   picker: null,  // the repositories found inside a typed folder: { rows, picked, note }
   adding: false,
+  asked: null,  // stands for the request that the box waits for, null once the box was closed
   error: null,
   parts: null,  // these three are given by initRepoAdd()
   saved: null,
@@ -95,6 +96,9 @@ function fresh() {
       defId: null,  // null until there is one to choose
       repoId: null,
       docDirId: null,
+      recheck: false,  // choices that are gone are to be dropped once the routines have been read again
+      repoChosen: false,  // a person chose a repository since the last one was added
+      docsShown: false,  // the only document folder is another one than before
       added: null,  // the ids of repositories just added, until the list that holds them has been read
       starting: false,
       error: null,

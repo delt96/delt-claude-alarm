@@ -30,13 +30,25 @@ function closePicker(place) {
   refresh(place);
 }
 
+// Closes the box of New. An answer that is still out then belongs to nothing.
+export function dropRepoAdd(place) {
+  const adds = state.repoAdds[place];
+  Object.assign(adds, { open: false, picker: null, error: null, asked: null });
+  adds.parts.path.value = '';
+  refresh(place);
+}
+
+// Resolves to null when the box was closed in the meantime.
 async function send(place, body) {
   const adds = state.repoAdds[place];
-  Object.assign(adds, { adding: true, error: null });
+  const asked = {};
+  Object.assign(adds, { adding: true, error: null, asked });
   refresh(place);
-  const answer = await adds.add(body);
+  const answer = await adds.add(body, () => adds.asked !== asked);
   adds.adding = false;
-  return answer;
+  if (adds.asked === asked) return answer;
+  refresh(place);
+  return null;
 }
 
 async function addTyped(place) {
@@ -45,6 +57,7 @@ async function addTyped(place) {
   const path = box.value;
   closePicker(place);
   const answer = await send(place, { path });
+  if (!answer) return;
   if (!answer.error) {
     if (box.value === path) box.value = '';
   } else if (!openPicker(place, path, answer)) adds.error = answer.error;
@@ -56,7 +69,9 @@ async function addPicked(place) {
   const { picker, parts } = adds;
   const typed = parts.path.value;
   const paths = picker.rows.map(({ path }) => path).filter((path) => picker.picked.has(path));
-  const { error = null } = await send(place, { paths });
+  const answer = await send(place, { paths });
+  if (!answer) return;
+  const { error = null } = answer;
   adds.error = error;
   refresh(place);
   if (error) return;
@@ -113,8 +128,8 @@ export function drawRepoAdd(place, { disabled }) {
 }
 
 // The box for a path and the list of what was found inside a folder, drawn with the drawing named like the place.
-// root holds the elements by data-repo, saved() tells the repositories whose paths are known, and add(body) sends and
-// resolves to the answer.
+// root holds the elements by data-repo, saved() tells the repositories whose paths are known, and add(body,
+// isDropped) sends and resolves to the answer.
 export function initRepoAdd(place, { root, saved, add }) {
   const parts = Object.fromEntries([...root.querySelectorAll('[data-repo]')].map((el) => [el.dataset.repo, el]));
   Object.assign(state.repoAdds[place], { parts, saved, add });

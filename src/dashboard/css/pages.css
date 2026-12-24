@@ -55,9 +55,12 @@ label.lb[for="startRequest"] { margin-top: 0; }
 .start-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: end; }
 .start-line select { width: 100%; }
 .start-line .lb { margin-top: 10px; }
-.start-line .btn { grid-column: 2; min-width: 120px; }
+.start-line .btn { min-width: 120px; }
 #startDocs { grid-column: 1; }
-#startDocs:not([hidden]) + .btn { grid-row: 2; }
+@media (min-width: 721px) {
+  .start-line .btn { grid-column: 2; }
+  #startDocs:not([hidden]) + .btn { grid-row: 2; }
+}
 #startHolders .txt { color: var(--text); }
 
 .tabs { display: flex; gap: 20px; margin: 14px 0 20px; border-bottom: 1px solid var(--border); }
@@ -157,7 +160,6 @@ label.lb[for="startRequest"] { margin-top: 0; }
   .lbrow .txt, .routine > .txt, .start-notes .txt, #startHolders .txt { min-height: 44px; }
   .routine [role="radio"] { min-height: 44px; }
   .start-line { grid-template-columns: minmax(0, 1fr); }
-  .start-line .btn { grid-column: 1; grid-row: auto !important; }
   .codex-line { flex-direction: column; align-items: stretch; }
   .codex-line select { max-width: none; }
 }

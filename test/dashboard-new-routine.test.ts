@@ -87,19 +87,20 @@ test('a repository in use names the run that holds it', async () => {
 });
 
 test('a start that ends after the person went elsewhere stays in the list', async () => {
-  for (const next of ['a session', 'the next request']) {
+  for (const next of ['a session', 'the next request', 'the Claude tab']) {
     const page = await openNewRoutine({ sessions: [session()] });
     const hub = deferred();
     page.reply(RUNS, () => hub.answer);
     page.type('#startRequest', 'New work');
     await page.click('#startGo');
     if (next === 'a session') await page.click('[data-id="s1"]');
+    else if (next === 'the Claude tab') await page.click('#claudeNewTab');
     else page.type('#startRequest', 'And then');
     hub.resolve({ status: 201, body: { run: sddRun({ id: 'new1' }) } });
     await page.push(sddRun({ id: 'new1' }));
     assert.equal(page.state.selectedRun, null, next);
     assert.ok(page.$('[data-id="run:new1"]'));
-    assert.deepEqual([page.state.view, page.$('#startRequest').value], next === 'a session' ? ['chat', ''] : ['new', 'And then']);
+    assert.deepEqual([page.state.view, page.$('#startRequest').value], { 'a session': ['chat', ''], 'the next request': ['new', 'And then'], 'the Claude tab': ['new', ''] }[next]);
   }
 });
 
@@ -138,6 +139,30 @@ test('what was chosen never turns into something else before Start', async () =>
   page.meta.repos = ['web', 'api'];
   await page.receive({ type: 'flow_config' });
   assert.equal(page.$('#startGo').disabled, true);
+});
+
+test('choices that went away while New was not shown are made anew', async () => {
+  for (const way of ['Settings', 'the Claude tab']) {
+    const page = await openNewRoutine({ meta: { flows: [entry('sdd'), entry('flow')], repos: ['app', 'web'], docDirs: ['docs', 'vault'] } });
+    page.type('#startRequest', 'New work');
+    await page.click(way === 'Settings' ? '#settingsButton' : '#claudeNewTab');
+    page.meta.flows[0].preflight = [OFF];
+    Object.assign(page.meta, { repos: ['web'], docDirs: ['vault'] });
+    await page.receive({ type: 'flow_config' });
+    await page.click(way === 'Settings' ? '#newButton' : '#routineNewTab');
+    assert.deepEqual([checked(page), page.$('#startRepo').value, page.$('#startGo').disabled], [['flow'], 'web', false], way);
+    assert.deepEqual([page.$('#startDocs').hidden, page.$('#startDoc').value], [false, 'vault'], 'another folder is shown');
+  }
+});
+
+test('another document folder is used only once it was chosen', async () => {
+  const page = await openNewRoutine();
+  page.type('#startRequest', 'New work');
+  page.meta.docDirs = ['vault'];
+  await page.receive({ type: 'flow_config' });
+  assert.deepEqual([page.$('#startDocs').hidden, page.$('#startDoc').value, page.$('#startGo').disabled], [false, '', true]);
+  await change(page, '#startDoc', 'vault');
+  assert.deepEqual([page.$('#startDocs').hidden, page.$('#startGo').disabled], [false, false]);
 });
 
 test('an added repository is picked, the topmost of several, and one that is there already is picked too', async () => {
@@ -189,6 +214,29 @@ test('nothing starts in the old repository while the added one is still being re
   read.resolve({ body: { ...page.meta, repos: ['app', 'one'] } });
   await page.receive({ type: 'nobody_listens' });
   assert.deepEqual([page.$('#startRepo').value, page.$('#startGo').disabled], ['one', false]);
+});
+
+test('an answer to Add picks nothing once the person has gone on', async () => {
+  for (const next of ['cancelled', 'chosen']) {
+    for (const taken of [true, false]) {
+      const page = await openNewRoutine({ features: ['feature_settings'], meta: { repos: ['app', 'web'] } });
+      const hub = deferred();
+      page.reply(REPOS, () => hub.answer);
+      await page.click('#startAddRepo');
+      page.type('#startRepoAdd [data-repo="path"]', 'C:\\work\\one');
+      await page.click('#startRepoAdd [data-repo="add"]');
+      if (next === 'cancelled') await page.click('#startAddClose');
+      await change(page, '#startRepo', 'web');
+      if (taken) page.meta.repos.push('one');
+      hub.resolve(taken ? { body: { ids: ['one'] } } : { status: 400, body: { error: 'Folder not found' } });
+      await page.receive({ type: 'nobody_listens' });
+      const why = `${next}, ${taken}`;
+      assert.equal(page.$('#startRepo').value, 'web', why);
+      assert.equal([...page.$('#startRepo').options].some((o: any) => o.value === 'one'), taken, why);
+      if (page.$('#startRepoAdd').hidden) await page.click('#startAddRepo');
+      assert.equal(page.text('#startRepoAdd [data-repo="error"]'), next === 'chosen' && !taken ? 'Folder not found' : '', why);
+    }
+  }
 });
 
 test('without a repository the box is open', async () => {

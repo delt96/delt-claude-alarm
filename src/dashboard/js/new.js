@@ -65,6 +65,7 @@ function drawTabs() {
 
 function showTab(name) {
   state.newTab = name;
+  if (name === 'routine') state.newRun.recheck = true;
   refresh('new');
 }
 
