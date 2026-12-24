@@ -16,7 +16,7 @@
   --fail: #c62828; --fail-ink: #fff; --bad-text: #b3211f; --note: #7a4b00;
   --me: #e2e6ea; --code: #e4e5e6; --scrim: rgb(15 18 19 / .45);
   --r-card: 0px; --r-ctl: 3px; --r-seg: 0px;
-  --fs: 13px; --fs-s: 12px; --fs-title: 16px; --fs-read: 14px; --lh-read: 1.66; --row-pad: 7px 16px; --gut: 20px;
+  --fs: 13px; --fs-s: 12px; --fs-title: 16px; --fs-read: 14px; --lh-read: 1.66; --row-pad: 7px 16px; --gut: 20px; --line: 854px;
 }
 
 [data-theme="dark"] {

@@ -12,14 +12,13 @@
 .btn.advised { border-color: var(--note); color: var(--note); font-weight: 600; }
 .btn.armed { border-color: var(--bad-text); color: var(--bad-text); font-weight: 600; }
 
-.talk { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
-/* Beside the text, not at the far edge of a wide window. */
-.to-bottom { position: absolute; bottom: 12px; left: calc(min(100%, 940px) - var(--gut) - 32px); border: 1px solid var(--control); background: var(--surface); box-shadow: 0 2px 8px rgb(0 0 0 / .18); }
+.talk { container-type: inline-size; position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.to-bottom { position: absolute; bottom: 12px; right: var(--gut); border: 1px solid var(--control); background: var(--surface); box-shadow: 0 2px 8px rgb(0 0 0 / .18); }
 
 .ent { display: grid; grid-template-columns: 46px minmax(0, 1fr); }
 .ent + .ent { margin-top: 18px; }
 .ent > time { color: var(--muted); line-height: 22px; }
-.me { justify-self: end; max-width: 82%; padding: 9px 13px; border-radius: var(--r-card); background: var(--me); white-space: pre-wrap; }
+.me { justify-self: end; max-width: min(82%, 700px); padding: 9px 13px; border-radius: var(--r-card); background: var(--me); white-space: pre-wrap; }
 .me img { display: block; max-width: 100%; margin-top: 4px; }
 .noimage { display: block; color: var(--muted); }
 .who { display: flex; align-items: center; gap: 10px; min-height: 22px; color: var(--muted); }
@@ -34,6 +33,8 @@
 
 .md { font-size: var(--fs-read); line-height: var(--lh-read); }
 .md > * + * { margin-top: .72em; }
+/* Lines of text stay short enough to read. Code and tables take all the width there is. */
+.ent .md > :not(pre, .tbl) { max-width: var(--line); }
 .md :is(h1, h2, h3, h4, h5, h6) { font-size: inherit; line-height: 1.4; font-weight: 650; letter-spacing: -.01em; }
 .md h1 { font-size: 24px; line-height: 1.35; font-weight: 680; letter-spacing: -.018em; }
 .md h2 { font-size: 19px; }
@@ -99,7 +100,7 @@
 .choice[aria-pressed="true"]::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 2px; background: var(--focus); }
 .choice b { font-weight: 550; }
 .choice span { display: block; }
-.given { width: fit-content; max-width: 82%; padding: 6px 11px; background: var(--me); white-space: pre-wrap; }
+.given { width: fit-content; max-width: min(82%, 700px); padding: 6px 11px; background: var(--me); white-space: pre-wrap; }
 .ask-error { color: var(--bad-text); }
 .ent .asked { margin-top: 10px; }
 .ent .outcome { margin-top: 8px; }
@@ -124,7 +125,6 @@
   .ent > time { line-height: 18px; }
   .ent > time:empty { display: none; }
   .me { max-width: 92%; }
-  .to-bottom { left: auto; right: var(--gut); }
   .mention { min-height: 44px; }
   .ask { padding-top: 12px; }
   .choice { min-height: 44px; }

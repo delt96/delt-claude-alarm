@@ -84,6 +84,14 @@ test('the column scrolls and the usage stays below it', async () => {
   assert.match(styles('rail.css', '#notesButton'), /display: none;/);
 });
 
+// Layout cannot be tried without a browser. This pins what makes the messages end where the message box ends.
+test('the conversation is as wide as the message box, and only its text keeps to short lines', () => {
+  assert.doesNotMatch(styles('layout.css', '.col'), /max-width/);
+  assert.match(styles('layout.css', '.stream .col'), /padding-right: calc\(var\(--gut\) - 100cqw \+ 100%\);/);
+  assert.match(styles('chat.css', '.talk'), /container-type: inline-size;/);
+  assert.match(styles('chat.css', '.ent .md > :not(pre, .tbl)'), /max-width: var\(--line\);/);
+});
+
 test('a long name in the column is cut, and what stands beside it stays whole', () => {
   for (const selector of ['.wf-name', '.wf-session', '.wf-line > span:first-child']) {
     assert.match(styles('rail.css', selector), /overflow: hidden;.*text-overflow: ellipsis; white-space: nowrap;/, selector);

@@ -3,6 +3,7 @@
 .pagehead .icon { width: 36px; height: 36px; margin: 0 -8px 0 auto; }
 .page { flex: 1; min-height: 0; overflow-y: auto; }
 .page .col { padding-block: 0 40px; }
+#newBody { max-width: 940px; }
 #settingsBody { max-width: 760px; }
 
 #newBody h2 { margin: 26px 0 4px; font-size: 15px; font-weight: 650; }

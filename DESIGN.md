@@ -119,6 +119,7 @@ spacing:
   row: 7px 16px
   side: 272px
   rail: 304px
+  line: 854px
 
 components:
   row:
@@ -177,7 +178,7 @@ components:
   message:
     columns: "시각 46px, 내용. 720px 이하에서는 시각이 위로 올라간다"
     gap: 18px
-    mine: "{colors.me}, {rounded.card}, 9px 13px, 오른쪽 정렬, 최대 82%"
+    mine: "{colors.me}, {rounded.card}, 9px 13px, 오른쪽 정렬, 최대 82%이고 700px을 넘지 않는다"
     reply: "바탕 없음, 이름 600과 종류 {colors.muted}, 6px 아래 {typography.reading}"
   floating:
     description: "언급 목록과 맨 아래로 버튼처럼 다른 내용 위에 뜬 것"
@@ -306,7 +307,8 @@ components:
 |---|---|---|
 | 가운데와 답하는 자리의 좌우 여백 | `gut` | 20px, 720px 이하에서 16px |
 | 목록 줄의 안쪽 여백 | `row-pad` | 7px 16px |
-| 가운데 내용의 최대 폭 | | 대화 940px, 설정 760px |
+| AI의 답에서 글줄의 최대 폭 | `line` | 854px. 표와 코드는 가운데의 폭을 모두 쓴다 |
+| 가운데 내용의 최대 폭 | | 대화는 제한 없음(오른쪽 끝을 입력칸과 맞춘다), 새로 만들기 940px, 설정 760px |
 | 모서리 | `r-card`, `r-ctl`, `r-seg` | 상자 0px, 버튼과 입력칸 3px, 단계 띠 0px |
 
 구역은 1px 선과 여백으로 나눈다. 그림자는 화면 위에 뜬 것(읽기 창, 고르는 목록, 맨 아래로 버튼)에만 쓴다.
