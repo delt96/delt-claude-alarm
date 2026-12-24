@@ -84,6 +84,7 @@ The list on the left has every session. The conversation is in the middle, with 
 
 - **Yellow means something waits for you.** A session that asks for permission, asks a question or waits for input says so in its row, with how long it has waited. The same request is above the message box once you pick the session (see [Permission Relay](#permission-relay) and [Questions](#questions)). Replies you have not read yet are a number in the row.
 - **New** shows the commands that connect a Claude session, and starts a Codex conversation (see [Codex Sessions](#codex-sessions)). **Routines** and **Settings** are at the bottom of the list. Each opens in the middle; **×** leads back to the conversation.
+- **Notifications** collect what comes in from the sessions you are not looking at. Opening a session, from the list or by clicking one of its notifications, takes its notifications away, and so does answering the request they are about. Replies, requests and questions of the conversation in front of you do not become notifications. What is told only there, such as the result of **/compact**, stays at least until it has been on the screen.
 - Double-click a name, in the list or above the conversation, to rename a session. Drag a row by its handle to reorder. Names, order, conversations and the theme are kept in the browser.
 - What you type stays with its session when you go to another one, until you reload the page.
 - In a narrow window the right column folds away; the button at the top right of the conversation and **Notifications** at the bottom of the list open it, and the usage moves below the list. On a phone the list and the conversation take turns.
@@ -332,7 +333,7 @@ The paths are absolute, and they include the Node that ran the install (the hub'
 
 Approve or deny Claude's tool calls remotely — from the dashboard or your phone — without `--dangerously-skip-permissions`.
 
-When Claude wants to run a tool (Bash, Write, Edit, etc.), a permission request appears above the message box of its session with **Allow / Deny** buttons, and in the notifications.
+When Claude wants to run a tool (Bash, Write, Edit, etc.), a permission request appears above the message box of its session with **Allow / Deny** buttons, and in the notifications while you are not looking at that session.
 
 - **Enter** allows and **Esc** denies the oldest request of the session you are looking at, but only while the message box is empty and has no image, the focus is not on another button, link or list, and the buttons of that request are in view. With text in the box, **Enter** sends it. The buttons show **(Enter)** and **(Esc)** while the keys work.
 - A request you answered in Claude's terminal goes away by itself. With several requests open at once, one that you answered there stays until you have answered all of them, or until you click **Already answered** on it. If a single request stays (for example because the session runs an older claude-alarm), **Already answered** clears it and sends nothing to the session.

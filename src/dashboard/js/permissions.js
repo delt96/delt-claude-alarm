@@ -1,7 +1,7 @@
 import { showAnswerNotSent } from './composer.js';
 import { readingHtml } from './conversation.js';
 import { t } from './i18n.js';
-import { flashTitle, notify } from './notifications.js';
+import { flashTitle, markRead, notify } from './notifications.js';
 import { refresh } from './render.js';
 import { on, send } from './socket.js';
 import { state } from './state.js';
@@ -120,16 +120,22 @@ export const findPermission = ({ sessionId, requestId }) => state.permissionRequ
 function take({ sessionId, requestId, toolName, description, inputPreview, timestamp, choices }) {
   const request = {
     requestId, toolName, description, inputPreview, timestamp, choices: choices ?? null,
-    resolved: false, behavior: null, sent: null, outcome: null,
+    resolved: false, sent: null, outcome: null,
   };
   const known = findPermission({ sessionId, requestId });
   if (known) Object.assign(known, request);
   else (state.permissionRequests[sessionId] ??= []).push(request);
 }
 
-function settle(message, result) {
+// One that nobody answered in time is not: whoever was away learns of it only from its notification.
+function wasAnswered(message) {
+  const { resolved, outcome } = findPermission(message);
+  return resolved && outcome !== 'expired';
+}
+
+function settle(message, outcome = null) {
   const request = findPermission(message);
-  if (request) Object.assign(request, { resolved: true, behavior: null, outcome: null, ...result });
+  if (request) Object.assign(request, { resolved: true, outcome });
 }
 
 const redraw = () => refresh('sessions', 'dock', 'notifications');
@@ -141,7 +147,7 @@ function answer(message, taken) {
 }
 
 export function answerPermission(sessionId, requestId, behavior) {
-  answer({ type: 'permission_response', sessionId, requestId, behavior }, (message) => settle(message, { behavior }));
+  answer({ type: 'permission_response', sessionId, requestId, behavior }, (message) => settle(message));
 }
 
 export function choosePermission(sessionId, requestId, choiceId) {
@@ -149,20 +155,23 @@ export function choosePermission(sessionId, requestId, choiceId) {
 }
 
 export function dismissPermission(sessionId, requestId) {
-  answer({ type: 'permission_dismiss', sessionId, requestId }, (message) => settle(message, { outcome: 'dismissed' }));
+  answer({ type: 'permission_dismiss', sessionId, requestId }, (message) => settle(message, 'dismissed'));
 }
 
 const summary = ({ toolName, description }) => writeOut(`${toolName}: ${description}`);
 
 function tell(note) {
-  notify({ level: 'warning', ...note });
+  notify({ level: 'warning', inChat: true, ...note });
   flashTitle(note.title);
 }
 
 function tellFound(requests) {
   const told = requests.slice(0, 3).map(summary);
   if (requests.length > 3) told.push(t('perm.more', { n: requests.length - 3 }));
-  tell({ sessionId: requests[0].sessionId, title: t('perm.restored', { n: requests.length }), message: told.join(' · '), time: Date.now() });
+  tell({
+    sessionId: requests[0].sessionId, title: t('perm.restored', { n: requests.length }), message: told.join(' · '), time: Date.now(),
+    isOver: () => requests.every((request) => findPermission(request).resolved),
+  });
 }
 
 // Nobody has pressed anything, so the view and the focus stay where they are.
@@ -170,7 +179,7 @@ function chooseIfNone({ sessionId }) {
   if (state.selectedSession !== null || !state.sessions[sessionId]) return;
   state.selectedSession = sessionId;
   state.scrollToEnd = true;
-  if (conversationVisible()) state.unread[sessionId] = 0;
+  if (conversationVisible()) markRead(sessionId);
   refresh('conversation', 'commands', 'composer', 'context');
 }
 
@@ -178,23 +187,26 @@ export function initPermissions() {
   on('permission_request', (message) => {
     take(message);
     if (!message.restored) {
-      tell({ sessionId: message.sessionId, title: t('perm.notice'), message: summary(message), time: message.timestamp, permRequestId: message.requestId });
+      tell({
+        sessionId: message.sessionId, title: t('perm.notice'), message: summary(message), time: message.timestamp, permRequestId: message.requestId,
+        isOver: () => wasAnswered(message),
+      });
     }
     chooseIfNone(message);
     redraw();
   });
   on('permission_response', (message) => {
-    settle(message, { behavior: message.behavior });
+    settle(message);
     redraw();
   });
   on('permission_resolved', (message) => {
-    settle(message, { outcome: message.state });
+    settle(message, message.state);
     redraw();
   });
   on('permission_pending', ({ requests }) => {
     const found = requests.filter((request) => !findPermission(request));
     for (const sessionId of Object.keys(state.permissionRequests)) {
-      for (const { requestId } of openPermissions(sessionId)) settle({ sessionId, requestId }, { outcome: 'expired' });
+      for (const { requestId } of openPermissions(sessionId)) settle({ sessionId, requestId }, 'expired');
     }
     requests.forEach(take);
     if (found.length) tellFound(found);

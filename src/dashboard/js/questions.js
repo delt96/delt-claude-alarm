@@ -79,7 +79,7 @@ export function fillQuestion(card, message) {
 
 function changed() {
   saveMessages();
-  refresh('sessions', 'conversation');
+  refresh('sessions', 'conversation', 'notifications');
 }
 
 // The line under the message box is also used for messages and images, which have to stay.
@@ -138,8 +138,9 @@ const firstLine = ({ questions }) => {
   return questions.length > 1 ? `${line} ${t('ask.more', { n: questions.length - 1 })}` : line;
 };
 
-function tell(sessionId, title, message) {
-  notify({ sessionId, title, message, level: 'warning', time: Date.now() });
+function tell(questions, title, message) {
+  const isOver = () => !questions.some((question) => isOpen(find(question) ?? {}));
+  notify({ sessionId: questions[0].sessionId, title, message, level: 'warning', time: Date.now(), inChat: true, isOver });
   flashTitle(title);
 }
 
@@ -162,7 +163,7 @@ export function initQuestions() {
   on('question', (message) => {
     const known = find(message) !== undefined;
     take(message);
-    if (!known) tell(message.sessionId, t('ask.notice'), firstLine(message));
+    if (!known) tell([message], t('ask.notice'), firstLine(message));
     changed();
   });
   on('questions_pending', ({ requests }) => {
@@ -175,7 +176,7 @@ export function initQuestions() {
       const card = take(request);
       if (request.sending) Object.assign(card, { state: 'sending', answers: request.answers ?? null, source: request.source ?? null });
     }
-    if (found.length) tell(found[0].sessionId, t('ask.restored', { n: found.length }), found.slice(0, 3).map(firstLine).join(' · '));
+    if (found.length) tell(found, t('ask.restored', { n: found.length }), found.slice(0, 3).map(firstLine).join(' · '));
     clearAnswerError();
     changed();
   });

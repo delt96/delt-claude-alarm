@@ -2,6 +2,7 @@ import { $, keyed, setText } from './dom.js';
 import { messageTime } from './format.js';
 import { t } from './i18n.js';
 import { renderMarkdown } from './markdown.js';
+import { markRead } from './notifications.js';
 import { isOpen, questionHtml } from './questions.js';
 import { refresh, register } from './render.js';
 import { agentName, chosenSession, displayName, saveName } from './sessions.js';
@@ -173,8 +174,7 @@ export function initConversation() {
   new ResizeObserver(() => settleMessagesScroll(stream)).observe(stream);
   $('#toBottom').addEventListener('click', () => stream.scrollTo({ top: stream.scrollHeight, behavior: 'smooth' }));
   onView('chat', () => {
-    if (state.selectedSession !== null) state.unread[state.selectedSession] = 0;
-    refresh('sessions');
+    if (state.selectedSession !== null) markRead(state.selectedSession);
     settleMessagesScroll(stream);
   });
   on('reply_from_session', ({ sessionId, content, timestamp }) => addMessage(sessionId, { from: 'session', content, time: timestamp }));

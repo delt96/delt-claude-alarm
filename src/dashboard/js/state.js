@@ -11,7 +11,7 @@ function fresh() {
     notifications: [],
     unread: {},
     waitingReply: {},
-    permissionRequests: {},  // sessionId -> [{ requestId, toolName, description, inputPreview, timestamp, resolved, behavior }]
+    permissionRequests: {},  // sessionId -> [{ requestId, toolName, description, inputPreview, timestamp, resolved, outcome }]
     sessionMeta: { names: {}, order: [] },  // custom names + order, keyed by volatile sessionId
     codexAdapters: [],
     creating: null,  // the folder of the Codex chat that is being created
@@ -65,7 +65,6 @@ function fresh() {
     pane: 'list',  // 'list' | 'main'
     railOpen: false,
     railOpener: null,  // the button that opened the right column
-    unseenNotifications: 0,
     lastNotification: 0,  // the id of the newest one
     flash: null,  // what flashes in the title: { text }
     drafts: {},  // sessionId -> { text, image }

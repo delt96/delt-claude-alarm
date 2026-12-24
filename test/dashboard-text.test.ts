@@ -138,7 +138,7 @@ test('resetState makes new objects', () => {
   state.extra = 1;
   resetState();
   assert.deepEqual([state.messages, state.sessionMeta, state.drafts, 'extra' in state], [{}, { names: {}, order: [] }, {}, false]);
-  assert.deepEqual([state.view, state.pane, state.connected, state.railOpen, state.unseenNotifications, state.languageSetting], ['chat', 'list', false, false, 0, 'auto']);
+  assert.deepEqual([state.view, state.pane, state.connected, state.railOpen, state.notifications, state.languageSetting], ['chat', 'list', false, false, [], 'auto']);
 });
 
 test('nothing touches the page while it loads', async (tc) => {

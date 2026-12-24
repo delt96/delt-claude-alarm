@@ -2,6 +2,7 @@ import { composerIsEmpty } from './composer.js';
 import { $, keyed, setText } from './dom.js';
 import { formatTokens } from './format.js';
 import { t } from './i18n.js';
+import { markRead } from './notifications.js';
 import { refresh, register } from './render.js';
 import { on } from './socket.js';
 import { saveMessages, saveSessionMeta, state } from './state.js';
@@ -59,8 +60,8 @@ function openSession(id) {
     return false;
   }
   state.scrollToEnd = true;
-  state.unread[id] = 0;
   state.messages[id] ??= [];
+  markRead(id);
   redraw();
   // On a phone the focus brings up the keyboard, over the conversation that was just opened.
   if (!isPhone()) $('#msgInput').focus();

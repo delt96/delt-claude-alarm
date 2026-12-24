@@ -804,7 +804,7 @@ test('Codex requests have the choices they came with and nothing else', async ()
   assert.doesNotMatch(cards(page)[0].textContent, /List files/);
 });
 
-test('Allow and Deny send the verdict, and the hub has the last word', async () => {
+test('Allow and Deny send the verdict, and a request that is sent again waits once more', async () => {
   const page = await open();
   await page.receive(ask('r1'));
   await page.receive(ask('r2'));
@@ -813,8 +813,6 @@ test('Allow and Deny send the verdict, and the hub has the last word', async () 
   await press(page, button(page, 'r2', 'deny'));
   assert.deepEqual(answers(page), [{ type: 'permission_response', sessionId: 's1', requestId: 'r2', behavior: 'deny' }]);
   assert.equal(cards(page).length, 1);
-  await page.receive({ type: 'permission_response', sessionId: 's1', requestId: 'r2', behavior: 'allow' });
-  assert.equal(page.state.permissionRequests.s1[1].behavior, 'allow');
   await page.receive(ask('r2', { restored: true }));
   assert.equal(cards(page).length, 2, 'the answer never arrived');
   await press(page, button(page, 'r1', 'allow'));
@@ -880,23 +878,23 @@ test('a request missing after a reconnect is marked expired', async () => {
 test('requests found after a reconnect share one notification', async () => {
   const page = await open();
   const notes = () => page.state.notifications.map((n: any) => [n.sessionId, n.title, n.message, n.level]);
-  const some = (...ids: string[]) => ids.map((id) => listed(command(id, { description: 'Run ' + id + '?' })));
+  const some = (...ids: string[]) => ids.map((id) => listed(command(id, { sessionId: 's2', description: 'Run ' + id + '?' })));
   await page.receive({ type: 'permission_pending', requests: some('r1', 'r2', 'r3') });
-  assert.deepEqual(notes(), [['s1', '3 permission request(s) waiting', 'Command: Run r1? · Command: Run r2? · Command: Run r3?', 'warning']]);
+  assert.deepEqual(notes(), [['s2', '3 permission request(s) waiting', 'Command: Run r1? · Command: Run r2? · Command: Run r3?', 'warning']]);
   await page.receive({ type: 'permission_pending', requests: some('r1', 'r2', 'r3') });
   await page.receive({ type: 'permission_pending', requests: [] });
   assert.equal(notes().length, 1, 'known ones are not told again');
   await page.receive({ type: 'permission_pending', requests: some('r4') });
-  assert.deepEqual(notes()[0], ['s1', '1 permission request(s) waiting', 'Command: Run r4?', 'warning'], 'one alone is counted the same way');
+  assert.deepEqual(notes()[0], ['s2', '1 permission request(s) waiting', 'Command: Run r4?', 'warning'], 'one alone is counted the same way');
   await page.receive({ type: 'permission_pending', requests: some('a', 'b', 'c', 'd', 'e') });
-  assert.deepEqual(notes()[0], ['s1', '5 permission request(s) waiting', 'Command: Run a? · Command: Run b? · Command: Run c? · and 2 more', 'warning']);
+  assert.deepEqual(notes()[0], ['s2', '5 permission request(s) waiting', 'Command: Run a? · Command: Run b? · Command: Run c? · and 2 more', 'warning']);
 });
 
 test('a new request has its own notification, one that is sent again has none', async () => {
   const page = await open();
-  await page.receive(ask('r1', { timestamp: 5 }));
-  await page.receive(ask('r2', { timestamp: 6 }));
-  await page.receive(ask('r3', { restored: true }));
+  await page.receive(ask('r1', { sessionId: 's2', timestamp: 5 }));
+  await page.receive(ask('r2', { sessionId: 's2', timestamp: 6 }));
+  await page.receive(ask('r3', { sessionId: 's2', restored: true }));
   assert.deepEqual(page.state.notifications.map((n: any) => [n.title, n.message, n.level, n.time, n.permRequestId]),
     [['Permission request', 'Bash: List files', 'warning', 6, 'r2'], ['Permission request', 'Bash: List files', 'warning', 5, 'r1']]);
 });
@@ -1296,12 +1294,13 @@ test('the line about a refused answer goes with the question, other lines stay',
 
 test('questions have their notifications: each new one, and one for all that are found later', async () => {
   const page = await open();
-  await page.receive(question('q'));
-  await page.receive(question('q'));
-  await page.receive(question('one', [naming]));
+  const other = { sessionId: 's2' };
+  await page.receive(question('q', undefined, other));
+  await page.receive(question('q', undefined, other));
+  await page.receive(question('one', [naming], other));
   const notes = () => page.state.notifications.map((n: any) => [n.sessionId, n.title, n.message, n.level]);
-  assert.deepEqual(notes(), [['s1', 'Question', 'What name?', 'warning'], ['s1', 'Question', 'Which color? (+1 more)', 'warning']]);
-  const pending = [question('q'), question('n1', undefined, { sessionId: 's2' }), question('n2', [naming])].map((q) => ({ ...listed(q), sending: false }));
+  assert.deepEqual(notes(), [['s2', 'Question', 'What name?', 'warning'], ['s2', 'Question', 'Which color? (+1 more)', 'warning']]);
+  const pending = [question('q', undefined, other), question('n1', undefined, other), question('n2', [naming], other)].map((q) => ({ ...listed(q), sending: false }));
   await page.receive({ type: 'questions_pending', requests: pending });
   assert.deepEqual([notes().length, notes()[0]], [3, ['s2', '2 question(s) waiting', 'Which color? (+1 more) · What name?', 'warning']]);
   await page.receive({ type: 'questions_pending', requests: pending });

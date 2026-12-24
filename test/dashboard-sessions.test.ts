@@ -111,14 +111,13 @@ test('the hub decides whether a request is answered', async () => {
   const page = await openDashboard({ sessions: [session()] });
   const request = () => page.state.permissionRequests.s1[0];
   await page.receive(ask('r1'));
-  Object.assign(request(), { resolved: true, behavior: 'allow' });
   await page.receive({ type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'deny' });
-  assert.deepEqual([request().resolved, request().behavior], [true, 'deny']);
+  assert.equal(request().resolved, true);
   assert.equal(waits(page, 's1'), false);
   await page.receive(ask('r1', { restored: true }));
   assert.equal(waits(page, 's1'), true, 'it was not answered after all');
   assert.equal(page.state.permissionRequests.s1.length, 1);
-  assert.deepEqual([request().resolved, request().behavior, request().outcome], [false, null, null]);
+  assert.deepEqual([request().resolved, request().outcome], [false, null]);
   await page.receive({ type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'dismissed' });
   assert.deepEqual([request().resolved, request().outcome], [true, 'dismissed']);
   await page.receive({ type: 'permission_resolved', sessionId: 's9', requestId: 'r1', state: 'expired' });

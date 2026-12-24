@@ -7,18 +7,29 @@ import { CROSS, displayName, selectSession } from './sessions.js';
 import { on } from './socket.js';
 import { state } from './state.js';
 import { esc, stripMarkdown } from './text.js';
-import { railVisible } from './views.js';
+import { conversationVisible, railVisible } from './views.js';
 
 const SHOWN = 50;
 const FLASH_MS = 500;
 const FLASHES_FOR_MS = 30_000;
 
 // The texts stay in the language they came in.
-export function notify(note) {
-  state.notifications.unshift({ id: ++state.lastNotification, ...note });
-  state.unseenNotifications++;
-  refresh('notifications', 'unseen');
+// inChat: the conversation of the session tells the same, so nobody who has it in sight needs the notification.
+// isOver() tells that what it asks for has been answered. Such a one is only left out: a request can come back.
+export function notify({ inChat = false, isOver = () => false, ...note }) {
+  if (inChat && note.sessionId === state.selectedSession && conversationVisible()) return;
+  state.notifications.unshift({ id: ++state.lastNotification, seen: false, inChat, isOver, ...note });
+  refresh('notifications');
 }
+
+// For a session whose conversation has come into sight. What only a notification tells stays until it was on the screen.
+export function markRead(sessionId) {
+  state.unread[sessionId] = 0;
+  state.notifications = state.notifications.filter((note) => note.sessionId !== sessionId || !(note.inChat || note.seen));
+  refresh('sessions', 'notifications');
+}
+
+const current = () => state.notifications.filter(({ isOver }) => !isOver());
 
 export function flashTitle(text) {
   // While it flashes, document.title may hold the flashing text: only a flash that starts anew reads the real title.
@@ -45,10 +56,9 @@ export function flashTitle(text) {
   state.flash = flash;
 }
 
-function outcomeOf({ resolved, behavior, outcome, sent }) {
-  if (!resolved) return sent === null ? null : 'perm.sentShort';
-  if (behavior) return behavior === 'allow' ? 'perm.allowed' : 'perm.denied';
-  return outcome === 'expired' ? 'perm.expired' : 'perm.resolved';
+function outcomeOf({ resolved, sent }) {
+  if (resolved) return 'perm.expired';
+  return sent === null ? null : 'perm.sentShort';
 }
 
 function requestHtml(request) {
@@ -78,19 +88,20 @@ function noteHtml({ id, sessionId, title, message, level, time, permRequestId })
 function drawNotes() {
   const list = $('#notesList');
   const before = [...list.children];
-  const count = state.notifications.length;
+  const shown = current().slice(0, SHOWN);
   keepFocus($('#notes'), () => {
-    keyed(list, state.notifications.slice(0, SHOWN), { key: ({ id }) => id, html: noteHtml });
-    $('#notesClear').hidden = !count;
-    $('#notesEmpty').hidden = count > 0;
+    keyed(list, shown, { key: ({ id }) => id, html: noteHtml });
+    $('#notesClear').hidden = !shown.length;
+    $('#notesEmpty').hidden = shown.length > 0;
   });
   if (before.length !== list.children.length || before.some((note, at) => note !== list.children[at])) restClicks('notes');
 }
 
 // What comes while the column is in sight is seen at once.
 function drawUnseen() {
-  if (railVisible()) state.unseenNotifications = 0;
-  const count = state.unseenNotifications;
+  const notes = current();
+  if (railVisible()) for (const note of notes) note.seen = true;
+  const count = notes.filter(({ seen }) => !seen).length;
   $('#notesCount').hidden = !count;
   setText($('#notesCount'), count ? String(count) : '');
 }
@@ -114,7 +125,10 @@ function press(target) {
 }
 
 export function initNotifications() {
-  register('notifications', drawNotes);
+  register('notifications', () => {
+    drawNotes();
+    drawUnseen();
+  });
   register('unseen', drawUnseen);
   // Whoever clears the list presses × again and again, each time right after a notification has gone.
   guardClicks('notes', $('#notes'), press, '[data-act="dismiss"], [data-act="clear"]');
@@ -126,6 +140,6 @@ export function initNotifications() {
     notify({ sessionId, title, message, level: level ?? 'info', time: timestamp });
   });
   on('reply_from_session', ({ sessionId, content, timestamp }) => {
-    notify({ sessionId, title: t('note.reply'), message: content.slice(0, 100), level: 'info', time: timestamp });
+    notify({ sessionId, title: t('note.reply'), message: content.slice(0, 100), level: 'info', time: timestamp, inChat: true });
   });
 }
