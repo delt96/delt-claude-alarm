@@ -41,6 +41,7 @@ test('the past runs lead into one run and back', async () => {
   assert.equal(page.text('#pastButton'), 'Past runs 2');
   await page.click('#pastButton');
   same(page.document.activeElement, page.$('#readerBody'));
+  assert.deepEqual(texts(page, '#reader h1'), ['Past runs']);
   assert.equal(rowsOfPast(page).length, 2);
   assert.match(page.text('#pastRows'), /Approve plan/);
   page.$('#pastRepo').value = 'other';
@@ -67,7 +68,7 @@ test('releasing shows the calls that are left and names the run as it is', async
     assert.match(page.text('#detailFolder'), /Cannot be cleaned up|Can be cleaned up once/);
     assert.equal(page.$('#detailFolder [data-act="cleanup"]').disabled, true);
     await press(page, '#detailFolder [data-act="askRelease"]');
-    assert.match(page.text('#detailFolder'), /Releases 1 AI calls.*process 4321/);
+    assert.match(page.text('#detailFolder'), /Releases 1 AI call that is .*process 4321/);
     await press(page, '#detailFolder [data-act="keep"]');
     assert.equal(page.$('#detailFolder [data-act="release"]'), null);
     await press(page, '#detailFolder [data-act="askRelease"]');
@@ -220,24 +221,6 @@ test('files that could not be read are named', async () => {
   await page.receive({ type: 'flow_runs', runs: [flowCard(sddRun())], pauseAt: DEFAULT_PAUSE_AT, problems: [unreadableRun('a<b>')] });
   await page.click('#pastButton');
   assert.match(page.text('#readerBody'), /^Some run files could not be read: a<b>\.json/);
-});
-
-test('texts of a run are text in the table and in the history', async () => {
-  const evil = '<img src=x onerror=alert(1)>';
-  const run = withLeftCall(finishedRun({ id: 'r1', instruction: evil, defId: 'mine', defName: evil, repoId: evil, branch: evil, baseCommit: evil }), { error: evil, model: evil });
-  for (const node of run.definition.nodes) Object.assign(node, { label: evil, instruction: evil });
-  run.steps.plan.retryBlockedReason = evil;
-  run.conductor = { log: [ruled({ nodeId: 'plan', taskId: evil, decision: evil, reason: evil })] };
-  run.decisions = [{ nodeId: 'plan', visit: 1, action: 'reject', comment: evil, active: true, at: Date.now() }];
-  const page = await openRoutines({ language: 'en', runs: [run] });
-  await page.click('#pastButton');
-  assert.ok(rowsOfPast(page)[0].textContent.includes(evil));
-  await page.click(rowsOfPast(page)[0]);
-  await press(page, '#readerBody [data-node="plan"]');
-  await press(page, '#detailFolder [data-act="askRelease"]');
-  assert.ok(texts(page, '#detailHistory li').some((text) => text.includes(evil)));
-  assert.match(page.text('#detailStep'), /Why it cannot be tried again/);
-  assert.equal(page.document.querySelectorAll('#reader img').length, 0);
 });
 
 test('a run is opened from its conversation, and one that cannot be read says why', async () => {

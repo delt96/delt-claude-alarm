@@ -4,7 +4,7 @@
 
 - **고치는 방법**: 이 표의 문구를 바꾸면 된다. 배포하기 전까지 언제든 바꿀 수 있고, 배포 직전에 표와 코드를 다시 맞춘다
 - 정해진 이름은 "작업 루틴 / Routine"과 "오케스트레이션"이다. 나머지는 모두 바꿀 수 있다
-- `{…}`는 화면에서 값으로 바뀌는 자리다. 두 언어에 같은 것이 있어야 한다. `{step}`은 사용자가 지은 단계 이름, `{model}`은 `Sol xhigh` 같은 모델 이름이다. 뒤에 붙는 조사가 이름에 따라 달라지지 않게 썼다
+- `{…}`는 화면에서 값으로 바뀌는 자리다. 두 언어에 같은 것이 있어야 한다. 영어의 `{n:finding/findings}`는 `{n}`이 1이면 앞, 아니면 뒤의 말이 된다. `{step}`은 사용자가 지은 단계 이름, `{model}`은 `Sol xhigh` 같은 모델 이름이다. 뒤에 붙는 조사가 이름에 따라 달라지지 않게 썼다
 - 표에 없는 것: 허브가 보낸 이유와 오류 문장(한국어 그대로), 모델·루틴·단계·저장소의 이름, 명령어
 - 먼저 볼 만한 묶음은 "기다리는 이유", "답하는 자리", "새로 만들기", "허브가 밖으로 보내는 글"이다. "예전 화면과 함께 쓰는 글"의 한국어는 지금 Flow 화면에 있는 글을 옮긴 것이다
 
@@ -78,9 +78,9 @@
 | `talk.pass` | 검토 | {n}회 통과 | round {n} passed |
 | `talk.reject` | 검토 | {n}회 반려 | round {n} rejected |
 | `talk.partly` | 일부만 답하고 건너뛴 검토 | {n}회 건너뜀(일부만 검토) | round {n} skipped, partly reviewed |
-| `talk.findings` | 검토 뒤 | 지적 {n}건 | {n} findings |
+| `talk.findings` | 검토 뒤 | 지적 {n}건 | {n} {n:finding/findings} |
 | `talk.back` | 되돌린 단계 | 되돌림 → {step} | back to {step} |
-| `talk.tasksDone` | 구현이 끝난 줄 | 작업 {n}개 끝남 | {n} tasks done |
+| `talk.tasksDone` | 구현이 끝난 줄 | 작업 {n}개 끝남 | {n} {n:task/tasks} done |
 | `talk.fellBack` | 한도로 넘긴 것 | {from} 한도 초과, 대신 {to} | {from} was over its limit, {to} took over |
 | `talk.conductor` | 지휘자의 다음 수. {decision}은 `action.…` | 지휘자: {decision} | Conductor: {decision} |
 | `talk.ruled` | 지휘자의 지적 판정 | 지휘자가 지적 판정: 고침 {fix}, 둠 {keep} | Conductor ruled: fix {fix}, keep {keep} |
@@ -130,9 +130,9 @@
 | `dock.approve` | 노란 줄. {name}은 문서를 만든 단계 | 승인할까요? {name} v{n} | Approve {name} v{n}? |
 | `dock.limit_wait` | 노란 줄 | {step}, 사용량 한도에서 멈췄습니다 | {step} is paused at a usage limit |
 | `dock.repo_changed` | 노란 줄 | 구현하는 동안 원본 저장소가 바뀌었습니다 | The source repository changed meanwhile |
-| `dock.review_exhausted` | 노란 줄 | {step}, {n}번 되돌린 뒤에도 지적이 남았습니다 | {step} still has findings after {n} reworks |
+| `dock.review_exhausted` | 노란 줄 | {step}, {n}번 되돌린 뒤에도 지적이 남았습니다 | {step} still has findings after {n} {n:rework/reworks} |
 | `dock.conductor_ask` | 노란 줄 | {step}의 지적을 어떻게 할지 정해 주세요 | Decide on the findings of {step} |
-| `dock.loop_max` | 노란 줄 | {step}, {n}바퀴를 돌고도 끝나지 않았습니다 | {step} is not finished after {n} rounds |
+| `dock.loop_max` | 노란 줄 | {step}, {n}바퀴를 돌고도 끝나지 않았습니다 | {step} is not finished after {n} {n:round/rounds} |
 | `dock.failure` | 노란 줄 | {step}, 실패했습니다 | {step} failed |
 | `dock.permission` | 노란 줄 | {step}, 허용되지 않아 시작하지 못했습니다 | {step} is not allowed to start |
 | `dock.recovery` | 노란 줄 | {step}, 허브가 재시작되어 멈췄습니다 | {step} was cut off by a restart of the hub |
@@ -148,7 +148,7 @@
 | `dock.approveNext` | 승인 옆 | 승인하면 {step} 단계로 넘어갑니다 | Approving goes on to {step} |
 | `dock.endNext` | 마지막 단계일 때 | 이 단계가 마지막입니다 | This is the last step |
 | `dock.toApprove` | 카드 | 승인할 것 | To approve |
-| `dock.tasks` | 카드 | 작업 {n}개 | {n} tasks |
+| `dock.tasks` | 카드 | 작업 {n}개 | {n} {n:task/tasks} |
 | `dock.read` | 카드의 버튼 | 읽기 | Read |
 | `dock.repoNote` | 원본이 바뀜 | 무엇이 바뀌었는지는 저장되지 않습니다. 직접 확인한 뒤 계속하거나 중단하세요 | What changed is not kept. Check it yourself, then go on or stop |
 | `dock.repo` | 원본이 바뀜 | 저장소 | Repository |
@@ -241,7 +241,7 @@
 | `limit.ignore` | 한도 무시 | {models}. 바닥나면 다시 멈춤 | {models}. Stops again when it runs out |
 | `limit.skipTo` | 건너뛰기 | 검토하지 않은 채 {step} 단계로 넘어감 | Goes on to {step} without the review |
 | `limit.skipEnd` | 건너뛰기, 마지막 단계 | 검토하지 않은 채 끝남 | Ends without the review |
-| `limit.skipKeeps` | 건너뛰기, 답한 검토자가 있음 | {text}. 답한 {n}명의 의견은 남음 | {text}. The {n} answers so far are kept |
+| `limit.skipKeeps` | 건너뛰기, 답한 검토자가 있음 | {text}. 답한 {n}명의 의견은 남음 | {text}. The {n} {n:answer/answers} so far {n:is/are} kept |
 | `limit.noFullAccess` | 고를 수 없는 이유 | 구현 전체 권한이 꺼져 있음 | Full access for implementation is off |
 | `limit.geminiWrite` | 고를 수 없는 이유 | Gemini 구현 쓰기를 실측으로 확인하지 못함 | Gemini has not been measured to write safely |
 | `limit.used5h` | 사용량 | 5시간 {n}% 사용 | 5-hour {n}% used |
@@ -320,7 +320,7 @@
 | `rail.swapped` | 메모 | 한도 때문에 {from} 대신 일함 | in place of {from}, over its limit |
 | `rail.ignored` | 메모 | 한도 기준을 무시함 | went past the limit |
 | `rail.skipped` | 메모 | 건너뜀 | skipped |
-| `rail.back` | 메모 | {n}번 되돌아옴 | came back {n} times |
+| `rail.back` | 메모 | {n}번 되돌아옴 | came back {n} {n:time/times} |
 | `usage.pauseAt` | 5시간 값에 마우스를 올렸을 때 | 작업 루틴은 {n}%에서 멈춥니다 | Routines pause at {n}% |
 
 ## 새로 만들기
@@ -332,7 +332,7 @@
 | `start.requestHint` | 칸 | 무엇을 만들거나 고칠지 적으세요. 이미 쓴 설계가 있으면 그대로 붙여 넣어도 됩니다 | Say what to build or fix. You can paste a design you already have |
 | `start.firstLine` | 칸 아래 | 첫 줄이 목록의 제목이 됩니다 | The first line becomes the title in the list |
 | `start.routine` | 칸 이름 | 작업 루틴 | Routine |
-| `start.steps` | 루틴의 줄 | {n}단계 | {n} steps |
+| `start.steps` | 루틴의 줄 | {n}단계 | {n} {n:step/steps} |
 | `start.blocked` | 시작할 수 없는 루틴 | 시작할 수 없음: {reason} | Cannot start: {reason} |
 | `start.openSettings` | 위 문구 뒤, 문제 안내 뒤 | 설정 열기 | Open Settings |
 | `start.repo` | 칸 이름 | 저장소 | Repository |
@@ -375,7 +375,7 @@
 | `outcome.stale` | 무효 | Not used |
 | `step.pending` | 대기 | Not started |
 | `step.running` | 진행 | Running |
-| `step.awaiting` | 대기 | Waiting |
+| `step.awaiting` | 답을 기다림 | Waiting |
 | `step.done` | 완료 | Done |
 | `step.failed` | 실패 | Failed |
 | `step.skipped` | 건너뜀 | Skipped |
@@ -445,7 +445,7 @@
 | `block.lastModel` | 다음 모델이 없음 | There is no next model |
 | `block.cleanLater` | 중단한 뒤에 정리할 수 있음 | Can be cleaned up once the run is stopped |
 | `block.openCalls` | 종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음 | Cannot be cleaned up while AI calls are not confirmed to have ended |
-| `release.text` | 종료를 확인하지 못한 AI 호출 {n}개를 해제합니다. 남은 핸들: {handles}. 해제하면 저장소 예약이 풀리고 이 실행은 다시 시도할 수 없습니다. 그 호출이 아직 돌고 있다면 직접 끝내야 합니다. | Releases {n} AI calls that are not confirmed to have ended. What is left: {handles}. This frees the repository, and the run cannot be tried again. If such a call still runs, you have to end it yourself. |
+| `release.text` | 종료를 확인하지 못한 AI 호출 {n}개를 해제합니다. 남은 핸들: {handles}. 해제하면 저장소 예약이 풀리고 이 실행은 다시 시도할 수 없습니다. 그 호출이 아직 돌고 있다면 직접 끝내야 합니다. | Releases {n} AI {n:call/calls} that {n:is/are} not confirmed to have ended. What is left: {handles}. This frees the repository, and the run cannot be tried again. If such a call still runs, you have to end it yourself. |
 | `release.noHandles` | 핸들 없음(끝났는지 확인할 방법이 없음) | nothing to check them by |
 | `handle.process` | 프로세스 {pid} | process {pid} |
 | `handle.codex` | Codex 턴 {id} | Codex turn {id} |
@@ -454,18 +454,18 @@
 
 | 열쇠 | 한국어 | English |
 |---|---|---|
-| `show.needYou` | {status} · 확인 필요 {n} | {status} · {n} need you |
-| `show.tasks` | 작업 {run}개 진행 · {wait}개 확인 필요 · {merged}/{total} 합침 | {run} tasks running · {wait} need you · {merged}/{total} merged |
+| `show.needYou` | {status} · 확인 필요 {n} | {status} · {n} {n:needs/need} you |
+| `show.tasks` | 작업 {run}개 진행 · {wait}개 확인 필요 · {merged}/{total} 합침 | {run} {run:task/tasks} running · {wait} {wait:needs/need} you · {merged}/{total} merged |
 | `show.wholeTask` | 전체 작업 | The whole work |
 | `show.afterEarlier` | 앞 작업 | the ones before |
-| `how.loop` | 반복 · 최대 {n}바퀴 | Loop · up to {n} rounds |
+| `how.loop` | 반복 · 최대 {n}바퀴 | Loop · up to {n} {n:round/rounds} |
 | `how.parallel` | 동시에 · 최대 {n} | In parallel · up to {n} |
 | `how.sequential` | 순서대로 | One by one |
-| `how.tiers` | {text} · 등급 {n} | {text} · {n} tiers |
-| `how.reviewers` | {text} · 리뷰 {n}명 | {text} · {n} reviewers |
+| `how.tiers` | {text} · 등급 {n} | {text} · {n} {n:tier/tiers} |
+| `how.reviewers` | {text} · 리뷰 {n}명 | {text} · {n} {n:reviewer/reviewers} |
 | `how.review` | {text} · 작업마다 리뷰 | {text} · a review for each task |
 | `onfail.ask` | 멈추고 묻기 | Stop and ask |
-| `onfail.retry` | {n}회 다시 시도 뒤 묻기 | Try again {n} times, then ask |
+| `onfail.retry` | {n}회 다시 시도 뒤 묻기 | Try again {n} {n:time/times}, then ask |
 | `onfail.skip` | 건너뛰기 | Skip |
 | `info.kind` | 종류 | Kind |
 | `info.reviewer` | 검토자 | Reviewer |
@@ -479,9 +479,9 @@
 | `info.mode` | 방식 | How |
 | `info.oneByOne` | 작업 하나씩 순서대로 | One task after another |
 | `info.loop` | 반복 | Loop |
-| `info.loopText` | 최대 {n}바퀴 | up to {n} rounds |
+| `info.loopText` | 최대 {n}바퀴 | up to {n} {n:round/rounds} |
 | `info.taskReview` | 작업마다 리뷰 | Review of each task |
-| `info.taskReviewText` | 검토자 {n}명 · 되돌림 {m}회 | {n} reviewers · {m} reworks |
+| `info.taskReviewText` | 검토자 {n}명 · 되돌림 {m}회 | {n} {n:reviewer/reviewers} · {m} {m:rework/reworks} |
 | `info.tiers` | 등급 | Tiers |
 | `info.tiersText` | {n}개 | {n} |
 | `info.conductor` | 지휘자 | Conductor |
@@ -509,7 +509,7 @@
 | `who.instead` | {model} 대신(사용자) | in place of {model} (by you) |
 | `who.ignored` | 한도 무시(사용자) | past the limit (by you) |
 | `who.fix` | 수정 {n}회차 | fix round {n} |
-| `who.asks` | 묻기 {n}회(B) | asked {n} times (B) |
+| `who.asks` | 묻기 {n}회(B) | asked {n} {n:time/times} (B) |
 | `reads.changes` | 이 실행의 코드 변경 전체 | all code changes of this run |
 | `reads.result` | 앞 단계 결과 | the result before it |
 | `reads.resultOf` | 앞 단계 결과 ({name}) | the result before it ({name}) |
@@ -519,7 +519,7 @@
 
 | 열쇠 | 한국어 | English |
 |---|---|---|
-| `log.findings` | 리뷰 지적 {n}건: {decision} | {n} findings: {decision} |
+| `log.findings` | 리뷰 지적 {n}건: {decision} | {n} {n:finding/findings}: {decision} |
 | `log.brief` | 브리프 보강: {decision} | Note for the task: {decision} |
 | `log.ask` | 구현 AI 질문 → 지휘자가 답함 | The worker asked, the conductor answered |
 | `log.opinion` | {text} (의견만) | {text} (opinion only) |

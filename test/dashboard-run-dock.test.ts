@@ -293,6 +293,23 @@ test('a run the conductor looks at can still be answered and is not yellow', asy
   assert.equal(total(page), 1);
 });
 
+test('a task can be answered while the conductor looks at its step', async () => {
+  const run = sddRun({ current: 'implement' });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  run.definition.nodes.find(({ id }) => id === 'implement')!.implement = { mode: 'parallel' };
+  Object.assign(run.steps.implement, {
+    status: 'failed', pause: { kind: 'failure', error: 'whole', visit: 5, since: run.updatedAt, judging: true },
+    tasks: { T1: { status: 'failed', failures: 1, conflictRounds: 0, keptBranches: [], pause: { kind: 'failure', error: 'one', visit: 4, since: run.updatedAt } } },
+  });
+  const page = await openRun(run);
+  assert.deepEqual([page.text('#runWaitTitle'), page.$('#runQuiet').hidden], ['T1 failed', true]);
+  const cards = [...page.$('#runCards').children] as any[];
+  assert.deepEqual(cards.map(({ dataset }) => dataset.task), [undefined, 'T1']);
+  assert.match(cards[0].textContent, /^Implement failedThe conductor is deciding\. You can answer firstErrorwhole/);
+  await press(page, cards[1].querySelector('[data-act="retry"]'));
+  assert.deepEqual(lastAnswer(page), ['/api/flows/runs/r1/resolve', { nodeId: 'implement', action: 'retry', visit: 4, taskId: 'T1' }]);
+});
+
 test('a button that cannot be pressed says why, and without its folder a run can only be stopped', async () => {
   const acts = (page: any) => [...page.document.querySelectorAll('#runCards [data-act]')].map((b: any) => [b.dataset.act, b.disabled, b.classList.contains('go')]);
   const open = stoppedRun({ kind: 'failure', error: 'x' });

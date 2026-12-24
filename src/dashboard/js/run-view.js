@@ -9,6 +9,7 @@ import { refresh, register } from './render.js';
 import { wordsOf } from './request.js';
 import { timeline } from './run-timeline.js';
 import { readRunAgain, routineName } from './runs.js';
+import { on } from './socket.js';
 import { state } from './state.js';
 import { STRINGS } from './strings.js';
 import { stripHtml } from './strip.js';
@@ -208,10 +209,14 @@ function lineHtml(run, entry) {
   return markup;
 }
 
+// A document that could not be read is tried again when its run is opened again, and with a new connection.
+function forgetUnread() {
+  for (const [key, doc] of state.docs) if (doc?.error) state.docs.delete(key);
+}
+
 function keepLinesOf(id) {
-  const { language, knownModels, runLines, docs } = state;
-  // A document that could not be read is tried again when its run is opened again.
-  if (runLines.id !== id) for (const [key, doc] of docs) if (doc?.error) docs.delete(key);
+  const { language, knownModels, runLines } = state;
+  if (runLines.id !== id) forgetUnread();
   // The names of the models in the lines depend on the models that are known.
   const isSame = runLines.id === id && runLines.language === language && runLines.knownModels === knownModels;
   if (!isSame) state.runLines = { id, language, knownModels, made: new Map() };
@@ -274,6 +279,7 @@ export function initRunView() {
   // Also by itself: the day in it can change while nothing comes from the hub.
   register('runHead', () => drawHead(state.runs[state.selectedRun]));
   initScroller(stream, fit);
+  on('connected', forgetUnread);
   onView('run', () => {
     fit();
     settleMessagesScroll(stream);

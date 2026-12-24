@@ -4,7 +4,10 @@ import { STRINGS } from './strings.js';
 export function t(key, params = {}) {
   if (!Object.hasOwn(STRINGS, key)) throw new Error(`no screen text: ${key}`);
   const text = STRINGS[key][state.language === 'ko' ? 0 : 1];
-  return text.replace(/\{(\w+)\}/g, (whole, name) => (Object.hasOwn(params, name) ? String(params[name]) : whole));
+  return text.replace(/\{(\w+)(?::([^/}]+)\/([^}]+))?\}/g, (whole, name, one, more) => {
+    if (!Object.hasOwn(params, name)) return whole;
+    return one === undefined ? String(params[name]) : Number(params[name]) === 1 ? one : more;
+  });
 }
 
 export function resolveLanguage(setting, browserLanguage) {

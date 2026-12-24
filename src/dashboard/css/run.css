@@ -128,6 +128,10 @@
 .rule .btn[aria-pressed="true"] { position: relative; border-color: var(--text); background: var(--active); font-weight: 600; }
 /* The way to approve it is under the field in the meantime. */
 .dock:has(#fixBox:not([hidden])) .ask { padding-bottom: 2px; }
+/* The card has no buttons then, so it gives way to the field. */
+.dock:has(#fixBox:not([hidden])) .asks { min-height: 0; }
+/* The buttons stay in sight at the end of the dock: where the field did not fit in, they would cover the lines being written. */
+@media (max-height: 600px) { #runDock:has(#fixBox:not([hidden])) { max-height: 60vh; max-height: 60dvh; } }
 
 @media (max-width: 720px) {
   .facts { grid-template-columns: minmax(0, 1fr) auto; }

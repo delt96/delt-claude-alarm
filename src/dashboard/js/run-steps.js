@@ -57,12 +57,19 @@ function docsOf(run, nodeId) {
     .map((doc, at) => `<button class="txt" type="button" data-doc="${esc(doc.id)}">${esc(`${at ? '' : artifactName(run, doc) + ' '}v${doc.version}`)}</button>`);
 }
 
-function stepHtml(run, { id, fill }) {
+function stateOf(run, { id, fill }) {
+  const status = run.finishedAt === undefined ? undefined : run.steps[id]?.status;
+  return ['cancelled', 'aborted'].includes(status) ? `step.${status}` : STATES[fill];
+}
+
+function stepHtml(run, step) {
+  const { id, fill } = step;
   const node = nodeOf(run.definition, id);
+  const word = stateOf(run, step);
   const who = whoOf(run, node);
   const said = [who.text && `<span class="${who.planned ? 'planned' : 'by'}">${esc(who.text)}</span>`, docsOf(run, id).join(', ')].filter(Boolean).join(' · ');
   const notes = notesOf(run, id).map((note) => `<span class="note">${esc(note)}</span>`).join('');
-  return `<li class="${fill} opens" data-node="${esc(id)}"><span class="mk" aria-hidden="true"></span><button class="nm" type="button"${isCurrent({ fill }) ? ' aria-current="step"' : ''}>${esc(node.label || id)}${STATES[fill] ? `<span class="sr">, ${esc(t(STATES[fill]))}</span>` : ''}</button><span class="t num"></span>`
+  return `<li class="${fill} opens" data-node="${esc(id)}"><span class="mk" aria-hidden="true"></span><button class="nm" type="button"${isCurrent({ fill }) ? ' aria-current="step"' : ''}>${esc(node.label || id)}${word ? `<span class="sr">, ${esc(t(word))}</span>` : ''}</button><span class="t num"></span>`
     + (said || notes ? `<div class="d">${said}${notes}</div>` : '') + '</li>';
 }
 

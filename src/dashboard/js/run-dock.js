@@ -28,17 +28,21 @@ const draftKey = (runId) => `run:${runId}`;
 const draftOf = (runId) => state.drafts[draftKey(runId)]?.text ?? '';
 const isOff = (runId) => !state.connected || isAnswering(runId);
 
-// The stop of a step, or else those of its tasks in the order of the plan. The latter have a taskId.
+function taskStopsOf(run, step) {
+  const { nodeId, tasks = {} } = step;
+  const ids = new Set([...planTasksOf(run, nodeId).map(({ id }) => id), ...Object.keys(tasks)]);
+  return [...ids].filter((id) => tasks[id]?.pause).map((taskId) => ({ step, nodeId, taskId, pause: tasks[taskId].pause }));
+}
+
+// The stop of a step, or else those of its tasks in the order of the plan. The latter have a taskId. While the conductor
+// looks at the one of the step, the list and the notices tell of the tasks that wait, so both are here.
 function stopsOf(run) {
   if (run.finishedAt !== undefined) return [];
   const steps = mainPathOf(run.definition).flatMap((id) => run.steps[id] ?? []);
   const step = steps.find((one) => one.pause && !isCopiedWait(one));
-  if (step) return [{ step, nodeId: step.nodeId, pause: step.pause }];
-  return steps.flatMap((one) => {
-    const { nodeId, tasks = {} } = one;
-    const ids = new Set([...planTasksOf(run, nodeId).map(({ id }) => id), ...Object.keys(tasks)]);
-    return [...ids].filter((id) => tasks[id]?.pause).map((taskId) => ({ step: one, nodeId, taskId, pause: tasks[taskId].pause }));
-  });
+  if (!step) return steps.flatMap((one) => taskStopsOf(run, one));
+  const own = { step, nodeId: step.nodeId, pause: step.pause };
+  return step.pause.judging ? [own, ...taskStopsOf(run, step)] : [own];
 }
 
 const stopOf = (run) => stopsOf(run).find(({ taskId }) => taskId === undefined) ?? null;
@@ -146,10 +150,13 @@ function blockedHtml(actions) {
 // The ways to go on from a limit stand above, each with a button of its own.
 const lookOf = ({ id }, at, { kind }) => [kind === 'limit_wait' ? 'bare' : at === 0 && id !== 'abort' && 'go', id === 'abort' && 'bad'].filter(Boolean).join(' ');
 
-function taskHtml(run, { nodeId, taskId, pause }, isMixed) {
+// Whose stop it is, where the line above the cards does not tell
+function ownerHtml(run, stop, isMixed) {
+  const { nodeId, taskId, pause } = stop;
   const title = planTasksOf(run, nodeId).find(({ id }) => id === taskId)?.title;
-  return factsHtml([factHtml(t('table.task'), [`<b>${esc(taskId)}</b>`, title && esc(title)].filter(Boolean).join(' '))])
-    + (isMixed && pause.judging ? `<p class="muted">${esc(t('dock.judging'))}</p>` : '');
+  const task = () => factsHtml([factHtml(t('table.task'), [`<b>${esc(taskId)}</b>`, title && esc(title)].filter(Boolean).join(' '))]);
+  const owner = taskId !== undefined ? task() : isMixed ? `<p class="ask-title">${esc(titleOf(run, stop))}</p>` : '';
+  return owner + (isMixed && pause.judging ? `<p class="muted">${esc(t('dock.judging'))}</p>` : '');
 }
 
 function taskNote({ step }) {
@@ -170,7 +177,7 @@ function stopHtml(run, stop, isMixed) {
   const opinion = pause.opinion ? `<p class="lines">${esc(t('dock.opinion', { ...pause.opinion, decision: actionName(pause.opinion.decision) }))}</p>` : '';
   const next = isApproval || isTask ? `<span class="muted next">${isApproval ? esc(nextText(run, nodeId, 'dock.approveNext')) : ''}</span>` : '';
   const acts = isApproval && isFixing(run.id, pause.visit) ? '' : `<div class="acts">${actions.map((action, at) => buttonHtml(action, lookOf(action, at, pause), stop)).join('')}${release ? detailsHtml('dock.toRelease', release) : ''}${next}</div>`;
-  return `<div class="ask" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${isTask ? taskHtml(run, stop, isMixed) : ''}${STOPS[pause.kind](run, stop)}${opinion}${blockedHtml(actions)}${acts}</div>`;
+  return `<div class="ask" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${ownerHtml(run, stop, isMixed)}${STOPS[pause.kind](run, stop)}${opinion}${blockedHtml(actions)}${acts}</div>`;
 }
 
 function endedHtml(run) {

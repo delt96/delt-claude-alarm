@@ -1046,6 +1046,16 @@ test('a step that waits says now, and one that has not started says who is to do
   assert.equal(part(page, 'implement', '.t')[0], '');
 });
 
+test('a step that was cut off says how', async () => {
+  for (const [status, word] of [['cancelled', 'Cancelled'], ['aborted', 'Stopped']] as const) {
+    const run = sddRun({ status, current: null, finishedAt: Date.now() });
+    Object.assign(run.steps.approve, { status, pause: undefined });
+    const page = await openRoutines({ language: 'en', runs: [run] });
+    await page.click('[data-id="run:r1"]');
+    assert.deepEqual([part(page, 'approve', '.nm'), part(page, 'implement', '.nm')], [[`Approve plan, ${word}`], ['Implement, Not started']]);
+  }
+});
+
 test('the steps give way to the context of a session and to the other views', async () => {
   const page = await openRoutines({ language: 'en', runs: [sddRun()], sessions: [session({ contextTokens: 96_000 })] });
   const shown = () => [!page.$('#steps').hidden, !page.$('#context').hidden];

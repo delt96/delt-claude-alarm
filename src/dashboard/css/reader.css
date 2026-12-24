@@ -10,8 +10,8 @@
 /* The way back stays readable beside a long title. */
 #readerPath li:not(:last-child) { flex: none; max-width: 35%; }
 #readerPath li + li::before { content: "/"; flex: none; margin-inline: 8px; color: var(--muted); }
-#readerPath :is(b, .txt) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#readerPath b { font-weight: 650; }
+#readerPath :is(b, h1, .txt) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#readerPath :is(b, h1) { font-size: inherit; font-weight: 650; }
 #readerMeta { flex: none; }
 #readerClose { order: 1; }
 .reader-tools { flex: none; display: flex; align-items: center; gap: 8px; margin-left: auto; }

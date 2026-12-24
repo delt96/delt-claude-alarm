@@ -196,7 +196,7 @@
 
 | 열쇠 | 자리 | 한국어 | English |
 |---|---|---|---|
-| `new.title` | 화면 제목 | 새로 만들기 | New session |
+| `new.title` | 화면 제목 | 새로 만들기 | New |
 | `new.connect` | Claude 명령 위 | 터미널에서 실행하면 세션이 목록에 나옵니다 | Run this in a terminal and the session shows up in the list |
 | `new.noAsk` | 두 번째 명령 위 | 권한을 묻지 않게 하려면 | To skip permission prompts |
 | `new.copy` | 버튼 | 복사 | Copy |

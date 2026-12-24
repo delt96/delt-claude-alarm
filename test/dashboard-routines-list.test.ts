@@ -345,21 +345,6 @@ test('only the chosen run is kept whole', async () => {
   assert.deepEqual([chosenRun().rev, page.state.fullRuns.r1.error], [2, null], 'an update brings what could not be read');
 });
 
-test('a title with markup is text', async () => {
-  const evil = '<img src=x onerror=alert(1)>';
-  const run = sddRun({ instruction: evil, repoId: evil, defId: 'mine', defName: evil });
-  for (const node of run.definition.nodes) node.label = evil;
-  const page = await openRoutines({ language: 'en', runs: [run] });
-  assert.equal(page.document.querySelectorAll('#side img, #notesList img').length, 0);
-  assert.equal(clean(row(page, 'run:r1').querySelector('.row-name')), evil);
-  assert.equal(told(page, 'run:r1'), `${evil}: your approval`);
-  assert.ok(row(page, 'run:r1').textContent.includes(`${evil} · ${evil}`));
-  assert.ok(notes(page)[0].textContent.includes(evil));
-  await page.push(later(working({ instruction: evil, definition: run.definition })));
-  assert.equal(page.document.querySelectorAll('#side img').length, 0);
-  assert.doesNotMatch(stripHtml(flowCard(run).path), /<img/);
-});
-
 test('steps next to each other with the same phase stand together', () => {
   const path = [['a', 'Design'], ['b', 'Design'], ['c', undefined], ['d', 'Build'], ['e', 'Design']]
     .map(([id, phase], at) => ({ id, label: id, phase, kind: 'write', fill: at === 1 ? 'wait' : 'todo' }));

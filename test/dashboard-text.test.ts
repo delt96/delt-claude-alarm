@@ -21,11 +21,19 @@ test('values are put in once and as they are', () => {
   assert.throws(() => t('row.nothing'));
 });
 
+test('an English word follows its count', () => {
+  setLanguageSetting('en');
+  assert.deepEqual([0, 1, 2].map((n) => t('talk.findings', { n })), ['0 findings', '1 finding', '2 findings']);
+  assert.equal(t('info.taskReviewText', { n: 1, m: 2 }), '1 reviewer · 2 reworks');
+  assert.equal(t('limit.skipKeeps', { text: 'x', n: '1' }), 'x. The 1 answer so far is kept');
+});
+
 test('every screen text has both languages with the same parameters', () => {
   const names = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
   for (const [key, [ko, en]] of Object.entries(STRINGS as Record<string, [string, string]>)) {
     assert.ok(ko.trim() && en.trim(), key);
     assert.deepEqual(names(ko), names(en), key);
+    for (const [, counted] of en.matchAll(/\{(\w+):/g)) assert.ok(names(en).includes(counted), key);
   }
 });
 

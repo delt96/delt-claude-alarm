@@ -303,19 +303,3 @@ test('a wait that 1.20.0 copied onto the step is shown for its task alone', asyn
   assert.equal(page.text('#runWaitTitle'), 'T1 is paused at a usage limit');
   assert.doesNotMatch(page.text('#runCards'), /The other tasks go on/);
 });
-
-test('names and reasons are text', async () => {
-  const bad = '<img src=x>';
-  const run = stoppedTasks({
-    T1: { ...limitWait({ reason: bad, threshold: bad }), opinion: { decision: bad, reason: bad, by: bad } } as any,
-    T2: { ...asking, summary: bad, findings: [{ id: bad, severity: 'minor', title: bad, detail: bad, file: bad }], rulings: [{ id: bad, action: 'ask', reason: bad, dupOf: bad }] } as any,
-    T3: { kind: 'merge_conflict', files: [bad] } as any,
-  });
-  run.artifacts[0].tasks![0].title = bad;
-  const models = { claude: { list: [{ name: bad, options: [{ model: bad, effort: bad }] }] }, codex: { list: [], error: bad }, gemini: { list: [] } };
-  const page = await openRun(run, () => ({ body: meta({ models }) }));
-  same(page.$('#runCards img'), null);
-  assert.equal(page.$('#runCards').children.length, 3);
-  await press(page, inCard(page, 'T2', '[data-rule="fix"]'));
-  assert.equal(inCard(page, 'T2', '[data-act="rule_findings"]').disabled, false);
-});

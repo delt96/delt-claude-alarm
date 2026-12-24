@@ -183,23 +183,6 @@ test('every line shows the clock, and the first one of another day its date', as
   assert.deepEqual(times(today), ['12/22 13:05', '14:05'], 'after midnight');
 });
 
-test('markup in a request, an answer and a finding is text', async () => {
-  const evil = '<img src=x onerror=alert(1)>';
-  const run = talkingRun(evil, { instruction: evil });
-  for (const node of run.definition.nodes) node.label = evil;
-  const at = run.updatedAt;
-  run.decisions = ['reject', 'use_model', evil].map((action, no) => ({ nodeId: evil, taskId: evil, visit: 1, action, reworkTo: evil, comment: evil, detail: evil, active: true, at: at + no }));
-  run.conductor = { log: [{ at, nodeId: 'plan', kind: 'failure', decision: evil, reason: evil, by: evil, applied: 'auto' }] };
-  run.artifacts = [{ id: evil, nodeId: 'plan', version: 1, kind: 'plan', file: 'x', active: true, createdAt: at, tasks: [{ id: evil, title: evil, body: '', done: '' }] }];
-  Object.assign(run.steps.implement, { status: 'running', startedAt: at });
-  const page = await openRun(run);
-  assert.equal(page.document.querySelectorAll('#runView img').length, 0);
-  assert.equal(page.text('#runEntries .clip'), evil);
-  assert.equal(page.text('#runEntries .said'), evil);
-  assert.equal(page.text('#runEntries details p'), evil);
-  assert.equal(clean(page.$('#runEntries .tasks tbody tr').cells[1]), evil);
-});
-
 test('a run that cannot be read says why and can be read again', async () => {
   const run = sddRun();
   let body: object = { error: 'broken <file>' };
@@ -226,6 +209,18 @@ test('the report is read once and shown in the conversation', async () => {
   assert.equal(page.text('#runEntries .clip h1'), 'All done');
   await page.push(later(run));
   assert.equal(page.calls.filter((call) => call.url === url).length, 2);
+});
+
+test('a report that could not be read is read again once the hub is back', async () => {
+  const run = sddRun({ status: 'done', current: null, finishedAt: Date.now() });
+  run.artifacts.push({ id: 'report-v1', nodeId: 'report', version: 1, kind: 'report', file: 'x', active: true, createdAt: Date.now() });
+  const url = '/api/flows/artifacts/r1/report-v1';
+  const page = await openRun(run, { replies: { [url]: () => ({ status: 500, body: { error: 'gone' } }) } });
+  assert.match(last(page), /could not be read: gone$/);
+  page.reply(url, () => ({ text: '# All done' }));
+  await page.drop();
+  await page.reconnect();
+  assert.equal(page.text('#runEntries .clip h1'), 'All done');
 });
 
 test('the conversation of a run is followed only when something was added near its end', async () => {

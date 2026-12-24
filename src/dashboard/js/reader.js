@@ -143,8 +143,10 @@ function drawVersions({ versions = [] }) {
 
 function drawHead({ title, file, at, roles = [], asWritten, draw }) {
   const { pages, raw } = state.reader;
+  // The table of past runs has no heading of its own.
+  const tag = topPage().kind === 'runs' ? 'h1' : 'b';
   const items = pages.map((page, no) => (no === pages.length - 1
-    ? `<li><b id="readerTitle" title="${esc(file ?? title)}">${esc(title)}</b></li>`
+    ? `<li><${tag} id="readerTitle" title="${esc(file ?? title)}">${esc(title)}</${tag}></li>`
     : `<li><button class="txt" type="button" data-page="${no}">${esc(aboutOf(page).title)}</button></li>`));
   keyed($('#readerPath ol'), [...items.entries()], { key: ([no]) => no, html: ([, html]) => html });
   const time = [dateText(at, Date.now()), formatClock(at)].filter(Boolean).join(' ');
