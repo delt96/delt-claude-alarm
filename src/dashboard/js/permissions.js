@@ -120,17 +120,22 @@ export const findPermission = ({ sessionId, requestId }) => state.permissionRequ
 function take({ sessionId, requestId, toolName, description, inputPreview, timestamp, choices }) {
   const request = {
     requestId, toolName, description, inputPreview, timestamp, choices: choices ?? null,
-    resolved: false, sent: null, outcome: null,
+    resolved: false, sent: null, outcome: null, expirySeen: false,
   };
   const known = findPermission({ sessionId, requestId });
   if (known) Object.assign(known, request);
   else (state.permissionRequests[sessionId] ??= []).push(request);
 }
 
-// One that nobody answered in time is not: whoever was away learns of it only from its notification.
-function wasAnswered(message) {
-  const { resolved, outcome } = findPermission(message);
-  return resolved && outcome !== 'expired';
+// One that nobody answered in time is not over until that was seen: whoever was away learns of it only from its notification.
+function isOver(message) {
+  const { resolved, outcome, expirySeen } = findPermission(message);
+  return resolved && (outcome !== 'expired' || expirySeen);
+}
+
+export function sawExpiry(message) {
+  const request = findPermission(message);
+  if (request.outcome === 'expired') request.expirySeen = true;
 }
 
 function settle(message, outcome = null) {
@@ -189,7 +194,7 @@ export function initPermissions() {
     if (!message.restored) {
       tell({
         sessionId: message.sessionId, title: t('perm.notice'), message: summary(message), time: message.timestamp, permRequestId: message.requestId,
-        isOver: () => wasAnswered(message),
+        isOver: () => isOver(message),
       });
     }
     chooseIfNone(message);

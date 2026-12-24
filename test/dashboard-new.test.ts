@@ -483,6 +483,33 @@ test('every way out of Routines asks first', async () => {
   assert.equal(asked, ways.length + 1);
 });
 
+test('Enter that leaves an unsaved routine asks only once it is let go', async () => {
+  const views: [string, string][] = [['#newButton', 'new'], ['#settingsButton', 'settings'], ['#routinesView [data-close]', 'chat'], ['[data-id="s2"] .row-name', 'chat']];
+  for (const [way, view] of views) {
+    const page = await openDashboard({ language: 'en', features: ['flow'], sessions: [session(), session({ id: 's2', name: 'two' })] });
+    await page.click('[data-id="s1"]');
+    await page.click('#routinesButton');
+    let asked = 0;
+    let leave = false;
+    let unsaved = true;
+    page.setFlowPage({ flowCanLeave: () => { asked++; return leave; }, flowHasUnsaved: () => unsaved });
+    const press = async () => { page.$(way).focus(); await page.holdEnter(); };
+    await press();
+    assert.deepEqual([asked, page.state.view], [0, 'routines'], way);
+    await page.letGo('Enter');
+    assert.deepEqual([asked, page.state.view, page.state.selectedSession], [1, 'routines', 's1'], way);
+    leave = true;
+    await press();
+    await page.letGo('Enter');
+    assert.deepEqual([asked, page.state.view, page.state.selectedSession], [2, view, way.includes('s2') ? 's2' : 's1'], way);
+
+    await page.click('#routinesButton');
+    unsaved = false;
+    await press();
+    assert.equal(page.state.view, view, 'without an edit nothing is asked, and nothing waits');
+  }
+});
+
 test('a Routines page that cannot answer is left at once', async () => {
   const blocked = { get flowCanLeave() { throw new Error('cross-origin'); } };
   for (const contentWindow of [null, {}, blocked]) {

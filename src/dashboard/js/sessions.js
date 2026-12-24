@@ -50,12 +50,12 @@ export function closeStep(armedAt, now) {
 
 const redraw = () => refresh('sessions', 'conversation', 'commands', 'composer', 'context', 'workflows', 'notifications');
 
-// Returns false, and changes nothing, when the Routines page keeps an unsaved edit.
+// Returns false, and changes nothing, when the Routines page keeps an unsaved edit or is only going to ask about it.
 function openSession(id) {
   const before = state.selectedSession;
   // Chosen before the conversation is shown: what runs when it comes into view looks at the chosen session.
   state.selectedSession = id;
-  if (!showConversation()) {
+  if (!showConversation(() => { if (state.sessions[id]) selectSession(id); })) {
     state.selectedSession = before;
     return false;
   }

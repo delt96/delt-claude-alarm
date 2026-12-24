@@ -24,6 +24,9 @@ const ask = (requestId: string, over: object = {}) => ({
 });
 const resolved = (requestId: string, state: string) => ({ type: 'permission_resolved', sessionId: 's1', requestId, state });
 const told = (title: string, over: object = {}) => ({ type: 'notification', sessionId: 's1', title, message: 'text', level: 'info', timestamp: Date.now(), ...over });
+const question = (requestId: string, over: object = {}) => ({
+  type: 'question', sessionId: 's1', requestId, questions: [{ id: 'q', question: 'Which?', allowOther: true }], timestamp: Date.now(), ...over,
+});
 const speak = (setting: string) => ({ type: 'language', setting });
 const limits = (over: object) => ({ type: 'usage_limits', limits: { claude: null, codex: null, gemini: null, ...over } });
 const list = (...workflows: object[]) => ({ type: 'workflows_list', workflows });
@@ -35,6 +38,7 @@ const all = (page: any, selector: string): any[] => [...page.document.querySelec
 const notes = (page: any) => all(page, '#notesList > li');
 const titles = (page: any) => all(page, '#notesList [data-act="open"]').map(clean);
 const act = (page: any, at: number, name: string) => notes(page)[at].querySelector('[data-act="' + name + '"]');
+const newOnes = (page: any) => (page.$('#notesCount').hidden ? null : page.text('#notesCount'));
 const verdicts = (page: any) => page.sent.filter((m: any) => m.type === 'permission_response').map((m: any) => [m.requestId, m.behavior]);
 const press = (page: any, target: any) => { wait(); return page.click(target); };
 // assert.equal would print the whole page when it fails, which takes minutes.
@@ -284,7 +288,7 @@ test('texts of a workflow are text', async () => {
 
 test('a folded column counts new notifications until it is opened', async () => {
   const page = await open({ width: 1024 });
-  const count = () => (page.$('#notesCount').hidden ? null : page.text('#notesCount'));
+  const count = () => newOnes(page);
   assert.equal(count(), null);
   await page.receive(told('a'));
   await page.receive({ type: 'reply_from_session', sessionId: 's2', content: 'hello', timestamp: Date.now() });
@@ -387,13 +391,14 @@ test('opening a session takes its notifications away', async () => {
     await go(page);
     assert.equal(page.state.selectedSession, 's2', way);
     assert.deepEqual(titles(page), ['for one'], way);
+    await page.click('#settingsButton');
+    assert.deepEqual(titles(page), ['Permission request', 'for one'], 'only the request still waits');
   }
 });
 
 test('what the conversation in sight shows does not become a notification', async () => {
   const page = await open();
   const reply = (sessionId: string) => ({ type: 'reply_from_session', sessionId, content: 'hello', timestamp: Date.now() });
-  const question = (requestId: string) => ({ type: 'question', sessionId: 's1', requestId, questions: [{ id: 'q', question: 'Which?', allowOther: true }], timestamp: Date.now() });
   await page.receive(reply('s1'));
   await page.receive(ask('r1'));
   await page.receive(question('q1'));
@@ -405,17 +410,19 @@ test('what the conversation in sight shows does not become a notification', asyn
   await page.receive(reply('s1'));
   await page.receive(ask('r2'));
   await page.receive(question('q2'));
-  assert.deepEqual(titles(page), ['Question', 'Permission request', 'Reply', 'only told here']);
+  assert.deepEqual(titles(page), ['Question', 'Permission request', 'Reply', 'only told here', 'Question', 'Permission request']);
   await page.receive({ type: 'question_resolved', sessionId: 's1', requestId: 'q2', state: 'answered', answers: { q: 'x' }, source: 'telegram' });
-  assert.deepEqual(titles(page), ['Permission request', 'Reply', 'only told here'], 'answered somewhere else');
+  assert.deepEqual(titles(page), ['Permission request', 'Reply', 'only told here', 'Question', 'Permission request'], 'answered somewhere else');
   await page.click('#settingsView [data-close]');
   assert.deepEqual(titles(page), [], 'the conversation is back');
+  await page.click('#settingsButton');
+  assert.deepEqual(titles(page), ['Permission request', 'Question', 'Permission request'], 'r2, q1 and r1 still wait');
 });
 
 test('what only a notification tells stays until it has been on the screen', async () => {
   for (const width of [1024, 390]) {
     const page = await openDashboard({ width, language: 'en', sessions: two() });
-    const count = () => (page.$('#notesCount').hidden ? null : page.text('#notesCount'));
+    const count = () => newOnes(page);
     await page.click('[data-id="s1"]');
     await page.receive(told('build finished', { sessionId: 's2' }));
     await page.receive({ type: 'reply_from_session', sessionId: 's2', content: 'hello', timestamp: Date.now() });
@@ -441,6 +448,93 @@ test('the note about requests found after a reconnect goes when none of them wai
   const first = await openDashboard({ language: 'en', sessions: two() });
   await first.receive({ type: 'permission_pending', requests: [ask('r1')] });
   assert.deepEqual([first.state.selectedSession, titles(first)], ['s1', []], 'its session was opened for it');
+  await first.click('#settingsButton');
+  assert.deepEqual(titles(first), ['1 permission request(s) waiting']);
+});
+
+test('a request that was seen but not answered is told again elsewhere', async () => {
+  const page = await open({ width: 1024 });
+  await page.receive(ask('r1'));
+  assert.deepEqual([titles(page), newOnes(page)], [[], null]);
+  for (const [away, back] of [['#settingsButton', '#settingsView [data-close]'], ['[data-id="s2"]', '[data-id="s1"]']]) {
+    await page.click(away);
+    assert.deepEqual([titles(page), newOnes(page)], [['Permission request'], null], away);
+    await page.click(back);
+    assert.deepEqual(titles(page), [], back);
+  }
+  await page.click('#settingsButton');
+  await page.receive(resolved('r1', 'resolved'));
+  assert.deepEqual(titles(page), []);
+});
+
+test('a dismissed request stays away, and clearing all leaves alone what is not shown', async () => {
+  const page = await open();
+  await page.receive(ask('r1'));
+  await page.receive(told('x'));
+  await page.click('#notesClear');
+  assert.deepEqual(titles(page), []);
+  await page.click('[data-id="s2"]');
+  assert.deepEqual(titles(page), ['Permission request'], 'it was not shown');
+  for (const gone of ['[data-act="dismiss"]', '#notesClear']) {
+    await page.click(gone);
+    await page.click('[data-id="s1"]');
+    await page.receive(ask('after ' + gone));
+    await page.click('#settingsButton');
+    assert.equal(notes(page).length, 1, 'only the one that has come since');
+  }
+});
+
+test('a request that expired in sight is not told, one that expired elsewhere says so', async () => {
+  const page = await open();
+  const outcomes = () => all(page, '.note-outcome').map(clean);
+  await page.receive(ask('r1'));
+  await page.receive(resolved('r1', 'expired'));
+  await page.click('#settingsButton');
+  assert.deepEqual(titles(page), []);
+  await page.receive(ask('r2'));
+  await page.receive(resolved('r2', 'expired'));
+  assert.deepEqual([titles(page), outcomes()], [['Permission request'], ['Expired']]);
+  await page.click('[data-id="s1"]');
+  await page.click('#settingsButton');
+  assert.deepEqual(titles(page), [], 'its session was opened');
+  await page.receive({ type: 'permission_pending', requests: [ask('r1')] });
+  assert.deepEqual([titles(page), outcomes()], [['Permission request'], []], 'it waits once more');
+});
+
+test('the list of a phone and the opened column count as elsewhere', async () => {
+  const page = await open({ width: 390 });
+  await page.receive(ask('r1'));
+  for (const [away, back] of [['#back', '[data-id="s1"]'], ['#railOpen', '#railClose']]) {
+    assert.deepEqual(titles(page), []);
+    await page.click(away);
+    assert.deepEqual([titles(page), newOnes(page)], [['Permission request'], null], away);
+    await page.click(back);
+  }
+  assert.deepEqual(titles(page), []);
+});
+
+test('a question and what was found after a reconnect follow the same rule', async () => {
+  const { type, ...found } = question('q2');
+  const ways: [object, string, object][] = [
+    [question('q1'), 'Question', { type: 'question_resolved', sessionId: 's1', requestId: 'q1', state: 'answered' }],
+    [{ type: 'questions_pending', requests: [{ ...found, sending: false }] }, '1 question(s) waiting', { type: 'questions_pending', requests: [] }],
+    [{ type: 'permission_pending', requests: [ask('r1')] }, '1 permission request(s) waiting', resolved('r1', 'dismissed')],
+  ];
+  const page = await open();
+  for (const [message, title, end] of ways) {
+    await page.receive(message);
+    assert.deepEqual(titles(page), [], title);
+    for (const away of ['#newButton', '[data-id="s2"]']) {
+      await page.click(away);
+      assert.deepEqual(titles(page), [title]);
+      await page.click('[data-id="s1"]');
+      assert.deepEqual(titles(page), [], title);
+    }
+    await page.click('#settingsButton');
+    await page.receive(end);
+    assert.deepEqual(titles(page), [], title);
+    await page.click('[data-id="s1"]');
+  }
 });
 
 test('a notification shows the tool and its description letter by letter', async () => {

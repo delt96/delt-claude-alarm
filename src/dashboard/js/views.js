@@ -1,5 +1,6 @@
 import { $ } from './dom.js';
 import { applyLanguage } from './i18n.js';
+import { onceEnterIsUp } from './presses.js';
 import { refresh } from './render.js';
 import { state } from './state.js';
 
@@ -70,7 +71,7 @@ function show(change) {
   }
   drawRoutines();
   if (held && state.view !== from) moveFocus(from);
-  refresh('context', 'unseen');
+  refresh('context', 'notifications');
 
   const visible = visibleView();
   if (visible === state.visibleView) return;
@@ -92,21 +93,27 @@ export function routinesMayClose() {
   try { return routinesPage()?.flowCanLeave() !== false; } catch { return true; }
 }
 
-const mayLeave = (next) => state.view !== 'routines' || next === 'routines' || routinesMayClose();
-
 function routinesHaveEdit() {
   try { return routinesPage()?.flowHasUnsaved() === true; } catch { return false; }
 }
 
-// All three return false, and change nothing, when the Routines page keeps an unsaved edit.
+// Enter that is held down would answer the question of the page, so that waits until it is let go. again() leaves anew.
+function mayLeave(next, again) {
+  if (state.view !== 'routines' || next === 'routines') return true;
+  if (!state.enterDown || !routinesHaveEdit()) return routinesMayClose();
+  onceEnterIsUp(again);
+  return false;
+}
+
+// All three return false, and change nothing, when the Routines page keeps an unsaved edit or is only going to ask about it.
 export function openView(name) {
-  if (!mayLeave(name)) return false;
+  if (!mayLeave(name, () => openView(name))) return false;
   show({ view: name, pane: 'main', railOpen: false });
   return true;
 }
 
 export function closeView() {
-  if (!mayLeave('chat')) return false;
+  if (!mayLeave('chat', closeView)) return false;
   const from = state.view;
   backToChat();
   // Not every browser gives a pressed button the focus.
@@ -114,8 +121,8 @@ export function closeView() {
   return true;
 }
 
-export function showConversation() {
-  if (!mayLeave('chat')) return false;
+export function showConversation(again) {
+  if (!mayLeave('chat', again)) return false;
   show({ view: 'chat', pane: 'main', railOpen: false });
   return true;
 }

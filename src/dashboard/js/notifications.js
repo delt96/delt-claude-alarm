@@ -1,6 +1,6 @@
 import { $, keyed, setText } from './dom.js';
 import { t } from './i18n.js';
-import { answerPermission, findPermission } from './permissions.js';
+import { answerPermission, findPermission, sawExpiry } from './permissions.js';
 import { guardClicks, keepFocus, restClicks } from './presses.js';
 import { refresh, register } from './render.js';
 import { CROSS, displayName, selectSession } from './sessions.js';
@@ -15,9 +15,10 @@ const FLASHES_FOR_MS = 30_000;
 
 // The texts stay in the language they came in.
 // inChat: the conversation of the session tells the same, so nobody who has it in sight needs the notification.
-// isOver() tells that what it asks for has been answered. Such a one is only left out: a request can come back.
-export function notify({ inChat = false, isOver = () => false, ...note }) {
-  if (inChat && note.sessionId === state.selectedSession && conversationVisible()) return;
+// isOver is given with what asks for an answer, and tells that it needs none any more. Such a one is only left out, while
+// it is over or its conversation is in sight: the person can go away without an answer, and a request can come back.
+export function notify({ inChat = false, isOver, ...note }) {
+  if (inChat && !isOver && isInSight(note)) return;
   state.notifications.unshift({ id: ++state.lastNotification, seen: false, inChat, isOver, ...note });
   refresh('notifications');
 }
@@ -25,11 +26,13 @@ export function notify({ inChat = false, isOver = () => false, ...note }) {
 // For a session whose conversation has come into sight. What only a notification tells stays until it was on the screen.
 export function markRead(sessionId) {
   state.unread[sessionId] = 0;
-  state.notifications = state.notifications.filter((note) => note.sessionId !== sessionId || !(note.inChat || note.seen));
+  state.notifications = state.notifications.filter((note) => note.isOver || note.sessionId !== sessionId || !(note.inChat || note.seen));
   refresh('sessions', 'notifications');
 }
 
-const current = () => state.notifications.filter(({ isOver }) => !isOver());
+const isInSight = ({ sessionId }) => sessionId === state.selectedSession && conversationVisible();
+const current = () => state.notifications.filter((note) => !note.isOver || !(note.isOver() || isInSight(note)));
+const shown = () => current().slice(0, SHOWN);
 
 export function flashTitle(text) {
   // While it flashes, document.title may hold the flashing text: only a flash that starts anew reads the real title.
@@ -88,17 +91,22 @@ function noteHtml({ id, sessionId, title, message, level, time, permRequestId })
 function drawNotes() {
   const list = $('#notesList');
   const before = [...list.children];
-  const shown = current().slice(0, SHOWN);
+  const items = shown();
   keepFocus($('#notes'), () => {
-    keyed(list, shown, { key: ({ id }) => id, html: noteHtml });
-    $('#notesClear').hidden = !shown.length;
-    $('#notesEmpty').hidden = shown.length > 0;
+    keyed(list, items, { key: ({ id }) => id, html: noteHtml });
+    $('#notesClear').hidden = !items.length;
+    $('#notesEmpty').hidden = items.length > 0;
   });
   if (before.length !== list.children.length || before.some((note, at) => note !== list.children[at])) restClicks('notes');
 }
 
-// What comes while the column is in sight is seen at once.
+// What comes while the column is in sight is seen at once, and what asks for an answer also in its conversation.
 function drawUnseen() {
+  for (const note of state.notifications) {
+    if (!note.isOver || !isInSight(note)) continue;
+    note.seen = true;
+    if (note.permRequestId) sawExpiry({ sessionId: note.sessionId, requestId: note.permRequestId });
+  }
   const notes = current();
   if (railVisible()) for (const note of notes) note.seen = true;
   const count = notes.filter(({ seen }) => !seen).length;
@@ -109,7 +117,8 @@ function drawUnseen() {
 function press(target) {
   const act = target.closest('[data-act]')?.dataset.act;
   if (act === 'clear') {
-    state.notifications = [];
+    const cleared = new Set(shown());
+    state.notifications = state.notifications.filter((note) => !cleared.has(note));
     refresh('notifications');
     return;
   }
@@ -129,7 +138,6 @@ export function initNotifications() {
     drawNotes();
     drawUnseen();
   });
-  register('unseen', drawUnseen);
   // Whoever clears the list presses × again and again, each time right after a notification has gone.
   guardClicks('notes', $('#notes'), press, '[data-act="dismiss"], [data-act="clear"]');
   // What stands above the notifications grows and shrinks, and opening the column brings them under a second tap.
