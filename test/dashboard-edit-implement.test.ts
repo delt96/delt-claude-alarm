@@ -289,6 +289,14 @@ test('refreshing an implement tab updates the current pickers and preserves form
   for (const name of NAMES) assert.match(picker(page, name).textContent, /could not be read again: reader unavailable/);
 });
 
+test('a range of rounds says what its number is', async () => {
+  const page = await openImplement(undefined, { language: 'ko' });
+  await showTab(page, 'review');
+  await press(page, 'reviewerAdd');
+  assert.equal(control(page, 'fixTo.0').previousElementSibling.textContent, '1회부터');
+  assert.equal(control(page, 'fixTo.0').nextElementSibling.textContent, '회까지');
+});
+
 test('rework edits from the focused review preserve ranges across a temporary lower value', async () => {
   const page = await openImplement();
   await showTab(page, 'review');

@@ -84,8 +84,9 @@ function reviewerHtml(i) {
 }
 
 function fixHtml({ from, by }, i, rows) {
+  const [before, after] = t('impl.fixRange', { from }).split('{to}').map((part) => part.trim());
   const max = rows[i + 1] ? rows[i + 1].to - 1 : MAX_ROUND;
-  return `<div class="rule"><div class="line"><span>${esc(t('impl.fixRange', { from }))}</span>${countHtml(`fixTo.${i}`, t('impl.fixTo'), from, max)}${iconHtml(`fixRemove.${i}`, CROSS, t('impl.fixRemove'))}</div>${
+  return `<div class="rule"><div class="line"><span>${esc(before)}</span>${countHtml(`fixTo.${i}`, t('impl.fixTo'), from, max)}${after ? `<span class="after">${esc(after)}</span>` : ''}${iconHtml(`fixRemove.${i}`, CROSS, t('impl.fixRemove'))}</div>${
     pickHtml(`fixBy.${i}`, t('impl.fixBy'), choicesOf(FIXERS))}${Array.isArray(by) ? rolesHtml(`implement.taskReview.fixRounds[${i}]`, t('impl.fixBy')) : ''}</div>`;
 }
 

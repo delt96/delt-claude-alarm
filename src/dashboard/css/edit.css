@@ -111,6 +111,7 @@
 .line > select { flex: 1; min-width: 0; }
 .line > .num { flex: none; width: 76px; }
 .line > span { flex: 1; }
+.line > .after { flex: none; }
 .rule > .line:first-child > select { font-weight: 600; }
 .line .icon, .named .icon { flex: none; width: 24px; height: 28px; color: var(--muted); }
 .line .icon:hover:not(:disabled), .named .icon:hover { color: var(--text); }

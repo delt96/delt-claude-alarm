@@ -394,7 +394,7 @@ test('the text of an implementation says how its tasks are done', () => {
   assert.equal(implementText({ kind: 'implement', implement: { mode: 'loop', loop: { maxRounds: 5 } } }), '반복 · 최대 5바퀴');
   assert.equal(implementText({ kind: 'implement', implement: { mode: 'parallel', reviewEach: { ai: 'claude' } } }), '동시에 · 최대 3 · 작업마다 리뷰');
   assert.equal(implementText({ kind: 'implement', implement: { mode: 'parallel', maxParallel: 5 } }), '동시에 · 최대 5');
-  assert.equal(implementText({ kind: 'implement', implement: { mode: 'sequential', reviewEach: { ai: 'claude' } } }), '순서대로 · 작업마다 리뷰');
+  assert.equal(implementText({ kind: 'implement', implement: { mode: 'sequential', reviewEach: { ai: 'claude' } } }), '하나씩 · 작업마다 리뷰');
   assert.equal(implementText({ kind: 'implement' }), '');
 });
 

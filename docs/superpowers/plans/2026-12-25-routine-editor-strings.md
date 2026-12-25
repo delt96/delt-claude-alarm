@@ -108,7 +108,7 @@
 | 열쇠 | 자리 | 한국어 | English |
 |---|---|---|---|
 | `lane.newName` | 새 큰 단계의 처음 이름 | 큰 단계 {n} | Phase {n} |
-| `lane.unnamed` | 이름 없는 큰 단계 | 이름 붙이기 | Name it |
+| `lane.unnamed` | 이름 없는 큰 단계 | + 큰 단계 이름 | + Phase name |
 | `lane.noName` | 이름 없는 큰 단계와 그 끝의 +(화면 낭독기). 여럿이면 뒤에 순서가 붙음 | 이름 없는 큰 단계 | Unnamed phase |
 | `lane.rename` | 큰 단계 이름의 설명 | 큰 단계 이름 바꾸기 | Rename this phase |
 | `lane.name` | 큰 단계 이름 칸 | 큰 단계 이름 | Name of the phase |
@@ -236,7 +236,7 @@
 | `impl.reviewNone` | 검토자가 없을 때 | 검토자가 없으면 작업마다 리뷰하지 않습니다 | Without a reviewer, tasks are not reviewed one by one |
 | `impl.fixes` | 수정 | 지적을 고치는 담당 | Who fixes the findings |
 | `impl.maxFixes` | 수정 | 최대 수정 횟수(0~10) | Fixes at most (0 to 10) |
-| `impl.fixRange` | 회차 범위. 뒤에 마지막 회차 칸이 온다 | {from}회부터 | Rounds {from} to |
+| `impl.fixRange` | 회차 범위. `{to}` 자리에 마지막 회차 칸이 온다 | {from}회부터 {to}회까지 | Rounds {from} to {to} |
 | `impl.fixTo` | 회차 범위의 끝 칸(화면 낭독기) | 마지막 회차 | Last round |
 | `impl.fixBy` | 담당 칸(화면 낭독기) | 고치는 담당 | Who fixes |
 | `impl.fixSame` | 선택지 | 구현한 담당이 같은 대화에서 | The same model, in the same chat |
@@ -277,3 +277,14 @@
 | `impl.judge` | 확인 | AI가 판정 | Let an AI judge |
 | `impl.maxRounds` | 반복 | 최대 바퀴 수 | Rounds at most |
 | `impl.maxRoundsNote` | 최대 바퀴 아래 | 다 돌아도 이루지 못하면 지휘자나 내가 다음을 정합니다 | If the goal is not met by then, the conductor or you decide what comes next |
+
+## 전에 있던 글 가운데 고친 것
+
+2026-12-26에 사용자가 확인했다.
+
+| 열쇠 | 자리 | 한국어 | English |
+|---|---|---|---|
+| `how.sequential` | 단계와 실행 상세의 구현 방식 | 하나씩 | One by one |
+| `reads.changes` | 검토할 것 | 이 실행의 코드 변경 전체 | All code changes of this run |
+| `reads.result` | 검토할 것 | 앞 단계 결과 | The result before it |
+| `reads.resultOf` | 검토할 것 | 앞 단계 결과 ({name}) | The result before it ({name}) |

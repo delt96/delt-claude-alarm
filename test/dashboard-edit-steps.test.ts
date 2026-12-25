@@ -69,7 +69,7 @@ test('each phase is a row with its steps, and a step shows its kind, where it go
 
 test('a phase without a name asks for one', async () => {
   const page = await openEditor({ language: 'en' });
-  assert.deepEqual(laneNames(page), ['Name it']);
+  assert.deepEqual(laneNames(page), ['+ Phase name']);
   assert.equal(page.$('.lane-add').getAttribute('aria-label'), 'Add a step to Unnamed phase');
   await openLane(page, 0, 'Design');
   await page.key('Enter');
