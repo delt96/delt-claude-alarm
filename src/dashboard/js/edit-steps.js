@@ -102,8 +102,8 @@ export function drawSteps() {
   keyed($('#editLanes'), lanes.map((lane, index) => ({ index })), { key: ({ index }) => index, html: laneHtml });
   [...$('#editLanes').children].forEach((row, index) => drawLane(row, lanes[index], index, steps));
   drawAdding($('#addPhase').parentElement, 'end', adding);
-  // Without the focus on something here the next Enter or Esc would answer a request in the dock.
-  if (held && (!held.isConnected || !edit)) (stepButton(held.dataset.step) ?? stepButton(node) ?? $('#editNew')).focus({ preventScroll: true });
+  // An element that is only moved to another place loses the focus as well, and the keys of a step work from the step alone.
+  if (held && (document.activeElement !== held || !edit)) (stepButton(held.dataset.step) ?? stepButton(node) ?? $('#editNew')).focus({ preventScroll: true });
 }
 
 export function chooseStep(id, { open = false } = {}) {
@@ -212,11 +212,6 @@ function pressKey(event) {
     if (isComposing || (key !== 'Enter' && key !== 'Escape')) return;
     event.preventDefault();
     closeLaneName(key === 'Enter');
-  } else if (key === 'Escape' && editor.adding !== null) {
-    event.preventDefault();
-    const button = opener(editor.adding);
-    closeKinds();
-    button.focus();
   } else if (target.dataset.step !== undefined && editor.drag === null) {
     const id = target.dataset.step;
     const dir = altKey ? { ArrowLeft: -1, ArrowRight: 1 }[key] : undefined;
@@ -232,7 +227,7 @@ function pressKey(event) {
 
 // Where a step that is let go over this element goes, and what shows it
 function dropPlace(target) {
-  const step = target.closest('.block');
+  const step = target.closest('.blocks li')?.firstElementChild;
   if (step) return step.dataset.step === state.editor.drag.id ? null : { el: step, before: step.dataset.step };
   const row = target.closest('.lane-title') ? null : target.closest('.lane');
   return row && { el: row.querySelector('.lane-add'), endOf: laneOf(row) };
@@ -304,5 +299,13 @@ export function initEditSteps() {
   };
   document.addEventListener('pointerdown', closeOutside, true);
   document.addEventListener('focusin', closeOutside);
+  // Not on the list: a press on its edge takes the focus to the page.
+  document.addEventListener('keydown', (event) => {
+    const { view, editor: { adding } } = state;
+    if (event.key !== 'Escape' || adding === null || view !== 'routines') return;
+    event.preventDefault();
+    closeKinds();
+    opener(adding)?.focus();
+  });
   initDragging();
 }

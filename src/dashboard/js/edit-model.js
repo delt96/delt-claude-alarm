@@ -201,8 +201,8 @@ export function reworkNote(def, node) {
   if (!id && node.kind === 'review') return t('lane.handsOn');
   const target = nodeOf(def, id);
   if (!target) return '';
-  return node.kind === 'review' ? t('lane.backToMax', { step: target.label, n: node.review?.maxRework ?? 2 })
-    : t('lane.backTo', { step: target.label });
+  return node.kind === 'review' ? t('lane.backToMax', { step: target.label || target.id, n: node.review?.maxRework ?? 2 })
+    : t('lane.backTo', { step: target.label || target.id });
 }
 
 // Key order is not stable after form edits, so compare with sorted keys.

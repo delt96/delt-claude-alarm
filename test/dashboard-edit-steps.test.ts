@@ -223,6 +223,14 @@ test('dropping a step takes the row it lands in', async () => {
   drag(page, 'drop', page.$('[data-lane="2"]'));
   assert.deepEqual(order(page).at(-1), ['chat', '마무리'], 'the free space of a row is its end');
 
+  const gap = (id: string) => step(page, id).parentElement;
+  start();
+  assert.equal(drag(page, 'dragover', gap('chat')), false, 'the gap before itself changes nothing');
+  assert.equal(drag(page, 'dragover', gap('implement')), true);
+  assert.ok(page.$('.drop') === step(page, 'implement'));
+  drag(page, 'drop', gap('implement'));
+  assert.deepEqual(order(page).slice(1, 4), [['approve', '구현'], ['chat', '구현'], ['implement', '구현']], 'a gap belongs to the step after it');
+
   const before = order(page);
   start();
   assert.equal(drag(page, 'dragover', page.$('[data-lane="0"] .lane-name')), false);
@@ -269,6 +277,12 @@ test('the kinds of a + close with Escape and give the focus back', async () => {
     assert.equal(page.$('[data-kind]'), null);
     assert.equal(page.$(opener).getAttribute('aria-expanded'), 'false');
     assert.ok(focused(page) === page.$(opener), opener);
+
+    await page.click(opener);
+    focused(page).blur();
+    assert.equal(await page.key('Escape'), true, 'a press on the edge of the list takes the focus to the page');
+    assert.deepEqual([page.$('[data-kind]'), focused(page) === page.$(opener)], [null, true]);
+    assert.equal(await page.key('Escape'), false, 'nothing is open any more');
   }
 });
 
@@ -391,6 +405,22 @@ test('drawing again keeps the focus on the same step', async () => {
   await page.click('#editRevert');
   await settle();
   assert.ok(focused(page) === step(page, 'chat'), 'or on the chosen one when it is gone');
+});
+
+test('a routine that comes back in another order keeps the focus on the same step', async () => {
+  const swapped = (i: number) => { const { nodes } = mine(); [nodes[i], nodes[i + 1]] = [nodes[i + 1], nodes[i]]; return nodes; };
+  for (let i = 0; i < IDS.length - 1; i++) {
+    for (const id of [IDS[i], IDS[i + 1]]) {
+      const page = await openEditor({ language: 'en' });
+      step(page, id).focus();
+      const nodes = swapped(i);
+      const edges = nodes.slice(1).map((n, at) => ({ from: nodes[at].id, to: n.id, kind: 'next' as const }));
+      page.serve({ defs: { hash: 'h2', defs: [mine({ nodes, edges })] } });
+      await page.pushConfig();
+      assert.deepEqual(drawn(page), nodes.map((n) => n.id));
+      assert.equal(focused(page).dataset.step, id, 'swapped ' + IDS[i] + ' and ' + IDS[i + 1]);
+    }
+  }
 });
 
 test('an empty routine list shows the hint', async () => {

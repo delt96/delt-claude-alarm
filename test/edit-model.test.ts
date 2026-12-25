@@ -617,4 +617,6 @@ test('the note under a review says in the chosen language where the work goes ba
   assert.equal(reworkNote({ ...def, edges: [] }, once), 'hands its findings on');
   const approve = { ...def.nodes[2], kind: 'approve' };
   assert.equal(reworkNote(def, approve), 'back to implement');
+  const unnamed = { ...def, nodes: def.nodes.map((n: any) => ({ ...n, label: '' })) };
+  assert.equal(reworkNote(unnamed, approve), 'back to implement', 'a step without a name is named by its id');
 });

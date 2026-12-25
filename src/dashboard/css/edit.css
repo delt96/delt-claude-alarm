@@ -46,9 +46,9 @@
 .lane-form .field { flex: 0 1 260px; min-width: 0; padding-block: 3px; }
 .lane-form .set-error { flex-basis: 100%; }
 
-.blocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(129px, 100%), 1fr)); max-width: calc(var(--steps) * 237px); margin: 0 -1px -1px 0; list-style: none; }
-/* The gap belongs to the step before it, so that nothing between two steps counts as the end of the row. */
-.blocks li { display: flex; min-width: 0; padding: 0 1px 1px 0; }
+.blocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(129px, 100%), 1fr)); max-width: calc(var(--steps) * 237px); margin: -1px 0 0 -1px; list-style: none; }
+/* The gap belongs to the step after it: a step that is dropped there goes before that one. */
+.blocks li { display: flex; min-width: 0; padding: 1px 0 0 1px; }
 .blocks li:has([aria-pressed="true"], :focus-visible) { z-index: 1; }
 .block { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 9px 12px 10px; border: 0; background: var(--done); color: var(--done-ink); text-align: left; cursor: grab; scroll-margin: 80px 0 12px; }
 .block b { font-weight: 600; }
@@ -62,7 +62,8 @@
 .block .flaw { margin-top: 6px; padding: 2px 6px; background: var(--surface); color: var(--bad-text); opacity: 1; }
 .block .flaw.warning { color: var(--note); }
 .block.dragging { opacity: .5; }
-.block.drop { box-shadow: inset 4px 0 var(--focus); }
+.block.drop { position: relative; }
+.block.drop::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 4px; background: var(--focus); }
 
 .adds { position: relative; display: flex; }
 .lane-add { flex: 1; display: grid; place-items: center; border: 1px dashed var(--control); border-radius: var(--r-ctl); background: none; color: var(--muted); }
@@ -83,10 +84,10 @@
   .lane-title { grid-column: 1 / -1; }
   .naming .blocks { grid-column: 1; }
   .lane-name, .lane-form > :not(p), #addPhase, .kinds .btn { min-height: 44px; }
-  .blocks { grid-template-columns: minmax(0, 1fr); max-width: none; margin-right: 0; }
-  .blocks li { padding-right: 0; }
+  .blocks { grid-template-columns: minmax(0, 1fr); max-width: none; margin-left: 0; }
+  .blocks li { padding-left: 0; }
   .block { min-height: 44px; }
-  .block.drop { box-shadow: inset 0 4px var(--focus); }
+  .block.drop::before { inset: 0 0 auto; width: auto; height: 4px; }
   .naming { row-gap: 6px; }
   .lane-form .field { flex: 1 1 120px; }
   #editSteps > .adds { margin-left: -12px; }
