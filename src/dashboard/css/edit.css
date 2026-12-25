@@ -95,6 +95,30 @@
 .f-top .icon { width: 20px; height: 20px; margin-right: -4px; }
 .reviewers { display: grid; gap: 4px; justify-items: start; }
 .reviewers .txt:disabled, .reread .txt:is(:disabled, [aria-disabled="true"]) { opacity: .45; cursor: not-allowed; }
+#stepRows h3 { color: var(--text); font-size: 13px; font-weight: 650; }
+#stepRows .tabs { gap: 18px; margin: 4px 0 2px; }
+.rows, .rule, .when, .cond { display: grid; grid-template-columns: minmax(0, 1fr); }
+.rows { gap: 12px; }
+.rows .field { padding: 6px 10px; }
+.rule { gap: 8px; }
+.rule + .rule, .part { padding-top: 12px; border-top: 1px solid var(--rule); }
+.part:first-child { padding-top: 0; border-top: 0; }
+.when, .cond { gap: 6px; }
+.when { padding-left: 10px; border-left: 1px solid var(--rule); }
+:is(.rows, #stepRows > div) > .f + p, .rows > div > .f + p { margin-top: 4px; }
+#implementPanel + * { padding-top: 12px; border-top: 1px solid var(--rule); }
+.line { display: flex; align-items: center; gap: 6px; }
+.line > select { flex: 1; min-width: 0; }
+.line > .num { flex: none; width: 76px; }
+.line > span { flex: 1; }
+.rule > .line:first-child > select { font-weight: 600; }
+.line .icon, .named .icon { flex: none; width: 24px; height: 28px; color: var(--muted); }
+.line .icon:hover:not(:disabled), .named .icon:hover { color: var(--text); }
+.named .icon { margin-bottom: 3px; }
+.named { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
+.adding { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.adding > p { flex-basis: 100%; }
+.adding .txt:disabled { opacity: .45; cursor: not-allowed; }
 .step-tools { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px solid var(--rule); }
 
 .roles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; color: var(--text); }
@@ -120,12 +144,13 @@
 .reread { display: grid; gap: 4px; justify-items: start; }
 
 @media (max-width: 720px) {
-  .f-top .icon, .chip .icon { width: 44px; height: 44px; }
+  :is(.f-top, .chip, .line, .named) .icon { width: 44px; height: 44px; }
   .f-top .icon { margin-right: -12px; }
+  .named .icon { margin-bottom: 0; }
   .chip .icon { margin-block: -1px; }
   #conductor .roles { scroll-margin-top: 120px; }
   .chip { min-height: 44px; padding-right: 0; }
-  .chips .btn, .model .btn, .step-tools .btn, .reviewers .txt, .reread .txt { min-height: 44px; }
+  .chips .btn, .model .btn, .step-tools .btn, :is(.reviewers, .adding) .txt, .reread .txt { min-height: 44px; }
   .model .btn { min-width: 44px; }
   .flowbar { gap: 4px 14px; padding-bottom: 8px; }
   .flowbar h2, #editName { flex: 1 1 100%; }

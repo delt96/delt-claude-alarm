@@ -92,7 +92,10 @@ function fresh() {
       picking: new Set(),  // the fields whose list of models is open
       roleDrag: null,  // the model that is being dragged: { field, from }
       modelsRead: null,  // the last time the models were asked to be read again: { busy, error }
-      tab: null,
+      rowsWait: false,  // something in the settings is being pressed: their rows stay until it has been
+      tab: null,  // the tab of an implementation: 'tiers' | 'review' | 'help', null for the first one
+      tierDraft: null,  // the names of the tiers as they are typed, until they are taken
+      fixesBefore: null,  // the review of the tasks when the focus went into the box with the number of fixes
       conductorOpen: false,
     },
     armed: null,  // what was pressed once and asks once more: { key, at }

@@ -115,7 +115,7 @@ test('each kind has its rows in the order of the work', async () => {
   assert.equal(field(page, 'write.plan').checked, true);
   assert.deepEqual(await shown('approve'), ['이름', '실패하면', '고칠 것이 있으면']);
   assert.deepEqual(options(page, 'onFail.mode').map(([value]) => value), ['ask', 'retry']);
-  assert.deepEqual(await shown('implement'), ['이름', '지시문', '실패하면', '담당', '작업 폴더 전체 권한']);
+  assert.deepEqual(await shown('implement'), ['이름', '지시문', '실패하면', '방식', '기본 담당', '작업 폴더 전체 권한']);
   assert.deepEqual(await shown('report'), ['이름', '실패하면']);
   assert.deepEqual(await shown('final-review'), ['이름', '검토자 1', '검토할 것', '고칠 것이 있으면', '최대 되돌림 횟수(0~5)', '지시문', '실패하면']);
 });

@@ -1,6 +1,9 @@
 import { $, keyed, setText } from './dom.js';
 import { changeEdit, changeNode, FIELDS } from './edit.js';
 import { aiStarts, hasWorkBefore, issueRows, lanesOf, reworkProblem, reworkTargets, setRework, shiftStep, splitLane, withLineRework } from './edit-model.js';
+import {
+  applyMaxFixes, drawPanel, fillImplement, implementList, implementRows, implementValue, MAX_FIXES, shownCommand, wireImplement,
+} from './edit-implement.js';
 import { refreshRoles, rolesHtml, wireRoles } from './edit-roles.js';
 import {
   addReviewer, applyFormValue, applyRetryCount, applyRoles, FORM_RANGES, formFieldsFor, formNumberValue, MAX_REVIEWERS, onFailModes, removeReviewer,
@@ -25,12 +28,12 @@ const chosenNode = () => {
   return edit ? nodeOf(edit, node) : undefined;
 };
 
-const labeled = (text, control) => `<label class="f">${esc(text)}${control}</label>`;
-const checkHtml = (field, text) => `<label class="check"><input type="checkbox" data-field="${field}"><span>${esc(text)}</span></label>`;
-const optionHtml = ({ value, text, disabled }) => `<option value="${esc(value)}"${disabled ? ' disabled' : ''}>${esc(text)}</option>`;
-const selectHtml = (field, text, options) => labeled(text, `<select data-field="${field}">${options.map(optionHtml).join('')}</select>`);
+export const labeled = (text, control) => `<label class="f">${esc(text)}${control}</label>`;
+export const checkHtml = (field, text, attribute = 'data-field', off = false) => `<label class="check"><input type="checkbox" ${attribute}="${field}"${off ? ' disabled' : ''}><span>${esc(text)}</span></label>`;
+export const optionHtml = ({ value, text, disabled }) => `<option value="${esc(value)}"${disabled ? ' disabled' : ''}>${esc(text)}</option>`;
+export const selectHtml = (field, text, options) => labeled(text, `<select data-field="${field}">${options.map(optionHtml).join('')}</select>`);
 
-function numberHtml(field, text, usual) {
+export function numberHtml(field, text, usual) {
   const [min, max] = FORM_RANGES[field];
   return labeled(text, `<input class="field num" type="number" data-field="${field}" min="${min}" max="${max}" step="1" placeholder="${esc(usual)}">`);
 }
@@ -52,8 +55,6 @@ function reviewerRows(edit, node) {
 }
 
 const whoHtml = () => `<div class="f"><span>${esc(t('form.who'))}</span>${rolesHtml('roles', t('form.who'))}</div>`;
-
-const implementRows = () => [['who', whoHtml()]];
 
 function targetHtml(edit, node) {
   return selectHtml('review.target', t('form.reads'), [
@@ -98,7 +99,7 @@ function rowsOf(edit, node) {
     ]),
     ...(has('chat.aiStarts') ? [['aiStarts', `<div>${checkHtml('chat.aiStarts', t('form.aiStarts'))}${node.chat?.aiStarts === undefined ? `<p class="muted">${esc(t('form.aiStartsUnset'))}</p>` : ''}</div>`]] : []),
     ...(has('write.plan') ? [['plan', checkHtml('write.plan', t('form.plan'))]] : []),
-    ...(node.kind === 'implement' ? implementRows() : []),
+    ...(node.kind === 'implement' ? implementRows(node) : []),
     ...(has('review.target') ? [['target', targetHtml(edit, node)]] : []),
     ...(has('reworkTo') ? [['back', reworkHtml(edit, node)]] : []),
     ...(has('review.maxRework') ? [['maxBack', numberHtml('review.maxRework', t('form.maxBack'), t('form.usual', { n: 2 }))]] : []),
@@ -107,6 +108,8 @@ function rowsOf(edit, node) {
     ['tools', `<div class="step-tools">${toolHtml('earlier', 'form.moveEarlier')}${toolHtml('later', 'form.moveLater')}${toolHtml('split', 'form.split')}${toolHtml('delete', 'form.deleteStep', ' bad')}</div>`],
   ].map(([key, html]) => ({ key: `${key} ${node.id}`, html }));
 }
+
+const commandsNow = () => state.routineMeta.value?.commands;
 
 function valueOf(edit, node, field) {
   switch (field) {
@@ -117,6 +120,8 @@ function valueOf(edit, node, field) {
     case 'write.plan': return node.write?.plan === true;
     case 'review.target': return reviewTargetOf(edit, node);
     case 'reworkTo': return reworkOf(node);
+    case 'implement.mode': return node.implement?.mode ?? 'sequential';
+    case 'implement.loop.command': return shownCommand(node, commandsNow());
     default: return formNumberValue(node, field);
   }
 }
@@ -127,9 +132,11 @@ function put(el, value) {
 }
 
 function fillFields(box, edit, node, isOther) {
-  for (const el of box.querySelectorAll('[data-field]')) {
-    if (isOther || isChoice(el) || el !== document.activeElement) put(el, valueOf(edit, node, el.dataset.field));
+  for (const el of box.querySelectorAll('[data-field], [data-implement-edit]:not(button)')) {
+    const { field, implementEdit } = el.dataset;
+    if (isOther || isChoice(el) || el !== document.activeElement) put(el, field ? valueOf(edit, node, field) : implementValue(node, implementEdit));
   }
+  fillImplement(box, node);
 }
 
 function drawIssues(edit, id) {
@@ -168,7 +175,8 @@ function closePickers() {
 
 const isSameRoutine = (a, b) => a === b || (a.id === b.id && a.sourceId === b.sourceId && a.origin === b.origin);
 
-// force: also with the focus in a field, where it otherwise waits until the focus has left it
+// force: also with the focus in a field, where it otherwise waits until the focus has left it. It waits for a press too, which could miss
+// its button.
 function draw(force) {
   const { editor } = state;
   const { edit, node: id, formOf, roleDrag } = editor;
@@ -185,16 +193,19 @@ function draw(force) {
   const isOther = formOf?.edit !== edit || formOf.id !== id;
   if (isOther && (formOf?.id !== id || !isSameRoutine(formOf.edit, edit))) {
     closePickers();
+    editor.tab = null;
   }
+  if (isOther) editor.tierDraft = null;
   editor.formOf = { edit, id };
   const node = withLineRework(raw, edit.edges);
   setText($('#stepTitle'), node.label || node.id);
   setText($('#stepKind'), kindName(node.kind));
   drawIssues(edit, id);
-  if (force || isOther || !held?.matches(FIELDS)) {
+  if (force || isOther || !(editor.rowsWait || held?.matches(FIELDS))) {
     // Replacing the field that is being written in would break off a syllable.
     const busy = (row) => !isOther && !!held && row.contains(held) && held.matches(FIELDS) && !isChoice(held);
     keyed($('#stepRows'), rowsOf(edit, node), { key: ({ key }) => key, html: ({ html }) => html, busy });
+    if (node.kind === 'implement') drawPanel(box, node, { hasConductor: !!edit.conductor, commands: commandsNow(), busy });
   }
   fillFields(box, edit, node, isOther);
   refreshRoles(box);
@@ -205,10 +216,37 @@ function draw(force) {
 
 export const redrawForm = () => draw(true);
 
+// Only once the next control has the focus, if there is one, and what is being pressed has been pressed.
+function redrawSoon() {
+  setTimeout(() => { if (!state.editor.rowsWait) redrawForm(); }, 0);
+}
+
+function changeOnLeave(change) {
+  const { editor } = state;
+  const { rowsWait } = editor;
+  editor.rowsWait = true;
+  changeNode(editor.node, change);
+  editor.rowsWait = rowsWait;
+  redrawSoon();
+}
+
+function initPressing(box) {
+  // A list that opens may keep the end of its press to itself, so a choice and a key end it as well.
+  const end = ({ type, target }) => {
+    // What was typed is told while the press is still going on.
+    if (!state.editor.rowsWait || (type === 'change' && !isChoice(target))) return;
+    state.editor.rowsWait = false;
+    redrawSoon();
+  };
+  box.addEventListener('pointerdown', ({ button }) => { state.editor.rowsWait = button === 0; });
+  for (const type of ['pointerup', 'pointercancel', 'keydown', 'change']) document.addEventListener(type, end, true);
+}
+
 function listOf(field) {
   const node = chosenNode();
   if (!node) return undefined;
   if (field === 'roles') return { list: rolesOfNode(node), writes: node.kind === 'implement' };
+  if (field.startsWith('implement.')) return implementList(node, field);
   const more = /^review\.more\[(\d+)\]$/.exec(field);
   const list = more && node.review?.more?.[more[1]];
   return list ? { list, writes: false } : undefined;
@@ -218,7 +256,10 @@ function write({ target }) {
   const { field } = target.dataset;
   if (!field || isChoice(target)) return;
   const { value } = target;
-  changeNode(state.editor.node, (node) => (field === 'onFail.times' ? applyRetryCount(node, value) : applyFormValue(node, field, value)));
+  const apply = { 'onFail.times': applyRetryCount, [MAX_FIXES]: applyMaxFixes }[field] ?? ((node) => applyFormValue(node, field, value));
+  changeNode(state.editor.node, (node) => apply(node, value));
+  // The ranges of the fixes go with it.
+  if (field === MAX_FIXES) redrawForm();
 }
 
 function choose({ target }) {
@@ -278,9 +319,10 @@ export function initEditForm() {
   const box = $('#stepForm');
   register('stepForm', () => draw(false));
   wireRoles(box, { listOf, update: (field, list) => changeNode(state.editor.node, (node) => applyRoles(node, field, list)) });
+  wireImplement(box, { nodeOf: chosenNode, change: (change) => changeNode(state.editor.node, change), changeOnLeave, redraw: redrawForm });
+  initPressing(box);
   box.addEventListener('click', press);
   box.addEventListener('input', write);
   box.addEventListener('change', choose);
-  // Only once the next field has the focus, if there is one.
-  box.addEventListener('focusout', ({ target }) => { if (target.matches(FIELDS)) setTimeout(redrawForm, 0); });
+  box.addEventListener('focusout', ({ target }) => { if (target.matches(FIELDS)) redrawSoon(); });
 }
