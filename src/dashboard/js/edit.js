@@ -11,7 +11,7 @@ import { readMeta } from './routine-meta.js';
 import { routineName } from './runs.js';
 import { on } from './socket.js';
 import { state } from './state.js';
-import { guardRoutines, onView } from './views.js';
+import { guardRoutines, offerRoutines, onView } from './views.js';
 
 const DEFINITIONS = '/api/flows/definitions';
 const FIELDS = 'input, textarea, select';
@@ -82,7 +82,14 @@ async function readLatestDefs() {
 // The step settings are in the right column.
 const isInField = () => !!document.activeElement?.matches(FIELDS) && document.activeElement.closest('#routinesView, #rail') !== null;
 
+// Routines that are off keep the page only for an unsaved edit. Not under the cursor: a name may be on its way to another one.
+function closeIfOff() {
+  const { off, busy } = state.editor;
+  if (off && !busy && isOpen() && !hasUnsaved() && !isInField()) offerRoutines(false);
+}
+
 export function syncEdit() {
+  closeIfOff();
   const { edit, defs, busy, renaming, lane, drag, node } = state.editor;
   if (!edit || !defs || busy || renaming !== null || lane !== null || drag !== null || isInField()) return;
   const plan = reopenPlan(edit, defs);
@@ -106,6 +113,7 @@ export function changeEdit(change, node) {
   Object.assign(editor.edit, change);
   if (node !== undefined) editor.node = node;
   refresh('editor');
+  closeIfOff();
 }
 
 export function changeNode(id, change) {
@@ -146,11 +154,15 @@ function mayLeave() {
 export function selectRoutine(id, preset) {
   const { edit, defs } = state.editor;
   if (edit && sourceFor(defs, edit)?.id === id && (edit.origin === 'preset') === preset) return;
+  const find = () => state.editor.defs?.[preset ? 'presets' : 'defs'].find((def) => def.id === id);
+  // A draft has a button too, and so has a changed routine that is gone from the file.
+  if (!find()) return;
   onceMayDrop(() => {
-    const source = state.editor.defs?.[preset ? 'presets' : 'defs'].find((def) => def.id === id);
+    const source = find();
     if (!source) return;
     state.editor.notice = null;
     openEdit(editFrom(source, preset));
+    closeIfOff();
   });
 }
 
@@ -164,9 +176,16 @@ function openDraft(source, name) {
   openEdit(startEdit(source, { origin: 'new', name, hash: state.editor.defs.hash }));
 }
 
+// Before the first answer of the hub a draft could begin with an AI that is turned off.
+export function mayAdd() {
+  const { off, busy, defs } = state.editor;
+  const { value, error } = state.routineMeta;
+  return !off && !busy && !!defs && !!(value || error);
+}
+
 export function newRoutine() {
   onceMayDrop(() => {
-    if (state.editor.off || !state.editor.defs) return;
+    if (!mayAdd()) return;
     const { disabledAis = [], combos = {} } = state.routineMeta.value ?? {};
     const usable = Object.keys(AI_NAMES).filter((ai) => !disabledAis.includes(ai));
     const source = newFlowSource(takenNames(), Object.fromEntries(usable.map((ai) => [ai, combos[ai] ?? []])));
@@ -301,10 +320,11 @@ async function send(edit, name) {
   if (answer.error) tellRefusedSave(edit, answer);
   else takeSaved(edit, answer, { body, base, nameBefore });
   refresh('editor');
+  closeIfOff();
   const { message } = editor;
-  await readAll();
+  const defs = await readLatestDefs();
   // The hub answers with 409 also when it could not write a file that nobody has changed.
-  if (answer.status === 409 && editor.message === message && editor.defs?.hash === body.baseHash) {
+  if (answer.status === 409 && editor.message === message && defs?.hash === body.baseHash) {
     editor.message = { key: 'edit.saveFailed', params: { reason: answer.error }, bad: true, reload: true };
     refresh('editor');
   }
@@ -353,8 +373,12 @@ function askReread(revert) {
   if (!hasUnsaved() || (!revert && edit.origin !== 'own')) return void reread(edit, revert);
   onceEnterIsUp(() => {
     if (!mayRead() || !window.confirm(t(revert ? 'edit.askRevert' : 'edit.askReload'))) return;
-    if (revert && edit.origin === 'new') openEdit(null);
-    else void reread(edit, revert);
+    if (revert && edit.origin === 'new') {
+      openEdit(null);
+      closeIfOff();
+    } else {
+      void reread(edit, revert);
+    }
   });
 }
 

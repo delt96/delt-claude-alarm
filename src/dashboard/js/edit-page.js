@@ -1,6 +1,6 @@
 import { $, keyed, setText } from './dom.js';
 import {
-  changeEdit, copyRoutine, deleteRoutine, hasUnsaved, nameOf, newRoutine, reloadEdit, revertEdit, saveEdit, selectRoutine, syncEdit,
+  changeEdit, copyRoutine, deleteRoutine, hasUnsaved, mayAdd, nameOf, newRoutine, reloadEdit, revertEdit, saveEdit, selectRoutine, syncEdit,
 } from './edit.js';
 import { flowListRows, issueRows, nameProblem } from './edit-model.js';
 import { t } from './i18n.js';
@@ -97,7 +97,7 @@ function draw() {
   if (state.view !== 'routines') return;
   const { editor } = state;
   drawTabs(editor);
-  lock($('#editNew'), editor.off || editor.busy || !editor.defs);
+  lock($('#editNew'), !mayAdd());
   drawBar(editor);
   drawNotes(editor);
   drawIssues(editor);
@@ -124,6 +124,8 @@ function closeName(event) {
   if (event.key === 'Escape') edit.name = editor.renaming;
   editor.renaming = null;
   refresh('editor');
+  // Rename takes no focus while routines are off, and the hidden box must not keep it.
+  $('#editName').blur();
   $('#editRename').focus({ preventScroll: true });
   syncEdit();
 }

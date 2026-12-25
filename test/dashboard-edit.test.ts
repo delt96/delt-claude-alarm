@@ -238,6 +238,21 @@ test('a new flow starts with chat, implement and report', async () => {
   assert.deepEqual(body.edges, [{ from: 'chat', to: 'implement', kind: 'next' }, { from: 'implement', to: 'report', kind: 'next' }]);
 });
 
+test('a new routine waits until it is known which AIs are on, or that this cannot be read', async () => {
+  for (const [status, body, ai] of [[200, flowMeta({ disabledAis: ['claude'] }), 'codex'], [500, { error: 'no' }, 'claude']] as const) {
+    let answer!: (value: object) => void;
+    const meta: any = new Promise((done) => { answer = done; });
+    const page = await openEditor({ replies: { ['GET ' + META]: () => meta } });
+    assert.equal(page.text('#editTitle'), '내 흐름');
+    assert.equal(page.$('#editNew').disabled, true);
+    answer({ status, body });
+    await settle();
+    assert.equal(page.$('#editNew').disabled, false);
+    await page.click('#editNew');
+    assert.equal(page.state.editor.edit.nodes[0].roles[0].ai, ai);
+  }
+});
+
 test('revert and leaving discard edits, including a copied draft', async () => {
   const page = await openChanged({ language: 'ko', sessions: [session()] });
   page.answer(true);
@@ -256,6 +271,23 @@ test('revert and leaving discard edits, including a copied draft', async () => {
   assert.equal(page.state.view, 'chat');
   await page.click('#routinesButton');
   assert.deepEqual([page.text('#editTitle'), hasUnsaved()], ['내 흐름', false], 'a dropped draft gives way to the first routine');
+});
+
+test('the button of a routine that is nowhere to open again asks nothing', async () => {
+  const draft = await openEditor({ language: 'en' });
+  await draft.click('#editNew');
+  await draft.click('#editTabs [aria-pressed="true"]');
+  assert.deepEqual([draft.confirms, draft.text('#editTitle'), hasUnsaved()], [[], 'New routine', true]);
+  draft.hold('POST ' + DEFS);
+  await draft.click('#editSave');
+  await draft.click('#editTabs [aria-pressed="true"]');
+  assert.deepEqual(draft.confirms, [], 'nor does it tell of the save that is out');
+
+  const gone = await openChanged({ language: 'en' });
+  gone.serve({ defs: { hash: 'h2', defs: [] } });
+  await gone.pushConfig();
+  await gone.click('#editTabs [aria-pressed="true"]');
+  assert.deepEqual([gone.confirms, gone.text('#editTitle'), hasUnsaved()], [[], 'Changed', true]);
 });
 
 test('a delete refused as changed reloads and says so', async () => {
@@ -338,6 +370,29 @@ test('a save that the hub could not write says why instead of blaming a change e
   await page.click('#editSave');
   assert.equal(page.text('#editMsg'), 'Could not save: Could not reach the hub');
   assert.equal(hasUnsaved(), true);
+});
+
+test('a refused save blames the hub only after a read that shows the same file', async () => {
+  const elsewhere = 'Not saved: the file was changed elsewhere';
+  const refuse = () => ({ status: 409, body: { error: 'conflict' } });
+  const replaced = await openChanged({ language: 'en' });
+  replaced.reply(SAVE, refuse);
+  const old = replaced.hold('GET ' + DEFS);
+  await replaced.click('#editSave');
+  const newest = replaced.hold('GET ' + DEFS);
+  await replaced.receive({ type: 'flow_config' });
+  await old(200, flowDefs());
+  assert.equal(replaced.text('#editMsg'), elsewhere, 'the read that was replaced tells nothing');
+  await newest(200, flowDefs({ hash: 'h2' }));
+  assert.equal(replaced.text('#editMsg'), elsewhere);
+
+  const failed = await openChanged({ language: 'en' });
+  failed.reply(SAVE, refuse);
+  failed.reply('GET ' + DEFS, () => ({ status: 500, body: { error: 'no' } }));
+  await failed.click('#editSave');
+  await settle();
+  assert.equal(failed.text('#editMsg'), elsewhere);
+  assert.equal(isShown(failed, '#editReload'), true);
 });
 
 test('an old read that ends after a save changes nothing', async () => {
@@ -587,6 +642,52 @@ test('routines turned off without an unsaved edit lead back to the conversation'
   const page = await openEditor({ language: 'ko' });
   await page.receive(info('codex'));
   assert.deepEqual([page.state.view, isShown(page, '#routinesButton')], ['chat', false]);
+});
+
+test('an edit that becomes clean while routines are off leads back to the conversation', async () => {
+  const saved = await openChanged();
+  const release = saved.hold(SAVE);
+  await saved.click('#editSave');
+  await saved.receive(info('codex'));
+  assert.equal(saved.state.view, 'routines');
+  await release(200, { id: 'mine', hash: 'h2', warnings: {} });
+  assert.deepEqual([saved.state.view, isShown(saved, '#routinesButton')], ['chat', false]);
+
+  const refused = await openChanged();
+  const refuse = refused.hold(SAVE);
+  await refused.click('#editSave');
+  await refused.receive(info('codex'));
+  await refuse(500, { error: 'no' });
+  assert.deepEqual([refused.state.view, hasUnsaved()], ['routines', true]);
+
+  const undone = await openChanged();
+  await undone.receive(info('codex'));
+  changeEdit({ name: '내 흐름' });
+  assert.equal(undone.state.view, 'chat');
+
+  const draft = await openEditor();
+  await draft.click('#editNew');
+  await draft.receive(info('codex'));
+  draft.answer(true);
+  await draft.click('#editRevert');
+  assert.equal(draft.state.view, 'chat');
+
+  const other = await openChanged();
+  await other.receive(info('codex'));
+  other.answer(true);
+  await other.click(tab(other, 'sdd'));
+  assert.equal(other.state.view, 'chat');
+});
+
+test('a name typed back while routines are off is left alone until its box is left', async () => {
+  const page = await openEditor();
+  await page.click('#editRename');
+  page.type('#editName', 'Changed');
+  await page.receive(info('codex'));
+  page.type('#editName', '내 흐름');
+  assert.equal(page.state.view, 'routines');
+  await page.key('Enter');
+  assert.equal(page.state.view, 'chat');
 });
 
 test('with Flow off an issue row still selects its node in an open edit', async () => {
