@@ -179,7 +179,7 @@ export function initNotifications() {
   guardClicks('notes', $('#notes'), press, '[data-act="dismiss"], [data-act="clear"]');
   // What stands above the notifications grows and shrinks, and opening the column brings them under a second tap.
   const moved = new ResizeObserver(() => restClicks('notes'));
-  for (const el of [$('#railBody'), $('#context'), $('#workflows'), $('#notesList')]) moved.observe(el);
+  for (const el of [$('#railBody'), $('#stepForm'), $('#context'), $('#workflows'), $('#notesList')]) moved.observe(el);
 
   on('notification', ({ sessionId, title, message, level, timestamp }) => {
     notify({ sessionId, title, message, level: level ?? 'info', time: timestamp });

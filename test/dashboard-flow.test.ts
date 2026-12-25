@@ -163,42 +163,6 @@ test('the page reads reviewers and what they read the way the engine does', () =
   }
 });
 
-test('the only reviewer of a step has no working remove button', () => {
-  const { reviewersHtml } = loadHelpers(FLOW_HTML);
-  const list = (model: string) => [{ ai: 'codex', model }];
-  const one = { id: 'review', kind: 'review', label: '검토', roles: list('b') };
-  const removable = (node: unknown) => [...reviewersHtml(node, false, () => '').matchAll(/reviewerRemove\.\d"[^>]*>/g)].map(([tag]) => !tag.includes('disabled'));
-  assert.deepEqual(removable(one), [false]);
-  assert.deepEqual(removable({ ...one, review: { target: 'diff', more: [list('c')] } }), [true, true]);
-});
-
-test('the button to add a reviewer locks at four', () => {
-  const { addReviewer, reviewersHtml } = loadHelpers(FLOW_HTML);
-  let node = { id: 'review', kind: 'review', label: '검토', roles: [{ ai: 'codex' }] };
-  const locked = () => /data-implement-edit="reviewerAdd"[^>]* disabled>/.test(reviewersHtml(node, false, () => ''));
-  for (let count = 1; count < 4; count++) {
-    assert.equal(locked(), false);
-    node = addReviewer(node);
-  }
-  assert.equal(locked(), true);
-});
-
-test('a step with several reviewers names them all', () => {
-  const { stepRoleText, reviewersHtml } = loadHelpers(FLOW_HTML);
-  const list = (ai: string, model: string) => [{ ai, model, effort: 'high' }, { ai: 'claude', model: 'claude-sonnet-4-6' }];
-  const more = [list('gemini', 'gemini-4-neon-high'), list('codex', 'gpt-6.2-sol'), list('codex', 'gpt-6.3-astra')];
-  const node = { id: 'review', kind: 'review', label: '검토', roles: list('claude', 'claude-opus-5-5'), review: { more } };
-  assert.equal(stepRoleText(node), 'Opus, Neon, Sol, Astra 동시');
-  assert.equal(stepRoleText({ ...node, review: {} }), 'Opus high 외 1');
-  assert.equal(stepRoleText({ ...node, roles: [{ ai: 'codex' }], review: { more: [[]] } }), 'Codex, AI 없음 동시');
-  const note = (review: unknown, conductor: boolean) =>
-    reviewersHtml({ ...node, review }, conductor, () => '').match(/<div class="why">([^<]*)</)?.[1];
-  assert.equal(note({ more, reworkTo: 'plan' }, true), '지적은 지휘자가 모아 판정합니다');
-  assert.equal(note({ more, reworkTo: 'plan' }, false), '한 명이라도 반려하면 되돌립니다');
-  assert.equal(note({ more, reworkTo: '' }, true), undefined, 'nothing is judged when nothing goes back');
-  assert.equal(note({ reworkTo: 'plan' }, true), undefined);
-});
-
 test('step rows show state, tiers and rework', () => {
   const { stepHtml, lanesHtml } = loadHelpers(FLOW_HTML);
   const def = reviewChain();
@@ -612,48 +576,6 @@ test('short model names and role texts', () => {
   assert.equal(comboText(node), '대화 · Neon medium 외 2');
 });
 
-test('the picker lists every model of the AIs that are on, then the extra combinations', () => {
-  const { modelRows, roleChipsHtml } = loadHelpers(FLOW_HTML);
-  const astra = { model: 'gpt-6.3-astra', effort: 'high' };
-  const ultra = { ...astra, effort: 'ultra' };
-  const custom = { model: 'my-model', effort: 'high' };
-  const opus = { model: 'opus', effort: 'medium' };
-  const neon = { model: 'gemini-4-neon-high', effort: 'high' };
-  const meta = {
-    models: {
-      codex: { list: [{ name: 'GPT-6.3-Astra', options: [astra, astra] }], readAt: NOW },
-      claude: { list: [{ name: 'Claude Opus', options: [opus] }], readAt: NOW },
-      gemini: { list: [{ name: 'Neon', options: [neon] }], readAt: NOW },
-    },
-    combos: { codex: [custom, astra, ultra], gemini: [neon] },
-    disabledAis: ['gemini'],
-  };
-  const choice = (role: { model: string; effort: string }) => ({ ...role, disabled: false, why: '' });
-  assert.deepEqual(plain(modelRows(meta, {})), [
-    { ai: 'claude', name: 'Claude Opus', options: [choice(opus)] },
-    { ai: 'codex', name: 'GPT-6.3-Astra', options: [choice(astra), choice(ultra)] },
-    { ai: 'codex', name: 'my-model', options: [choice(custom)] },
-  ]);
-  const html = roleChipsHtml([{ ai: 'codex', ...astra }], 'roles', meta);
-  assert.match(html, /aria-pressed="true"[^>]*>high<\/button>/);
-  assert.match(html, /GPT-6\.3-Astra[^]*>ultra<\/button>[^]*my-model/);
-  assert.doesNotMatch(html, /Gemini|Neon/);
-
-  const neonLow = { model: 'gemini-4-neon-low', effort: 'low' };
-  const gemini = {
-    ...meta, disabledAis: [],
-    models: { ...meta.models, gemini: { list: [], readAt: NOW } },
-    combos: { ...meta.combos, gemini: [neon, neonLow, neonLow] },
-  };
-  assert.deepEqual(plain(modelRows(gemini, {}).filter(({ ai }: { ai: string }) => ai === 'gemini')), [
-    { ai: 'gemini', name: neon.model, options: [choice(neon)] },
-    { ai: 'gemini', name: neonLow.model, options: [choice(neonLow)] },
-  ]);
-  assert.deepEqual(plain(modelRows({ ...gemini, models: meta.models }, {}).filter(({ ai }: { ai: string }) => ai === 'gemini')), [
-    { ai: 'gemini', name: 'Neon', options: [choice(neon), choice(neonLow)] },
-  ]);
-});
-
 test('an older model with the same short name shows its version', () => {
   const { setKnownModels, roleText } = loadHelpers(FLOW_HTML);
   const role = (ai: string, model: string, effort = 'high') => ({ ai, model, effort });
@@ -674,72 +596,6 @@ test('an older model with the same short name shows its version', () => {
   setKnownModels(null);
   assert.equal(roleText(astra), 'Astra high');
   assert.equal(roleText(older), 'Astra high');
-});
-
-test('a failed list still offers the last one and says why', () => {
-  const { roleChipsHtml } = loadHelpers(FLOW_HTML);
-  const error = 'Command failed: C:/Users/test/agy.exe models\n<stderr>';
-  const meta = { models: { gemini: { readAt: NOW, error, list: [
-    { name: 'Neon', options: [{ model: 'gemini-4-neon-high', effort: 'high' }] },
-  ] } } };
-  const html = roleChipsHtml([], 'roles', meta);
-  assert.match(html, /Gemini[^]*Neon[^]*data-role-add="[^"]+"[^>]*>high<\/button>/);
-  assert.match(html, /title="Command failed: C:\/Users\/test\/agy\.exe models\n&lt;stderr&gt;">목록을 읽지 못해 마지막 목록을 보여 줍니다: Command failed: C:\/Users\/test\/agy\.exe models<\/div>/);
-  assert.match(html, /목록 다시 읽기[^]*읽은 시각/);
-  const busy = { models: { gemini: { ...meta.models.gemini, error: 'EBUSY: resource busy <reader>' } } };
-  assert.match(roleChipsHtml([], 'roles', busy), /목록을 읽지 못해 마지막 목록을 보여 줍니다: EBUSY: resource busy &lt;reader&gt;<\/div>/);
-});
-
-test('a failed first read says why while no previous model list exists', () => {
-  const { roleChipsHtml } = loadHelpers(FLOW_HTML);
-  const opts = { models: { gemini: { readAt: null, list: [], error: '모델 파일이 잠겼습니다' } } };
-  const html = roleChipsHtml([], 'roles', opts);
-  assert.match(html, /Gemini[^]*목록을 읽지 못했습니다: 모델 파일이 잠겼습니다<\/div>/);
-  assert.doesNotMatch(html, /마지막 목록을 보여 줍니다|data-role-add=/);
-});
-
-test('a model that left the list is marked, an unread list marks nothing', () => {
-  const { roleChipsHtml } = loadHelpers(FLOW_HTML);
-  const missing = { ai: 'codex', model: 'gpt-6.1-astra', effort: 'high' };
-  const custom = { ai: 'codex', model: 'my-model', effort: 'high' };
-  const opts = { combos: { codex: [custom] }, models: { codex: { list: [], readAt: NOW } } };
-  const html = roleChipsHtml([missing, custom], 'roles', opts);
-  assert.match(html, /class="chip x warning"[^>]*title="gpt-6\.1-astra high\n이 PC의 모델 목록에 없는 모델"/);
-  assert.match(html, /class="chip x"[^>]*title="my-model high"/);
-  assert.doesNotMatch(roleChipsHtml([missing], 'roles', { ...opts, models: { codex: { list: [], readAt: null } } }), /이 PC의 모델 목록에 없는 모델/);
-});
-
-test('role chips carry the colour of their AI and can be dragged', () => {
-  const { roleChipsHtml } = loadHelpers(FLOW_HTML);
-  const codex = { ai: 'codex', model: 'model-0', effort: 'high' };
-  const html = roleChipsHtml([{ ai: 'claude' }, codex, { ai: 'gemini' }], 'roles', { combos: {}, writes: false });
-  assert.match(html, /class="chip c" draggable="true"/);
-  assert.match(html, /class="chip x" draggable="true"/);
-  assert.match(html, /class="chip g" draggable="true"/);
-  assert.match(html, /✕.*→.*\+ 모델/);
-});
-
-test('gemini is not offered for writing lists without full access or a measured write', () => {
-  const { modelRows, roleChipsHtml } = loadHelpers(FLOW_HTML);
-  const combos = {
-    claude: [{ model: 'claude-opus-5-5', effort: 'medium' }],
-    codex: [{ model: 'gpt-6.2-sol', effort: 'high' }],
-    gemini: [{ model: 'gemini-4-neon-high', effort: 'high' }],
-  };
-  const opts = { writes: true, allowFullAccess: true, geminiWrite: false };
-  const choices = (over = {}) => plain(modelRows({ combos }, { ...opts, ...over }).flatMap(
-    ({ ai, options }: any) => options.map((option: any) => ({ ai, ...option })),
-  ));
-  assert.deepEqual(choices(), [
-    { ai: 'claude', ...combos.claude[0], disabled: false, why: '' },
-    { ai: 'codex', ...combos.codex[0], disabled: false, why: '' },
-    { ai: 'gemini', ...combos.gemini[0], disabled: true, why: 'Gemini 구현 쓰기를 실측으로 확인하지 못함' },
-  ]);
-  assert.ok(choices({ allowFullAccess: false, geminiWrite: true })
-    .every((c: any) => c.disabled && c.why === '구현 전체 권한이 꺼져 있음'));
-  assert.ok(choices({ writes: false, allowFullAccess: false }).every((c: any) => !c.disabled));
-  assert.ok(choices({ geminiWrite: true }).every((c: any) => !c.disabled));
-  assert.match(roleChipsHtml([], 'roles', { ...opts, combos }), /disabled[^>]*>[^]*Gemini 구현 쓰기를 실측으로 확인하지 못함/);
 });
 
 test('old and new node shapes read the same in settings rows, chat and limits', () => {
@@ -1595,22 +1451,6 @@ async function readFlows(page: FlowPage, defs = flowDefs(), meta = flowMeta()) {
   await page.pending(DEFS).reply(200, defs);
 }
 
-test('choosing any flow opens it for editing', async () => {
-  const page = await openFlowPage();
-  for (const id of ['mine', 'sdd']) {
-    chooseFlow(page, id);
-    assert.equal(page.$('#editBar').hidden, false);
-    assert.equal(page.$('#editSave').disabled, false);
-    assert.equal(page.$('#editDirty').hidden, true);
-    assert.equal(page.$('#editCancel').disabled, true);
-    assert.match(page.$('#editSide').innerHTML, /선택한 단계/);
-    assert.equal(Boolean(page.$('#flowRename')), id === 'mine');
-    assert.equal(Boolean(page.$('#flowDelete')), id === 'mine');
-    assert.ok(page.$('#flowCopy'));
-  }
-  assert.deepEqual(page.requests.map((r) => r.url), [META, RUNS, DEFS]);
-});
-
 test('the empty graph hint is shown only when there is no flow in either view', async () => {
   const page = await openFlowPage();
   assert.equal(page.$('#editGraphEmpty').hidden, true);
@@ -1621,26 +1461,6 @@ test('the empty graph hint is shown only when there is no flow in either view', 
   assert.equal(empty.$('#editGraphEmpty').hidden, false);
   chooseView(empty, 'runs');
   assert.equal(empty.$('#graphEmpty').hidden, false);
-});
-
-test('after a save the same step stays selected', async () => {
-  const page = await openFlowPage();
-  await editFlowPage(page);
-  chooseStep(page, 'implement');
-  const side = page.$('#editSide');
-  side.scrollTop = 150;
-  const field = side.querySelector('[data-field="label"]');
-  field.focus();
-  page.$('#editSave').fire('click');
-  const save = page.pending(DEFS + '/mine');
-  await save.reply(200, { id: 'mine', hash: 'h2' });
-  await readFlows(page, { ...flowDefs(), hash: 'h2' });
-  assert.match(side.innerHTML, /class="dim">implement</);
-  assert.equal(side.scrollTop, 150);
-  assert.equal(page.document.activeElement, field);
-  assert.equal(side.querySelector('[data-field="label"]'), field);
-  assert.equal(page.window.flowHasUnsaved(), false);
-  assert.equal(page.$('#editBar').hidden, false);
 });
 
 test('switching to the runs and back keeps the edit', async () => {
@@ -1677,106 +1497,6 @@ test('the flow being changed cannot be run until it is saved', async () => {
   page.$('#runBtn').fire('click');
   assert.equal((page.pending(RUNS).body as { defId: string }).defId, 'sdd');
   assert.equal(page.window.flowHasUnsaved(), true);
-});
-
-test('a clean external refresh waits for the focused step input', async () => {
-  const page = await openFlowPage();
-  const side = page.$('#editSide');
-  const label = side.querySelector('[data-field="label"]');
-  label.focus();
-  page.push({ type: 'flow_config' });
-  await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [{ ...myFlow(), name: '다른 이름' }] });
-  assert.equal(page.document.activeElement, label);
-  assert.equal(side.querySelector('[data-field="label"]'), label);
-  assert.match(page.$('#flowList').innerHTML, /내 흐름/);
-  page.$('#viewEdit').focus();
-  page.window.fire('focus');
-  await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [{ ...myFlow(), name: '다른 이름' }] });
-  assert.match(page.$('#flowList').innerHTML, /다른 이름/);
-});
-
-test('the conductor is set next to the flow list', async () => {
-  const conductor = { roles: [{ ai: 'codex' as const }], autoProceed: true };
-  const page = await openFlowPage({ defs: { ...flowDefs(), defs: [{ ...myFlow(), conductor }] } });
-  assert.match(page.$('#conductor').innerHTML, /지휘자[^]*결정하고 바로 진행/);
-  assert.ok(page.$('#conductor').querySelector('[data-role-field="conductor.roles"]'));
-  assert.doesNotMatch(page.$('#editSide').innerHTML, /흐름 설정|conductorAutoProceed/);
-  const auto = page.$('#conductorAutoProceed');
-  auto.checked = false;
-  auto.fire('change');
-  page.$('#editSave').fire('click');
-  assert.deepEqual((page.pending(DEFS + '/mine').body as EntryInput).conductor, { ...conductor, autoProceed: false });
-});
-
-test('the rework choice writes and clears the reject line', async () => {
-  const { setRework, reworkTargets } = loadHelpers(FLOW_HTML);
-  const def = myFlow();
-  const review = def.nodes.find((n) => n.id === 'final-review');
-  assert.deepEqual(plain(reworkTargets(def, review)), [
-    { id: 'chat', label: 'Design' }, { id: 'plan', label: 'Write plan' }, { id: 'implement', label: 'Implement' },
-  ]);
-  const edges = setRework(def.edges, 'final-review', null);
-  assert.deepEqual(plain(setRework(edges, 'final-review', 'implement')), def.edges);
-  assert.ok(def.edges.some((e) => e.from === 'approve' && e.kind === 'reject'));
-
-  const page = await openFlowPage();
-  await editFlowPage(page);
-  const { $, pending } = page;
-  const select = (id: string) => $('#editRows').querySelector('[data-step="' + id + '"]').fire('click');
-  const choices = () => $('#editSide').innerHTML.match(/<select id="editReworkTo">([^]*?)<\/select>/)?.[1];
-  select('final-review');
-  assert.match($('#editSide').innerHTML, /고칠 것이 있으면<select id="editReworkTo">/);
-  assert.match(choices()!, /<option value="implement" selected>Implement 단계로 되돌리기<\/option>/);
-  assert.match(choices()!, /^<option value="">되돌리지 않고 다음 단계에 결과 넘기기<\/option>/);
-  assert.match(choices()!, /<option value="plan">Write plan 단계로 되돌리기<\/option>/);
-  select('approve');
-  assert.match(choices()!, /^<option value="">바로 앞 작성·구현 단계로 되돌리기<\/option>/);
-  $('#editReworkTo').value = '';
-  $('#editReworkTo').onchange();
-  $('#editSave').onclick();
-  const { body } = pending(DEFS + '/mine');
-  assert.deepEqual((body as { edges: typeof def.edges }).edges, def.edges.filter((e) => e.from !== 'approve' || e.kind !== 'reject'));
-});
-
-test('refreshing the conductor picker offers the new models without losing the edit', async () => {
-  const oldModels = { codex: { list: [{ name: 'Old model', options: [{ model: 'old', effort: 'high' }] }], readAt: NOW } };
-  const newModels = { codex: { list: [{ name: 'GPT-6.3-Astra', options: [{ model: 'gpt-6.3-astra', effort: 'high' }] }], readAt: NOW + MIN } };
-  const page = await openFlowPage({ meta: flowMeta({ models: oldModels }) });
-  await editFlowPage(page);
-  const { $, document, pending, push } = page;
-  const picker = () => $('#conductor').querySelector('[data-role-field]');
-  assert.match(picker().innerHTML, /Old model/);
-  const refresh = picker().querySelector('[data-model-refresh]');
-  refresh.focus();
-  refresh.fire('click');
-  const request = pending('/api/flows/models/refresh');
-  assert.equal(request.method, 'POST');
-  assert.deepEqual(request.body, {});
-
-  $('#flowRename').fire('click');
-  const name = $('#editName');
-  name.focus();
-  name.value = '새 이름';
-  name.fire('input');
-  const writes = $('#editSide').writes;
-  push({ type: 'flow_config' });
-  await request.reply(200, { models: newModels });
-  await pending(META).reply(200, flowMeta({ models: oldModels }));
-  await pending(DEFS).reply(200, flowDefs());
-  assert.equal($('#editSide').writes, writes);
-  assert.equal($('#editName'), name);
-  assert.equal(document.activeElement, name);
-  assert.equal(name.value, '새 이름');
-  assert.match(picker().innerHTML, /GPT-6\.3-Astra/);
-  assert.doesNotMatch(picker().innerHTML, /Old model/);
-  const add = picker().querySelector('[data-role-add]');
-  add.fire('click');
-  assert.match(picker().innerHTML, /Astra high<\/span>/);
-  assert.match(picker().innerHTML, /aria-pressed="true"[^>]*>high<\/button>/);
-  $('#editSave').onclick();
-  const { body } = pending(DEFS + '/mine');
-  assert.equal((body as EntryInput).name, '새 이름');
-  assert.deepEqual((body as EntryInput).conductor?.roles, [{ ai: 'codex', model: 'gpt-6.3-astra', effort: 'high' }]);
 });
 
 test('refreshing an implement tab updates the current pickers and preserves form focus', async () => {
@@ -1831,58 +1551,6 @@ test('refreshing an implement tab updates the current pickers and preserves form
   }
 });
 
-test('accepted settings redraw only changed role pickers and the full access line', async () => {
-  const oldModels = { codex: { list: [{ name: 'Old model', options: [{ model: 'old', effort: 'high' }] }], readAt: NOW } };
-  const newModels = { gemini: { list: [{ name: 'New model', options: [{ model: 'new', effort: 'low' }] }], readAt: NOW + MIN } };
-  const page = await openFlowPage({ meta: flowMeta({ models: oldModels, disabledAis: ['gemini'] }) });
-  chooseStep(page, 'implement');
-  const { $, document, push } = page;
-  const side = $('#editSide');
-  const pickers = [$('#conductor').querySelector('[data-role-field]'), side.querySelector('[data-role-field]')];
-  for (const picker of pickers) {
-    assert.match(picker.innerHTML, /Old model/);
-    picker.querySelector('details').open = true;
-    picker.querySelector('.role-choices').scrollTop = 42;
-  }
-  assert.match(side.innerHTML, /켜짐 \(전역 설정\)/);
-  const label = side.querySelector('[data-field="label"]');
-  label.focus();
-  label.value = '고치는 중';
-  label.fire('input');
-
-  const meta = flowMeta({ models: { ...oldModels, ...newModels }, disabledAis: ['codex'], geminiWrite: true });
-  const defs = flowDefs(false);
-  push({ type: 'flow_config' });
-  await readFlows(page, defs, meta);
-  assert.equal(side.querySelector('[data-field="label"]'), label);
-  assert.equal(document.activeElement, label);
-  assert.equal(label.value, '고치는 중');
-  for (const picker of pickers) {
-    assert.match(picker.innerHTML, /New model/);
-    assert.doesNotMatch(picker.innerHTML, /Old model/);
-    assert.equal(picker.querySelector('details').open, true);
-    assert.equal(picker.querySelector('.role-choices').scrollTop, 42);
-  }
-  assert.equal($('#editFullAccess').textContent, '꺼짐 (전역 설정)');
-  assert.ok(pickers[0].querySelector('[data-role-add]:not([disabled])'), 'Gemini is offered to the conductor');
-  assert.equal(pickers[1].querySelector('[data-role-add]:not([disabled])'), null);
-
-  const choices = pickers.map((picker) => picker.querySelector('[data-role-add]'));
-  const access = $('#editFullAccess');
-  page.window.fire('focus');
-  await readFlows(page, defs, meta);
-  assert.equal($('#conductor').querySelector('[data-role-field]'), pickers[0]);
-  assert.equal(side.querySelector('[data-role-field]'), pickers[1]);
-  for (const [i, picker] of pickers.entries()) assert.equal(picker.querySelector('[data-role-add]'), choices[i]);
-  assert.equal($('#editFullAccess'), access);
-});
-
-function rowsFlow() {
-  const phases = ['설계', '설계', '구현', '구현', '마무리', '마무리'];
-  const def = myFlow();
-  return { ...def, nodes: def.nodes.map((n, i) => ({ ...n, phase: phases[i] })) };
-}
-
 function openRowName(page: FlowPage, index: number, value?: string) {
   page.$('#editRows').querySelector('[data-lane-name="' + index + '"]').fire('click');
   const input = page.$('#laneNameInput');
@@ -1892,201 +1560,6 @@ function openRowName(page: FlowPage, index: number, value?: string) {
   }
   return input;
 }
-
-test('a step action applies the open row name first, or shows why it cannot', async () => {
-  const rest = [['approve', '구현'], ['implement', '구현'], ['final-review', '마무리'], ['report', '마무리']];
-  const rowsOf = (page: FlowPage) => page.$('#editRows');
-  const step = (page: FlowPage, id: string) => rowsOf(page).querySelector('[data-step="' + id + '"]');
-  const dataTransfer = { setData() {} };
-  const actions: Record<string, { run: (page: FlowPage) => void; after: (row: string) => string[][] }> = {
-    add: {
-      run: (page) => rowsOf(page).querySelector('[data-add-kind="report"]').fire('click'),
-      after: (row) => [['chat', row], ['plan', row], ['report-2', row], ...rest],
-    },
-    'delete in the panel': { run: (page) => page.$('#nodeDelete').fire('click'), after: (row) => [['chat', row], ...rest] },
-    'Delete key': { run: (page) => step(page, 'plan').fire('keydown', { key: 'Delete' }), after: (row) => [['chat', row], ...rest] },
-    'Alt+Right': {
-      run: (page) => step(page, 'plan').fire('keydown', { key: 'ArrowRight', altKey: true }),
-      after: (row) => [['chat', row], ['plan', '구현'], ...rest],
-    },
-    forward: { run: (page) => page.$('#stepForward').fire('click'), after: (row) => [['chat', row], ['plan', '구현'], ...rest] },
-    back: { run: (page) => page.$('#stepBack').fire('click'), after: (row) => [['plan', row], ['chat', row], ...rest] },
-    split: { run: (page) => page.$('#stepSplit').fire('click'), after: (row) => [['chat', row], ['plan', '큰 단계 1'], ...rest] },
-    'another row name': {
-      run: (page) => rowsOf(page).querySelector('[data-lane-name="1"]').fire('click'),
-      after: (row) => [['chat', row], ['plan', row], ...rest],
-    },
-    drag: {
-      run: (page) => {
-        assert.equal(step(page, 'plan').fire('dragstart', { dataTransfer }).defaultPrevented, true);
-        if (page.$('#laneNameInput')) return;
-        assert.equal(step(page, 'plan').fire('dragstart', { dataTransfer }).defaultPrevented, false);
-        rowsOf(page).querySelector('[data-lane-end="0"]').fire('drop');
-        rowsOf(page).querySelector('[data-step="plan"]').fire('dragstart', { dataTransfer });
-        rowsOf(page).querySelector('[data-lane-end="1"]').fire('drop');
-      },
-      after: (row) => [['chat', row], ['approve', '구현'], ['implement', '구현'], ['plan', '구현'], ...rest.slice(2)],
-    },
-  };
-  for (const [name, { run, after }] of Object.entries(actions)) {
-    for (const value of ['기획', undefined, '구현']) {
-      const page = await openFlowPage({ defs: { ...flowDefs(), defs: [rowsFlow()] } });
-      chooseStep(page, 'plan');
-      const input = openRowName(page, 0, value);
-      const before = rowsOf(page).writes;
-      run(page);
-      if (value === '구현') {
-        assert.equal(page.$('#laneNameInput'), input, name);
-        assert.equal(page.$('#laneNameError').textContent, '바로 옆 큰 단계와 이름이 같습니다', name);
-        assert.equal(page.document.activeElement, input, name);
-        assert.equal(rowsOf(page).writes, before, name);
-        page.$('#laneNameCancel').fire('click');
-        assert.equal(page.window.flowHasUnsaved(), false, name);
-        continue;
-      }
-      if (name === 'another row name') {
-        assert.equal(page.$('#laneNameInput').value, '구현');
-        assert.match(rowsOf(page).innerHTML, new RegExp('data-lane-name="0">' + (value ?? '설계') + '<'));
-      } else assert.equal(page.$('#laneNameInput'), null, name);
-      page.$('#editSave').fire('click');
-      const body = page.pending(DEFS + '/mine').body as { nodes: { id: string; phase: string }[] };
-      assert.deepEqual(body.nodes.map((n) => [n.id, n.phase]), after(value ?? '설계'), name);
-    }
-  }
-});
-
-test('copying a changed flow moves every change to the copy and says so', async () => {
-  const change = async () => {
-    const page = await openFlowPage({ defs: { ...flowDefs(), defs: [rowsFlow()] } });
-    await editFlowPage(page);
-    chooseStep(page, 'plan');
-    const label = page.$('#editSide').querySelector('[data-field="label"]');
-    label.value = '고친 단계';
-    label.fire('input');
-    return page;
-  };
-  const page = await change();
-  const input = openRowName(page, 0, '기획');
-  page.confirmAnswers.push(false, true, true);
-  page.$('#flowCopy').fire('click');
-  assert.match(page.confirms[0], /저장하지 않은 변경은 사본으로 옮기고, 원래 작업 루틴은 저장된 내용 그대로/);
-  assert.doesNotMatch(page.confirms[0], /버리고/);
-  assert.equal(page.$('#laneNameInput'), input);
-  assert.equal(input.value, '기획');
-  assert.match(page.$('#flowList').innerHTML, /<b>고친 이름<\/b>/);
-
-  page.$('#flowCopy').fire('click');
-  assert.match(page.$('#flowList').innerHTML, /<b>고친 이름 사본<\/b>[^]*<b>내 흐름<\/b>/);
-  assert.match(page.$('#editRows').innerHTML, /data-lane-name="0">기획<[^]*고친 단계/);
-  page.$('#editCancel').fire('click');
-  chooseFlow(page, 'mine');
-  assert.equal(page.window.flowHasUnsaved(), false);
-  assert.match(page.$('#flowList').innerHTML, /<b>내 흐름<\/b>/);
-  assert.match(page.$('#editRows').innerHTML, /data-lane-name="0">설계<[^]*Write plan/);
-
-  const refusedPage = await change();
-  openRowName(refusedPage, 0, '구현');
-  refusedPage.confirmAnswers.push(true);
-  refusedPage.$('#flowCopy').fire('click');
-  assert.match(refusedPage.$('#laneNameError').textContent, /바로 옆 큰 단계와 이름이 같습니다/);
-  assert.doesNotMatch(refusedPage.$('#flowList').innerHTML, /사본/);
-});
-
-test('a second delete closes an untouched name field, or says what holds it back', async () => {
-  for (const open of ['flow name', 'row name', 'panel field']) {
-    const page = await openFlowPage({ defs: { ...flowDefs(), defs: [rowsFlow()] } });
-    if (open === 'flow name') page.$('#flowRename').fire('click');
-    else if (open === 'row name') openRowName(page, 0);
-    else page.$('#editSide').querySelector('[data-field="label"]').focus();
-    page.confirmAnswers.push(true, true);
-    page.$('#flowDelete').fire('click');
-    await page.pending(DEFS + '/mine/delete').reply(409, { error: 'conflict' });
-    await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [{ ...rowsFlow(), name: '새로 읽은 이름' }] });
-
-    page.$('#flowDelete').fire('click');
-    if (open === 'panel field') {
-      assert.equal(page.confirms.length, 1);
-      assert.match(page.notice(), /고치던 칸/);
-      page.document.activeElement = null;
-      page.$('#flowDelete').fire('click');
-    }
-    assert.equal(page.$('#editName'), null, open);
-    assert.equal(page.$('#laneNameInput'), null, open);
-    assert.match(page.confirms[1], /새로 읽은 이름[^]*다른 곳에서 바뀐 내용까지 지웁니다/, open);
-    assert.deepEqual(page.pending(DEFS + '/mine/delete').body, { baseHash: 'h2' }, open);
-  }
-});
-
-test('a model update keeps the focus on the same control of an open picker', async () => {
-  const models = (...efforts: string[]) => ({ codex: {
-    list: [{ name: 'GPT-6.3-Astra', options: efforts.map((effort) => ({ model: 'gpt-6.3-astra', effort })) }], readAt: NOW + efforts.length,
-  } });
-  const conductor = { roles: [{ ai: 'codex' as const, model: 'gpt-6.3-astra', effort: 'low' }] };
-  const defs = { ...flowDefs(), defs: [{ ...myFlow(), conductor }] };
-  const page = await openFlowPage({ defs, meta: flowMeta({ models: models('low', 'high') }) });
-  chooseStep(page, 'implement');
-  const update = async (next: unknown, nextDefs = defs) => {
-    page.push({ type: 'flow_config' });
-    await readFlows(page, nextDefs, flowMeta({ models: next }));
-  };
-  const conductorBox = () => page.$('#conductor').querySelector('[data-role-field]');
-  const high = (box: any) => box.querySelectorAll('[data-role-add]').find((b: any) => JSON.parse(b.dataset.roleAdd).effort === 'high');
-  const focus = (control: any) => { control.focus(); return control; };
-  const landed = (before: any, control: any, what: string) => {
-    assert.ok(control, what);
-    assert.notEqual(control, before, what);
-    assert.equal(page.document.activeElement, control, what);
-  };
-  conductorBox().querySelector('details').open = true;
-
-  let before = focus(high(conductorBox()));
-  await update(models('low', 'medium', 'high'));
-  landed(before, high(conductorBox()), 'effort button');
-  assert.equal(conductorBox().querySelector('details').open, true);
-
-  before = focus(conductorBox().querySelector('[data-role-remove]'));
-  await update(models('low', 'high'));
-  landed(before, conductorBox().querySelector('[data-role-remove]'), 'chip remove');
-
-  before = focus(conductorBox().querySelector('summary'));
-  await update(models('low', 'medium', 'high'));
-  landed(before, conductorBox().querySelector('summary'), 'summary');
-
-  before = focus(high(conductorBox()));
-  await update(models('low', 'medium'));
-  landed(before, conductorBox().querySelector('summary'), 'a model that is gone');
-
-  await update(models('low', 'high'));
-  const sideBox = () => page.$('#editSide').querySelector('[data-role-field]');
-  before = focus(high(sideBox()));
-  await update(models('low', 'high'), { ...defs, allowFullAccess: false });
-  assert.equal(high(sideBox()).disabled, true);
-  landed(before, sideBox().querySelector('summary'), 'a disabled button');
-});
-
-test('the panel asks for a step when a person check loses the only one before it', async () => {
-  const def = myFlow();
-  const page = await openFlowPage({ defs: { ...flowDefs(), defs: [{
-    ...def, nodes: def.nodes.filter((n) => ['chat', 'plan', 'approve'].includes(n.id)).map(({ write: _write, ...n }) => n),
-    edges: [{ from: 'chat', to: 'plan', kind: 'next' as const }, { from: 'plan', to: 'approve', kind: 'next' as const }],
-  }] } });
-  const { $ } = page;
-  const empty = () => $('#editSide').innerHTML.match(/<select id="editReworkTo"><option value=""[^>]*>([^<]*)</)?.[1];
-  chooseStep(page, 'approve');
-  assert.equal(empty(), '바로 앞 작성·구현 단계로 되돌리기');
-  assert.doesNotMatch($('#editRows').innerHTML, /step-issue/);
-  $('#editRows').querySelector('[data-step="plan"]').fire('keydown', { key: 'Delete' });
-  chooseStep(page, 'approve');
-  assert.equal(empty(), '되돌릴 단계를 고르세요');
-  assert.match($('#editSide').innerHTML, /<div class="err">되돌릴 단계를 고르세요</);
-  assert.match($('#editRows').innerHTML, /step-issue">오류 · 되돌릴 단계를 고르세요</);
-  $('#editReworkTo').value = 'chat';
-  $('#editReworkTo').onchange();
-  assert.doesNotMatch($('#editRows').innerHTML, /step-issue/);
-  $('#editSave').fire('click');
-  const saved = prepareEntry({ ...page.pending(DEFS + '/mine').body as EntryInput, id: 'mine' });
-  assert.ok(saved.ok, JSON.stringify(saved));
-});
 
 test('flowOffChange reports only a change', () => {
   const { flowOffChange } = loadHelpers(FLOW_HTML);
@@ -2358,77 +1831,7 @@ function setReworkTo(page: FlowPage, id: string) {
   page.$('#editReworkTo').onchange();
 }
 
-const reworkChoices = (page: FlowPage) => page.$('#editSide').innerHTML.match(/<select id="editReworkTo">([^]*?)<\/select>/)?.[1] ?? '';
 const targetChoices = (page: FlowPage) => page.$('#editSide').innerHTML.match(/<select data-field="review\.target">([^]*?)<\/select>/)?.[1] ?? '';
-
-test('an old chat step opens clean and shows the start it will use', async () => {
-  const page = await openWith(flowOf(['chat'], ['chat'], ['report'], ['chat'], ['chat', { chat: { aiStarts: false } }]));
-  const unset = '정하지 않음: 앞 단계의 결과가 있으면 AI가 먼저 시작합니다';
-  const shown = (id: string) => {
-    chooseStep(page, id);
-    const html = page.$('#editSide').innerHTML;
-    return [/data-field="chat\.aiStarts" checked>AI가 먼저 시작</.test(html), html.includes(unset)];
-  };
-  assert.deepEqual(shown('chat'), [false, true]);
-  assert.deepEqual(shown('chat-2'), [true, true]);
-  assert.deepEqual(shown('chat-3'), [true, true], 'a report is a result too');
-  assert.deepEqual(shown('chat-4'), [false, false]);
-  assert.equal(page.window.flowHasUnsaved(), false);
-
-  chooseStep(page, 'chat-2');
-  setField(page, 'chat.aiStarts', false);
-  assert.deepEqual(shown('chat-2'), [false, false]);
-  assert.equal(page.window.flowHasUnsaved(), true);
-  page.$('#editSave').fire('click');
-  const { nodes } = page.pending(DEFS + '/mine').body as FlowDefinition;
-  assert.deepEqual(nodes.map((n) => n.chat), [undefined, { aiStarts: false }, undefined, undefined, { aiStarts: false }]);
-});
-
-test('a person check before a chat step is not a result to start from', async () => {
-  const page = await openWith(flowOf(['approve'], ['chat']));
-  chooseStep(page, 'chat');
-  assert.match(page.$('#editSide').innerHTML, /data-field="chat\.aiStarts">AI가 먼저 시작</);
-});
-
-test('the count is hidden when nothing goes back', async () => {
-  const page = await openFlowPage();
-  chooseStep(page, 'final-review');
-  const side = () => page.$('#editSide').innerHTML;
-  const order = ['이름<', '검토자<', '검토할 것<', '고칠 것이 있으면<', '되돌림 횟수(0~5)<', '지시문<', '실패 시<'];
-  const at = order.map((text) => side().indexOf(text));
-  assert.ok(at.every((position, i) => position > (at[i - 1] ?? -1)), at.join());
-  setReworkTo(page, '');
-  assert.doesNotMatch(side(), /되돌림 횟수/);
-  assert.match(reworkChoices(page), /^<option value="" selected>되돌리지 않고 다음 단계에 결과 넘기기</);
-  assert.doesNotMatch(side(), /class="err"/);
-  setReworkTo(page, 'plan');
-  assert.match(side(), /되돌림 횟수/);
-  page.$('#editSave').fire('click');
-  const saved = prepareEntry({ ...page.pending(DEFS + '/mine').body as EntryInput, id: 'mine' });
-  assert.ok(saved.ok, JSON.stringify(saved));
-  assert.equal(saved.entry.nodes.find((n) => n.id === 'final-review')!.review!.reworkTo, 'plan');
-});
-
-test('a review whose step to go back to was removed shows it as removed', async () => {
-  const page = await openFlowPage();
-  page.$('#editRows').querySelector('[data-step="implement"]').fire('keydown', { key: 'Delete' });
-  chooseStep(page, 'final-review');
-  assert.match(reworkChoices(page), /<option value="implement" selected>지운 단계<\/option>/);
-  assert.match(page.$('#editSide').innerHTML, /<div class="err">되돌릴 단계를 고르세요</);
-  assert.match(page.$('#editRows').innerHTML, /step-issue">오류 · 되돌릴 단계를 고르세요</);
-  setReworkTo(page, 'implement');
-  assert.match(reworkChoices(page), /지운 단계/, 'the removed step cannot be picked');
-  setReworkTo(page, 'plan');
-  assert.doesNotMatch(reworkChoices(page), /지운 단계/);
-  assert.doesNotMatch(page.$('#editRows').innerHTML, /step-issue/);
-});
-
-test('a review after a report names the report but goes back to the work before it', async () => {
-  const page = await openWith(flowOf(['write', { label: '작성' }], ['report', { label: '보고' }], ['review', { review: { target: 'artifact' } }]));
-  chooseStep(page, 'review');
-  assert.match(targetChoices(page), /<option value="artifact" selected>앞 단계 결과 \(보고\)<\/option>/);
-  assert.doesNotMatch(reworkChoices(page), /value="report"/);
-});
 
 test('a run names the result its review read', async () => {
   const run = runOf([
@@ -2465,20 +1868,6 @@ test('adding and removing a reviewer keeps the keyboard focus on the matching bu
   page.$('#editSide').querySelector('[data-implement-tab="review"]').onclick();
   assert.deepEqual(['reviewerAdd', 'reviewerAdd', 'reviewerRemove.1', 'reviewerRemove.0'].map(press),
     ['reviewerAdd', 'reviewerAdd', 'reviewerRemove.0', 'reviewerAdd']);
-});
-
-test('code changes cannot be picked before an implementation', async () => {
-  const page = await openWith(flowOf(['chat', { label: '설계 <계획>' }], ['approve'], ['review'], ['implement'], ['review']));
-  chooseStep(page, 'review');
-  assert.equal(targetChoices(page), '<option value="artifact" selected>앞 단계 결과 (설계 &lt;계획&gt;)</option>'
-    + '<option value="diff" disabled>이 실행의 코드 변경 전체</option>');
-  chooseStep(page, 'review-2');
-  assert.equal(targetChoices(page), '<option value="artifact">앞 단계 결과 (implement)</option>'
-    + '<option value="diff" selected>이 실행의 코드 변경 전체</option>');
-  assert.equal(page.window.flowHasUnsaved(), false, 'the default of an old review is only shown');
-  setField(page, 'review.target', 'artifact');
-  assert.match(targetChoices(page), /value="artifact" selected/);
-  assert.equal(page.window.flowHasUnsaved(), true);
 });
 
 const PC_MODELS = {

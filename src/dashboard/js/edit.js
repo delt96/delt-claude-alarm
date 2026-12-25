@@ -15,7 +15,7 @@ import { state } from './state.js';
 import { guardRoutines, offerRoutines, onView } from './views.js';
 
 const DEFINITIONS = '/api/flows/definitions';
-const FIELDS = 'input, textarea, select';
+export const FIELDS = 'input, textarea, select';
 
 const isOpen = () => state.view === 'routines';
 
@@ -35,7 +35,7 @@ const editFrom = (source, preset) => startEdit(source, {
 
 export function openEdit(edit, node = null) {
   Object.assign(state.editor, {
-    edit, node: editSelection(edit, node) || edit?.nodes[0]?.id || null, message: null, renaming: null, lane: null, adding: null, drag: null,
+    edit, node: editSelection(edit, node) || edit?.nodes[0]?.id || null, message: null, renaming: null, lane: null, adding: null, drag: null, roleDrag: null,
   });
   refresh('editor');
 }
@@ -80,7 +80,6 @@ async function readLatestDefs() {
   }
 }
 
-// The step settings are in the right column.
 const isInField = () => !!document.activeElement?.matches(FIELDS) && document.activeElement.closest('#routinesView, #rail') !== null;
 
 // Routines that are off keep the page only for an unsaved edit. Not under the cursor: a name may be on its way to another one.
@@ -91,8 +90,8 @@ function closeIfOff() {
 
 export function syncEdit() {
   closeIfOff();
-  const { edit, defs, busy, renaming, lane, drag, node } = state.editor;
-  if (!edit || !defs || busy || renaming !== null || lane !== null || drag !== null || isInField()) return;
+  const { edit, defs, busy, renaming, lane, drag, roleDrag, node } = state.editor;
+  if (!edit || !defs || busy || renaming !== null || lane !== null || drag !== null || roleDrag !== null || isInField()) return;
   const plan = reopenPlan(edit, defs);
   if (plan === 'keep') return;
   if (plan === 'gone') {
@@ -413,7 +412,7 @@ function takeOffered({ features }) {
   const off = !(Array.isArray(features) && features.includes('flow'));
   if (off === editor.off) return;
   // What was asked before is dropped, and so is why it failed: a hub with routines off refuses all of it.
-  Object.assign(editor, { off, read: editor.read + 1, defsError: null });
+  Object.assign(editor, { off, read: editor.read + 1, defsError: null, modelsRead: null });
   if (isOpen()) void readAll();
   refresh('editor');
 }

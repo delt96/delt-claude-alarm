@@ -88,6 +88,10 @@ function fresh() {
       lane: null,  // the name of a phase that is being changed: { index, text, error }
       adding: null,  // where the kinds of a new step are open: the index of a phase, or 'end' for a new phase
       drag: null,  // the step that is being dragged: { id }
+      formOf: null,  // what the settings in the right column are of: { edit, id }
+      picking: new Set(),  // the fields whose list of models is open
+      roleDrag: null,  // the model that is being dragged: { field, from }
+      modelsRead: null,  // the last time the models were asked to be read again: { busy, error }
       tab: null,
       conductorOpen: false,
     },

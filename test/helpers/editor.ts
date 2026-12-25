@@ -103,6 +103,29 @@ export async function openLane(page: EditorPage, lane: number, text?: string) {
   return page.$('#laneName');
 }
 
+/** The routine of the user with these steps, one after the other */
+export function flowOf(...steps: [kind: string, over?: object][]): any {
+  const seen = new Map<string, number>();
+  const nodes = steps.map(([kind, over], i) => {
+    const count = (seen.get(kind) ?? 0) + 1;
+    seen.set(kind, count);
+    const id = count === 1 ? kind : `${kind}-${count}`;
+    return { id, kind, label: id, x: i * 240, y: 0, ...(kind !== 'approve' && kind !== 'report' && { roles: [{ ai: 'claude' }] }), ...over };
+  });
+  return { ...mine(), nodes, edges: nodes.slice(1).map((n, i) => ({ from: nodes[i].id, to: n.id, kind: 'next' })) };
+}
+
+/** Changes a field of the settings: true or false for a check box */
+export async function change(page: EditorPage, field: string, value: string | boolean) {
+  const el = page.$(`#stepForm ${field}`);
+  assert.ok(el, field);
+  el.focus();
+  if (typeof value === 'boolean') el.checked = value;
+  else el.value = value;
+  for (const type of ['input', 'change']) el.dispatchEvent(new page.window.Event(type, { bubbles: true }));
+  await settle();
+}
+
 /** The steps with their phases, as they are in the edit */
 export const order = (page: EditorPage) => page.state.editor.edit.nodes.map(({ id, phase }: any) => [id, phase]);
 

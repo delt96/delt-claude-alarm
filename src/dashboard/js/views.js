@@ -29,7 +29,9 @@ export const railVisible = () => !state.reader && (state.railOpen || !isFolded()
 // null while a conversation is chosen but hidden
 const visibleView = () => (isTalk(state.view) && !isUncovered() ? null : state.view);
 
-const holdsFocus = (view) => view !== 'chat' && $(`#${view}View`).contains(document.activeElement);
+// The settings of a step belong to Routines, and go away with them.
+const holdsFocus = (view) => view !== 'chat' && [`#${view}View`, ...(view === 'routines' ? ['#stepForm'] : [])]
+  .some((id) => $(id).contains(document.activeElement));
 
 // The focus of a view that has closed would go to the page as a whole, where Enter and Esc answer a request in the dock.
 // It goes to the button of the view, if any, or else to the dock, which takes no keys. A phone that shows another view has neither of them on the screen.
@@ -79,7 +81,7 @@ function show(change) {
   }
   // Not before: a conversation that comes into sight takes away the notifications that were seen, and those that come into
   // sight together with it were not.
-  refresh('context', 'steps', 'notifications');
+  refresh('context', 'stepForm', 'steps', 'notifications');
 }
 
 // mayLeave() asks about an unsaved edit, and drops it when the answer is yes. hasUnsaved() asks nothing.

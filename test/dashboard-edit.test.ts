@@ -445,9 +445,7 @@ test('a definition read waits for a save, and a stale read cannot undo a delete'
 
 test('delete refuses an outside change that was hidden by field focus when pressed', async () => {
   const page = await openEditor({ language: 'ko' });
-  // The step settings will be here.
-  page.$('#railBody').insertAdjacentHTML('afterbegin', '<input id="field">');
-  page.$('#field').focus();
+  page.$('#stepForm [data-field="label"]').focus();
   page.serve({ defs: { hash: 'h2', defs: [relabeled('새 이름', '새 구현')] } });
   await focusWindow(page);
   assert.equal(page.text('#editTitle'), '내 흐름', 'not under the cursor');
@@ -471,8 +469,7 @@ test('delete refuses an outside change that was hidden by field focus when press
 
 test('a change from outside waits until the focus has left the field', async () => {
   const page = await openEditor({ language: 'ko' });
-  page.$('#railBody').insertAdjacentHTML('afterbegin', '<input id="field">');
-  page.$('#field').focus();
+  page.$('#stepForm [data-field="label"]').focus();
   page.serve({ defs: { hash: 'h2', defs: [mine({ name: '다른 이름' })] } });
   await page.pushConfig();
   assert.equal(page.text('#editTitle'), '내 흐름');
@@ -551,8 +548,7 @@ test('a second delete closes an untouched name field', async () => {
 
 test('a second delete waits while the cursor holds the changed content back', async () => {
   const page = await openEditor({ language: 'ko' });
-  page.$('#railBody').insertAdjacentHTML('afterbegin', '<input id="field">');
-  page.$('#field').focus();
+  page.$('#stepForm [data-field="label"]').focus();
   page.reply(DELETE, () => ({ status: 409, body: { error: 'conflict' } }));
   page.serve({ defs: { hash: 'h2', defs: [mine({ name: '새로 읽은 이름' })] } });
   page.answer(true);

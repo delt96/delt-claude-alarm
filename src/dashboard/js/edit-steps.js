@@ -11,7 +11,7 @@ import { state } from './state.js';
 import { esc } from './text.js';
 import { setRail } from './views.js';
 
-const PLUS = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>';
+export const PLUS = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>';
 
 // Ids are free text, which a selector would have to escape.
 const stepButton = (id) => [...document.querySelectorAll('#editLanes [data-step]')].find((button) => button.dataset.step === id);
@@ -110,10 +110,10 @@ export function chooseStep(id, { open = false } = {}) {
   changeEdit({}, id);
   if (!open) return;
   setRail(true);
+  $('#railBody').scrollTop = 0;
   if (!state.railOpen) return;
   // The button may be another one by the time the column is closed.
   state.railOpener = { focus: () => focusStep(state.editor.node) };
-  $('#railBody').scrollTop = 0;
   $('#railClose').focus();
 }
 
@@ -160,7 +160,7 @@ function updateSteps(change, id) {
   focusStep(id);
 }
 
-function removeChosen(id) {
+export function removeChosen(id) {
   const { edit } = state.editor;
   if (edit.nodes.length <= 1 || !applyLaneName()) return;
   const at = edit.nodes.findIndex((node) => node.id === id);

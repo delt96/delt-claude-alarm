@@ -231,6 +231,10 @@ claude-alarm hub start -d</pre>
             <div id="editLanes"></div>
             <div class="adds"><button class="btn bare" id="addPhase" type="button"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span data-t="lane.addPhase"></span></button><div></div></div>
           </div>
+          <div id="conductor" hidden>
+            <div class="set"><div><b data-t="conductor.title"></b><p class="muted" id="conductorNow"></p></div><button class="btn" id="conductorChange" type="button" aria-expanded="false" aria-controls="conductorForm" data-t="conductor.change"></button></div>
+            <div id="conductorForm" hidden><div class="roles" role="group" data-t-label="conductor.title" data-role-field="conductor.roles"></div><label class="check"><input type="checkbox" id="conductorAuto"><span data-t="conductor.auto"></span></label></div>
+          </div>
           <p class="muted" id="editEmpty" data-t="edit.empty" hidden></p>
         </div></div>
       </section>
@@ -359,6 +363,7 @@ claude-alarm hub start -d</pre>
     <div class="railclose"><button class="icon" id="railClose" type="button" data-t-title="common.close" data-t-label="common.close"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button></div>
     <div class="usage"></div>
     <div class="rail-scroll" id="railBody" tabindex="-1">
+      <section id="stepForm" aria-labelledby="stepTitle" hidden><div class="rh"><h2 id="stepTitle"></h2><span class="muted" id="stepKind"></span></div><ul id="stepIssues"></ul><div id="stepRows"></div></section>
       <section id="steps" hidden><div class="rh"><h2 data-t="rail.steps"></h2></div><ol class="sl" id="stepsList"></ol></section>
       <section id="context" hidden></section>
       <section id="workflows" hidden><div class="rh"><h2 data-t="workflow.title"></h2></div><ul id="workflowsList"></ul></section>

@@ -82,7 +82,7 @@ const styles = (sheet: string, selector: string) => {
 
 test('the usage stays at the top and the column scrolls below it', async () => {
   const page = await openDashboard();
-  assert.deepEqual([...page.$('#railBody').children].map((el: any) => el.id), ['steps', 'context', 'workflows', 'notes']);
+  assert.deepEqual([...page.$('#railBody').children].map((el: any) => el.id), ['stepForm', 'steps', 'context', 'workflows', 'notes']);
   same(page.$('#railBody').previousElementSibling, page.$('#rail .usage'));
   assert.match(styles('layout.css', '.rail-scroll'), /flex: 1; min-height: 0; overflow-y: auto;/);
   assert.match(styles('layout.css', '.rail .usage'), /flex: none;.*border-bottom: 1px solid var\(--border\);/);
@@ -631,7 +631,7 @@ test('notifications are dismissed at once, and Allow that comes up in their plac
 });
 
 test('a click right after the column has opened or something above has changed its height is not taken', async () => {
-  for (const place of ['#railBody', '#context', '#workflows', '#notesList']) {
+  for (const place of ['#railBody', '#stepForm', '#context', '#workflows', '#notesList']) {
     const page = await open();
     await page.receive(ask('r1', { sessionId: 's2' }));
     wait();

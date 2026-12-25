@@ -2,8 +2,10 @@ import { $, keyed, setText } from './dom.js';
 import {
   changeEdit, copyRoutine, deleteRoutine, hasUnsaved, mayAdd, nameOf, newRoutine, reloadEdit, revertEdit, saveEdit, selectRoutine, syncEdit,
 } from './edit.js';
-import { flowListRows, issueRows, nameProblem } from './edit-model.js';
+import { applyConductor, flowListRows, issueRows, nameProblem } from './edit-model.js';
+import { refreshRoles, wireRoles } from './edit-roles.js';
 import { chooseStep, drawSteps } from './edit-steps.js';
+import { roleListText } from './flow-model.js';
 import { t } from './i18n.js';
 import { lock } from './presses.js';
 import { refresh, register } from './render.js';
@@ -94,6 +96,26 @@ function drawIssues({ edit }) {
   }
 }
 
+function drawConductor({ edit, conductorOpen }) {
+  const box = $('#conductor');
+  box.hidden = !edit;
+  if (!edit) return;
+  const { roles = [], autoProceed } = edit.conductor ?? {};
+  const goesOn = autoProceed !== false;
+  setText($('#conductorNow'), roles.length ? t(goesOn ? 'conductor.proceeds' : 'conductor.advises', { models: roleListText(roles) }) : t('conductor.none'));
+  $('#conductorChange').setAttribute('aria-expanded', String(conductorOpen));
+  $('#conductorForm').hidden = !conductorOpen;
+  $('#conductorAuto').checked = goesOn;
+  $('#conductorAuto').disabled = !roles.length;
+  refreshRoles(box);
+}
+
+function changeConductor(roles, autoProceed) {
+  const next = {};
+  applyConductor(next, roles, autoProceed);
+  changeEdit({ conductor: next.conductor });
+}
+
 function draw() {
   if (state.view !== 'routines') return;
   const { editor } = state;
@@ -103,6 +125,8 @@ function draw() {
   drawNotes(editor);
   drawIssues(editor);
   drawSteps();
+  drawConductor(editor);
+  refresh('stepForm');
   $('#editEmpty').hidden = !editor.defs || editor.edit !== null;
 }
 
@@ -134,6 +158,16 @@ function closeName(event) {
 
 export function initEditPage() {
   register('editor', draw);
+  const conductor = () => state.editor.edit?.conductor;
+  wireRoles($('#conductor'), {
+    listOf: () => ({ list: conductor()?.roles ?? [], writes: false }),
+    update: (field, list) => changeConductor(list, conductor()?.autoProceed),
+  });
+  $('#conductorAuto').addEventListener('change', ({ target }) => changeConductor(conductor().roles, target.checked));
+  $('#conductorChange').addEventListener('click', () => {
+    state.editor.conductorOpen = !state.editor.conductorOpen;
+    refresh('editor');
+  });
   $('#editTabs').addEventListener('click', ({ target }) => {
     const button = target.closest('button');
     if (button) selectRoutine(button.dataset.routine, button.dataset.preset === 'true');
