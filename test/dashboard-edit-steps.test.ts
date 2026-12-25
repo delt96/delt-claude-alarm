@@ -70,11 +70,23 @@ test('each phase is a row with its steps, and a step shows its kind, where it go
 test('a phase without a name asks for one', async () => {
   const page = await openEditor({ language: 'en' });
   assert.deepEqual(laneNames(page), ['Name it']);
-  assert.equal(page.$('.lane-add').getAttribute('aria-label'), 'Add a step to Phase 1');
+  assert.equal(page.$('.lane-add').getAttribute('aria-label'), 'Add a step to Unnamed phase');
   await openLane(page, 0, 'Design');
   await page.key('Enter');
   assert.deepEqual(laneNames(page), ['Design']);
   assert.equal(page.$('.lane-add').getAttribute('aria-label'), 'Add a step to Design');
+});
+
+test('a screen reader tells the phases apart', async () => {
+  const names = (page: EditorPage) => [...page.document.querySelectorAll('#editLanes .lane')].map((el: any) => [el.getAttribute('aria-label'), el.querySelector('.lane-add').getAttribute('aria-label')]);
+  const page = await openEditor({ language: 'ko' });
+  await page.click(step(page, 'implement'));
+  await page.click('#stepForm [data-tool="split"]');
+  assert.deepEqual(names(page), [['이름 없는 큰 단계', '이름 없는 큰 단계에 단계 추가'], ['큰 단계 1', '큰 단계 1에 단계 추가']]);
+
+  const nodes = mine().nodes.map((n, i) => ({ ...n, ...(i > 1 && i < 4 && { phase: 'Build' }) }));
+  const two = await openEditor({ language: 'en', defs: { defs: [mine({ nodes })] } });
+  assert.deepEqual(names(two).map(([name]) => name), ['Unnamed phase 1', 'Build', 'Unnamed phase 3']);
 });
 
 test('a lane rename stays in place during updates and counts as unsaved while typing', async () => {

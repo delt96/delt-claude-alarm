@@ -75,17 +75,25 @@ function drawTitle(box, name, index, lane) {
   setText($('#laneWhy'), lane.error ? renameLane(state.editor.edit, index, lane.text).error ?? '' : '');
 }
 
-function drawLane(row, { name, ids }, index, steps) {
+// "Name it" stands on the button of a phase without a name, and tells nothing about the phase.
+function spokenName(lanes, index) {
+  if (lanes[index].name) return lanes[index].name;
+  const isOnly = lanes.filter(({ name }) => !name).length === 1;
+  return isOnly ? t('lane.noName') : `${t('lane.noName')} ${index + 1}`;
+}
+
+function drawLane(row, lanes, index, steps) {
+  const { name, ids } = lanes[index];
   const { node, lane, adding } = state.editor;
-  const shown = name || t('lane.newName', { n: index + 1 });
+  const spoken = spokenName(lanes, index);
   const [title, blocks, adds] = row.children;
   row.classList.toggle('naming', lane?.index === index);
-  row.setAttribute('aria-label', shown);
+  row.setAttribute('aria-label', spoken);
   drawTitle(title, name, index, lane);
   blocks.style.setProperty('--steps', ids.length);
   keyed(blocks, ids.map((id) => steps.get(id)), { key: (step) => step.node.id, html: stepHtml });
   for (const { firstElementChild: button } of blocks.children) button.setAttribute('aria-pressed', String(button.dataset.step === node));
-  adds.firstElementChild.setAttribute('aria-label', t('lane.addStep', { phase: shown }));
+  adds.firstElementChild.setAttribute('aria-label', t('lane.addStep', { phase: spoken }));
   drawAdding(adds, index, adding);
 }
 
@@ -100,13 +108,13 @@ export function drawSteps() {
   const steps = edit ? stepsOf(edit) : null;
   root.hidden = !edit;
   keyed($('#editLanes'), lanes.map((lane, index) => ({ index })), { key: ({ index }) => index, html: laneHtml });
-  [...$('#editLanes').children].forEach((row, index) => drawLane(row, lanes[index], index, steps));
+  [...$('#editLanes').children].forEach((row, index) => drawLane(row, lanes, index, steps));
   drawAdding($('#addPhase').parentElement, 'end', adding);
   // An element that is only moved to another place loses the focus as well, and the keys of a step work from the step alone.
   if (held && (document.activeElement !== held || !edit)) (stepButton(held.dataset.step) ?? stepButton(node) ?? $('#editNew')).focus({ preventScroll: true });
 }
 
-function openSettings() {
+function openStepColumn() {
   setRail(true);
   $('#railBody').scrollTop = 0;
   if (!state.railOpen) return;
@@ -117,7 +125,7 @@ function openSettings() {
 
 export function chooseStep(id) {
   changeEdit({}, id);
-  openSettings();
+  openStepColumn();
 }
 
 // Whoever changes steps calls this first, and stops when it returns false: the open name cannot be applied. It leaves out
@@ -194,7 +202,7 @@ function addStep(kind) {
   const after = adding === 'end' ? null : lanesOf(edit)[adding].ids.at(-1);
   editor.adding = null;
   updateSteps(insertStep(edit, node, after), node.id);
-  openSettings();
+  openStepColumn();
 }
 
 function press({ target }) {

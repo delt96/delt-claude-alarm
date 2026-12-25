@@ -107,7 +107,6 @@ test('node forms show a role list instead of ai, model and effort', () => {
     assert.ok(!fields.some((field: string) => ['ai', 'model', 'effort'].includes(field)), kind);
   }
   for (const kind of ['approve', 'report']) assert.ok(!formFieldsFor(kind).includes('roles'), kind);
-  assert.ok(!formFieldsFor('implement').includes('reviewEach'));
 });
 
 test('a saved node reopens as it was', () => {
@@ -145,11 +144,7 @@ test('form values go into the node; an emptied field loses its key', () => {
   assert.deepEqual(set(chat, ['label', 'Talk'], ['instruction', 'be brief']),
     { ...chat, label: 'Talk', instruction: 'be brief' });
   assert.equal(set(chat, ['label', '']).label, '', 'the file needs a label string, so it stays');
-  assert.deepEqual(set(chat, ['model', ''], ['effort', '']), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex' });
   assert.deepEqual(set({ ...chat, instruction: 'x' }, ['instruction', '   ']), chat);
-  assert.deepEqual(set(chat, ['ai', 'claude']), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'claude' }, 'another AI drops the old model and effort');
-  assert.deepEqual(set(chat, ['ai', 'codex']), chat, 'the same AI keeps them');
-  assert.equal(applyFormValue(chat, 'ai', 'gpt'), chat, 'unknown AI is ignored');
   assert.equal(applyFormValue(chat, 'nope', 'x'), chat);
   assert.notEqual(applyFormValue(chat, 'label', 'Talk'), chat, 'a new node, the old one untouched');
   assert.equal(chat.label, 'Chat');
@@ -174,9 +169,7 @@ test('form values go into the node; an emptied field loses its key', () => {
   assert.deepEqual(set(approve, ['onFail.mode', 'retry']).onFail, { mode: 'retry', times: 1 });
   for (const kind of ['approve', 'report']) {
     const n = { id: kind, kind, label: kind, x: 0, y: 0 };
-    for (const [field, value] of [['ai', 'codex'], ['model', 'm'], ['effort', 'e'], ['instruction', 'i']] as const) {
-      assert.equal(applyFormValue(n, field, value), n, `${kind} takes no ${field}`);
-    }
+    assert.equal(applyFormValue(n, 'instruction', 'i'), n, `${kind} takes no instruction`);
   }
 
   // Plan output belongs to write steps only.
@@ -184,22 +177,6 @@ test('form values go into the node; an emptied field loses its key', () => {
   assert.deepEqual(set(write, ['write.plan', true]).write, { plan: true });
   assert.equal('write' in set({ ...write, write: { plan: true } }, ['write.plan', false]), false);
   assert.equal(applyFormValue(chat, 'write.plan', true), chat);
-
-  // Per-task review on implement steps.
-  const impl = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex' };
-  const on = set(impl, ['reviewEach', true]);
-  assert.deepEqual(on.implement, { mode: 'sequential', reviewEach: { ai: 'codex' } });
-  assert.deepEqual(set(on, ['reviewEach.ai', 'claude'], ['reviewEach.model', 'opus'], ['reviewEach.effort', 'high'], ['reviewEach.maxRework', '7']).implement,
-    { mode: 'sequential', reviewEach: { ai: 'claude', model: 'opus', effort: 'high', maxRework: 5 } });
-  const full = set(on, ['reviewEach.model', 'gpt-5'], ['reviewEach.maxRework', '3']);
-  assert.deepEqual(set(full, ['reviewEach.model', ''], ['reviewEach.maxRework', '']).implement, { mode: 'sequential', reviewEach: { ai: 'codex' } });
-  assert.deepEqual(set(full, ['reviewEach.ai', 'gemini']).implement.reviewEach, { ai: 'gemini', maxRework: 3 }, 'another AI drops the old model');
-  assert.deepEqual(set(full, ['reviewEach.maxRework', '-2']).implement.reviewEach.maxRework, 0);
-  assert.equal('implement' in set(full, ['reviewEach', false]), false, 'nothing left but the mode, so no key');
-  assert.deepEqual(set(impl, ['reviewEach', true], ['reviewEach', false]), impl, 'on and off again is the node it was');
-  assert.deepEqual(set(full, ['reviewEach', true]).implement, full.implement, 'turning on again keeps the settings');
-  assert.equal(applyFormValue(impl, 'reviewEach.model', 'x'), impl, 'no per-task review to set');
-  assert.equal(applyFormValue(chat, 'reviewEach', true), chat);
 
   // Review rework count; the reject line, not the form, sets reworkTo.
   const review = { id: 'review', kind: 'review', label: 'Review', x: 0, y: 0, ai: 'codex' };
@@ -223,30 +200,12 @@ test('a node edited through the form still passes the hub shape check', async ()
   for (const kind of ['chat', 'write', 'implement', 'review', 'approve', 'report']) {
     let n = newNode(kind, [], { codex: [{ model: 'gpt-5', effort: 'high' }] }, 0);
     for (const [field, value] of [
-      ['label', 'L'], ['model', 'gpt-5'], ['effort', 'high'], ['instruction', 'do it'], ['onFail.mode', 'retry'], ['onFail.times', '2'],
-      ['write.plan', true], ['reviewEach', true], ['reviewEach.maxRework', '1'], ['review.maxRework', '4'], ['review.target', 'artifact'], ['chat.aiStarts', false],
+      ['label', 'L'], ['instruction', 'do it'], ['onFail.mode', 'retry'], ['onFail.times', '2'],
+      ['write.plan', true], ['review.maxRework', '4'], ['review.target', 'artifact'], ['chat.aiStarts', false],
     ] as const) n = applyFormValue(n, field, value);
     const node = plain(n);
     assert.equal(isStoredNode(node), true, `${kind}: ${JSON.stringify(node)}`);
   }
-});
-
-test('a new model clears an effort it has no allowed pair with, on the node and on per-task review', () => {
-  const combos = { codex: [{ model: 'm1', effort: 'high' }, { model: 'm2', effort: 'low' }, { model: 'm3', effort: 'high' }, { model: 'm3', effort: 'low' }] };
-  const node = { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', model: 'm1', effort: 'high' };
-  const set = (n: any, field: string, value: unknown) => plain(applyFormValue(n, field, value, combos));
-
-  assert.deepEqual(set(node, 'model', 'm2'), { id: 'chat', kind: 'chat', label: 'Chat', x: 0, y: 0, ai: 'codex', model: 'm2' },
-    'm2/high is not allowed, so the hub fills m2\'s own effort');
-  assert.equal(set(node, 'model', 'm3').effort, 'high', 'm3/high is allowed');
-  assert.equal(set(node, 'model', '').effort, 'high', 'no model: the hub picks one that pairs with the effort');
-  assert.equal(set(node, 'model', 'outside').effort, 'high', 'a model outside the list has no pairs to check');
-  assert.equal(plain(applyFormValue(node, 'model', 'm2')).effort, 'high', 'without combos nothing is checked');
-
-  const impl = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'claude',
-    implement: { mode: 'sequential', reviewEach: { ai: 'codex', model: 'm1', effort: 'high', maxRework: 1 } } };
-  assert.deepEqual(set(impl, 'reviewEach.model', 'm2').implement.reviewEach, { ai: 'codex', model: 'm2', maxRework: 1 });
-  assert.equal(set(impl, 'reviewEach.model', 'm3').implement.reviewEach.effort, 'high');
 });
 
 test('the retry count box applies every keystroke, an emptied box included', () => {
@@ -264,17 +223,15 @@ test('the retry count box applies every keystroke, an emptied box included', () 
   assert.equal(formNumberValue({ ...chat, onFail: { mode: 'skip' } }, 'onFail.times'), '');
   assert.equal(formNumberValue({ kind: 'review', review: { reworkTo: 'i', maxRework: 0 } }, 'review.maxRework'), '0');
   assert.equal(formNumberValue({ kind: 'review', review: { reworkTo: 'i' } }, 'review.maxRework'), '');
-  assert.equal(formNumberValue({ kind: 'implement', implement: { mode: 'sequential', reviewEach: { ai: 'codex', maxRework: 3 } } }, 'reviewEach.maxRework'), '3');
-  assert.equal(formNumberValue({ kind: 'implement' }, 'reviewEach.maxRework'), '');
 });
 
 test('an implement block holding only its mode does not count as a change', () => {
   const withMode = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex', implement: { mode: 'sequential' } };
   const edit = startEdit({ id: 'f', name: 'F', nodes: [withMode], edges: [] }, { id: 'f', name: 'F', hash: 'h' });
-  edit.nodes = [applyFormValue(applyFormValue(edit.nodes[0], 'reviewEach', true), 'reviewEach', false)];
+  edit.nodes = [removeTaskReviewer(addTaskReviewer(edit.nodes[0]), 0)];
   assert.equal('implement' in edit.nodes[0], false);
   assert.equal(isDirty(edit), false, 'the file block said nothing the kind does not');
-  edit.nodes = [applyFormValue(edit.nodes[0], 'reviewEach', true)];
+  edit.nodes = [addTaskReviewer(edit.nodes[0])];
   assert.equal(isDirty(edit), true);
   const bare = startEdit({ id: 'f', name: 'F', nodes: [{ ...withMode, implement: undefined }], edges: [] }, { id: 'f', name: 'F', hash: 'h' });
   bare.nodes[0].implement = { mode: 'sequential' };
@@ -283,7 +240,7 @@ test('an implement block holding only its mode does not count as a change', () =
   assert.equal(isDirty(bare), true, 'only the one mode there is compares as nothing');
 });
 
-test('the implement form switches mode, keeps reviewEach and drops skip for parallel', () => {
+test('the implement form switches mode, keeps the review of the tasks and drops skip for parallel', () => {
   const base = { id: 'implement', kind: 'implement', label: 'Build', x: 0, y: 0, ai: 'codex' };
   assert.deepEqual(plain(formFieldsFor('implement')), ['label', 'roles', 'instruction', 'onFail', 'implement.mode', 'fullAccess']);
   const par = applyFormValue({ ...base, onFail: { mode: 'skip' } }, 'implement.mode', 'parallel');
@@ -301,15 +258,15 @@ test('the implement form switches mode, keeps reviewEach and drops skip for para
   assert.equal(applyFormValue(par, 'implement.maxParallel', '9').implement.maxParallel, 5);
   assert.equal(applyFormValue(par, 'implement.maxParallel', '1').implement.maxParallel, 2);
   assert.equal('maxParallel' in applyFormValue(four, 'implement.maxParallel', '').implement, false);
-  const each = applyFormValue(four, 'reviewEach', true);
+  const each = addTaskReviewer(four);
   assert.equal(each.implement.mode, 'parallel', 'turning on the review keeps the mode');
   assert.equal(each.implement.maxParallel, 4);
-  const noEach = applyFormValue(applyFormValue(par, 'reviewEach', true), 'reviewEach', false);
+  const noEach = removeTaskReviewer(addTaskReviewer(par), 0);
   assert.deepEqual(plain(noEach.implement), { mode: 'parallel' }, 'parallel stays when the review goes');
-  const seq = applyFormValue(applyFormValue(four, 'reviewEach', true), 'implement.mode', 'sequential');
+  const seq = applyFormValue(each, 'implement.mode', 'sequential');
   assert.equal('maxParallel' in seq.implement, false);
   assert.equal(seq.implement.mode, 'sequential');
-  assert.ok(seq.implement.reviewEach);
+  assert.deepEqual(plain(seq.implement.taskReview), plain(each.implement.taskReview));
   const plainSeq = applyFormValue(four, 'implement.mode', 'sequential');
   assert.equal('implement' in plainSeq, false, 'only the mode left, so the block goes');
   assert.equal(applyFormValue({ ...base, kind: 'review' }, 'implement.mode', 'parallel').implement, undefined);

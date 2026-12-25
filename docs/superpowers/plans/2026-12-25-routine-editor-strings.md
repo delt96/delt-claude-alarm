@@ -109,6 +109,7 @@
 |---|---|---|---|
 | `lane.newName` | 새 큰 단계의 처음 이름 | 큰 단계 {n} | Phase {n} |
 | `lane.unnamed` | 이름 없는 큰 단계 | 이름 붙이기 | Name it |
+| `lane.noName` | 이름 없는 큰 단계와 그 끝의 +(화면 낭독기). 여럿이면 뒤에 순서가 붙음 | 이름 없는 큰 단계 | Unnamed phase |
 | `lane.rename` | 큰 단계 이름의 설명 | 큰 단계 이름 바꾸기 | Rename this phase |
 | `lane.name` | 큰 단계 이름 칸 | 큰 단계 이름 | Name of the phase |
 | `lane.apply` | 큰 단계 이름 칸 옆 | 적용 | Apply |

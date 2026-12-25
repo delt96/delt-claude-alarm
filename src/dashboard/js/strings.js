@@ -753,6 +753,7 @@ export const STRINGS = {
 
   'lane.newName': ['큰 단계 {n}', 'Phase {n}'],
   'lane.unnamed': ['이름 붙이기', 'Name it'],
+  'lane.noName': ['이름 없는 큰 단계', 'Unnamed phase'],
   'lane.rename': ['큰 단계 이름 바꾸기', 'Rename this phase'],
   'lane.name': ['큰 단계 이름', 'Name of the phase'],
   'lane.apply': ['적용', 'Apply'],

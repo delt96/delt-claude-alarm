@@ -1,4 +1,4 @@
-import { isAiName, NO_AI_KINDS } from './edit-model.js';
+import { NO_AI_KINDS } from './edit-model.js';
 import { isParallel, reviewersOf, sameRole } from './flow-model.js';
 import { t } from './i18n.js';
 
@@ -358,7 +358,7 @@ export function applyImplementEdit(node, field, value, commands) {
 }
 
 export const FORM_RANGES = {
-  'onFail.times': [1, 5], 'review.maxRework': [0, 5], 'reviewEach.maxRework': [0, 5],
+  'onFail.times': [1, 5], 'review.maxRework': [0, 5],
   'implement.maxParallel': [2, 5], 'implement.taskReview.maxRework': [0, 10],
   'implement.askLimit': [1, 10], 'implement.loop.maxRounds': [1, 20],
 };
@@ -372,40 +372,18 @@ export function formNumber(value, field) {
   return Math.min(hi, Math.max(lo, Math.round(n)));
 }
 
-// The hub runs only listed model/effort pairs; an effort the new model has no pair with is cleared, so the hub
-// picks the model's own. A model outside the list (or none) keeps the effort: it has no pairs to check against.
-export function dropUnpairedEffort(target, combos) {
-  const list = combos && isAiName(target.ai) && Array.isArray(combos[target.ai]) ? combos[target.ai] : [];
-  const efforts = list.filter((c) => c && c.model === target.model).map((c) => c.effort);
-  if (target.effort && efforts.length && !efforts.includes(target.effort)) delete target.effort;
-}
-
 // Returns a new node with one form value applied; a value the node's kind does not take returns the node as is.
 // An emptied field loses its key, so the file keeps only what the user set and the hub fills the rest.
-export function applyFormValue(node, field, value, combos) {
+export function applyFormValue(node, field, value) {
   if (!node || typeof node !== 'object') return node;
   const n = JSON.parse(JSON.stringify(node));
   const text = typeof value === 'string' ? value : '';
   const hasAi = !NO_AI_KINDS.includes(n.kind);
-  const each = n.kind === 'implement' && n.implement && n.implement.reviewEach;
   switch (field) {
     case 'label':
       // The file requires a label string, so an empty label is kept rather than removed.
       if (typeof value !== 'string') return node;
       n.label = value;
-      return n;
-    case 'ai':
-      if (!hasAi || !isAiName(value)) return node;
-      // Model and effort names belong to one AI; carried over they would only fail the combo check.
-      if (n.ai !== value) { delete n.model; delete n.effort; }
-      n.ai = value;
-      return n;
-    case 'model':
-    case 'effort':
-      if (!hasAi) return node;
-      if (text) n[field] = text;
-      else delete n[field];
-      if (field === 'model') dropUnpairedEffort(n, combos);
       return n;
     case 'instruction':
       if (!hasAi) return node;
@@ -438,15 +416,6 @@ export function applyFormValue(node, field, value, combos) {
     case 'review.target':
       if (n.kind !== 'review' || !['artifact', 'diff'].includes(value)) return node;
       n.review = { ...n.review, target: value };
-      return n;
-    case 'reviewEach':
-      if (n.kind !== 'implement' || typeof value !== 'boolean') return node;
-      if (value) {
-        if (!each) n.implement = { ...(n.implement || {}), mode: (n.implement && n.implement.mode) || 'sequential', reviewEach: { ai: isAiName(n.ai) ? n.ai : 'claude' } };
-      } else if (n.implement) {
-        delete n.implement.reviewEach;
-        if (Object.keys(n.implement).every((k) => k === 'mode') && n.implement.mode !== 'parallel') delete n.implement;
-      }
       return n;
     case 'implement.taskReview.maxRework': {
       const review = n.implement?.taskReview;
@@ -507,36 +476,13 @@ export function applyFormValue(node, field, value, combos) {
       else n.implement.maxParallel = count;
       return n;
     }
-    case 'reviewEach.ai':
-      if (!each || !isAiName(value)) return node;
-      if (each.ai !== value) { delete each.model; delete each.effort; }
-      each.ai = value;
-      return n;
-    case 'reviewEach.model':
-    case 'reviewEach.effort': {
-      if (!each) return node;
-      const key = field.slice('reviewEach.'.length);
-      if (text) each[key] = text;
-      else delete each[key];
-      if (key === 'model') dropUnpairedEffort(each, combos);
-      return n;
-    }
-    case 'reviewEach.maxRework':
     case 'review.maxRework': {
       const count = formNumber(value, field);
-      if (count === null) return node;
-      let target;
-      if (field === 'reviewEach.maxRework') {
-        if (!each) return node;
-        target = each;
-      } else {
-        if (n.kind !== 'review') return node;
-        n.review = n.review || {};
-        target = n.review;
-      }
-      if (count === undefined) delete target.maxRework;
-      else target.maxRework = count;
-      if (n.review && !Object.keys(n.review).length) delete n.review;
+      if (n.kind !== 'review' || count === null) return node;
+      n.review = n.review || {};
+      if (count === undefined) delete n.review.maxRework;
+      else n.review.maxRework = count;
+      if (!Object.keys(n.review).length) delete n.review;
       return n;
     }
     default:
@@ -558,7 +504,6 @@ export function formNumberValue(node, field) {
   let value;
   if (field === 'onFail.times') value = node.onFail && node.onFail.mode === 'retry' ? node.onFail.times : undefined;
   else if (field === 'review.maxRework') value = node.review && node.review.maxRework;
-  else if (field === 'reviewEach.maxRework') value = node.implement && node.implement.reviewEach && node.implement.reviewEach.maxRework;
   else if (field === 'implement.taskReview.maxRework') value = node.implement?.taskReview?.maxRework;
   else if (field === 'implement.askLimit') value = node.implement?.askLimit;
   else if (field === 'implement.loop.maxRounds') value = node.implement?.loop?.maxRounds;

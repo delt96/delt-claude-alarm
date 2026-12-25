@@ -7,7 +7,7 @@ import { STRINGS } from './strings.js';
 export const KINDS = ['chat', 'write', 'implement', 'review', 'approve', 'report'];
 export const NO_AI_KINDS = ['approve', 'report'];
 
-export function isAiName(value) {
+function isAiName(value) {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(AI_NAMES, value);
 }
 

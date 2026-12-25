@@ -44,6 +44,8 @@ function drawBar({ defs, edit, busy, off, message, renaming }) {
   const isRenaming = renaming !== null;
   const problem = isPreset ? '' : nameProblem(edit.name, edit, defs);
   const dirty = hasUnsaved();
+  // The change can be undone, and then it is true again.
+  const told = dirty && message?.key === 'edit.saved' ? null : message;
   $('#editTitle').hidden = isRenaming;
   $('#editTitle').title = nameOf(edit);
   setText($('#editTitle'), nameOf(edit));
@@ -56,9 +58,9 @@ function drawBar({ defs, edit, busy, off, message, renaming }) {
   lock($('#editRename'), off);
   lock($('#editCopy'), off || busy);
   lock($('#editDelete'), off || busy);
-  setText($('#editMsg'), message ? words(message) : '');
-  $('#editMsg').classList.toggle('bad', message?.bad === true);
-  $('#editReload').hidden = !message?.reload;
+  setText($('#editMsg'), told ? words(told) : '');
+  $('#editMsg').classList.toggle('bad', told?.bad === true);
+  $('#editReload').hidden = !told?.reload;
   lock($('#editReload'), off || busy);
   $('#editDirty').hidden = !dirty;
   lock($('#editRevert'), busy || !dirty);

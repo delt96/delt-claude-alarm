@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { session } from './helpers/dashboard.js';
 import {
-  builtIn, flowDefs, flowMeta, mine, openChanged, openEditor, rename, settle, tab, tabs, type EditorPage,
+  builtIn, flowDefs, flowMeta, mine, openChanged, openEditor, openLane, rename, settle, tab, tabs, type EditorPage,
 } from './helpers/editor.js';
 // @ts-expect-error plain browser module without types
 import { changeEdit, changeNode, hasUnsaved, syncEdit } from '../src/dashboard/js/edit.js';
@@ -157,6 +157,29 @@ test('saving a built-in flow asks for a name and leaves the original', async () 
   assert.equal(isShown(page, '#editRename'), true, 'the saved copy becomes an own routine');
   await page.click(tab(page, 'sdd'));
   assert.equal(labelOf(page, 'chat'), builtIn().nodes[0].label);
+});
+
+test('nothing is called saved while something is not', async () => {
+  const page = await openChanged({ language: 'en' });
+  const warnings = { implement: [{ code: 'combo_not_allowed', nodeId: 'implement', message: 'm' }] };
+  page.reply(SAVE, () => ({ body: { id: 'mine', hash: 'h2', warnings } }));
+  page.serve({ defs: { hash: 'h2', defs: [mine({ name: 'Changed' })] } });
+  const told = () => [page.text('#editMsg'), page.$('#editDirty').hidden];
+  await page.click('#editSave');
+  const saved = ['Saved "Changed" — 1 warning to look at', true];
+  assert.deepEqual(told(), saved);
+  await rename(page, 'Second');
+  assert.deepEqual(told(), ['', false]);
+  await rename(page, 'Changed');
+  assert.deepEqual(told(), saved, 'the change was undone');
+  await openLane(page, 0, 'Design');
+  assert.deepEqual(told(), ['', false], 'an open name of a phase');
+
+  page.reply(SAVE, () => ({ status: 500, body: { error: 'disk full' } }));
+  await page.click('#editSave');
+  assert.match(told()[0] as string, /disk full/);
+  await rename(page, 'Third');
+  assert.match(told()[0] as string, /disk full/, 'why it was not saved stays');
 });
 
 test('after a save the same step stays selected', async () => {
