@@ -86,6 +86,7 @@ function fresh() {
       renaming: null,  // the name before its box was opened
       pressed: null,  // the edit that was shown when Delete went down
       lane: null,  // the name of a phase that is being changed: { index, text, error }
+      adding: null,  // where the kinds of a new step are open: the index of a phase, or 'end' for a new phase
       drag: null,  // the step that is being dragged: { id }
       tab: null,
       conductorOpen: false,

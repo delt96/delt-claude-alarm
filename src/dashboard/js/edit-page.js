@@ -3,6 +3,7 @@ import {
   changeEdit, copyRoutine, deleteRoutine, hasUnsaved, mayAdd, nameOf, newRoutine, reloadEdit, revertEdit, saveEdit, selectRoutine, syncEdit,
 } from './edit.js';
 import { flowListRows, issueRows, nameProblem } from './edit-model.js';
+import { chooseStep, drawSteps } from './edit-steps.js';
 import { t } from './i18n.js';
 import { lock } from './presses.js';
 import { refresh, register } from './render.js';
@@ -101,6 +102,7 @@ function draw() {
   drawBar(editor);
   drawNotes(editor);
   drawIssues(editor);
+  drawSteps();
   $('#editEmpty').hidden = !editor.defs || editor.edit !== null;
 }
 
@@ -148,6 +150,6 @@ export function initEditPage() {
   $('#editName').addEventListener('keydown', closeName);
   $('#editIssues').addEventListener('click', ({ target }) => {
     const id = target.closest('[data-issue]')?.dataset.issue;
-    if (id !== undefined) changeEdit({}, id);
+    if (id !== undefined) chooseStep(id, { open: true });
   });
 }

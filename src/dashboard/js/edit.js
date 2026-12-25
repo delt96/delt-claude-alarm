@@ -3,6 +3,7 @@ import {
   availableFlowName, editSaveBody, editSelection, editSnapshot, isDirty, issueRows, lanesOf, leaveCheck, nameProblem, newFlowSource,
   reopenPlan, sourceFor, stableJson, startEdit, trimBlank,
 } from './edit-model.js';
+import { applyLaneName } from './edit-steps.js';
 import { t } from './i18n.js';
 import { onceEnterIsUp } from './presses.js';
 import { refresh } from './render.js';
@@ -34,7 +35,7 @@ const editFrom = (source, preset) => startEdit(source, {
 
 export function openEdit(edit, node = null) {
   Object.assign(state.editor, {
-    edit, node: editSelection(edit, node) || edit?.nodes[0]?.id || null, message: null, renaming: null, lane: null, drag: null,
+    edit, node: editSelection(edit, node) || edit?.nodes[0]?.id || null, message: null, renaming: null, lane: null, adding: null, drag: null,
   });
   refresh('editor');
 }
@@ -196,7 +197,7 @@ export function newRoutine() {
 export function copyRoutine() {
   onceMayDrop(() => {
     const { edit, off } = state.editor;
-    if (!edit || edit.origin === 'new' || off) return;
+    if (!edit || edit.origin === 'new' || off || !applyLaneName()) return;
     openDraft(edit, availableFlowName(t('edit.copyName', { name: nameOf(edit) }), takenNames()));
   }, 'edit.askCopy');
 }
@@ -292,7 +293,7 @@ function askName(edit) {
 const maySave = () => state.editor.edit !== null && !state.editor.off && !state.editor.busy;
 
 export function saveEdit() {
-  if (!maySave()) return;
+  if (!maySave() || !applyLaneName()) return;
   const { edit, defs } = state.editor;
   if (edit.origin === 'preset') {
     onceEnterIsUp(() => {

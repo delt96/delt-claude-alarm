@@ -6,6 +6,7 @@ import { initDock } from './dock.js';
 import { $, refreshTimes, setText } from './dom.js';
 import { initEditor } from './edit.js';
 import { initEditPage } from './edit-page.js';
+import { initEditSteps } from './edit-steps.js';
 import { applyLanguage, setLanguageSetting, t } from './i18n.js';
 import { initList } from './list.js';
 import { checkAuth, initLogin, showLogin } from './login.js';
@@ -108,6 +109,7 @@ export function start() {
   initSettings();
   initEditor();
   initEditPage();
+  initEditSteps();
   on('language', takeLanguage);
   // After those of the modules: the editor has to know that routines are off before its page is closed or kept.
   on('hub_info', takeFeatures);

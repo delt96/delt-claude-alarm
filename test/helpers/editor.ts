@@ -90,6 +90,22 @@ export type EditorPage = Awaited<ReturnType<typeof openEditor>>;
 /** The button of a step */
 export const step = (page: EditorPage, id: string): any => page.$(`[data-step="${id}"]`);
 
+/** Opens the + of a phase, or 'end' for a new phase, and picks a kind */
+export async function addStep(page: EditorPage, lane: number | 'end', kind: string) {
+  await page.click(lane === 'end' ? '#addPhase' : `[data-lane="${lane}"] .lane-add`);
+  await page.click(`[data-kind="${kind}"]`);
+}
+
+/** Opens the box with the name of a phase, and types into it if there is a text */
+export async function openLane(page: EditorPage, lane: number, text?: string) {
+  await page.click(`[data-lane="${lane}"] .lane-name`);
+  if (text !== undefined) page.type('#laneName', text);
+  return page.$('#laneName');
+}
+
+/** The steps with their phases, as they are in the edit */
+export const order = (page: EditorPage) => page.state.editor.edit.nodes.map(({ id, phase }: any) => [id, phase]);
+
 export const tab = (page: EditorPage, id: string): any => page.$(`#editTabs [data-routine="${id}"]`);
 export const tabs = (page: EditorPage) => [...page.$('#editTabs').children].map((button: any) => button.querySelector('span').textContent);
 

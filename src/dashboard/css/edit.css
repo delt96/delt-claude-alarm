@@ -7,7 +7,7 @@
 #editTabs [aria-pressed="true"] { border-color: var(--text); background: var(--active); }
 
 /* It stays in sight above a long routine. What scrolls below it can stand out of the column by the outline of a chosen step. */
-.flowbar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 6px; padding: 10px 0 12px; border-bottom: 1px solid var(--rule); background: var(--surface); }
+.flowbar { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 6px; padding: 10px 0 12px; border-bottom: 1px solid var(--rule); background: var(--surface); }
 .flowbar::before { content: ""; position: absolute; inset: 0 -4px; z-index: -1; background: var(--surface); }
 .flowbar h2 { display: -webkit-box; min-width: 0; max-width: 100%; overflow: hidden; font-size: 16px; font-weight: 650; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 #editName { flex: 0 1 260px; min-width: 0; padding: 2px 10px; font-size: 16px; font-weight: 650; }
@@ -36,6 +36,42 @@
 .issues b { font-weight: 550; }
 #editEmpty { margin-top: 18px; }
 
+.lane { display: grid; grid-template-columns: 64px minmax(0, 1fr) 32px; gap: 10px; margin-top: 14px; }
+.lane-title { align-self: center; min-width: 0; }
+.lane-name { width: 100%; padding: 0; border: 0; background: none; color: var(--muted); text-align: left; }
+.lane-name:hover { color: var(--text); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
+.naming .lane-title { grid-column: 1 / -1; }
+.naming .blocks { grid-column: 2; }
+.lane-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.lane-form .field { flex: 0 1 260px; min-width: 0; padding-block: 3px; }
+.lane-form .set-error { flex-basis: 100%; }
+
+.blocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(129px, 100%), 1fr)); max-width: calc(var(--steps) * 237px); margin: 0 -1px -1px 0; list-style: none; }
+/* The gap belongs to the step before it, so that nothing between two steps counts as the end of the row. */
+.blocks li { display: flex; min-width: 0; padding: 0 1px 1px 0; }
+.blocks li:has([aria-pressed="true"], :focus-visible) { z-index: 1; }
+.block { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 9px 12px 10px; border: 0; background: var(--done); color: var(--done-ink); text-align: left; cursor: grab; scroll-margin: 80px 0 12px; }
+.block b { font-weight: 600; }
+.block span { font-size: 12px; opacity: .82; }
+.block.review { background: repeating-linear-gradient(135deg, var(--todo) 0 6px, color-mix(in srgb, var(--todo) 55%, var(--done)) 6px 12px); color: var(--text); }
+.block.approve { background: var(--text); color: var(--surface); }
+.block[aria-pressed="true"] { outline: 2px solid var(--focus); outline-offset: 2px; }
+.block:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.block[aria-pressed="true"]:focus-visible { outline: 3px solid var(--focus); }
+/* On its own ground: on the grey of a step neither colour can be read. */
+.block .flaw { margin-top: 6px; padding: 2px 6px; background: var(--surface); color: var(--bad-text); opacity: 1; }
+.block .flaw.warning { color: var(--note); }
+.block.dragging { opacity: .5; }
+.block.drop { box-shadow: inset 4px 0 var(--focus); }
+
+.adds { position: relative; display: flex; }
+.lane-add { flex: 1; display: grid; place-items: center; border: 1px dashed var(--control); border-radius: var(--r-ctl); background: none; color: var(--muted); }
+.lane-add:is(:hover, [aria-expanded="true"]) { border-color: var(--text); color: var(--text); }
+.lane-add.drop { border: 2px solid var(--focus); }
+#editSteps > .adds { width: fit-content; margin: 14px 0 0 62px; }
+.kinds { position: absolute; top: 50%; right: calc(100% + 6px); z-index: 2; display: grid; grid-template-columns: repeat(3, minmax(92px, auto)); gap: 4px; padding: 8px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); translate: 0 -50%; scroll-margin: 80px 0 12px; }
+#editSteps > .adds .kinds { right: auto; left: calc(100% + 6px); }
+
 @media (max-width: 720px) {
   .flowbar { gap: 4px 14px; padding-bottom: 8px; }
   .flowbar h2, #editName { flex: 1 1 100%; }
@@ -43,5 +79,17 @@
   .flowbar .told { flex-basis: 100%; order: 1; text-align: left; }
   .flowsave { margin-left: auto; }
   #editWhy { order: 1; }
+  .lane { grid-template-columns: minmax(0, 1fr) 44px; gap: 0 10px; margin-top: 2px; }
+  .lane-title { grid-column: 1 / -1; }
+  .naming .blocks { grid-column: 1; }
+  .lane-name, .lane-form > :not(p), #addPhase, .kinds .btn { min-height: 44px; }
+  .blocks { grid-template-columns: minmax(0, 1fr); max-width: none; margin-right: 0; }
+  .blocks li { padding-right: 0; }
+  .block { min-height: 44px; }
+  .block.drop { box-shadow: inset 0 4px var(--focus); }
+  .naming { row-gap: 6px; }
+  .lane-form .field { flex: 1 1 120px; }
+  #editSteps > .adds { margin-left: -12px; }
+  .kinds { top: 0; grid-template-columns: repeat(2, minmax(100px, auto)); translate: none; }
   .issues li > * { grid-template-columns: minmax(0, 1fr); align-content: center; min-height: 44px; }
 }

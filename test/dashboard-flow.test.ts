@@ -199,26 +199,6 @@ test('a step with several reviewers names them all', () => {
   assert.equal(note({ reworkTo: 'plan' }, true), undefined);
 });
 
-test('a review that only hands on says so', () => {
-  const { setRework, stepHtml } = loadHelpers(FLOW_HTML);
-  const def = reviewChain();
-  const back = (view: any) => stepHtml(view, view.nodes[2], undefined, { edit: true }).match(/<span class="back">([^<]*)</)?.[1];
-  assert.equal(back(def), '되돌릴 곳: implement · 최대 2회');
-  const handsOn = { ...def, edges: setRework(def.edges, 'review', null) };
-  assert.equal(back(handsOn), '결과를 다음 단계로');
-  assert.doesNotMatch(stepHtml(handsOn, handsOn.nodes[2], undefined, { edit: true }), /step-issue/);
-});
-
-test('steps escape names and phases', () => {
-  const { lanesHtml } = loadHelpers(FLOW_HTML);
-  const name = '<img src=x onerror=alert(1)>';
-  const def = chain(['a', name]);
-  def.nodes[0].label = name;
-  const html = lanesHtml(def, null, { edit: true });
-  assert.doesNotMatch(html, /<img/);
-  assert.equal(html.split('&lt;img src=x onerror=alert(1)&gt;').length - 1, 2);
-});
-
 test('step rows show state, tiers and rework', () => {
   const { stepHtml, lanesHtml } = loadHelpers(FLOW_HTML);
   const def = reviewChain();
@@ -1895,56 +1875,6 @@ test('accepted settings redraw only changed role pickers and the full access lin
   assert.equal(side.querySelector('[data-role-field]'), pickers[1]);
   for (const [i, picker] of pickers.entries()) assert.equal(picker.querySelector('[data-role-add]'), choices[i]);
   assert.equal($('#editFullAccess'), access);
-});
-
-test('a run update does not redraw rows while a step is dragged', async () => {
-  const page = await openFlowPage();
-  await editFlowPage(page);
-  const rows = page.$('#editRows');
-  const step = rows.querySelector('[data-step="implement"]');
-  step.fire('dragstart', { dataTransfer: { setData() {} } });
-  const before = rows.writes;
-  page.$('#editSave').fire('click');
-  await page.pending(DEFS + '/mine').reply(400, { error: 'Invalid', errors: [{ code: 'bad_value', nodeId: 'implement', message: 'invalid' }] });
-  page.push({ type: 'flow_run', run: sddRun() });
-  assert.equal(rows.writes, before);
-  rows.querySelector('[data-lane-end="0"]').fire('drop');
-  assert.equal(rows.writes, before + 1);
-  assert.match(rows.innerHTML, /issue-error/);
-  assert.ok(rows.innerHTML.indexOf('data-step="implement"') > rows.innerHTML.indexOf('data-step="report"'));
-  step.fire('dragend');
-  assert.equal(rows.writes, before + 1);
-});
-
-test('a lane rename stays in place during updates and counts as unsaved while typing', async () => {
-  const page = await openFlowPage();
-  const rows = page.$('#editRows');
-  rows.querySelector('[data-lane-name="0"]').fire('click');
-  const before = rows.writes;
-  const input = page.$('#laneNameInput');
-  input.value = ' 계획 ';
-  input.fire('input');
-  assert.equal(page.window.flowHasUnsaved(), true);
-  page.push({ type: 'flow_run', run: sddRun() });
-  assert.equal(rows.writes, before);
-  input.fire('keydown', { key: 'Enter' });
-  assert.equal(rows.writes, before + 1);
-  assert.match(rows.innerHTML, /data-lane-name="0">계획</);
-  page.$('#editSave').fire('click');
-  assert.ok((page.pending(DEFS + '/mine').body as { nodes: { phase: string }[] }).nodes.every((n) => n.phase === '계획'));
-});
-
-test('steps move by keyboard and repeated Delete leaves the next step in place', async () => {
-  const page = await openFlowPage();
-  await editFlowPage(page);
-  const rows = page.$('#editRows');
-  const step = (id: string) => rows.querySelector('[data-step="' + id + '"]');
-  step('approve').fire('keydown', { key: 'ArrowRight', altKey: true });
-  assert.ok(rows.innerHTML.indexOf('data-step="implement"') < rows.innerHTML.indexOf('data-step="approve"'));
-  step('approve').fire('keydown', { key: 'Delete' });
-  assert.equal(step('approve'), null);
-  step('final-review').fire('keydown', { key: 'Delete', repeat: true });
-  assert.ok(step('final-review'));
 });
 
 function rowsFlow() {
