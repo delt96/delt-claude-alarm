@@ -1,5 +1,4 @@
 import { $ } from './dom.js';
-import { applyLanguage } from './i18n.js';
 import { onceEnterIsUp } from './presses.js';
 import { refresh } from './render.js';
 import { state } from './state.js';
@@ -24,17 +23,16 @@ const isUncovered = () => !state.reader && !(isPhone() && state.pane === 'list')
 export const conversationVisible = () => state.view === 'chat' && isUncovered();
 export const runVisible = (id) => state.view === 'run' && state.selectedRun === id && isUncovered();
 
-// Beside the conversation it is always there, except that Routines take its place and the reader lies over it.
-export const railVisible = () => !state.reader && (state.railOpen || (!isFolded() && state.view !== 'routines'));
+// Where it is not folded it is always there, except that the reader lies over it.
+export const railVisible = () => !state.reader && (state.railOpen || !isFolded());
 
 // null while a conversation is chosen but hidden
 const visibleView = () => (isTalk(state.view) && !isUncovered() ? null : state.view);
 
 const holdsFocus = (view) => view !== 'chat' && $(`#${view}View`).contains(document.activeElement);
 
-// The focus of a view that has closed would go to the page as a whole, where Enter and Esc answer a request in the dock,
-// or stay in the hidden Routines page, which would go on taking the keys. It goes to the button of the view, if any, or
-// else to the dock, which takes no keys. A phone that shows another view has neither of them on the screen.
+// The focus of a view that has closed would go to the page as a whole, where Enter and Esc answer a request in the dock.
+// It goes to the button of the view, if any, or else to the dock, which takes no keys. A phone that shows another view has neither of them on the screen.
 function moveFocus(from) {
   const button = $(`#${isTalk(state.view) ? from : state.view}Button`);
   for (const el of !button || button.hidden ? [$('#dock')] : [button, $('#dock')]) {
@@ -49,9 +47,7 @@ function drawRoutines() {
   const kept = state.routinesOffered || state.view === 'routines';
   const held = document.activeElement === button;
   button.hidden = !kept;
-  if (kept) return;
-  routinesFrame()?.remove();
-  if (held) $('#dock').focus({ preventScroll: true });
+  if (!kept && held) $('#dock').focus({ preventScroll: true });
 }
 
 function show(change) {
@@ -86,33 +82,22 @@ function show(change) {
   refresh('context', 'steps', 'notifications');
 }
 
-const routinesFrame = () => $('#routinesView iframe');
-const routinesPage = () => routinesFrame()?.contentWindow;
-
-function loadRoutines() {
-  if (routinesFrame()) return;
-  $('#routinesView').insertAdjacentHTML('beforeend', '<iframe src="/flow" data-t-title="routines.title"></iframe>');
-  applyLanguage($('#routinesView'));
+// mayLeave() asks about an unsaved edit, and drops it when the answer is yes. hasUnsaved() asks nothing.
+export function guardRoutines(guard) {
+  state.routinesGuard = guard;
 }
 
-// The page inside asks the user itself. One that has not loaded yet has nothing to keep.
-export function routinesMayClose() {
-  try { return routinesPage()?.flowCanLeave() !== false; } catch { return true; }
-}
+export const routinesMayClose = () => state.routinesGuard.mayLeave();
 
-function routinesHaveEdit() {
-  try { return routinesPage()?.flowHasUnsaved() === true; } catch { return false; }
-}
-
-// Enter that is held down would answer the question of the page, so that waits until it is let go. again() leaves anew.
+// Enter that is held down would answer the question, so that waits until it is let go. again() leaves anew.
 function mayLeave(next, again) {
   if (state.view !== 'routines' || next === 'routines') return true;
-  if (!state.enterDown || !routinesHaveEdit()) return routinesMayClose();
+  if (!state.enterDown || !(state.editor.busy || state.routinesGuard.hasUnsaved())) return routinesMayClose();
   onceEnterIsUp(again);
   return false;
 }
 
-// All three return false, and change nothing, when the Routines page keeps an unsaved edit or is only going to ask about it.
+// All three return false, and change nothing, when an unsaved edit of a routine is kept or is only going to be asked about.
 export function openView(name) {
   if (!mayLeave(name, () => openView(name))) return false;
   show({ view: name, pane: 'main', railOpen: false });
@@ -158,7 +143,7 @@ export function setRail(open) {
 // The page of Routines that are no longer offered stays as long as it is open with an unsaved edit.
 export function offerRoutines(offered) {
   state.routinesOffered = offered;
-  if (!offered && state.view === 'routines' && !routinesHaveEdit()) backToChat();
+  if (!offered && state.view === 'routines' && !state.routinesGuard.hasUnsaved()) backToChat();
   else drawRoutines();
 }
 
@@ -167,7 +152,6 @@ export function initViews() {
     $(`#${name}Button`).addEventListener('click', () => openView(name));
   }
   for (const button of document.querySelectorAll('[data-close]')) button.addEventListener('click', closeView);
-  onView('routines', loadRoutines);
   for (const id of ['back', 'runBack']) $(`#${id}`).addEventListener('click', () => show({ pane: 'list' }));
   for (const button of railButtons()) {
     button.addEventListener('click', () => {

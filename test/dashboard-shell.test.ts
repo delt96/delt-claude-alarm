@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Window } from 'happy-dom';
 import { openDashboard, session } from './helpers/dashboard.js';
+import { openChanged } from './helpers/editor.js';
 // @ts-expect-error plain browser module without types
 import { keyed, refreshTimes, setText } from '../src/dashboard/js/dom.js';
 // @ts-expect-error plain browser module without types
@@ -476,15 +477,13 @@ test('only a hub with routines shows their button', async () => {
 });
 
 test('an unsaved routine edit is asked about before its page is left', async () => {
-  const page = await openDashboard({ features: ['flow'] });
-  openView('routines');
-  let leave = false;
-  page.setFlowPage({ flowCanLeave: () => leave, flowHasUnsaved: () => !leave });
+  const page = await openChanged();
+  page.answer(false, false, false);
   assert.deepEqual([openView('settings'), closeView(), showConversation()], [false, false, false]);
   await page.receive({ type: 'hub_info', features: [] });
   assert.deepEqual(shown(page), ['routines'], 'the edit is not thrown away');
   assert.equal(openView('routines'), true);
-  leave = true;
+  page.answer(true);
   assert.equal(openView('settings'), true);
   assert.deepEqual(shown(page), ['settings']);
 });

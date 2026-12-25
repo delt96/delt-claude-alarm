@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { flowCard } from '../src/flow/card.js';
 import type { FlowRun, LimitWait, Pause, TaskPause } from '../src/flow/types.js';
 import { openDashboard, session } from './helpers/dashboard.js';
+import { flowDefs, flowMeta, rename } from './helpers/editor.js';
 import { openRoutines, sddRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { chosenRun, routineName, selectRun } from '../src/dashboard/js/runs.js';
@@ -208,7 +209,10 @@ test('a finished card closes with one press and stays when the hub refuses', asy
 });
 
 test('choosing a run shows it in place of the session, and × leads back to it', async () => {
-  const page = await openRoutines({ sessions: two(), runs: [sddRun(), working({ id: 'r2' })] });
+  const page = await openRoutines({
+    sessions: two(), runs: [sddRun(), working({ id: 'r2' })],
+    replies: { 'GET /api/flows/definitions': () => ({ body: flowDefs() }), 'GET /api/flows/meta': () => ({ body: flowMeta() }) },
+  });
   await page.click('[data-id="s1"]');
   await page.click('[data-id="run:r1"]');
   assert.deepEqual([page.state.selectedSession, page.state.selectedRun, page.state.view], [null, 'r1', 'run']);
@@ -225,8 +229,9 @@ test('choosing a run shows it in place of the session, and × leads back to it',
   await page.click('[data-id="s1"]');
   assert.deepEqual([page.state.selectedSession, page.state.selectedRun, page.state.view], ['s1', null, 'chat']);
 
-  openView('routines');
-  page.setFlowPage({ flowCanLeave: () => false, flowHasUnsaved: () => true });
+  await page.click('#routinesButton');
+  await rename(page as any, 'Changed');
+  page.window.confirm = () => false;
   assert.equal(selectRun('r1'), false);
   assert.deepEqual([page.state.selectedSession, page.state.selectedRun], ['s1', null], 'an unsaved edit keeps what was chosen');
 });

@@ -1,6 +1,7 @@
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDashboard, session } from './helpers/dashboard.js';
+import { openChanged, openEditor, rename } from './helpers/editor.js';
 // @ts-expect-error plain browser module without types
 import { adapterLabels, usableAdapters } from '../src/dashboard/js/new.js';
 // @ts-expect-error plain browser module without types
@@ -19,7 +20,6 @@ const connected = (id: string) => ({ type: 'session_connected', session: chat(id
 const ask = { type: 'permission_request', sessionId: 's1', requestId: 'r1', toolName: 'Bash', description: 'List files',
   inputPreview: '{"command":"ls"}', timestamp: 1 };
 
-const frames = (page: any) => page.document.querySelectorAll('iframe').length;
 const verdicts = (page: any) => page.sent.filter((m: any) => m.type === 'permission_response');
 const folders = (page: any) => [...page.$('#codexFolders').children].map((o: any) => o.value);
 const created = (page: any) => page.calls.filter((c: any) => c.method === 'POST').map((c: any) => c.body);
@@ -35,16 +35,21 @@ function deferred() {
 // A page with one PC, New open and a folder written.
 async function openNew(over: any = {}) {
   const page = await openDashboard({ language: 'en', replies: { [FOLDERS]: () => ({ body: { folders: [] } }) }, ...over });
-  await page.receive(adapters(adapter('a1')));
-  await page.click('#newButton');
-  page.type('#codexFolder', '  C:\\work\\app ');
+  await writeFolder(page);
   return page;
 }
 
-async function openRoutines(over: any = {}) {
-  const page = await openDashboard({ language: 'en', features: ['flow'], sessions: [session()], ...over });
-  await page.click('#routinesButton');
+// The same in a dashboard with routines.
+async function openNewWithRoutines(over: any = {}) {
+  const page = await openEditor({ language: 'en', replies: { [FOLDERS]: () => ({ body: { folders: [] } }) }, ...over });
+  await writeFolder(page);
   return page;
+}
+
+async function writeFolder(page: any) {
+  await page.receive(adapters(adapter('a1')));
+  await page.click('#newButton');
+  page.type('#codexFolder', '  C:\\work\\app ');
 }
 
 mock.timers.enable({ apis: ['setTimeout'] });
@@ -414,214 +419,177 @@ test('the second of two chats opens too', async () => {
 
 test('staying in Routines does not keep the created chat from being chosen', async () => {
   for (const when of ['before', 'between']) {
-    const page = await openNew({ features: ['flow'], sessions: [session()] });
+    const page = await openNewWithRoutines({ sessions: [session()] });
     const { next } = await creating(page, 'answer');
     await page.click('#routinesButton');
-    page.setFlowPage({ flowCanLeave: () => false, flowHasUnsaved: () => true });
+    await rename(page, 'Changed');
+    page.answer(false);
     if (when === 'between') await next();
     await page.click('[data-id="s1"]');
     if (when === 'before') await next();
     await next();
-    assert.deepEqual([page.state.view, page.state.selectedSession], ['routines', 'c1'], when);
+    assert.deepEqual([page.state.view, page.state.selectedSession, page.confirms.length], ['routines', 'c1', 1], when);
   }
 });
 
 test('a created chat takes nobody out of Settings or Routines', async () => {
   for (const name of ['settings', 'routines']) {
     const hub = deferred();
-    const page = await openNew({ features: ['flow'] });
+    const page = await openNewWithRoutines();
     page.reply(THREADS, () => hub.answer);
     await page.click('#codexCreate');
     await page.click(`#${name}Button`);
-    if (name === 'routines') page.setFlowPage({ flowCanLeave: () => assert.fail('must not ask') });
+    if (name === 'routines') await rename(page, 'Changed');
     hub.resolve({ body: { sessionId: 'c1' } });
     await page.receive(connected('c1'));
     assert.equal(page.state.view, name);
     assert.equal(page.state.selectedSession, 'c1', 'it is behind it');
-    if (name === 'routines') page.setFlowPage({ flowCanLeave: () => true });
+    if (name === 'routines') page.answer(true);
     closeView();
     assert.equal(page.text('#chatTitle'), 'c1');
   }
 });
 
 test('leaving Routines asks once and staying changes nothing', async () => {
-  const page = await openDashboard({ features: ['flow'], sessions: [session()] });
-  await page.click('#routinesButton');
-  let asked = 0;
-  page.setFlowPage({ flowCanLeave: () => { asked++; return false; }, flowHasUnsaved: () => true });
+  const page = await openChanged({ sessions: [session()] });
+  page.answer(false);
   await page.click('[data-id="s1"]');
-  assert.equal(asked, 1);
+  assert.equal(page.confirms.length, 1);
   assert.equal(page.state.view, 'routines');
   assert.equal(page.state.selectedSession, null);
-  await page.receive({ type: 'hub_info', features: [] });
+  await page.receive(features());
   assert.equal(page.state.view, 'routines');
 });
 
 test('every way out of Routines asks first', async () => {
-  const page = await openRoutines({ width: 1024 });
-  let asked = 0;
-  let leave = false;
-  page.setFlowPage({ flowCanLeave: () => { asked++; return leave; } });
+  const page = await openChanged({ width: 1024, sessions: [session()] });
   await page.receive({ type: 'notification', sessionId: 's1', title: 'done', message: '', timestamp: 1 });
   await page.click('#routinesButton');
   await page.click('#notesButton');
-  assert.equal(asked, 0, 'nothing is left by that');
+  assert.equal(page.confirms.length, 0, 'nothing is left by that');
   mock.timers.tick(REST);
   const ways = ['#routinesView [data-close]', '[data-id="s1"]', '#newButton', '#settingsButton', '#notesList .note-title'];
   for (const [at, way] of ways.entries()) {
+    page.answer(false);
     await page.click(way);
-    assert.equal(asked, at + 1, way);
+    assert.equal(page.confirms.length, at + 1, way);
     assert.equal(page.state.view, 'routines', way);
     assert.equal(page.state.selectedSession, null, way);
   }
   assert.equal(page.$('#app').dataset.rail, 'open');
-  leave = true;
+  page.answer(true);
   await page.click('#settingsButton');
   assert.equal(page.state.view, 'settings');
-  assert.equal(asked, ways.length + 1);
+  assert.equal(page.confirms.length, ways.length + 1);
   await page.click('#settingsView [data-close]');
   await page.click('#routinesButton');
-  assert.equal(frames(page), 1, 'the page is kept');
-  assert.equal(asked, ways.length + 1);
+  await page.click('#newButton');
+  assert.equal(page.confirms.length, ways.length + 1, 'the edit was dropped');
 });
 
 test('Enter that leaves an unsaved routine asks only once it is let go', async () => {
   const views: [string, string][] = [['#newButton', 'new'], ['#settingsButton', 'settings'], ['#routinesView [data-close]', 'chat'], ['[data-id="s2"] .row-name', 'chat']];
   for (const [way, view] of views) {
-    const page = await openDashboard({ language: 'en', features: ['flow'], sessions: [session(), session({ id: 's2', name: 'two' })] });
+    const page = await openEditor({ language: 'en', sessions: [session(), session({ id: 's2', name: 'two' })] });
     await page.click('[data-id="s1"]');
     await page.click('#routinesButton');
-    let asked = 0;
-    let leave = false;
-    let unsaved = true;
-    page.setFlowPage({ flowCanLeave: () => { asked++; return leave; }, flowHasUnsaved: () => unsaved });
+    await rename(page, 'Changed');
+    const asked = () => page.confirms.length;
     const press = async () => { page.$(way).focus(); await page.holdEnter(); };
     await press();
-    assert.deepEqual([asked, page.state.view], [0, 'routines'], way);
+    assert.deepEqual([asked(), page.state.view], [0, 'routines'], way);
+    page.answer(false);
     await page.letGo('Enter');
-    assert.deepEqual([asked, page.state.view, page.state.selectedSession], [1, 'routines', 's1'], way);
-    leave = true;
+    assert.deepEqual([asked(), page.state.view, page.state.selectedSession], [1, 'routines', 's1'], way);
     await press();
+    page.answer(true);
     await page.letGo('Enter');
-    assert.deepEqual([asked, page.state.view, page.state.selectedSession], [2, view, way.includes('s2') ? 's2' : 's1'], way);
+    assert.deepEqual([asked(), page.state.view, page.state.selectedSession], [2, view, way.includes('s2') ? 's2' : 's1'], way);
 
     await page.click('#routinesButton');
-    unsaved = false;
     await press();
     assert.equal(page.state.view, view, 'without an edit nothing is asked, and nothing waits');
   }
 });
 
-test('a Routines page that cannot answer is left at once', async () => {
-  const blocked = { get flowCanLeave() { throw new Error('cross-origin'); } };
-  for (const contentWindow of [null, {}, blocked]) {
-    const page = await openRoutines();
-    page.setFlowPage(contentWindow);
+test('Routines that could not be read are left at once', async () => {
+  for (const status of [404, 500]) {
+    const page = await openEditor({ replies: { 'GET /api/flows/definitions': () => ({ status }) } });
     await page.click('#newButton');
     assert.equal(page.state.view, 'new');
   }
 });
 
-test('a dashboard without the flow feature never asks for /flow', async () => {
+test('a dashboard without the flow feature never asks for the routines', async () => {
+  const asked = (page: any) => page.calls.filter(({ url }: any) => url.startsWith('/api/flows/definitions')).length;
   for (const list of [[], ['codex', 'agy'], undefined, 'flow']) {
     const page = await openDashboard();
     await page.receive({ type: 'hub_info', features: list });
     assert.equal(page.$('#routinesButton').hidden, true);
-    assert.equal(frames(page), 0);
+    assert.equal(asked(page), 0);
   }
   const page = await openDashboard({ features: ['flow'], language: 'en' });
   assert.equal(page.$('#routinesButton').hidden, false);
-  assert.equal(frames(page), 0, 'not before it is opened');
+  assert.equal(asked(page), 0, 'not before they are opened');
   await page.click('#routinesButton');
-  const frame = page.$('#routinesView iframe');
-  assert.equal(frame.getAttribute('src'), '/flow');
-  assert.equal(frame.title, 'Routines');
+  assert.equal(asked(page), 1);
+  assert.equal(page.document.querySelectorAll('iframe').length, 0);
+  assert.equal(page.text('#routinesView h1'), 'Routines');
   await page.receive({ type: 'language', setting: 'ko' });
-  assert.ok(page.$('#routinesView iframe') === frame);
-  assert.equal(frame.title, '작업 루틴');
+  assert.equal(page.text('#routinesView h1'), '작업 루틴');
 });
 
 test('Routines going away closes only its own page', async () => {
-  const page = await openRoutines();
-  page.setFlowPage({ flowCanLeave: () => assert.fail('must not ask') });
+  const page = await openEditor();
   await page.receive(features());
   assert.equal(page.state.view, 'chat');
   assert.equal(page.$('#routinesButton').hidden, true);
-  assert.equal(frames(page), 0);
 
   await page.receive(features('flow'));
-  await page.click('#routinesButton');
-  page.setFlowPage({ flowCanLeave: () => true, flowHasUnsaved: () => true });
   await page.click('#settingsButton');
   await page.receive(features());
   assert.equal(page.state.view, 'settings');
-  assert.equal(frames(page), 0, 'only the open page is kept');
+  assert.equal(page.$('#routinesButton').hidden, true);
 });
 
 test('Routines going away keeps an unsaved edit until the user leaves it', async () => {
-  const page = await openRoutines();
-  let leave = false;
-  page.setFlowPage({ flowHasUnsaved: () => true, flowCanLeave: () => leave });
+  const page = await openChanged();
   await page.receive(features());
   assert.equal(page.state.view, 'routines');
   assert.equal(page.$('#routinesButton').hidden, false);
+  page.answer(false);
   await page.click('#routinesView [data-close]');
-  assert.equal(frames(page), 1, 'staying keeps the page');
-  leave = true;
+  assert.equal(page.text('#editTitle'), 'Changed', 'staying keeps the edit');
+  page.answer(true);
   await page.click('#settingsButton');
   assert.equal(page.state.view, 'settings');
-  assert.equal(frames(page), 0);
   assert.equal(page.$('#routinesButton').hidden, true);
 
   await page.receive(features('flow'));
   await page.click('#routinesButton');
-  page.setFlowPage({ flowHasUnsaved: () => true, flowCanLeave: () => true });
+  await rename(page, 'Changed');
   await page.receive(features());
   await page.receive(features('flow'));
+  page.answer(true);
   await page.click('#routinesView [data-close]');
-  assert.equal(frames(page), 1, 'they are back, so the page stays');
-  assert.equal(page.$('#routinesButton').hidden, false);
+  assert.equal(page.$('#routinesButton').hidden, false, 'they are back');
 });
 
 test('Routines going away without an unsaved edit closes at once', async () => {
-  for (const contentWindow of [{ flowHasUnsaved: () => false }, {}, { get flowHasUnsaved() { throw new Error('cross-origin'); } }]) {
-    const page = await openRoutines();
-    page.setFlowPage(contentWindow);
+  for (const prepare of [() => {}, (page: any) => page.click('#editRename')]) {
+    const page = await openEditor();
+    await prepare(page);
     await page.receive(features());
     assert.equal(page.state.view, 'chat');
-    assert.equal(frames(page), 0);
     assert.equal(page.$('#routinesButton').hidden, true);
   }
 });
 
-test('the Routines page opens Settings only where features may be changed', async () => {
-  const page = await openRoutines();
-  let leave = true;
-  page.setFlowPage({ flowCanLeave: () => leave });
-  assert.equal(page.window.canOpenFeatureSettings(), false);
-  page.window.openFeatureSettings();
-  assert.equal(page.state.view, 'routines');
-  leave = false;
-
-  await page.receive(features('flow', 'feature_settings'));
-  assert.equal(page.window.canOpenFeatureSettings(), true);
-  page.window.openFeatureSettings();
-  assert.equal(page.state.view, 'routines', 'an unsaved edit is asked about first');
-  assert.equal(page.state.settingsPane, undefined);
-  leave = true;
-  page.window.openFeatureSettings();
-  assert.equal(page.state.view, 'settings');
-  assert.equal(page.state.settingsPane, 'routine');
-});
-
-test('a wide window has no right column beside Routines', async () => {
-  const page = await openRoutines();
+test('a wide window has the right column beside Routines too', async () => {
+  const page = await openEditor({ sessions: [session()] });
   assert.equal(page.$('#app').dataset.view, 'routines');
   await page.receive({ type: 'notification', sessionId: 's1', title: 'done', message: '', timestamp: 1 });
-  assert.equal(page.text('#notesCount'), '1', 'it was not seen');
-  showConversation();
-  assert.equal(page.$('#app').dataset.view, 'chat');
-  assert.equal(page.$('#notesCount').hidden, true);
+  assert.equal(page.$('#notesCount').hidden, true, 'it was seen');
 });
 
 test('× gives the focus back to the button that opened the page', async () => {
@@ -659,7 +627,7 @@ test('when Routines go away with the focus no key answers a request', async () =
 });
 
 test('a page that closes takes no focus from elsewhere', async () => {
-  const page = await openRoutines();
+  const page = await openEditor();
   page.$('#themeButton').focus();
   await page.receive(features());
   assert.equal(page.state.view, 'chat');

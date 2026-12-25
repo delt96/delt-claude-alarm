@@ -2,6 +2,9 @@ import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { openDashboard, session } from './helpers/dashboard.js';
+import { flowDefs, flowMeta } from './helpers/editor.js';
+// @ts-expect-error plain browser module without types
+import { changeEdit, hasUnsaved } from '../src/dashboard/js/edit.js';
 // @ts-expect-error plain browser module without types
 import { featureView, openSettings, settingsTab } from '../src/dashboard/js/settings.js';
 // @ts-expect-error plain browser module without types
@@ -1200,33 +1203,45 @@ test('a refused save keeps what was typed and says why', async () => {
   assert.equal(canSave(), true);
 });
 
+// Leaving the routines has asked already, so this is the last guard: an edit that is unsaved although Settings are open.
+async function editBehindSettings(page: any) {
+  page.reply('GET /api/flows/definitions', () => ({ body: flowDefs() }));
+  page.reply('GET /api/flows/meta', () => ({ body: flowMeta() }));
+  await page.click('#routinesButton');
+  await page.click('#settingsButton');
+  changeEdit({ name: 'Changed' });
+  assert.equal(hasUnsaved(), true);
+}
+
 test('turning Routine off asks about an unsaved edit first', async () => {
   const { page, $, server, posts, openRoutine, press, shown } = await load({ features: ['flow', 'feature_settings'] });
-  await page.click('#routinesButton');
-  let answer = true;
-  page.setFlowPage({ flowCanLeave: () => answer });
+  await editBehindSettings(page);
   await openRoutine();
-  answer = false;
+  let asked = 0;
+  let answer = false;
+  page.window.confirm = () => { asked++; return answer; };
   await press('flow');
   assert.deepEqual(posts(), []);
   assert.equal(shown('flow').on, true);
+  assert.equal(hasUnsaved(), true);
   answer = true;
   server.features.flow = { enabled: false };
   await press('flow');
   assert.deepEqual(posts().map((c: any) => c.body), [{ enabled: false }]);
   assert.equal($('#routineRows').hidden, true);
-  page.setFlowPage({ flowCanLeave: () => assert.fail('turning it on drops nothing') });
+  assert.deepEqual([asked, hasUnsaved()], [2, false]);
+  changeEdit({ name: 'Changed' });
+  page.window.confirm = () => assert.fail('turning it on drops nothing');
   await press('flow');
   assert.deepEqual(posts()[1].body, { enabled: true });
 });
 
 test('the question about an unsaved edit waits until Enter is let go', async () => {
   const { page, $, server, posts, openRoutine, shown } = await load({ features: ['flow', 'feature_settings'] });
-  await page.click('#routinesButton');
-  let asked = 0;
-  page.setFlowPage({ flowCanLeave: () => { asked++; return true; } });
+  await editBehindSettings(page);
   await openRoutine();
-  asked = 0;
+  let asked = 0;
+  page.window.confirm = () => { asked++; return true; };
   $('#feature-flow').focus();
   await page.holdEnter();
   assert.equal(asked, 0);
@@ -1462,32 +1477,6 @@ test('a path with markup is listed as text', async () => {
   assert.equal($('#repoList [data-rm]').getAttribute('aria-label'), 'Remove ' + path);
   await page.click('#repoList [data-rm]');
   assert.deepEqual(page.calls.findLast((c: any) => c.method === 'POST').body, { id: 'x"y' });
-});
-
-test('the Routines page opens the Routine tab only where it may be used', async () => {
-  const { page, open, tab, reads, panes } = await load({ features: ['flow'] });
-  const host = page.window;
-  assert.equal(host.canOpenFeatureSettings(), false);
-  host.openFeatureSettings();
-  assert.equal(page.state.view, 'chat');
-
-  await page.receive({ type: 'hub_info', features: ['flow', 'feature_settings'] });
-  assert.equal(host.canOpenFeatureSettings(), true);
-  await open();
-  await tab('webhook');
-  await page.click('#routinesButton');
-  let leave = false;
-  page.setFlowPage({ flowCanLeave: () => leave });
-  host.openFeatureSettings();
-  assert.equal(page.state.view, 'routines', 'an unsaved edit is asked about first');
-  assert.equal(page.state.settingsPane, 'webhook');
-  leave = true;
-  const before = reads(FEATURES);
-  host.openFeatureSettings();
-  await settle();
-  assert.equal(page.state.view, 'settings');
-  assert.deepEqual(panes(), ['routine']);
-  assert.equal(reads(FEATURES), before + 1);
 });
 
 test('a parent folder shows the repositories inside instead of the error', async () => {

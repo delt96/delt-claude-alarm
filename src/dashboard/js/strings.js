@@ -758,7 +758,7 @@ export const STRINGS = {
   'issue.combo_not_allowed': ['쓸 수 있는 모델 목록에 없습니다', 'Not in the list of models that may be used'],
   'issue.missing_field': ['꼭 있어야 하는 값이 비었습니다', 'A value that is needed is empty'],
   'issue.bad_value': ['쓸 수 없는 값입니다', 'This value cannot be used'],
-  'issue.skip_not_allowed': ['사람 확인은 건너뛸 수 없습니다', 'An approval cannot be skipped'],
+  'issue.skip_not_allowed': ['실패했을 때 건너뛸 수 없는 단계입니다', 'This step cannot be skipped when it fails'],
   'issue.unknown': ['알 수 없는 문제', 'Unknown problem'],
 
   'lane.newName': ['큰 단계 {n}', 'Phase {n}'],

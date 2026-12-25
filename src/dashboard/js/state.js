@@ -70,7 +70,26 @@ function fresh() {
     fixes: {},  // run id -> { open, visit, text, reworkTo }: what has to be changed, open only for the stop with that visit
     limitPicks: {},  // run id and the key of a limit wait -> { the blocked list of models, as JSON: the one that was picked, as JSON }
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }
-    routineMeta: { value: null, error: null, reading: false, outdated: true },  // GET /api/flows/meta: see routine-meta.js
+    routineMeta: { value: null, error: null, reading: false, outdated: true, read: 0, refreshed: 0 },  // GET /api/flows/meta: see routine-meta.js
+    routinesGuard: { mayLeave: () => true, hasUnsaved: () => false },  // given by edit.js: see guardRoutines()
+    editor: {
+      defs: null,  // the last GET /api/flows/definitions
+      defsError: null,
+      read: 0,  // the newest read: the answer to an older one is dropped
+      latest: null,  // what the newest read resolves to
+      off: false,  // routines were turned off
+      edit: null,  // what startEdit() made
+      node: null,  // the id of the chosen step
+      busy: false,  // it is being saved, deleted or read again
+      message: null,  // beside the buttons: { key, params, bad, reload, warned }, put into words when it is drawn
+      notice: null,  // the same, above the steps
+      renaming: null,  // the name before its box was opened
+      pressed: null,  // the edit that was shown when Delete went down
+      lane: null,  // the name of a phase that is being changed: { index, text, error }
+      drag: null,  // the step that is being dragged: { id }
+      tab: null,
+      conductorOpen: false,
+    },
     armed: null,  // what was pressed once and asks once more: { key, at }
     runDockShown: null,  // what the buttons there were for
     runNotes: new Set(),  // the waits that a notification was made for

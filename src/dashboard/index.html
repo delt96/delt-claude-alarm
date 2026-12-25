@@ -25,6 +25,7 @@
 <link rel="stylesheet" href="/assets/css/reader.css" onerror="needRestart()">
 <link rel="stylesheet" href="/assets/css/rail.css" onerror="needRestart()">
 <link rel="stylesheet" href="/assets/css/pages.css" onerror="needRestart()">
+<link rel="stylesheet" href="/assets/css/edit.css" onerror="needRestart()">
 <!-- blocking="render": the first paint already has the chosen theme and language. -->
 <script type="module" src="/assets/js/boot.js" blocking="render" onerror="needRestart()"></script>
 </head>
@@ -209,6 +210,25 @@ claude-alarm hub start -d</pre>
           <h1 data-t="routines.title"></h1>
           <button class="icon" type="button" data-close data-t-title="common.close" data-t-label="common.close"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
         </header>
+        <div class="page"><div class="col" id="editBody">
+          <div class="flowtabs" role="group" data-t-label="edit.routines"><div id="editTabs"></div><button class="btn bare" id="editNew" type="button"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span data-t="edit.new"></span></button></div>
+          <div class="flowbar" id="editBar" hidden>
+            <h2 id="editTitle"></h2>
+            <input class="field" id="editName" type="text" data-t-label="edit.name" aria-describedby="editWhy" autocomplete="off" spellcheck="false" hidden>
+            <div class="flowacts"><button class="txt" id="editRename" type="button" data-t="edit.rename"></button><button class="txt" id="editCopy" type="button" data-t="edit.copy"></button><button class="txt" id="editDelete" type="button" data-t="edit.delete"></button></div>
+            <p class="told"><span id="editMsg" role="status"></span> <button class="txt" id="editReload" type="button" data-t="edit.reload" hidden></button></p>
+            <div class="flowsave"><span id="editDirty" data-t="edit.unsaved" hidden></span><button class="btn" id="editRevert" type="button" data-t="edit.revert"></button><button class="btn go" id="editSave" type="button" data-t="common.save"></button></div>
+            <p class="set-error" id="editWhy" role="alert"></p>
+          </div>
+          <div id="editNotes" role="status"></div>
+          <div id="editProblems" hidden><p data-t="start.problems"></p><ul id="editProblemList"></ul></div>
+          <div class="issues" id="editIssues" hidden>
+            <section id="editErrors"><h3></h3><ul></ul></section>
+            <section id="editWarnings"><h3></h3><ul></ul></section>
+            <p class="muted" data-t="edit.issuesNote"></p>
+          </div>
+          <p class="muted" id="editEmpty" data-t="edit.empty" hidden></p>
+        </div></div>
       </section>
       <section id="settingsView" hidden>
         <header class="pagehead">

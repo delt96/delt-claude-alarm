@@ -4,6 +4,8 @@ import { initContext } from './context.js';
 import { initConversation } from './conversation.js';
 import { initDock } from './dock.js';
 import { $, refreshTimes, setText } from './dom.js';
+import { initEditor } from './edit.js';
+import { initEditPage } from './edit-page.js';
 import { applyLanguage, setLanguageSetting, t } from './i18n.js';
 import { initList } from './list.js';
 import { checkAuth, initLogin, showLogin } from './login.js';
@@ -21,7 +23,7 @@ import { initSteps } from './run-steps.js';
 import { initRunView } from './run-view.js';
 import { initRuns, offerRuns } from './runs.js';
 import { initSessions } from './sessions.js';
-import { allowSettings, initSettings, openSettings } from './settings.js';
+import { allowSettings, initSettings } from './settings.js';
 import { connect, on, send } from './socket.js';
 import { loadStored, state } from './state.js';
 import { initTheme } from './theme.js';
@@ -71,12 +73,6 @@ function takeFeatures({ features }) {
   refresh('usage', 'new');
 }
 
-// The Routines page calls these from inside its iframe.
-function answerRoutinesPage() {
-  window.canOpenFeatureSettings = () => state.canConfigure;
-  window.openFeatureSettings = () => { if (state.canConfigure) openSettings('routine'); };
-}
-
 export function start() {
   loadStored();
   initTheme();
@@ -110,8 +106,10 @@ export function start() {
   initNotifications();
   initNew();
   initSettings();
-  answerRoutinesPage();
+  initEditor();
+  initEditPage();
   on('language', takeLanguage);
+  // After those of the modules: the editor has to know that routines are off before its page is closed or kept.
   on('hub_info', takeFeatures);
 
   setLanguageSetting('auto');

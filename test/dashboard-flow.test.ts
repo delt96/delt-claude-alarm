@@ -1489,7 +1489,6 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
   const calls: Call[] = [];
   const requests: Pick<Call, 'method' | 'url' | 'body'>[] = [];
   const prompts: string[] = [];
-  const promptDefaults: string[] = [];
   const confirms: string[] = [];
   const promptAnswers: (string | null)[] = [];
   const confirmAnswers: boolean[] = [];
@@ -1513,9 +1512,8 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
     document,
     setInterval() {}, setTimeout: (fn: () => void) => { timers.push(fn); },
     alert: (text: string) => assert.fail(text),
-    prompt: (text: string, initial: string) => {
+    prompt: (text: string) => {
       prompts.push(text);
-      promptDefaults.push(initial);
       return promptAnswers.length ? promptAnswers.shift() : assert.fail(text);
     },
     confirm: (text: string) => { confirms.push(text); return confirmAnswers.length ? confirmAnswers.shift() : assert.fail(text); },
@@ -1547,7 +1545,7 @@ function loadFlowPage(parent?: unknown, storage = new Map<string, string>()) {
   const notice = () => ($('#notice').hidden ? '' : $('#notice').innerHTML);
   const runTimers = () => timers.splice(0).forEach((timer) => timer());
   const open = () => socket().onopen();
-  return { $, window, document, storage, calls, requests, prompts, promptDefaults, confirms, promptAnswers, confirmAnswers, messages, open, push, info, pending, reconnect, notice, runTimers };
+  return { $, window, document, storage, calls, requests, prompts, confirms, promptAnswers, confirmAnswers, messages, open, push, info, pending, reconnect, notice, runTimers };
 }
 
 const tick = async () => { for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve)); };
@@ -1556,7 +1554,6 @@ const DEFS = '/api/flows/definitions';
 const RUNS = '/api/flows/runs';
 const NOT_FOUND = { error: 'Not found' };
 const OFF_TEXT = '작업 루틴이 꺼졌습니다. 설정 &gt; 작업 루틴에서 다시 켤 수 있습니다.';
-const KEPT_TEXT = '저장하지 않은 편집은 이 화면에 남아 있습니다.';
 
 function myFlow() {
   return { ...builtIn(), id: 'mine', name: '내 흐름' };
@@ -1646,33 +1643,6 @@ test('the empty graph hint is shown only when there is no flow in either view', 
   assert.equal(empty.$('#graphEmpty').hidden, false);
 });
 
-test('saving a built-in flow asks for a name and leaves the original', async () => {
-  const page = await openFlowPage();
-  chooseFlow(page, 'sdd');
-  const label = page.$('#editSide').querySelector('[data-field="label"]');
-  label.value = '편집';
-  label.fire('input');
-  page.promptAnswers.push(' SDD ', null);
-  await page.$('#editSave').onclick();
-  assert.deepEqual(page.promptDefaults, ['SDD 사본', ' SDD ']);
-  assert.match(page.prompts[1], /같은 이름의 작업 루틴이 있습니다/);
-  assert.deepEqual(page.calls, []);
-  assert.equal(page.window.flowHasUnsaved(), true);
-  page.promptAnswers.push('SDD 사본');
-  page.$('#editSave').fire('click');
-  const save = page.pending(DEFS);
-  assert.equal(save.method, 'POST');
-  const body = save.body as EntryInput;
-  assert.ok(!('id' in body));
-  assert.equal(body.name, 'SDD 사본');
-  assert.equal(body.nodes[0].label, '편집');
-  await save.reply(200, { id: 'copy', hash: 'h2' });
-  await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [myFlow(), { ...builtIn(), ...body, id: 'copy' }] });
-  assert.ok(page.$('#flowRename'), 'the saved copy becomes an own flow');
-  chooseFlow(page, 'sdd');
-  assert.equal(page.$('#editSide').querySelector('[data-field="label"]').value, builtIn().nodes[0].label);
-});
-
 test('after a save the same step stays selected', async () => {
   const page = await openFlowPage();
   await editFlowPage(page);
@@ -1691,57 +1661,6 @@ test('after a save the same step stays selected', async () => {
   assert.equal(side.querySelector('[data-field="label"]'), field);
   assert.equal(page.window.flowHasUnsaved(), false);
   assert.equal(page.$('#editBar').hidden, false);
-});
-
-test('a save with warnings says how many there are', async () => {
-  const page = await openFlowPage();
-  await editFlowPage(page);
-  page.$('#editSave').fire('click');
-  const warnings = { implement: [{ code: 'combo_not_allowed', nodeId: 'implement', message: 'm' }] };
-  await page.pending(DEFS + '/mine').reply(200, { id: 'mine', hash: 'h2', warnings });
-  assert.match(page.$('#editMsg').innerHTML, /저장함 — 경고 1개를 확인하세요</);
-});
-
-test('a change made while saving stays unsaved', async () => {
-  const page = await openFlowPage();
-  await editFlowPage(page);
-  chooseStep(page, 'implement');
-  page.$('#editSave').fire('click');
-  const save = page.pending(DEFS + '/mine');
-  const label = page.$('#editSide').querySelector('[data-field="label"]');
-  label.value = '저장 중 고친 단계';
-  label.fire('input');
-  await save.reply(200, { id: 'mine', hash: 'h2' });
-  await readFlows(page, { ...flowDefs(), hash: 'h2' });
-  assert.equal(page.window.flowHasUnsaved(), true);
-  page.$('#editSave').fire('click');
-  const next = page.pending(DEFS + '/mine').body as EntryInput & { baseHash: string };
-  assert.equal(next.baseHash, 'h2');
-  assert.equal(next.nodes.find((n) => n.id === 'implement')!.label, '저장 중 고친 단계');
-});
-
-test('an open page takes a file changed elsewhere, unless its edit changed', async () => {
-  const changed = { ...flowDefs(), hash: 'h2', defs: [{ ...myFlow(), name: '다른 이름' }] };
-  const gone = { ...changed, defs: [], presets: [] };
-  const page = await openFlowPage();
-  chooseStep(page, 'implement');
-  page.push({ type: 'flow_config' });
-  await readFlows(page, changed);
-  assert.match(page.$('#flowList').innerHTML, /다른 이름/);
-  assert.match(page.$('#editSide').innerHTML, /class="dim">implement</);
-  await editFlowPage(page);
-  page.push({ type: 'flow_config' });
-  await readFlows(page, gone);
-  assert.match(page.$('#flowList').innerHTML, /고친 이름/);
-  assert.equal(page.window.flowHasUnsaved(), true);
-  page.$('#editSave').fire('click');
-  assert.equal((page.pending(DEFS + '/mine').body as { baseHash: string }).baseHash, 'h2');
-
-  const clean = await openFlowPage();
-  clean.push({ type: 'flow_config' });
-  await readFlows(clean, { ...gone, presets: [builtIn()] });
-  assert.doesNotMatch(clean.$('#flowList').innerHTML, /data-flow-id="mine"/);
-  assert.match(clean.notice(), /사라졌습니다/);
 });
 
 test('switching to the runs and back keeps the edit', async () => {
@@ -1780,202 +1699,6 @@ test('the flow being changed cannot be run until it is saved', async () => {
   assert.equal(page.window.flowHasUnsaved(), true);
 });
 
-test('a new flow starts with chat, implement and report', async () => {
-  const page = await openFlowPage({ meta: flowMeta({
-    disabledAis: ['claude'], combos: { claude: [{ model: 'c' }], codex: [{ model: 'g' }], gemini: [] },
-  }), defs: { ...flowDefs(), defs: [{ ...myFlow(), name: '새 작업 루틴' }] } });
-  page.$('#flowNew').fire('click');
-  assert.match(page.$('#flowList').innerHTML, /새 작업 루틴 2/);
-  assert.equal(page.window.flowHasUnsaved(), true);
-  assert.equal(page.window.fire('beforeunload').defaultPrevented, true);
-  page.confirmAnswers.push(false);
-  chooseFlow(page, 'mine');
-  assert.match(page.confirms[0], /버리고 나갈까요/);
-  assert.equal(page.window.flowHasUnsaved(), true);
-  page.$('#editSave').fire('click');
-  const body = page.pending(DEFS).body as EntryInput;
-  assert.equal(body.name, '새 작업 루틴 2');
-  assert.deepEqual(body.nodes.map((n) => [n.kind, n.label, n.roles?.[0]?.ai]), [
-    ['chat', '대화', 'codex'], ['implement', '구현', 'codex'], ['report', '보고', undefined],
-  ]);
-  assert.deepEqual(body.edges, [{ from: 'chat', to: 'implement', kind: 'next' }, { from: 'implement', to: 'report', kind: 'next' }]);
-});
-
-test('revert and leaving discard edits, including a copied draft', async () => {
-  const page = await openFlowPage();
-  await editFlowPage(page);
-  page.confirmAnswers.push(true);
-  page.$('#editCancel').fire('click');
-  await readFlows(page);
-  assert.match(page.$('#flowList').innerHTML, /내 흐름/);
-  assert.equal(page.window.flowHasUnsaved(), false);
-  page.$('#flowCopy').fire('click');
-  assert.equal(page.window.flowHasUnsaved(), true);
-  assert.match(page.$('#flowList').innerHTML, /내 흐름 사본/);
-  page.confirmAnswers.push(true);
-  page.$('#editCancel').fire('click');
-  assert.doesNotMatch(page.$('#flowList').innerHTML, /내 흐름 사본/);
-  chooseFlow(page, 'mine');
-  await editFlowPage(page);
-  page.confirmAnswers.push(false, true);
-  assert.equal(page.window.flowCanLeave(), false);
-  assert.equal(page.window.flowCanLeave(), true);
-  assert.equal(page.window.flowHasUnsaved(), false);
-  chooseFlow(page, 'mine');
-  assert.doesNotMatch(page.$('#flowList').innerHTML, /고친 이름/);
-});
-
-test('a delete refused as changed reloads and says so', async () => {
-  for (const action of ['delete', 'cancel', 'gone', 'clean']) {
-    const page = await openFlowPage();
-    if (action === 'clean') chooseStep(page, 'implement');
-    else await editFlowPage(page);
-    page.confirmAnswers.push(true);
-    page.$('#flowDelete').fire('click');
-    const first = page.pending(DEFS + '/mine/delete');
-    assert.deepEqual(first.body, { baseHash: 'h1' });
-    await first.reply(409, { error: 'conflict' });
-    const external = {
-      ...myFlow(), name: '새로 읽은 이름',
-      nodes: myFlow().nodes.map((n) => n.id === 'implement' ? { ...n, label: '새로 읽은 구현' } : n),
-    };
-    await readFlows(page, { ...flowDefs(), hash: 'h2', defs: action === 'gone' ? [] : [external] });
-    if (action === 'gone') {
-      assert.match(page.notice(), /이미 지워졌습니다/);
-      assert.doesNotMatch(page.$('#flowList').innerHTML, /data-flow-id="mine"/);
-      continue;
-    }
-    assert.match(page.notice(), /다른 곳에서 바뀌었습니다\. 확인 뒤 다시 지우세요/);
-    if (action === 'clean') {
-      const newest = {
-        ...external, name: '다시 바뀐 이름',
-        nodes: external.nodes.map((n) => n.id === 'implement' ? { ...n, label: '다시 바뀐 구현' } : n),
-      };
-      const checkEdit = (name: string, label: string) => {
-        assert.ok(page.$('#flowList').innerHTML.includes(name), 'the list shows ' + name);
-        assert.ok(page.$('#editRows').innerHTML.includes(label), 'the rows show ' + label);
-        assert.equal(page.$('#editSide').querySelector('[data-field="label"]').value, label);
-        assert.equal(page.window.flowHasUnsaved(), false);
-      };
-      checkEdit(external.name, '새로 읽은 구현');
-      page.push({ type: 'flow_config' });
-      await readFlows(page, { ...flowDefs(), hash: 'h3', defs: [newest] });
-      checkEdit(newest.name, '다시 바뀐 구현');
-      page.confirmAnswers.push(true);
-      page.$('#flowDelete').fire('click');
-      assert.match(page.confirms[1], /다시 바뀐 이름[^]*다른 곳에서 바뀐 내용까지 지웁니다/);
-      const second = page.pending(DEFS + '/mine/delete');
-      assert.deepEqual(second.body, { baseHash: 'h3' });
-      await second.reply(200, { id: 'mine', hash: 'h4' });
-      await readFlows(page, { ...flowDefs(), hash: 'h4', defs: [] });
-      assert.doesNotMatch(page.$('#flowList').innerHTML, /data-flow-id="mine"/);
-      continue;
-    }
-    page.confirmAnswers.push(action === 'delete');
-    page.$('#flowDelete').fire('click');
-    assert.match(page.confirms[1], /새로 읽은 이름[^]*다른 곳에서 바뀐 내용까지 지웁니다/);
-    if (action === 'delete') {
-      const second = page.pending(DEFS + '/mine/delete');
-      assert.deepEqual(second.body, { baseHash: 'h2' });
-      await second.reply(200, { id: 'mine', hash: 'h3' });
-      await readFlows(page, { ...flowDefs(), hash: 'h3', defs: [] });
-      assert.doesNotMatch(page.$('#flowList').innerHTML, /data-flow-id="mine"/);
-    } else {
-      assert.deepEqual(page.calls, []);
-      assert.match(page.$('#flowList').innerHTML, /고친 이름/);
-      page.$('#editSave').fire('click');
-      const save = page.pending(DEFS + '/mine');
-      assert.deepEqual({ name: (save.body as any).name, hash: (save.body as any).baseHash }, { name: '고친 이름', hash: 'h1' });
-      await save.reply(409, { error: 'conflict' });
-      await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [external] });
-      assert.match(page.$('#editMsg').innerHTML, /다른 곳에서 파일이 바뀌었습니다/);
-      assert.equal(page.window.flowHasUnsaved(), true);
-      page.confirmAnswers.push(true);
-      page.$('#editReload').fire('click');
-      await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [external] });
-      assert.equal(page.window.flowHasUnsaved(), false);
-      assert.match(page.$('#flowList').innerHTML, /새로 읽은 이름/);
-    }
-  }
-});
-
-test('a delete conflict with the same hash shows the hub reason without offering to delete external changes', async () => {
-  const page = await openFlowPage();
-  const error = '파일이 사용 중 — 잠시 뒤 다시 시도';
-  page.confirmAnswers.push(true, true);
-  page.$('#flowDelete').fire('click');
-  const first = page.pending(DEFS + '/mine/delete');
-  await first.reply(409, { error });
-  await readFlows(page);
-  assert.ok(page.notice().includes('지우지 못함: ' + error), page.notice());
-  page.$('#flowDelete').fire('click');
-  assert.equal(page.confirms[1], page.confirms[0]);
-  assert.doesNotMatch(page.confirms[1], /다른 곳에서 바뀐 내용까지 지웁니다/);
-  assert.deepEqual(page.pending(DEFS + '/mine/delete').body, first.body);
-});
-
-test('an old read that ends after a save changes nothing', async () => {
-  for (const [draft, changeWhileSaving] of [[false, false], [false, true], [true, false], [true, true]]) {
-    const page = await openFlowPage();
-    if (draft) page.$('#flowNew').fire('click');
-    else await editFlowPage(page);
-    chooseStep(page, 'implement');
-    page.push({ type: 'flow_config' });
-    await page.pending(META).reply(200, flowMeta());
-    const old = page.pending(DEFS);
-    page.$('#editSave').fire('click');
-    const id = draft ? 'created' : 'mine';
-    const save = page.pending(draft ? DEFS : DEFS + '/mine');
-    const during = page.$('#editSide').querySelector('[data-field="label"]');
-    if (changeWhileSaving) {
-      during.value = '저장하는 동안 변경';
-      during.fire('input');
-    }
-    await save.reply(200, { id, hash: 'h2' });
-    await old.reply(200, { ...flowDefs(), hash: 'old', defs: [] });
-    assert.match(page.$('#flowList').innerHTML, new RegExp('data-flow-id="' + id + '"'));
-    assert.match(page.$('#editSide').innerHTML, /class="dim">implement</);
-    const stored = { ...builtIn(), ...save.body as EntryInput, id };
-    await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [stored] });
-    assert.match(page.$('#flowList').innerHTML, new RegExp('data-flow-id="' + id + '"'));
-    assert.match(page.$('#editSide').innerHTML, /class="dim">implement</);
-    assert.equal(page.window.flowHasUnsaved(), changeWhileSaving);
-    page.$('#editSave').fire('click');
-    const next = page.pending(DEFS + '/' + id).body as EntryInput & { baseHash: string };
-    assert.equal(next.baseHash, 'h2');
-    assert.equal(next.name, stored.name);
-    assert.equal(next.nodes.find((n) => n.id === 'implement')!.label, during.value);
-  }
-});
-
-test('a definition read waits for a save, and a stale read cannot undo a delete', async () => {
-  const page = await openFlowPage();
-  chooseStep(page, 'implement');
-  const side = page.$('#editSide');
-  const original = side.querySelector('[data-field="label"]');
-  page.$('#editSave').fire('click');
-  const save = page.pending(DEFS + '/mine');
-  page.push({ type: 'flow_config' });
-  await readFlows(page, { ...flowDefs(), hash: 'elsewhere', defs: [{ ...myFlow(), name: '다른 이름' }] });
-  assert.equal(side.querySelector('[data-field="label"]'), original);
-  await save.reply(409, { error: 'conflict' });
-  await readFlows(page, { ...flowDefs(), hash: 'elsewhere', defs: [{ ...myFlow(), name: '다른 이름' }] });
-  assert.match(page.$('#flowList').innerHTML, /다른 이름/);
-
-  page.push({ type: 'flow_config' });
-  await page.pending(META).reply(200, flowMeta());
-  const stale = page.pending(DEFS);
-  page.confirmAnswers.push(true);
-  page.$('#flowDelete').fire('click');
-  const remove = page.pending(DEFS + '/mine/delete');
-  assert.deepEqual(remove.body, { baseHash: 'elsewhere' });
-  await remove.reply(200, { id: 'mine', hash: 'h3' });
-  await stale.reply(200, flowDefs());
-  assert.doesNotMatch(page.$('#flowList').innerHTML, /data-flow-id="mine"/);
-  await readFlows(page, { ...flowDefs(), hash: 'h3', defs: [] });
-  assert.doesNotMatch(page.$('#flowList').innerHTML, /data-flow-id="mine"/);
-});
-
 test('a clean external refresh waits for the focused step input', async () => {
   const page = await openFlowPage();
   const side = page.$('#editSide');
@@ -1990,82 +1713,6 @@ test('a clean external refresh waits for the focused step input', async () => {
   page.window.fire('focus');
   await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [{ ...myFlow(), name: '다른 이름' }] });
   assert.match(page.$('#flowList').innerHTML, /다른 이름/);
-});
-
-test('delete refuses an outside change that was hidden by field focus when pressed', async () => {
-  const page = await openFlowPage();
-  const side = page.$('#editSide');
-  chooseStep(page, 'implement');
-  const label = side.querySelector('[data-field="label"]');
-  label.focus();
-  const flow = myFlow();
-  const external = { ...flow, name: '새 이름', nodes: flow.nodes.map((node) =>
-    node.id === 'implement' ? { ...node, label: '새 구현' } : node) };
-
-  page.window.fire('blur');
-  page.window.fire('focus');
-  await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [external] });
-  assert.notEqual(label.value, '새 구현');
-  const remove = page.$('#flowDelete');
-  remove.fire('pointerdown', { button: 0, pointerId: 1 });
-  remove.focus();
-  side.fire('focusout', { target: label, relatedTarget: remove });
-  page.runTimers();
-  assert.equal(page.$('#flowDelete'), remove, 'the pressed delete button must stay mounted');
-  page.window.fire('pointerup', { pointerId: 1 });
-  remove.fire('click');
-  page.runTimers();
-
-  assert.deepEqual(page.confirms, []);
-  assert.deepEqual(page.calls, []);
-  assert.match(page.notice(), /다른 곳에서 바뀌었습니다\. 확인 뒤 다시 지우세요/);
-  assert.equal(side.querySelector('[data-field="label"]').value, '새 구현');
-  page.confirmAnswers.push(true);
-  page.$('#flowDelete').fire('click');
-  assert.match(page.confirms[0], /새 이름[^]*다른 곳에서 바뀐 내용까지 지웁니다/);
-  assert.deepEqual(page.pending(DEFS + '/mine/delete').body, { baseHash: 'h2' });
-
-  const clean = await openFlowPage();
-  clean.window.fire('focus');
-  await readFlows(clean, { ...flowDefs(), hash: 'h2', defs: [external] });
-  assert.match(clean.$('#flowList').innerHTML, /새 이름/);
-  clean.confirmAnswers.push(true);
-  clean.$('#flowDelete').fire('click');
-  assert.match(clean.confirms[0], /작업 루틴 "새 이름"을 지울까요/);
-  assert.doesNotMatch(clean.confirms[0], /다른 곳에서/);
-  assert.deepEqual(clean.pending(DEFS + '/mine/delete').body, { baseHash: 'h2' });
-});
-
-test('coming back to the window reads the flows again', async () => {
-  const page = await openFlowPage();
-  chooseView(page, 'runs');
-  page.document.visibilityState = 'hidden';
-  page.document.fire('visibilitychange');
-  assert.deepEqual(page.calls, []);
-  page.document.visibilityState = 'visible';
-  page.document.fire('visibilitychange');
-  const external = { ...myFlow(), name: '새로 읽은 흐름' };
-  await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [external] }, flowMeta({
-    flows: [{ ...metaEntry(external), reasons: ['다른 곳에서 바뀐 이유'] }, metaEntry(builtIn(), true)],
-  }));
-  assert.match(page.$('#flowSelect').innerHTML, /새로 읽은 흐름/);
-  assert.match(page.notice(), /다른 곳에서 바뀐 이유/);
-  page.window.fire('focus');
-  await readFlows(page);
-  assert.match(page.$('#flowSelect').innerHTML, /내 흐름/);
-});
-
-test('an own flow with an id differing only by case from a built-in is editable and deletable', async () => {
-  const own = { ...myFlow(), id: 'SDD' };
-  const page = await openFlowPage({ defs: { ...flowDefs(), defs: [own] } });
-  chooseFlow(page, 'SDD');
-  await editFlowPage(page);
-  page.$('#editSave').fire('click');
-  await page.pending(DEFS + '/SDD').reply(200, { id: 'SDD', hash: 'h2' });
-  await readFlows(page, { ...flowDefs(), hash: 'h2', defs: [own] });
-  page.confirmAnswers.push(true);
-  page.$('#flowDelete').fire('click');
-  assert.deepEqual(page.pending(DEFS + '/SDD/delete').body, { baseHash: 'h2' });
 });
 
 test('the conductor is set next to the flow list', async () => {
@@ -2536,28 +2183,6 @@ test('settingsHints points to the settings a flow still needs', () => {
   assert.deepEqual(hints(null, null), []);
 });
 
-test('flow_config reads the settings once, and the newest read wins', async () => {
-  const { push, pending, calls, notice, $ } = await openFlowPage();
-  push({ type: 'flow_config' });
-  assert.deepEqual(calls.map((c) => c.url), [META]);
-  const older = pending(META);
-  push({ type: 'flow_config' });
-  const newer = pending(META);
-  await newer.reply(200, flowMeta({ repos: ['alarm', 'added'] }));
-  await pending(DEFS).reply(200, flowDefs());
-  await older.reply(200, flowMeta({ repos: [] }));
-  assert.match($('#repoSelect').innerHTML, /added/);
-  assert.equal(notice(), '');
-  assert.deepEqual(calls, [], 'a replaced read asks for nothing more');
-
-  push({ type: 'flow_config' });
-  const failing = pending(META);
-  push({ type: 'flow_config' });
-  await pending(META).reply(200, flowMeta());
-  await failing.reply(500, { error: 'late failure' });
-  assert.equal(notice(), '');
-});
-
 test('answers to requests sent before Flow went off are dropped after it is back', async () => {
   const run = sddRun();
   const page = await openFlowPage({ runs: [run], storage: new Map([['claude-alarm-flow-view', 'runs']]) });
@@ -2658,67 +2283,6 @@ test('with Flow off a paused step, a finished run, a release and the chat are lo
   await page.$('#chatSend').onclick();
   assert.deepEqual(page.calls, [], 'Ctrl+Enter takes the same path');
   assert.equal(page.$('#chatInput').value, '보내던 말');
-});
-
-test('a tab that reconnects to a hub with Flow off shows no error and keeps the edit', async () => {
-  for (const infoFirst of [true, false]) {
-    const page = await openFlowPage();
-    const { $, info, pending, calls, notice, window } = page;
-    await editFlowPage(page);
-    const form = $('#editSide').innerHTML;
-    page.reconnect();
-    if (infoFirst) info('codex');
-    await pending(META).reply(404, NOT_FOUND);
-    await pending(RUNS).reply(404, NOT_FOUND);
-    for (const call of calls.splice(0)) await call.reply(404, NOT_FOUND);
-    if (!infoFirst) info('codex');
-    assert.ok(notice().includes(OFF_TEXT), notice());
-    assert.ok(notice().includes(KEPT_TEXT), notice());
-    assert.equal($('#offKept').hidden, false);
-    assert.doesNotMatch(notice(), /Not found|읽지 못함/);
-    assert.equal($('#editSave').disabled, true);
-    assert.equal($('#editSide').innerHTML, form);
-    assert.equal(window.flowHasUnsaved(), true);
-    assert.equal($('#editBar').hidden, false);
-
-    info('codex');
-    assert.deepEqual(calls, [], 'the same state again changes nothing');
-    info('flow');
-    await pending(META).reply(200, flowMeta());
-    assert.equal(notice(), '');
-    assert.equal($('#editSave').disabled, false);
-    assert.equal(window.flowHasUnsaved(), true);
-  }
-});
-
-// The fake page finds no elements by selector, so the issue rows are read from the markup they were drawn with.
-function issueButtons(page: Awaited<ReturnType<typeof openFlowPage>>) {
-  const box = page.$('#editIssues');
-  let buttons: { dataset: { issue: string }; onclick?: () => void }[] = [];
-  box.querySelectorAll = () => {
-    buttons = [...box.innerHTML.matchAll(/ data-issue="(\d+)"/g)].map(([, issue]) => ({ dataset: { issue } }));
-    return buttons;
-  };
-  return {
-    tags: () => (box.innerHTML.match(/<button[^>]*>/g) ?? []) as string[],
-    click: () => { buttons[0].onclick!(); return tick(); },
-  };
-}
-
-test('with Flow off an issue row still selects its node in an open edit', async () => {
-  const page = await openFlowPage();
-  const { $, pending, info } = page;
-  await editFlowPage(page);
-  const rows = issueButtons(page);
-  chooseStep(page, 'chat');
-  $('#editSave').onclick();
-  await pending(DEFS + '/mine').reply(400, { error: '정의가 올바르지 않음', errors: [{ code: 'missing_field', nodeId: 'implement', message: 'x' }] });
-  info('codex');
-  assert.equal(rows.tags().length, 1);
-  assert.doesNotMatch(rows.tags()[0], /\sdisabled/);
-  assert.doesNotMatch($('#editSide').innerHTML, /class="dim">implement</);
-  await rows.click();
-  assert.match($('#editSide').innerHTML, /class="dim">implement</);
 });
 
 test('a chosen run that cannot be read because Flow went off shows no error', async () => {

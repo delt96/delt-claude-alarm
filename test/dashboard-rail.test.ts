@@ -2,6 +2,7 @@ import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { openDashboard, session } from './helpers/dashboard.js';
+import { openChanged } from './helpers/editor.js';
 import { callOf, openRoutines, sddRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { flashTitle, notify } from '../src/dashboard/js/notifications.js';
@@ -787,15 +788,14 @@ test('a click on a notification or a workflow opens its session', async () => {
 });
 
 test('an unsaved routine edit keeps the page when a notification is clicked', async () => {
-  const page = await open({ features: ['flow'], width: 1024 });
-  await page.click('#routinesButton');
-  let leave = false;
-  page.setFlowPage({ flowCanLeave: () => leave, flowHasUnsaved: () => true });
+  const page = await openChanged({ language: 'en', sessions: two(), width: 1024 });
+  page.state.selectedSession = 's1';
   await page.receive(told('for two', { sessionId: 's2' }));
   setRail(true);
+  page.answer(false);
   await press(page, act(page, 0, 'open'));
   assert.deepEqual([page.state.selectedSession, page.state.view, page.state.railOpen], ['s1', 'routines', true]);
-  leave = true;
+  page.answer(true);
   await press(page, act(page, 0, 'open'));
   assert.deepEqual([page.state.selectedSession, page.state.view, page.state.railOpen], ['s2', 'chat', false]);
 });

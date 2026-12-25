@@ -1,0 +1,47 @@
+.flowtabs, #editTabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.flowtabs { margin-top: 14px; }
+#editTabs { display: contents; }
+.flowtabs .btn { max-width: 100%; }
+#editTabs span { overflow: hidden; text-overflow: ellipsis; }
+#editTabs small { color: var(--muted); font-size: 12px; font-weight: 400; }
+#editTabs [aria-pressed="true"] { border-color: var(--text); background: var(--active); }
+
+/* It stays in sight above a long routine. What scrolls below it can stand out of the column by the outline of a chosen step. */
+.flowbar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 6px; padding: 10px 0 12px; border-bottom: 1px solid var(--rule); background: var(--surface); }
+.flowbar::before { content: ""; position: absolute; inset: 0 -4px; z-index: -1; background: var(--surface); }
+.flowbar h2 { display: -webkit-box; min-width: 0; max-width: 100%; overflow: hidden; font-size: 16px; font-weight: 650; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+#editName { flex: 0 1 260px; min-width: 0; padding: 2px 10px; font-size: 16px; font-weight: 650; }
+.flowacts, .flowsave { display: flex; align-items: center; gap: 14px; }
+.flowsave > .btn + .btn { margin-left: -4px; }
+.flowbar .told { flex: 1 1 0; min-width: 0; color: var(--muted); text-align: right; }
+.flowbar .told .bad { color: var(--bad-text); }
+#editDirty { color: var(--note); }
+#editWhy { flex-basis: 100%; }
+.flowbar .txt:disabled { opacity: .45; cursor: not-allowed; }
+
+#editNotes > p { margin-top: 12px; }
+#editNotes > .bad { color: var(--bad-text); }
+#editProblems { margin-top: 12px; }
+#editProblems > p { color: var(--note); font-weight: 600; }
+#editProblemList { padding-left: 18px; }
+
+.issues { padding: 14px 0 12px; border-bottom: 1px solid var(--rule); }
+.issues h3 { font-size: 13px; font-weight: 650; }
+.issues section:not([hidden]) + section h3 { margin-top: 10px; }
+#editErrors h3 { color: var(--bad-text); }
+#editWarnings h3 { color: var(--note); }
+.issues ul { list-style: none; margin: 4px 0; }
+.issues li > * { display: grid; grid-template-columns: minmax(0, 160px) minmax(0, 1fr); gap: 2px 14px; width: 100%; padding: 5px 0; border: 0; background: none; text-align: left; }
+.issues li > button:hover { background: var(--raised); }
+.issues b { font-weight: 550; }
+#editEmpty { margin-top: 18px; }
+
+@media (max-width: 720px) {
+  .flowbar { gap: 4px 14px; padding-bottom: 8px; }
+  .flowbar h2, #editName { flex: 1 1 100%; }
+  .flowbar .txt { min-height: 44px; }
+  .flowbar .told { flex-basis: 100%; order: 1; text-align: left; }
+  .flowsave { margin-left: auto; }
+  #editWhy { order: 1; }
+  .issues li > * { grid-template-columns: minmax(0, 1fr); align-content: center; min-height: 44px; }
+}

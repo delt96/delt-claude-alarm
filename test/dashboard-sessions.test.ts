@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDashboard, session } from './helpers/dashboard.js';
+import { openEditor, rename } from './helpers/editor.js';
 // @ts-expect-error plain browser module without types
 import { formatToolName, openPermissions } from '../src/dashboard/js/permissions.js';
 // @ts-expect-error plain browser module without types
@@ -503,17 +504,16 @@ test('choosing a session opens its conversation and keeps the row', async () => 
 });
 
 test('an unsaved routine edit keeps the chosen session', async () => {
-  const page = await openDashboard({ features: ['flow'], sessions: [session(), session({ id: 's2' })] });
+  const page = await openEditor({ sessions: [session(), session({ id: 's2' })] });
   await page.click('[data-id="s1"]');
   page.state.unread.s2 = 1;
-  openView('routines');
-  page.$('#routinesView').insertAdjacentHTML('beforeend', '<iframe></iframe>');
-  let leave = false;
-  Object.defineProperty(page.$('#routinesView iframe'), 'contentWindow', { value: { flowCanLeave: () => leave, flowHasUnsaved: () => !leave } });
+  await page.click('#routinesButton');
+  await rename(page, 'Changed');
+  page.answer(false);
   await page.click('[data-id="s2"]');
   assert.deepEqual([page.state.selectedSession, page.state.unread.s2, page.state.view], ['s1', 1, 'routines']);
   assert.equal(page.document.querySelectorAll('.row.sel').length, 0, 'only the button of Routines is marked while they are open');
-  leave = true;
+  page.answer(true);
   await page.click('[data-id="s2"]');
   assert.deepEqual([page.state.selectedSession, page.state.view], ['s2', 'chat']);
 });
