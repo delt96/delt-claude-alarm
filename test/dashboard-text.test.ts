@@ -37,6 +37,23 @@ test('every screen text has both languages with the same parameters', () => {
   }
 });
 
+// These are put together from the name of the group and a value: t(`wait.${kind}`), nameIn('kind', …).
+const JOINED = [
+  'action', 'ask', 'codex', 'did', 'dock', 'dock.ended', 'issue', 'kind', 'lane', 'login', 'outcome', 'past', 'pause', 'preset', 'role',
+  'routine.claude', 'rule', 'sev', 'source', 'step', 'table', 'task', 'wait', 'workflow',
+];
+
+test('every screen text is used', () => {
+  const root = new URL('../src/dashboard/', import.meta.url);
+  const sources = fs.readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .filter((name) => /\.(js|html)$/.test(name) && !name.endsWith('strings.js'))
+    .map((name) => fs.readFileSync(new URL(name.replaceAll('\\', '/'), root), 'utf8'));
+  assert.ok(sources.length > 30, 'the folder is read');
+  const written = new Set(sources.flatMap((source) => [...source.matchAll(/['"`]([\w.-]+)['"`]/g)].map(([, name]) => name)));
+  const unused = Object.keys(STRINGS).filter((key) => !written.has(key) && !JOINED.includes(key.slice(0, key.lastIndexOf('.'))));
+  assert.deepEqual(unused, []);
+});
+
 test('the automatic language is Korean only for a Korean browser', () => {
   assert.deepEqual(['ko-KR', 'en-US', 'ja', undefined].map((l) => resolveLanguage('auto', l)), ['ko', 'en', 'en', 'en']);
   assert.equal(resolveLanguage('auto', 'ko'), 'ko');

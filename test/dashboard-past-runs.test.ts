@@ -244,3 +244,20 @@ test('a run is opened from its conversation, and one that cannot be read says wh
   openReader({ kind: 'doc', runId: 'r1', artifactId: 'plan-v1' });
   assert.notEqual(other.text('#readerTitle'), '');
 });
+
+test('rulings of the same time stay open by themselves, and every time is written the same way', async () => {
+  const at = Date.now();
+  const run = sddRun({ status: 'running', current: 'implement', conductor: { log: [ruled({ at, reason: 'first' }), ruled({ at, reason: 'second' })] } });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  const page = await openRoutines({ language: 'en', runs: [run] });
+  openReader({ kind: 'run', runId: 'r1' });
+  await page.click('#readerTitle');
+  const rulings = () => [...page.document.querySelectorAll('#detailConductor details')] as any[];
+  const shown = () => rulings().map((el) => [el.querySelector('p').textContent, el.open]);
+  rulings()[1].open = true;
+  run.conductor!.log.push(ruled({ at: at - 60_000, reason: 'earlier' }));
+  await page.push(later(run));
+  assert.deepEqual(shown(), [['earlier', false], ['first', false], ['second', true]]);
+  assert.deepEqual(texts(page, '#detailConductor time'), ['12:59', '13:00', '13:00']);
+  assert.deepEqual(texts(page, '#detailHistory time').slice(-3), ['12:59', '13:00', '13:00']);
+});

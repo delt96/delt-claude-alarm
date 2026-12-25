@@ -1,23 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
 import { parsePlanTasks } from '../src/flow/tasks.js';
 import { assertOnlyAllowedMarkup, BLOCK_INPUTS, INLINE_EXTRA, INLINE_INPUTS } from './helpers/markdown-cases.js';
 // @ts-expect-error plain browser module without types
-import * as markdown from '../src/dashboard/js/markdown.js';
-// @ts-expect-error plain browser module without types
-import * as text from '../src/dashboard/js/text.js';
-
-const flowHtml = fs.readFileSync(new URL('../src/dashboard/flow.html', import.meta.url), 'utf8');
-const start = flowHtml.indexOf('// --- flow helpers ---');
-const end = flowHtml.indexOf('// --- end flow helpers ---');
-assert.ok(start > 0 && end > start, 'flow helper anchors not found');
-const flow: Record<string, any> = { ...text, ...markdown };
-vm.createContext(flow);
-vm.runInContext(flowHtml.slice(start, end), flow);
-const { previewHtml, tasksHtml } = flow;
-const { inlineMarkdown, renderMarkdown } = markdown;
+import { inlineMarkdown, renderMarkdown, unwrapPlanFence } from '../src/dashboard/js/markdown.js';
 
 const INPUTS = [...BLOCK_INPUTS, ...INLINE_INPUTS, ...INLINE_EXTRA];
 
@@ -411,128 +397,20 @@ test('block: HTML mixed into every kind of block stays text', () => {
   assert.doesNotMatch(html, /[\uE000\uE001]/);
 });
 
-function unescapeHtml(html: string): string {
-  return html.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[e as 'amp']);
-}
-
-const SCRIPT = '<script>alert(1)</script>';
-
-test('tasksHtml: title, body and completion condition are escaped', () => {
-  const html = tasksHtml('a-1', [{ id: 'T1', title: SCRIPT, body: '본문 ' + SCRIPT + '\n\n- 항목 ' + SCRIPT, done: '조건 ' + SCRIPT }], new Set());
-  assertNoActiveHtml(html);
-  assert.match(html, /<summary>T1 &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/summary>/);
-  assert.match(html, /<div class="md"><p>본문 &lt;script&gt;/);
-  assert.match(html, /<li>항목 &lt;script&gt;/);
-  assert.match(html, /<div class="why">완료 조건: 조건 &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/div>/);
-  assert.ok(html.startsWith('<ol class="tasks"><li><details data-task-key="a-1:T1">'), html);
-  assert.ok(html.endsWith('</details></li></ol>'), html);
-});
-
-test('tasksHtml: task key is escaped inside the attribute', () => {
-  const html = tasksHtml('a"b', [{ id: 'T"1', title: 't', body: '', done: '' }], new Set());
-  assert.match(html, /data-task-key="a&quot;b:T&quot;1"/);
-});
-
-test('tasksHtml: only keys in openSet are open', () => {
-  const tasks = [
-    { id: 'T1', title: 'a', body: 'x', done: 'd' },
-    { id: 'T2', title: 'b', body: 'y', done: 'd' },
-    { id: 'T3', title: 'c', body: 'z', done: 'd' },
-  ];
-  const html = tasksHtml('art', tasks, new Set(['art:T2', 'other:T1']));
-  const opens = [...html.matchAll(/<details data-task-key="([^"]*)"( open)?>/g)].map((m) => [m[1], Boolean(m[2])]);
-  assert.deepEqual(opens, [['art:T1', false], ['art:T2', true], ['art:T3', false]]);
-  assert.doesNotMatch(tasksHtml('art', tasks, new Set()), / open>/);
-});
-
-test('tasksHtml: empty completion condition and body are omitted', () => {
-  const html = tasksHtml('art', [{ id: 'T1', title: 'a', body: '  \n', done: '' }, { id: 'T2', title: 'b', body: 'x', done: '   ' }], new Set());
-  assert.doesNotMatch(html, /완료 조건/);
-  assert.doesNotMatch(html, /class="why"/);
-  assert.equal((html.match(/<div class="md">/g) || []).length, 1);
-  assert.equal(tasksHtml('art', [], new Set()), '<ol class="tasks"></ol>');
-});
-
-test('tasksHtml: task bodies from parsePlanTasks render as markdown', () => {
+test('a plan wrapped in one fence loses the wrapper, like the engine parses it', () => {
   const plan = [
-    '### T1: 첫 작업',
-    '',
-    '본문 **굵게** `code`',
-    '',
-    '- 항목',
-    '',
-    '완료 조건: 시험 통과',
+    '```markdown', '# 계획', '', '```bash', 'npm test <b>', '```', '', '### T1: 작업', '본문 <script>alert(1)</script>', '완료 조건: 끝', '```', '',
   ].join('\n');
   const parsed = parsePlanTasks(plan);
   assert.ok(parsed.ok, JSON.stringify(parsed));
-  const html = tasksHtml('art', (parsed as any).tasks, new Set(['art:T1']));
-  assert.match(html, /<details data-task-key="art:T1" open><summary>T1 첫 작업<\/summary>/);
-  assert.match(html, /<strong>굵게<\/strong>/);
-  assert.match(html, /<code>code<\/code>/);
-  assert.match(html, /완료 조건: 시험 통과/);
-});
-
-test('previewHtml: raw view keeps the original text', () => {
-  const text = '# 제목\n\n<script>alert("x")</script> & \'q\'\n```\n**b**\n```\n\uE0000\uE001';
-  const html = previewHtml({ artifactId: 'a', text, ok: true }, true);
-  assert.match(html, /<button type="button" data-preview-raw>렌더링 보기<\/button>/);
-  const m = html.match(/<pre class="preview">([\s\S]*)<\/pre>$/);
-  assert.ok(m, html);
-  assert.equal(unescapeHtml(m![1]), text);
-  assertNoActiveHtml(html);
-});
-
-test('previewHtml: rendered view uses renderMarkdown', () => {
-  const text = '# 제목\n\n**굵게** ' + SCRIPT;
-  const html = previewHtml({ artifactId: 'a', text, ok: true }, false);
-  assert.match(html, /<button type="button" data-preview-raw>원문 보기<\/button>/);
-  assert.ok(html.includes('<div class="preview md">' + renderMarkdown(text) + '</div>'), html);
-  assert.match(html, /<h1>제목<\/h1>/);
-  assertNoActiveHtml(html);
-});
-
-test('previewHtml: a plan wrapped in one fence renders without the wrapper, like the engine parses it', () => {
-  const text = [
-    '```markdown',
-    '# 계획',
-    '',
-    '```bash',
-    'npm test <b>',
-    '```',
-    '',
-    '### T1: 작업',
-    '본문 ' + SCRIPT,
-    '완료 조건: 끝',
-    '```',
-    '',
-  ].join('\n');
-  const parsed = parsePlanTasks(text);
-  assert.ok(parsed.ok, JSON.stringify(parsed));
-  const html = previewHtml({ artifactId: 'a', text, ok: true }, false, true);
+  const html = renderMarkdown(unwrapPlanFence(plan));
   assert.match(html, /<h1>계획<\/h1>/);
   assert.match(html, /<pre><code>npm test &lt;b&gt;<\/code><\/pre>/);
   assert.match(html, /<h3>T1: 작업<\/h3>/);
   assert.doesNotMatch(html, /```/);
   assertNoActiveHtml(html);
-  assertOnlyAllowedMarkup(html.slice(html.indexOf('<div class="preview md">') + 24, -6), text);
-
-  const raw = previewHtml({ artifactId: 'a', text, ok: true }, true, true).match(/<pre class="preview">([\s\S]*)<\/pre>$/);
-  assert.equal(unescapeHtml(raw![1]), text);
-
-  assert.doesNotMatch(previewHtml({ artifactId: 'a', text, ok: true }, false), /<h1>/);
+  assertOnlyAllowedMarkup(html, plan);
   for (const notWrapper of ['```js\n# a\n```', '~~~\n# a\n~~~', '```\n# a\n``` x', '# a\n```\nb\n```']) {
-    assert.equal(previewHtml({ artifactId: 'a', text: notWrapper, ok: true }, false, true),
-      previewHtml({ artifactId: 'a', text: notWrapper, ok: true }, false), notWrapper);
+    assert.equal(renderMarkdown(unwrapPlanFence(notWrapper)), renderMarkdown(notWrapper), notWrapper);
   }
-});
-
-test('previewHtml: loading or failure text is not rendered as markdown', () => {
-  for (const text of ['불러오는 중…', '**x** 불러오기 실패: ' + SCRIPT]) {
-    for (const raw of [false, true]) {
-      const html = previewHtml({ artifactId: 'a', text, ok: false }, raw);
-      assert.equal(html, '<div class="dim">' + text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!) + '</div>');
-      assert.doesNotMatch(html, /<strong>|data-preview-raw/);
-    }
-  }
-  assert.match(previewHtml({ text: '**x**' }, false), /^<div class="dim">\*\*x\*\*<\/div>$/);
 });

@@ -1716,7 +1716,7 @@ test('no old menu name is left', () => {
   const root = new URL('../src/', import.meta.url);
   const files = fs.readdirSync(root, { recursive: true, encoding: 'utf8' })
     .filter((name) => /\.(ts|js|html)$/.test(name));
-  assert.ok(files.some((name) => name.endsWith('flow.html')) && files.length > 50, 'the folder is read');
+  assert.ok(files.some((name) => name.endsWith('index.html')) && files.length > 50, 'the folder is read');
   const left = files.filter((name) => /Models in Flow|설정 화면의/.test(fs.readFileSync(new URL(name.replaceAll('\\', '/'), root), 'utf8')));
   assert.deepEqual(left, []);
 });

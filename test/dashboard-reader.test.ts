@@ -193,6 +193,7 @@ test('markup in a document is text', async () => {
   assert.equal(page.text('#readerToc a'), evil);
   assert.equal(page.text('#readerTitle'), evil);
   await page.click('#readerRaw');
+  assert.equal(page.$('#readerBody pre').textContent, `# ${evil}\n\n# ${evil}\n\n# ${evil}`);
   openReader({ kind: 'answer', runId: 'r1', at: 0 });
   assert.equal(page.text('#readerPath button'), evil);
   assert.equal(page.document.querySelectorAll('#reader img, #runDock img').length, 0);

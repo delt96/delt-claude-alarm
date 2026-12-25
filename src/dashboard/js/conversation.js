@@ -58,7 +58,7 @@ function mineHtml({ content, imageData, imageName }) {
 }
 
 export function readingHtml(text) {
-  // Framed here so that a wide table scrolls by itself: the Flow page uses the same renderer and scrolls its tables in its own way.
+  // The frame lets a wide table scroll by itself.
   const html = renderMarkdown(text).replaceAll('<table>', '<div class="tbl"><table>').replaceAll('</table>', '</table></div>');
   return `<div class="md">${html}</div>`;
 }

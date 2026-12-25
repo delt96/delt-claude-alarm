@@ -2,11 +2,7 @@
 import './isolate-home.js';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { HUB_FEATURES } from '../src/shared/constants.js';
@@ -16,12 +12,10 @@ import { dashboardCookieValue, isCookieOnlyAuth } from '../src/hub/auth.js';
 const OFF = 7960;
 const ON = 7961;
 const REMOTE = 7962;
-const ASSETS = 7963;
 const META = 7964;
 const TOKEN = 'flow-gate-test';
 const AUTH = { Authorization: `Bearer ${TOKEN}` };
 const COOKIE = { Cookie: `ca_session=${dashboardCookieValue(TOKEN)}` };
-let tmp: string;
 const hubs: HubServer[] = [];
 
 function hubConfig(port: number, flow?: object) {
@@ -36,19 +30,13 @@ async function startHub(port: number, flow?: object, options: { flow?: HubFlowOp
 }
 
 before(async () => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-flow-gate-'));
-  const assets = path.join(tmp, 'assets');
-  fs.mkdirSync(assets);
-  fs.writeFileSync(path.join(assets, 'flow.html'), '<!doctype html><title>temp flow page</title>');
   await startHub(OFF);
   await startHub(ON, { enabled: true });
   await startHub(REMOTE, { enabled: true }, { flow: { isLocalRequest: () => false } });
-  await startHub(ASSETS, { enabled: true }, { flow: { assetDir: assets } });
 });
 
 after(async () => {
   await Promise.all(hubs.map((h) => h.stop()));
-  fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
@@ -94,20 +82,15 @@ async function dashboardFeatures(port: number): Promise<string[] | undefined> {
   return infos[0].features;
 }
 
-test('a hub without flow.enabled answers 404 for the tab and the flow API, and tells dashboards no flow feature', async () => {
-  assert.equal((await get(OFF, '/flow')).status, 404);
+test('a hub without flow.enabled answers 404 for the flow API, and tells dashboards no flow feature', async () => {
   assert.equal((await get(OFF, '/api/flows/runs')).status, 404);
   assert.deepEqual(await dashboardFeatures(OFF), [...HUB_FEATURES]);
 });
 
-test('a flow-enabled hub serves a local dashboard the tab page with its content type', async () => {
-  const page = await get(ON, '/flow');
-  assert.equal(page.status, 200);
-  assert.match(String(page.headers['content-type']), /^text\/html/);
-  assert.equal(page.headers['x-content-type-options'], 'nosniff');
-  assert.equal(page.body, fs.readFileSync(fileURLToPath(new URL('../src/dashboard/flow.html', import.meta.url)), 'utf8'));
-
-  assert.equal((await get(ON, '/flow/vendor/drawflow/drawflow.min.js')).status, 404);
+test('the old Flow page is gone, and the API stays', async () => {
+  assert.equal((await get(ON, '/flow')).status, 404);
+  assert.equal((await get(ON, '/api/flows/meta')).status, 200);
+  assert.equal((await get(ON, '/flow', {})).status, 401);
 });
 
 test('on a flow-enabled hub only the local dashboard socket gets the flow feature; channel sockets keep the old list', async () => {
@@ -122,22 +105,15 @@ test('on a flow-enabled hub only the local dashboard socket gets the flow featur
 
 test('an unauthenticated flow request gets 401 before the flag or locality is looked at', async () => {
   for (const port of [OFF, ON, REMOTE]) {
-    for (const p of ['/flow', '/api/flows/meta', '/api/flows/runs']) {
+    for (const p of ['/api/flows/meta', '/api/flows/runs']) {
       assert.equal((await get(port, p, {})).status, 401, `${port} ${p}`);
     }
   }
 });
 
 test('a flow-enabled hub treats a request it does not see as local like a hub with the flag off', async () => {
-  assert.equal((await get(REMOTE, '/flow')).status, 404);
   assert.equal((await get(REMOTE, '/api/flows/runs')).status, 404);
   assert.deepEqual(await dashboardFeatures(REMOTE), [...HUB_FEATURES]);
-});
-
-test('options.flow.assetDir is where the hub reads the Flow page', async () => {
-  const page = await get(ASSETS, '/flow');
-  assert.equal(page.status, 200);
-  assert.equal(page.body, '<!doctype html><title>temp flow page</title>');
 });
 
 test('a dashboard socket gets hub_info after the existing initial messages, which keep their order', async () => {

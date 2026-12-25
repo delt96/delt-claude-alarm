@@ -94,7 +94,7 @@ test('the first turn-on writes the defaults and opens Flow at once', async (t) =
   const local = await fx.socket();
   const remote = await fx.socket(REMOTE);
   const seen = local.inbox.length;
-  assert.equal((await fx.get('/flow')).status, 404);
+  assert.equal((await fx.get(META)).status, 404);
 
   const res = await fx.setFlow(true);
   assert.equal(res.status, 200, res.text);
@@ -120,7 +120,6 @@ test('the first turn-on writes the defaults and opens Flow at once', async (t) =
   assert.deepEqual(news.map((m) => m.type), ['hub_info', 'flow_runs', 'features_changed']);
   assert.ok(news[0].features.includes('flow') && news[0].features.includes('feature_settings'));
   assert.deepEqual(news[1].runs, []);
-  assert.equal((await fx.get('/flow')).status, 200);
   assert.equal(remote.features()!.includes('flow'), false);
   assert.equal(remote.inbox.some((m) => m.type === 'flow_runs' || m.type === 'features_changed'), false);
   const state = await fx.get(FEATURES);
@@ -159,13 +158,12 @@ test('turning Flow off tells open dashboards and closes its routes', async (t) =
   const cookie = await fx.socket();
   const bearer = await fx.socket(AUTH);
   for (const { features } of [cookie, bearer]) assert.ok(features()!.includes('flow'));
-  assert.equal((await fx.get('/flow')).status, 200);
+  assert.equal((await fx.get(META)).status, 200);
 
   await until(() => fx.setFlow(false), (res) => res.status === 200);
   for (const { features } of [cookie, bearer]) await until(() => !features()!.includes('flow'));
   assert.ok(cookie.features()!.includes('feature_settings'));
   await until(() => cookie.inbox.some((m) => m.type === 'features_changed'));
-  assert.equal((await fx.get('/flow')).status, 404);
   assert.equal((await fx.get(META)).status, 404);
   assert.deepEqual((await fx.get(FEATURES)).json.flow, { enabled: false });
   assert.equal(fx.saved().flow.enabled, false);
@@ -192,7 +190,7 @@ test('Flow stays on while a run is in progress', async (t) => {
     assert.match(res.json.error, /^A run is in progress \(SDD\)/);
     assert.equal(fx.saved().flow.enabled, true);
     assert.equal(call.signal.aborted, false);
-    assert.equal((await fx.get('/flow')).status, 200);
+    assert.equal((await fx.get(META)).status, 200);
   } finally {
     answer.resolve({});
   }
@@ -305,7 +303,7 @@ test('bad request bodies are refused in English', async (t) => {
     assert.deepEqual(res.json, { error }, body.slice(0, 40));
   }
   assert.deepEqual(fx.bytes(), bytes);
-  assert.equal((await fx.get('/flow')).status, 404);
+  assert.equal((await fx.get(META)).status, 404);
 });
 
 test('a broken config.json changes nothing', async (t) => {
@@ -319,7 +317,7 @@ test('a broken config.json changes nothing', async (t) => {
   assert.match(res.json.error, /^config\.json can't be read/);
   assert.deepEqual(fx.bytes(), bytes);
   assert.equal(fs.existsSync(docDir), false);
-  assert.equal((await fx.get('/flow')).status, 404);
+  assert.equal((await fx.get(META)).status, 404);
   const state = await fx.get(FEATURES);
   assert.equal(state.status, 200);
   assert.match(state.json.configProblem, /^config\.json can't be read/);
@@ -333,7 +331,7 @@ test('Flow stays on when turning it off cannot be saved', async (t) => {
   const res = await until(() => fx.setFlow(false), (r) => r.json.error !== RECOVERING);
   assert.equal(res.status, 409);
   assert.match(res.json.error, /^config\.json can't be read/);
-  assert.equal((await fx.get('/flow')).status, 200);
+  assert.equal((await fx.get(META)).status, 200);
 });
 
 test('a flow value that is not an object is left for the person to fix', async (t) => {
@@ -347,7 +345,7 @@ test('a flow value that is not an object is left for the person to fix', async (
     assert.deepEqual(res.json, { error: 'flow in config.json must be an object' });
     assert.deepEqual(fx.bytes(), bytes);
   }
-  assert.equal((await fx.get('/flow')).status, 404);
+  assert.equal((await fx.get(META)).status, 404);
 });
 
 test('turning Flow off without a flow block writes none, and the next turn-on writes the defaults', async (t) => {
@@ -358,7 +356,7 @@ test('turning Flow off without a flow block writes none, and the next turn-on wr
   fx.write(rest);
   await until(() => fx.setFlow(false), (res) => res.status === 200);
   assert.deepEqual(fx.saved(), rest);
-  assert.equal((await fx.get('/flow')).status, 404);
+  assert.equal((await fx.get(META)).status, 404);
   assert.equal((await fx.setFlow(true)).status, 200);
   assert.deepEqual(fx.saved(), { ...rest, flow: defaultFlowConfig(docDir) });
 });
@@ -372,7 +370,7 @@ test('Flow stays on when its block is no longer an object', async (t) => {
   assert.equal(res.status, 409);
   assert.deepEqual(res.json, { error: 'flow in config.json must be an object' });
   assert.deepEqual(fx.bytes(), bytes);
-  assert.equal((await fx.get('/flow')).status, 200);
+  assert.equal((await fx.get(META)).status, 200);
 });
 
 const PRESET_IDS = PRESETS.map((preset) => preset.id);
@@ -461,7 +459,7 @@ test('a document folder that cannot be made is reported and nothing is saved', a
   assert.equal(res.status, 409);
   assert.match(res.json.error, /^The document folder can't be created: /);
   assert.deepEqual(fx.bytes(), bytes);
-  assert.equal((await fx.get('/flow')).status, 404);
+  assert.equal((await fx.get(META)).status, 404);
 });
 
 test('an unexpected failure still gets an answer', async (t) => {
@@ -518,4 +516,21 @@ test('a hub that waits for its last call refuses every change', async (t) => {
   } finally {
     answer.resolve({});
   }
+});
+
+function sources(folder: string) {
+  const root = new URL(`../${folder}/`, import.meta.url);
+  return fs.readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .filter((name) => /\.(ts|js|html)$/.test(name))
+    .map((name) => name.replaceAll('\\', '/'))
+    .map((name) => ({ file: `${folder}/${name}`, lines: fs.readFileSync(new URL(name, root), 'utf8').split(/\r?\n/) }));
+}
+
+test('no screen or notice calls a routine 흐름', () => {
+  const AI_TEXT = ['src/flow/conductor.ts', 'src/flow/steps.ts'];
+  const files = sources('src');
+  assert.ok(files.some(({ file }) => file === 'src/dashboard/index.html'), 'the folder is read');
+  const left = files.filter(({ file }) => !AI_TEXT.includes(file)).flatMap(({ file, lines }) =>
+    lines.filter((line) => line.includes('흐름') && !line.includes('이 흐름에는 지휘자가 없음')).map((line) => `${file}: ${line.trim()}`));
+  assert.deepEqual(left, []);
 });

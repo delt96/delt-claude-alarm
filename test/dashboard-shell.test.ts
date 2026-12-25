@@ -550,3 +550,13 @@ test('yellow is used only for waiting and for the connected logo', () => {
     }
   }
 });
+
+test('the address of the socket has no token, and one place sends the decisions about a run', () => {
+  const scripts = fs.readdirSync(new URL('js/', DASHBOARD)).map((name) => ({ name, text: read(`js/${name}`) }));
+  const sockets = scripts.flatMap(({ text }) => [...text.matchAll(/new WebSocket\((.*)\);/g)].map(([, address]) => address));
+  assert.equal(sockets.length, 1);
+  assert.match(sockets[0], /\/ws\/dashboard/);
+  assert.doesNotMatch(sockets[0], /token/i);
+  const senders = scripts.flatMap(({ name, text }) => [...text.matchAll(/'flow_decision'/g)].map(() => name));
+  assert.deepEqual(senders, ['run-answers.js']);
+});

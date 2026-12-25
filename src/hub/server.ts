@@ -25,7 +25,6 @@ import {
 import { hubText } from '../shared/hub-text.js';
 import { controlEndpoint, queryOwner } from '../codex/instance-lock.js';
 import { codexInstalled } from '../codex/transport.js';
-import { containedRealPath } from '../flow/paths.js';
 import { assetName, serveAsset } from './assets.js';
 import { AgyConversations, agyHookEffect, readAgyHookReport, type AgyHookReport } from './agy-hooks.js';
 import { SessionManager } from './session-manager.js';
@@ -82,12 +81,11 @@ const GEMINI_MIN_GAP_MS = 5 * 60_000;
 
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
 
-const isFlowRoute = (p: string) => p === '/flow' || p.startsWith('/flow/') || p === '/api/flows' || p.startsWith('/api/flows/');
+const isFlowRoute = (p: string) => p === '/api/flows' || p.startsWith('/api/flows/');
 const isSettingsRoute = (p: string) => p.startsWith('/api/settings/');
 
 export type HubFlowOptions = FlowManagerOptions & {
   isLocalRequest?: (req: http.IncomingMessage) => boolean;
-  assetDir?: string;
 };
 
 // Dashboard files sit next to this module (dist) or in the source tree; the first existing one wins.
@@ -527,15 +525,9 @@ export class HubServer {
   }
 
   private handleFlowHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL): void {
-    if (this.flowManager && this.isFlowLocal(req)) {
-      if (url.pathname.startsWith('/api/flows/')) {
-        void this.flowManager.handleHttp(req, res, url.pathname);
-        return;
-      }
-      if (req.method === 'GET' && url.pathname === '/flow') {
-        this.serveFlowPage(res);
-        return;
-      }
+    if (this.flowManager && this.isFlowLocal(req) && url.pathname.startsWith('/api/flows/')) {
+      void this.flowManager.handleHttp(req, res, url.pathname);
+      return;
     }
     this.jsonResponse(res, 404, { error: 'Not found' });
   }
@@ -551,22 +543,6 @@ export class HubServer {
     } catch (err) {
       sendFlowError(res, err);
     }
-  }
-
-  private serveFlowPage(res: http.ServerResponse): void {
-    const dir = this.flowOptions.assetDir
-      ?? dashboardDirs().find((d) => fs.existsSync(path.join(d, 'flow.html')));
-    const file = dir ? containedRealPath(dir, 'flow.html', { mustExist: true }) : null;
-    let body: Buffer | undefined;
-    if (file) {
-      try { body = fs.readFileSync(file); } catch { body = undefined; }
-    }
-    if (!body) {
-      this.jsonResponse(res, 404, { error: 'Not found' });
-      return;
-    }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
-    res.end(body);
   }
 
   private async handleLogin(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

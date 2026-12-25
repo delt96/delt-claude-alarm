@@ -78,7 +78,7 @@ function initEnter() {
     Object.assign(state, { enterDown: false, afterEnter: null });
     act?.();
   }, true);
-  // Enter is let go in another window or in the page of an iframe.
+  // Enter is let go in another window.
   addEventListener('blur', () => Object.assign(state, { enterDown: false, afterEnter: null }));
 }
 

@@ -138,5 +138,5 @@ test('the build copies every dashboard file', () => {
   const pages = fileURLToPath(new URL('../src/dashboard/', import.meta.url));
   execFileSync(process.execPath, [script, pages, to]);
   assert.deepEqual(list(to), list(pages));
-  assert.deepEqual(list(pages).filter((name) => name.endsWith('.html')), ['flow.html', 'index.html']);
+  assert.deepEqual(list(pages).filter((name) => name.endsWith('.html')), ['index.html']);
 });

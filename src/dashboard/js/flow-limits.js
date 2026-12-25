@@ -3,64 +3,34 @@ import { AI_NAMES, mainPathOf, modelFamily, nodeOf, roleListText, roleText, same
 import { pickedFor, retryBlock, skipRefusal, stepRoleLists, waitLists } from './flow-rules.js';
 import { t } from './i18n.js';
 
-const CLAUDE_STALE_MS = 10 * 60_000;
 const DEFAULT_PAUSE_AT = { claude: 80, codex: 80, gemini: 85 };
 
-function ago(ms) {
-  if (ms < 60_000) return t('time.now');
-  if (ms < 3_600_000) return t('time.minutesAgo', { n: Math.floor(ms / 60_000) });
-  return t('time.hoursAgo', { n: Math.floor(ms / 3_600_000) });
-}
-
 // Mirrors checkLimit in src/flow/limits.ts: blocking compares the raw percentage, the text shows whole numbers.
-export function limitRules(ai, kind, pauseAt) {
+function limitRules(ai, kind, pauseAt) {
   const at = (pauseAt || DEFAULT_PAUSE_AT)[ai];
-  const rules = [{ key: 'fiveHour', blocks: (u) => u >= at, describe: (w) => t('limit.used5h', { n: w.used }), threshold: t('limit.at5h', { n: at }) }];
-  if (ai === 'gemini' && kind === 'chat') {
-    rules.push({ key: 'sevenDay', blocks: (u) => 100 - u < 30, describe: (w) => t('limit.leftWeek', { n: w.left }), threshold: t('limit.chatWeek') });
-  } else {
-    rules.push({ key: 'sevenDay', blocks: (u) => u >= 100, describe: () => t('limit.usedWeek'), threshold: t('limit.atWeek'), onlyWhenHit: true });
-  }
-  return rules;
+  return [
+    { key: 'fiveHour', blocks: (u) => u >= at, describe: (w) => t('limit.used5h', { n: w.used }) },
+    ai === 'gemini' && kind === 'chat'
+      ? { key: 'sevenDay', blocks: (u) => 100 - u < 30, describe: (w) => t('limit.leftWeek', { n: w.left }) }
+      : { key: 'sevenDay', blocks: (u) => u >= 100, describe: () => t('limit.usedWeek') },
+  ];
 }
 
 export function limitView(ai, snapshot, kind, now, pauseAt) {
   const name = AI_NAMES[ai] || ai;
-  const rules = limitRules(ai, kind, pauseAt);
-  const basisOf = (hit) => rules.filter((r) => !r.onlyWhenHit || hit.includes(r)).map((r) => r.threshold).join(', ');
-  const basis = basisOf([]);
-  const allThresholds = t('limit.stops', { rules: basis });
-  if (!snapshot || typeof snapshot !== 'object') {
-    return { ai, name, unknown: true, windows: [], blocked: false, reason: '', threshold: allThresholds, basis, resetsAt: null, stale: false, updatedAt: null, text: t('limit.unknown', { name }) };
-  }
-  const windows = [['fiveHour', t('limit.fiveHour')], ['sevenDay', t('limit.week')]].map(([key, label]) => {
-    const w = snapshot[key];
-    if (!w || typeof w.usedPercent !== 'number') return { key, label, missing: true };
-    const resetsAt = typeof w.resetsAt === 'number' ? w.resetsAt : null;
-    const expired = resetsAt !== null && resetsAt <= now;
+  const windows = ['fiveHour', 'sevenDay'].map((key) => {
+    const w = snapshot?.[key];
+    if (typeof w?.usedPercent !== 'number') return { key, missing: true };
+    const expired = typeof w.resetsAt === 'number' && w.resetsAt <= now;
     const raw = expired ? 0 : w.usedPercent;
-    return { key, label, missing: false, raw, used: Math.floor(raw), left: Math.floor(100 - raw), resetsAt, expired };
+    return { key, missing: false, raw, used: Math.floor(raw), left: Math.floor(100 - raw) };
   });
-  const hits = rules
+  const hits = limitRules(ai, kind, pauseAt)
     .map((rule) => ({ rule, w: windows.find((w) => w.key === rule.key) }))
     .filter(({ rule, w }) => !w.missing && rule.blocks(w.raw));
   const blocked = hits.length > 0;
-  const updatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : null;
-  const stale = ai === 'claude' && updatedAt !== null && now - updatedAt > CLAUDE_STALE_MS;
-  const parts = windows.map((w) => (w.missing ? t('limit.unknown', { name: w.label }) : w.label + ' ' + w.used + '%/' + w.left + '%'));
-  let text = (ai === 'gemini' ? t('limit.groupShort', { name }) : name) + ' ' + parts.join(' · ');
-  if (stale) text = t('limit.readAgo', { text, ago: ago(now - updatedAt) });
   const reason = name + ' ' + hits.map(({ rule, w }) => rule.describe(w)).join(', ');
-  return {
-    ai, name, unknown: false,
-    windows: windows.map(({ raw, ...w }) => w),
-    blocked,
-    reason: !blocked ? '' : ai === 'gemini' ? t('limit.group', { text: reason }) : reason,
-    threshold: blocked ? t('limit.stops', { rules: hits.map(({ rule }) => rule.threshold).join(', ') }) : allThresholds,
-    basis: basisOf(hits.map(({ rule }) => rule)),
-    resetsAt: blocked ? (hits.some(({ w }) => w.resetsAt === null) ? null : Math.max(...hits.map(({ w }) => w.resetsAt))) : null,
-    stale, updatedAt, text,
-  };
+  return { name, windows, blocked, reason: !blocked ? '' : ai === 'gemini' ? t('limit.group', { text: reason }) : reason };
 }
 
 export function modelRows(meta, opts) {
@@ -107,7 +77,7 @@ export function resetText(at, now) {
   return [dateText(at, now), formatClock(at)].filter(Boolean).join(' ');
 }
 
-export function remainderText({ name, windows }) {
+function remainderText({ name, windows }) {
   const read = windows.filter(({ missing }) => !missing);
   if (!read.length) return t('limit.leftUnknown');
   const least = read.reduce((a, b) => (b.left < a.left ? b : a));
@@ -116,7 +86,7 @@ export function remainderText({ name, windows }) {
 
 // The stop names the percentage of the first model of each waiting list, in the order of the lists, and an equal one only once.
 // The hub writes the threshold in Korean whatever the language of the screen is.
-export function changedThresholds(step, pause, lists, kind, pauseAt) {
+function changedThresholds(step, pause, lists, pauseAt) {
   if (!pauseAt) return '';
   const parts = pause.threshold.split(' / ');
   const ais = lists ? lists.map(({ roles }) => (pickedFor(step, roles) || roles[0]).ai) : [pause.ai];
@@ -126,7 +96,7 @@ export function changedThresholds(step, pause, lists, kind, pauseAt) {
   });
   if (!changed.length) return '';
   return t('limit.nowAt', {
-    rules: [...new Set(changed)].map((ai) => AI_NAMES[ai] + ' ' + limitRules(ai, kind, pauseAt)[0].threshold).join(' / '),
+    rules: [...new Set(changed)].map((ai) => AI_NAMES[ai] + ' ' + t('limit.at5h', { n: pauseAt[ai] })).join(' / '),
   });
 }
 
@@ -154,7 +124,7 @@ export function limitWaitView(run, step, pause, { taskId, meta, limits, writesAl
     .map((role) => roleText(role) + ' · ' + remainderText(limitOf(role.ai)));
   const { limitAuto } = taskId === undefined ? step : step.tasks[taskId];
   return {
-    threshold: changedThresholds(step, pause, blocked, node.kind, meta?.pauseAt),
+    threshold: changedThresholds(step, pause, blocked, meta?.pauseAt),
     auto: pause.resetsAt ? {
       on: pause.autoResume === true, text: t('limit.auto', { time: resetText(pause.resetsAt, now) }),
       why: limitAuto?.off && limitAuto.checks >= 3 ? t('limit.autoOff') : '',
@@ -165,7 +135,7 @@ export function limitWaitView(run, step, pause, { taskId, meta, limits, writesAl
   };
 }
 
-export function skipView(run, step) {
+function skipView(run, step) {
   const order = mainPathOf(run.definition);
   const next = nodeOf(run.definition, order[order.indexOf(step.nodeId) + 1]);
   const answered = (step.reviewRounds?.['']?.results || []).filter(Boolean).length;

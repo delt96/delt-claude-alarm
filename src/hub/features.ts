@@ -67,7 +67,7 @@ const MAX_PATHS = 100;
 const LOOKUPS_AT_ONCE = 8;
 const CLI_NAMES: Record<SwitchableAi, string> = { codex: 'Codex', gemini: 'agy' };
 
-// readFlowBody explains itself in Korean for the flow page; what the hub says to the settings screen is in English.
+// readFlowBody explains itself in Korean for the routine screens; what the hub says to the settings screen is in English.
 export async function settingsBody(req: IncomingMessage, fields: readonly string[]): Promise<Record<string, unknown>> {
   try {
     return await readFlowBody(req, fields);

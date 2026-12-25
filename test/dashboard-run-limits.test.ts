@@ -303,3 +303,95 @@ test('a wait that 1.20.0 copied onto the step is shown for its task alone', asyn
   assert.equal(page.text('#runWaitTitle'), 'T1 is paused at a usage limit');
   assert.doesNotMatch(page.text('#runCards'), /The other tasks go on/);
 });
+
+test('a refused choice says why and keeps the pick', async () => {
+  const page = await openWaiting();
+  const controls = () => [...page.document.querySelectorAll('#runCards [data-act]')].map((el: any) => [el.dataset.act, el.disabled]);
+  await pick(page, page.$('#runCards select'), /Opus high/);
+  for (const act of ['use', 'ignore', 'skip', 'recheck']) {
+    let answer: (value: object) => void = () => {};
+    page.reply(`POST ${['use', 'ignore'].includes(act) ? LIMIT : RESOLVE}`, () => new Promise((resolve) => { answer = resolve; }) as any);
+    await press(page, `#runCards [data-act="${act}"]`);
+    assert.ok(controls().every(([name, disabled]) => disabled || name === 'auto'), `${act} is on its way`);
+    answer({ status: 409, body: { error: `${act} <b>` } });
+    await settle();
+    assert.equal(page.text('#runError'), `${act} <b>`);
+    assert.deepEqual(JSON.parse(page.$('#runCards select').value), OPUS);
+    assert.equal(page.$('#runCards [data-act="use"]').disabled, false);
+  }
+});
+
+test('two waiting reviewers are picked in one card, and one of them is enough', async () => {
+  const NEON = { ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high' } as const;
+  const run = limitedRun('final-review', { blocked: [{ roles: [SOL, NEON], writes: false }, { roles: [NEON], writes: false }] });
+  const page = await openRun(run);
+  const selects = () => [...page.document.querySelectorAll('#runCards select')] as any[];
+  assert.deepEqual(selects().map((select) => select.previousElementSibling.textContent), ['Sol xhigh → Neon high', 'Neon high']);
+  const use = '#runCards [data-act="use"]';
+  assert.equal(page.$(use).disabled, true);
+  await pick(page, selects()[1], /Opus high/);
+  assert.deepEqual(selects().map(({ value }) => value !== ''), [false, true]);
+  page.reply(`POST ${LIMIT}`, () => ({ status: 409, body: { error: 'x' } }));
+  await press(page, use);
+  assert.deepEqual(lastAnswer(page)[1].picks, [{ list: 1, role: OPUS }]);
+  await pick(page, selects()[0], /Opus high/);
+  await press(page, use);
+  assert.deepEqual(lastAnswer(page)[1].picks, [{ list: 0, role: OPUS }, { list: 1, role: OPUS }]);
+});
+
+test('the check box and checking again name their task', async () => {
+  const page = await openRun(stoppedTasks({ T1: limitWait(), T2: limitWait({ autoResume: undefined }) }));
+  assert.deepEqual(['T1', 'T2'].map((id) => inCard(page, id, '[data-act="auto"]').checked), [true, false], 'a wait of an older version ends only by hand');
+  assert.equal(page.$('#runCards [data-act="skip"]'), null);
+  page.reply(`POST ${LIMIT}`, () => ({ status: 409, body: { error: 'x' } }));
+  await press(page, inCard(page, 'T2', '[data-act="auto"]'));
+  assert.deepEqual(lastAnswer(page), [LIMIT, { nodeId: 'implement', visit: 8, taskId: 'T2', action: 'auto', on: true }]);
+  await press(page, inCard(page, 'T1', '[data-act="recheck"]'));
+  assert.deepEqual(lastAnswer(page), [RESOLVE, { nodeId: 'implement', visit: 7, taskId: 'T1', action: 'recheck' }]);
+});
+
+test('the card tells why something in it cannot be done', async () => {
+  const cannotSkip = limitedRun('final-review');
+  cannotSkip.steps['final-review'].retryBlockedReason = 'no commit';
+  let page = await openRun(cannotSkip);
+  assert.equal(page.$('#runCards [data-act="skip"]').disabled, true);
+  assert.match(page.text('#runCards'), /Skip is not possible: no commit/);
+
+  const turnedOff = limitedRun('final-review', { autoResume: false });
+  turnedOff.steps['final-review'].limitAuto = { checks: 3, off: true };
+  page = await openRun(turnedOff);
+  assert.match(page.text('#runCards'), /Turned off: it was still blocked after 3 checks/);
+
+  const models = { ...meta().models, gemini: { list: [{ name: 'Neon', options: [{ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high' }] }], readAt: 1 } };
+  page = await openRun(limitedRun('implement'), () => ({ body: meta({ models }) }));
+  assert.deepEqual([...page.$('#runCards select').options].filter((o: any) => o.disabled).map(read), ['Neon high']);
+  assert.match(page.text('#runCards'), /Gemini has not been measured to write safely/);
+});
+
+test('a wait saved by an older version asks for another check', async () => {
+  const run = limitedRun('final-review', { blocked: undefined, autoResume: undefined });
+  Object.assign(run.definition.nodes.find(({ id }) => id === 'final-review')!, { roles: [SOL], review: { more: [[OPUS]] } });
+  const page = await openRun(run);
+  assert.match(page.text('#runCards'), /stopped by an older version, so it is not known what is blocked\. Press Check again/);
+  assert.deepEqual([...page.document.querySelectorAll('#runCards [data-act]')].map((el: any) => el.dataset.act), ['auto', 'skip', 'recheck', 'abort']);
+  assert.equal(page.$('#runCards [data-act="auto"]').checked, false);
+});
+
+test('the rulings of a step outlast an update and a refusal, and go with their stop', async () => {
+  const run = sddRun({ current: 'final-review' });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  const step = run.steps['final-review'];
+  Object.assign(step, { status: 'awaiting', pause: { ...asking, visit: 7, since: run.updatedAt } });
+  const page = await openRun(run);
+  const pressed = () => [...page.document.querySelectorAll('#runCards [aria-pressed="true"]')].map((b: any) => b.dataset.rule);
+  await press(page, '#runCards [data-finding="F2"] [data-rule="keep"]');
+  await page.push(later(run));
+  assert.deepEqual(pressed(), ['fix', 'keep']);
+  await press(page, '#runCards [data-act="rule_findings"]');
+  assert.deepEqual(decisions(page), [{ type: 'flow_decision', runId: 'r1', nodeId: 'final-review', visit: 7, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' } }]);
+  await page.receive({ ...TAKEN, nodeId: 'final-review', ok: false, error: 'no' });
+  assert.deepEqual([pressed(), page.$('#runCards [data-act="rule_findings"]').disabled], [['fix', 'keep'], false]);
+  step.pause!.visit = 8;
+  await page.push(later(run));
+  assert.deepEqual([pressed(), page.$('#runCards [data-act="rule_findings"]').disabled], [['fix'], true]);
+});

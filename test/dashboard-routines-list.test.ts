@@ -362,3 +362,22 @@ test('a built-in routine is called by its name in the language of the page', asy
   assert.equal(routineName({ defId: 'flow', defName: '오케스트레이션' }), 'Orchestration');
   assert.equal(routineName({ defId: 'mine', defName: 'My way' }), 'My way');
 });
+
+test('an answer to a read of a run that nobody looks at any more is dropped', async () => {
+  const answers: ((answer: object) => void)[] = [];
+  const page = await openRoutines({
+    sessions: two(), runs: [sddRun()], replies: { 'GET /api/flows/runs/r1': () => new Promise((resolve) => { answers.push(resolve); }) as any },
+  });
+  const answer = async (value: object) => { answers.at(-1)!(value); await page.receive({ type: 'nobody_listens' }); };
+  await page.click('[data-id="run:r1"]');
+  await page.click('[data-id="s1"]');
+  await answer({ body: { run: sddRun() } });
+  assert.deepEqual(page.state.fullRuns, {}, 'another one is chosen');
+
+  await page.click('[data-id="run:r1"]');
+  await page.receive({ type: 'hub_info', features: [] });
+  await page.receive({ type: 'hub_info', features: ['flow', 'flow_cards'] });
+  await page.receive({ type: 'flow_runs', runs: [flowCard(sddRun())], pauseAt: null, problems: [] });
+  await answer({ status: 404, body: { error: 'Not found' } });
+  assert.deepEqual([answers.length, page.state.fullRuns, page.state.view], [2, {}, 'chat'], 'routines were off meanwhile');
+});

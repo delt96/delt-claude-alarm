@@ -157,3 +157,11 @@ test('a skipped review says why, with the answers it already had', () => {
   run.artifacts.pop();
   assert.deepEqual(reviewHistory(run, 'approve'), [round(1, 'reject', 7), skipped]);
 });
+
+test('an answer names the model that gave it, and none when its call is not known', () => {
+  const run = sddRun();
+  run.definition.nodes.find(({ id }) => id === 'chat')!.roles = [{ ai: 'gemini' }, { ai: 'claude' }];
+  run.steps.chat.attempts = [callOf('a1')];
+  run.chat = ['a1', 'gone'].map((attemptId, i) => ({ nodeId: 'chat', role: 'ai', text: 'x', at: i, attemptId }));
+  assert.deepEqual(lines(run, 'answer').map(({ role }) => role), [{ ai: 'claude', model: 'opus', effort: 'high' }, null]);
+});

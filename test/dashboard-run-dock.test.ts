@@ -411,3 +411,62 @@ test('the rounds of the review stand in the approval, one below the other', asyn
     '', 'round 2 passed', 'Read',
   ]);
 });
+
+test('the dock names the model that is answering, not the first of the list', async () => {
+  const run = talkingRun('x', { status: 'running' });
+  run.definition.nodes.find(({ id }) => id === 'chat')!.roles = [{ ai: 'gemini', model: 'gemini-4-neon-high' }, { ai: 'claude', model: 'opus' }];
+  delete run.steps.chat.pause;
+  run.steps.chat.status = 'running';
+  const working = { termination: 'running', outcome: undefined } as const;
+  const calling = callOf('a2', { ai: 'codex', model: 'gpt-6.2-sol', ...working });
+  const page = await openRun(run);
+  for (const [attempts, name] of [
+    [[callOf('a1'), calling, callOf('a3', { side: true, ...working })], 'Sol high'],
+    [[callOf('a1')], 'Neon high'], // the next call has not been made yet
+    [[], 'Neon high'],
+  ] as const) {
+    run.steps.chat.attempts = [...attempts];
+    await page.push(later(run));
+    assert.equal(page.text('#sayNext'), `Waiting for ${name}. You can write ahead`);
+  }
+});
+
+/** Two reviews stand between the plan and its approval */
+function reviewedRun(): FlowRun {
+  const run = sddRun();
+  const review = (id: string) => ({ id, kind: 'review' as const, label: id, x: 0, y: 0, ai: 'codex' as const });
+  run.definition.nodes.push(review('check'), review('second'));
+  run.definition.edges = run.definition.edges.filter(({ from, kind }) => kind !== 'next' || from !== 'plan');
+  for (const [from, to] of [['plan', 'check'], ['check', 'second'], ['second', 'approve']]) run.definition.edges.push({ from, to, kind: 'next' });
+  const at = run.updatedAt;
+  run.artifacts.push({ id: 'check-v1', nodeId: 'check', version: 1, kind: 'doc', file: 'x', active: true, createdAt: at + 1 });
+  return run;
+}
+
+test('an approval says which review was skipped and why, and opens what the others wrote', async () => {
+  const run = reviewedRun();
+  const [, check] = run.artifacts;
+  const facts = (page: any) => [...page.$('#runCards .facts').children].map((el: any) => el.textContent).slice(3);
+  const old = await openRun(run);
+  assert.deepEqual(facts(old), ['check', 'done', 'Read'], 'a review of a version that did not note its verdict');
+
+  check.review = { verdict: 'skipped', findings: 1, by: ['opus high'] };
+  const skip = { visit: 1, action: 'skip', active: true };
+  run.decisions = [{ ...skip, nodeId: 'check', detail: 'over the <b>limit</b>', at: check.createdAt + 1 }, { ...skip, nodeId: 'second', detail: 'bad json', by: 'auto', at: check.createdAt + 2 }];
+  const page = await openRun(run, { replies: { '/api/flows/artifacts/r1/check-v1': () => ({ text: 'half a review' }) } });
+  assert.deepEqual(facts(page), ['check', 'Not reviewed: over the <b>limit</b>', 'Read', 'second', 'Not reviewed: bad json', '']);
+  assert.equal(page.document.querySelectorAll('#runCards .facts .note').length, 2);
+  await press(page, '#runCards [data-doc="check-v1"]');
+  assert.deepEqual([page.text('#readerTitle'), page.text('#readerBody')], ['check', 'half a review']);
+  await page.key('Escape');
+  await press(page, '#runCards [data-act="approve"]');
+  assert.equal(lastAnswer(page).artifactVersion, 1);
+});
+
+test('an approval of an earlier result is titled as one', async () => {
+  const run = sddRun();
+  Object.assign(run.artifacts[0], { id: 'prior-v1', nodeId: 'prior', kind: 'prior' });
+  Object.assign(run.steps.approve.pause!, { artifactId: 'prior-v1' });
+  const page = await openRun(run);
+  assert.equal(page.text('#runWaitTitle'), 'Approve Earlier result v1?');
+});

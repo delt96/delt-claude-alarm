@@ -39,15 +39,11 @@ export function skipRefusal(run, step) {
   return null;
 }
 
-export function releaseAction(open, extra) {
+function releaseAction(open, extra) {
   const handles = open.flatMap(({ a }) => (a.handles || []).map(describeHandle));
   const reasons = open.map(({ step, a }) => t('block.call', { node: step.nodeId, n: a.no }) + (a.error ? ': ' + a.error : ''));
   const confirm = t('release.text', { n: open.length, handles: handles.length ? handles.join(', ') : t('release.noHandles') });
-  return { id: 'release', label: t('act.release'), via: 'decision', blocked: null, handles, reasons, confirm, ...extra };
-}
-
-export function rulingKey(runId, nodeId, visit, taskId) {
-  return runId + ':' + nodeId + ':' + (taskId ?? '') + ':' + visit;
+  return { id: 'release', label: t('act.release'), via: 'decision', blocked: null, reasons, confirm, ...extra };
 }
 
 export function rulingValue(pause, picks, id) {
@@ -59,7 +55,7 @@ export function rulingsReady(pause, picks) {
   return pause.findings.every((f) => !!rulingValue(pause, picks, f.id));
 }
 
-export function conductorAskActions(pause) {
+function conductorAskActions(pause) {
   if (pause.kind !== 'conductor_ask') return [];
   return [
     { id: 'rule_findings', label: t('act.rule_findings'), via: 'decision', blocked: null },
@@ -137,7 +133,7 @@ export function runBlockedReasons(metaFlow) {
 }
 
 // Same rule as taskRetryBlock in src/flow/parallel.ts.
-export function taskRetryBlock(step, taskId) {
+function taskRetryBlock(step, taskId) {
   const open = ((step && step.attempts) || []).filter((a) => a.lane === taskId && (isOpenAttempt(a) || a.termination === 'abandoned'))
     .map((a) => t('block.taskCall', { n: a.no }));
   const reason = step && step.tasks && step.tasks[taskId] && step.tasks[taskId].retryBlockedReason;

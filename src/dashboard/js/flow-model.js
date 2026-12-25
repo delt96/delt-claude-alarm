@@ -43,9 +43,9 @@ export function openAttempts(step) {
   const current = (step && step.currentAttemptIds) || (step && step.currentAttemptId ? [step.currentAttemptId] : []);
   return ((step && step.attempts) || []).flatMap((a) => {
     const base = { no: a.no, handles: (a.handles || []).map(describeHandle), error: a.error || '' };
-    if (a.termination === 'unconfirmed') return [{ ...base, kind: 'unconfirmed', warn: true }];
-    if (isOpenAttempt(a) && !current.includes(a.id)) return [{ ...base, kind: 'leftover', warn: true }];
-    if (a.termination === 'abandoned') return [{ ...base, kind: 'abandoned', warn: false }];
+    if (a.termination === 'unconfirmed') return [{ ...base, kind: 'unconfirmed' }];
+    if (isOpenAttempt(a) && !current.includes(a.id)) return [{ ...base, kind: 'leftover' }];
+    if (a.termination === 'abandoned') return [{ ...base, kind: 'abandoned' }];
     return [];
   });
 }
@@ -61,23 +61,12 @@ export function reviewersOf(node) {
   return [rolesOfNode(node), ...(node.review?.more || [])];
 }
 
-export function nodeAiOf(node) {
-  return (rolesOfNode(node)[0] || {}).ai;
-}
-
 export function taskReviewOf(implement) {
   if (!implement) return undefined;
   if (implement.taskReview) return implement.taskReview;
   if (!implement.reviewEach) return undefined;
   const { ai, model, effort, ...fields } = implement.reviewEach;
   return { ...fields, reviewers: [rolesOfNode({ ai, model, effort })] };
-}
-
-// A person may have replaced the first model of the list, or the hub fallen back from it.
-export function answeringAi(step) {
-  const calls = (step.attempts || []).filter((a) => !a.side);
-  const call = calls.findLast((a) => step.currentAttemptIds?.includes(a.id)) || calls.findLast((a) => a.termination === 'running');
-  return call?.ai;
 }
 
 export function taskList(step) {

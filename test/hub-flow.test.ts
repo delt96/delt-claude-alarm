@@ -954,7 +954,6 @@ test('flow assets and feature advertising require a hub token', async (t) => {
     fs.rmSync(fx.dir, { recursive: true, force: true });
   });
   await hub.start();
-  assert.equal((await get('/flow', {})).status, 401);
   assert.equal((await get(META, {})).status, 401);
   const dash = await socket(t, {});
   const info = await until(() => dash.inbox.find((m) => m.type === 'hub_info'), Boolean);

@@ -16,10 +16,9 @@ function nameIn(group, value) {
 export const kindName = (kind) => nameIn('kind', kind);
 export const roleKindName = (role) => nameIn('role', role);
 export const outcomeName = (outcome) => nameIn('outcome', outcome);
-export const stepStatusName = (status) => nameIn('step', status);
+const stepStatusName = (status) => nameIn('step', status);
 export const pauseName = (kind) => nameIn('pause', kind);
-export const runStatusName = (status) => nameIn('step', status);
-export const taskStatusName = (status) => nameIn('task', status);
+const taskStatusName = (status) => nameIn('task', status);
 
 export function actionName(decision) {
   if (decision.startsWith('tier_up:')) return t('action.tier_up', { tier: decision.slice('tier_up:'.length) });
@@ -46,7 +45,7 @@ export function implementText(node) {
   return reviews ? t('how.review', { text }) : text;
 }
 
-export function onFailText(onFail) {
+function onFailText(onFail) {
   if (!onFail || onFail.mode === 'ask') return t('onfail.ask');
   if (onFail.mode === 'retry') return t('onfail.retry', { n: onFail.times });
   return t('onfail.skip');
@@ -94,15 +93,7 @@ export function settingsRows(def, n, run) {
   return rows;
 }
 
-export function taskSummaryText(step, tasks) {
-  const given = Array.isArray(tasks) ? tasks.length : Object.keys(tasks || {}).length;
-  const total = given || Object.keys(step.tasks || {}).length;
-  const list = taskList(step);
-  const count = (...names) => list.filter((t) => names.includes(t.status)).length;
-  return t('show.tasks', { run: count('running', 'reviewing'), wait: count(...TASK_WAITING), merged: count('merged'), total });
-}
-
-export function taskWho(step, taskId) {
+function taskWho(step, taskId) {
   const calls = (step?.attempts || []).filter((a) => (a.lane ?? a.taskId) === taskId);
   const writes = calls.filter((a) => a.role === 'implement' || a.role === 'fix');
   const last = writerOf(calls, taskId);
@@ -119,7 +110,7 @@ export function taskWho(step, taskId) {
   }
   const asks = step?.asks?.[taskId];
   if (asks) notes.push(t('who.asks', { n: asks }));
-  return { main: last ? roleText(last) || '' : '', ...(last && { ai: last.ai }), notes };
+  return { main: last ? roleText(last) || '' : '', notes };
 }
 
 export function taskRows(run, nodeId) {
@@ -142,7 +133,6 @@ export function taskRows(run, nodeId) {
     return {
       id: task.id,
       title: task.title,
-      deps: task.deps === undefined ? t('show.afterEarlier') : task.deps.length ? task.deps.join(', ') : t('info.none'),
       tier: tier ? tier.tier + (tier.by === 'conductor' ? '↑' : '') : '',
       who: taskWho(step, task.id),
       status,
@@ -151,7 +141,7 @@ export function taskRows(run, nodeId) {
   });
 }
 
-export function nodeRoleText(n) {
+function nodeRoleText(n) {
   const roles = rolesOfNode(n);
   if (!roles.length) return t(n.kind === 'report' ? 'who.hub' : 'who.none');
   const model = roleText(roles[0]);

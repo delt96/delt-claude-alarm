@@ -309,3 +309,15 @@ test('problems the hub tells are shown', async () => {
   await page.click('#newButton');
   assert.equal(page.$('#startNotes').hidden, true, 'read again');
 });
+
+test('the button for Settings stays while the problems above it change', async () => {
+  const page = await openNewRoutine({ features: ['feature_settings'], meta: { problems: ['One'] } });
+  const button = page.$('#startSettings');
+  button.focus();
+  page.meta.problems = ['Two'];
+  await page.receive({ type: 'flow_config' });
+  assert.match(page.text('#startNotes'), /Two/);
+  assert.ok(page.document.activeElement === button && page.$('#startSettings') === button);
+  await page.click(button);
+  assert.deepEqual([page.state.view, page.state.settingsPane], ['settings', 'routine']);
+});
