@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { prepareEntry } from '../src/flow/def-store.js';
 import { session } from './helpers/dashboard.js';
 import { change, flowDefs, flowOf, mine, openEditor, openLane, order, rename, settle, step, type EditorPage } from './helpers/editor.js';
@@ -539,6 +540,43 @@ test('only a drag that ends on another model changes the order', async () => {
   page.window.dispatchEvent(new page.window.Event('blur'));
   drag('drop', chip(1));
   assert.deepEqual(efforts(), ['low', 'medium', 'high'], 'the window lost the focus before it was let go');
+});
+
+test('a routine changed elsewhere while a model is dragged is shown once the drag is over', async () => {
+  const roles = ['low', 'high'].map((effort) => ({ ai: 'codex', model: 'gpt-6.3-astra', effort }));
+  const own = (over: object = {}) => ({ ...flowOf(['write', { roles }]), conductor: { roles }, ...over });
+  const fire = (page: EditorPage, type: string, target: any) => {
+    target.dispatchEvent(Object.assign(new page.window.Event(type, { bubbles: true, cancelable: true }), { dataTransfer: { setData() {} } }));
+  };
+  for (const name of ['roles', 'conductor.roles']) {
+    for (const how of ['dragend', 'blur', 'drop']) {
+      const page = await openEditor({ language: 'en', defs: { defs: [own()] } });
+      const chip = (i: number) => picker(page, name).querySelector(`[data-role-index="${i}"]`);
+      const efforts = () => (name === 'roles' ? nodeNow(page) : page.state.editor.edit.conductor).roles.map((role: any) => role.effort);
+      if (name !== 'roles') await page.click('#conductorChange');
+      fire(page, 'dragstart', chip(0));
+      page.serve({ defs: { hash: 'h2', defs: [own({ name: 'Other' })] } });
+      await page.pushConfig();
+      assert.equal(page.text('#editTitle'), '내 흐름', 'not while it is dragged');
+      if (how === 'blur') page.window.dispatchEvent(new page.window.Event('blur'));
+      else fire(page, how, chip(how === 'drop' ? 1 : 0));
+      const { edit } = page.state.editor;
+      const what = `${name} ${how}`;
+      if (how === 'drop') assert.deepEqual([page.text('#editTitle'), edit.hash, efforts(), hasUnsaved()], ['내 흐름', 'h1', ['high', 'low'], true], what);
+      else assert.deepEqual([page.text('#editTitle'), edit.hash, efforts(), hasUnsaved()], ['Other', 'h2', ['low', 'high'], false], what);
+      assert.equal(page.$('.chip.dragging, .chip.drop'), null, what);
+    }
+  }
+});
+
+test('the order of the models is told everywhere, dragging only where there is a mouse', async () => {
+  const roles = ['low', 'high'].map((effort) => ({ ai: 'codex', model: 'gpt-6.3-astra', effort }));
+  const page = await openEditor({ language: 'en', defs: { defs: [flowOf(['write', { roles }])] } });
+  const hint = picker(page).querySelector('.chips + p');
+  assert.equal(hint.textContent, 'When one is over its limit the next one takes over. Drag to change the order');
+  assert.equal(hint.querySelector('.by-mouse').textContent, '. Drag to change the order');
+  const css = fs.readFileSync(new URL('../src/dashboard/css/edit.css', import.meta.url), 'utf8');
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.by-mouse \{ display: none; \}\s*\}/);
 });
 
 test('the conductor is one line under the steps, and opens in place', async () => {

@@ -1,4 +1,5 @@
 import { messageTime } from './format.js';
+import { syncEdit } from './edit.js';
 import { MAX_ROLES, addRole, moveRole, removeRole } from './edit-setup.js';
 import { PLUS } from './edit-steps.js';
 import { modelRows } from './flow-limits.js';
@@ -84,7 +85,7 @@ function insideHtml(list, field, writes) {
   const unlisted = list.filter(isUnlisted);
   return `<ol class="chips">${list.map(chipHtml).join('')}<li><button class="btn" type="button" data-role-open aria-expanded="${isOpen}">${PLUS}${esc(t('pick.add'))}</button></li></ol>${
     unlisted.length ? `<p class="unread">${esc(`${unlisted.map(roleText).join(', ')}: ${t('pick.unlisted')}`)}</p>` : ''}${
-    list.length > 1 ? `<p class="muted">${esc(t('pick.order'))}</p>` : ''}${isOpen ? modelListHtml(list, writes) : ''}`;
+    list.length > 1 ? `<p class="muted">${esc(t('pick.order'))}<span class="by-mouse">. ${esc(t('pick.drag'))}</span></p>` : ''}${isOpen ? modelListHtml(list, writes) : ''}`;
 }
 
 const boxesOf = (root) => [...root.querySelectorAll('[data-role-field]')];
@@ -143,11 +144,16 @@ function initDragging(root, { listOf, update }) {
     for (const el of root.querySelectorAll('.chip.drop')) if (el !== place?.chip) el.classList.remove('drop', 'after');
     if (place) place.chip.classList.add('drop', ...(place.to > state.editor.roleDrag.from ? ['after'] : []));
   };
-  const end = () => {
+  const end = (place) => {
     if (!state.editor.roleDrag) return;
+    const { field, from } = state.editor.roleDrag;
     state.editor.roleDrag = null;
-    for (const el of root.querySelectorAll('.chip')) el.classList.remove('dragging', 'drop', 'after');
+    // Not only in this root: each root hears of a window that loses the focus, and only the first one gets here.
+    for (const el of document.querySelectorAll('.chip')) el.classList.remove('dragging', 'drop', 'after');
     refresh('editor');
+    if (place) update(field, moveRole(listOf(field).list, from, place.to));
+    // Last: it replaces an unchanged edit by what was changed elsewhere meanwhile.
+    syncEdit();
   };
   root.addEventListener('dragstart', ({ target, dataTransfer }) => {
     const chip = chipOf(target);
@@ -170,12 +176,10 @@ function initDragging(root, { listOf, update }) {
     const place = placeOf(event.target);
     if (!place) return;
     event.preventDefault();
-    const { field, from } = state.editor.roleDrag;
-    end();
-    update(field, moveRole(listOf(field).list, from, place.to));
+    end(place);
   });
-  root.addEventListener('dragend', end);
-  addEventListener('blur', end);
+  root.addEventListener('dragend', () => end());
+  addEventListener('blur', () => end());
 }
 
 // listOf(field) -> { list, writes }, or undefined when the field is gone. update(field, list) takes the new list.

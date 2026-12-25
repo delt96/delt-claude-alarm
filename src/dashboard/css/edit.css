@@ -147,3 +147,6 @@
   .kinds { top: 0; grid-template-columns: repeat(2, minmax(100px, auto)); translate: none; }
   .issues li > * { grid-template-columns: minmax(0, 1fr); align-content: center; min-height: 44px; }
 }
+@media (pointer: coarse) {
+  .by-mouse { display: none; }
+}

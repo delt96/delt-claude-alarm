@@ -53,7 +53,6 @@ function reviewerRows(edit, node) {
 
 const whoHtml = () => `<div class="f"><span>${esc(t('form.who'))}</span>${rolesHtml('roles', t('form.who'))}</div>`;
 
-// How the implementation goes about it
 const implementRows = () => [['who', whoHtml()]];
 
 function targetHtml(edit, node) {

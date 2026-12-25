@@ -165,7 +165,8 @@
 |---|---|---|---|
 | `pick.add` | 담당 옆 | 모델 추가 | Add a model |
 | `pick.remove` | 모델 옆의 × | {model} 빼기 | Remove {model} |
-| `pick.order` | 담당이 둘 이상일 때 | 앞의 모델이 한도에 걸리면 다음 모델이 합니다. 끌어서 순서를 바꿀 수 있습니다 | When one is over its limit the next one takes over. Drag to change the order |
+| `pick.order` | 담당이 둘 이상일 때 | 앞의 모델이 한도에 걸리면 다음 모델이 합니다 | When one is over its limit the next one takes over |
+| `pick.drag` | 그 뒤, 마우스가 있을 때만 | 끌어서 순서를 바꿀 수 있습니다 | Drag to change the order |
 | `pick.full` | 다섯 개를 골랐을 때 | 모델은 5개까지 고를 수 있습니다 | You can pick up to 5 models |
 | `pick.none` | 고를 모델이 없을 때 | 고를 수 있는 모델이 없습니다 | There are no models to pick |
 | `pick.unlisted` | 목록에 없는 모델 | 이 PC의 모델 목록에 없는 모델 | Not in the list of models on this PC |
