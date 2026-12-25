@@ -67,7 +67,7 @@ claude-alarm hub stop
 claude-alarm hub start -d
 ```
 
-Until the hub is restarted, routines do not show in the session list; you can still answer them on the **Routines** page. A hub from before 1.22 only says that a new version is installed. A Claude session that is still open keeps the channel server it started with: an older one does not tell the hub what you answered in the terminal, so its requests stay on the dashboard until you click **Already answered**. Reload dashboard tabs that were open.
+Until a hub from 1.22 is restarted, routines do not show in the session list: you can edit them on the **Routines** page, but a run that waits for you can be answered only after the restart. A hub from before 1.22 only says that a new version is installed. A Claude session that is still open keeps the channel server it started with: an older one does not tell the hub what you answered in the terminal, so its requests stay on the dashboard until you click **Already answered**. Reload dashboard tabs that were open; in an old one the **Routines** page no longer works.
 
 ## Message Flow
 
@@ -81,7 +81,7 @@ Until the hub is restarted, routines do not show in the session list; you can st
   <img src="https://raw.githubusercontent.com/delt96/delt-claude-alarm/main/docs/dashboard-preview.png" alt="Dashboard" width="800">
 </p>
 
-The list on the left has every session and, with [routines](#routines) turned on, every run. The conversation is in the middle, with the place to answer below it. The right column has usage, the context of the chosen session or the steps of the chosen run, workflows and notifications. The lamp next to the name is the connection to the hub: yellow while connected, an outline when not.
+The list on the left has every session and, with [routines](#routines) turned on, every run. The conversation is in the middle, with the place to answer below it. The right column has usage, the context of the chosen session or the steps of the chosen run, workflows and notifications; on the **Routines** page it has the settings of the chosen step. The lamp next to the name is the connection to the hub: yellow while connected, an outline when not.
 
 - **Yellow means something waits for you.** A session that asks for permission, asks a question or waits for input says so in its row, with how long it has waited. The same request is above the message box once you pick the session (see [Permission Relay](#permission-relay) and [Questions](#questions)). Replies you have not read yet are a number in the row. With routines turned on, what waits is gathered at the top under **Waiting for you**, the longest wait first, and goes back to its own place once answered. With routines off, every row stays in the order you gave it.
 - **New** shows the commands that connect a Claude session, and starts a Codex conversation (see [Codex Sessions](#codex-sessions)). With routines turned on it has tabs, and the first one starts a [routine](#routines). **Routines** and **Settings** are at the bottom of the list. Each opens in the middle; **×** leads back to the conversation.
@@ -97,6 +97,13 @@ A row shows a Claude session's context size (for example `312k`). The channel se
 A routine takes one request through several steps (design, plan, implement, review) with Claude, Codex and Gemini. Turn it on under **Settings → Routine**; until then nothing on the dashboard mentions it. It shows only in a dashboard opened on the hub PC (see [Settings](#settings)).
 
 **Start one** with **New → Routine**: write the request, pick a routine and a repository, and click **Start**. The first line of the request becomes the title. **Add a repository** takes the folder of a repository, or a folder above several to pick from. A routine that can't start says why. Only one run at a time works in a repository.
+
+**Make your own** on the **Routines** page. The buttons at the top pick a routine to change. **New routine** begins with a chat, an implement and a report step, and **Duplicate** makes a copy of the routine that is open. A changed built-in routine is saved under a new name.
+
+- **Steps** stand in rows, one row for each phase. **+** at the end of a row adds a step, and **Add a phase** a new row. Drag a step to another place, or choose it and use **Move earlier**, **Move later** and **Start a new phase here** (keys: Alt+← and Alt+→ move it, Delete removes it). Click the name of a phase to change it.
+- **The settings of a step** open in the right column when you click it: its name, its models, an instruction and what happens if it fails, and what belongs to its kind. Pick the models from the ones this PC can use, up to five; when one is over its limit, the next one takes over. A review step can follow the design or the plan, not only the implementation: it reads that document with up to four reviewers, and either hands its findings to the next step or sends the work back to be redone. An implement step does the tasks of the plan in parallel or one by one, or loops until a goal is met; it can pick models by how hard a task is, have each task reviewed, and get help from other models.
+- **Conductor**, below the steps, names a model that rules on what the reviewers found and decides what to do when a step fails or gets stuck. It goes on by itself and asks you only when it is unsure, or it gives an opinion and leaves the decision to you. Without one, every decision comes to you.
+- **Save** keeps your changes, and nothing is kept before that. If something is wrong, the page says what and at which step. If a routine was saved in another window meanwhile, **Save** is refused; **Reload** reads the file again and asks before it drops your changes. Runs that have started go on with the routine they started with.
 
 **In the list** a run has its title, the step it is at, a strip of all its steps and, when it waits for you, the reason in yellow. A finished run stays until you close it with **×**; **Past runs** below the list keeps all of them.
 
@@ -124,7 +131,7 @@ Click **Settings** at the bottom of the list. It has four tabs: **General**, **R
 
 **General**
 
-- **Language**: English, Korean or Auto, for menus, buttons, messages and notifications. With Auto, the dashboard follows your browser, and desktop, webhook and Telegram notifications follow the hub PC. The Routines page is in Korean for now.
+- **Language**: English, Korean or Auto, for menus, buttons, messages and notifications. With Auto, the dashboard follows your browser, and desktop, webhook and Telegram notifications follow the hub PC.
 - **Codex (GPT)**: starts or stops the hub's Codex adapter, which puts Codex conversations on the dashboard (see [Codex Sessions](#codex-sessions)).
 - **Gemini (agy)**: adds claude-alarm to agy's settings or takes it out again (see [agy Sessions](#agy-sessions-antigravity-cli)). Restart open agy windows afterwards.
 
@@ -136,7 +143,7 @@ Click **Settings** at the bottom of the list. It has four tabs: **General**, **R
   - **Repositories**: the git repositories routines can work in. Enter the full path of a folder and click **Add**. If the folder is not a repository itself, the ones up to two levels inside it are listed, so you can pick several and add them at once. **Remove** only takes it off this list; a repository used by an unfinished run stays until that run ends.
   - **Allow implementation (full access)**: see below.
 
-The line under Codex, Gemini and AIs to use also shows whether you are signed in, and problems such as Codex not being found on this PC. On the Routines page, open any routine under **작업 루틴 편집** and pick each step's models from the ones this PC can use; a changed built-in routine is saved under a new name. A review step can follow the design or the plan, not only the implementation: it reads that document with up to four reviewers, and either hands its findings to the next step or sends the work back to be redone. In `config.json` the settings of routines are in the `flow` section: to use a model that is not in the list, add it to `flow.combos`; document folders are set there too.
+The line under Codex, Gemini and AIs to use also shows whether you are signed in, and problems such as Codex not being found on this PC. The models of each step are picked on the **Routines** page (see [Routines](#routines)). In `config.json` the settings of routines are in the `flow` section: to use a model that is not in the list, add it to `flow.combos`; document folders are set there too.
 
 **Full access is off by default.** With it on, the AI that implements a step runs commands without asking and can change files outside the worktree made for the run, so the dashboard asks you to confirm. While it is off, routines with an implementation step, including all three built-in ones, do not start. Turning it off applies from the next AI call; a call already running is not cut off. If `config.json` already had a `flow` section without `allowFullAccessImplement`, full access counts as on, and the switch shows it.
 
