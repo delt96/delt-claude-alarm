@@ -237,6 +237,14 @@ test('models that arrive late fill the box', async () => {
   assert.match(page.text('#runCards'), /Threshold now: Codex 5-hour use of 90% or more/);
 });
 
+test('a changed pause percentage shows on the boxes of the tasks too', async () => {
+  const page = await openRun(limitedTasks());
+  const isTold = () => ['T1', 'T2'].map((id) => /Threshold now: Codex 5-hour use of 90% or more/.test(read(card(page, id))));
+  assert.deepEqual(isTold(), [false, false]);
+  await page.receive({ type: 'flow_config', pauseAt: { claude: 80, codex: 90, gemini: 85 } });
+  assert.deepEqual(isTold(), [true, true]);
+});
+
 test('a list that cannot be read says why and leaves the other choices', async () => {
   const page = await openRun(limitedRun('final-review'), () => ({ status: 500, body: { error: '설정을 읽지 못함' } }));
   assert.match(page.text('#runCards'), /The list of models could not be read: 설정을 읽지 못함/);
@@ -391,6 +399,10 @@ test('the rulings of a step outlast an update and a refusal, and go with their s
   assert.deepEqual(decisions(page), [{ type: 'flow_decision', runId: 'r1', nodeId: 'final-review', visit: 7, action: 'rule_findings', rulings: { F1: 'fix', F2: 'keep' } }]);
   await page.receive({ ...TAKEN, nodeId: 'final-review', ok: false, error: 'no' });
   assert.deepEqual([pressed(), page.$('#runCards [data-act="rule_findings"]').disabled], [['fix', 'keep'], false]);
+  await press(page, '#runCards [data-act="rule_findings"]');
+  await page.receive({ ...TAKEN, nodeId: 'final-review' });
+  assert.deepEqual(pressed(), ['fix', 'keep'], 'what was sent stays in sight until the run goes on');
+  assert.ok([...page.document.querySelectorAll('#runCards [data-rule], #runCards [data-act]')].every((b: any) => b.disabled), 'and is not sent twice');
   step.pause!.visit = 8;
   await page.push(later(run));
   assert.deepEqual([pressed(), page.$('#runCards [data-act="rule_findings"]').disabled], [['fix'], true]);

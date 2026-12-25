@@ -2,6 +2,7 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Window } from 'happy-dom';
+import { PRESETS } from '../src/flow/presets.js';
 // @ts-expect-error plain browser module without types
 import { loadStored, resetState, saveMessages, saveSessionMeta, state } from '../src/dashboard/js/state.js';
 // @ts-expect-error plain browser module without types
@@ -37,11 +38,43 @@ test('every screen text has both languages with the same parameters', () => {
   }
 });
 
-// These are put together from the name of the group and a value: t(`wait.${kind}`), nameIn('kind', …).
-const JOINED = [
-  'action', 'ask', 'codex', 'did', 'dock', 'dock.ended', 'issue', 'kind', 'lane', 'login', 'outcome', 'past', 'pause', 'preset', 'role',
-  'routine.claude', 'rule', 'sev', 'source', 'step', 'table', 'task', 'wait', 'workflow',
-];
+const codeOf = (path: string) => fs.readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8');
+
+/** What stands in quotes in the part of a file that the pattern finds */
+function quotedIn(path: string, part: RegExp): string[] {
+  const found = [...codeOf(path).matchAll(new RegExp(part, 'g'))].flatMap(([text]) => [...text.matchAll(/'([\w-]+)'/g)].map(([, value]) => value));
+  assert.ok(found.length, `${path}: ${part}`);
+  return found;
+}
+const FLOW = 'flow/types.ts';
+const SHARED = 'shared/types.ts';
+const pauses = ['limit_wait', ...quotedIn(FLOW, /type (?:Task)?Pause = [^]+?\n\);/)];
+// A decision is saved as any text, so these are all the words of the engine.
+const decided = quotedIn('flow/engine.ts', /'[a-z_]+'/);
+
+// These are put together from the name of the group and one of its values: t(`wait.${kind}`), nameIn('kind', …).
+const JOINED: Record<string, string[]> = {
+  action: decided, did: decided,
+  ask: ['sending', ...quotedIn(SHARED, /type QuestionState = [^;]+/)],
+  codex: quotedIn(SHARED, /type CodexStatus = [^;]+/),
+  dock: pauses, pause: pauses, wait: [...pauses, 'auto_off', 'permission'],
+  'dock.ended': ['done', 'cancelled', 'aborted'],
+  issue: quotedIn('flow/definition.ts', /type DefErrorCode =[^;]+/),
+  kind: quotedIn(FLOW, /type StepKind = [^;]+/),
+  lane: ['error', 'warning'],
+  login: quotedIn(SHARED, /type LoginState = [^;]+/), 'routine.claude': quotedIn(SHARED, /type LoginState = [^;]+/),
+  outcome: quotedIn(FLOW, /outcome\?: 'completed'[^;]+/),
+  past: quotedIn('dashboard/js/reader-runs.js', /const head = .+/),
+  preset: PRESETS.map(({ id }) => id),
+  role: quotedIn(FLOW, /type AttemptRole = [^;]+/),
+  rule: ['fix', 'keep'],
+  sev: quotedIn(FLOW, /severity: [^;]+/),
+  source: quotedIn(SHARED, /type MessageSource = [^;]+/),
+  step: quotedIn(FLOW, /type StepStatus = [^;]+/),
+  table: quotedIn('dashboard/js/run-view.js', /const columns = .+/),
+  task: quotedIn(FLOW, /type TaskStatus = [^;]+/),
+  workflow: ['killed', 'stopped'],
+};
 
 test('every screen text is used', () => {
   const root = new URL('../src/dashboard/', import.meta.url);
@@ -50,7 +83,8 @@ test('every screen text is used', () => {
     .map((name) => fs.readFileSync(new URL(name.replaceAll('\\', '/'), root), 'utf8'));
   assert.ok(sources.length > 30, 'the folder is read');
   const written = new Set(sources.flatMap((source) => [...source.matchAll(/['"`]([\w.-]+)['"`]/g)].map(([, name]) => name)));
-  const unused = Object.keys(STRINGS).filter((key) => !written.has(key) && !JOINED.includes(key.slice(0, key.lastIndexOf('.'))));
+  const isJoined = (key: string, dot = key.lastIndexOf('.')) => JOINED[key.slice(0, dot)]?.includes(key.slice(dot + 1));
+  const unused = Object.keys(STRINGS).filter((key) => !written.has(key) && !isJoined(key));
   assert.deepEqual(unused, []);
 });
 
