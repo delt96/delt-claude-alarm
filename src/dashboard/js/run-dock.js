@@ -198,7 +198,9 @@ function talkOf(run, stop) {
   if (run.finishedAt !== undefined || node?.kind !== 'chat' || step.status !== 'running') return null;
   // Once it is confirmed the AI writes the document, and nothing more is said.
   if (run.decisions.some(({ nodeId, action, active, at }) => nodeId === node.id && action === 'confirm' && active && at >= step.startedAt)) return null;
-  const who = step.attempts.findLast(({ side, termination }) => !side && termination === 'running') ?? rolesOfNode(node)[0];
+  // Its call is the current one until the answer is saved, also once the call has ended.
+  const calls = step.attempts.filter(({ side }) => !side);
+  const who = calls.findLast(({ id }) => step.currentAttemptIds?.includes(id)) ?? calls.findLast(({ termination }) => termination === 'running') ?? rolesOfNode(node)[0];
   return { nodeId: node.id, who: who ? roleText(who) : stepLabel(run, node.id) };
 }
 

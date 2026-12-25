@@ -684,6 +684,32 @@ test('a name typed back while routines are off is left alone until its box is le
   assert.equal(page.state.view, 'routines');
   await page.key('Enter');
   assert.equal(page.state.view, 'chat');
+  assert.equal(page.document.activeElement.id, 'dock', 'on the page as a whole Enter and Esc would answer a request');
+
+  const changed = await openEditor();
+  await changed.click('#editRename');
+  changed.type('#editName', 'Changed');
+  await changed.receive(info('codex'));
+  await changed.key('Enter');
+  assert.equal(changed.state.view, 'routines');
+  assert.ok(changed.document.activeElement === tab(changed, 'mine'), 'Rename is off');
+});
+
+test('a name box that is open when routines go off is closed when they come back', async () => {
+  for (const [open, box] of [['#editRename', '#editName'], ['[data-lane="0"] .lane-name', '#laneName']]) {
+    const page = await openEditor();
+    const isBoxOpen = () => page.$(box)?.hidden === false;
+    await page.click(open);
+    assert.equal(isBoxOpen(), true, box);
+    await page.receive(info('codex'));
+    assert.equal(page.state.view, 'chat');
+    await page.receive(info('flow', 'flow_cards'));
+    page.serve({ defs: { hash: 'h2', defs: [relabeled('Elsewhere', 'Build')] } });
+    await page.click('#routinesButton');
+    await settle();
+    assert.equal(isBoxOpen(), false, box);
+    assert.deepEqual([page.text('#editTitle'), labelOf(page, 'implement')], ['Elsewhere', 'Build'], 'what changed meanwhile is taken');
+  }
 });
 
 test('with Flow off an issue row still selects its node in an open edit', async () => {

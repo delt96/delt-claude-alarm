@@ -145,8 +145,13 @@ export function setRail(open) {
 // The page of Routines that are no longer offered stays as long as it is open with an unsaved edit.
 export function offerRoutines(offered) {
   state.routinesOffered = offered;
-  if (!offered && state.view === 'routines' && !state.routinesGuard.hasUnsaved()) backToChat();
-  else drawRoutines();
+  if (!offered && state.view === 'routines' && !state.routinesGuard.hasUnsaved()) {
+    // An open name takes no change from outside, also once the page is back.
+    Object.assign(state.editor, { renaming: null, lane: null });
+    backToChat();
+  } else {
+    drawRoutines();
+  }
 }
 
 export function initViews() {

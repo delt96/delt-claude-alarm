@@ -150,9 +150,9 @@ function closeName(event) {
   if (event.key === 'Escape') edit.name = editor.renaming;
   editor.renaming = null;
   refresh('editor');
-  // Rename takes no focus while routines are off, and the hidden box must not keep it.
-  $('#editName').blur();
-  $('#editRename').focus({ preventScroll: true });
+  // Rename takes no focus while routines are off. The view may close below, and hands the focus on only while it is still in there.
+  const rename = $('#editRename');
+  (rename.disabled ? $('#editTabs [aria-pressed="true"]') : rename).focus({ preventScroll: true });
   syncEdit();
 }
 
@@ -184,6 +184,6 @@ export function initEditPage() {
   $('#editName').addEventListener('keydown', closeName);
   $('#editIssues').addEventListener('click', ({ target }) => {
     const id = target.closest('[data-issue]')?.dataset.issue;
-    if (id !== undefined) chooseStep(id, { open: true });
+    if (id !== undefined) chooseStep(id);
   });
 }

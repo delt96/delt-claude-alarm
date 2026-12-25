@@ -106,15 +106,18 @@ export function drawSteps() {
   if (held && (document.activeElement !== held || !edit)) (stepButton(held.dataset.step) ?? stepButton(node) ?? $('#editNew')).focus({ preventScroll: true });
 }
 
-export function chooseStep(id, { open = false } = {}) {
-  changeEdit({}, id);
-  if (!open) return;
+function openSettings() {
   setRail(true);
   $('#railBody').scrollTop = 0;
   if (!state.railOpen) return;
   // The button may be another one by the time the column is closed.
   state.railOpener = { focus: () => focusStep(state.editor.node) };
   $('#railClose').focus();
+}
+
+export function chooseStep(id) {
+  changeEdit({}, id);
+  openSettings();
 }
 
 // Whoever changes steps calls this first, and stops when it returns false: the open name cannot be applied. It leaves out
@@ -191,13 +194,13 @@ function addStep(kind) {
   const after = adding === 'end' ? null : lanesOf(edit)[adding].ids.at(-1);
   editor.adding = null;
   updateSteps(insertStep(edit, node, after), node.id);
-  chooseStep(node.id, { open: true });
+  openSettings();
 }
 
 function press({ target }) {
   const button = target.closest('button');
   if (!button) return;
-  if (button.dataset.step !== undefined) chooseStep(button.dataset.step, { open: true });
+  if (button.dataset.step !== undefined) chooseStep(button.dataset.step);
   else if (button.dataset.kind) addStep(button.dataset.kind);
   else if (button.id === 'addPhase') toggleKinds('end');
   else if (button.matches('.lane-add')) toggleKinds(laneOf(button));

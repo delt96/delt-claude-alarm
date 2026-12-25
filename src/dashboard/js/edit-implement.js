@@ -1,5 +1,5 @@
 import { keyed, setText } from './dom.js';
-import { checkHtml, labeled, numberHtml, optionHtml, selectHtml } from './edit-form.js';
+import { checkHtml, labeled, numberHtml, optionHtml, selectHtml } from './edit-fields.js';
 import { rolesHtml } from './edit-roles.js';
 import {
   applyFormValue, applyImplementEdit, FORM_RANGES, fixRoundRows, implementTabs, loopCommandChoices, MAX_REVIEWERS, parseTierOrder, setImplementSetting,

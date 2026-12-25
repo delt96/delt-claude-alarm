@@ -1,12 +1,13 @@
 import { $, keyed, setText } from './dom.js';
 import { changeEdit, changeNode, FIELDS } from './edit.js';
 import { aiStarts, hasWorkBefore, issueRows, lanesOf, reworkProblem, reworkTargets, setRework, shiftStep, splitLane, withLineRework } from './edit-model.js';
+import { checkHtml, labeled, numberHtml, selectHtml } from './edit-fields.js';
 import {
   applyMaxFixes, drawPanel, fillImplement, implementList, implementRows, implementValue, MAX_FIXES, shownCommand, wireImplement,
 } from './edit-implement.js';
 import { refreshRoles, rolesHtml, wireRoles } from './edit-roles.js';
 import {
-  addReviewer, applyFormValue, applyRetryCount, applyRoles, FORM_RANGES, formFieldsFor, formNumberValue, MAX_REVIEWERS, onFailModes, removeReviewer,
+  addReviewer, applyFormValue, applyRetryCount, applyRoles, formFieldsFor, formNumberValue, MAX_REVIEWERS, onFailModes, removeReviewer,
 } from './edit-setup.js';
 import { applyLaneName, removeChosen } from './edit-steps.js';
 import { nodeOf, orderedNodes, reviewersOf, reviewTargetOf, rolesOfNode, stepsBefore } from './flow-model.js';
@@ -27,16 +28,6 @@ const chosenNode = () => {
   const { edit, node } = state.editor;
   return edit ? nodeOf(edit, node) : undefined;
 };
-
-export const labeled = (text, control) => `<label class="f">${esc(text)}${control}</label>`;
-export const checkHtml = (field, text, attribute = 'data-field', off = false) => `<label class="check"><input type="checkbox" ${attribute}="${field}"${off ? ' disabled' : ''}><span>${esc(text)}</span></label>`;
-export const optionHtml = ({ value, text, disabled }) => `<option value="${esc(value)}"${disabled ? ' disabled' : ''}>${esc(text)}</option>`;
-export const selectHtml = (field, text, options) => labeled(text, `<select data-field="${field}">${options.map(optionHtml).join('')}</select>`);
-
-export function numberHtml(field, text, usual) {
-  const [min, max] = FORM_RANGES[field];
-  return labeled(text, `<input class="field num" type="number" data-field="${field}" min="${min}" max="${max}" step="1" placeholder="${esc(usual)}">`);
-}
 
 function reviewerHtml(i, count) {
   const name = t('form.reviewer', { n: i + 1 });
@@ -195,7 +186,7 @@ function draw(force) {
     closePickers();
     editor.tab = null;
   }
-  if (isOther) editor.tierDraft = null;
+  if (isOther || !raw.implement?.tiers) editor.tierDraft = null;
   editor.formOf = { edit, id };
   const node = withLineRework(raw, edit.edges);
   setText($('#stepTitle'), node.label || node.id);

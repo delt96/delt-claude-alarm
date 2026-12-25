@@ -420,12 +420,15 @@ test('the dock names the model that is answering, not the first of the list', as
   const working = { termination: 'running', outcome: undefined } as const;
   const calling = callOf('a2', { ai: 'codex', model: 'gpt-6.2-sol', ...working });
   const page = await openRun(run);
-  for (const [attempts, name] of [
-    [[callOf('a1'), calling, callOf('a3', { side: true, ...working })], 'Sol high'],
-    [[callOf('a1')], 'Neon high'], // the next call has not been made yet
-    [[], 'Neon high'],
+  const ended = callOf('a2', { ai: 'codex', model: 'gpt-6.2-sol' });
+  for (const [attempts, current, name] of [
+    [[callOf('a1'), calling, callOf('a3', { side: true, ...working })], ['a2'], 'Sol high'],
+    [[callOf('a1'), ended, callOf('a3', { side: true })], ['a2'], 'Sol high'], // its answer is still being saved
+    [[callOf('a1')], undefined, 'Neon high'], // the next call has not been made yet
+    [[], undefined, 'Neon high'],
   ] as const) {
     run.steps.chat.attempts = [...attempts];
+    run.steps.chat.currentAttemptIds = current && [...current];
     await page.push(later(run));
     assert.equal(page.text('#sayNext'), `Waiting for ${name}. You can write ahead`);
   }

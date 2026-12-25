@@ -101,6 +101,19 @@ test('the names of the tiers stay as typed until they can be taken', async () =>
   assert.deepEqual([control(page, 'tierOrder').value, page.text('#tierError')], ['Low, High', ''], 'another step drops it');
 });
 
+test('a refused list of tiers goes with its tiers', async () => {
+  const page = await openImplement();
+  await set(page, 'tiers', true);
+  const names = () => [control(page, 'tierOrder').value, page.text('#tierError')];
+  const before = names();
+  await set(page, 'tierOrder', 'Low, High');
+  assert.equal(page.text('#tierError'), 'A rule below uses this tier: Middle');
+  await setField(page, 'implement.mode', 'loop');
+  await setField(page, 'implement.mode', 'sequential');
+  await set(page, 'tiers', true);
+  assert.deepEqual(names(), before);
+});
+
 test('a press that takes the focus from the names of the tiers finds its button', async () => {
   const page = await openImplement();
   await set(page, 'tiers', true);
@@ -256,13 +269,15 @@ test('refreshing an implement tab updates the current pickers and preserves form
   for (const name of NAMES) await page.click(picker(page, name).querySelector('[data-role-open]'));
   const release = page.hold(REFRESH);
   await page.click(picker(page, NAMES[0]).querySelector('[data-role-reread]'));
+  await page.click(picker(page, NAMES[1]).querySelector('[data-role-add]'));
   const label = field(page, 'label');
   page.type(label, '구현 중');
   const boxes = all(page, '#implementPanel > *');
   await release(200, { models: book('GPT-6.3-Astra', 'gpt-6.3-astra') });
   assert.ok(field(page, 'label') === label && focused(page) === label && label.value === '구현 중');
   assert.ok(all(page, '#implementPanel > *').every((el, i) => el === boxes[i]));
-  assert.match(picker(page, NAMES[0]).querySelector('.chip').textContent, /Old high/);
+  // The second one was added while the list was being read.
+  for (const name of NAMES) assert.match(picker(page, name).querySelector('.chip').textContent, /Old high/);
   for (const name of NAMES) assert.match(picker(page, name).textContent, /GPT-6\.3-Astra/);
   assert.equal(picker(page, 'implement.fixAll').querySelector('.model-list'), null, 'one that is closed stays closed');
 
