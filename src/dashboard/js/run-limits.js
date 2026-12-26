@@ -13,7 +13,7 @@ export function waitKey(runId, { nodeId, taskId, pause }) {
   return `${runId} ${kind === 'limit_wait' && since !== undefined ? `limit:${nodeId}:${taskId ?? ''}:${since}` : visit}`;
 }
 
-function whyNoModels({ value, error }) {
+export function whyNoModels({ value, error }) {
   if (error) return [wordsOf(error)];
   return Object.entries(value?.models ?? {}).filter(([ai, book]) => book.error && !value.disabledAis.includes(ai)).map(([, book]) => book.error);
 }
@@ -42,10 +42,11 @@ function optionHtml({ role, text, disabled }) {
   return `<option value="${esc(JSON.stringify(role))}"${disabled ? ' disabled' : ''}>${esc(text)}</option>`;
 }
 
+export const optionsHtml = ({ label, options }) => `<optgroup label="${esc(label)}">${options.map(optionHtml).join('')}</optgroup>`;
+
 function pickHtml({ label, groups, whys, key }, at) {
-  const options = groups.map((group) => `<optgroup label="${esc(group.label)}">${group.options.map(optionHtml).join('')}</optgroup>`).join('');
   return `<div class="pick">${label ? `<span>${esc(label)}</span>` : ''}<select data-list="${at}" data-roles="${esc(key)}" aria-label="${esc(dotted([t('limit.other'), label]))}">`
-    + `<option value="">${esc(t('limit.pick'))}</option>${options}</select>${whys.map((why) => `<span>${esc(why)}</span>`).join('')}</div>`;
+    + `<option value="">${esc(t('limit.pick'))}</option>${groups.map(optionsHtml).join('')}</select>${whys.map((why) => `<span>${esc(why)}</span>`).join('')}</div>`;
 }
 
 const choiceHtml = (title, notes, button, picks = '') =>

@@ -7,7 +7,8 @@ import { t } from './i18n.js';
 import { guardClicks, isOutdated, isResting, lock, restClicks } from './presses.js';
 import { closeReader, openReader } from './reader.js';
 import { refresh, register } from './render.js';
-import { cancelRun, chooseLimit, confirmTalk, decide, isAnswering, resolvePause, say } from './run-answers.js';
+import { cancelRun, chooseLimit, confirmTalk, decide, isAnswering, resolvePause, say, unsent } from './run-answers.js';
+import { drawAsk, initAsk, pressAsk, questionBeingAnswered } from './run-ask.js';
 import { fillPicks, fillRulings, findingHtml, limitHtml, limitOf, picksOf, rulingsHtml, waitKey } from './run-limits.js';
 import { reviewHistory, timeline } from './run-timeline.js';
 import { dotted, modelsText, toneHtml } from './run-view.js';
@@ -229,10 +230,12 @@ function drawWait(run, stops, talk) {
 
   const isBusy = run !== null && run.finishedAt === undefined && !stops.length && !talk;
   const isJudged = stops.length > 0 && !isMine;
-  $('#runQuiet').hidden = !isBusy && !isJudged;
-  const doing = isBusy ? dotted([t('dock.busy'), run.current && stepLabel(run, run.current)]) : '';
+  const question = questionBeingAnswered(run);
+  $('#runQuiet').hidden = !isBusy && !isJudged && !question;
+  const doing = question ? t('ask.answering', { who: roleText(question) })
+    : isBusy ? dotted([t('dock.busy'), run.current && stepLabel(run, run.current)]) : '';
   setText($('#runDoing'), isJudged ? t('dock.judging') : doing);
-  const startedAt = isBusy ? run.steps[run.current]?.startedAt : undefined;
+  const startedAt = question ? question.at : isBusy ? run.steps[run.current]?.startedAt : undefined;
   $('#runBusySince').hidden = startedAt === undefined;
   $('#runBusySince').dataset.wait = startedAt ?? '';
   refreshTimes($('#runBusySince'), Date.now());
@@ -359,10 +362,12 @@ function drawDock() {
   drawCards(run, stops);
   drawButtons(run);
   drawSay(run, talk);
+  drawAsk(run);
   drawFix();
 
   // Also where the buttons stay the same elements: Confirm would confirm the answer that has come in this moment.
-  const shown = JSON.stringify([run?.id, stops.map(({ pause }) => pause.visit), talk?.visit, $('#fixBox').hidden]);
+  const asked = run?.questions?.at(-1);
+  const shown = JSON.stringify([run?.id, stops.map(({ pause }) => pause.visit), talk?.visit, $('#fixBox').hidden, asked?.id, asked?.status]);
   const isSame = state.runDockShown === shown && before.length === cards.children.length && before.every((card, at) => card === cards.children[at]);
   state.runDockShown = shown;
   if (!isSame) restClicks('run');
@@ -417,9 +422,6 @@ function closeFix(runId) {
   $(state.reader ? '#readerFixOpen' : '#runCards [data-act="fix"]')?.focus({ preventScroll: true });
 }
 
-// Something more can have been written until the hub answered.
-const unsent = (now, sent) => (now.startsWith(sent) ? now.slice(sent.length) : now);
-
 async function sendText({ node, visit }) {
   const runId = state.selectedRun;
   const text = draftOf(runId);
@@ -462,6 +464,7 @@ export async function pressAnswer(target, runId) {
     leavePage(taken);
   } else if (act === 'say') void sendText(button.dataset);
   else if (act === 'confirm') void confirmTalk(...at);
+  else if (['ask', 'stopAsk', 'askAgain'].includes(act)) pressAsk(act);
   else if (act === 'close') closeCard(runId);
   else if (act === 'abort' && !isConfirmed(abortKey(runId, visit))) return;
   else if (act === 'use') void chooseLimit(...at, { action: act, picks: picksOf(card) }, task);
@@ -548,5 +551,6 @@ export function initRunDock() {
   });
   initFix();
   initSay();
+  initAsk();
   initPicks();
 }

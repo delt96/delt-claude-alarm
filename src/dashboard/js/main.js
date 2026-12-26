@@ -70,9 +70,10 @@ function takeFeatures({ features }) {
   const has = (name) => Array.isArray(features) && features.includes(name);
   allowSettings(has('feature_settings'));
   if (!has('flow_cards')) closeReader();
+  state.canAsk = has('flow_questions');
   offerRuns(has('flow_cards'));
   offerRoutines(has('flow'));
-  refresh('usage', 'new');
+  refresh('usage', 'new', 'runDock');
 }
 
 export function start() {

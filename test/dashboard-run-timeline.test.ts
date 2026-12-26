@@ -176,10 +176,12 @@ test('a question stands after the report, and one that is being answered has no 
     questionOf('q3', { at: at + 4, status: 'running', answer: undefined, endedAt: undefined }),
   ];
   assert.deepEqual(timeline(run).slice(-6).map(({ key, at: when, live }: any) => [key, when - at, live]), [
-    ['doc:report-v1', 0, undefined], ['ask:q1', 0, undefined], ['reply:q1', 1, false], ['ask:q2', 2, undefined], ['reply:q2', 3, true], ['ask:q3', 4, undefined],
+    ['doc:report-v1', 0, undefined], ['ask:q1', 0, undefined], ['reply:q1', 1, true], ['ask:q2', 2, undefined], ['reply:q2', 3, false], ['ask:q3', 4, undefined],
   ]);
   const [first, second] = lines(run, 'reply');
   assert.deepEqual([first.id, first.role, first.status, first.text, first.read], ['q1', { ai: 'claude', model: 'opus', effort: 'high' }, 'done', 'Because of the plan', { code: 'worktree', changes: 'whole' }]);
   assert.deepEqual([second.status, second.text, second.error], ['failed', undefined, 'x']);
   assert.deepEqual(lines(run, 'asked')[0].text, 'Why this way?');
+  run.questions[1] = questionOf('q2', { at: at + 2, endedAt: at + 3 });
+  assert.deepEqual(lines(run, 'reply').map(({ live }) => live), [false, true], 'the last answer stays open while the next one is made');
 });

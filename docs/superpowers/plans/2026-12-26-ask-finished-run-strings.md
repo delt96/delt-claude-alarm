@@ -15,7 +15,7 @@
 | `ask.field` | 입력칸(화면 낭독기) | 이 실행에 대한 질문 | Question about this run |
 | `ask.placeholder` | 빈 입력칸 | 이 실행에 대해 물어보세요 (줄 바꿈은 Shift+Enter) | Ask about this run (Shift+Enter for a new line) |
 | `ask.model` | 모델 고르는 칸(화면 낭독기) | 답할 모델 | Model that answers |
-| `ask.send` | 단추 | 물어보기 | Ask |
+| `ask.submit` | 단추 | 물어보기 | Ask |
 | `ask.stop` | 답하는 동안의 단추 | 멈추기 | Stop |
 | `ask.again` | 답을 받지 못했을 때의 단추 | 다시 물어보기 | Ask again |
 | `ask.note` | 모델 옆 안내 | 읽기만 하고 코드는 고치지 않습니다 | It only reads and changes no code |

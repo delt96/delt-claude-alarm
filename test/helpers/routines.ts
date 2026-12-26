@@ -62,14 +62,14 @@ export function talkingRun(text: string, over: Partial<FlowRun> = {}): FlowRun {
   return run;
 }
 
-/** A dashboard that shows routines. The hub answers for a run with the last one that was pushed. */
-export async function openRoutines({ runs = [], pauseAt = DEFAULT_PAUSE_AT, ...options }: { runs?: FlowRun[]; pauseAt?: PauseAt } & Parameters<typeof openDashboard>[0] = {}) {
+/** A dashboard that shows routines. The hub answers for a run with the last one that was pushed. canAsk: false is a hub of 1.24 */
+export async function openRoutines({ runs = [], pauseAt = DEFAULT_PAUSE_AT, canAsk = true, ...options }: { runs?: FlowRun[]; pauseAt?: PauseAt; canAsk?: boolean } & Parameters<typeof openDashboard>[0] = {}) {
   const known = new Map(runs.map((run) => [run.id, structuredClone(run)]));
   const replies = { ...options.replies };
   const answerFor = (id: string) => () => ({ body: { run: structuredClone(known.get(id)) } });
   for (const id of known.keys()) replies[`GET /api/flows/runs/${id}`] ??= answerFor(id);
   const page = await openDashboard({
-    ...options, replies, features: ['flow', 'flow_cards', ...(options.features ?? [])],
+    ...options, replies, features: ['flow', 'flow_cards', ...(canAsk ? ['flow_questions'] : []), ...(options.features ?? [])],
     greet: () => [{ type: 'flow_runs', runs: [...known.values()].map(flowCard), pauseAt, problems: [] }, ...(options.greet?.() ?? [])],
   });
   return {

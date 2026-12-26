@@ -145,6 +145,10 @@ claude-alarm hub start -d</pre>
             <textarea class="field" id="sayInput" rows="2" data-t-label="dock.placeholder" data-t-placeholder="dock.placeholder"></textarea>
             <div class="acts"><span class="muted next" id="sayNext" role="status"></span><button class="btn" id="sayConfirm" type="button" data-act="confirm" data-t="act.confirm"></button><button class="btn go" id="saySend" type="button" data-act="say" data-t="box.send"></button></div>
           </div>
+          <div class="dock-body answerbox" id="askBox" hidden>
+            <textarea class="field" id="askInput" rows="2" data-t-label="ask.field" data-t-placeholder="ask.placeholder"></textarea>
+            <div class="acts"><select id="askModel" data-t-label="ask.model" aria-describedby="askNote"></select><span class="muted next" id="askNote" role="status"></span><button class="btn" id="askAgain" type="button" data-act="askAgain" data-t="ask.again" hidden></button><button class="btn go" id="askSend" type="button" data-act="ask"></button></div>
+          </div>
         </div>
       </section>
       <section id="newView" hidden>

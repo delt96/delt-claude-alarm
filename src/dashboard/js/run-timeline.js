@@ -93,7 +93,7 @@ const tasksOf = (run) => Object.values(run.steps)
 
 function questionsOf(run) {
   const questions = run.questions ?? [];
-  const last = questions.findLast(({ status }) => status !== 'running');
+  const last = questions.findLast(({ status }) => status === 'done');
   return questions.flatMap((question) => {
     const { id, at, text, status, read, answer, error, endedAt } = question;
     const asked = { key: `ask:${id}`, at, type: 'asked', text };

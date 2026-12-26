@@ -1,6 +1,7 @@
 const MSG_STORAGE_KEY = 'claude-alarm-messages';
 const MSG_LIMIT = 5;
 const META_STORAGE_KEY = 'claude-alarm-session-meta';
+const ASK_STORAGE_KEY = 'claude-alarm-ask-model';
 
 const repoAdd = () => ({
   open: false,  // only in New: the box was asked for
@@ -70,6 +71,8 @@ function fresh() {
     fixes: {},  // run id -> { open, visit, text, reworkTo }: what has to be changed, open only for the stop with that visit
     limitPicks: {},  // run id and the key of a limit wait -> { the blocked list of models, as JSON: the one that was picked, as JSON }
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }
+    canAsk: false,  // the hub takes questions about a run that has ended
+    askRole: undefined,  // the model that was picked last for a question: { ai, model, effort }
     routineMeta: { value: null, error: null, reading: false, outdated: true, read: 0, refreshed: 0 },  // GET /api/flows/meta: see routine-meta.js
     routinesGuard: { mayLeave: () => true, hasUnsaved: () => false },  // given by edit.js: see guardRoutines()
     editor: {
@@ -147,7 +150,7 @@ function fresh() {
     railOpener: null,  // the button that opened the right column
     lastNotification: 0,  // the id of the newest one
     flash: null,  // what flashes in the title: { text, ofRun, stop }
-    drafts: {},  // sessionId -> { text, image }, 'run:<run id>' -> { text }
+    drafts: {},  // sessionId -> { text, image }, 'run:<run id>' and 'ask:<run id>' -> { text }
     boxSession: null,  // whose draft is in the message box
     boxImage: null,
     mention: null,  // the open @ list: { ids, index, start }
@@ -220,7 +223,17 @@ function loadSessionMeta() {
   } catch {}
 }
 
+export function saveAskRole(role) {
+  state.askRole = role;
+  try { localStorage.setItem(ASK_STORAGE_KEY, JSON.stringify(role)); } catch {}
+}
+
+function loadAskRole() {
+  try { state.askRole = JSON.parse(localStorage.getItem(ASK_STORAGE_KEY)) ?? undefined; } catch {}
+}
+
 export function loadStored() {
   loadMessages();
   loadSessionMeta();
+  loadAskRole();
 }

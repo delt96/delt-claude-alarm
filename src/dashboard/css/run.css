@@ -99,6 +99,8 @@
 .acts > .next { margin-left: auto; }
 .ended { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 10px var(--gut); }
 .ended > b { font-weight: 600; }
+#runDock:has(#runQuiet:not([hidden])) .ended { border-top: 1px solid var(--rule); }
+#runDock:has(#askBox:not([hidden])) .ended { border-bottom: 1px solid var(--rule); }
 .ended-acts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-left: auto; }
 .answerbox { display: grid; gap: 10px; }
 .answerbox .field { min-height: 62px; max-height: 24vh; field-sizing: content; }
@@ -149,6 +151,9 @@
   .acts > .next { flex-basis: 100%; margin: 0; }
   .answerbox .acts > .next { flex-basis: 100%; }
   .answerbox .acts > .btn.go { margin-left: auto; }
+  /* The model and the buttons share a line, and what is said of the model stands under it. */
+  #askModel { flex: 1 1 120px; min-width: 0; }
+  #askNote { order: 1; }
   /* A thin bar, with the name of the present step alone. The border is part of the button, so that it stays 44px high. */
   .strip { gap: 3px; padding: 0 0 2px; }
   .strip, .segs { align-items: center; }
