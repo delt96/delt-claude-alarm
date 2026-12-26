@@ -53,6 +53,8 @@ export interface AgentResult {
   durationMs: number;
   terminationConfirmed: boolean;
   denied: Array<{ tool: string | null; detail: string }>;
+  /** Whether text is the finished answer, whatever the status: a stop can come after it and before the call ends. */
+  wholeAnswer?: boolean;
 }
 
 export type AgentRunner = (req: AgentRequest) => Promise<AgentResult>;
@@ -339,6 +341,7 @@ async function runCodexAgent(req: AgentRequest, d: Resolved): Promise<AgentResul
       durationMs: Date.now() - started,
       terminationConfirmed: r.turnEnded,
       denied: [],
+      wholeAnswer: r.wholeAnswer,
     };
   } catch (err) {
     if (err instanceof TurnStartUnconfirmed) return { ...failed(err.message, started, false), threadRef: { ai: 'codex', id: err.threadId } };
@@ -400,6 +403,7 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
       durationMs: Date.now() - started,
       terminationConfirmed: await allEnded(handles, d),
       denied: r.deniedTools,
+      wholeAnswer: r.wholeAnswer,
     };
   } catch (err) {
     await Promise.all(reports);
@@ -573,6 +577,7 @@ async function runClaudeAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
     durationMs: Date.now() - started,
     terminationConfirmed: await allEnded(handles, d),
     denied: deniedOf(result),
+    wholeAnswer: result !== null && !result.is_error && violation === null,
   };
 }
 

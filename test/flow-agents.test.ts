@@ -526,6 +526,29 @@ test('an abort interrupts every runner, and an end the check cannot confirm leav
   assert.deepEqual(confirmed, claudeProbe.handles);
 });
 
+test('every runner says whether the answer of a stopped call was whole', async () => {
+  const codexSays = async (wholeAnswer: boolean) => (await makeAgentRunner({ runCodex: fakeCodex(codexResult({ status: 'interrupted', wholeAnswer })).fn })(request()[0])).wholeAnswer;
+  assert.deepEqual([await codexSays(true), await codexSays(false)], [true, false]);
+  const geminiSays = async (wholeAnswer: boolean) => (await makeAgentRunner({
+    runGemini: fakeGemini(async () => geminiResult({ status: 'interrupted', wholeAnswer })).fn,
+  })(request({ ai: 'gemini', model: 'gemini-4-neon-high', effort: 'high' })[0])).wholeAnswer;
+  assert.deepEqual([await geminiSays(true), await geminiSays(false)], [true, false]);
+
+  const claudeStopped = async (scenario: string, afterResult: boolean) => {
+    const ac = new AbortController();
+    const [req] = request({
+      ai: 'claude', model: 'opus', effort: 'high', signal: ac.signal,
+      onProgress: (line) => { if (line === (afterResult ? 'tool AfterResult' : 'session sess-1')) ac.abort(); },
+    });
+    const r = await claudeRunner(scenario).runner(req);
+    return [r.status, r.text, r.wholeAnswer];
+  };
+  assert.deepEqual(await claudeStopped('result-hang', true), ['interrupted', 'echo:Do the task', true]);
+  assert.deepEqual(await claudeStopped('error-hang', true), ['interrupted', 'API Error: overloaded', false]);
+  assert.deepEqual(await claudeStopped('hang', false), ['interrupted', null, false]);
+  assert.equal((await claudeRunner('ok').runner(request({ ai: 'claude', model: 'opus', effort: 'high' })[0])).wholeAnswer, true);
+});
+
 const T0 = '2026-12-18T01:00:00.0000000Z';
 const T1 = '2026-12-18T01:00:01.0000000Z';
 const T2 = '2026-12-18T01:00:02.0000000Z';

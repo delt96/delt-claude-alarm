@@ -23,6 +23,13 @@ rl.once('line', (line) => {
     setTimeout(() => {}, 60_000);
     return;
   }
+  if (scenario === 'result-hang' || scenario === 'error-hang') {
+    result(scenario === 'error-hang' ? { status: 'ERROR', error: 'quota', response: 'half' } : { response: 'done' });
+    // Tells the test that the result has been read.
+    step({ state: 'ACTIVE', step_type: 'tool', tool_name: 'after_result' });
+    setTimeout(() => {}, 60_000);
+    return;
+  }
   if (scenario === 'ok') {
     step({ state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: {} } });
     step({ state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: {}, output: 'x' } });

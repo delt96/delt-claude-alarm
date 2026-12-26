@@ -29,6 +29,8 @@ export interface GeminiRunResult {
   usage: unknown;
   durationMs: number;
   agy: { version: string | null };
+  // Whether finalText came with a successful result: a stop that came too late still reads as interrupted. Not in the CLI output.
+  wholeAnswer?: boolean;
 }
 
 const MINUTE = 60_000;
@@ -145,6 +147,7 @@ export async function runGeminiTask(opts: {
   let structured: unknown = null;
   let usage: unknown = null;
   let sawResult = false;
+  let wholeAnswer = false;
   let lastStderr: string | null = null;
   const deniedTools: GeminiRunResult['deniedTools'] = [];
   const stderrDenials: GeminiRunResult['deniedTools'] = [];
@@ -174,6 +177,7 @@ export async function runGeminiTask(opts: {
       sawResult = true;
       conversationId = r.conversation_id ?? conversationId;
       status = r.status === 'SUCCESS' ? 'completed' : 'failed';
+      wholeAnswer = r.status === 'SUCCESS';
       error = status === 'completed' ? null : typeof r.error === 'string' ? r.error : `agy status ${r.status}`;
       const text = typeof r.response === 'string' ? r.response.trimEnd() : '';
       finalText = text || null;
@@ -233,6 +237,7 @@ export async function runGeminiTask(opts: {
     usage,
     durationMs: Date.now() - started,
     agy: { version: await versionPromise },
+    wholeAnswer,
   };
 }
 
@@ -314,7 +319,7 @@ export async function geminiRunFromCli(argv: string[], io: RunIo): Promise<numbe
     return 2;
   }
   try {
-    const result = await runGeminiTask(task);
+    const { wholeAnswer: _, ...result } = await runGeminiTask(task);
     io.out(`${JSON.stringify(result, null, 2)}\n`);
     return result.status === 'completed' ? 0 : 1;
   } catch (err) {

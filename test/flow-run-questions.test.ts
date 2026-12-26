@@ -268,19 +268,34 @@ test('stopping ends the call, and an answer that made it is kept', async (t) => 
   assert.deepEqual([none.status, none.answer, none.error, none.termination], ['stopped', undefined, undefined, 'confirmed']);
   const made = await stopped({ status: 'completed', text: '다 쓴 답', error: null });
   assert.deepEqual([made.status, made.answer], ['done', '다 쓴 답']);
-  // Claude and Gemini end as interrupted even when their final answer was already there.
-  const late = await stopped({ status: 'interrupted', text: '막 끝난 답' });
-  assert.deepEqual([late.status, late.answer], ['done', '막 끝난 답']);
   assert.throws(() => fx.engine.stopQuestion(id, 'nope'), (err: any) => err.code === 'not_found');
   assert.throws(() => fx.engine.stopQuestion('nope', 'q'), (err: any) => err.code === 'not_found');
 });
 
-test('what Codex had said when it was stopped is not an answer', async (t) => {
+test('a stopped call keeps its answer only when the runner says it was whole', async (t) => {
   const { fx, id } = await finished(t);
-  holdQuestion(fx, { status: 'interrupted', text: '먼저 기록을 보겠습니다' });
-  fx.engine.stopQuestion(id, await fx.engine.askRun(id, CODEX));
-  const [q] = (await settled(fx, id)).questions!;
-  assert.deepEqual([q.status, q.answer], ['stopped', undefined]);
+  for (const model of [ASK, CODEX]) {
+    for (const wholeAnswer of [true, false, undefined]) {
+      holdQuestion(fx, { status: 'interrupted', text: '글', wholeAnswer });
+      fx.engine.stopQuestion(id, await fx.engine.askRun(id, model));
+      const q = (await settled(fx, id)).questions!.at(-1)!;
+      assert.deepEqual([q.status, q.answer], wholeAnswer ? ['done', '글'] : ['stopped', undefined]);
+    }
+  }
+});
+
+test('a question the person stopped stays stopped when the hub stops before its call ends', async (t) => {
+  const { fx, id } = await finished(t);
+  const end = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'question' ? end.promise : undefined);
+  fx.engine.stopQuestion(id, await fx.engine.askRun(id, ASK));
+  const stopping = fx.engine.stop();
+  const cut = fx.get(id).questions![0];
+  assert.deepEqual([cut.status, cut.error, typeof cut.endedAt], ['stopped', undefined, 'number']);
+  end.resolve({ status: 'interrupted', text: null });
+  await stopping;
+  const q = fx.get(id).questions![0];
+  assert.deepEqual([q.status, q.error, q.termination], ['stopped', undefined, 'confirmed']);
 });
 
 test('a call whose end is not known holds back the cleanup until it is released', async (t) => {

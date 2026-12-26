@@ -46,10 +46,9 @@ const conflict = (message: string) => new FlowError('conflict', message);
 export const isAsking = (run: FlowRun) => (run.questions ?? []).some(({ status }) => status === 'running');
 export const isOpenQuestion = (q: RunQuestion) => q.status !== 'running' && (q.termination === 'running' || q.termination === 'unconfirmed');
 
-function answerOf(result: AgentResult, ai: Ai): string | null {
-  // Claude and Gemini give a text only with their final result, so one that came with the interruption is whole.
-  // Codex gives the last thing it said, which may be a remark on the way.
-  const whole = result.status === 'completed' || (result.status === 'interrupted' && ai !== 'codex');
+function answerOf(result: AgentResult): string | null {
+  // The text of an interrupted call may also be a remark on the way or an error, so the runner has to say that it is whole.
+  const whole = result.status === 'completed' || (result.status === 'interrupted' && result.wholeAnswer === true);
   return whole && result.text && !isBlank(result.text) ? result.text : null;
 }
 
@@ -145,9 +144,13 @@ export class RunQuestions {
   private cutQuestions(run: FlowRun): void {
     for (const q of run.questions ?? []) {
       if (q.status !== 'running') continue;
+      q.endedAt = this.deps.now();
+      if (this.live.get(q.id)?.stopped) {
+        q.status = 'stopped';
+        continue;
+      }
       q.status = 'failed';
       q.error = CUT_BY_RESTART;
-      q.endedAt = this.deps.now();
     }
   }
 
@@ -204,7 +207,7 @@ export class RunQuestions {
       result = { status: 'failed', text: null, structured: null, error: messageOf(err), threadRef: null, durationMs: 0, terminationConfirmed: false, denied: [] };
     }
     this.removeChanges(runId);
-    const answer = answerOf(result, req.ai);
+    const answer = answerOf(result);
     const error = result.status === 'completed' ? refusedError(result.denied, 'AI 답이 비어 있음') : result.error ?? CALL_FAILURE[result.status];
     const { stopped } = call;
     const endedAt = this.deps.now();
@@ -216,7 +219,7 @@ export class RunQuestions {
         q.answer = answer;
         delete q.error;
       } else if (q.status === 'running') {
-        // Anything else was cut by the stopping hub and says so already.
+        // Any other status was given by the stopping hub.
         q.status = stopped ? 'stopped' : 'failed';
         if (!stopped) q.error = error;
       }

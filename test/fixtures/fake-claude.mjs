@@ -50,6 +50,13 @@ process.stdin.on('end', () => {
       break;
     case 'no-result':
       break;
+    case 'result-hang':
+    case 'error-hang':
+      result(scenario === 'error-hang' ? { is_error: true, result: 'API Error: overloaded' } : {});
+      // Tells the test that the result has been read.
+      emit({ type: 'assistant', session_id: 'sess-1', message: { content: [{ type: 'tool_use', name: 'AfterResult', input: {} }] } });
+      hang();
+      break;
     case 'extra-tools':
     case 'mcp-server':
     case 'structured-tool':

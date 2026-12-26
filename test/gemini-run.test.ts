@@ -137,6 +137,27 @@ test('an abort is interrupted', async () => {
   }
 });
 
+test('wholeAnswer tells a successful result from an error, also when agy was stopped after it', async () => {
+  const stopped = async (scenario: string) => {
+    const children: ChildProcess[] = [];
+    const killTree: any = async (c: ChildProcess) => { c.kill(); };
+    killTree.track = async () => {};
+    const abort = new AbortController();
+    try {
+      const r = await runGeminiTask({
+        ...base, signal: abort.signal, spawnFn: fakeSpawn(scenario, undefined, children), killTree,
+        progress: (line) => { if (line === 'tool after_result') abort.abort(); },
+      });
+      return [r.status, r.finalText, r.wholeAnswer];
+    } finally {
+      for (const c of children) c.kill();
+    }
+  };
+  assert.deepEqual(await stopped('result-hang'), ['interrupted', 'done', true]);
+  assert.deepEqual(await stopped('error-hang'), ['interrupted', 'half', false]);
+  assert.equal((await runGeminiTask({ ...base, spawnFn: fakeSpawn('noresult') })).wholeAnswer, false);
+});
+
 function makeIo(scenario: string, files: Record<string, string> = {}, stdin = 'Do the task'): RunIo & { stdout: string; stderr: string } {
   const io: any = {
     stdout: '',
@@ -166,6 +187,7 @@ test('geminiRunFromCli exit codes', async () => {
   const ok = makeIo('ok');
   assert.equal(await geminiRunFromCli(['--brief', '-'], ok), 0);
   assert.equal(JSON.parse(ok.stdout).status, 'completed');
+  assert.deepEqual(Object.keys(JSON.parse(ok.stdout)), ['conversationId', 'status', 'error', 'finalText', 'result', 'deniedTools', 'usage', 'durationMs', 'agy']);
   assert.match(ok.stderr, /\[gemini run\] tool run_command/);
 
   const fail = makeIo('fail');

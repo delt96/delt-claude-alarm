@@ -444,6 +444,28 @@ test('an interrupt confirmed by turn/completed reports turnEnded', async () => {
   assert.equal(r.turnEnded, true);
 });
 
+test('wholeAnswer tells an answer that was done from what was said on the way, also when the turn was stopped', async () => {
+  const stoppedBy = async (status: string, error: unknown = null) => {
+    const d = await startDaemon();
+    d.handle('turn/interrupt', (p) => {
+      finishTurn(d, p.turnId, 'text', status, error);
+      return {};
+    });
+    const ac = new AbortController();
+    const running = run(d, { signal: ac.signal });
+    await until(() => d.calls('turn/start').length > 0);
+    ac.abort();
+    const r = await running;
+    await d.stop();
+    return [r.status, r.finalText, r.wholeAnswer];
+  };
+  assert.deepEqual(await stoppedBy('completed'), ['interrupted', 'text', true]);
+  assert.deepEqual(await stoppedBy('interrupted'), ['interrupted', 'text', false]);
+  assert.deepEqual(await stoppedBy('completed', { message: 'boom' }), ['interrupted', 'text', false]);
+  const d = await startDaemon((dd) => finishTurn(dd, 'turn-1', 'ok'));
+  assert.equal((await run(d)).wholeAnswer, true);
+});
+
 test('losing the daemon after turn/start is failed with turnEnded false', async () => {
   const d = await startDaemon((dd) => setTimeout(() => dd.dropClient(), 20));
   const r = await run(d);
@@ -492,7 +514,9 @@ test('the CLI reads the brief and schema files, prints the result as JSON and ex
   assert.equal(d.calls('thread/start')[0].params.sandbox, 'danger-full-access');
   assert.equal('config' in d.calls('thread/start')[0].params, false);
   assert.equal(d.calls('turn/start')[0].params.input[0].text, 'Implement it');
-  assert.deepEqual(JSON.parse(c.out.join('')).result, { status: 'DONE' });
+  const printed = JSON.parse(c.out.join(''));
+  assert.deepEqual(printed.result, { status: 'DONE' });
+  assert.deepEqual(Object.keys(printed), ['threadId', 'turnId', 'status', 'error', 'result', 'finalText', 'approvals', 'durationMs', 'codex', 'turnEnded']);
   assert.ok(c.err.some((l) => l.startsWith('[codex run] turn turn-1 started')));
 });
 

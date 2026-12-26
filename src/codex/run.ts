@@ -47,6 +47,8 @@ export interface CodexRunResult {
   codex: { userAgent: string | null };
   // True when no turn started or turn/completed arrived.
   turnEnded: boolean;
+  // Whether finalText is the answer of a turn that was done: a stop that came too late still reads as interrupted. Not in the CLI output.
+  wholeAnswer?: boolean;
 }
 
 // turn/start was sent but no reply came (lost connection, timeout): the daemon may have started the turn.
@@ -368,6 +370,7 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
       durationMs: Date.now() - started,
       codex: { userAgent: init.userAgent ?? null },
       turnEnded: ended !== null,
+      wholeAnswer: ended?.status === 'completed' && !ended.error,
     };
   } catch (err) {
     if (!turnSent && opts.signal?.aborted) return interrupted();
@@ -528,7 +531,7 @@ export async function runFromCli(argv: string[], io: RunIo): Promise<number> {
     return 2;
   }
   try {
-    const result = await runCodexTask(task);
+    const { wholeAnswer: _, ...result } = await runCodexTask(task);
     io.out(`${JSON.stringify(result, null, 2)}\n`);
     return result.status === 'completed' ? 0 : 1;
   } catch (err) {
