@@ -257,6 +257,30 @@ export type ConductorEntry = {
   applied: 'auto' | 'opinion' | 'person' | 'failed';
 };
 
+export type QuestionRead = {
+  // ai: this AI cannot read files. gone: the repository is off the list, moved or missing.
+  code: 'worktree' | 'repo' | 'ai' | 'gone';
+  // none: the run changed nothing. lost: its commits could not be found.
+  changes: 'whole' | 'cut' | 'none' | 'lost';
+  docsMissing?: number;
+};
+
+export type RunQuestion = {
+  id: string;
+  text: string;
+  at: number;
+  ai: Ai;
+  model: string;
+  effort: string;
+  status: 'running' | 'done' | 'failed' | 'stopped';
+  read: QuestionRead;
+  answer?: string;
+  error?: string;
+  endedAt?: number;
+  handles: AgentHandle[];
+  termination: Attempt['termination'];
+};
+
 // finishedAt marks a run the user can no longer resume (done, cancelled, user-aborted); a run aborted by
 // restart recovery has no finishedAt and waits for the user. The in-flight "busy" flag lives in engine
 // memory only: persisted, it would survive a hub crash and turn every later request into a 409.
@@ -295,6 +319,8 @@ export type FlowRun = {
     rulings?: Record<string, 'fix' | 'keep'>;
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };
+  questions?: RunQuestion[];
+  lastCommit?: string; // Tip of the run branch, kept when the cleanup deletes it. Absent in runs cleaned up before it was recorded.
   card?: 'open' | 'closed'; // Absent only in runs that ended before it was recorded.
   pauseSeq: number;
   createdAt: number;

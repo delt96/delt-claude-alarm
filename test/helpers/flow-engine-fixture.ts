@@ -35,10 +35,10 @@ export const PLAN_TEXT = [
   '완료 조건: 둘째 작업이 끝남',
 ].join('\n');
 
-export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review' | 'conductor' | 'helper' | 'judge' | 'loop';
+export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review' | 'conductor' | 'helper' | 'judge' | 'loop' | 'question';
 
 // Each key is read once the task that adds it to BRIEF_HEAD lands; until then the lookup finds nothing.
-const SIDE_ROLES = ['conductor', 'helper', 'judge', 'loop'] as const;
+const SIDE_ROLES = ['conductor', 'helper', 'judge', 'loop', 'question'] as const;
 
 export function roleOf(req: AgentRequest): Role {
   const heads: Partial<Record<Role, string>> = BRIEF_HEAD;

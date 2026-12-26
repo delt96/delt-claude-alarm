@@ -574,6 +574,9 @@ export class FlowEngine extends EventEmitter {
         || (run.repoPath && this.wt.repositoryKey(repoPath) !== run.repoKey)) {
         throw bad(`기록된 저장소 경로를 확인할 수 없음: ${run.repoId}`);
       }
+      // Saved before the removal: one that breaks off halfway can leave a folder the next cleanup cannot read.
+      const lastCommit = run.worktree && await this.wt.headOf(run.worktree).catch(() => undefined);
+      if (lastCommit) this.write(runId, (r) => { r.lastCommit = lastCommit; });
       await this.wt.removeRunWorktree(repoPath, runId);
       this.write(runId, (r) => {
         delete r.worktree;

@@ -121,6 +121,7 @@ export const BRIEF_HEAD = {
   helper: '도움 요청이다. 다른 AI가 작업 중에 의견을 묻는다. 파일을 만들거나 고치지 않고 답만 한다.',
   loop: '반복 구현 단계다. 지금 폴더(이 실행의 worktree)에서 아래 성공 목표를 향해 한 바퀴 작업한다. 커밋은 하지 않는다(허브가 바퀴마다 커밋한다).',
   judge: '판정 단계다. 아래 성공 목표가 지금 worktree에서 이뤄졌는지 본다. 파일을 만들거나 고치지 않는다.',
+  question: '끝난 실행에 대한 질문이다. 아래 기록과 읽을 수 있는 파일을 보고 답한다. 파일을 만들거나 고치지 않는다. 확인한 것과 짐작한 것을 구분하고, 알 수 없는 것은 알 수 없다고 적는다.',
 };
 
 const SEVERITIES = new Set(['critical', 'important', 'minor']);
@@ -355,9 +356,9 @@ export const join = (parts: string[]) => parts.filter((p) => p !== '').join('\n\
 export const REPORT_MAX = 6_000;
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
-export function clipReport(text: string): string {
-  const cut = text.length > REPORT_MAX;
-  const body = cut ? text.slice(0, REPORT_MAX - 20).replace(/[\uD800-\uDBFF]$/, '') : text;
+export function clipReport(text: string, max = REPORT_MAX): string {
+  const cut = text.length > max;
+  const body = cut ? text.slice(0, max - 20).replace(/[\uD800-\uDBFF]$/, '') : text;
   let open: string | undefined;
   for (const line of body.split('\n')) {
     const fence = FENCE.exec(line);
@@ -983,7 +984,7 @@ function summaryReports(step: StepState, tasks: PlanTask[], loop: boolean): stri
   return blocks.length === 0 ? '' : join(['## 작업자 보고', ...blocks.map((b) => `### ${b.head} (${b.by})\n\n${b.text}`)]);
 }
 
-function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]): string {
+export function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanTask[]): string {
   const step = run.steps[node.id];
   if (node.implement?.mode === 'loop') {
     const rounds = [`# 구현 결과: ${node.label}`, '', ...(step.loop?.rounds ?? []).map(roundSummaryLine)].join('\n');

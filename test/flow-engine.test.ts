@@ -801,6 +801,26 @@ test('(l) cleanup is refused for an unfinished run and removes the worktree once
   assert.deepEqual(fx.wt.removed, [id]);
 });
 
+test('cleaning up keeps the last commit, and goes on when it cannot be read', async (t) => {
+  const fx = setup(t);
+  const cleaned = async (unreadable: boolean) => {
+    const { id } = await fx.start();
+    const { worktree } = await fx.pauseOf(id, 'chat');
+    await fx.engine.cancel(id);
+    fx.wt.head = 'tip1';
+    if (unreadable) fx.wt.headErrors.add(worktree!);
+    await fx.engine.cleanup(id);
+    assert.ok(fx.wt.removed.includes(id));
+    return fx.get(id);
+  };
+  const kept = await cleaned(false);
+  assert.deepEqual([kept.lastCommit, kept.worktree], ['tip1', undefined]);
+  await fx.engine.cleanup(kept.id);
+  assert.equal(fx.get(kept.id).lastCommit, 'tip1');
+  const unread = await cleaned(true);
+  assert.deepEqual(['lastCommit' in unread, unread.worktree], [false, undefined]);
+});
+
 test('(m) changes made while an agent call is pending survive the call ending', async (t) => {
   const fx = setup(t);
   const hold = deferred<Partial<AgentResult>>();
