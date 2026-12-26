@@ -67,7 +67,7 @@ claude-alarm hub stop
 claude-alarm hub start -d
 ```
 
-Until a hub from 1.22 is restarted, routines do not show in the session list: you can edit them on the **Routines** page, but a run that waits for you can be answered only after the restart. A hub from before 1.22 only says that a new version is installed. A Claude session that is still open keeps the channel server it started with: an older one does not tell the hub what you answered in the terminal, so its requests stay on the dashboard until you click **Already answered**. Reload dashboard tabs that were open; in an old one the **Routines** page no longer works.
+Until a hub from 1.22 is restarted, routines do not show in the session list: you can edit them on the **Routines** page, but a run that waits for you can be answered only after the restart. A hub from before 1.22 only says that a new version is installed. A Claude session that is still open keeps the channel server it started with: an older one does not tell the hub what you answered in the terminal, so its requests stay on the dashboard until you click **Already answered**. Reload dashboard tabs that were open; in an old one the **Routines** page no longer works. A hub from 1.23 or 1.24 that was not restarted has no box for [questions about a finished run](#ask-about-a-finished-run); the rest of the routines works as before.
 
 ## Message Flow
 
@@ -121,9 +121,20 @@ If several tasks of a run wait, their cards stand below each other while the oth
 
 **Long texts open in a large window**: plans, reviews, reports and answers, with a table of contents, the earlier versions and the source. A document that waits for approval can be approved, or sent back, right there. **Run details** opens the same window with the settings of each step, every AI call, the decisions of the conductor and the history. When a run has ended, its worktree and branch can be cleaned up there; that also deletes commits you have not merged.
 
-**Notices**: when a run waits for you, or finishes, a notice goes to the desktop, to webhooks and to Telegram, once for each wait. It names the situation, the routine, the repository and the step, and never the request or an error text. Answer in the dashboard: a reply to such a notice on Telegram is not passed on to any session, and the bot tells you so. A step where you talk with the AI shows only on the dashboard, and so does a run that you cancel or stop yourself.
+**Notices**: when a run waits for you, or finishes, a notice goes to the desktop, to webhooks and to Telegram, once for each wait. It names the situation, the routine, the repository and the step, and never the request or an error text. Answer in the dashboard: a reply to such a notice on Telegram is not passed on to any session, and the bot tells you so. A step where you talk with the AI shows only on the dashboard, and so does a run that you cancel or stop yourself. The answer to a [question about a finished run](#ask-about-a-finished-run) is also told only there: under **Notifications**, and as a number in the row of the run, unless you have its conversation open.
 
 The AIs that a routine calls have no session of their own in the list; the run shows what they do.
+
+#### Ask about a finished run
+
+Below the conversation of a run that has ended there is a box for questions, such as why something was done one way or what is still open. It is there for a run that is done and for one you cancelled or stopped, but not for one that failed or was cut off and still waits for your decision. Write, pick the model that answers and press Enter (Shift+Enter for a new line).
+
+- **It only reads.** The model is called without the right to write, and the result of the run and the time it took stay as they are. Another run can work in the same repository meanwhile.
+- **What it sees**: the record of the run (the request, the documents, the talk, the decisions and errors, the report, the changes in the code and the earlier questions with their answers), shortened where it is long, and the code. That is the worktree of the run while it exists, and after the cleanup the present code of the repository, which may have changed since. If the repository was removed from the list, moved or deleted, only the record is left. A line above each answer says what was read, and whether the changes could be shown only in part or not recovered.
+- **Codex cannot read the code.** It answers from the record alone, with only the first part of a long change.
+- **One question at a time.** **Stop** ends the one that is being answered, and after 20 minutes it ends by itself. A question that got no answer, also because the hub was restarted, stays in the conversation with the reason; **Ask again** sends it once more to the model picked now. The worktree can't be cleaned up while a question is being answered.
+- **Limits**: a model whose AI has reached its **Pause before the limit** (see [Settings](#settings)), or has used its week, is not called. The box says why; pick a model of another AI. A question does not wait for the reset.
+- **A run whose card you closed** can still be asked: open it from **Past runs** and click **Open the conversation**. Its answer comes only as a notification, and the card stays closed.
 
 ### Settings
 
@@ -137,7 +148,7 @@ Click **Settings** at the bottom of the list. It has four tabs: **General**, **R
 
 **Routine**
 
-- **Use Routine**: turns on [routines](#routines) for multi-step work (design, plan, implement, review) with Claude, Codex and Gemini: runs in the list, **Past runs**, a tab in **New**, and **Routines** at the bottom of the list, where you edit them. It shows in a dashboard opened on the hub PC at `localhost` or `127.0.0.1`, not in one opened at the hub's own network address, from another PC or this one. A dashboard opened through a tunnel or proxy running on the hub PC does show it. Routine can't be turned off while a run is in progress. A run that waits for your input is kept and comes back when you turn Routine on again. While it is on, four more settings show:
+- **Use Routine**: turns on [routines](#routines) for multi-step work (design, plan, implement, review) with Claude, Codex and Gemini: runs in the list, **Past runs**, a tab in **New**, and **Routines** at the bottom of the list, where you edit them. It shows in a dashboard opened on the hub PC at `localhost` or `127.0.0.1`, not in one opened at the hub's own network address, from another PC or this one. A dashboard opened through a tunnel or proxy running on the hub PC does show it. Routine can't be turned off while a run is in progress or a question about a finished one is being answered. A run that waits for your input is kept and comes back when you turn Routine on again. While it is on, four more settings show:
   - **AIs to use**: whether routines may use GPT and Gemini. Claude is always available. A routine that uses a model you turned off, or one that is not installed on this PC, does not start, and says why; the built-in routines use GPT.
   - **Pause before the limit**: for each AI, the 5-hour usage at which a routine stops calling its models (Claude 80%, GPT 80% and Gemini 85% to begin with; a week used to 100% also stops them, and a Gemini chat step stops once less than 30% of its week is left, whatever these say). The 5-hour value under **Usage** turns red at the same percentage. The run waits in the list, and you choose below its conversation: continue by itself after the reset, go on at once **With another model** or **Past the limit** or, for a review step, **Without this review**.
   - **Repositories**: the git repositories routines can work in. Enter the full path of a folder and click **Add**. If the folder is not a repository itself, the ones up to two levels inside it are listed, so you can pick several and add them at once. **Remove** only takes it off this list; a repository used by an unfinished run stays until that run ends.
