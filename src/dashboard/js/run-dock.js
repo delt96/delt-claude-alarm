@@ -4,11 +4,12 @@ import { isCopiedWait, pauseActions, rulingsReady, rulingValue, runActions, task
 import { actionName } from './flow-text.js';
 import { formatDuration } from './format.js';
 import { t } from './i18n.js';
-import { guardClicks, isOutdated, isResting, lock, restClicks } from './presses.js';
+import { guardClicks, isOutdated, lock, restClicks } from './presses.js';
 import { closeReader, openReader } from './reader.js';
 import { refresh, register } from './render.js';
-import { cancelRun, chooseLimit, confirmTalk, decide, isAnswering, resolvePause, say, unsent } from './run-answers.js';
+import { cancelRun, chooseLimit, confirmTalk, decide, isAnswering, isSendingQuestion, resolvePause, say } from './run-answers.js';
 import { drawAsk, initAsk, pressAsk, questionBeingAnswered } from './run-ask.js';
+import { draftOf, drawDraft, initDraft, sendDraft, unsent } from './run-drafts.js';
 import { fillPicks, fillRulings, findingHtml, limitHtml, limitOf, picksOf, rulingsHtml, waitKey } from './run-limits.js';
 import { reviewHistory, timeline } from './run-timeline.js';
 import { dotted, modelsText, toneHtml } from './run-view.js';
@@ -26,7 +27,6 @@ const IN_DETAILS = ['cleanup', 'release'];
 const AT_WORK = ['running', 'reviewing', 'merge_wait'];
 
 const draftKey = (runId) => `run:${runId}`;
-const draftOf = (runId) => state.drafts[draftKey(runId)]?.text ?? '';
 const isOff = (runId) => !state.connected || isAnswering(runId);
 
 function taskStopsOf(run, step) {
@@ -231,8 +231,9 @@ function drawWait(run, stops, talk) {
   const isBusy = run !== null && run.finishedAt === undefined && !stops.length && !talk;
   const isJudged = stops.length > 0 && !isMine;
   const question = questionBeingAnswered(run);
-  $('#runQuiet').hidden = !isBusy && !isJudged && !question;
-  const doing = question ? t('ask.answering', { who: roleText(question) })
+  const isAsking = run !== null && !question && state.connected && isSendingQuestion(run.id);
+  $('#runQuiet').hidden = !isBusy && !isJudged && !question && !isAsking;
+  const doing = question ? t('ask.answering', { who: roleText(question) }) : isAsking ? t('dock.sending')
     : isBusy ? dotted([t('dock.busy'), run.current && stepLabel(run, run.current)]) : '';
   setText($('#runDoing'), isJudged ? t('dock.judging') : doing);
   const startedAt = question ? question.at : isBusy ? run.steps[run.current]?.startedAt : undefined;
@@ -283,11 +284,8 @@ function drawSay(run, talk) {
   $('#sayBox').hidden = !talk;
   if (!talk) return;
   const { nodeId, visit } = talk;
-  const input = $('#sayInput');
-  const text = draftOf(run.id);
-  // Writing it anew would break off text that is being composed.
-  if (input.value !== text) input.value = text;
-  const isUnsent = text.trim() !== '';
+  drawDraft($('#sayInput'), draftKey(run.id));
+  const isUnsent = draftOf(draftKey(run.id)).trim() !== '';
   const next = isUnsent ? t('dock.unsent') : nextText(run, nodeId, 'dock.confirmNext');
   setText($('#sayNext'), visit === undefined ? t('dock.answering', talk) : next);
   for (const button of [$('#sayConfirm'), $('#saySend')]) {
@@ -422,17 +420,9 @@ function closeFix(runId) {
   $(state.reader ? '#readerFixOpen' : '#runCards [data-act="fix"]')?.focus({ preventScroll: true });
 }
 
-async function sendText({ node, visit }) {
+function sendText({ node, visit }) {
   const runId = state.selectedRun;
-  const text = draftOf(runId);
-  if (!text.trim() || !(await say(runId, node, Number(visit), text))) return;
-  keepDraft(runId, unsent(draftOf(runId), text));
-  refresh('runDock');
-}
-
-function keepDraft(runId, text) {
-  if (text) state.drafts[draftKey(runId)] = { text };
-  else delete state.drafts[draftKey(runId)];
+  return sendDraft(draftKey(runId), (text) => say(runId, node, Number(visit), text));
 }
 
 // The visit and the version are those that the button was drawn with, and not what the run has come to since.
@@ -524,18 +514,8 @@ function initFix() {
 }
 
 function initSay() {
-  const input = $('#sayInput');
-  input.addEventListener('input', () => {
-    keepDraft(state.selectedRun, input.value);
-    refresh('runDock');
-  });
-  input.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
-    event.preventDefault();
-    const button = $('#saySend');
-    // While it rests, an answer has only just come that the text was not written for.
-    if (!event.repeat && !button.disabled && !isResting('run')) void sendText(button.dataset);
-  });
+  const button = $('#saySend');
+  initDraft($('#sayInput'), button, { act: 'say', keyOf: draftKey, press: () => void sendText(button.dataset) });
 }
 
 export function initRunDock() {

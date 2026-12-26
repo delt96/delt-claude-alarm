@@ -28,6 +28,8 @@ export function isAnswering(runId) {
   return sent !== undefined && !(sent.done && (!run || sent.isOver(run)));
 }
 
+export const isSendingQuestion = (runId) => isAnswering(runId) && state.answering[runId].isQuestion;
+
 const redraw = () => refresh('runDock', 'reader');
 
 function unlock(runId, sent) {
@@ -36,7 +38,7 @@ function unlock(runId, sent) {
 
 // isSlow: the hub answers only when it is done, which can take longer than the lock. Unlocked before that, a second press
 // would be refused, though the first one is going to succeed.
-async function answer(runId, isOver, ask, isSlow = false) {
+async function answer(runId, isOver, ask, { isSlow = false, isQuestion = false } = {}) {
   if (isAnswering(runId)) return false;
   if (!state.connected) {
     state.runErrors[runId] = t('fail.noHub');
@@ -44,7 +46,7 @@ async function answer(runId, isOver, ask, isSlow = false) {
     return false;
   }
   delete state.runErrors[runId];
-  const sent = { isOver, done: false };
+  const sent = { isOver, done: false, isQuestion };
   state.answering[runId] = sent;
   const unlockLater = () => setTimeout(() => { unlock(runId, sent); redraw(); }, LOCK_MS);
   if (!isSlow) unlockLater();
@@ -67,11 +69,8 @@ function ask(message) {
   return new Promise((resolve) => { state.decisionsSent.push({ runId: message.runId, nodeId: message.nodeId, resolve }); });
 }
 
-// Something more can have been written until the hub answered.
-export const unsent = (now, sent) => (now.startsWith(sent) ? now.slice(sent.length) : now);
-
-const post = (runId, isOver, path, body = {}, isSlow = false) =>
-  answer(runId, isOver, () => request(`/api/flows/runs/${encodeURIComponent(runId)}/${path}`, body), isSlow);
+const post = (runId, isOver, path, body = {}, how = {}) =>
+  answer(runId, isOver, () => request(`/api/flows/runs/${encodeURIComponent(runId)}/${path}`, body), how);
 
 export function decide(runId, nodeId, visit, action, extra = {}) {
   return answer(runId, stopIsOver(nodeId, visit, extra.taskId), () => ask({ type: 'flow_decision', runId, nodeId, visit, action, ...extra }));
@@ -93,12 +92,12 @@ export const confirmTalk = (runId, nodeId, visit) => post(runId, stopIsOver(node
 export const cancelRun = (runId) => post(runId, runHasEnded, 'cancel');
 export const stopQuestion = (runId, questionId) =>
   post(runId, (run) => run.questions?.find(({ id }) => id === questionId)?.status !== 'running', 'question/stop', { questionId });
-export const cleanUp = (runId) => post(runId, runHasChanged(runId), 'cleanup', {}, true);
+export const cleanUp = (runId) => post(runId, runHasChanged(runId), 'cleanup', {}, { isSlow: true });
 
 // The hub answers once it has read what the run changed and has called the AI.
 export function askRun(runId, text, { ai, model, effort }) {
   const before = state.fullRuns[runId]?.run?.questions?.length ?? 0;
-  return post(runId, ({ questions = [] }) => questions.length > before, 'question', { text, ai, model, effort }, true);
+  return post(runId, ({ questions = [] }) => questions.length > before, 'question', { text, ai, model, effort }, { isSlow: true, isQuestion: true });
 }
 
 function takeResult({ runId, nodeId, ok, error }) {

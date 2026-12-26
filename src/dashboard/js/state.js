@@ -64,12 +64,13 @@ function fresh() {
     readerAsked: null,  // the document in the reader that a run waited for: { runId, artifactId }
     releasing: null,  // the calls whose release is being asked about: run id and visit
     readerFootShown: null,  // what the buttons under it were for
-    answering: {},  // run id -> { isOver, done }: an answer was sent, done once the hub took it; isOver(run) once the run shows it
+    answering: {},  // run id -> { isOver, done, isQuestion }: an answer or a question was sent, done once the hub took it; isOver(run) once the run shows it
     decisionsSent: [],  // those the hub has not answered yet: { runId, nodeId, resolve }
     runErrors: {},  // run id -> why its last answer was not taken
     closeErrors: {},  // run id -> why its card could not be closed, as request() tells it
     fixes: {},  // run id -> { open, visit, text, reworkTo }: what has to be changed, open only for the stop with that visit
     limitPicks: {},  // run id and the key of a limit wait -> { the blocked list of models, as JSON: the one that was picked, as JSON }
+    askOffered: {},  // run id -> the model that its question box showed last
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }
     canAsk: false,  // the hub takes questions about a run that has ended
     askRole: undefined,  // the model that was picked last for a question: { ai, model, effort }

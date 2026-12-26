@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import type { FlowRun, RunQuestion } from '../src/flow/types.js';
 import { flowMeta } from './helpers/editor.js';
 import { callOf, endedRun, openRoutines, questionOf, sddRun, talkingRun } from './helpers/routines.js';
+// @ts-expect-error plain browser module without types
+import { cleanUp } from '../src/dashboard/js/run-answers.js';
 
 // Clicks and Enter are not taken right after the buttons have changed, so every test says when time passes.
 const REST = 400;
@@ -88,6 +90,7 @@ test('an empty question is not sent, and what was written while the hub took it 
   await press(page, '#askSend');
   wait(6000);
   assert.equal(page.$('#askSend').disabled, true, 'the hub reads the changes first, which can take long');
+  assert.deepEqual([page.$('#runQuiet').hidden, page.text('#runDoing'), page.$('#runBusySince').hidden], [false, 'Sending…', true]);
   page.type('#askInput', 'Why? And then?');
   take();
   await page.key('Escape');
@@ -95,6 +98,18 @@ test('an empty question is not sent, and what was written while the hub took it 
   assert.equal(page.$('#askSend').disabled, true, 'the run does not show it yet');
   await page.push(withQuestions(workedRun(), running('q1')));
   assert.equal(page.$('#askSend').disabled, false);
+  assert.equal(page.text('#runDoing'), 'Opus high is answering');
+});
+
+test('nothing is said to be sent after a refusal, or while the folder is cleaned up', async () => {
+  const page = await openEnded();
+  page.reply(ASK, () => ({ status: 409, body: { error: 'x' } }));
+  page.type('#askInput', 'Why?');
+  await press(page, '#askSend');
+  assert.equal(page.$('#runQuiet').hidden, true);
+  page.reply('/api/flows/runs/r1/cleanup', (() => new Promise(() => {})) as any);
+  void cleanUp('r1');
+  assert.deepEqual([page.$('#askSend').disabled, page.$('#runQuiet').hidden], [true, true]);
 });
 
 test('what was left unsent in the talk of the run is not a question', async () => {
@@ -210,6 +225,32 @@ test('a model over its limit says why and can still be tried', async () => {
   page.type('#askInput', 'Why?');
   await press(page, '#askSend');
   assert.equal(posts(page).length, 1);
+});
+
+test('a list that failed for one AI hides nothing about the model of another', async () => {
+  const gemini = { list: [], readAt: null, error: 'agy를 찾지 못함' };
+  const page = await openEnded({
+    meta: { models: { ...MODELS, gemini } },
+    greet: () => [{ type: 'usage_limits', limits: { claude: { fiveHour: { usedPercent: 90 } }, codex: null, gemini: null } }],
+  });
+  assert.equal(page.text('#askNote'), 'Claude 5-hour 90% used. Pick another model');
+  pick(page, SOL);
+  assert.equal(page.text('#askNote'), 'Codex cannot read the code. It answers from the record the hub gives it');
+  const none = await openEnded({ meta: { models: { gemini } } });
+  assert.equal(none.text('#askNote'), 'The list of models could not be read: agy를 찾지 못함');
+});
+
+test('the model that was offered stays when the usage changes the order of the list', async () => {
+  const page = await openEnded({ run: endedRun() });
+  assert.equal(page.$('#askModel').value, JSON.stringify(SONNET), 'no model has worked, so the first one there is');
+  page.type('#askInput', 'Why?');
+  await page.receive({ type: 'usage_limits', limits: { claude: { fiveHour: { usedPercent: 95 } }, codex: null, gemini: null } });
+  assert.equal(page.$('#askModel').querySelector('option').value, JSON.stringify(SOL), 'Claude went to the end');
+  assert.equal(page.$('#askModel').value, JSON.stringify(SONNET));
+  page.reply('GET /api/flows/meta', () => ({ body: flowMeta({ models: { codex: MODELS.codex } }) }));
+  await page.receive({ type: 'flow_config' });
+  await page.key('Shift');
+  assert.equal(page.$('#askModel').value, JSON.stringify(SOL), 'it is gone');
 });
 
 test('Codex is said to see only the record', async () => {

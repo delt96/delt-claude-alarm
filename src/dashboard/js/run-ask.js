@@ -2,10 +2,11 @@ import { $, keyed, setText } from './dom.js';
 import { limitView, modelChoices, modelRows } from './flow-limits.js';
 import { attemptsOfRun, sameRole } from './flow-model.js';
 import { t } from './i18n.js';
-import { isResting, lock } from './presses.js';
+import { lock } from './presses.js';
 import { refresh } from './render.js';
 import { needMeta } from './routine-meta.js';
-import { askRun, isAnswering, stopQuestion, unsent } from './run-answers.js';
+import { askRun, isAnswering, stopQuestion } from './run-answers.js';
+import { drawDraft, initDraft, sendDraft } from './run-drafts.js';
 import { optionsHtml, whyNoModels } from './run-limits.js';
 import { dotted } from './run-view.js';
 import { chosenRun } from './runs.js';
@@ -13,12 +14,6 @@ import { saveAskRole, state } from './state.js';
 
 // Not the key of the talk of the run: what was left unsent there was not meant as a question.
 const draftKey = (runId) => `ask:${runId}`;
-const draftOf = (runId) => state.drafts[draftKey(runId)]?.text ?? '';
-
-function keepDraft(runId, text) {
-  if (text) state.drafts[draftKey(runId)] = { text };
-  else delete state.drafts[draftKey(runId)];
-}
 
 export const questionBeingAnswered = (run) => run?.questions?.find(({ status }) => status === 'running');
 
@@ -41,20 +36,24 @@ function drawModels(run) {
   const groups = modelChoices(modelRows(state.routineMeta.value, { writes: false }), limitOf);
   keyed(select, groups, { key: ({ ai }) => ai, html: optionsHtml });
   const roles = groups.flatMap(({ options }) => options.map(({ role }) => role));
-  const wanted = [state.askRole, firstRoleOf(run)].map((role) => role && roles.find((one) => sameRole(one, role))).find(Boolean) ?? roles[0];
+  // The order of the list changes with the usage, so what was offered comes before the first one there.
+  const wanted = [state.askRole, state.askOffered[run.id], firstRoleOf(run)].map((role) => role && roles.find((one) => sameRole(one, role))).find(Boolean) ?? roles[0];
+  if (wanted) state.askOffered[run.id] = wanted;
   const value = wanted ? JSON.stringify(wanted) : '';
   if (select.value !== value) select.value = value;
   select.hidden = !wanted;
 }
 
 function noteText(role) {
-  const { value, error } = state.routineMeta;
-  const failures = whyNoModels(state.routineMeta);
-  if (failures.length) return dotted(failures.map((reason) => t('limit.modelsFailed', { reason })));
-  if (!role && (value || error)) return t('ask.noModel');
-  const { blocked, reason } = role ? limitOf(role.ai) : {};
+  if (!role) {
+    const failures = whyNoModels(state.routineMeta);
+    if (failures.length) return dotted(failures.map((reason) => t('limit.modelsFailed', { reason })));
+    // Until the models have been read nothing is known to be missing.
+    return t(state.routineMeta.value ? 'ask.noModel' : 'ask.note');
+  }
+  const { blocked, reason } = limitOf(role.ai);
   if (blocked) return t('ask.over', { reason });
-  return t(role?.ai === 'codex' ? 'ask.noteCodex' : 'ask.note');
+  return t(role.ai === 'codex' ? 'ask.noteCodex' : 'ask.note');
 }
 
 export function drawAsk(run) {
@@ -62,10 +61,7 @@ export function drawAsk(run) {
   $('#askBox').hidden = !isOpen;
   if (!isOpen) return;
   needMeta();
-  const input = $('#askInput');
-  const text = draftOf(run.id);
-  // Writing it anew would break off text that is being composed.
-  if (input.value !== text) input.value = text;
+  drawDraft($('#askInput'), draftKey(run.id));
   drawModels(run);
   const role = roleOf($('#askModel').value);
   setText($('#askNote'), noteText(role));
@@ -82,34 +78,17 @@ export function drawAsk(run) {
   lock(again, isOff || !role);
 }
 
-async function sendDraft(runId, role) {
-  const text = draftOf(runId);
-  if (!text.trim() || !(await askRun(runId, text, role))) return;
-  keepDraft(runId, unsent(draftOf(runId), text));
-  refresh('runDock');
-}
-
 export function pressAsk(act) {
   const run = chosenRun();
   const role = roleOf($('#askModel').value);
-  if (act === 'ask') void sendDraft(run.id, role);
+  if (act === 'ask') void sendDraft(draftKey(run.id), (text) => askRun(run.id, text, role));
   else if (act === 'askAgain') void askRun(run.id, run.questions.at(-1).text, role);
   else if (act === 'stopAsk') void stopQuestion(run.id, questionBeingAnswered(run).id);
 }
 
 export function initAsk() {
-  const input = $('#askInput');
   const select = $('#askModel');
-  input.addEventListener('input', () => {
-    keepDraft(state.selectedRun, input.value);
-    refresh('runDock');
-  });
-  input.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
-    event.preventDefault();
-    const button = $('#askSend');
-    if (!event.repeat && !button.disabled && button.dataset.act === 'ask' && !isResting('run')) pressAsk('ask');
-  });
+  initDraft($('#askInput'), $('#askSend'), { act: 'ask', keyOf: draftKey, press: () => pressAsk('ask') });
   select.addEventListener('change', () => {
     saveAskRole(roleOf(select.value));
     refresh('runDock');
