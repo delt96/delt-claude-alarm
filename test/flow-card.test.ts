@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { flowCard, titleOf } from '../src/flow/card.js';
-import type { FlowRun, LimitWait, Pause, StepStatus, TaskPause, TaskState, TaskStatus } from '../src/flow/types.js';
+import type { FlowRun, LimitWait, Pause, RunQuestion, StepStatus, TaskPause, TaskState, TaskStatus } from '../src/flow/types.js';
 import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
 const task = (status: TaskStatus, pause?: TaskPause, over: Partial<TaskState> = {}): TaskState =>
@@ -32,6 +32,11 @@ function stopped(pause: Pause, over: Partial<FlowRun['steps'][string]> = {}): Fl
   Object.assign(run.steps.implement, { status: pause.kind === 'limit_wait' ? 'limit_wait' : 'awaiting', pause, ...over });
   return run;
 }
+const finishedRun = (over: Partial<FlowRun> = {}) => plannedRun({ status: 'done', current: null, finishedAt: 50, ...over });
+const question = (over: Partial<RunQuestion> = {}): RunQuestion => ({
+  id: 'q1', text: '왜?', at: 60, ai: 'claude', model: 'claude-m', effort: 'low', status: 'done',
+  read: { code: 'repo', changes: 'none' }, handles: [], termination: 'confirmed', ...over,
+});
 const fillOf = (run: FlowRun, id: string) => flowCard(run).path.find((step) => step.id === id)!.fill;
 
 test('the card says what waits for a person and since when', () => {
@@ -137,4 +142,12 @@ test('fills of a run that ended', () => {
   assert.deepEqual(ended('cancelled', 'cancelled'), ['done', 'skip', 'done', 'todo', 'todo']);
   assert.deepEqual(ended('aborted', 'aborted'), ['done', 'skip', 'done', 'fail', 'todo']);
   assert.deepEqual(ended('aborted', 'failed'), ['done', 'skip', 'done', 'fail', 'todo']);
+});
+
+test('an answer changes the card but does not make it wait', () => {
+  const run = finishedRun({ questions: [question({ status: 'running' }), question({ id: 'q2', status: 'done', answer: 'x' })] });
+  const card = flowCard(run);
+  assert.deepEqual(card.asked, { id: 'q2', status: 'done' });
+  assert.deepEqual(card.waits, []);
+  assert.equal(flowCard(finishedRun()).asked, undefined);
 });

@@ -28,6 +28,8 @@ export const FLOW_FEATURE = 'flow';
 // Goes with FLOW_FEATURE. A hub that was not restarted after an update serves the new pages without it:
 // its lists have no cards, and it refuses a chat answer that names its visit.
 export const FLOW_CARDS_FEATURE = 'flow_cards';
+// Sent together with FLOW_CARDS_FEATURE. A hub of 1.24.0 that was not restarted has no address for questions.
+export const FLOW_QUESTIONS_FEATURE = 'flow_questions';
 // Sent only to dashboard sockets that may use /api/settings, so it stays out of HUB_FEATURES too.
 export const FEATURE_SETTINGS = 'feature_settings';
 

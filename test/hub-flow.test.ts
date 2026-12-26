@@ -36,6 +36,7 @@ const META = '/api/flows/meta';
 const ASK = '/api/flows/ask';
 const ASK_INPUT = { ticket: 'ticket', helper: 'reviewer', brief: '질문\n본문' };
 const INPUT = { defId: 'sdd', instruction: '작업 지시', repoId: 'repo', docDirId: 'docs' };
+const QUESTION = { text: '왜 이렇게 했나요?', ai: 'claude', model: 'claude-m', effort: 'low' };
 const NO_MODELS: ModelSources = { codex: async () => [], gemini: async () => [] };
 const TERMINATION = { confirmEnded: async () => 'ended' as const, endHandle: async () => {} };
 
@@ -518,6 +519,11 @@ test('recovery gates HTTP writes and socket decisions while reads remain availab
     assert.equal(blocked.status, 409);
     assert.match((await blocked.json()).error, /복구 중/);
     assert.equal(checking, true);
+    for (const [path, body] of [['question', QUESTION], ['question/stop', { questionId: 'q1' }]] as const) {
+      const refused = await post(`${RUNS}/${run.id}/${path}`, body);
+      assert.equal(refused.status, 409, path);
+      assert.match((await refused.json()).error, /복구 중/);
+    }
     const client = await socket(t);
     const result = await decide(client, { runId: run.id, nodeId: 'chat', visit: 1, action: 'release' });
     assert.equal(result.ok, false);
@@ -800,6 +806,79 @@ test('a wait saved before the update goes on by itself once it is turned on', as
   assert.equal((await post(`${RUNS}/${id}/limit`, { nodeId: 'implement', visit: pause.visit, action: 'auto', on: true })).status, 200);
   const done = await until(() => detail(id), (r) => r.status === 'done');
   assert.deepEqual(done.decisions.map((d) => [d.nodeId, d.visit, d.action, d.by]), [['implement', pause.visit, 'auto_resume', 'auto']]);
+});
+
+async function cancelledRun(): Promise<FlowRun> {
+  const { id } = await startRun();
+  await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat');
+  assert.equal((await post(`${RUNS}/${id}/question`, QUESTION)).status, 409, 'a run that has not ended');
+  assert.equal((await post(`${RUNS}/${id}/cancel`)).status, 200);
+  return until(() => detail(id), (r) => r.finishedAt !== undefined);
+}
+
+test('a question goes to the engine and its answer comes with the run', async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start();
+  const { id } = await cancelledRun();
+  const local = await socket(t);
+  const remote = await socket(t, REMOTE);
+  const asked = await post(`${RUNS}/${id}/question`, QUESTION);
+  assert.equal(asked.status, 202);
+  const reply = await asked.json();
+  assert.deepEqual(Object.keys(reply), ['id']);
+  const { run, card } = await until(() => local.inbox.find((m) => m.type === 'flow_run' && m.card.asked?.status === 'done'), Boolean);
+  assert.deepEqual(card.asked, { id: reply.id, status: 'done' });
+  assert.equal(run.id, id);
+  const [{ text, ai, model, effort, answer }] = run.questions;
+  assert.deepEqual({ text, ai, model, effort }, QUESTION);
+  assert.match(answer, /^question answer/);
+  assert.equal(remote.inbox.some((m) => String(m.type).startsWith('flow_')), false);
+});
+
+test('a question with an unknown field or without a model is refused', async (t) => {
+  const asked: unknown[][] = [];
+  t.mock.method(FlowEngine.prototype, 'askRun', async (...args: unknown[]) => { asked.push(args); return 'q1'; });
+  await fixture(t).start();
+  const url = `${RUNS}/run1/question`;
+  for (const [body, error] of [
+    [{ ...QUESTION, extra: true }, /알 수 없는 필드: extra/],
+    [{ ...QUESTION, questionId: 'q1' }, /알 수 없는 필드: questionId/],
+    [{ ...QUESTION, text: undefined }, /text 값이/],
+    [{ ...QUESTION, text: ' \n' }, /text 값이/],
+    [{ ...QUESTION, text: 1 }, /text 값이/],
+    [{ ...QUESTION, ai: undefined }, /ai 값이 올바르지 않음/],
+    [{ ...QUESTION, ai: 'other' }, /ai 값이 올바르지 않음/],
+    [{ ...QUESTION, model: undefined }, /model 값이/],
+    [{ ...QUESTION, model: 4 }, /model 값이/],
+    [{ ...QUESTION, effort: undefined }, /effort 값이/],
+  ] as const) {
+    const res = await post(url, body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.match((await res.json()).error, error);
+  }
+  assert.deepEqual(asked, []);
+  assert.equal((await post(url, QUESTION)).status, 202);
+  assert.deepEqual(asked, [['run1', QUESTION]]);
+});
+
+test('a question is stopped by its id', async (t) => {
+  const fx = fixture(t, { clone: true });
+  fx.agent.script = (req, role) => (role === 'question' ? FakeAgent.untilAborted(req) : undefined);
+  await fx.start();
+  const { id } = await cancelledRun();
+  const { id: questionId } = await (await post(`${RUNS}/${id}/question`, QUESTION)).json();
+  const url = `${RUNS}/${id}/question/stop`;
+  assert.equal((await post(url)).status, 400);
+  assert.equal((await post(url, { questionId: '../q' })).status, 400);
+  assert.equal((await post(url, { questionId, text: 'x' })).status, 400);
+  assert.equal((await post(url, { questionId: 'nope' })).status, 404);
+  assert.equal((await detail(id)).questions?.[0].status, 'running');
+
+  const stopped = await post(url, { questionId });
+  assert.deepEqual([stopped.status, await stopped.json()], [200, { ok: true }]);
+  await until(() => detail(id), (r) => r.questions?.[0].status === 'stopped');
+  const again = await post(url, { questionId });
+  assert.deepEqual([again.status, await again.json()], [409, { error: '이미 끝난 질문' }]);
 });
 
 test('flow_decision carries rulings and refuses bad values', async (t) => {

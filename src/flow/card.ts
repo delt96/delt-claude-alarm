@@ -2,7 +2,7 @@ import { mainPath } from './definition.js';
 import { isCopiedWait, outOfChecks } from './limit-wait.js';
 import { planTasksOf } from './steps.js';
 import { isBlank, trimBlank } from './text.js';
-import type { FlowRun, LimitAuto, Pause, RunStatus, StepKind, StepState, TaskPause } from './types.js';
+import type { FlowRun, LimitAuto, Pause, RunQuestion, RunStatus, StepKind, StepState, TaskPause } from './types.js';
 
 const TITLE_MAX = 200;
 
@@ -41,6 +41,8 @@ export interface FlowCard {
   waits: FlowWait[];
   judging?: true;
   tasks?: { done: number; total: number };
+  /** The last question about the ended run */
+  asked?: { id: string; status: RunQuestion['status'] };
   shown: boolean;
 }
 
@@ -106,6 +108,7 @@ export function flowCard(run: FlowRun): FlowCard {
   const stops = stopsOf(run, order);
   const waits = stops.filter(({ pause }) => !pause.judging).map((stop) => waitOf(run, stop));
   const tasks = taskCount(run);
+  const asked = run.questions?.at(-1);
   const beingMade = status === 'running' && run.worktree === undefined && finishedAt === undefined;
   return {
     id, rev, defId, defName, repoId, status, current, createdAt, updatedAt, ...(finishedAt !== undefined && { finishedAt }),
@@ -117,6 +120,7 @@ export function flowCard(run: FlowRun): FlowCard {
     waits,
     ...(waits.length === 0 && stops.length > 0 && { judging: true as const }),
     ...(tasks && { tasks }),
+    ...(asked && { asked: { id: asked.id, status: asked.status } }),
     shown: run.card === 'open' && !beingMade,
   };
 }

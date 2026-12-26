@@ -116,12 +116,15 @@ function isRulings(value: unknown): value is Record<string, 'fix' | 'keep'> {
   return isRecord(value) && Object.values(value).every((v) => v === 'fix' || v === 'keep');
 }
 
+function aiRole({ ai, model, effort }: Body) {
+  return { ai: oneOf(ai, AIS, 'ai'), model: nonblank(model, 'model'), effort: nonblank(effort, 'effort') };
+}
+
 function limitPick(value: unknown): Extract<LimitChoice, { action: 'use' }>['picks'][number] {
   if (!isRecord(value) || !isRecord(value.role)) throw bad('picks 값이 올바르지 않음');
   checkFields(value, ['list', 'role']);
   checkFields(value.role, ['ai', 'model', 'effort']);
-  const { ai, model, effort } = value.role;
-  return { list: integer(value.list, 'list', 0), role: { ai: oneOf(ai, AIS, 'ai'), model: nonblank(model, 'model'), effort: nonblank(effort, 'effort') } };
+  return { list: integer(value.list, 'list', 0), role: aiRole(value.role) };
 }
 
 function limitChoice({ visit, taskId, action: name, picks, on }: Body): LimitChoice {
@@ -323,13 +326,14 @@ export class FlowManager {
         json(res, 201, { run });
         return;
       }
-      const match = /^\/api\/flows\/runs\/([^/]+)\/(chat\/confirm|chat|resolve|limit|cancel|cleanup|close)$/.exec(pathname);
+      const match = /^\/api\/flows\/runs\/([^/]+)\/(chat\/confirm|chat|question\/stop|question|resolve|limit|cancel|cleanup|close)$/.exec(pathname);
       if (!match) throw notFound();
       const runId = id(match[1], 'runId');
       const action = match[2];
       const fields = action === 'chat' ? ['nodeId', 'text', 'visit']
         : action === 'chat/confirm' ? ['nodeId', 'visit'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
-          : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on'] : [];
+          : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on']
+            : action === 'question' ? ['text', 'ai', 'model', 'effort'] : action === 'question/stop' ? ['questionId'] : [];
       const body = await readFlowBody(req, fields);
       this.requireWritable();
       const chatVisit = () => (body.visit === undefined ? undefined : integer(body.visit, 'visit', 0));
@@ -339,6 +343,12 @@ export class FlowManager {
           break;
         case 'chat/confirm':
           await this.engine.chatConfirm(runId, id(body.nodeId, 'nodeId'), chatVisit());
+          break;
+        case 'question':
+          json(res, 202, { id: await this.engine.askRun(runId, { text: nonblank(body.text, 'text'), ...aiRole(body) }) });
+          return;
+        case 'question/stop':
+          this.engine.stopQuestion(runId, id(body.questionId, 'questionId'));
           break;
         case 'resolve': {
           const nodeId = id(body.nodeId, 'nodeId');

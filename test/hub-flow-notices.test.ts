@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { Notifier } from '../src/hub/notifier.js';
 import { TelegramBot } from '../src/hub/telegram.js';
 import { FakeAgent, deferred, linearDef } from './helpers/flow-engine-fixture.js';
 
@@ -87,4 +88,33 @@ test('a failure the conductor settles is not told outside, one left to a person 
   await until(() => received.length > 2);
   await settle();
   assert.deepEqual(received.slice(2), [{ title: '[drafting] Cut off by a restart of the hub', message: 'repo · draft', level: 'warning' }]);
+});
+
+test('an answer to a question goes to no desktop, webhook or Telegram', async (t) => {
+  t.mock.method(TelegramBot.prototype, 'startPolling', () => {});
+  const telegram = t.mock.method(TelegramBot.prototype, 'sendRoutineNotice', async () => {});
+  // Every desktop and webhook notice goes through it.
+  const notify = t.mock.method(Notifier.prototype, 'notifyWithSession', async () => {});
+  const fx = featureHub(t, PORT);
+  gitRepo(fx.repo);
+  const def = linearDef('drafting', [{ id: 'draft', kind: 'write', roles: [{ ai: 'codex', model: 'codex-m', effort: 'high' }] }]);
+  fs.writeFileSync(path.join(fx.dir, 'definitions.json'), JSON.stringify([def]));
+  let questions = 0;
+  fx.agent.script = (_req, role) => (role === 'question' && ++questions === 2 ? { status: 'failed', text: null, error: '답 실패' } : undefined);
+  await fx.start({ config: { flow: fx.flowConfig, telegram: { enabled: true, botToken: '1:test', chatId: '1' } } });
+  const dash = await fx.socket();
+
+  const { id } = await fx.startRun(def.id);
+  await until(() => notify.mock.callCount());
+  await settle();
+  const told = () => [notify.mock.callCount(), telegram.mock.callCount()];
+  assert.deepEqual(told(), [1, 1], 'the end of the run');
+
+  for (const status of ['done', 'failed']) {
+    const asked = await fx.post(`/api/flows/runs/${id}/question`, { text: '왜?', ai: 'claude', model: 'claude-m', effort: 'low' });
+    assert.equal(asked.status, 202, asked.text);
+    await until(() => dash.inbox.some((m) => m.type === 'flow_run' && m.card.asked?.id === asked.json.id && m.card.asked.status === status));
+    await settle();
+    assert.deepEqual(told(), [1, 1], status);
+  }
 });

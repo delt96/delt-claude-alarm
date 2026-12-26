@@ -20,6 +20,7 @@ import {
   FLOW_CARDS_FEATURE,
   FLOW_DIR,
   FLOW_FEATURE,
+  FLOW_QUESTIONS_FEATURE,
   AGY_NO_MESSAGES,
 } from '../shared/constants.js';
 import { hubText } from '../shared/hub-text.js';
@@ -1121,7 +1122,7 @@ export class HubServer {
     const flow = this.flowManager && this.token && this.dashboardSocketInfo.get(ws)?.isLocal;
     this.sendToSocket(ws, {
       type: 'hub_info',
-      features: [...HUB_FEATURES, ...(flow ? [FLOW_FEATURE, FLOW_CARDS_FEATURE] : []), ...(this.settingsSockets.has(ws) ? [FEATURE_SETTINGS] : [])],
+      features: [...HUB_FEATURES, ...(flow ? [FLOW_FEATURE, FLOW_CARDS_FEATURE, FLOW_QUESTIONS_FEATURE] : []), ...(this.settingsSockets.has(ws) ? [FEATURE_SETTINGS] : [])],
     });
   }
 
