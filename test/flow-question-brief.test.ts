@@ -24,7 +24,7 @@ const definition = linearDef('built', [
 function finishedRun(over: Partial<FlowRun> = {}): FlowRun {
   return {
     id: 'r1', rev: 1, defId: 'built', defName: '설계 뒤 구현', definition, instruction: '할 일', repoId: 'repo', repoKey: 'key', docDirId: 'docs',
-    baseCommit: 'base0', status: 'done', current: null, artifacts: [], chat: [], decisions: [], pauseSeq: 0, createdAt: 1, updatedAt: 9, finishedAt: 9,
+    baseCommit: 'base0', branch: 'flow/r1', status: 'done', current: null, artifacts: [], chat: [], decisions: [], pauseSeq: 0, createdAt: 1, updatedAt: 9, finishedAt: 9,
     steps: Object.fromEntries(definition.nodes.map(({ id }) => [id, emptyStep(id, { status: 'done' })])),
     ...over,
   };
@@ -188,6 +188,71 @@ test('the record stays within its size and says what was left out', () => {
     assert.match(section, /생략/, title);
   }
   assert.match(sectionOf(brief, '대화')!, /앞의 47개 생략/);
+});
+
+function koreanRun(): FlowRun {
+  const long = '가'.repeat(300_000);
+  return finishedRun({
+    instruction: long, chat: Array.from({ length: 50 }, (_, i) => said(i, long)),
+    artifacts: [doc('chat'), doc('plan', { kind: 'plan' }), doc('implement'), ...['a', 'b', 'c'].map((id) => doc(id)), doc('report', { kind: 'report' })],
+    decisions: Array.from({ length: 50 }, (_, at) => ({ nodeId: 'chat', visit: at, action: 'reject', comment: long, active: true, at })),
+    questions: ['q1', 'q2', 'q3', 'q4'].map((text) => asked(text, { answer: long })),
+  });
+}
+const KOREAN = {
+  read: { code: 'worktree', changes: 'whole' }, changesFile: 'C:/x/changes.diff', readDoc: () => '가'.repeat(300_000),
+  changes: { kind: 'found', diff: '가'.repeat(300_000), stat: '가'.repeat(300_000), whole: true },
+} as const;
+
+test('a limit in bytes holds for Korean text at full size in every section, and the question stays whole', () => {
+  const free = briefOf(koreanRun(), KOREAN);
+  assert.ok(Buffer.byteLength(free) > 350_000, String(Buffer.byteLength(free)));
+  for (const text of ['왜요?', '나'.repeat(40_000)]) {
+    const brief = briefOf(koreanRun(), { ...KOREAN, text, maxBytes: 170_000 });
+    const size = Buffer.byteLength(brief);
+    assert.ok(size <= 170_000 && size > 140_000, String(size));
+    assert.ok(brief.startsWith(BRIEF_HEAD.question) && brief.endsWith(`\n\n# 질문\n${text}`));
+    for (const title of ['요청', '문서', '대화', '결정과 오류', '보고', '코드 변경', '앞선 질문과 답']) {
+      assert.match(sectionOf(brief, title) ?? '', /생략/, title);
+    }
+    assert.match(sectionOf(brief, '문서')!, /C:\/docs\/plan\.md/);
+  }
+  assert.equal(briefOf(koreanRun(), { ...KOREAN, maxBytes: 1_000_000 }), free);
+});
+
+test('documents give way first, and the other sections stay as they are while that is enough', () => {
+  const run = finishedRun({ ...koreanRun(), instruction: '할 일', decisions: [] });
+  const over = { readDoc: KOREAN.readDoc };
+  const [free, brief] = [briefOf(run, over), briefOf(run, { ...over, maxBytes: 170_000 })];
+  assert.ok(Buffer.byteLength(free) > 170_000 && Buffer.byteLength(brief) <= 170_000);
+  const [before, after] = [free, brief].map((text) => sectionOf(text, '문서')!);
+  assert.ok(after.length < before.length);
+  assert.match(after, /^## /m);
+  for (const title of ['대화', '보고', '앞선 질문과 답']) assert.equal(sectionOf(brief, title), sectionOf(free, title), title);
+});
+
+test('after a cleanup the brief says that the branch is gone and names the last commit', () => {
+  const readable = (over: Partial<FlowRun>, about: Partial<Parameters<typeof questionBrief>[1]> = {}) =>
+    sectionOf(briefOf(finishedRun({ branch: undefined, ...over }), { read: { code: 'repo', changes: 'whole' }, changes: { kind: 'found', diff: 'd', stat: 's', whole: true, last: 'c0ffee' }, ...about }), '읽을 수 있는 것')!;
+  assert.match(readable({ lastCommit: 'abc123' }), /브랜치는 정리해서 없다.*마지막 커밋 abc123/);
+  assert.match(readable({}), /브랜치는 정리해서 없다.*마지막 커밋 c0ffee/, 'cleaned up before the last commit was kept');
+  const lost = readable({ lastCommit: 'abc123' }, { read: { code: 'repo', changes: 'lost' }, changes: { kind: 'lost' } });
+  assert.match(lost, /브랜치는 정리해서 없다/);
+  assert.doesNotMatch(lost, /abc123/);
+  assert.doesNotMatch(readable({ worktree: 'C:/w', branch: 'flow/r1' }), /정리/);
+  assert.doesNotMatch(readable({ baseCommit: undefined }, { changes: { kind: 'none' } }), /정리/, 'it never had a branch');
+});
+
+test('each earlier answer says what it could read', () => {
+  const codes = ['worktree', 'repo', 'ai', 'gone'] as const;
+  const run = finishedRun({ questions: codes.map((code) => asked(code, { answer: `${code} 답`, read: { code, changes: 'none' } })) });
+  const lines = sectionOf(briefOf(run), '앞선 질문과 답')!.split('\n').filter((line) => line.startsWith('(이 답이 읽을 수 있던 것: '));
+  assert.equal(lines.length, 4);
+  for (const [at, what] of [/작업 폴더/, /저장소/, /기록만.*AI/, /기록만.*저장소/].entries()) assert.match(lines[at], what);
+});
+
+test('the brief says that a change needs a new run', () => {
+  assert.match(BRIEF_HEAD.question, /다음 메시지에서도.*바꿀 수 없.*새 실행/);
 });
 
 test('later documents come first, and one that does not fit stays in the list', () => {

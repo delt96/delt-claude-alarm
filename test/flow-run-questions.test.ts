@@ -10,6 +10,7 @@ import { FakeAgent, deferred, rejectsWith, setup, settle, type Fixture, type Set
 
 const ASK = { text: '왜 이렇게 했나요?', ai: 'claude', model: 'claude-m', effort: 'low' } as const;
 const CODEX = { ...ASK, ai: 'codex', model: 'codex-m', effort: 'high' } as const;
+const GEMINI = { ...ASK, ai: 'gemini', model: 'gemini-4-neon-low' } as const;
 const HANDLE: AgentHandle = { kind: 'process', pid: 4242, parentPid: 1, creationTime: 'then' };
 
 async function finished(t: TestContext, opts?: SetupOptions): Promise<{ fx: Fixture; id: string }> {
@@ -282,6 +283,40 @@ test('a stopped call keeps its answer only when the runner says it was whole', a
       assert.deepEqual([q.status, q.answer], wholeAnswer ? ['done', '글'] : ['stopped', undefined]);
     }
   }
+});
+
+test('a whole answer that came before the time limit is kept', async (t) => {
+  const { fx, id } = await finished(t);
+  for (const wholeAnswer of [true, false, undefined]) {
+    fx.agent.script = (_req, role) => (role === 'question' ? { status: 'timedOut', text: '글', error: null, wholeAnswer } : undefined);
+    const q = (await answered(fx, id)).questions!.at(-1)!;
+    assert.deepEqual([q.status, q.answer, q.error], wholeAnswer ? ['done', '글', undefined] : ['failed', undefined, 'AI 호출 시간 초과']);
+  }
+});
+
+test('Gemini gets a brief that it can see whole, the others get theirs as it is', async (t) => {
+  const { fx, id } = await finished(t);
+  const text = '가'.repeat(50_000);
+  fx.store.update(id, (r) => { r.questions = [1, 2, 3].map((at) => leftQuestion({ id: `old${at}`, at, text, status: 'done', answer: text, termination: 'confirmed' })); });
+  const sizes: number[] = [];
+  for (const role of [ASK, GEMINI]) {
+    assert.equal((await answered(fx, id, { ...role, text })).questions!.at(-1)!.status, 'done');
+    const { brief } = fx.agent.calls.at(-1)!;
+    assert.ok(brief.endsWith(`# 질문\n${text}`));
+    sizes.push(Buffer.byteLength(brief));
+  }
+  assert.ok(sizes[0] > 170_000 && sizes[1] <= 170_000, String(sizes));
+});
+
+test('a question that is too long for Gemini is refused before anything is saved', async (t) => {
+  const { fx, id } = await finished(t);
+  const text = '가'.repeat(60_000);
+  const calls = fx.agent.calls.length;
+  const { rev } = fx.get(id);
+  await rejectsWith(fx.engine.askRun(id, { ...GEMINI, text }), 'bad_request', /질문이 너무 길어 Gemini/);
+  assert.deepEqual([fx.get(id).questions, fx.get(id).rev, fx.agent.calls.length], [undefined, rev, calls]);
+  assert.equal(fs.existsSync(path.dirname(changesFile(fx, id))), false);
+  assert.equal((await answered(fx, id, { ...ASK, text })).questions![0].status, 'done');
 });
 
 test('a question the person stopped stays stopped when the hub stops before its call ends', async (t) => {

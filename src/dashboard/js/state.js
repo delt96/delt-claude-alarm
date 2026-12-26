@@ -70,6 +70,7 @@ function fresh() {
     closeErrors: {},  // run id -> why its card could not be closed, as request() tells it
     fixes: {},  // run id -> { open, visit, text, reworkTo }: what has to be changed, open only for the stop with that visit
     limitPicks: {},  // run id and the key of a limit wait -> { the blocked list of models, as JSON: the one that was picked, as JSON }
+    askTimer: null,  // runs only while a question of the chosen run is answered
     askOffered: {},  // run id -> the model that its question box showed last
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }
     canAsk: false,  // the hub takes questions about a run that has ended

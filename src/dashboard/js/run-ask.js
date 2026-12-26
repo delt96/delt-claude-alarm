@@ -90,6 +90,8 @@ export function initAsk() {
   const select = $('#askModel');
   initDraft($('#askInput'), $('#askSend'), { act: 'ask', keyOf: draftKey, press: () => pressAsk('ask') });
   select.addEventListener('change', () => {
+    // It can be a refusal of the model that was picked before.
+    delete state.runErrors[state.selectedRun];
     saveAskRole(roleOf(select.value));
     refresh('runDock');
   });

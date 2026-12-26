@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import { parseAgyUsage, readAgyLimits } from '../src/agy/usage.js';
+import { execFileText, parseAgyUsage, readAgyLimits } from '../src/agy/usage.js';
 
 const SAMPLE = { status: 'SUCCESS', command: { name: 'usage', data: { groups: [
   { name: 'Gemini Models', buckets: [
@@ -51,4 +51,10 @@ test('readAgyLimits parses what the command prints and survives failures', async
   assert.equal(ok!.updatedAt, 5);
   assert.equal(await readAgyLimits({ exec: async () => 'not json' }), null);
   assert.equal(await readAgyLimits({ exec: async () => { throw new Error('timeout'); } }), null);
+});
+
+test('what the hub asks agy for carries the mark that keeps its channel server off the dashboard', async () => {
+  const env = JSON.parse(await execFileText(process.execPath, ['-e', 'console.log(JSON.stringify(process.env))'], 10_000));
+  assert.equal(env.CLAUDE_ALARM_AGY_RUN, 'flow');
+  assert.equal(Object.keys(env).length >= Object.keys(process.env).length, true);
 });

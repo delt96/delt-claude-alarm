@@ -240,6 +240,14 @@ function drawWait(run, stops, talk) {
   $('#runBusySince').hidden = startedAt === undefined;
   $('#runBusySince').dataset.wait = startedAt ?? '';
   refreshTimes($('#runBusySince'), Date.now());
+  countSeconds(question !== undefined);
+}
+
+// An answer often takes only seconds, too short for the times that are drawn anew twice a minute.
+function countSeconds(on) {
+  if (on === (state.askTimer !== null)) return;
+  if (!on) clearInterval(state.askTimer);
+  state.askTimer = on ? setInterval(() => refreshTimes($('#runBusySince'), Date.now()), 1000) : null;
 }
 
 // Drawn anew, the open list of a select would close. What has changed comes once the focus leaves the card: see initPicks().

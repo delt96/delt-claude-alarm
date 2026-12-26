@@ -237,6 +237,26 @@ test('Flow stays on while a cancelled run still has a call ending', async (t) =>
   }
 });
 
+test('Flow stays on while a question is answered, and the reason names it and how to end it', async (t) => {
+  const fx = featureHub(t, PORT);
+  gitRepo(fx.repo);
+  fx.agent.script = (req, role) => (role === 'question' ? FakeAgent.untilAborted(req) : undefined);
+  await fx.start({ config: { flow: fx.flowConfig } });
+  const { id, defName } = await fx.startRun();
+  await chatPause(fx, id);
+  assert.equal((await fx.post(`${RUNS}/${id}/cancel`)).status, 200);
+  const question = { text: '왜요?', ai: 'claude', model: 'claude-m', effort: 'low' };
+  const asked = await until(() => fx.post(`${RUNS}/${id}/question`, question), (r) => r.status === 202);
+
+  const res = await fx.setFlow(false);
+  assert.equal(res.status, 409);
+  assert.deepEqual(res.json, { error: `A question about a finished run is being answered (${defName}). Wait for the answer, or click Stop below that run.` });
+  assert.equal(fx.saved().flow.enabled, true);
+
+  assert.equal((await fx.post(`${RUNS}/${id}/question/stop`, { questionId: asked.json.id })).status, 200);
+  await until(() => fx.setFlow(false), (r) => r.status === 200);
+});
+
 test('a run waiting for a person survives off and on', async (t) => {
   const fx = featureHub(t, PORT);
   gitRepo(fx.repo);

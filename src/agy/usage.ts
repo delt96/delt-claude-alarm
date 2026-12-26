@@ -44,9 +44,11 @@ export function parseAgyUsage(output: unknown, now: number): AgentLimits | null 
   return groups ? limitsOf(groups, now) : null;
 }
 
+// agy starts its MCP servers for these commands too. With the mark ours stays off the dashboard, as in the calls of a routine.
 export const execFileText = (file: string, args: string[], timeoutMs: number): Promise<string> =>
   new Promise((resolve, reject) => {
-    execFile(file, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+    const env = { ...process.env, CLAUDE_ALARM_AGY_RUN: 'flow' };
+    execFile(file, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024, env }, (err, stdout) => {
       if (err) reject(err);
       else resolve(stdout);
     });

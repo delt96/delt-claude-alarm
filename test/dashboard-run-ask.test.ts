@@ -1,6 +1,7 @@
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { FlowRun, RunQuestion } from '../src/flow/types.js';
+import { session } from './helpers/dashboard.js';
 import { flowMeta } from './helpers/editor.js';
 import { callOf, endedRun, openRoutines, questionOf, sddRun, talkingRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
@@ -181,6 +182,48 @@ test('while it is answered the button stops it, and a press right after the chan
   await page.click('#askSend');
   await page.key('Enter');
   assert.equal(posts(page).length, 1, 'the answer has only just come');
+});
+
+test('the time beside it goes on every second, and no timer runs without a question that is answered', async () => {
+  const run = workedRun();
+  const begun = mock.method(globalThis, 'setInterval');
+  const stopped = mock.method(globalThis, 'clearInterval');
+  try {
+    const page = await openEnded({ run, sessions: [session()] });
+    const everySecond = () => begun.mock.calls.filter(({ arguments: args }) => args[1] === 1000).length;
+    const ended = () => stopped.mock.callCount();
+    assert.equal(everySecond(), 0);
+    const asked = withQuestions(run, running('q1'));
+    await page.push(asked);
+    const shown = [];
+    for (let i = 0; i < 3; i++) {
+      wait(1000);
+      shown.push(page.text('#runBusySince'));
+    }
+    assert.deepEqual(shown, ['1s', '2s', '3s']);
+    await page.push({ ...asked, rev: asked.rev + 1 });
+    assert.equal(everySecond(), 1, 'an update begins no second one');
+
+    await page.click('[data-id="s1"]');
+    assert.equal(ended(), 1, 'the run is not shown');
+    await page.click('[data-id="run:r1"]');
+    assert.deepEqual([everySecond(), page.text('#runBusySince')], [2, '3s']);
+    await page.push(withQuestions({ ...asked, rev: asked.rev + 1 }, questionOf('q1')));
+    assert.deepEqual([everySecond(), ended()], [2, 2]);
+  } finally {
+    begun.mock.restore();
+    stopped.mock.restore();
+  }
+});
+
+test('a refusal goes when another model is picked', async () => {
+  const page = await openEnded();
+  page.reply(ASK, () => ({ status: 409, body: { error: 'Claude 5시간 90% 사용' } }));
+  page.type('#askInput', 'Why?');
+  await press(page, '#askSend');
+  assert.equal(page.text('#runError'), 'Claude 5시간 90% 사용');
+  pick(page, SOL);
+  assert.deepEqual([page.$('#runError').hidden, page.$('#askInput').value], [true, 'Why?']);
 });
 
 test('a failed question is asked again with its own words and the picked model', async () => {

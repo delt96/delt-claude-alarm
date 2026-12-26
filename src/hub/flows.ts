@@ -13,6 +13,7 @@ import { defaultModelSources, emptyModels, ModelBook, type AiModels, type ModelS
 import { writeContainedDoc } from '../flow/paths.js';
 import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
+import { isAsking } from '../flow/run-questions.js';
 import { RunStore, unreadableRun } from '../flow/run-store.js';
 import { isBlank } from '../flow/text.js';
 import type { Ai, FlowRun } from '../flow/types.js';
@@ -245,7 +246,10 @@ export class FlowManager {
 
   offProblem(): string | null {
     if (this.recovering) return 'Routine is still recovering earlier runs. Try again in a moment.';
-    const running = this.store.list().find((run) => run.finishedAt === undefined && run.status === 'running');
+    const runs = this.store.list();
+    const asked = runs.find(isAsking);
+    if (asked) return `A question about a finished run is being answered (${asked.defName}). Wait for the answer, or click Stop below that run.`;
+    const running = runs.find((run) => run.finishedAt === undefined && run.status === 'running');
     if (running) return `A run is in progress (${running.defName}). Cancel it or wait until it stops.`;
     return this.engine.hasLiveWork() ? 'An AI call is still ending. Try again in a moment.' : null;
   }

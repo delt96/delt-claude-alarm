@@ -36,6 +36,8 @@ type LiveCall = { runId: string; controller: AbortController; stopped: boolean; 
 type Material = { read: QuestionRead; changes: RunChanges; docs: Map<string, string | null>; folder: string; cwd: string; readDirs: string[] };
 
 const TIMEOUT_MS = 20 * 60_000;
+// agy cuts a message after about 187,600 bytes and drops its end, which is where the question stands.
+const GEMINI_BRIEF_BYTES = 170_000;
 const SAVE_RETRY_MS = 1_000;
 const CUT_BY_RESTART = '허브 재시작으로 끊김';
 
@@ -47,8 +49,8 @@ export const isAsking = (run: FlowRun) => (run.questions ?? []).some(({ status }
 export const isOpenQuestion = (q: RunQuestion) => q.status !== 'running' && (q.termination === 'running' || q.termination === 'unconfirmed');
 
 function answerOf(result: AgentResult): string | null {
-  // The text of an interrupted call may also be a remark on the way or an error, so the runner has to say that it is whole.
-  const whole = result.status === 'completed' || (result.status === 'interrupted' && result.wholeAnswer === true);
+  // The text of a call that was cut may also be a remark on the way or an error, so the runner has to say that it is whole.
+  const whole = result.status === 'completed' || (['interrupted', 'timedOut'].includes(result.status) && result.wholeAnswer === true);
   return whole && result.text && !isBlank(result.text) ? result.text : null;
 }
 
@@ -77,16 +79,15 @@ export class RunQuestions {
       // The settings may have changed while the limit and git were read.
       this.checkModel(role);
 
+      const changesFile = changes.kind === 'found' && read.code !== 'ai' ? this.changesFile(runId) : undefined;
+      const maxBytes = role.ai === 'gemini' ? GEMINI_BRIEF_BYTES : undefined;
+      const brief = questionBrief(run, { text, read, changes, changesFile, readDoc: (record) => docs.get(record.id) ?? null, maxBytes });
+      if (maxBytes !== undefined && Buffer.byteLength(brief) > maxBytes) throw bad('질문이 너무 길어 Gemini에 물을 수 없음. 질문을 줄이거나 다른 모델을 골라야 함');
+
       const id = this.deps.newId();
-      let brief: string;
       try {
         fs.mkdirSync(folder, { recursive: true });
-        let changesFile: string | undefined;
-        if (changes.kind === 'found' && read.code !== 'ai') {
-          changesFile = this.changesFile(runId);
-          fs.writeFileSync(changesFile, changes.diff);
-        }
-        brief = questionBrief(run, { text, read, changes, changesFile, readDoc: (record) => docs.get(record.id) ?? null });
+        if (changesFile !== undefined && changes.kind === 'found') fs.writeFileSync(changesFile, changes.diff);
         this.deps.write(runId, (r) => {
           (r.questions ??= []).push({ id, text, at: this.deps.now(), ...role, status: 'running', read, handles: [], termination: 'running' });
         });
