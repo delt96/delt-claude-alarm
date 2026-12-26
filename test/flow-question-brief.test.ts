@@ -251,4 +251,5 @@ test('a small run has no empty sections and says what can be read', () => {
   const brief = briefOf(finishedRun(), { read: { code: 'gone', changes: 'lost' }, changes: { kind: 'lost' } });
   assert.deepEqual([...brief.matchAll(/^# (.*)$/gm)].map((m) => m[1]), ['읽을 수 있는 것', '실행', '요청', '질문']);
   assert.match(brief, /저장소를 읽을 수 없다\. 아래 기록만 보고 답한다\.\n이 실행의 코드 변경을 되살리지 못했다\./);
+  assert.match(sectionOf(briefOf(finishedRun()), '읽을 수 있는 것')!, /\n이 실행에 저장된 코드 변경은 없다\.$/);
 });

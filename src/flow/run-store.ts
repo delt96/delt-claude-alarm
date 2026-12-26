@@ -15,6 +15,8 @@ function hasRunShape(run: Record<string, unknown>): boolean {
     && Number.isSafeInteger(run.pauseSeq) && typeof run.rev === 'number'
     && (run.current === null || isSafeId(run.current))
     && Array.isArray(run.artifacts) && Array.isArray(run.chat) && Array.isArray(run.decisions)
+    && (run.questions === undefined || (Array.isArray(run.questions) && run.questions.every((q) => isRecord(q)
+      && typeof q.id === 'string' && typeof q.text === 'string' && typeof q.status === 'string' && Array.isArray(q.handles))))
     && isRecord(run.definition)
     && Array.isArray(run.definition.nodes) && run.definition.nodes.every((n) => isRecord(n) && isSafeId(n.id))
     && Array.isArray(run.definition.edges) && run.definition.edges.every((e) => isRecord(e) && isSafeId(e.from) && isSafeId(e.to))

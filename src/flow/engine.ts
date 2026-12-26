@@ -20,6 +20,7 @@ import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
+import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
@@ -60,6 +61,7 @@ export interface FlowEngineDeps {
   runDir: string;
 }
 
+export type { QuestionInput } from './run-questions.js';
 export type AskInput = { ticket: string; helper: string; brief: string };
 export type AskResult = { ok: true; answer: string } | { ok: false; error: string };
 
@@ -347,6 +349,7 @@ export class FlowEngine extends EventEmitter {
   private readonly creating = new Set<string>();
   private readonly calls = new Set<Promise<unknown>>();
   private readonly judgments = new Set<Promise<void>>();
+  private readonly questions: RunQuestions;
   private readonly timer: NonNullable<FlowEngineDeps['timer']>;
   // The earliest time a limit wait of each run ends by itself.
   private readonly dueAt = new Map<string, number>();
@@ -361,6 +364,23 @@ export class FlowEngine extends EventEmitter {
     this.wt = { ...DEFAULT_WORKTREE, ...deps.worktree };
     this.newId = deps.newId ?? defaultId;
     this.timer = deps.timer ?? defaultTimer;
+    this.questions = new RunQuestions({
+      agent: deps.agent, wt: this.wt, now: deps.now, newId: this.newId, runDir: deps.runDir, calls: this.calls,
+      acquire: (runId) => this.acquire(runId),
+      getRun: (runId) => this.getRun(runId),
+      write: (runId, mutate) => this.write(runId, mutate),
+      folders: (run) => this.runPaths(run, this.deps.policy()).usable,
+      readArtifact: (runId, artifactId) => this.readArtifact(runId, artifactId),
+      modelProblems: (role) => {
+        const policy = this.deps.policy();
+        return this.assigneeProblems('질문', role, false, policy, true, this.missingAis(policy));
+      },
+      limitProblem: async ({ ai, model }) => {
+        const check = checkLimit(await this.readLimit(ai, model), 'review', this.deps.now(), this.deps.policy().pauseAt());
+        return check.ok ? null : check.reason;
+      },
+      confirm: (call) => this.confirmAttempt(call),
+    });
   }
 
   async start(input: StartInput): Promise<FlowRun> {
@@ -555,6 +575,15 @@ export class FlowEngine extends EventEmitter {
     });
   }
 
+  /** Asks about a run that has ended. Resolves to the question's id once it is saved and the AI was called. */
+  askRun(runId: string, input: QuestionInput): Promise<string> {
+    return this.questions.ask(runId, input);
+  }
+
+  stopQuestion(runId: string, questionId: string): void {
+    this.questions.stop(runId, questionId);
+  }
+
   closeCard(runId: string): void {
     if (this.getRun(runId).finishedAt === undefined) throw conflict('끝나지 않은 실행의 카드는 닫을 수 없음');
     this.write(runId, (r) => { r.card = 'closed'; });
@@ -565,17 +594,17 @@ export class FlowEngine extends EventEmitter {
     try {
       const run = this.getRun(runId);
       if (this.creating.has(runId)) throw conflict('worktree 생성 중에는 정리할 수 없음');
-      if (holdsRepo(run)) {
-        throw conflict(run.finishedAt === undefined ? '끝나지 않은 실행은 정리할 수 없음' : '종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음');
-      }
+      if (run.finishedAt === undefined) throw conflict('끝나지 않은 실행은 정리할 수 없음');
+      if (isAsking(run)) throw conflict('질문에 답하는 중에는 정리할 수 없음');
+      if (holdsRepo(run) || run.questions?.some(isOpenQuestion)) throw conflict('종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음');
       const repoPath = canonicalPath(run.repoPath ?? run.repoKey);
       const expectedPath = run.repoPath ?? run.repoKey;
       if (!repoPath || keyOf(repoPath) !== keyOf(expectedPath)
         || (run.repoPath && this.wt.repositoryKey(repoPath) !== run.repoKey)) {
         throw bad(`기록된 저장소 경로를 확인할 수 없음: ${run.repoId}`);
       }
-      // Saved before the removal: one that breaks off halfway can leave a folder the next cleanup cannot read.
-      const lastCommit = run.worktree && await this.wt.headOf(run.worktree).catch(() => undefined);
+      // Saved before the removal and only once: one that breaks off halfway can leave a folder where git reads a repository around it.
+      const lastCommit = run.worktree && run.lastCommit === undefined && await this.wt.headOf(run.worktree).catch(() => undefined);
       if (lastCommit) this.write(runId, (r) => { r.lastCommit = lastCommit; });
       await this.wt.removeRunWorktree(repoPath, runId);
       this.write(runId, (r) => {
@@ -635,6 +664,13 @@ export class FlowEngine extends EventEmitter {
         problems.push(`${run.id}: ${messageOf(err)}`);
       }
     }
+    for (const run of runs) {
+      try {
+        await this.questions.recover(run);
+      } catch (err) {
+        problems.push(`${run.id}: ${messageOf(err)}`);
+      }
+    }
     if (problems.length) throw new Error(problems.join('\n'));
   }
 
@@ -659,6 +695,7 @@ export class FlowEngine extends EventEmitter {
       for (const controller of registry.controllers.values()) controller.abort();
       for (const work of registry.inflight.values()) waits.push(work.catch(() => {}));
     }
+    waits.push(...this.questions.stopAll());
     // Saved before waiting: if the hub dies during the wait, the files already read as a restart would mark them.
     try {
       for (const run of this.deps.store.markInterrupted()) this.afterWrite(run);
@@ -984,17 +1021,19 @@ export class FlowEngine extends EventEmitter {
     if (!run.steps[d.nodeId]) throw bad(`단계가 없음: ${d.nodeId}`);
     if (d.visit !== run.pauseSeq) throw conflict('실행이 바뀌었음(오래된 화면)');
     this.write(runId, (r) => {
-      this.abandonCalls(r);
-      r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
+      if (this.abandonCalls(r)) r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
       r.decisions.push({ nodeId: d.nodeId, visit: d.visit, action: 'release', active: true, at: this.deps.now() });
     });
   }
 
-  private abandonCalls(run: FlowRun): void {
+  // Whether a call of a step was among them, not only of questions.
+  private abandonCalls(run: FlowRun): boolean {
     const liveSide = this.liveSideIds(run.id);
     const calls = attemptsOf(run).filter((a) => isOpen(a) && !liveSide.has(a.id));
-    if (calls.length === 0) throw bad('종료 미확인 AI 호출이 없어 해제할 것이 없음');
-    for (const a of calls) a.termination = 'abandoned';
+    const questions = (run.questions ?? []).filter(isOpenQuestion);
+    if (calls.length + questions.length === 0) throw bad('종료 미확인 AI 호출이 없어 해제할 것이 없음');
+    for (const call of [...calls, ...questions]) call.termination = 'abandoned';
+    return calls.length > 0;
   }
 
   private async resolveNow(runId: string, nodeId: string, action: ResolveAction, opts?: ResolveOptions, by?: 'conductor'): Promise<void> {
@@ -2480,7 +2519,7 @@ export class FlowEngine extends EventEmitter {
     });
   }
 
-  private async confirmAttempt(a: Attempt): Promise<{ termination: 'confirmed' | 'unconfirmed'; reason?: string }> {
+  private async confirmAttempt(a: { handles: AgentHandle[] }): Promise<{ termination: 'confirmed' | 'unconfirmed'; reason?: string }> {
     // A Codex turn whose start was never acknowledged has no handle: nothing proves it ended.
     if (a.handles.length === 0) return { termination: 'unconfirmed', reason: 'AI 호출 핸들이 기록되지 않아 종료를 확인할 수 없음' };
     const unsure: string[] = [];
@@ -2623,9 +2662,13 @@ export class FlowEngine extends EventEmitter {
     // Older runs stored the original repository path in repoKey and wrote artifacts directly under the docs folder.
     const originalRepo = run.repoPath ?? run.repoKey;
     const originalDocs = run.docDirPath ?? (run.artifacts.length ? path.dirname(run.artifacts[0].file) : undefined);
-    if (!repoPath || keyOf(repoPath) !== keyOf(originalRepo)) problems.push(`저장소 경로가 바뀌었거나 없음: ${run.repoId}`);
-    if (!docDir || (originalDocs && keyOf(docDir) !== keyOf(originalDocs))) problems.push(`문서 폴더 경로가 바뀌었거나 없음: ${run.docDirId}`);
-    return { repoPath, docDir, problems };
+    const usable = {
+      repo: repoPath && keyOf(repoPath) === keyOf(originalRepo) ? repoPath : undefined,
+      docDir: docDir && (!originalDocs || keyOf(docDir) === keyOf(originalDocs)) ? docDir : undefined,
+    };
+    if (!usable.repo) problems.push(`저장소 경로가 바뀌었거나 없음: ${run.repoId}`);
+    if (!usable.docDir) problems.push(`문서 폴더 경로가 바뀌었거나 없음: ${run.docDirId}`);
+    return { repoPath, docDir, usable, problems };
   }
 
   private permissionPause(problems: string[]): PauseBody {

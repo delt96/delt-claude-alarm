@@ -106,6 +106,7 @@ function readable(read: QuestionRead, changes: RunChanges, changesFile?: string)
     ...(changesFile !== undefined && changes.kind === 'found' && !changes.whole
       ? [`변경이 너무 커서 이 파일에도 앞의 ${CHANGES_MAX.toLocaleString('en-US')}자까지만 있고 뒤는 생략했다.`] : []),
     ...(changes.kind === 'lost' ? ['이 실행의 코드 변경을 되살리지 못했다.'] : []),
+    ...(changes.kind === 'none' ? ['이 실행에 저장된 코드 변경은 없다.'] : []),
     ...(read.docsMissing ? [`읽지 못한 문서: ${read.docsMissing}개`] : []),
   ].join('\n');
 }

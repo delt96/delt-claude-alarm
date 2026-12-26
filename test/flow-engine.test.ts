@@ -821,6 +821,22 @@ test('cleaning up keeps the last commit, and goes on when it cannot be read', as
   assert.deepEqual(['lastCommit' in unread, unread.worktree], [false, undefined]);
 });
 
+test('a second cleanup keeps the last commit the first one saved', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.cancel(id);
+  fx.wt.head = 'tip1';
+  const { removedFrom } = fx.wt;
+  Object.defineProperty(fx.wt, 'removedFrom', { get: () => { throw new Error('folder in use'); }, configurable: true });
+  await assert.rejects(fx.engine.cleanup(id), /folder in use/);
+  assert.deepEqual([fx.get(id).lastCommit, fx.get(id).worktree !== undefined], ['tip1', true]);
+  Object.defineProperty(fx.wt, 'removedFrom', { value: removedFrom });
+  fx.wt.head = 'around';
+  await fx.engine.cleanup(id);
+  assert.deepEqual([fx.get(id).lastCommit, fx.get(id).worktree], ['tip1', undefined]);
+});
+
 test('(m) changes made while an agent call is pending survive the call ending', async (t) => {
   const fx = setup(t);
   const hold = deferred<Partial<AgentResult>>();

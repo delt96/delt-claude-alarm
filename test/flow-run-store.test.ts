@@ -266,6 +266,28 @@ test('an old run file with currentAttemptId loads as currentAttemptIds', (t) => 
   assert.equal('currentAttemptId' in loaded, false);
 });
 
+test('a run with damaged questions is reported and not loaded', (t) => {
+  const dir = runsDir(t);
+  const question = { id: 'q1', text: '왜?', status: 'done', handles: [] };
+  const files: Record<string, unknown> = {
+    good: [question], object: {}, entry: ['q1'], id: [{ ...question, id: 1 }], text: [{ ...question, text: undefined }],
+    status: [{ ...question, status: null }], handles: [question, { ...question, handles: undefined }],
+  };
+  for (const [id, questions] of Object.entries(files)) fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify({ ...makeRun(id), questions }));
+  const store = new RunStore(dir);
+  assert.deepEqual(store.list().map((r) => r.id), ['good']);
+  assert.deepEqual(store.problems().sort(), Object.keys(files).filter((id) => id !== 'good').map((id) => `실행 파일을 읽지 못함: ${id}.json`).sort());
+});
+
+test('a run from before questions loads as it is', (t) => {
+  const dir = runsDir(t);
+  const run = makeRun('old', { status: 'done', finishedAt: 5 });
+  fs.writeFileSync(path.join(dir, 'old.json'), JSON.stringify(run));
+  const store = new RunStore(dir);
+  assert.deepEqual(store.get('old'), run);
+  assert.deepEqual(store.problems(), []);
+});
+
 test('an old run file without a card opens as open unless the run ended', (t) => {
   const dir = runsDir(t);
   const { card, ...ended } = makeRun('ended', { status: 'done', finishedAt: 5 });
