@@ -56,6 +56,7 @@ const decided = quotedIn('flow/engine.ts', /'[a-z_]+'/);
 const JOINED: Record<string, string[]> = {
   action: decided, did: decided,
   ask: ['sending', ...quotedIn(SHARED, /type QuestionState = [^;]+/)],
+  'ask.changes': ['lost', 'cut'], 'ask.read': quotedIn(FLOW, /code: 'worktree'[^;]+/),
   codex: quotedIn(SHARED, /type CodexStatus = [^;]+/),
   dock: pauses, pause: pauses, wait: [...pauses, 'auto_off', 'permission'],
   'dock.ended': ['done', 'cancelled', 'aborted'],

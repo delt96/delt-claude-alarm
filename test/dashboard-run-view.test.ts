@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { FlowRun, TaskState } from '../src/flow/types.js';
 import { session } from './helpers/dashboard.js';
-import { callOf, openRoutines, sddRun, talkingRun } from './helpers/routines.js';
+import { callOf, endedRun, openRoutines, questionOf, sddRun, talkingRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { refreshTimes } from '../src/dashboard/js/dom.js';
 // @ts-expect-error plain browser module without types
@@ -261,4 +261,47 @@ test('a narrow window has the way back to the list and the right column', async 
   same(page.document.activeElement, page.$('#runRailOpen'));
   await page.click('#runBack');
   assert.equal(page.state.pane, 'list');
+});
+
+test('an answer tells what was read and which model gave it', async () => {
+  const run = endedRun({ questions: [
+    questionOf('q1', { answer: '첫 답' }),
+    questionOf('q2', { answer: '**둘째** <img src=x onerror=alert(1)>', read: { code: 'repo', changes: 'lost' } }),
+  ] });
+  const page = await openRoutines({ language: 'ko', runs: [run] });
+  await page.click('[data-id="run:r1"]');
+  const last = page.$('#runEntries').lastElementChild;
+  assert.match(last.textContent, /질문의 답.*Opus high.*저장소의 지금 코드를 읽음 · 코드 변경은 되살리지 못함/s);
+  assert.equal(last.querySelector('img'), null);
+  assert.equal(last.querySelector('strong').textContent, '둘째');
+  assert.equal(last.querySelector('.clip'), null);
+  const first = page.$('#runEntries [data-reply="q1"]').closest('.ent');
+  assert.equal(clean(first.querySelector('.clip')), '첫 답', 'an earlier answer is folded');
+});
+
+test('a question without an answer says why, and markup in it is text', async () => {
+  const evil = '<img src=x onerror=alert(1)>';
+  const at = Date.now() - 5000;
+  const run = endedRun({ questions: [
+    questionOf('q1', { at, text: `${evil}\nwhy?`, status: 'failed', answer: undefined, error: evil }),
+    questionOf('q2', { at: at + 1, status: 'stopped', answer: undefined, endedAt: at + 30_001 }),
+    questionOf('q3', { at: at + 2, endedAt: at + 30_002, model: evil, read: { code: 'gone', changes: 'cut', docsMissing: 2 } }),
+    questionOf('q4', { at: at + 30_003, status: 'running', answer: undefined, endedAt: undefined }),
+  ] });
+  const page = await openRun(run);
+  assert.equal(page.document.querySelectorAll('#runEntries img').length, 0);
+  assert.equal(page.$('#runEntries .unanswered').textContent, `No answer: ${evil}`);
+  const told = entries(page).slice(-4).map((entry) => clean(entry).replace(/^\d\d:\d\d /, ''));
+  assert.match(told[1], /You stopped it$/);
+  assert.match(told[2], /saw only the record, as the repository could not be read · saw only the first part of the changes · 2 documents could not be read ?Because of the plan$/);
+  assert.match(told[3], /Why this way\?$/, 'no reply while it is being answered');
+  assert.equal(entries(page).at(-2).querySelector('.clip'), null, 'the last answer stays open meanwhile');
+});
+
+test('an update keeps an answer that did not change', async () => {
+  const run = endedRun({ questions: [questionOf('q1')] });
+  const page = await openRun(run);
+  const answer = page.$('#runEntries .md');
+  await page.push(later({ ...run, questions: [...run.questions!, questionOf('q2', { at: Date.now(), status: 'running', answer: undefined, endedAt: undefined })] }));
+  same(page.$('#runEntries .md'), answer);
 });

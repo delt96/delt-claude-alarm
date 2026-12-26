@@ -91,6 +91,17 @@ const tasksOf = (run) => Object.values(run.steps)
   .filter(({ nodeId, startedAt }) => startedAt !== undefined && nodeOf(run.definition, nodeId)?.kind === 'implement')
   .map(({ nodeId, startedAt }) => ({ key: `tasks:${nodeId}`, at: startedAt, type: 'tasks', nodeId }));
 
+function questionsOf(run) {
+  const questions = run.questions ?? [];
+  const last = questions.findLast(({ status }) => status !== 'running');
+  return questions.flatMap((question) => {
+    const { id, at, text, status, read, answer, error, endedAt } = question;
+    const asked = { key: `ask:${id}`, at, type: 'asked', text };
+    if (status === 'running') return [asked];
+    return [asked, { key: `reply:${id}`, at: endedAt, type: 'reply', id, role: roleOf(question), status, read, text: answer, error, live: question === last }];
+  });
+}
+
 export function timeline(run) {
   return [
     { key: 'request', at: run.createdAt, type: 'request', text: run.instruction },
@@ -100,6 +111,7 @@ export function timeline(run) {
     ...conductorOf(run),
     ...decisionsOf(run),
     ...tasksOf(run),
+    ...questionsOf(run),
   ].sort((a, b) => a.at - b.at);
 }
 

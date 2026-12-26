@@ -1,5 +1,6 @@
 import { $, keyed, setText } from './dom.js';
 import { t } from './i18n.js';
+import { isRunRow, runRow } from './list.js';
 import { answerPermission, findPermission, sawExpiry } from './permissions.js';
 import { guardClicks, keepFocus, restClicks } from './presses.js';
 import { refresh, register } from './render.js';
@@ -45,12 +46,14 @@ export function markRead(sessionId) {
 }
 
 export function markRunRead(runId) {
+  delete state.unread[runRow(runId)];
   dropRead((note) => note.runId === runId);
-  refresh('notifications');
+  refresh('sessions', 'notifications');
 }
 
 export function dropRunNotes() {
   state.notifications = state.notifications.filter(({ runId }) => runId === undefined);
+  for (const id of Object.keys(state.unread)) if (isRunRow(id)) delete state.unread[id];
   if (state.flash?.ofRun) state.flash.stop();
   refresh('notifications');
 }

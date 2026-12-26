@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ArtifactRecord } from '../src/flow/types.js';
 import { session } from './helpers/dashboard.js';
-import { callOf, openRoutines, sddRun, talkingRun } from './helpers/routines.js';
+import { callOf, endedRun, openRoutines, questionOf, sddRun, talkingRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { openReader } from '../src/dashboard/js/reader.js';
 
@@ -215,4 +215,21 @@ test('a path is copied, or it says that the browser refused', async () => {
   await page.click('#readerCopy');
   assert.equal(page.text('#readerCopy'), 'Copied');
   assert.deepEqual(copied, ['plan-v1.md']);
+});
+
+test('an answer opens in the reader, as written too', async () => {
+  const at = Date.now() - 60_000;
+  const run = endedRun({ questions: [questionOf('q1', { at, answer: '**first**' }), questionOf('q2', { at: at + 1, answer: '**second** <img src=x>' })] });
+  const page = await openRoutines({ language: 'en', runs: [run] });
+  await page.click('[data-id="run:r1"]');
+  await page.click('#runEntries [data-reply="q2"]');
+  assert.equal(page.text('#readerPath'), 'Answer');
+  assert.match(page.text('#readerMeta'), /^Opus high · /);
+  assert.equal(page.text('#readerBody strong'), 'second');
+  assert.equal(page.$('#readerBody img'), null);
+  await page.click('#readerRaw');
+  assert.equal(page.$('#readerBody pre').textContent, '**second** <img src=x>');
+  await page.key('Escape');
+  await page.click('#runEntries [data-reply="q1"]');
+  assert.equal(page.text('#readerBody strong'), 'first');
 });

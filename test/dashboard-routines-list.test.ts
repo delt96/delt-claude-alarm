@@ -4,7 +4,7 @@ import { flowCard } from '../src/flow/card.js';
 import type { FlowRun, LimitWait, Pause, TaskPause } from '../src/flow/types.js';
 import { openDashboard, session } from './helpers/dashboard.js';
 import { flowDefs, flowMeta, rename } from './helpers/editor.js';
-import { openRoutines, sddRun } from './helpers/routines.js';
+import { endedRun, openRoutines, questionOf, sddRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { chosenRun, routineName, selectRun } from '../src/dashboard/js/runs.js';
 // @ts-expect-error plain browser module without types
@@ -380,4 +380,78 @@ test('an answer to a read of a run that nobody looks at any more is dropped', as
   await page.receive({ type: 'flow_runs', runs: [flowCard(sddRun())], pauseAt: null, problems: [] });
   await answer({ status: 404, body: { error: 'Not found' } });
   assert.deepEqual([answers.length, page.state.fullRuns, page.state.view], [2, {}, 'chat'], 'routines were off meanwhile');
+});
+
+const answering = (over: Partial<FlowRun> = {}) => endedRun({ questions: [questionOf('q1', { status: 'running', answer: undefined, endedAt: undefined })], ...over });
+const withQuestion = (run: FlowRun, over: Parameters<typeof questionOf>[1] = {}) => later(run, { questions: [questionOf('q1', over)] });
+
+test('an answer that comes while another run is looked at is counted and told once, without yellow', async () => {
+  const run = endedRun({ questions: [questionOf('q1', { status: 'running', answer: undefined, endedAt: undefined })] });
+  const page = await openRoutines({ language: 'ko', runs: [run, sddRun({ id: 'r2' })] });
+  await page.click('[data-id="run:r2"]');
+  const done = { ...run, rev: run.rev + 1, questions: [questionOf('q1')] };
+  await page.push(done);
+  await page.push({ ...done, rev: done.rev + 1 });
+  assert.equal(page.state.notifications.filter(({ runId }: any) => runId === 'r1').length, 1);
+  assert.deepEqual([titles(page)[0], notes(page)[0].dataset.level], ['질문의 답 도착', 'info']);
+  assert.equal(page.text('[data-id="run:r1"] .row-unread'), '1');
+  assert.equal(page.$('[data-id="run:r1"]').classList.contains('wait'), false);
+  await page.click('[data-id="run:r1"]');
+  assert.equal(page.$('[data-id="run:r1"] .row-unread').hidden, true);
+  assert.equal(page.state.notifications.some(({ runId }: any) => runId === 'r1'), false);
+});
+
+test('an answer that came while the hub was away is told once, and one that is in sight is not', async () => {
+  const run = answering();
+  const page = await openRoutines({ language: 'en', runs: [run] });
+  const done = withQuestion(run);
+  const list = { type: 'flow_runs', runs: [flowCard(done)], pauseAt: null, problems: [] };
+  await page.drop();
+  await page.reconnect();
+  await page.receive(list);
+  await page.receive(list);
+  await page.push(later(done));
+  assert.deepEqual(titles(page), ['Your question was answered']);
+  assert.equal(page.text('[data-id="run:r1"] .row-unread'), '1');
+
+  const seen = await openRoutines({ language: 'en', runs: [run] });
+  await seen.click('[data-id="run:r1"]');
+  await seen.push(withQuestion(run));
+  assert.equal(notes(seen).length, 0);
+  assert.equal(seen.$('[data-id="run:r1"] .row-unread').hidden, true);
+});
+
+test('the answer to a run whose card is closed is only a notification', async (tc) => {
+  tc.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+  const run = answering({ card: 'closed' });
+  const page = await openRoutines({ language: 'en', sessions: two(), runs: [run] });
+  await page.push(withQuestion(run));
+  same(row(page, 'run:r1'), null);
+  assert.deepEqual(titles(page), ['Your question was answered']);
+  tc.mock.timers.tick(REST);
+  await page.click(notes(page)[0]);
+  assert.deepEqual([page.state.selectedRun, page.state.view, notes(page).length], ['r1', 'run', 0]);
+  assert.ok(page.$('#runEntries [data-reply="q1"]'));
+  same(row(page, 'run:r1'), null);
+});
+
+test('a question stopped by the person makes no notification, a failed one does', async () => {
+  const runs = ['r1', 'r2'].map((id) => answering({ id }));
+  const page = await openRoutines({ language: 'en', runs });
+  await page.push(withQuestion(runs[0], { status: 'stopped', answer: undefined }));
+  assert.equal(notes(page).length, 0);
+  await page.push(withQuestion(runs[1], { status: 'failed', answer: undefined, error: 'x' }));
+  assert.deepEqual(titles(page), ['Your question got no answer']);
+  assert.equal(notes(page)[0].dataset.level, 'error');
+  assert.deepEqual(['run:r1', 'run:r2'].map((id) => row(page, id).querySelector('.row-unread').hidden), [true, true], 'there is no answer to read');
+});
+
+test('turning routines off forgets the answers that were not read', async () => {
+  const run = answering();
+  const page = await openRoutines({ sessions: two(), runs: [run] });
+  page.state.unread.s1 = 2;
+  await page.push(withQuestion(run));
+  assert.equal(page.state.unread['run:r1'], 1);
+  await page.receive({ type: 'hub_info', features: [] });
+  assert.deepEqual([page.state.unread, notes(page).length], [{ s1: 2 }, 0]);
 });

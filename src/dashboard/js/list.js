@@ -11,13 +11,14 @@ import { waitingOf, waitingOfRun } from './waiting.js';
 const RUN = 'run:';
 const GRIP = '<svg width="8" height="14" viewBox="0 0 8 14" fill="currentColor" aria-hidden="true"><path d="M1 2h2v2H1zM5 2h2v2H5zM1 6h2v2H1zM5 6h2v2H5zM1 10h2v2H1zM5 10h2v2H5z"/></svg>';
 
+export const runRow = (runId) => RUN + runId;
 export const isRunRow = (id) => id.startsWith(RUN);
 const runOf = (id) => id.slice(RUN.length);
 
 const allRows = () => [...$('#waitingList').children, ...$('#sessionsList').children];
 export const rowOf = (id) => allRows().find((row) => row.dataset.id === id);
 
-const shownRuns = () => Object.values(state.runs).filter(({ shown }) => shown).map(({ id }) => RUN + id);
+const shownRuns = () => Object.values(state.runs).filter(({ shown }) => shown).map(({ id }) => runRow(id));
 
 // Includes sessions that are away for less than a minute, which keep their place.
 const savedOrder = () => [...new Set([...state.sessionMeta.order, ...Object.keys(state.sessions), ...shownRuns()])];

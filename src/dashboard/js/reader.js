@@ -53,6 +53,10 @@ const ABOUT = {
     const entry = run && timeline(run).find((other) => other.type === 'answer' && other.at === at);
     return { title: entry ? t('reader.answer', { step: stepLabel(run, entry.nodeId) }) : runTitle(runId), at, roles: [entry?.role].filter(Boolean), said: entry };
   },
+  reply(run, { id }) {
+    const entry = run && timeline(run).find(({ key }) => key === `reply:${id}`);
+    return { title: t('ask.answer'), at: entry?.at, roles: [entry?.role].filter(Boolean), said: entry };
+  },
   doc(run, { runId, artifactId }) {
     const said = readDoc(runId, artifactId);
     const doc = run?.artifacts.find(({ id }) => id === artifactId);
@@ -110,9 +114,9 @@ function drawToc() {
 function drawBody(about) {
   const { said, isPlan, draw } = about;
   const page = topPage();
-  const { kind, runId, artifactId, at } = page;
+  const { kind, runId, artifactId, at, id } = page;
   const isRead = said?.text !== undefined;
-  const shown = [kind, runId, artifactId, at, ...(draw ? [] : [state.reader.raw, isPlan, said?.text, !isRead && said?.error, !isRead && state.language])];
+  const shown = [kind, runId, artifactId, at, id, ...(draw ? [] : [state.reader.raw, isPlan, said?.text, !isRead && said?.error, !isRead && state.language])];
   const isSame = shown.every((value, no) => value === state.readerShown?.[no]);
   if (isSame && !draw) return;
   state.readerShown = shown;

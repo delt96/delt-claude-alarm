@@ -50,6 +50,8 @@
 .said { width: fit-content; max-width: min(100%, 700px); margin: 4px 0; padding: 6px 11px; background: var(--me); line-height: 1.5; white-space: pre-wrap; }
 .who .txt { flex: none; margin-left: auto; }
 .who + :is(.clip, .tasks) { margin-top: 6px; }
+.who + .muted + :is(.md, .clip) { margin-top: 6px; }
+.unanswered { max-width: var(--line); color: var(--bad-text); white-space: pre-wrap; }
 .clip { max-height: 260px; overflow: hidden; }
 .clip.lines { max-height: 9em; }
 .clip.cut { mask-image: linear-gradient(#000 calc(100% - 56px), transparent); }

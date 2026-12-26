@@ -5,7 +5,7 @@ import { DEFAULT_PAUSE_AT } from '../src/flow/limits.js';
 import { unreadableRun } from '../src/flow/run-store.js';
 import type { Attempt, ConductorEntry, FlowRun } from '../src/flow/types.js';
 import { session } from './helpers/dashboard.js';
-import { callOf, openRoutines, sddRun } from './helpers/routines.js';
+import { callOf, openRoutines, questionOf, sddRun } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { openReader } from '../src/dashboard/js/reader.js';
 
@@ -260,4 +260,28 @@ test('rulings of the same time stay open by themselves, and every time is writte
   assert.deepEqual(shown(), [['earlier', false], ['first', false], ['second', true]]);
   assert.deepEqual(texts(page, '#detailConductor time'), ['12:59', '13:00', '13:00']);
   assert.deepEqual(texts(page, '#detailHistory time').slice(-3), ['12:59', '13:00', '13:00']);
+});
+
+test('the folder cannot be cleaned up while a question is answered, and a call that is left can be released', async () => {
+  const run = finishedRun({ id: 'r1', pauseSeq: 9, questions: [questionOf('q1', { status: 'running', answer: undefined, endedAt: undefined, termination: 'running' })] });
+  const page = await openRoutines({ language: 'en', runs: [run] });
+  await page.click('[data-id="run:r1"]');
+  await press(page, '#runDetails');
+  const cleanup = '#detailFolder [data-act="cleanup"]';
+  assert.match(page.text('#detailFolder'), /Clean up is not possible: a question is being answered/);
+  assert.deepEqual([page.$(cleanup).disabled, page.$('#detailFolder [data-act="askRelease"]')], [true, null]);
+
+  run.questions = [questionOf('q1', { status: 'failed', answer: undefined, error: 'cut <b>', termination: 'unconfirmed', handles: [{ kind: 'process', pid: 4321, parentPid: 0, creationTime: null }] })];
+  await page.push(later(run));
+  assert.equal(page.$(cleanup).disabled, true);
+  await press(page, '#detailFolder [data-act="askRelease"]');
+  assert.match(page.text('#detailFolder'), /Releases 1 AI call that is .*process 4321.*question 1 after the end: cut <b>/);
+  await press(page, '#detailFolder [data-act="release"]');
+  const nodeId = run.definition.nodes.at(-1)!.id;
+  assert.deepEqual(page.sent.at(-1), { type: 'flow_decision', runId: 'r1', nodeId, visit: 9, action: 'release' });
+
+  await page.receive({ type: 'flow_decision_result', runId: 'r1', nodeId, ok: true });
+  run.questions[0].termination = 'abandoned';
+  await page.push(later(run));
+  assert.deepEqual([page.$(cleanup).disabled, page.$('#detailFolder [data-act="release"]')], [false, null]);
 });

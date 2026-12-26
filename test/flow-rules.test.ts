@@ -5,13 +5,15 @@ import { FlowEngine } from '../src/flow/engine.js';
 import { isCopiedWait as isCopiedForHub, waitLists as waitListsOfHub } from '../src/flow/limit-wait.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { reviewersOf as reviewersForHub, roleLabel } from '../src/flow/roles.js';
-import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, StepState } from '../src/flow/types.js';
+import { isOpenQuestion } from '../src/flow/run-questions.js';
+import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, RunQuestion, StepState } from '../src/flow/types.js';
+import { questionOf } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { limitView, limitWaitView, modelChoices } from '../src/dashboard/js/flow-limits.js';
 // @ts-expect-error plain browser module without types
 import * as model from '../src/dashboard/js/flow-model.js';
 // @ts-expect-error plain browser module without types
-import { isCopiedWait, pauseActions, retryBlock, rulingsReady, runActions, runBlockedReasons, skipRefusal, taskPauseActions, waitLists } from '../src/dashboard/js/flow-rules.js';
+import { isCopiedWait, leftQuestions, pauseActions, retryBlock, rulingsReady, runActions, runBlockedReasons, skipRefusal, taskPauseActions, waitLists } from '../src/dashboard/js/flow-rules.js';
 // @ts-expect-error plain browser module without types
 import { actionName, conductorRows, implementText, runHistory, settingsRows, stepStatusText, taskRows } from '../src/dashboard/js/flow-text.js';
 // @ts-expect-error plain browser module without types
@@ -318,6 +320,35 @@ test('run actions: cancel while running, cleanup and release once finished', () 
   assert.equal(find(actions, 'release').visit, 4);
   assert.match(find(actions, 'release').confirm, /Codex 턴 u1/);
   assert.match(find(actions, 'cleanup').blocked, /종료를 확인하지 못한/);
+});
+
+test('run actions: a question that is answered blocks the cleanup, and one whose call is left is released', () => {
+  const run = sddRun({ status: 'done', current: null, finishedAt: NOW, pauseSeq: 4 });
+  const last = mainPathOf(run.definition).at(-1);
+  const left = (id: string, over: Partial<RunQuestion> = {}) => questionOf(id, { status: 'failed', answer: undefined, error: '끊김', termination: 'unconfirmed', ...over });
+  run.questions = [questionOf('q1', { status: 'running', answer: undefined, termination: 'running' })];
+  assert.deepEqual(ids(runActions(run)), ['cleanup']);
+  assert.equal(find(runActions(run), 'cleanup').blocked, '질문에 답하는 중');
+
+  run.questions = [questionOf('q1'), left('q2', { handles: [{ kind: 'process', pid: 7, parentPid: 1, creationTime: null }] })];
+  const release = () => find(runActions(run), 'release');
+  assert.deepEqual([release().nodeId, release().visit, release().reasons], [last, 4, ['끝난 뒤의 질문 2: 끊김']]);
+  assert.match(release().confirm, /1개를 해제.*프로세스 7/);
+  assert.match(find(runActions(run), 'cleanup').blocked, /종료를 확인하지 못한/);
+  run.current = 'plan';
+  assert.equal(release().nodeId, 'plan');
+  run.steps.implement.attempts.push(attempt('unconfirmed'));
+  assert.deepEqual([release().nodeId, release().reasons.length], ['implement', 2], 'a call of a step names its own');
+});
+
+test('the page knows the questions with an open call the way the hub does', () => {
+  const statuses = ['running', 'done', 'failed', 'stopped'] as const;
+  const ends = ['running', 'confirmed', 'unconfirmed', 'abandoned', 'n/a'] as const;
+  const questions = statuses.flatMap((status) => ends.map((termination) => questionOf(`${status} ${termination}`, { status, termination: termination as RunQuestion['termination'] })));
+  const expected = questions.flatMap((q, at) => (isOpenQuestion(q) ? [{ no: at + 1, q }] : []));
+  assert.ok(expected.length > 0);
+  assert.deepEqual(leftQuestions(sddRun({ questions })), expected);
+  assert.deepEqual(leftQuestions(sddRun()), []);
 });
 
 test('only calls nobody is watching are warned about; the current call and released ones are not', () => {

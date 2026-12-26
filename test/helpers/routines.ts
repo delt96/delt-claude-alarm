@@ -1,7 +1,7 @@
 import { flowCard } from '../../src/flow/card.js';
 import { DEFAULT_PAUSE_AT } from '../../src/flow/limits.js';
 import { PRESETS } from '../../src/flow/presets.js';
-import type { Attempt, FlowRun, PauseAt } from '../../src/flow/types.js';
+import type { Attempt, FlowRun, PauseAt, RunQuestion } from '../../src/flow/types.js';
 import { openDashboard } from './dashboard.js';
 import { emptyStep } from './flow-engine-fixture.js';
 
@@ -33,6 +33,22 @@ export function callOf(id: string, over: Partial<Attempt> = {}): Attempt {
   return {
     id, no: 1, ai: 'claude', model: 'opus', effort: 'high', startedAt: Date.now(), outcome: 'completed', handles: [], termination: 'confirmed',
     checkpoint: { commits: [], artifactIds: [] }, ...over,
+  };
+}
+
+/** The same run, done a minute after it was last changed, with these questions */
+export function endedRun(over: Partial<FlowRun> = {}): FlowRun {
+  const run = sddRun(over);
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  const finishedAt = run.updatedAt + MINUTE;
+  return { ...run, status: 'done', current: null, finishedAt, updatedAt: finishedAt, ...over };
+}
+
+export function questionOf(id: string, over: Partial<RunQuestion> = {}): RunQuestion {
+  const at = over.at ?? Date.now() - MINUTE;
+  return {
+    id, text: 'Why this way?', at, ai: 'claude', model: 'opus', effort: 'high', status: 'done', read: { code: 'worktree', changes: 'whole' },
+    answer: 'Because of the plan', endedAt: at + MINUTE / 2, handles: [], termination: 'confirmed', ...over,
   };
 }
 

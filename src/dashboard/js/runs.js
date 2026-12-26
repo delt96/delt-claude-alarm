@@ -1,6 +1,6 @@
 import { formatDuration } from './format.js';
 import { t } from './i18n.js';
-import { placeRuns } from './list.js';
+import { placeRuns, runRow } from './list.js';
 import { dropRunNotes, flashTitle, markRunRead, notify } from './notifications.js';
 import { refresh } from './render.js';
 import { request, wordsOf } from './request.js';
@@ -10,7 +10,7 @@ import { state } from './state.js';
 import { miniStripHtml } from './strip.js';
 import { STRINGS } from './strings.js';
 import { esc } from './text.js';
-import { leaveRun, onView, showConversation } from './views.js';
+import { leaveRun, onView, runVisible, showConversation } from './views.js';
 import { reasonOf } from './waiting.js';
 
 const LEVELS = { failure: 'error', merge_conflict: 'error' };
@@ -47,7 +47,7 @@ export function runRowHtml(card, { id, wait, grip }) {
   if (ended) {
     const close = esc(t('run.close'));
     const refused = closeErrorOf(card);
-    rest = `<span class="row-side">${esc(t(runResult(card)))}</span>
+    rest = `<span class="row-side"><span class="row-unread num" role="img" hidden></span>${esc(t(runResult(card)))}</span>
     ${line(`${sourceOf(card)} · ${formatDuration(card.finishedAt - card.createdAt)}`)}
     <button class="row-close" type="button" title="${close}" aria-label="${close}">${CROSS}</button>${refused && `<span class="row-refused" role="alert">${esc(refused)}</span>`}`;
   } else {
@@ -138,6 +138,18 @@ function tellDone(before, card) {
   notify({ runId: card.id, title: t('wait.done'), message: card.title, source: sourceOf(card), level: 'success', time: card.finishedAt, inChat: true });
 }
 
+// Of the last question about an ended run, seen while it was being answered. One that the person stopped has no news.
+function tellAnswered(before, card) {
+  const { id, asked } = card;
+  if (before?.asked?.status !== 'running' || before.asked.id !== asked?.id || !['done', 'failed'].includes(asked.status)) return;
+  const isAnswer = asked.status === 'done';
+  if (isAnswer && !runVisible(id)) state.unread[runRow(id)] = (state.unread[runRow(id)] ?? 0) + 1;
+  notify({
+    runId: id, title: t(isAnswer ? 'note.answered' : 'note.askFailed'), message: card.title, source: sourceOf(card),
+    level: isAnswer ? 'info' : 'error', time: card.updatedAt, inChat: true,
+  });
+}
+
 function takeRuns({ runs, pauseAt, problems }) {
   if (!state.runsOffered) return;
   const before = state.runs;
@@ -145,6 +157,7 @@ function takeRuns({ runs, pauseAt, problems }) {
   placeRuns();
   for (const card of runs) {
     tellDone(before[card.id], card);
+    tellAnswered(before[card.id], card);
     tellWaits(card);
   }
   for (const id of wantedRuns()) void readRunAgain(id);
@@ -159,6 +172,7 @@ function takeRun({ run, card }) {
   if (isWanted(card.id)) Object.assign(state.fullRuns[card.id] ??= { reading: false }, { run, error: null });
   placeRuns();
   tellDone(before, card);
+  tellAnswered(before, card);
   tellWaits(card);
   refresh('sessions', 'notifications', 'run');
 }

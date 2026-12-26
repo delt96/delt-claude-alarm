@@ -39,10 +39,20 @@ export function skipRefusal(run, step) {
   return null;
 }
 
-function releaseAction(open, extra) {
-  const handles = open.flatMap(({ a }) => (a.handles || []).map(describeHandle));
-  const reasons = open.map(({ step, a }) => t('block.call', { node: step.nodeId, n: a.no }) + (a.error ? ': ' + a.error : ''));
-  const confirm = t('release.text', { n: open.length, handles: handles.length ? handles.join(', ') : t('release.noHandles') });
+// Same rule as isOpenQuestion in src/flow/run-questions.ts. no counts from 1 through all the questions of the run.
+export function leftQuestions(run) {
+  return (run.questions || []).map((q, at) => ({ no: at + 1, q }))
+    .filter(({ q }) => q.status !== 'running' && (q.termination === 'running' || q.termination === 'unconfirmed'));
+}
+
+function releaseAction(open, extra, questions = []) {
+  const left = [
+    ...open.map(({ step, a }) => ({ call: a, name: t('block.call', { node: step.nodeId, n: a.no }) })),
+    ...questions.map(({ no, q }) => ({ call: q, name: t('block.question', { n: no }) })),
+  ];
+  const handles = left.flatMap(({ call }) => (call.handles || []).map(describeHandle));
+  const reasons = left.map(({ call, name }) => name + (call.error ? ': ' + call.error : ''));
+  const confirm = t('release.text', { n: left.length, handles: handles.length ? handles.join(', ') : t('release.noHandles') });
   return { id: 'release', label: t('act.release'), via: 'decision', blocked: null, reasons, confirm, ...extra };
 }
 
@@ -108,11 +118,18 @@ export function runActions(run) {
   if (!run || !run.steps) return [];
   if (run.finishedAt === undefined) return [{ id: 'cancel', label: t('act.cancel'), via: 'cancel', blocked: null }];
   const open = attemptsOfRun(run).filter(({ a }) => isOpenAttempt(a));
+  const questions = leftQuestions(run);
+  const isLeft = open.length + questions.length > 0;
   const actions = [];
   // A finished run has no pause; the engine takes its pauseSeq as the visit so an old screen cannot release it.
-  if (open.length > 0) actions.push(releaseAction(open, { visit: run.pauseSeq, nodeId: open[0].step.nodeId }));
+  if (isLeft) {
+    const nodeId = open[0]?.step.nodeId ?? run.current ?? mainPathOf(run.definition).at(-1);
+    actions.push(releaseAction(open, { visit: run.pauseSeq, nodeId }, questions));
+  }
   if (run.worktree || run.branch) {
-    actions.push({ id: 'cleanup', label: t('act.cleanup'), via: 'cleanup', blocked: open.length > 0 ? t('block.openCalls') : null });
+    const isAsking = (run.questions || []).some(({ status }) => status === 'running');
+    const blocked = isAsking ? t('block.asking') : isLeft ? t('block.openCalls') : null;
+    actions.push({ id: 'cleanup', label: t('act.cleanup'), via: 'cleanup', blocked });
   }
   return actions;
 }

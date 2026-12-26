@@ -108,6 +108,22 @@ function answerHtml(run, entry) {
   return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), role ? roleText(role) : '', openHtml(`data-answer="${esc(at)}"`))}${live ? said : clipped(said)}</div>`);
 }
 
+function readText({ code, changes, docsMissing }) {
+  return dotted([
+    t(`ask.read.${code}`),
+    ['lost', 'cut'].includes(changes) && t(`ask.changes.${changes}`),
+    docsMissing > 0 && t('ask.docs', { n: docsMissing }),
+  ]);
+}
+
+function replyHtml(run, entry) {
+  const { id, role, status, read, text, error, live } = entry;
+  if (status === 'stopped') return entryHtml(entry, `<p class="muted">${esc(t('ask.stopped'))}</p>`);
+  if (status === 'failed') return entryHtml(entry, `<p class="unanswered">${esc(t('ask.failed', { reason: error }))}</p>`);
+  const said = readingHtml(text);
+  return entryHtml(entry, `<div>${whoHtml(t('ask.answer'), roleText(role), openHtml(`data-reply="${esc(id)}"`))}<p class="muted">${esc(readText(read))}</p>${live ? said : clipped(said)}</div>`);
+}
+
 function reportHtml(run, entry, doc) {
   const said = doc?.text !== undefined ? clipped(readingHtml(doc.text))
     : `<p class="muted">${esc(doc?.error ? t('reader.failed', { reason: wordsOf(doc.error) }) : t('reader.loading'))}</p>`;
@@ -191,8 +207,10 @@ function tasksHtml(run, entry, table) {
   return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), dotted([how, count]))}${tableHtml(table)}</div>`);
 }
 
+const saidHtml = (run, entry) => entryHtml(entry, mineHtml(esc(entry.text)));
+
 const LINES = {
-  request: requestHtml, me: (run, entry) => entryHtml(entry, mineHtml(esc(entry.text))), answer: answerHtml, report: reportHtml,
+  request: requestHtml, me: saidHtml, answer: answerHtml, report: reportHtml, asked: saidHtml, reply: replyHtml,
   step: stepHtml, person: personHtml, conductor: conductorHtml, auto: autoHtml, swap: swapHtml, tasks: tasksHtml,
 };
 // What a line shows that is not in its entry.
@@ -292,10 +310,11 @@ export function initRunView() {
   $('#runEntries').addEventListener('click', ({ target }) => {
     const button = target.closest('button');
     if (!button) return;
-    const { doc, answer, request, again } = button.dataset;
+    const { doc, answer, reply, request, again } = button.dataset;
     const runId = state.selectedRun;
     if (doc !== undefined) openReader({ kind: 'doc', runId, artifactId: doc });
     else if (answer !== undefined) openReader({ kind: 'answer', runId, at: Number(answer) });
+    else if (reply !== undefined) openReader({ kind: 'reply', runId, id: reply });
     else if (request !== undefined) openReader({ kind: 'request', runId });
     else if (again !== undefined) void readRunAgain(runId);
   });
