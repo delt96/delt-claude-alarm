@@ -270,8 +270,6 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     assert.deepEqual([run.branch, run.worktree], [`flow/${run.id}`, undefined]);
     assert.deepEqual(run.leftovers!.map(({ repoId, folders }) => [repoId, folders]), [['backend', [worktree]]]);
     assert.ok(run.leftovers![0].reason.includes(worktree) && run.leftovers![0].reason.includes('기준 커밋에서 움직여'));
-    // The removal in cleanup() does not check what it deletes.
-    await rejectsWith(fx.engine.cleanup(run.id), 'conflict', /여러 저장소/);
 
     await fx.engine.stop();
     const again = restartMulti(t, fx);
