@@ -18,7 +18,20 @@
 .ph-notes { flex-basis: 100%; color: var(--bad-text); }
 .ph-notes:empty { display: none; }
 
+/* Below a message in the history of a run: on its side of the conversation, and on the left in a line of the log. */
+.ent > .sent-photos { grid-column: 2; justify-self: end; justify-content: flex-end; max-width: min(82%, 700px); }
+.ent > .me + .sent-photos { margin-top: 8px; }
+.log-line .sent-photos { margin: 6px 0; }
+
+#photoView { min-width: min(240px, 100vw - 32px); max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: 1px solid var(--control); border-radius: var(--r-card); background: var(--surface); color: var(--text); overflow: hidden; }
+#photoView::backdrop { background: var(--scrim); }
+.photo-view-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 4px 4px 16px; border-bottom: 1px solid var(--rule); }
+#photoViewName { font-size: inherit; font-weight: 650; }
+/* The screen less the margin, the border and the line with the close button. */
+#photoViewImg { display: block; max-width: calc(100vw - 34px); max-height: calc(100vh - 90px); max-height: calc(100dvh - 90px); margin: 0 auto; }
+
 @media (max-width: 720px) {
   .ph-x { width: 44px; height: 44px; }
   .ph [data-photo-retry] { min-height: 44px; }
+  .ent > .sent-photos { grid-column: 1; max-width: 92%; }
 }

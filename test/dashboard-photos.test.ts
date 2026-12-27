@@ -543,3 +543,59 @@ test('the buttons of a photo are big enough for a finger on a narrow screen', ()
   assert.match(narrow, /\[data-photo-retry\] \{[^}]*min-height: 44px;/);
   assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b|rgb\(/i, 'colours come from tokens.css');
 });
+
+const thumbnails = (page: any, root: string): any[] => [...page.document.querySelectorAll(`${root} [data-photo-open]`)];
+// assert.equal would print the whole page when it fails, which takes minutes.
+const hasFocus = (page: any, el: any, why: string) => assert.ok(page.document.activeElement === el, why);
+const viewed = (page: any) => [page.$('#photoView').open, page.$('#photoViewImg').getAttribute('src'), page.text('#photoViewName')];
+
+test('a photo of the record is shown large, and closing goes back to it', async (t) => {
+  const run = talkingRun('What for?', { instructionPhotos: ['a', 'b'].map((id) => ({ id, mimeType: 'image/png' as const, size: 3 })) });
+  const page = await openRuns(t, [run]);
+  for (const way of ['Escape', 'close', 'outside']) {
+    await page.click(thumbnails(page, '#runEntries')[1]);
+    assert.deepEqual(viewed(page), [true, '/api/flows/photos/r1/b', '사진 2'], way);
+    assert.equal(page.$('#photoViewImg').alt, '사진 2');
+    if (way === 'Escape') await page.key('Escape');
+    else await page.click(way === 'close' ? '#photoViewClose' : '#photoView');
+    assert.equal(page.$('#photoView').open, false, way);
+    hasFocus(page, thumbnails(page, '#runEntries')[1], way);
+  }
+  await page.click(thumbnails(page, '#runEntries')[0]);
+  await page.click('#photoViewImg');
+  assert.equal(page.$('#photoView').open, true, 'a click on the picture keeps it');
+});
+
+test('a photo that was not sent yet is shown in the same window', async (t) => {
+  const page = await openRuns(t, talks());
+  await page.paste([page.file('a.png'), page.file('b.png')]);
+  const second = thumbnails(page, '#sayBox')[1];
+  await page.click(second.querySelector('img'));
+  assert.deepEqual(viewed(page), [true, second.querySelector('img').getAttribute('src'), '사진 2']);
+  assert.match(page.$('#photoViewImg').getAttribute('src'), /^blob:/);
+  await page.click('#photoViewClose');
+  hasFocus(page, second, 'the talk');
+  t.mock.timers.reset();
+
+  const start = await openStart();
+  await start.paste([start.file('a.png')]);
+  await start.click(thumbnails(start, '#startPhotos')[0]);
+  assert.deepEqual(viewed(start), [true, thumbnails(start, '#startPhotos')[0].querySelector('img').getAttribute('src'), '사진 1']);
+});
+
+test('over the reader Esc closes only the large photo, and nothing behind that takes one', async (t) => {
+  const page = await openRuns(t, approvals(), { replies: { '/api/flows/artifacts/r1/plan-v1': () => ({ text: '# Plan' }) } });
+  await page.press('#runCards [data-doc]');
+  await page.press('#readerFixOpen');
+  await page.paste([page.file('a.png')]);
+  await page.click('#fixBox [data-photo-open]');
+  assert.equal(page.$('#photoView').open, true);
+  assert.equal(await page.paste([page.file('b.png')]), false);
+  assert.equal(await page.drop([page.file('c.png')]), true);
+  assert.equal(page.uploads.length, 1);
+  await page.key('Escape');
+  assert.deepEqual([page.$('#photoView').open, page.$('#reader').open], [false, true]);
+  hasFocus(page, page.$('#fixBox [data-photo-open]'), 'the field for changes');
+  await page.key('Escape');
+  assert.equal(page.$('#reader').open, false);
+});

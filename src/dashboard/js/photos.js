@@ -31,7 +31,8 @@ export function startPlace() {
 
 // The place that is on screen and takes photos now, or null.
 export function placeNow() {
-  if (!state.canAttachPhotos) return null;
+  // Nothing behind the large view takes anything.
+  if (!state.canAttachPhotos || $('#photoView').open) return null;
   const fix = $('#fixBox');
   const page = state.reader?.pages.at(-1);
   // Nothing behind the reader takes anything.
@@ -166,10 +167,46 @@ export function drawPhotos(root, photos, { notices = [] } = {}) {
   });
 }
 
+function openView(button) {
+  const picture = button.querySelector('img');
+  // A photo that could not be read has nothing to show.
+  if (!picture) return;
+  const name = button.closest('[data-photo]').querySelector('.ph-name').textContent;
+  setText($('#photoViewName'), name);
+  Object.assign($('#photoViewImg'), { src: picture.getAttribute('src'), alt: name });
+  $('#photoView').showModal();
+}
+
+// The line of the thumbnail can have been drawn anew meanwhile, so the button is found by its picture.
+function backToThumbnail() {
+  const src = $('#photoViewImg').getAttribute('src');
+  const picture = [...document.querySelectorAll('[data-photo-open] img')].find((img) => img.getAttribute('src') === src);
+  picture?.closest('button').focus({ preventScroll: true });
+}
+
+function initView() {
+  const view = $('#photoView');
+  document.addEventListener('click', ({ target }) => {
+    const button = target.closest?.('[data-photo-open]');
+    if (button) openView(button);
+  });
+  // Ahead of the reader, which takes Esc for itself also while this window lies over it.
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing || !view.open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    view.close();
+  }, true);
+  view.addEventListener('click', ({ target }) => { if (target === view) view.close(); });
+  view.addEventListener('close', backToThumbnail);
+  $('#photoViewClose').addEventListener('click', () => view.close());
+}
+
 const hasFiles = ({ dataTransfer }) => dataTransfer?.types.includes('Files') === true;
 const TEXT_FIELDS = 'textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="file"])';
 
 export function initPhotos({ placeNow: where }) {
+  initView();
   document.addEventListener('paste', (event) => {
     const data = event.clipboardData;
     const files = [...(data?.files ?? [])];
@@ -200,6 +237,9 @@ export function initPhotos({ placeNow: where }) {
   });
   // An error of an image does not bubble.
   document.addEventListener('error', ({ target }) => {
-    if (target.matches?.('.ph-pic img')) target.replaceWith(Object.assign(document.createElement('span'), { className: 'ph-gone', textContent: t('photo.gone') }));
+    if (!target.matches?.('.ph-pic img')) return;
+    // The button is then named by what it says.
+    target.parentNode.removeAttribute('aria-label');
+    target.replaceWith(Object.assign(document.createElement('span'), { className: 'ph-gone', textContent: t('photo.gone') }));
   }, true);
 }
