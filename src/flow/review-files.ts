@@ -27,16 +27,18 @@ export async function writeReviewFiles(wt: Pick<WorktreeOps, 'writeDiff'>, folde
     }
   };
   const files: Record<string, string> = {};
+  let at = '';
   try {
     await clear(folder);
     await fs.promises.mkdir(folder, { recursive: true });
     for (const { repoId, worktree, from, to } of changes) {
+      at = `저장소 ${repoId}: `;
       files[repoId] = path.join(folder, `${repoId}.diff`);
       await wt.writeDiff(worktree, files[repoId], from, to);
     }
   } catch (err) {
     await remove();
-    throw new Error(`리뷰용 변경 파일을 만들지 못함: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`${at}리뷰용 변경 파일을 만들지 못함: ${err instanceof Error ? err.message : String(err)}`);
   }
   return { folder, files, remove };
 }

@@ -205,6 +205,14 @@ function shareLimit(lengths: number[], limit: number): number[] {
   return shares;
 }
 
+// By repository id. It waits for all of them, and an error names every one that failed.
+async function inEveryRepo<R extends { repoId: string }, T>(repos: R[], read: (repo: R) => Promise<T>): Promise<Record<string, T>> {
+  const found = await Promise.allSettled(repos.map(read));
+  const problems = found.flatMap((r, i) => (r.status === 'rejected' ? [`저장소 ${repos[i].repoId}: ${messageOf(r.reason)}`] : []));
+  if (problems.length > 0) throw new Error(problems.join('\n'));
+  return Object.fromEntries(found.map((r, i) => [repos[i].repoId, (r as PromiseFulfilledResult<T>).value]));
+}
+
 type DiffText = { text: string; files?: ReviewFiles };
 type CommitLine = { hash: string; subject: string };
 
@@ -219,14 +227,16 @@ const repoCommands = ({ repoId, from, to }: ReviewChange) => [
 
 // The changes of several repositories under a heading each, within the limit of one brief. files, the caller's to remove, has the whole of those cut.
 async function reposDiff(ctx: StepContext, changes: ReviewChange[], folder: string, commits?: Record<string, CommitLine[]>): Promise<DiffText> {
-  const diffs = await Promise.all(changes.map(({ worktree, from, to }) => (to === undefined
-    ? ctx.wt.diffSince(worktree, from, REVIEW_DIFF_LIMIT + 1) : ctx.wt.diffRange(worktree, from, to, REVIEW_DIFF_LIMIT + 1))));
+  const read = await inEveryRepo(changes, ({ worktree, from, to }) => (to === undefined
+    ? ctx.wt.diffSince(worktree, from, REVIEW_DIFF_LIMIT + 1) : ctx.wt.diffRange(worktree, from, to, REVIEW_DIFF_LIMIT + 1)));
+  const diffs = changes.map(({ repoId }) => read[repoId]);
   const shares = shareLimit(diffs.map(({ length }) => length), REVIEW_DIFF_LIMIT);
   const cut = changes.filter((_change, i) => diffs[i].length > shares[i]);
   const files = cut.length > 0 ? await writeReviewFiles(ctx.wt, folder, cut) : undefined;
   try {
-    const sections = await Promise.all(changes.map(async (change, i) => {
+    const sections = await inEveryRepo(changes, async (change) => {
       const { repoId, from, to } = change;
+      const i = changes.indexOf(change);
       const file = files?.files[repoId];
       const text = file === undefined ? diffs[i] || '(변경 없음)' : await cutDiff(ctx, change, diffs[i].slice(0, shares[i]), file, '###', repoCommands(change));
       const made = commits?.[repoId] ?? [];
@@ -236,8 +246,8 @@ async function reposDiff(ctx: StepContext, changes: ReviewChange[], folder: stri
         listed ? `### 커밋\n${commitLines(made)}` : '',
         listed && file === undefined ? `### 전체 변경\n${text}` : text,
       ]);
-    }));
-    return { text: sections.join('\n\n'), files };
+    });
+    return { text: changes.map(({ repoId }) => sections[repoId]).join('\n\n'), files };
   } catch (err) {
     await files?.remove();
     throw err;
@@ -1334,14 +1344,6 @@ async function runInOrder(ctx: StepContext, tasks: PlanTask[], context: string, 
   return apart ? strayStop(ctx) : null;
 }
 
-// By repository id. It waits for all of them, and an error names every one that failed.
-async function inEveryRepo<T>(ctx: StepContext, read: (repo: StepRepo) => Promise<T>): Promise<Record<string, T>> {
-  const found = await Promise.allSettled(ctx.repos.map(read));
-  const problems = found.flatMap((r, i) => (r.status === 'rejected' ? [`저장소 ${ctx.repos[i].repoId}: ${messageOf(r.reason)}`] : []));
-  if (problems.length > 0) throw new Error(problems.join('\n'));
-  return Object.fromEntries(found.map((r, i) => [ctx.repos[i].repoId, (r as PromiseFulfilledResult<T>).value]));
-}
-
 // One name for the state of all repositories, always in the order of the run.
 const joinStates = (ctx: StepContext, states: Record<string, string>) => ctx.repos.map(({ repoId }) => `${repoId}:${states[repoId]}`).join(' ');
 
@@ -1350,7 +1352,7 @@ type SourceStates = Pick<StepState, 'repoSnapshot' | 'repoSnapshots'>;
 // The original folders, not the worktrees of the run. All or none: one missing at the start could not be compared at the end.
 async function readSources(ctx: StepContext): Promise<SourceStates> {
   if (!isMultiRepo(ctx.run())) return { repoSnapshot: await ctx.wt.snapshotRepo(ctx.repoPath) };
-  return { repoSnapshots: await inEveryRepo(ctx, ({ repoPath }) => ctx.wt.snapshotRepo(repoPath)) };
+  return { repoSnapshots: await inEveryRepo(ctx.repos, ({ repoPath }) => ctx.wt.snapshotRepo(repoPath)) };
 }
 
 function sourceChange(ctx: StepContext, before: SourceStates, after: SourceStates): PauseBody | null {
@@ -1484,8 +1486,8 @@ async function reposChangesInput(ctx: StepContext, run: FlowRun): Promise<Review
   try {
     const found = await readRunHeads(ctx.wt, run);
     if (!found.ok) return repoStop(`실행의 변경을 읽지 못함: ${found.problems.join('\n')}`);
-    head = joinStates(ctx, await inEveryRepo(ctx, ({ worktree }) => ctx.wt.snapshotRepo(worktree)));
-    const commits = await inEveryRepo(ctx, ({ worktree, baseCommit }) => ctx.wt.commitsSince(worktree, baseCommit));
+    head = joinStates(ctx, await inEveryRepo(ctx.repos, ({ worktree }) => ctx.wt.snapshotRepo(worktree)));
+    const commits = await inEveryRepo(ctx.repos, ({ worktree, baseCommit }) => ctx.wt.commitsSince(worktree, baseCommit));
     changes = await reposDiff(ctx, ctx.repos.map(({ repoId, worktree, baseCommit }) => ({ repoId, worktree, from: baseCommit })), reviewFolder(ctx), commits);
   } catch (err) {
     return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);
@@ -1593,6 +1595,8 @@ function usage(snap: LimitSnapshot | undefined, window: 'fiveHour' | 'sevenDay')
   return w ? `${Math.round(w.usedPercent)}%` : '확인 불가';
 }
 
+const REPORT_GRAPH_WIDTH = 40;
+
 type RepoResult = { commits: CommitLine[]; stat: string };
 
 function resultLines({ commits, stat }: RepoResult, heading: string): string[] {
@@ -1694,10 +1698,10 @@ async function reportStep(ctx: StepContext): Promise<StepOutcome> {
     if (isMultiRepo(run)) {
       const found = await readRunHeads(ctx.wt, run);
       if (!found.ok) return repoStop(`커밋 목록을 읽지 못함: ${found.problems.join('\n')}`);
-      results = await inEveryRepo(ctx, async ({ worktree, baseCommit }) => ({
+      results = await inEveryRepo(ctx.repos, async ({ worktree, baseCommit }) => ({
         commits: await ctx.wt.commitsSince(worktree, baseCommit),
         // Unlike diffStatSince it cuts no path short and counts untracked files.
-        stat: (await ctx.wt.diffSummary(worktree, baseCommit)).stat,
+        stat: (await ctx.wt.diffSummary(worktree, baseCommit, undefined, REPORT_GRAPH_WIDTH)).stat,
       }));
     } else {
       results = { [run.repoId]: {

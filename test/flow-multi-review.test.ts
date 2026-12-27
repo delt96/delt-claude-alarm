@@ -114,7 +114,9 @@ describe('final review, report and source watch over several repositories', { co
     for (const part of ['### 변경 통계', '"z-old.txt"', '"untracked.txt"', `git -C backend diff --binary --no-ext-diff --no-textconv ${fx.repo(id, 'backend').baseCommit} --\n`,
       'git -C backend ls-files --others --exclude-standard']) assert.ok(seen.backend.includes(part), part);
     assert.ok(seen.frontend.includes('+frontend\n') && !seen.frontend.includes('git -C'), seen.frontend);
-    assert.ok(sections(reportOf(fx, run)).backend.includes('추적되지 않은 파일 1개'));
+    const { backend } = sections(reportOf(fx, run));
+    assert.ok(backend.includes('추적되지 않은 파일 1개'));
+    assert.match(backend, /^ z-old\.txt +\| 3000 -{40}$/m);
   });
 
   test('a review does not begin on a cut change whose file cannot be made', async (t) => {
@@ -126,9 +128,31 @@ describe('final review, report and source watch over several repositories', { co
     fx.at('before', 'writeDiff', () => { throw new Error('디스크가 가득 참'); });
     const { id } = await start(fx);
     const pause = await stopAt(fx, id, 'review');
-    assert.ok(pause.kind === 'failure' && !pause.permission && /리뷰용 변경 파일을 만들지 못함: 디스크가 가득 참/.test(pause.error), JSON.stringify(pause));
+    assert.ok(pause.kind === 'failure' && !pause.permission && /저장소 backend: 리뷰용 변경 파일을 만들지 못함: 디스크가 가득 참$/.test(pause.error), JSON.stringify(pause));
     assert.deepEqual([callsOf(fx, 'review').length, fs.existsSync(path.join(fx.runDir, id, 'review.review'))], [0, false]);
     await fx.engine.resolve(id, 'review', 'retry');
+    await done(fx, id);
+    assert.equal(callsOf(fx, 'review').length, 1);
+  });
+
+  test('a change that cannot be read stops the review under the name of its repository', async (t) => {
+    const fx = setupMulti(t, { defs: [defOf()] });
+    fx.agent.script = script((req, role) => {
+      if (role === 'implement') put(req.cwd, 'frontend/big.txt', 'x'.repeat(REVIEW_DIFF_LIMIT + 1));
+      return undefined;
+    });
+    const inFrontend = (worktree: string) => path.basename(worktree) === 'frontend';
+    fx.atSave('after', (r) => r.steps.review.status === 'running', () => {
+      for (const op of ['diffSince', 'diffSummary'] as const) fx.at('before', op, () => { throw new Error(`${op} 실패`); }, inFrontend);
+    });
+    const { id } = await start(fx);
+    for (const op of ['diffSince', 'diffSummary']) {
+      const pause = await stopAt(fx, id, 'review');
+      assert.ok(pause.kind === 'failure', JSON.stringify(pause));
+      assert.equal(pause.error, `실행의 변경을 읽지 못함: 저장소 frontend: ${op} 실패`);
+      assert.equal(fs.existsSync(path.join(fx.runDir, id, 'review.review')), false);
+      await fx.engine.resolve(id, 'review', 'retry');
+    }
     await done(fx, id);
     assert.equal(callsOf(fx, 'review').length, 1);
   });
