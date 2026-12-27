@@ -32,11 +32,16 @@ export type Ownership = 'ok' | 'other_folder' | 'disconnected' | 'other_repo' | 
 type KeptReason = Exclude<Ownership, 'ok' | 'disconnected'> | 'occupied' | 'branch_in_use';
 type Kept = { folder: string; reason: KeptReason; branch?: string; holds?: string };
 
-const KEPT_BECAUSE: Record<Exclude<KeptReason, 'branch_in_use'>, string> = {
+export const OWNERSHIP_PROBLEM: Record<Exclude<Ownership, 'ok'>, string> = {
   other_folder: '이 실행이 만든 폴더인지 확인하지 못함',
+  disconnected: 'git 연결이 끊김',
   other_repo: '다른 저장소에 연결됨',
   other_branch: '다른 브랜치를 쓰고 있음',
   detached: '브랜치에 붙어 있지 않음',
+};
+
+const KEPT_BECAUSE: Record<Exclude<KeptReason, 'branch_in_use'>, string> = {
+  ...OWNERSHIP_PROBLEM,
   occupied: '안에 저장소 폴더가 남아 있음',
 };
 
@@ -704,6 +709,12 @@ export async function mergeCommitOf(runWorktree: string, tip: string, since: str
 
 export type WorktreeOps = {
   repositoryKey: typeof repositoryKey;
+  readRepositoryKey: typeof readRepositoryKey;
+  runLocation: typeof runLocation;
+  tasksFolder: typeof tasksFolder;
+  makeFlowFolder: typeof makeFlowFolder;
+  checkOwnership: typeof checkOwnership;
+  runWorktreeState: typeof runWorktreeState;
   createRunWorktree: typeof createRunWorktree;
   snapshotRepo: typeof snapshotRepo;
   headOf: typeof headOf;
@@ -714,6 +725,7 @@ export type WorktreeOps = {
   diffStatSince: typeof diffStatSince;
   diffSummary: typeof diffSummary;
   removeRunWorktree: typeof removeRunWorktree;
+  removeRunFolders: typeof removeRunFolders;
   taskLocation: typeof taskLocation;
   createTaskWorktree: typeof createTaskWorktree;
   mergeTask: typeof mergeTask;

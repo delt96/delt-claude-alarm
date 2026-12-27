@@ -71,13 +71,18 @@ export type CallResult =
   | { type: 'pause'; pause: PauseBody }
   | { type: 'stale'; attemptId?: string };
 
+export type StepRepo = { repoId: string; worktree: string; repoPath: string; baseCommit: string };
+
 export interface StepContext {
   readonly runId: string;
   readonly node: StepNode;
   readonly fresh: boolean;
+  // Every repository of the run, a single one included.
+  readonly repos: StepRepo[];
+  // With several repositories: the plain folder around their worktrees, never a place to run Git in.
   readonly worktree: string;
-  readonly repoPath: string;
-  readonly baseCommit: string;
+  readonly repoPath: string; // The first repository.
+  readonly baseCommit: string; // Throws with several repositories: each has its own in repos.
   readonly wt: WorktreeOps;
   // Aborted once the context dies or abortAll cuts it; for work that is not an agent call, such as a check command.
   readonly signal: AbortSignal;

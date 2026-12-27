@@ -319,6 +319,8 @@ export type FlowRun = {
   repos?: RunRepo[];
   repoGroupName?: string;
   folderIds?: Record<string, string>; // Keyed by path: the identity of each folder the hub made for this run.
+  // What the last removal had to leave, with its path in the reason. Without repoId it is one of the folders around the repositories.
+  leftovers?: Array<{ repoId?: string; reason: string }>;
   docDirId: string;
   docDirPath?: string;
   baseCommit?: string;
