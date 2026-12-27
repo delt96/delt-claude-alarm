@@ -181,6 +181,10 @@ test('Start waits for every photo, and a failed one can be uploaded again or tak
   await page.paste([page.file('b.png')]);
   assert.deepEqual([page.canStart(), page.items()[1].querySelector('.ph-state').textContent], [false, '허브에 연결할 수 없습니다']);
   assert.equal(page.items()[1].querySelector('[data-photo-retry]').hidden, false);
+  page.hub.upload = () => ({ status: 201, body: { id: 'reconnected' } });
+  await page.retry(1);
+  assert.equal(page.canStart(), true);
+  assert.equal(page.uploads[3].file, page.uploads[2].file);
   await page.remove(1);
   assert.equal(page.canStart(), true);
 
@@ -223,6 +227,27 @@ test('a file the hub refuses is taken off with the reason', async () => {
   await page.paste([page.file('empty.png', 'image/png', 0), page.file('text.png')]);
   assert.deepEqual([page.names(), page.count(), page.canStart(), page.revoked.length], [[], '', true, 2]);
   assert.deepEqual(page.notes(), ['empty.png', 'text.png'].map((name) => `PNG, JPEG, GIF, WebP만 붙일 수 있습니다. ${name}은 빠졌습니다`));
+});
+
+test('a dropped folder is left out while the photos around it are attached in order', async () => {
+  const page = await openStart();
+  page.type('#startRequest', '고쳐 줘');
+  const first = page.file('first.png');
+  const folder = page.file('folder.png', '');
+  folder.slice = () => Object.assign(new page.window.Blob(), {
+    arrayBuffer: async () => { throw new page.window.DOMException('Cannot read a directory', 'NotReadableError'); },
+  });
+  const last = page.file('last.png');
+  page.hub.upload = async (file) => {
+    await file.slice(0, 1).arrayBuffer();
+    return { status: 201, body: { id: file.name } };
+  };
+
+  assert.equal(await page.drop([first, folder, last]), true);
+  assert.deepEqual(page.uploads.map(({ file }) => file.name), ['first.png', 'last.png']);
+  assert.deepEqual(page.names(), ['사진 1', '사진 2']);
+  assert.deepEqual(page.notes(), ['PNG, JPEG, GIF, WebP만 붙일 수 있습니다. folder.png은 빠졌습니다']);
+  assert.equal(page.canStart(), true);
 });
 
 test('files without a browser type are uploaded for the hub to decide', async () => {

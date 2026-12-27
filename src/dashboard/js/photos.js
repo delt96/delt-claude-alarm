@@ -77,14 +77,30 @@ async function send(place, { key, file }) {
   place.redraw();
 }
 
+async function refusalOf(file) {
+  if (file.type && !TYPES.includes(file.type)) return 'photo.type';
+  if (file.size > BYTES_MAX) return 'photo.tooBig';
+  try {
+    await file.slice(0, 1).arrayBuffer();
+    return null;
+  } catch {
+    return 'photo.type';
+  }
+}
+
+let pendingAttachments = Promise.resolve();
+
 export function addPhotos(place, files) {
+  const checked = Promise.all(files.map(async (file) => [file, await refusalOf(file)]));
+  pendingAttachments = pendingAttachments.then(async () => attachPhotos(place, await checked));
+}
+
+function attachPhotos(place, checked) {
   const before = place.read();
   const added = [];
   const notices = [];
-  for (const file of files) {
-    const refused = file.type && !TYPES.includes(file.type) ? 'photo.type'
-      : file.size > BYTES_MAX ? 'photo.tooBig'
-        : before.length + added.length >= PHOTOS_MAX ? 'photo.tooMany' : null;
+  for (const [file, refusal] of checked) {
+    const refused = refusal ?? (before.length + added.length >= PHOTOS_MAX ? 'photo.tooMany' : null);
     if (refused) notices.push({ key: refused, params: { name: file.name } });
     else added.push({ key: ++state.lastPhoto, name: file.name, url: window.URL.createObjectURL(file), file, status: 'sending', id: null, error: null });
   }
