@@ -11,6 +11,8 @@ export interface FlowNotice extends RepoNames {
   defName: string;
   step?: string;
   taskId?: string;
+  /** On a conductor_ask only. A task of a parallel step is the taskId above, as for other kinds. */
+  ruling?: NonNullable<FlowWait['ruling']> & { runId: string; nodeId: string };
 }
 
 export class FlowNotices {
@@ -47,11 +49,11 @@ export class FlowNotices {
       if (card.status === 'done') notices.push({ kind: 'done', ...about });
     } else {
       const keys = [...(told ?? [])];
-      const add = (key: string, kind: FlowNotice['kind'], { nodeId, taskId }: FlowWait) => {
+      const add = (key: string, kind: FlowNotice['kind'], { nodeId, taskId, ruling }: FlowWait) => {
         if (keys.includes(key)) return;
         keys.push(key);
         const step = card.path.find(({ id }) => id === nodeId)?.label ?? nodeId;
-        notices.push({ kind, ...about, step, ...(taskId !== undefined && { taskId }) });
+        notices.push({ kind, ...about, step, ...(taskId !== undefined && { taskId }), ...(ruling && { ruling: { runId: card.id, nodeId, ...ruling } }) });
       };
       for (const wait of card.waits) {
         if (wait.kind === 'chat') continue;
@@ -77,13 +79,27 @@ export class FlowNotices {
 
 const LEVELS: Partial<Record<FlowNotice['kind'], NotifyLevel>> = { failure: 'error', merge_conflict: 'error', done: 'success' };
 
-export function noticeText(notice: FlowNotice, language: Language): { title: string; message: string; level: NotifyLevel } {
-  const { kind, defId, defName, step, taskId } = notice;
+export function routineName(language: Language, { defId, defName }: { defId: string; defName: string }): string {
   const preset = `preset.${defId}`;
-  const name = Object.hasOwn(HUB_TEXT, preset) ? hubText(language, preset as HubTextKey) : defName;
+  return Object.hasOwn(HUB_TEXT, preset) ? hubText(language, preset as HubTextKey) : defName;
+}
+
+export function rulingCounts(language: Language, { fresh, repeats, unjudged }: { fresh: number; repeats: number; unjudged?: true }): string {
+  if (unjudged) return hubText(language, 'routine.findings', { n: fresh });
+  const counts = [hubText(language, 'routine.newFindings', { n: fresh })];
+  if (repeats > 0) counts.push(hubText(language, 'routine.keptFindings', { n: repeats }));
+  return counts.join(' · ');
+}
+
+export function noticeText(notice: FlowNotice, language: Language): { title: string; message: string; level: NotifyLevel } {
+  const { kind, step, taskId, ruling } = notice;
+  const task = ruling?.taskId ?? taskId;
+  const about = ruling
+    ? [task === undefined ? undefined : hubText(language, 'routine.task', { id: task }), hubText(language, 'routine.round', { n: ruling.round }), rulingCounts(language, ruling)]
+    : [task];
   return {
-    title: `[${name}] ${hubText(language, `routine.${kind}`)}`,
-    message: [repoLabel(language, notice), step, taskId].filter((part) => part !== undefined).join(' · '),
+    title: `[${routineName(language, notice)}] ${hubText(language, `routine.${kind}`)}`,
+    message: [repoLabel(language, notice), step, ...about].filter((part) => part !== undefined).join(' · '),
     level: LEVELS[kind] ?? 'warning',
   };
 }

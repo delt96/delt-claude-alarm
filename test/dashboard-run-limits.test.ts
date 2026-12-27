@@ -255,7 +255,7 @@ test('a list that cannot be read says why and leaves the other choices', async (
 
 test('rulings are sent once every finding has one', async () => {
   const page = await openRun(stoppedTasks({ T1: { ...asking } as any }));
-  assert.equal(page.text('#runWaitTitle'), 'Decide on the findings of T1');
+  assert.equal(page.text('#runWaitTitle'), 'T1: decide on 2 new findings');
   const send = () => page.$('#runCards [data-act="rule_findings"]');
   const pressed = () => [...page.document.querySelectorAll('#runCards [aria-pressed="true"]')].map((b: any) => [b.closest('[data-finding]').dataset.finding, b.dataset.rule]);
   const choose = (id: string, action: string) => press(page, `#runCards [data-finding="${id}"] [data-rule="${action}"]`);

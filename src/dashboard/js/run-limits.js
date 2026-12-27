@@ -1,5 +1,5 @@
 import { limitWaitView, resetText } from './flow-limits.js';
-import { rulingValue, waitLists } from './flow-rules.js';
+import { waitLists } from './flow-rules.js';
 import { t } from './i18n.js';
 import { needMeta } from './routine-meta.js';
 import { wordsOf } from './request.js';
@@ -84,23 +84,4 @@ export const picksOf = (card) => [...card.querySelectorAll('select')].filter(({ 
 
 export function findingHtml({ severity, title, detail, file }) {
   return `<b class="sev ${esc(severity)}">${esc(t(`sev.${severity}`))}</b> <b>${esc(title)}</b>${file ? ` <code>${esc(file)}</code>` : ''}${detail ? `<p class="muted lines">${esc(detail)}</p>` : ''}`;
-}
-
-export function rulingsHtml({ summary, findings, rulings }) {
-  const rows = findings.map((finding) => {
-    const { reason, dupOf } = rulings.find(({ id }) => id === finding.id) ?? {};
-    const title = `${finding.id} ${finding.title}`;
-    const buttons = ['fix', 'keep'].map((action) => `<button class="btn" type="button" data-rule="${action}" aria-pressed="false">${esc(t(`rule.${action}`))}</button>`);
-    return `<li><div>${findingHtml({ ...finding, title })}${reason ? `<p class="lines">${esc(t('rule.why', { reason }))}</p>` : ''}${dupOf ? `<p>${esc(t('rule.same', { id: dupOf }))}</p>` : ''}</div>`
-      + `<div class="rule" role="group" aria-label="${esc(title)}" data-finding="${esc(finding.id)}">${buttons.join('')}</div></li>`;
-  });
-  return `${summary ? `<p class="lines">${esc(summary)}</p>` : ''}<ul class="rulings">${rows.join('')}</ul>`;
-}
-
-// Writes the picked buttons into the card that is there.
-export function fillRulings(card, pause, picks) {
-  for (const row of card.querySelectorAll('[data-finding]')) {
-    const value = rulingValue(pause, picks, row.dataset.finding);
-    for (const button of row.children) button.setAttribute('aria-pressed', String(button.dataset.rule === value));
-  }
 }

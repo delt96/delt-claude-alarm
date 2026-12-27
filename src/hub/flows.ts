@@ -25,6 +25,8 @@ import { logger } from '../shared/logger.js';
 import type { ChannelMessage, FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { FlowNotices, type FlowNotice } from './flow-notices.js';
+import type { RulingPicks, RulingSpot } from './ruling-message.js';
+import type { RulingFlow } from './telegram-rulings.js';
 
 type FlowUpdate = Extract<ChannelMessage, { type: 'flow_run' }>;
 type FlowRuns = Extract<ChannelMessage, { type: 'flow_runs' }>;
@@ -37,6 +39,9 @@ export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits'
   models?: ModelSources;
   onChange?: () => void;
   onNotice?: (notice: FlowNotice) => void;
+  /** With every change of a run, after its notices */
+  onRun?: (run: FlowRun) => void;
+  onRecovered?: () => void;
 };
 
 const RESOLVE_ACTIONS = ['retry', 'skip', 'abort', 'recheck'] as const;
@@ -173,7 +178,12 @@ export function resolveCliScript(baseDir: string): string | undefined {
     .find((file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile());
 }
 
-export class FlowManager {
+export class FlowManager implements RulingFlow {
+  /** Ends with the recovery, also a failed one */
+  readonly recovered: Promise<void>;
+  private endRecovery!: () => void;
+  private readonly onRun: (run: FlowRun) => void;
+  private readonly onRecovered: () => void;
   private readonly store: RunStore;
   private readonly catalog: FlowCatalog;
   private readonly engine: FlowEngine;
@@ -198,6 +208,9 @@ export class FlowManager {
     // A stand-in agent needs no CLI on this PC.
     const installed = options.aiInstalled ?? (options.agent ? undefined : aiInstalled);
     this.onChange = options.onChange ?? (() => {});
+    this.onRun = options.onRun ?? (() => {});
+    this.onRecovered = options.onRecovered ?? (() => {});
+    this.recovered = new Promise((resolve) => { this.endRecovery = resolve; });
     this.notices = new FlowNotices(path.join(dir, 'notices.json'), options.onNotice ?? (() => {}));
     this.models = new ModelBook({
       file: path.join(dir, 'models.json'),
@@ -237,7 +250,12 @@ export class FlowManager {
       logger.error('Flow recovery failed:', err);
     }).finally(() => {
       this.recovering = false;
-      if (!this.stopping) this.notices.start(this.readCards().cards);
+      try {
+        if (!this.stopping) this.notices.start(this.readCards().cards);
+      } finally {
+        this.endRecovery();
+      }
+      if (!this.stopping) this.onRecovered();
     });
   }
 
@@ -245,6 +263,8 @@ export class FlowManager {
     this.stopping = true;
     this.models.stop();
     if (this.recoveryStarted) await this.engine.stop();
+    // Nothing else ends it for a hub that stops without having started to recover.
+    else this.endRecovery();
     this.engine.off('run', this.queueRun);
     for (const { timer } of this.pending.values()) clearTimeout(timer);
     this.pending.clear();
@@ -392,6 +412,24 @@ export class FlowManager {
       json(res, action === 'chat' ? 202 : 200, { ok: true });
     } catch (err) {
       sendFlowError(res, err);
+    }
+  }
+
+  readRun(runId: string): FlowRun | null {
+    return this.store.get(runId);
+  }
+
+  /** The one decision Telegram may make, apart from flow_decision and what that takes. */
+  async ruleFindings({ runId, nodeId, visit, taskId }: RulingSpot, rulings: RulingPicks): Promise<{ ok: true } | { ok: false; error: string }> {
+    try {
+      this.requireWritable();
+      const step = this.store.get(runId)?.steps[nodeId];
+      const pause = taskId === undefined ? step?.pause : step?.tasks?.[taskId]?.pause;
+      if (pause?.kind !== 'conductor_ask' || pause.visit !== visit) throw new FlowError('conflict', '지적 판정을 기다리는 정지가 아님');
+      await this.engine.decide(runId, { nodeId, visit, action: 'rule_findings', rulings, via: 'telegram', ...(taskId !== undefined && { taskId }) });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: publicError(err).error };
     }
   }
 
@@ -563,7 +601,10 @@ export class FlowManager {
       if (!card) return;
       this.broadcast({ type: 'flow_run', run: latest.run, card });
       // What stopping cuts off is told by the next start, when the notice can still go out.
-      if (!this.stopping) this.notices.observe(card);
+      if (!this.stopping) {
+        this.notices.observe(card);
+        this.onRun(latest.run);
+      }
     }, RUN_EVENT_DELAY_MS);
     this.pending.set(run.id, { run, timer });
   };

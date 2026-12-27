@@ -6,9 +6,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentResult } from '../src/flow/agents.js';
+import { saveRulings, type RuledItem } from '../src/flow/kept.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
 import { RunStore } from '../src/flow/run-store.js';
-import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, recordRuled, ruledBy, workBefore } from '../src/flow/steps.js';
+import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import type { FlowRun } from '../src/flow/types.js';
 import { COMBOS, FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup } from './helpers/flow-engine-fixture.js';
@@ -2050,7 +2051,7 @@ test('a document that comes back is reviewed with what was decided about it', as
   const rounds = reviewBriefs(fx);
   assert.equal(rounds.length, 3);
   assert.doesNotMatch(rounds[0], /# 앞선 검토/);
-  assert.match(rounds[1], /## 고치기로 한 지적\n고쳐졌는지 먼저 확인한다\.\n- \[critical\] 잠금 없음/);
+  assert.match(rounds[1], /## 고치기로 한 지적\n고쳐졌는지, 고치는 방향이 적혀 있으면 그대로 했는지 먼저 확인한다\..*\n- \[critical\] 잠금 없음: .* \(고치는 방향: 꼭 필요함\)/);
   assert.match(rounds[1], /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: .* \(이유: 이번 범위 밖\)\n\n# 답 형식/);
   assert.match(rounds[2], /옛 스크립트/, 'a kept finding stays known in every later round');
   assert.match(rounds[2], /- \[important\] 빠진 필드/);
@@ -2064,8 +2065,17 @@ test('the ruling of a person is handed on too', async (t) => {
   await fx.engine.decide(id, { nodeId: 'check', visit: fx.pause(id).visit, action: 'rule_findings', rulings: { F1: 'keep', F2: 'fix' } });
   await fx.pauseOf(id, 'approve');
   const rounds = reviewBriefs(fx);
-  assert.match(rounds[1], /## 고치기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다\n\n## 그대로 두기로 한 지적\n.*\n- \[critical\] 잠금 없음: 두 창이 함께 쓴다\n\n# 답 형식/);
-  assert.deepEqual(fx.get(id).steps.check.ruled?.map((r) => [r.finding.title, r.action, r.by]), [['잠금 없음', 'keep', '사람']]);
+  // The lock is a duplicate of the script that is to be fixed, so it goes along with it and is not kept.
+  assert.match(rounds[1], /## 고치기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다 \(같은 문제를 적은 다른 지적: \[critical\] 잠금 없음: 두 창이 함께 쓴다\)\n\n# 답 형식/);
+  assert.deepEqual(fx.get(id).steps.check.ruled, []);
+
+  const kept = await startPlanReview(t, { conductor: true, askFirst: true });
+  await kept.fx.engine.decide(kept.id, { nodeId: 'check', visit: kept.fx.pause(kept.id).visit, action: 'rule_findings', rulings: { F1: 'keep', F2: 'keep' } });
+  await kept.fx.pauseOf(kept.id, 'approve');
+  assert.deepEqual(kept.fx.get(kept.id).steps.check.ruled?.map((r) => [r.finding.title, r.action, r.by]), [['옛 스크립트', 'keep', '사람']]);
+  await kept.fx.engine.decide(kept.id, { nodeId: 'approve', visit: kept.fx.pause(kept.id).visit, action: 'reject', comment: '다시', reworkTo: 'plan' });
+  await kept.fx.waitFor(() => reviewBriefs(kept.fx).length >= 2);
+  assert.match(reviewBriefs(kept.fx)[1], /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다\n/);
 });
 
 test('findings left over by going on past the limit are handed on as kept', async (t) => {
@@ -2125,7 +2135,7 @@ test('sending the work back behind the document forgets the rulings', async (t) 
   assert.equal(reviewBriefs(fx).length, 5);
 });
 
-test('a review of code changes gets no such section', async (t) => {
+test('the second review of the changes is told what was ruled, before the commits', async (t) => {
   const { fx, id } = await startPlanReview(t, { conductor: false });
   const [, second, third] = reviewBriefs(fx);
   assert.match(second, /## 고치기로 한 지적\n.*\n- \[critical\] 잠금 없음: .*\n- \[minor\] 옛 스크립트: /);
@@ -2135,23 +2145,23 @@ test('a review of code changes gets no such section', async (t) => {
   fx.agent.script = (_req, role) => (role === 'review' && ++finals === 1 ? REJECT() : undefined);
   await fx.approve(id);
   const run = await fx.until(id, (r) => r.status === 'done');
-  const changes = reviewBriefs(fx).filter(isFinal);
-  assert.equal(changes.length, 2);
-  for (const brief of changes) assert.doesNotMatch(brief, /# 앞선 검토/);
-  assert.equal(run.steps.review.ruled, undefined);
+  const [first, again, ...rest] = reviewBriefs(fx).filter(isFinal);
+  assert.equal(rest.length, 0);
+  assert.doesNotMatch(first, /# 앞선 검토/);
+  assert.match(again, /# 앞선 검토\n이 변경은 아래 지적을 받고 고친 것이다\. 전체 변경을 다시 검토한다\.\n\n## 고치기로 한 지적\n.*\n- \[important\] 고칠 것: 이 부분을 고쳐라\n\n# 커밋\n/);
+  assert.deepEqual(run.steps.review.ruled, []);
 });
 
 test('a duplicate of a finding to fix is not handed on as kept, and a round ruled twice counts once', () => {
-  const findings = [{ ...finding('대표', 'd'), id: 'F1' }, { ...finding('겹침', 'd'), id: 'F2' }, { ...finding('둘 것', 'd'), id: 'F3' }]
-    .map((f) => ({ ...f, severity: 'minor' as const, file: undefined }));
-  const ruled = ruledBy(findings, [
-    { id: 'F1', action: 'fix', reason: '' }, { id: 'F2', action: 'keep', reason: '', dupOf: 'F1' }, { id: 'F3', action: 'keep', reason: '범위 밖' },
-  ], '지휘자');
-  assert.deepEqual(ruled.map((r) => [r.finding.title, r.action]), [['대표', 'fix'], ['둘 것', 'keep']]);
-  const step = { nodeId: 'check', status: 'running' as const, attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
-  recordRuled(step, findings, ruled);
-  recordRuled(step, findings, ruled);
-  assert.deepEqual((step as FlowRun['steps'][string]).ruled?.map((r) => [r.finding.title, r.action]), [['대표', 'fix'], ['둘 것', 'keep']]);
+  const [head, twin, left] = ['대표', '겹침', '둘 것']
+    .map((title, i) => ({ id: `F${i + 1}`, severity: 'minor' as const, title, detail: 'd' }));
+  const items: RuledItem[] = [
+    { finding: head, action: 'fix' }, { finding: twin, action: 'keep', dupOf: 'F1' }, { finding: left, action: 'keep', reason: '범위 밖' },
+  ];
+  const step: FlowRun['steps'][string] = { nodeId: 'check', status: 'running', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
+  saveRulings(step, { items, by: '지휘자', round: 1 });
+  saveRulings(step, { items, by: '지휘자', round: 1 });
+  assert.deepEqual(step.ruled?.map((r) => [r.finding.title, r.action, r.rounds]), [['둘 것', 'keep', [1]], ['대표', 'fix', undefined]]);
 });
 
 test('a run saved without reports is summed up as before', async (t) => {

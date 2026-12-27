@@ -128,10 +128,21 @@ export type Attempt = {
   limitAfter?: LimitSnapshot;
 };
 
-export type ReviewFinding = { severity: 'critical' | 'important' | 'minor'; title: string; detail: string; file?: string; id?: string; by?: string };
+export type ReviewFinding = {
+  severity: 'critical' | 'important' | 'minor'; title: string; detail: string; file?: string; id?: string; by?: string;
+  // Only on findings handed on to be fixed and then to the next reviewer: how to fix it, and the others that say the same.
+  guide?: string;
+  same?: ReviewFinding[];
+};
 // dupOf identifies the representative finding of a duplicate.
-export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string };
-export type RuledFinding = { finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; by: '지휘자' | '사람' | '검토자' };
+// sameAs: the K number of a finding let be before. changed: what has been learned since.
+export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string; sameAs?: string; changed?: string };
+export type RuledFinding = {
+  finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; by: '지휘자' | '사람' | '검토자';
+  id?: string; // K number; kept findings only.
+  rounds?: number[];
+  at?: number; // Round that set the present reason and by, when it is not rounds[0].
+};
 export type Opinion = { decision: string; reason: string; by: string };
 
 // merge: the task whose work this commit merges.
@@ -259,8 +270,11 @@ export type StepState = {
   helperNotes?: Record<string, string[]>;
   asks?: Record<string, number>;
   reviewRounds?: Record<string, ReviewRound>; // Keyed by task id; a review step's own round is under ''.
-  // Document reviews only: the fixes of the latest round and every finding let be so far.
+  // For document and change reviews: the latest round's fixes and every finding let be so far. Task reviews use taskRuled.
   ruled?: RuledFinding[];
+  taskRuled?: Record<string, RuledFinding[]>; // Keyed by task id.
+  keptSeq?: number; // Last K number given; never lowered, so that a dropped number is not given again.
+  rejects?: string[]; // Rejection comments to tell until the next review has been ruled on.
   // Keyed by task id: the latest thread of each model (ai, model, effort) that implemented or fixed the task.
   taskThreads?: Record<string, ThreadRef[]>;
   overrides?: RoleOverride[];
@@ -290,6 +304,7 @@ export type ConductorEntry = {
   decision: string;
   reason: string;
   findingIds?: string[];
+  repeats?: number;
   by: string;
   applied: 'auto' | 'opinion' | 'person' | 'failed';
 };
@@ -384,6 +399,8 @@ export type FlowRun = {
     at: number;
     by?: 'conductor' | 'auto';
     rulings?: Record<string, 'fix' | 'keep'>;
+    repeats?: number;
+    via?: 'telegram';
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };
   questions?: RunQuestion[];

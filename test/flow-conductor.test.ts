@@ -1,7 +1,7 @@
 import './isolate-home.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, parseRulings, streakCount } from '../src/flow/conductor.js';
+import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, parseRulings, streakCount, validConductorAnswer } from '../src/flow/conductor.js';
 import type { ConductorEntry, FlowRun } from '../src/flow/types.js';
 import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
@@ -95,5 +95,68 @@ test('the schemas follow the strict structured output rules', () => {
   }
   assert.deepEqual(Object.keys(CONDUCTOR_SCHEMAS).sort(), ['brief', 'findings', 'next']);
   assert.deepEqual(CONDUCTOR_SCHEMAS.findings.properties.rulings.items.properties.action.enum, ['fix', 'keep', 'ask']);
+  assert.deepEqual(CONDUCTOR_SCHEMAS.findings.properties.rulings.items.required, ['id', 'action', 'reason', 'dupOf', 'sameAs', 'changed']);
   Object.values(CONDUCTOR_SCHEMAS).forEach(check);
+});
+
+const known = new Set(['K1']);
+const item = (over: object = {}) => ({ id: 'F1', action: 'ask', reason: '', dupOf: '', sameAs: '', changed: '', ...over });
+const duplicate = (over: object = {}) => item({ id: 'F2', action: 'fix', dupOf: 'F1', ...over });
+
+test('a known K number makes a repeat and an unknown one is ignored', () => {
+  assert.deepEqual(parseRulings(answer(item({ sameAs: ' k1 ' })), ['F1'], known)!.rulings, [{ id: 'F1', action: 'keep', reason: '', sameAs: 'K1' }]);
+  assert.deepEqual(parseRulings(answer(item({ sameAs: 'K7' })), ['F1'], known)!.rulings, [{ id: 'F1', action: 'ask', reason: '' }]);
+  assert.deepEqual(parseRulings(answer(item({ sameAs: 'K1' })), ['F1'])!.rulings, [{ id: 'F1', action: 'ask', reason: '' }]);
+  assert.deepEqual(parseRulings(answer(item({ sameAs: 'K1', changed: ' 새 사실 ' })), ['F1'], known)!.rulings,
+    [{ id: 'F1', action: 'ask', reason: '', sameAs: 'K1', changed: '새 사실' }]);
+});
+
+test('an answer without the two new fields is read as before', () => {
+  const ids = ['F1', 'F2'];
+  assert.deepEqual(parseRulings(answer(fix, keep), ids, known), {
+    rulings: [{ id: 'F1', action: 'fix', reason: '고친다' }, { id: 'F2', action: 'keep', reason: '둔다' }], summary: '판정 요약',
+  });
+  assert.equal(validConductorAnswer('findings', answer(fix, keep), ''), true);
+  assert.equal(parseRulings(answer(fix, { ...keep, action: 'fix', dupOf: 'F1' }), ids, known), null);
+});
+
+test('a value that is no string is a format error', () => {
+  for (const over of [{ sameAs: 1 }, { sameAs: null }, { changed: null }, { changed: ['새 사실'] }]) {
+    assert.equal(parseRulings(answer(item(over)), ['F1'], known), null);
+    assert.equal(validConductorAnswer('findings', answer(item(over)), ''), false);
+  }
+});
+
+test('a duplicate to fix is taken only with a new fact about a known one', () => {
+  const ids = ['F1', 'F2'];
+  const own = answer(item(), duplicate({ sameAs: 'K1', changed: '새 사실' }));
+  assert.deepEqual(parseRulings(own, ids, known)!.rulings, [
+    { id: 'F1', action: 'ask', reason: '' }, { id: 'F2', action: 'fix', reason: '', sameAs: 'K1', changed: '새 사실' },
+  ]);
+  assert.deepEqual(parseRulings(answer(item({ sameAs: 'K1' }), duplicate({ action: 'ask', changed: '새 사실' })), ids, known)!.rulings, [
+    { id: 'F1', action: 'keep', reason: '', sameAs: 'K1' }, { id: 'F2', action: 'ask', reason: '', sameAs: 'K1', changed: '새 사실' },
+  ]);
+  assert.equal(validConductorAnswer('findings', own, ''), true);
+  assert.equal(parseRulings(own, ids), null);
+  assert.equal(parseRulings(answer(item(), duplicate({ sameAs: 'K7', changed: '새 사실' })), ids, known), null);
+  assert.equal(parseRulings(answer(item(), duplicate({ changed: '새 사실' })), ids, known), null);
+  assert.equal(parseRulings(answer(item(), duplicate({ sameAs: 'K1' })), ids, known), null);
+});
+
+test('a new fact that is blank is none', () => {
+  for (const changed of ['  ', '\u3000', '\u200B']) {
+    assert.deepEqual(parseRulings(answer(item({ sameAs: ' k1 ', changed })), ['F1'], known)!.rulings,
+      [{ id: 'F1', action: 'keep', reason: '', sameAs: 'K1' }]);
+    const blank = answer(item(), duplicate({ sameAs: 'K1', changed }));
+    assert.equal(parseRulings(blank, ['F1', 'F2'], known), null);
+    assert.equal(validConductorAnswer('findings', blank, ''), false);
+  }
+});
+
+test('the format asks for a first sentence that can be read without the code', () => {
+  const brief = conductorBrief(runWith([]), 'findings', '# 물음', { fresh: false });
+  assert.match(brief, /"dupOf":"[^"]+","sameAs":"[^"]+","changed":"[^"]+"\}/);
+  assert.match(brief, /sameAs에는 물음의 "이미 두기로 한 지적"과 같은 문제면 그 K 번호를/);
+  assert.match(brief, /changed에는 그 뒤에 새로 확인된 사실을/);
+  assert.match(brief, /reason의 첫 문장은 코드를 보지 않은 사람이 읽고 고를 수 있게 쉬운 말로 쓴다/);
 });

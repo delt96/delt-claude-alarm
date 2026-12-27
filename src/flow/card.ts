@@ -1,4 +1,5 @@
 import { mainPath } from './definition.js';
+import { isUnjudged, repeatCount, roundOf } from './kept.js';
 import { isCopiedWait, outOfChecks } from './limit-wait.js';
 import { runRepos } from './run-repos.js';
 import { planTasksOf, runsSideBySide } from './steps.js';
@@ -23,6 +24,8 @@ export interface FlowWait {
   resetsAt?: number | null;
   auto?: boolean;
   autoOff?: true;
+  /** On a conductor_ask only. taskId is the task to name in a step done in order; a parallel task is the taskId above. */
+  ruling?: { visit: number; round: number; fresh: number; repeats: number; unjudged?: true; taskId?: string };
 }
 
 export interface FlowCard {
@@ -74,13 +77,25 @@ function taskStops(run: FlowRun, { nodeId, tasks }: StepState): Stop[] {
   });
 }
 
-function waitOf(run: FlowRun, { nodeId, taskId, spot, pause }: Stop): FlowWait {
+function rulingOf(run: FlowRun, { nodeId, taskId }: Stop, pause: Extract<Stop['pause'], { kind: 'conductor_ask' }>): NonNullable<FlowWait['ruling']> {
+  const inOrder = 'taskId' in pause ? pause.taskId : undefined;
+  const repeats = repeatCount(pause.rulings);
+  return {
+    visit: pause.visit, round: roundOf(run, nodeId, taskId ?? inOrder), fresh: pause.findings.length - repeats, repeats,
+    ...(isUnjudged(pause.rulings) && { unjudged: true as const }),
+    ...(inOrder !== undefined && { taskId: inOrder }),
+  };
+}
+
+function waitOf(run: FlowRun, stop: Stop): FlowWait {
+  const { nodeId, taskId, spot, pause } = stop;
   const limit = pause.kind === 'limit_wait' ? pause : undefined;
   return {
     key: limit && pause.since !== undefined ? `limit:${nodeId}:${taskId ?? ''}:${pause.since}` : String(pause.visit),
     kind: pause.kind, nodeId, ...(taskId !== undefined && { taskId }),
     since: pause.since ?? run.updatedAt,
     ...(pause.kind === 'failure' && pause.permission && { permission: true as const }),
+    ...(pause.kind === 'conductor_ask' && { ruling: rulingOf(run, stop, pause) }),
     ...(limit && {
       resetsAt: limit.resetsAt, auto: limit.autoResume === true,
       ...(limit.autoResume === false && spot.limitAuto && outOfChecks(spot.limitAuto) && { autoOff: true as const }),
