@@ -119,7 +119,7 @@ export type Attempt = {
   handles: AgentHandle[];
   // task id of a parallel implementation; absent elsewhere
   lane?: string;
-  // abandoned: a person released the reservation without the end being confirmed.
+  // abandoned: a person released the call without its end being confirmed.
   termination: 'n/a' | 'running' | 'confirmed' | 'unconfirmed' | 'abandoned';
   pendingCommit?: string;
   checkpoint: { headBefore?: string; base?: string; commits: string[]; artifactIds: string[] };

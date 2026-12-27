@@ -616,7 +616,7 @@ export const STRINGS = {
   'block.openCalls': ['종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음', 'Cannot be cleaned up while AI calls are not confirmed to have ended'],
   'block.asking': ['질문에 답하는 중', 'a question is being answered'],
   'block.question': ['끝난 뒤의 질문 {n}', 'question {n} after the end'],
-  'release.text': ['종료를 확인하지 못한 AI 호출 {n}개를 해제합니다. 남은 핸들: {handles}. 해제하면 저장소 예약이 풀리고 이 실행은 다시 시도할 수 없습니다. 그 호출이 아직 돌고 있다면 직접 끝내야 합니다.', 'Releases {n} AI {n:call/calls} that {n:is/are} not confirmed to have ended. What is left: {handles}. This frees the repository, and the run cannot be tried again. If such a call still runs, you have to end it yourself.'],
+  'release.text': ['종료를 확인하지 못한 AI 호출 {n}개를 해제합니다. 남은 핸들: {handles}. 해제하면 작업 폴더를 정리할 수 있게 되고 이 실행은 다시 시도할 수 없습니다. 그 호출이 아직 돌고 있다면 직접 끝내야 합니다.', 'Releases {n} AI {n:call/calls} that {n:is/are} not confirmed to have ended. What is left: {handles}. The worktree can then be cleaned up, and the run cannot be tried again. If such a call still runs, you have to end it yourself.'],
   'release.noHandles': ['핸들 없음(끝났는지 확인할 방법이 없음)', 'nothing to check them by'],
   'handle.process': ['프로세스 {pid}', 'process {pid}'],
   'handle.codex': ['Codex 턴 {id}', 'Codex turn {id}'],
