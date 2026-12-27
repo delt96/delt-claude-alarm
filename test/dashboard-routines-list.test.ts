@@ -151,11 +151,11 @@ test('a run the conductor looks at is not yellow', async () => {
   assert.equal(page.$('#waitingGroup').hidden, true);
   assert.equal(row(page, 'run:r1').matches('.wait'), false);
   assert.equal(row(page, 'run:r1').querySelectorAll('.wait').length, 0);
-  assert.equal(told(page, 'run:r1'), 'Implement: the conductor is deciding');
+  assert.equal(told(page, 'run:r1'), 'Implement: the conductor is deciding · step 4 of 6');
   assert.equal(notes(page).length, 0);
   await page.push(later(working()));
-  assert.equal(told(page, 'run:r1'), 'Implement in progress · tasks 0/2');
-  assert.equal(row(page, 'run:r1').querySelector('[role="img"]').getAttribute('aria-label'), 'Step 4 of 6');
+  assert.equal(told(page, 'run:r1'), 'Implement in progress · step 4 of 6');
+  assert.equal(row(page, 'run:r1').querySelector('[role="img"]').getAttribute('aria-label'), '0 of 2 tasks done, step 4 of 6');
 });
 
 test('two stopped tasks are one line', async () => {
@@ -409,6 +409,34 @@ test('of two implementations both are wide and only the present one fills', () =
   assert.equal(miniStripHtml(path, { done: 1, total: 4 }), '<span class="mini" aria-hidden="true">'
     + '<i style="--n:1"><b class="done"></b></i>'
     + '<i style="--n:10"><b class="done" style="--w:5"></b><b class="run part" style="--w:5;--p:25%"></b></i></span>');
+});
+
+const side = (page: any, id = 'run:r1') => row(page, id).querySelector('[role="img"]');
+
+test('an implementation tells its tasks first and its step below', async () => {
+  const page = await openRoutines({ language: 'ko', runs: [counted(5, 12)] });
+  assert.equal(clean(side(page)), '작업 5/12');
+  assert.equal(side(page).getAttribute('aria-label'), '작업 12개 가운데 5개 끝남, 6단계 가운데 4번째');
+  assert.equal(told(page, 'run:r1'), 'Implement 진행 중 · 6단계 중 4번째');
+  // Two parts, so that a narrow list cuts what is being done and never the step
+  assert.deepEqual([...row(page, 'run:r1').querySelector('.row-doing').children].map((el: any) => el.textContent), ['Implement 진행 중', ' · 6단계 중 4번째']);
+});
+
+test('any other step, and an implementation without a count, tells its step', async () => {
+  const page = await openRoutines({ language: 'ko', runs: [sddRun(), noPlan({ id: 'r2' }), looping({ id: 'r3' })] });
+  assert.deepEqual(['run:r1', 'run:r2', 'run:r3'].map((id) => clean(side(page, id))), ['3/6단계', '4/6단계', '4/6단계']);
+  for (const id of ['run:r2', 'run:r3']) {
+    assert.equal(side(page, id).getAttribute('aria-label'), '6단계 가운데 4번째');
+    assert.equal(told(page, id), 'Implement 진행 중');
+  }
+});
+
+test('an implementation that waits keeps the reason and tells its tasks', async () => {
+  const run = parallel({ T2: { kind: 'merge_conflict', files: ['a'] } as any });
+  const page = await openRoutines({ language: 'ko', runs: [run] });
+  assert.equal(clean(side(page)), '작업 0/2');
+  assert.equal(told(page, 'run:r1'), 'T2 합치기 충돌');
+  assert.ok(row(page, 'run:r1').querySelector('[data-wait]'));
 });
 
 test('a built-in routine is called by its name in the language of the page', async () => {

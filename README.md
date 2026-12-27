@@ -105,7 +105,7 @@ A routine takes one request through several steps (design, plan, implement, revi
 - **Conductor**, below the steps, names a model that rules on what the reviewers found and decides what to do when a step fails or gets stuck. It goes on by itself and asks you only when it is unsure, or it gives an opinion and leaves the decision to you. Without one, every decision comes to you.
 - **Save** keeps your changes, and nothing is kept before that. If something is wrong, the page says what and at which step. If a routine was saved in another window meanwhile, **Save** is refused; **Reload** reads the file again and asks before it drops your changes. Runs that have started go on with the routine they started with.
 
-**In the list** a run has its title, the step it is at, a strip of all its steps and, when it waits for you, the reason in yellow. A finished run stays until you close it with **×**; **Past runs** below the list keeps all of them.
+**In the list** a run has its title, the step it is at (or, during an implementation with several tasks, how many of them are done), a strip of all its steps and, when it waits for you, the reason in yellow. The implementation is the wide part of the strip, and with several tasks it fills up as they are done. A finished run stays until you close it with **×**; **Past runs** below the list keeps all of them.
 
 **The conversation of a run** has your request, what the AIs answered, a line for every step that ended (who did it, how the review went, the document it made), what you or the conductor decided, a table of the tasks, and the report at the end. **Steps** in the right column shows how long each step took and which models really did the work.
 

@@ -33,15 +33,30 @@ export const reposTitleHtml = (card) => (reposTitle(card) ? ` title="${esc(repos
 // Without a plan the hub counts the whole work as one task, so a single one says nothing of what is left.
 const tasksKnown = ({ tasks }) => (tasks?.total > 1 ? tasks : null);
 
-export function doingOf({ path, current, judging, tasks }) {
-  const step = path.find(({ id }) => id === current)?.label ?? '';
-  if (judging) return t('run.judging', { step });
-  return [t('run.working', { step }), tasks && t('run.tasks', tasks)].filter(Boolean).join(' · ');
+const stepDoing = ({ path, current, judging }) => t(judging ? 'run.judging' : 'run.working', { step: path.find(({ id }) => id === current)?.label ?? '' });
+
+export function doingOf(card) {
+  const { judging, tasks } = card;
+  return [stepDoing(card), !judging && tasks && t('run.tasks', tasks)].filter(Boolean).join(' · ');
 }
 
-function placeHtml({ path, current }) {
-  const at = path.findIndex(({ id }) => id === current) + 1;
-  return at ? `<span class="row-side num" role="img" aria-label="${esc(t('run.stepAt', { at, n: path.length }))}">${at}/${path.length}</span>` : '';
+const placeOf = ({ path, current }) => ({ at: path.findIndex(({ id }) => id === current) + 1, n: path.length });
+
+function placeHtml(card) {
+  const place = placeOf(card);
+  if (!place.at) return '';
+  const tasks = tasksKnown(card);
+  const text = tasks ? t('run.tasks', tasks) : t('run.place', place);
+  const about = tasks ? t('run.tasksAt', { ...tasks, ...place }) : t('run.stepAt', place);
+  return `<span class="row-side num" role="img" aria-label="${esc(about)}">${esc(text)}</span>`;
+}
+
+// The count of tasks has taken the place of the step number, so the step is told here, in a part that a narrow list does not cut.
+function doingHtml(card) {
+  const doing = esc(stepDoing(card));
+  return tasksKnown(card)
+    ? `<span class="row-line row-doing"><span>${doing}</span><span> · ${esc(t('run.placeOf', placeOf(card)))}</span></span>`
+    : `<span class="row-line">${doing}</span>`;
 }
 
 export function runRowHtml(card, { id, wait, grip }) {
@@ -58,7 +73,7 @@ export function runRowHtml(card, { id, wait, grip }) {
   } else {
     rest = (wait
       ? `<span class="row-side num" data-wait="${wait.since}"></span><span class="row-state" title="${esc(wait.text)}">${esc(wait.text)}</span>${placeHtml(card)}`
-      : placeHtml(card) + line(doingOf(card)))
+      : placeHtml(card) + doingHtml(card))
       + miniStripHtml(card.path, tasksKnown(card)) + line(sourceOf(card), reposTitleHtml(card));
   }
   return `<div class="row run${wait ? ' wait' : ''}${ended ? ' done' : ''}" data-id="${esc(id)}">${grip}${name}${rest}</div>`;

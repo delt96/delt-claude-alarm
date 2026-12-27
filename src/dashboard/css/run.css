@@ -1,4 +1,7 @@
 .row-line { grid-column: 1 / -1; overflow: hidden; color: var(--muted); font-size: var(--fs-s); text-overflow: ellipsis; white-space: nowrap; }
+.row-doing { display: flex; white-space: pre; }
+.row-doing > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row-doing > :last-child { flex: none; }
 .row.run.wait .row-state { grid-column: 1; }
 .row.done .row-name { color: var(--muted); font-weight: 450; }
 .row.done .row-line { grid-column: 1; }
