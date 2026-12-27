@@ -4,6 +4,7 @@ import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult }
 import { mainPath, reviewTargetOf } from './definition.js';
 import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
+import { messageText } from './photos.js';
 import { runParallel } from './parallel.js';
 import { openAnswers } from './schedule.js';
 import { findStrays, settleAnswers, strayPause } from './stray.js';
@@ -112,6 +113,12 @@ export interface StepContext {
     attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[]; review?: ArtifactRecord['review'] },
   ): ArtifactRecord | null;
   readArtifact(record: ArtifactRecord): string;
+  // The brief section on the run's photos, '' without one; at: those of the chat message sent then only.
+  photos(at?: number): string;
+  // undefined when the run has no photo
+  photoDir(): string | undefined;
+  // The stop a call would make over a photo file that is gone, for what is asked once and then kept.
+  photosMissing(): StepOutcome | null;
   // A file of this run kept beside the run files, outside the worktree; its folder is made by the first write.
   runFile(name: string): string;
   // The allowed command as the config reads now.
@@ -405,8 +412,10 @@ export function reworkNotes(run: FlowRun, nodeId: string) {
   return run.decisions.filter((d) => d.active && d.reworkTo === nodeId && typeof d.comment === 'string' && !isBlank(d.comment));
 }
 
-function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean): string {
+function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean, withPhotos = true): string {
   const parts = [`# 작업 지시\n${run.instruction}`];
+  // Kept near the top: a model that cuts a long brief drops its end.
+  if (withPhotos) parts.push(ctx.photos());
   if (ctx.node.instruction && !isBlank(ctx.node.instruction)) parts.push(`# 이 단계의 지시\n${ctx.node.instruction}`);
   const earlier = activeBefore(run, ctx.node.id);
   if (allBodies) {
@@ -419,7 +428,7 @@ function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean): string {
   if (earlier.length > 0) parts.push(`# 앞선 산출물\n${earlier.map((a) => `- ${labelOf(a)} v${a.version}: ${a.file}`).join('\n')}`);
   const notes = reworkNotes(run, ctx.node.id);
   if (notes.length > 0) parts.push(`# 반려 의견\n${notes.map((d) => d.comment).join('\n\n')}`);
-  return parts.join('\n\n');
+  return join(parts);
 }
 
 // For a new conversation of a call that runs in the folder around the repositories. Empty for a single run.
@@ -470,7 +479,7 @@ const rangeLines = (from: Record<string, string>) => [
 ].join('\n');
 
 function transcript(messages: FlowRun['chat']): string {
-  return `# 지금까지의 대화\n${messages.map((m) => `## ${m.role === 'user' ? '사용자' : 'AI'}\n${m.text}`).join('\n\n')}`;
+  return `# 지금까지의 대화\n${messages.map((m) => `## ${m.role === 'user' ? '사용자' : 'AI'}\n${messageText(m.text)}`).join('\n\n')}`;
 }
 
 export const taskSection = (task: PlanTask) => `# 작업 ${task.id}: ${task.title}\n${task.body}${task.done ? `\n완료 조건: ${task.done}` : ''}`;
@@ -613,7 +622,7 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
         withContext ? inputText(ctx, run, false) : '',
         !resumed && mine.length > 1 ? transcript(mine.slice(0, -1)) : '',
         resumed ? '' : previousDocument(ctx, run),
-        withContext ? `# 사용자 메시지\n${last!.text}` : last!.text,
+        withContext ? `# 사용자 메시지\n${messageText(last!.text)}` : join([messageText(last!.text), ctx.photos(last!.at)]),
       ]);
     };
     const c = await ctx.callAgent({ roles: nodeRoles(node), limitKind: 'chat', brief, writes: false, threadRef: sameThread(step), keepThread: true });
@@ -937,6 +946,7 @@ async function taskReviewBrief(ctx: StepContext, task: PlanTask, changes: TaskCh
   const { text, files } = await taskDiff(ctx, task, changes, place);
   const brief = join([
     BRIEF_HEAD.review,
+    ctx.photos(),
     '# 작업별 리뷰\n이 작업 하나의 변경만 본다.',
     placeSection(ctx.run(), place),
     taskSection(task),
@@ -953,6 +963,7 @@ async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFi
   const { text, files } = await taskDiff(ctx, task, fixes, place);
   const brief = join([
     BRIEF_HEAD.review,
+    ctx.photos(),
     `${RECHECK_HEAD}\n${findingsText(findings)}`,
     placeSection(ctx.run(), place),
     taskSection(task),
@@ -1120,7 +1131,7 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
 const taskName = ({ id, title, repoId }: PlanTask) => `${id} ${title}${repoId === undefined ? '' : ` (저장소 ${repoId})`}`;
 const planList = (tasks: PlanTask[]) => `# 계획의 작업 목록\n${tasks.map((task) => `- ${taskName(task)}`).join('\n')}`;
 
-export async function taskBriefNote(ctx: StepContext, tasks: PlanTask[], task: PlanTask, lane?: string): Promise<string> {
+export async function taskBriefNote(ctx: StepContext, tasks: PlanTask[], task: PlanTask, lane?: string): Promise<string | StepOutcome> {
   const run = ctx.run();
   if (!run.definition.conductor || ctx.node.implement?.mode === 'loop') return '';
   const step = run.steps[ctx.node.id];
@@ -1135,6 +1146,8 @@ export async function taskBriefNote(ctx: StepContext, tasks: PlanTask[], task: P
     '이 작업을 맡은 AI가 알아야 할 앞 작업 결과나 계획의 모호한 점이 있으면 addition에 적는다. 없으면 빈 문자열로 둔다.',
   ]);
   const answer = await ctx.consult('brief', question, CONDUCTOR_SCHEMAS.brief, lane);
+  const gone = ctx.photosMissing();
+  if (gone) return gone;
   const addition = answer.ok ? parseBriefAnswer(answer.value) : null;
   const note = addition ?? '';
   if (!ctx.logConductor({
@@ -1154,7 +1167,7 @@ function helperAnswer(c: Exclude<CallResult, { type: 'stale' }>): string {
 }
 
 // null: the step is no longer live.
-export async function taskHelperNotes(ctx: StepContext, tasks: PlanTask[], task: PlanTask, place: Place): Promise<string | null> {
+export async function taskHelperNotes(ctx: StepContext, tasks: PlanTask[], task: PlanTask, place: Place): Promise<string | StepOutcome | null> {
   let notes = ctx.run().steps[ctx.node.id].helperNotes?.[task.id];
   if (notes === undefined) {
     const facts = taskFacts(tasks, task);
@@ -1165,11 +1178,13 @@ export async function taskHelperNotes(ctx: StepContext, tasks: PlanTask[], task:
         roles: rule.roles, limitKind: 'review', writes: false, taskId: task.id, repoId: place.repoId, cwd: place.worktree,
         ...(place.repoId !== undefined && { readDirs: [ctx.worktree] }),
         ...(place.lane !== undefined && { lane: place.lane }), side: {}, keepThread: false, role: 'helper',
-        brief: join([BRIEF_HEAD.helper, `# 할 일\n${rule.task}`, planList(tasks), placeSection(ctx.run(), place), taskSection(task)]),
+        brief: join([BRIEF_HEAD.helper, ctx.photos(), `# 할 일\n${rule.task}`, planList(tasks), placeSection(ctx.run(), place), taskSection(task)]),
       });
       if (c.type === 'stale') return null;
       answers.push(`## ${roleLabel(c.type === 'ok' ? c.used : rule.roles[0])} — ${rule.task}\n${helperAnswer(c)}`);
     }
+    const gone = ctx.photosMissing();
+    if (gone) return gone;
     if (!ctx.progress((s) => { (s.helperNotes ??= {})[task.id] = answers; })) return null;
     notes = answers;
   }
@@ -1196,9 +1211,13 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
   }
   if (!attempts.some((a) => a.outcome === 'completed')) {
     const message = `flow: ${task.id} ${task.title}`;
+    const gone = ctx.photosMissing();
+    if (gone) return gone;
     const note = await taskBriefNote(ctx, tasks, task);
+    if (typeof note !== 'string') return note;
     const help = await taskHelperNotes(ctx, tasks, task, place);
     if (help === null) return STALE;
+    if (typeof help !== 'string') return help;
     const left = repoId === undefined || ctx.fresh ? leftover : await leftoverNote(ctx, place);
     const c = await ctx.callAgent({
       roles: implementRoles(node, tier), limitKind: 'implement', tier: tier ?? undefined,
@@ -1402,7 +1421,8 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const run = ctx.run();
   const loop = node.implement?.mode === 'loop';
   const tasks = loop ? [] : planTasksOf(run, node.id, ctx.readArtifact);
-  const context = inputText(ctx, run, true);
+  // A round of a loop puts the photos under its role, ahead of its goal.
+  const context = inputText(ctx, run, true, !loop);
   const wholeFix = !loop && isWholeFix(run, node.id, tasks);
   // With several repositories a task of one is told of its own only.
   const apart = isMultiRepo(run) && !wholeFix && tasks.every(({ repoId }) => repoId !== undefined);

@@ -34,11 +34,12 @@ const FORMAT: Record<ConductorKind, string> = {
   ask: '질문에 필요한 답만 간결하게 적는다.',
 };
 
-export function conductorBrief(run: FlowRun, kind: ConductorKind, question: string, { fresh }: { fresh: boolean }): string {
+export function conductorBrief(run: FlowRun, kind: ConductorKind, question: string, { fresh, photos }: { fresh: boolean; photos: string }): string {
   const log = fresh ? (run.conductor?.log ?? []).slice(-20) : [];
   return join([
     BRIEF_HEAD.conductor,
     fresh ? `# 흐름 실행\n흐름 이름: ${run.defName}\n작업 지시: ${run.instruction}\n지금 노드: ${run.current ?? ''}` : '',
+    photos,
     fresh ? reposSection(run) : '',
     fresh ? ['# 지금까지의 판단', ...log.map((e) => `- [${e.kind}] ${e.decision} — ${e.reason}`)].join('\n') : '',
     question,

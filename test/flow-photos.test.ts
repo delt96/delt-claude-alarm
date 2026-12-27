@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { FlowError } from '../src/flow/errors.js';
-import { PHOTO_BYTES_MAX, PHOTOS_MAX, PhotoStore, photosOf, photoTypeOf } from '../src/flow/photos.js';
+import { PHOTO_BYTES_MAX, PHOTOS_MAX, PhotoStore, photosOf, photosSection, photoTypeOf } from '../src/flow/photos.js';
 import type { FlowRun, Photo } from '../src/flow/types.js';
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -203,4 +203,48 @@ test('sweep removes pending photos older than 24 hours and nothing of a run', (t
   store.sweep();
   assert.deepEqual(names('pending'), []);
   assert.deepEqual(names('run'), ['p1.png', 'p2.png']);
+});
+
+const INTRO = [
+  '# 붙인 사진',
+  '사용자가 붙인 사진이다. 맡은 일과 관련된 사진은 시작하기 전에 파일을 연다. 열지 못한 사진이 있으면 내용을 짐작하지 않는다. 그 사실을 글로 답하면 답에, 문서를 쓰면 "확인하지 못한 것"에, 리뷰면 지적으로, 정해진 JSON으로 답하면 이유 칸에 적는다.',
+].join('\n');
+const photo = (id: string): Photo => ({ id, mimeType: 'image/png', size: 1 });
+const fileOf = ({ id }: Photo) => `/p/${id}.png`;
+const talked = () => runWith({
+  instruction: '\n## 화면을 고쳐 줘\n둘째 줄',
+  instructionPhotos: [photo('a'), photo('b')],
+  definition: { nodes: [{ id: 'chat', label: '설계 대화' }, { id: 'approve', label: '승인' }] },
+  artifacts: [{ id: 'doc1', nodeId: 'plan', version: 2, kind: 'plan' }],
+  chat: [
+    { nodeId: 'chat', role: 'user', text: '', at: 30, attemptId: '', photos: [photo('c')] },
+    { nodeId: 'chat', role: 'ai', text: '답', at: 31, attemptId: 'x' },
+    { nodeId: 'chat', role: 'user', text: '글만', at: 32, attemptId: '' },
+    { nodeId: 'chat', role: 'user', text: `${'가'.repeat(90)}\n다음`, at: 50, attemptId: '', photos: [photo('e')] },
+  ],
+  decisions: [
+    { nodeId: 'approve', visit: 1, action: 'reject', comment: '- 버튼 색', artifactId: 'doc1', active: false, at: 20, photos: [photo('d')] },
+    { nodeId: 'approve', visit: 2, action: 'reject', comment: '다시', artifactId: 'doc1', active: true, at: 40, photos: [photo('f')] },
+    { nodeId: 'approve', visit: 3, action: 'reject', comment: '없는 문서', artifactId: 'gone', active: true, at: 60, photos: [photo('g')] },
+  ],
+} as unknown as Partial<FlowRun>);
+
+test('photosSection lists the request first and then each message with photos in the order of time', () => {
+  assert.equal(photosSection(talked(), fileOf), [
+    INTRO,
+    '## 요청: 화면을 고쳐 줘\n- 사진 1: /p/a.png\n- 사진 2: /p/b.png',
+    '## plan v2의 이전 고칠 점: - 버튼 색\n- 사진 1: /p/d.png',
+    '## 설계 대화의 대화: (사진만 보냄)\n- 사진 1: /p/c.png',
+    '## plan v2의 고칠 점: 다시\n- 사진 1: /p/f.png',
+    `## 설계 대화의 대화: ${'가'.repeat(80)}\n- 사진 1: /p/e.png`,
+    '## 승인의 고칠 점: 없는 문서\n- 사진 1: /p/g.png',
+  ].join('\n\n'));
+});
+
+test('photosSection is empty without a photo, gives one message by its time, and marks a file that is gone', () => {
+  assert.equal(photosSection(runWith({ instruction: '할 일' }), fileOf), '');
+  const run = talked();
+  assert.equal(photosSection(run, fileOf, { at: 30 }), `${INTRO}\n\n## 설계 대화의 대화: (사진만 보냄)\n- 사진 1: /p/c.png`);
+  assert.equal(photosSection(run, fileOf, { at: 32 }), '');
+  assert.match(photosSection(run, fileOf, { exists: (file) => file !== '/p/b.png' }), /- 사진 1: \/p\/a\.png\n- 사진 2: \/p\/b\.png \(파일이 없음\)\n/);
 });

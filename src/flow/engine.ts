@@ -18,7 +18,7 @@ import { checkLimit, limitReached, type LimitCheck, type LimitReader } from './l
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
-import { photosOf, type PhotoStore } from './photos.js';
+import { photosOf, photosSection, type PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
@@ -124,7 +124,7 @@ type RolePick = { override?: RoleOverride } & (
   | { ok: false; pause: PauseBody }
 );
 
-type ConsultAnswer = ConsultResult | { ok: false; reason: string; called: false; refused: 'limit' | 'permission' };
+type ConsultAnswer = ConsultResult | { ok: false; reason: string; called: false; refused: 'limit' | 'permission' | 'photos' };
 
 type AskTicket = {
   runId: string;
@@ -2441,6 +2441,12 @@ export class FlowEngine extends EventEmitter {
         return fs.readFileSync(real, 'utf8');
       },
       runFile: (name) => path.join(this.deps.runDir, runId, name),
+      photos: (at) => this.photosText(this.mustGet(runId), at),
+      photoDir: () => this.photoDir(this.mustGet(runId)),
+      photosMissing: () => {
+        const pause = this.photosGone(this.mustGet(runId));
+        return pause && { type: 'pause', pause };
+      },
       command: (id) => this.deps.policy().command(id),
       runCommand: (cmd, vars) => {
         // Not an attempt id, so inspect() and the open-attempt checks never read it as a live call.
@@ -2491,7 +2497,10 @@ export class FlowEngine extends EventEmitter {
       if (!req.registry) this.sideCalls.set(runId, registry);
       const c = await this.startCall(runId, nodeId, {
         roles: setup.roles, limitKind: 'review', role: 'conductor', writes: false, keepThread: true, side: { parent: req.parent },
-        brief: ({ resumed }) => conductorBrief(this.mustGet(runId), req.kind, req.question, { fresh: !resumed }),
+        brief: ({ resumed }) => {
+          const latest = this.mustGet(runId);
+          return conductorBrief(latest, req.kind, req.question, { fresh: !resumed, photos: this.photosText(latest) });
+        },
         threadRef: ref?.model !== undefined && ref.effort !== undefined ? ref : undefined,
         lane: req.lane, taskId: req.taskId, outputSchema: req.schema, timeoutMs: req.timeoutMs, signal: req.signal, onLaunch: req.onLaunch,
       }, { step: live, attempt: live }, registry).finally(() => {
@@ -2500,7 +2509,8 @@ export class FlowEngine extends EventEmitter {
       if (c.type === 'stale') return stale(c.attemptId !== undefined);
       if (c.type === 'pause') {
         const reason = c.pause.kind === 'failure' ? c.pause.error : c.pause.kind === 'limit_wait' ? c.pause.reason : '지휘자 호출 실패';
-        return { ok: false, reason, called: false, refused: c.pause.kind === 'limit_wait' ? 'limit' : 'permission' };
+        const refused = c.pause.kind === 'limit_wait' ? 'limit' : c.pause.kind === 'failure' && !c.pause.permission ? 'photos' : 'permission';
+        return { ok: false, reason, called: false, refused };
       }
       const { result, used } = c;
       const current = this.deps.store.get(runId);
@@ -2526,7 +2536,7 @@ export class FlowEngine extends EventEmitter {
     let launched = false;
     const run = this.mustGet(entry.runId);
     const calling = this.startCall(entry.runId, entry.nodeId, {
-      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, entry.repoId === undefined ? reposSection(run) : taskRepoSection(run, entry.repoId, entry.lane), `# 질문\n${question}`]), writes: false,
+      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, this.photosText(run), entry.repoId === undefined ? reposSection(run) : taskRepoSection(run, entry.repoId, entry.lane), `# 질문\n${question}`]), writes: false,
       ...(isMultiRepo(run) && { readDirs: [run.worktree!] }),
       taskId: entry.taskId, repoId: entry.repoId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
       timeoutMs: how.timeoutMs, signal: how.signal, onLaunch: () => { launched = true; },
@@ -2539,7 +2549,8 @@ export class FlowEngine extends EventEmitter {
     }
     if (c.type === 'pause') {
       const error = c.pause.kind === 'limit_wait' ? `모든 모델이 한도에 막힘: ${c.pause.reason}`
-        : `권한 문제로 부를 수 없음: ${c.pause.kind === 'failure' ? c.pause.error : c.pause.kind}`;
+        : c.pause.kind === 'failure' && !c.pause.permission ? c.pause.error
+          : `권한 문제로 부를 수 없음: ${c.pause.kind === 'failure' ? c.pause.error : c.pause.kind}`;
       return { ok: false, error, called: false };
     }
     if (c.type === 'stale') {
@@ -2567,7 +2578,8 @@ export class FlowEngine extends EventEmitter {
     if (answer === null) reply = { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true };
     else if (answer.ok) reply = { ok: true, answer: answer.text };
     else if ('refused' in answer) {
-      const error = answer.refused === 'limit' ? `모든 모델이 한도에 막힘: ${answer.reason}` : `권한 문제로 부를 수 없음: ${answer.reason}`;
+      const error = answer.refused === 'limit' ? `모든 모델이 한도에 막힘: ${answer.reason}`
+        : answer.refused === 'photos' ? answer.reason : `권한 문제로 부를 수 없음: ${answer.reason}`;
       reply = { ok: false, error, called: false };
     } else if (!answer.called) return { ok: false, error: how.droppedText(), called: false };
     else reply = { ok: false, error: how.cutText() ?? `지휘자 답을 받지 못함: ${answer.reason}`, called: true };
@@ -2750,6 +2762,11 @@ export class FlowEngine extends EventEmitter {
       const changed = roleProblems();
       if (changed.length > 0) return { type: 'pause', pause: this.permissionPause(changed) };
     }
+    // Last before the attempt is recorded, since a file can go while limits and HEAD are read.
+    const latest = this.deps.store.get(runId);
+    if (!live(latest)) return STALE;
+    const gone = this.photosGone(latest);
+    if (gone) return { type: 'pause', pause: gone };
     const attemptId = this.newId();
     const lane = call.lane ?? '';
     const slot = call.slot ?? '';
@@ -2833,8 +2850,10 @@ export class FlowEngine extends EventEmitter {
     const { attemptId, used } = sent;
     let result: AgentResult;
     try {
+      const photoDir = this.photoDir(this.mustGet(runId));
       result = await this.deps.agent({
-        ai: used.ai, model: used.model!, effort: used.effort!, brief: sent.brief, cwd: sent.cwd, readDirs: [sent.docDir, ...(call.readDirs ?? [])],
+        ai: used.ai, model: used.model!, effort: used.effort!, brief: sent.brief, cwd: sent.cwd,
+        readDirs: [sent.docDir, ...(call.readDirs ?? []), ...(photoDir === undefined ? [] : [photoDir])],
         writes: call.writes, fullAccess: call.writes && allowFullAccess, threadRef: sent.threadRef,
         outputSchema: call.outputSchema, timeoutMs: call.timeoutMs ?? TIMEOUT_MS[call.limitKind], signal,
         onProgress: () => {},
@@ -2903,6 +2922,20 @@ export class FlowEngine extends EventEmitter {
       return { type: 'pause', pause: { kind: 'failure', person: true, error: `한도를 무시하고 부른 호출이 실패함: ${result.error ?? CALL_FAILURE.failed}` } };
     }
     return { type: 'ok', attemptId, result, used, index: sent.index };
+  }
+
+  private photosText(run: FlowRun, at?: number): string {
+    return photosSection(run, (photo) => this.deps.photos.file(run.id, photo), { at });
+  }
+
+  private photoDir(run: FlowRun): string | undefined {
+    return photosOf(run).length > 0 ? this.deps.photos.folder(run.id) : undefined;
+  }
+
+  // No AI is called over a photo it cannot open; the person puts the file back and retries.
+  private photosGone(run: FlowRun): PauseBody | null {
+    const files = this.deps.photos.missing(run).map((photo) => this.deps.photos.file(run.id, photo));
+    return files.length === 0 ? null : { kind: 'failure', error: ['붙인 사진 파일이 없음. 파일을 되돌린 뒤 다시 시도해야 함', ...files].join('\n') };
   }
 
   private recordHandle(runId: string, nodeId: string, attemptId: string, h: AgentHandle): void {

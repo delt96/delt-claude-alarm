@@ -15,7 +15,7 @@ import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, EXECUTORS, commitBase, reworkNotes } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import { markFormatLine } from '../src/flow/tiers.js';
-import type { ConductorSetup, FlowRun, HelperRule, ImplementSetup, Pause, Photo, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
+import type { ConductorSetup, FlowDefinition, FlowRun, HelperRule, ImplementSetup, Pause, Photo, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
 import { writeJsonAtomic } from '../src/shared/json-file.js';
 import {
@@ -5008,4 +5008,170 @@ test('photos on any decision but a rejection of a step are refused and change no
   await fx.engine.cancel(id);
   await refused({ action: 'release', visit: fx.get(id).pauseSeq });
   assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [photos.map(png), []]);
+});
+
+const PHOTO_SECTION = '# 붙인 사진\n';
+const GONE = /^붙인 사진 파일이 없음/;
+
+// Takes a copy of a run away and gives it back.
+function hidden(fx: ReturnType<typeof setup>, runId: string, photo: string) {
+  const file = path.join(fx.photosDir, runId, png(photo));
+  return { file, hide: () => fs.renameSync(file, `${file}.away`), back: () => fs.renameSync(`${file}.away`, file) };
+}
+
+test('photos: a conversation that goes on is given those of the new message only, and a new one all of them', async (t) => {
+  const fx = setup(t);
+  const [first, second] = [fx.attach('first'), fx.attach('second')];
+  const { id } = await fx.start({ photos: [first] });
+  const say = async (text: string, photos?: string[]) => {
+    await fx.pauseOf(id, 'chat');
+    const { visit } = fx.pause(id);
+    await fx.engine.chatSend(id, 'chat', text, visit, photos);
+    await fx.until(id, (r) => (r.steps.chat.pause?.visit ?? 0) > visit);
+    return fx.agent.calls.at(-1)!;
+  };
+  const opening = await say('첫 말');
+  assert.match(opening.brief, /## 요청: 할 일\n- 사진 1: /);
+  const only = await say('', [second]);
+  const { nodes } = fx.get(id).definition;
+  const { label } = nodes.find((node) => node.id === 'chat')!;
+  const file = path.join(fx.photosDir, id, png(second));
+  assert.match(only.brief, /^\(사진만 보냄\)\n\n# 붙인 사진\n/);
+  assert.ok(only.brief.endsWith(`\n\n## ${label}의 대화: (사진만 보냄)\n- 사진 1: ${file}`), only.brief);
+  assert.doesNotMatch(only.brief, /## 요청:/);
+  assert.ok(only.readDirs.includes(path.join(fx.photosDir, id)), JSON.stringify(only.readDirs));
+  assert.equal(fx.get(id).chat.at(-2)!.text, '');
+  assert.equal((await say('글만')).brief, '글만');
+
+  // No thread to go on with: the next call is told everything again.
+  await fx.pauseOf(id, 'chat');
+  fx.store.update(id, (r) => { delete r.steps.chat.threadRef; });
+  const fresh = await say('', [fx.attach('third')]);
+  assert.match(fresh.brief, /# 지금까지의 대화\n[\s\S]*## 사용자\n\(사진만 보냄\)\n/);
+  assert.match(fresh.brief, /## 요청: 할 일\n- 사진 1: [\s\S]*의 대화: \(사진만 보냄\)\n- 사진 1: /);
+  assert.ok(fresh.brief.endsWith('# 사용자 메시지\n(사진만 보냄)'), fresh.brief);
+});
+
+test('photos: a file that is gone stops the step before any AI is called, and it goes on once the file is back', async (t) => {
+  const fx = setup(t);
+  const photo = fx.attach();
+  const { id } = await fx.start({ photos: [photo] });
+  await fx.pauseOf(id, 'chat');
+  const copy = hidden(fx, id, photo);
+  copy.hide();
+  const before = fx.agent.calls.length;
+  await fx.engine.chatSend(id, 'chat', '봐 줘');
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure');
+  assert.match(pause.error, GONE);
+  assert.ok(pause.error.includes(copy.file), pause.error);
+  assert.equal(fx.agent.calls.length, before);
+  assert.equal(fx.get(id).steps.chat.attempts.length, before);
+
+  copy.back();
+  await fx.engine.resolve(id, 'chat', 'retry');
+  await fx.pauseOf(id, 'chat');
+  assert.equal(fx.agent.calls.length, before + 1);
+});
+
+const PHOTO_HELP: HelperRule = { when: [[{ kind: 'deps', op: 'gte', value: 0 }]], roles: [{ ...CODEX_M }], task: '조사' };
+
+function preparedDef(mode: 'sequential' | 'parallel'): FlowDefinition {
+  return {
+    ...linearDef('prepared', [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode, helpers: [PHOTO_HELP] } },
+    ], [['approve', 'plan']]),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+}
+
+const isNote = (req: AgentRequest) => req.brief.includes('# 물음: 작업 브리프 보강');
+
+// when: the files go before the step, while the conductor writes the note, or while the helper answers.
+for (const mode of ['sequential', 'parallel'] as const) {
+  for (const when of ['before', 'note', 'helper'] as const) {
+    test(`photos: a ${mode} task stores nothing asked for while its files are gone (${when})`, async (t) => {
+      const def = preparedDef(mode);
+      const fx = setup(t, { defs: [def] });
+      const photo = fx.attach();
+      let copy: ReturnType<typeof hidden>;
+      let armed = when !== 'before';
+      fx.agent.script = (req, role) => {
+        if (armed && (when === 'note' ? isNote(req) : role === 'helper')) {
+          armed = false;
+          copy.hide();
+        }
+        if (role === 'conductor') return { text: JSON.stringify(isNote(req) ? { addition: '메모' } : { decision: 'person', reason: '' }) };
+        return undefined;
+      };
+      const { id } = await fx.start({ defId: def.id, photos: [photo] });
+      copy = hidden(fx, id, photo);
+      await fx.pauseOf(id, 'approve');
+      if (when === 'before') copy.hide();
+      const planned = fx.agent.calls.length;
+      await fx.approve(id);
+      const taskPause = () => {
+        const step = fx.get(id).steps.implement;
+        return mode === 'parallel' ? step.tasks?.T1?.pause : step.pause;
+      };
+      // The conductor is asked about the failure too; with the files gone it is not called, and its opinion says why.
+      await fx.until(id, () => taskPause()?.opinion !== undefined);
+      const pause = taskPause()!;
+      assert.ok(pause.kind === 'failure', JSON.stringify(pause));
+      assert.match(pause.error, GONE);
+      assert.ok(pause.error.includes(copy.file), pause.error);
+      const asked = fx.agent.calls.slice(planned).map((req) => (isNote(req) ? 'note' : roleOf(req)));
+      assert.deepEqual(asked, { before: [], note: ['note'], helper: ['note', 'helper'] }[when]);
+      const step = fx.get(id).steps.implement;
+      assert.deepEqual([step.briefNotes, step.helperNotes], [when === 'helper' ? { T1: '메모' } : undefined, undefined]);
+
+      copy.back();
+      const before = fx.agent.calls.length;
+      await fx.engine.resolve(id, 'implement', 'retry', mode === 'parallel' ? { taskId: 'T1', visit: pause.visit } : undefined);
+      await fx.until(id, (r) => r.status === 'done');
+      const later = fx.agent.calls.slice(before);
+      assert.equal(later.filter(isNote).length, when === 'helper' ? 1 : 2);
+      assert.equal(later.filter((req) => roleOf(req) === 'helper').length, 2);
+      for (const req of later.filter((call) => roleOf(call) === 'implement')) assert.doesNotMatch(req.brief, /도움 호출 실패/);
+    });
+  }
+}
+
+test('photos: a model asked in the middle of a task is told of them, and of a file that is gone', async (t) => {
+  const def = askDef('asked-photos', { askLimit: 5 }, { roles: [{ ...CLAUDE_M }] });
+  const fx = setup(t, { defs: [def] });
+  const release = deferred<Partial<AgentResult>>();
+  let building: AgentRequest | undefined;
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    building = req;
+    return release.promise;
+  };
+  const photo = fx.attach();
+  const { id } = await fx.start({ defId: def.id, photos: [photo] });
+  await fx.waitFor(() => building !== undefined);
+  const ask = (helper: string) => fx.engine.ask({ ticket: ticketOf(building!)!, helper, brief: '버튼 색은?' }, anySignal());
+
+  assert.equal((await ask('design')).ok, true);
+  const helper = fx.agent.calls.at(-1)!;
+  assert.ok(helper.brief.startsWith(`${BRIEF_HEAD.helper}\n\n${PHOTO_SECTION}`), helper.brief);
+  assert.ok(helper.brief.endsWith('# 질문\n버튼 색은?'), helper.brief);
+  assert.ok(helper.readDirs.includes(path.join(fx.photosDir, id)), JSON.stringify(helper.readDirs));
+  await ask('conductor');
+  assert.ok(fx.agent.calls.at(-1)!.brief.includes(PHOTO_SECTION));
+
+  const copy = hidden(fx, id, photo);
+  copy.hide();
+  const before = fx.agent.calls.length;
+  for (const name of ['design', 'conductor']) {
+    const reply = await ask(name);
+    assert.ok(!reply.ok && reply.error.includes(copy.file) && !reply.error.includes('권한'), JSON.stringify(reply));
+  }
+  assert.equal(fx.agent.calls.length, before);
+  copy.back();
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
 });

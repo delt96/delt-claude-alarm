@@ -158,6 +158,7 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
       roles: nodeRoles(node).slice(loop.roleIndex), limitKind: 'implement', writes: true, keepThread: false, readDirs,
       brief: join([
         BRIEF_HEAD.loop,
+        ctx.photos(),
         `# 성공 목표\n${goal}`,
         `# 진행 기록\n${history.trim() || '(첫 바퀴)'}`,
         loop.remaining.length > 0 ? `# 남은 것\n${bullets(loop.remaining)}` : '',
@@ -209,6 +210,7 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
       round: no, role: 'judge',
       brief: join([
         BRIEF_HEAD.judge,
+        ctx.photos(),
         `# 성공 목표\n${goal}`,
         check ? `# 확인 명령 결과\n${label}: ${checkWord(check)}\n\`\`\`\n${check.tail.slice(-TAIL_LIMIT).trim()}\n\`\`\`` : '',
         `# 변경 요약\n기준 커밋 ${short(ctx.baseCommit)}부터\n${stat.trimEnd() || '(변경 없음)'}\n진행 기록 파일: ${file}`,

@@ -3,11 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isSafeId } from '../shared/control-protocol.js';
 import { isRecord } from '../shared/usage-limits.js';
+import { stepName } from './definition.js';
 import { FlowError } from './errors.js';
+import { isBlank, trimBlank } from './text.js';
 import type { FlowRun, Photo, PhotoType } from './types.js';
 
 export const PHOTOS_MAX = 10;
 export const PHOTO_BYTES_MAX = 10 * 1024 * 1024;
+
+const PHOTOS_ONLY = '(사진만 보냄)';
+const HEAD_MAX = 80;
+const INTRO = [
+  '# 붙인 사진',
+  '사용자가 붙인 사진이다. 맡은 일과 관련된 사진은 시작하기 전에 파일을 연다. 열지 못한 사진이 있으면 내용을 짐작하지 않는다. 그 사실을 글로 답하면 답에, 문서를 쓰면 "확인하지 못한 것"에, 리뷰면 지적으로, 정해진 JSON으로 답하면 이유 칸에 적는다.',
+].join('\n');
 
 const PENDING = 'pending';
 const PENDING_MS = 24 * 60 * 60 * 1000;
@@ -35,6 +44,45 @@ export const isPhotoList = (photos: unknown): photos is Photo[] => Array.isArray
 
 export function photosOf(run: FlowRun): Photo[] {
   return [run.instructionPhotos, ...run.chat.map(({ photos }) => photos), ...run.decisions.map(({ photos }) => photos)].flatMap((photos) => photos ?? []);
+}
+
+// A chat message may be photos only; a brief never shows it as nothing.
+export const messageText = (text: string): string => text || PHOTOS_ONLY;
+
+// The line titleOf in card.ts picks, cut shorter.
+function firstLineOf(text: string): string {
+  const line = text.split('\n').map((row) => trimBlank(row.replace(/^[#\s]+/, ''))).find((row) => !isBlank(row)) ?? '';
+  return line.slice(0, HEAD_MAX).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+// '' when there is no photo. at: only the message of the chat sent at that time.
+export function photosSection(run: FlowRun, fileOf: (photo: Photo) => string, { at, exists }: { at?: number; exists?: (file: string) => boolean } = {}): string {
+  const group = (heading: string, text: string, photos: Photo[]) => [
+    `## ${heading}: ${messageText(firstLineOf(text))}`,
+    ...photos.map((photo, i) => {
+      const file = fileOf(photo);
+      return `- 사진 ${i + 1}: ${file}${exists?.(file) === false ? ' (파일이 없음)' : ''}`;
+    }),
+  ].join('\n');
+  const stepOf = (nodeId: string) => {
+    const node = run.definition.nodes.find(({ id }) => id === nodeId);
+    return node ? stepName(node) : nodeId;
+  };
+  const request = at === undefined && run.instructionPhotos?.length ? [group('요청', run.instruction, run.instructionPhotos)] : [];
+  const messages = run.chat.flatMap((message) => {
+    if (!message.photos?.length || (at !== undefined && message.at !== at)) return [];
+    return [{ at: message.at, text: group(`${stepOf(message.nodeId)}의 대화`, message.text, message.photos) }];
+  });
+  const fixes = at !== undefined ? [] : run.decisions.flatMap((decision) => {
+    if (!decision.photos?.length) return [];
+    const document = run.artifacts.find(({ id }) => id === decision.artifactId);
+    // Named as the briefs name it among the earlier documents.
+    const about = document ? `${document.kind === 'prior' ? 'prior' : document.nodeId} v${document.version}` : stepOf(decision.nodeId);
+    const heading = `${about}의 ${decision.active ? '' : '이전 '}고칠 점`;
+    return [{ at: decision.at, text: group(heading, decision.comment ?? '', decision.photos) }];
+  });
+  const groups = [...request, ...[...messages, ...fixes].sort((a, b) => a.at - b.at).map(({ text }) => text)];
+  return groups.length === 0 ? '' : [INTRO, ...groups].join('\n\n');
 }
 
 function headOf(file: string): Buffer {
