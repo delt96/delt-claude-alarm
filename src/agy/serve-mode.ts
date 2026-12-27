@@ -3,13 +3,14 @@ import type { SessionInfo } from '../shared/types.js';
 export interface ServeMode {
   agy: boolean;
   run: boolean;
+  /** Started by a call of a routine: no dashboard card and no tools. */
   flow: boolean;
 }
 
 export function serveMode(argv: string[], env: NodeJS.ProcessEnv): ServeMode {
   const at = argv.indexOf('--agent');
   const agy = at >= 0 && argv[at + 1] === 'agy';
-  return { agy, run: agy && env.CLAUDE_ALARM_AGY_RUN === '1', flow: agy && env.CLAUDE_ALARM_AGY_RUN === 'flow' };
+  return { agy, run: agy && env.CLAUDE_ALARM_AGY_RUN === '1', flow: env.CLAUDE_ALARM_FLOW_JOB === '1' || (agy && env.CLAUDE_ALARM_AGY_RUN === 'flow') };
 }
 
 export const AGY_INSTRUCTIONS = `You are connected to the claude-alarm dashboard, which shows this agy session to the user on their PC and phone.

@@ -391,6 +391,51 @@ test('a writing Claude call runs with bypassPermissions and gets no read folders
   assert.match(refused.error ?? '', /구현 단계 전체 권한이 꺼져 있음/);
 });
 
+const asJob = (over: Partial<AgentRequest> = {}) => request({ ai: 'claude', model: 'opus', effort: 'high', writes: true, job: {}, ...over })[0];
+
+test('a job runs Claude with the user\'s own tools and MCP servers plus those of the folders', async () => {
+  const { claude, runner } = claudeRunner('ok');
+  await runner(asJob({ job: { mcpConfig: 'C:/x/mcp.json' }, threadRef: { ai: 'claude', id: 'sess-0' } }));
+  await runner(asJob());
+  const [{ args }, { args: noFolderServers }] = claude.calls;
+  assert.equal(args.includes('--strict-mcp-config') || args.includes('--tools'), false);
+  assert.deepEqual(args.slice(args.indexOf('--mcp-config'), args.indexOf('--mcp-config') + 2), ['--mcp-config', 'C:/x/mcp.json']);
+  // The flag takes several values, so anything but another flag after the path would be read as a second file.
+  assert.match(args[args.indexOf('--mcp-config') + 2], /^--/);
+  assert.equal(flagValue(args, '--permission-mode'), 'bypassPermissions');
+  assert.equal(flagValue(args, '--resume'), 'sess-0');
+  assert.equal(noFolderServers.includes('--mcp-config') || noFolderServers.includes('--strict-mcp-config'), false);
+});
+
+test('a job runs with tools the hub does not know', async () => {
+  const { kill, runner } = claudeRunner('user-setup');
+  const r = await runner(asJob());
+  assert.equal(r.status, 'completed');
+  assert.equal(r.error, null);
+  assert.deepEqual(kill.killed, []);
+});
+
+test('an implementation still refuses them', async () => {
+  const r = await claudeRunner('user-setup').runner(asJob({ job: undefined }));
+  assert.equal(r.status, 'failed');
+  assert.match(r.error ?? '', /도구 제한이 적용되지 않음: PowerShell, Skill, mcp__notes__read, MCP 서버 notes/);
+});
+
+test('a job is refused without spawning when full access is off', async () => {
+  const { claude, runner } = claudeRunner('ok');
+  assert.equal((await runner(asJob({ fullAccess: false }))).status, 'failed');
+  assert.equal(claude.calls.length, 0);
+});
+
+test('the job env marks the child', async () => {
+  const { claude, runner } = claudeRunner('ok');
+  await runner(asJob());
+  await runner(asJob({ job: undefined }));
+  const [job, implementation] = claude.calls.map(({ opts }) => opts.env);
+  assert.deepEqual(job, { ...process.env, CLAUDE_ALARM_FLOW_JOB: '1' });
+  assert.equal(implementation, undefined);
+});
+
 test('the Claude process is reported with its pid, this process as parent and its creation time, and its end is confirmed', async () => {
   const { claude, kill, runner } = claudeRunner('ok');
   const [req, probe] = request({ ai: 'claude', model: 'opus', effort: 'high' });

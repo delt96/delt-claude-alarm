@@ -17,6 +17,10 @@ process.stdin.on('end', () => {
   if (flag('--json-schema') !== undefined) tools.push('StructuredOutput');
   let mcpServers = [];
   if (scenario === 'extra-tools') tools.push('PowerShell', 'mcp__obsidian__edit-note');
+  if (scenario === 'user-setup') {
+    tools.push('PowerShell', 'Skill', 'mcp__notes__read');
+    mcpServers = [{ name: 'notes', status: 'connected' }];
+  }
   if (scenario === 'structured-tool') tools.push('StructuredOutput');
   if (scenario === 'extra-tools' || scenario === 'mcp-server') mcpServers = [{ name: 'plugin:alarm:claude-alarm', status: 'connected' }];
   const init = { type: 'system', subtype: 'init', session_id: 'sess-1', cwd: process.cwd(), tools, mcp_servers: mcpServers, model: flag('--model') };
@@ -45,6 +49,7 @@ process.stdin.on('end', () => {
       process.stdout.write('this is not json\n');
       result({});
       break;
+    case 'user-setup':
     case 'no-init':
       result({});
       break;

@@ -42,7 +42,7 @@ const server = new Server(
     version: CHANNEL_SERVER_VERSION,
   },
   {
-    capabilities: mode.agy
+    capabilities: mode.agy || mode.flow
       ? { tools: {} }
       : {
           experimental: {
@@ -241,7 +241,7 @@ const PermissionRequestSchema = z.object({
 });
 
 // Handle permission_request from Claude Code and forward to hub
-if (!mode.agy) {
+if (!mode.agy && !mode.flow) {
   server.setNotificationHandler(
     PermissionRequestSchema,
     async (notification) => {
@@ -373,7 +373,7 @@ async function main() {
 
   // Connect to hub (non-blocking, will retry)
   if (!mode.flow) hubClient.connect();
-  if (!mode.agy) startClaudeSession();
+  if (!mode.agy && !mode.flow) startClaudeSession();
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

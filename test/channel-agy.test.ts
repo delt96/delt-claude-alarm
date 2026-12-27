@@ -50,6 +50,7 @@ test('serveMode reads --agent agy and who made the call', () => {
   assert.deepEqual(serveMode(['node', 'server.js', '--agent', 'agy'], { CLAUDE_ALARM_AGY_RUN: 'flow' }), { agy: true, run: false, flow: true });
   assert.deepEqual(serveMode(['node', 'cli.js', 'serve'], { CLAUDE_ALARM_AGY_RUN: 'flow' }), { agy: false, run: false, flow: false });
   assert.deepEqual(serveMode(['node', 'cli.js', 'serve', '--agent'], {}), { agy: false, run: false, flow: false });
+  assert.deepEqual(serveMode(['node', 'cli.js', 'serve'], { CLAUDE_ALARM_FLOW_JOB: '1' }), { agy: false, run: false, flow: true });
 });
 
 test('an agy window registers as an agy session named after its folder', async () => {

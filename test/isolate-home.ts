@@ -27,6 +27,8 @@ process.env.HOME = home;
 process.env.USERPROFILE = home;
 // A set CODEX_HOME would lead past the throwaway home to the real Codex folder.
 delete process.env.CODEX_HOME;
+// An AI task of a routine can run these tests, and this would keep every channel server they start off its hub.
+delete process.env.CLAUDE_ALARM_FLOW_JOB;
 
 // Hub tests must never start the real agy: it spends Gemini quota.
 process.env.CLAUDE_ALARM_AGY_COMMAND = path.join(home, 'no-agy.exe');

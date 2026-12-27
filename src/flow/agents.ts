@@ -36,6 +36,8 @@ export interface AgentRequest {
   readDirs: string[];
   writes: boolean;
   fullAccess: boolean;
+  /** An AI task: Claude runs with the user's own settings, tools and MCP servers, plus the servers of this file. */
+  job?: { mcpConfig?: string };
   threadRef?: { ai: Ai; id: string };
   outputSchema?: object;
   timeoutMs: number;
@@ -422,8 +424,9 @@ function claudeArgs(req: AgentRequest, tools: string[]): string[] {
     '--model', req.model,
     '--effort', req.effort,
     ...(resume ? ['--resume', resume] : []),
-    '--strict-mcp-config',
-    '--tools', tools.join(','),
+    ...(req.job
+      ? req.job.mcpConfig !== undefined ? ['--mcp-config', req.job.mcpConfig] : []
+      : ['--strict-mcp-config', '--tools', tools.join(',')]),
     // An implementation runs with full access like Codex's yolo: the user chose to allow writes outside the worktree. Always explicit: left out, the user's defaultMode (auto on this PC) would approve tool calls by classifier.
     ...(req.writes
       ? ['--permission-mode', 'bypassPermissions']
@@ -481,7 +484,14 @@ async function runClaudeAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
   const emit = emitter(req, handles);
   let child: ChildProcess;
   try {
-    child = d.spawnClaude(file, claudeArgs(req, tools), { cwd: req.cwd, windowsHide: true, stdio: 'pipe', shell });
+    child = d.spawnClaude(file, claudeArgs(req, tools), {
+      cwd: req.cwd,
+      windowsHide: true,
+      stdio: 'pipe',
+      shell,
+      // The user's setup can include claude-alarm itself; its channel server stays off the dashboard when it sees this.
+      ...(req.job && { env: { ...process.env, CLAUDE_ALARM_FLOW_JOB: '1' } }),
+    });
   } catch (err) {
     return failed(`Claude를 시작하지 못함: ${messageOf(err)}`, started);
   }
@@ -517,7 +527,7 @@ async function runClaudeAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
     }
     if (event?.type === 'system' && event.subtype === 'init' && !init) {
       init = event;
-      const beyond = beyondAllowed(event, tools, req.outputSchema !== undefined);
+      const beyond = req.job ? [] : beyondAllowed(event, tools, req.outputSchema !== undefined);
       if (beyond.length) {
         violation = `Claude 도구 제한이 적용되지 않음: ${beyond.join(', ')}`;
         stop('violation');
