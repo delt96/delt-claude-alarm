@@ -736,11 +736,18 @@ export async function isAncestor(worktree: string, commit: string, of: string): 
 }
 
 export async function mergeCommitOf(runWorktree: string, tip: string, since: string): Promise<string | null> {
+  return (await findMerge(runWorktree, tip, since))?.commit ?? null;
+}
+
+/** The merge commit between since and head whose second parent is tip, with onto, the commit it was made on */
+export async function findMerge(
+  runWorktree: string, tip: string, since: string, head = 'HEAD',
+): Promise<{ commit: string; onto: string } | null> {
   const full = (await git(runWorktree, 'rev-parse', '--verify', `${tip}^{commit}`)).trim();
-  const log = await git(runWorktree, 'log', '--merges', '--format=%H %P', `${since}..HEAD`, '--');
+  const log = await git(runWorktree, 'log', '--merges', '--format=%H %P', `${since}..${head}`, '--');
   for (const line of log.split('\n').filter(Boolean)) {
-    const [hash, ...parents] = line.split(' ');
-    if (parents[1] === full) return hash;
+    const [commit, onto, second] = line.split(' ');
+    if (second === full) return { commit, onto };
   }
   return null;
 }
@@ -773,4 +780,5 @@ export type WorktreeOps = {
   abortLeftoverMerge: typeof abortLeftoverMerge;
   isAncestor: typeof isAncestor;
   mergeCommitOf: typeof mergeCommitOf;
+  findMerge: typeof findMerge;
 };

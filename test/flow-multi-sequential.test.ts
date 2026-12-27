@@ -340,12 +340,6 @@ describe('sequential implementation over several repositories', { concurrency: 4
     assert.equal(callsOf(fx, 'review').length, 1);
   });
 
-  test('a plan built in parallel is still refused', async (t) => {
-    const fx = setupMulti(t, { defs: [defOf({ mode: 'parallel' })] });
-    fx.agent.script = script(['backend', 'frontend']);
-    assert.match(await stopError(fx, (await start(fx)).id), /^단계 "implement": 여러 저장소 실행에서는 아직 할 수 없음$/);
-  });
-
   test('a run over one repository records and is told nothing of this', async (t) => {
     const fx = setupMulti(t, { defs: [defOf(REVIEWED)] });
     fx.agent.script = (req, role) => {

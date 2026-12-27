@@ -82,32 +82,49 @@ export function repoCheckpoint(run: FlowRun, repoId: string): string | undefined
   return repoId === run.repoId ? lastCheckpoint(run) : undefined;
 }
 
-/**
- * The HEAD of a repository's run worktree in a run over several, once it is sure that Git there answers for that worktree and
- * that HEAD goes on from the last commit the hub recorded.
- */
-export async function readRunHead(
-  wt: Pick<WorktreeOps, 'checkOwnership' | 'headOf' | 'isAncestor'>, run: FlowRun, repoId: string,
-): Promise<{ ok: true; head: string } | { ok: false; problem: string }> {
+type HeadOps = Pick<WorktreeOps, 'checkOwnership' | 'headOf' | 'isAncestor'>;
+export type HeadRead = { ok: true; head: string } | { ok: false; problem: string };
+
+async function readHead(
+  wt: HeadOps, run: FlowRun, repoId: string, at: { worktree?: string; branch?: string; from?: string }, broken: (from: string) => string,
+): Promise<HeadRead> {
   const no = (what: string) => ({ ok: false as const, problem: `저장소 ${repoId}: ${what}` });
-  const { worktree, branch, repoKey, confirmedHead } = findRepo(run, repoId) ?? {};
-  if (!worktree || !branch || !repoKey || !confirmedHead) return no('worktree 정보가 없음');
+  const { worktree, branch, from } = at;
+  const repoKey = findRepo(run, repoId)?.repoKey;
+  if (!worktree || !branch || !repoKey || !from) return no('worktree 정보가 없음');
   try {
     const owned = await wt.checkOwnership(worktree, run.folderIds?.[worktree], repoKey, branch);
     if (owned !== 'ok') return no(`${OWNERSHIP_PROBLEM[owned]}: ${worktree}`);
     const head = await wt.headOf(worktree);
-    if (head !== confirmedHead && !(await wt.isAncestor(worktree, confirmedHead, head))) {
-      return no(`실행 브랜치가 마지막으로 기록한 커밋(${confirmedHead.slice(0, 12)})에서 이어지지 않음: ${worktree}`);
-    }
+    if (head !== from && !(await wt.isAncestor(worktree, from, head))) return no(`${broken(from.slice(0, 12))}: ${worktree}`);
     return { ok: true, head };
   } catch (err) {
     return no(`상태를 확인하지 못함: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
+/**
+ * The HEAD of a repository's run worktree in a run over several, once it is sure that Git there answers for that worktree and
+ * that HEAD goes on from the last commit the hub recorded.
+ */
+export function readRunHead(wt: HeadOps, run: FlowRun, repoId: string): Promise<HeadRead> {
+  const { worktree, branch, confirmedHead } = findRepo(run, repoId) ?? {};
+  return readHead(wt, run, repoId, { worktree, branch, from: confirmedHead },
+    (from) => `실행 브랜치가 마지막으로 기록한 커밋(${from})에서 이어지지 않음`);
+}
+
+/** The same for the worktree of a task built side by side. Without from, HEAD has to go on from where the task branched off. */
+export function readTaskHead(
+  wt: HeadOps, run: FlowRun, { nodeId, taskId, repoId, from }: { nodeId: string; taskId: string; repoId: string; from?: string },
+): Promise<HeadRead> {
+  const { worktree, branch, headBefore } = run.steps[nodeId]?.tasks?.[taskId] ?? {};
+  return readHead(wt, run, repoId, { worktree, branch, from: from ?? headBefore },
+    (commit) => `작업 ${taskId}의 브랜치가 ${commit}에서 이어지지 않음`);
+}
+
 /** readRunHead of every repository of the run: the heads by repository id, or what is wrong with each that has a problem */
 export async function readRunHeads(
-  wt: Parameters<typeof readRunHead>[0], run: FlowRun,
+  wt: HeadOps, run: FlowRun,
 ): Promise<{ ok: true; heads: Record<string, string> } | { ok: false; problems: string[] }> {
   const heads: Record<string, string> = {};
   const problems: string[] = [];
