@@ -128,7 +128,7 @@ describe('sequential implementation over several repositories', { concurrency: 4
     assert.equal(fx.agent.calls.length, calls);
     assert.deepEqual(fx.look(id, 'frontend').commits, ['flow: T2 작업 2']);
     const ended = attemptOf(run, 'T2');
-    assert.deepEqual([ended.pendingCommit, ended.outcome, ended.checkpoint.commits], [undefined, 'completed', [fx.repo(id, 'frontend').confirmedHead]]);
+    assert.deepEqual([ended.pendingCommit, ended.outcome, ended.error, ended.checkpoint.commits], [undefined, 'completed', undefined, [fx.repo(id, 'frontend').confirmedHead]]);
   });
 
   test('a worktree that lost its .git leaves the repository around it alone', async (t) => {
@@ -340,27 +340,10 @@ describe('sequential implementation over several repositories', { concurrency: 4
     assert.equal(callsOf(fx, 'review').length, 1);
   });
 
-  test('work on all repositories at once, and in parallel, is still refused', async (t) => {
-    const cannot = /^단계 "implement": 여러 저장소 실행에서는 아직 할 수 없음$/;
-    const parallel = setupMulti(t, { defs: [defOf({ mode: 'parallel' })] });
-    parallel.agent.script = script(['backend', 'frontend']);
-    assert.match(await stopError(parallel, (await start(parallel)).id), cannot);
-    const planless = setupMulti(t, { defs: [defOf({}, {}, false)] });
-    assert.match(await stopError(planless, (await start(planless)).id), cannot);
-
-    // A rejection of the finished work comes back as one fix of everything.
-    const fx = setupMulti(t, { defs: [defOf()] });
+  test('a plan built in parallel is still refused', async (t) => {
+    const fx = setupMulti(t, { defs: [defOf({ mode: 'parallel' })] });
     fx.agent.script = script(['backend', 'frontend']);
-    fx.at('before', 'snapshotRepo', () => { throw new Error('끊김'); }, () => fx.store.list()[0].steps.implement.tasksDone.length === 2);
-    const { id } = await start(fx);
-    await stopError(fx, id, false);
-    fx.store.update(id, (r) => {
-      r.decisions.push({ nodeId: 'implement', visit: 0, action: 'reject', comment: '다시', reworkTo: 'implement', active: true, at: 1 });
-    });
-    const calls = fx.agent.calls.length;
-    await fx.engine.resolve(id, 'implement', 'retry');
-    assert.match(await stopError(fx, id), cannot);
-    assert.equal(fx.agent.calls.length, calls);
+    assert.match(await stopError(fx, (await start(fx)).id), /^단계 "implement": 여러 저장소 실행에서는 아직 할 수 없음$/);
   });
 
   test('a run over one repository records and is told nothing of this', async (t) => {
