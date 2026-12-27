@@ -470,6 +470,9 @@ export const STRINGS = {
   'routine.fullAccess': ['구현 허용(전체 권한)', 'Allow implementation (full access)'],
   'routine.fullAccessNote': ['AI가 묻지 않고 명령을 실행하며, 작업 폴더 밖의 파일도 고칠 수 있습니다', 'AIs run commands without asking and can change files outside the worktree'],
   'routine.fullAccessAsk': ['전체 권한으로 구현하도록 허용할까요?', 'Allow implementation with full access?'],
+  'routine.aiWork': ['AI 작업 허용', 'Allow AI tasks'],
+  'routine.aiWorkNote': ['Claude가 사용자 설정과 연결된 도구를 모두 쓰며, 묻지 않고 병합과 푸시까지 할 수 있습니다', 'Claude uses your settings and connected tools, and can merge and push without asking'],
+  'routine.aiWorkAsk': ['AI 작업을 허용할까요?', 'Allow AI tasks?'],
 
   'hook.about': ['알림을 Slack, Discord 같은 곳의 Webhook 주소로 보냅니다', 'Sends notifications to Slack, Discord or any webhook address'],
   'hook.empty': ['등록한 Webhook이 없습니다', 'No webhooks yet'],

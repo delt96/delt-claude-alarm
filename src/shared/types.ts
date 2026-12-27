@@ -234,6 +234,7 @@ export interface FlowConfigInput {
   docDirs?: unknown;
   commands?: unknown;
   allowFullAccessImplement?: unknown;
+  allowAiWork?: unknown;
   disabledAis?: unknown;
   pauseAt?: unknown;
 }
@@ -251,6 +252,7 @@ export interface FeatureState {
     enabled: true;
     ais: Record<SwitchableAi, { on: boolean; installed: boolean }>;
     fullAccess: boolean;
+    aiWork: boolean;
     pauseAt: PauseAt;
     /** Only the ones the policy accepts */
     repos: Array<{ id: string; path: string }>;

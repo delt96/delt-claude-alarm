@@ -18,6 +18,7 @@ import { AUTH, FEATURES, REMOTE, TOKEN, featureHub, gitRepo, until } from './hel
 const PORT = 7942;
 const AI = `${FEATURES}/flow/ai`;
 const FULL_ACCESS = `${FEATURES}/flow/full-access`;
+const AI_WORK = `${FEATURES}/flow/ai-work`;
 const REPOS = `${FEATURES}/flow/repos`;
 const REMOVE = `${REPOS}/delete`;
 const GROUPS = `${FEATURES}/flow/repo-groups`;
@@ -312,6 +313,33 @@ test('existing settings without the key show full access as on', async (t) => {
   await accepted(fx, FULL_ACCESS, { enabled: false });
   assert.deepEqual(await seen(), [false, false]);
   assert.deepEqual(fx.saved().flow, { ...config, allowFullAccessImplement: false });
+});
+
+test('AI tasks are off until confirmed, and each switch leaves the other alone', async (t) => {
+  const { fx, config } = await startHub(t);
+  assert.equal('allowAiWork' in config, false);
+  const seen = async () => [
+    (await flowState(fx)).aiWork,
+    (await fx.get(META)).json.allowAiWork,
+    (await fx.get('/api/flows/definitions')).json.allowAiWork,
+  ];
+  assert.deepEqual(await seen(), [false, false, false]);
+  await refused(fx, AI_WORK, { enabled: true }, 400, 'Confirm AI tasks first');
+  await refused(fx, AI_WORK, { enabled: true, confirmed: false }, 400, 'Confirm AI tasks first');
+
+  await accepted(fx, AI_WORK, { enabled: true, confirmed: true });
+  assert.deepEqual(fx.saved().flow, { ...config, allowAiWork: true });
+  assert.deepEqual(await seen(), [true, true, true]);
+
+  await accepted(fx, FULL_ACCESS, { enabled: false });
+  assert.deepEqual(fx.saved().flow, { ...config, allowAiWork: true, allowFullAccessImplement: false });
+
+  await accepted(fx, AI_WORK, { enabled: false });
+  assert.deepEqual(fx.saved().flow, { ...config, allowAiWork: false, allowFullAccessImplement: false });
+  assert.deepEqual(await seen(), [false, false, false]);
+
+  await accepted(fx, FULL_ACCESS, { enabled: true, confirmed: true });
+  assert.deepEqual(fx.saved().flow, { ...config, allowAiWork: false, allowFullAccessImplement: true });
 });
 
 test('the pause percentages are saved and used without a restart', async (t) => {

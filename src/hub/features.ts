@@ -239,6 +239,9 @@ export class FeatureSettings {
       case `${FEATURES}/flow/full-access`:
         this.setFullAccess(await this.flowBody(req, ['enabled', 'confirmed']));
         return true;
+      case `${FEATURES}/flow/ai-work`:
+        this.setAiWork(await this.flowBody(req, ['enabled', 'confirmed']));
+        return true;
       case `${FEATURES}/flow/pause-at`:
         this.setPauses(await this.flowBody(req, ['claude', 'codex', 'gemini']));
         return true;
@@ -306,6 +309,7 @@ export class FeatureSettings {
       enabled: true,
       ais: { codex: ai('codex'), gemini: ai('gemini') },
       fullAccess: policy.allowFullAccess(),
+      aiWork: policy.allowAiWork(),
       pauseAt: policy.pauseAt(),
       repos: policy.repoIds().map((id) => ({ id, path: policy.repoPath(id)! })),
       repoGroups: policy.repoGroups(),
@@ -352,6 +356,12 @@ export class FeatureSettings {
     const on = flag(enabled, 'enabled');
     if (!flag(confirmed, 'confirmed') && on) throw new SettingsError(400, 'Confirm full access first');
     this.changeFlow((flow) => { flow.allowFullAccessImplement = on; });
+  }
+
+  private setAiWork({ enabled, confirmed = false }: Record<string, unknown>): void {
+    const on = flag(enabled, 'enabled');
+    if (!flag(confirmed, 'confirmed') && on) throw new SettingsError(400, 'Confirm AI tasks first');
+    this.changeFlow((flow) => { flow.allowAiWork = on; });
   }
 
   private setPauses({ claude, codex, gemini }: Record<string, unknown>): void {

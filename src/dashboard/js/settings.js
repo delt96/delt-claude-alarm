@@ -29,8 +29,14 @@ const SWITCHES = {
     asks: (on) => on,
     allow: () => window.confirm(`${t('routine.fullAccessAsk')}\n\n${t('routine.fullAccessNote')}`),
   },
+  aiWork: {
+    path: 'flow/ai-work',
+    body: (enabled) => (enabled ? { enabled, confirmed: true } : { enabled }),
+    asks: (on) => on,
+    allow: () => window.confirm(`${t('routine.aiWorkAsk')}\n\n${t('routine.aiWorkNote')}`),
+  },
 };
-const NOTED = ['codex', 'agy', 'flow', 'ais', 'repos', 'repoGroups', 'fullAccess'];
+const NOTED = ['codex', 'agy', 'flow', 'ais', 'repos', 'repoGroups', 'fullAccess', 'aiWork'];
 // The hub words what it refuses in English only.
 const GROUP_REFUSALS = {
   'Enter a name': 'edit.nameNeeded',
@@ -82,6 +88,7 @@ export function featureView(features, logins, busy) {
     repoGroups: row('repoGroups', true, !flow.repos.length,
       !flow.repos.length ? t('routine.groupsNeedRepo') : !flow.repoGroups.length && t('routine.noGroups')),
     fullAccess: row('fullAccess', flow.fullAccess, false, t('routine.fullAccessNote')),
+    aiWork: row('aiWork', flow.aiWork, false, t('routine.aiWorkNote')),
   };
 }
 

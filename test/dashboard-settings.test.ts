@@ -18,7 +18,7 @@ const PARENT = 'C:\\work\\uzb';
 const OFFLINE = 'Could not reach the hub';
 const BROKEN = "config.json can't be read: it must contain an object";
 const REST = 400;
-const SWITCHES = ['codex', 'agy', 'flow', 'gpt', 'gemini', 'fullAccess'];
+const SWITCHES = ['codex', 'agy', 'flow', 'gpt', 'gemini', 'fullAccess', 'aiWork'];
 const PERCENTS = ['#pauseAtClaude', '#pauseAtCodex', '#pauseAtGemini'];
 
 const broken = () => ({ status: 409, body: { error: BROKEN } });
@@ -35,6 +35,7 @@ function featureState(): any {
       enabled: true,
       ais: { codex: { on: true, installed: true }, gemini: { on: false, installed: true } },
       fullAccess: false,
+      aiWork: false,
       pauseAt: { claude: 80, codex: 80, gemini: 85 },
       repos: [{ id: 'alarm', path: 'C:\\work\\alarm' }],
       repoGroups: [],
@@ -68,7 +69,7 @@ async function load(over: Record<string, unknown> = {}) {
     ['GET ' + FEATURES]: () => ({ body: server.features }),
     ['GET ' + LOGINS]: () => ({ body: server.logins }),
   };
-  for (const path of ['codex', 'agy', 'flow', 'flow/ai', 'flow/full-access', 'flow/pause-at', 'flow/repos', 'flow/repos/delete', 'flow/repo-groups', 'flow/repo-groups/delete']) {
+  for (const path of ['codex', 'agy', 'flow', 'flow/ai', 'flow/full-access', 'flow/ai-work', 'flow/pause-at', 'flow/repos', 'flow/repos/delete', 'flow/repo-groups', 'flow/repo-groups/delete']) {
     replies['POST ' + FEATURES + '/' + path] = done;
   }
   // Copied: the page must not see what the test changes before it reads again.
@@ -833,6 +834,8 @@ test('featureView shows the rows of Routine only while it is on', () => {
   assert.equal(on.repos.note, '');
   assert.deepEqual(on.fullAccess,
     { on: false, disabled: false, note: 'AIs run commands without asking and can change files outside the worktree' });
+  assert.deepEqual(on.aiWork,
+    { on: false, disabled: false, note: 'Claude uses your settings and connected tools, and can merge and push without asking' });
   state.flow.repos = [];
   assert.equal(viewOf(state).repos.note, 'No repositories yet. Add one to start a routine');
 
@@ -867,7 +870,7 @@ test('every switch is a named switch in the page', async () => {
   const { page, $, openRoutine } = await load();
   const names: Record<string, string> = {
     codex: 'Codex (GPT)', agy: 'Gemini (agy)', flow: 'Use Routine',
-    gpt: 'AIs to use GPT', gemini: 'AIs to use Gemini', fullAccess: 'Allow implementation (full access)',
+    gpt: 'AIs to use GPT', gemini: 'AIs to use Gemini', fullAccess: 'Allow implementation (full access)', aiWork: 'Allow AI tasks',
   };
   const texts = (el: any, name: string) => el.getAttribute(name).split(' ').map((id: string) => page.text('#' + id)).join(' ');
   for (const [row, name] of Object.entries(names)) {
@@ -879,6 +882,7 @@ test('every switch is a named switch in the page', async () => {
   }
   await openRoutine();
   assert.match(texts($('#feature-fullAccess'), 'aria-describedby'), /^AIs run commands without asking/);
+  assert.match(texts($('#feature-aiWork'), 'aria-describedby'), /^Claude uses your settings and connected tools/);
 });
 
 test('opening Settings shows the state and the sign-ins', async () => {
@@ -1136,6 +1140,27 @@ test('full access asks first', async () => {
   assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/full-access', body: { enabled: true, confirmed: true } }]);
   page.window.confirm = () => assert.fail('turning it off asks nothing');
   await press('fullAccess');
+  assert.deepEqual(posts()[1].body, { enabled: false });
+});
+
+test('AI tasks ask first, on a switch of their own', async () => {
+  const { page, server, posts, openRoutine, press, shown } = await load();
+  await openRoutine();
+  const asked: string[] = [];
+  page.window.confirm = (text: string) => { asked.push(text); return false; };
+  await press('aiWork');
+  assert.deepEqual(asked, ['Allow AI tasks?\n\nClaude uses your settings and connected tools, and can merge and push without asking']);
+  assert.deepEqual(posts(), []);
+  assert.deepEqual(shown('aiWork'), { on: false, disabled: false, error: '' });
+
+  page.window.confirm = () => true;
+  server.features.flow.aiWork = true;
+  await press('aiWork');
+  assert.deepEqual(posts(), [{ method: 'POST', url: FEATURES + '/flow/ai-work', body: { enabled: true, confirmed: true } }]);
+  assert.deepEqual([shown('aiWork').on, shown('fullAccess').on], [true, false]);
+  page.window.confirm = () => assert.fail('turning it off asks nothing');
+  server.features.flow.aiWork = false;
+  await press('aiWork');
   assert.deepEqual(posts()[1].body, { enabled: false });
 });
 

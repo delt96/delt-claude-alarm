@@ -473,7 +473,11 @@ export class FlowManager {
   private handleRead(res: ServerResponse, pathname: string): void {
     if (pathname === DEFINITIONS) {
       const { hash, defs, problems } = readEditable(this.defFile);
-      json(res, 200, { hash, presets: PRESETS, defs, problems, allowFullAccess: this.readPolicy().allowFullAccess() });
+      const policy = this.readPolicy();
+      json(res, 200, {
+        hash, presets: PRESETS, defs, problems,
+        allowFullAccess: policy.allowFullAccess(), allowAiWork: policy.allowAiWork(),
+      });
       return;
     }
     if (pathname === '/api/flows/meta') {
@@ -493,6 +497,7 @@ export class FlowManager {
         disabledAis: policy.disabledAis(),
         pauseAt: policy.pauseAt(),
         allowFullAccess: policy.allowFullAccess(),
+        allowAiWork: policy.allowAiWork(),
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         models: this.modelLists(policy),
         repos: policy.repoIds(), repoGroups: policy.repoGroups(), docDirs: policy.docDirIds(),

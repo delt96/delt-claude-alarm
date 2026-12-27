@@ -98,6 +98,20 @@ test('disables implementation full access and reports any non-boolean setting', 
   }
 });
 
+test('AI tasks are allowed only when the setting is true', () => {
+  for (const cfg of [undefined, { enabled: true }, { allowAiWork: false }]) {
+    const policy = new FlowPolicy(cfg);
+    assert.equal(policy.allowAiWork(), false, JSON.stringify(cfg));
+    assert.deepEqual(policy.problems(), []);
+  }
+  assert.equal(new FlowPolicy({ allowAiWork: true }).allowAiWork(), true);
+  for (const value of ['true', 1, 'no', null]) {
+    const policy = new FlowPolicy({ allowAiWork: value });
+    assert.equal(policy.allowAiWork(), false, JSON.stringify(value));
+    assert.deepEqual(policy.problems(), ['allowAiWork must be a boolean.']);
+  }
+});
+
 test('a disabled AI has no combos but stays in the file settings', () => {
   const combos = [
     { ai: 'codex', model: 'gpt-5.4', effort: 'high' },

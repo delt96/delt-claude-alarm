@@ -1192,7 +1192,7 @@ test('definition routes create, overwrite and delete user flows with the file ha
   const file = path.join(fx.dir, 'definitions.json');
   const empty = await readDefs();
   assert.deepEqual({ ...empty, presets: empty.presets.map((p: { id: string }) => p.id) },
-    { hash: 'none', presets: PRESETS.map(({ id }) => id), defs: [], problems: [], allowFullAccess: false });
+    { hash: 'none', presets: PRESETS.map(({ id }) => id), defs: [], problems: [], allowFullAccess: false, allowAiWork: false });
   assert.deepEqual(empty.presets, JSON.parse(JSON.stringify(PRESETS)));
 
   const created = await saveDef(DEFS, { name: '내 SDD', ...editable(), baseHash: empty.hash }, 201);

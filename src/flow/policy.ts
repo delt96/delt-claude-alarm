@@ -61,6 +61,7 @@ export class FlowPolicy {
   private readonly docDirs: Map<string, string>;
   private readonly commands: Map<string, AllowedCommand>;
   private readonly fullAccess: boolean;
+  private readonly aiWork: boolean;
   private readonly pausePercents: PauseAt;
   private readonly models?: Pick<ModelBook, 'has' | 'view'>;
   private readonly configProblems: string[] = [];
@@ -100,6 +101,9 @@ export class FlowPolicy {
     if (fullAccess !== undefined && typeof fullAccess !== 'boolean') {
       this.configProblems.push('allowFullAccessImplement must be a boolean.');
     }
+    const aiWork = cfg?.allowAiWork;
+    this.aiWork = aiWork === true;
+    if (aiWork !== undefined && typeof aiWork !== 'boolean') this.configProblems.push('allowAiWork must be a boolean.');
   }
 
   private readPauseAt(value: unknown): PauseAt {
@@ -238,6 +242,7 @@ export class FlowPolicy {
   }
 
   allowFullAccess(): boolean { return this.fullAccess; }
+  allowAiWork(): boolean { return this.aiWork; }
   pauseAt(): PauseAt { return { ...this.pausePercents }; }
   problems(): string[] { return [...this.configProblems]; }
 }
