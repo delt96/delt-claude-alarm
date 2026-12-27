@@ -123,6 +123,7 @@ function fresh() {
       ended: new Set(),  // rows whose request has ended, but whose result has not been read yet
       errors: new Map(),
       pauseEdits: {},  // only the percentages typed over the saved ones, so that a push does not undo them
+      groupEdit: null,  // the open box of a repository group: { id, was, name, picked }, id is null for a new one
     },
     repoAdds: { settings: repoAdd(), new: repoAdd() },
     newTab: undefined,  // the tab seen last: 'routine' | 'claude' | 'codex'

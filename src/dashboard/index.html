@@ -316,6 +316,18 @@ claude-alarm hub start -d</pre>
                 <p class="set-error" id="feature-repos-error" data-repo="error" role="alert"></p>
               </div>
               <div class="set">
+                <div><b id="repoGroupsName" data-t="routine.groups"></b><p class="muted" id="feature-repoGroups-note"></p></div>
+                <button class="btn" id="repoGroupNew" type="button" data-t="routine.addGroup" aria-describedby="feature-repoGroups-note" disabled></button>
+                <ul class="repos wide" id="repoGroupList" aria-labelledby="repoGroupsName"></ul>
+                <div class="found group-form wide" id="repoGroupForm" role="group" hidden>
+                  <label for="repoGroupName" data-t="routine.groupName"></label>
+                  <input class="field" id="repoGroupName" type="text" aria-describedby="feature-repoGroups-error" autocomplete="off" spellcheck="false">
+                  <div class="group-repos" id="repoGroupRepos" role="group" data-t-label="routine.repos"></div>
+                  <div class="group-acts"><button class="btn go" id="repoGroupSave" type="button" data-t="common.save"></button><button class="btn" id="repoGroupCancel" type="button" data-t="common.cancel"></button></div>
+                </div>
+                <p class="set-error" id="feature-repoGroups-error" role="alert"></p>
+              </div>
+              <div class="set">
                 <div><b id="fullAccessName" data-t="routine.fullAccess"></b><p class="muted" id="feature-fullAccess-note"></p></div>
                 <button class="switch" id="feature-fullAccess" type="button" role="switch" aria-checked="false" aria-labelledby="fullAccessName" aria-describedby="feature-fullAccess-note feature-fullAccess-error" disabled></button>
                 <p class="set-error" id="feature-fullAccess-error" role="alert"></p>
