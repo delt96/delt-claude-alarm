@@ -22,13 +22,13 @@ import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
 import {
-  awaitsCommitIn, findRepo, folderNameProblems, hasLeftovers, isBuildCall, isMultiRepo, isStartUnfinished, readRunHead, readRunHeads, repoCheckpoint, runRepos,
+  awaitsCommitIn, findRepo, folderNameProblems, hasLeftovers, isBuildCall, isMultiRepo, isStartUnfinished, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, runRepos,
   usesRepo,
 } from './run-repos.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, isWholeFix, join, notCompleted, planTasksOf, recordRuled, reposSection, ruledBy, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, notCompleted, planTasksOf, recordRuled, reposSection, ruledBy, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
   workBefore,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
@@ -198,6 +198,7 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   abortLeftoverMerge: worktreeOps.abortLeftoverMerge,
   isAncestor: worktreeOps.isAncestor,
   mergeCommitOf: worktreeOps.mergeCommitOf,
+  findMerge: worktreeOps.findMerge,
 };
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -1934,11 +1935,7 @@ export class FlowEngine extends EventEmitter {
   // TODO: drop each kind once its step runs Git in the repositories of ctx.repos. Now it would run in the plain folder around
   // them, where Git answers for whatever repository surrounds that folder.
   private multiStepGap(run: FlowRun, node: StepNode): string[] {
-    if (node.kind === 'implement' && node.implement?.mode !== 'loop') {
-      const tasks = planTasksOf(run, node.id);
-      if (!runsSideBySide(run, node, tasks) || isWholeFix(run, node.id, tasks)) return [];
-    }
-    const usesGit = node.kind === 'implement' || node.kind === 'report' || (node.kind === 'review' && reviewTargetOf(run.definition, node) === 'diff');
+    const usesGit = (node.kind === 'implement' && node.implement?.mode === 'loop') || node.kind === 'report' || (node.kind === 'review' && reviewTargetOf(run.definition, node) === 'diff');
     return usesGit ? [`단계 "${stepName(node)}": 여러 저장소 실행에서는 아직 할 수 없음`] : [];
   }
 
@@ -2343,6 +2340,12 @@ export class FlowEngine extends EventEmitter {
         return work.finally(() => ctx.inflight.delete(key));
       },
       waitChange: () => ctx.changed.promise,
+      saveFolder: (folder, folderId) => {
+        this.write(runId, (r) => {
+          if (folderId !== undefined) (r.folderIds ??= {})[folder] = folderId;
+          else delete r.folderIds?.[folder];
+        });
+      },
       alive: () => {
         const current = this.deps.store.get(runId);
         return !!current && liveStep(current);
@@ -2413,7 +2416,7 @@ export class FlowEngine extends EventEmitter {
     let launched = false;
     const run = this.mustGet(entry.runId);
     const calling = this.startCall(entry.runId, entry.nodeId, {
-      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, entry.repoId === undefined ? reposSection(run) : taskRepoSection(run, entry.repoId), `# 질문\n${question}`]), writes: false,
+      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, entry.repoId === undefined ? reposSection(run) : taskRepoSection(run, entry.repoId, entry.lane), `# 질문\n${question}`]), writes: false,
       ...(isMultiRepo(run) && { readDirs: [run.worktree!] }),
       taskId: entry.taskId, repoId: entry.repoId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
       timeoutMs: how.timeoutMs, signal: how.signal, onLaunch: () => { launched = true; },
@@ -2612,10 +2615,11 @@ export class FlowEngine extends EventEmitter {
         if (!found.ok) return { type: 'pause', pause: this.permissionPause(found.problems) };
       } else {
         if (call.repoId === undefined) throw new Error('저장소를 정하지 않은 쓰기 호출');
-        const found = await readRunHead(this.wt, run, call.repoId);
+        const found = call.lane === undefined ? await readRunHead(this.wt, run, call.repoId)
+          : await readTaskHead(this.wt, run, { nodeId, taskId: call.lane, repoId: call.repoId });
         if (!found.ok) return { type: 'pause', pause: this.permissionPause([found.problem]) };
-        // Not HEAD: what a call that failed committed by itself is recorded by this one, so it belongs to its changes.
-        base = repoCheckpoint(run, call.repoId);
+        // Not HEAD in a run worktree: what a call that failed committed by itself is recorded by this one, so it belongs to its changes.
+        base = call.lane === undefined ? repoCheckpoint(run, call.repoId) : found.head;
       }
     } else if (call.writes) {
       try {

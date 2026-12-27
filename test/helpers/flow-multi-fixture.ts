@@ -124,7 +124,7 @@ export function setupMulti(t: TestContext, opts: MultiOptions = {}) {
     'repositoryKey', 'readRepositoryKey', 'runLocation', 'tasksFolder', 'makeFlowFolder', 'checkOwnership', 'runWorktreeState', 'createRunWorktree',
     'snapshotRepo', 'headOf', 'commitAll', 'diffRange', 'diffSince', 'commitsSince', 'diffStatSince', 'diffSummary', 'writeDiff', 'removeRunWorktree',
     'removeRunFolders', 'taskLocation', 'createTaskWorktree', 'mergeTask', 'removeTaskWorktree', 'keepTaskBranch', 'abortLeftoverMerge',
-    'isAncestor', 'mergeCommitOf',
+    'isAncestor', 'mergeCommitOf', 'findMerge',
   ];
   const storeWrite: typeof writeJsonAtomic = (file, value, ...more) => {
     halt();

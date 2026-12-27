@@ -9,7 +9,7 @@ import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
 import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-files.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
-import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, repoCheckpoint } from './run-repos.js';
+import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, type HeadRead } from './run-repos.js';
 import { parsePlanTasks, planTaskFormat, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
@@ -90,6 +90,9 @@ export interface StepContext {
   readonly repoPath: string; // The first repository.
   readonly baseCommit: string; // Throws with several repositories: each has its own in repos.
   readonly wt: WorktreeOps;
+  // Runs over several repositories only: the identity of a folder the hub made, or that the folder is gone. Saved even after
+  // the context died, since the cleanup removes no folder without a record.
+  saveFolder(folder: string, folderId: string | undefined): void;
   // Aborted once the context dies or abortAll cuts it; for work that is not an agent call, such as a check command.
   readonly signal: AbortSignal;
   now(): number;
@@ -400,9 +403,18 @@ export function reposSection(run: FlowRun): string {
   ].join('\n');
 }
 
-// For a call that works in one repository of several.
-export function taskRepoSection(run: FlowRun, repoId: string | undefined): string {
+// For a call that works in one repository of several. lane: in a worktree of the task's own, beside the run worktree.
+export function taskRepoSection(run: FlowRun, repoId: string | undefined, lane?: string): string {
   if (!isMultiRepo(run) || repoId === undefined) return '';
+  if (lane !== undefined) {
+    return [
+      '# 작업 저장소',
+      `이 실행은 저장소 여러 개를 함께 다룬다. 이 작업의 저장소는 ${repoId}이고, 지금 폴더는 그 저장소에서 이 작업만을 위해 만든 worktree다.`,
+      '저장소마다 실행 worktree가 아래 경로에 있다. 먼저 끝나 합쳐진 작업의 결과가 들어 있으니, 맞춰야 할 코드는 이 경로에서 직접 읽는다.',
+      ...run.repos.map((repo) => `- ${repo.repoId}: ${repo.worktree}${repo.repoId === repoId ? ' (이 작업의 저장소)' : ''}`),
+      `실행 worktree는 ${repoId}의 것도 읽기만 한다. 그 안의 파일을 만들거나 고치거나 지우지 않고, git 상태도 바꾸지 않는다. 이 작업의 변경은 지금 폴더에만 하고, 실행 worktree에는 허브가 합친다.`,
+    ].join('\n');
+  }
   return [
     '# 작업 저장소',
     `이 실행은 저장소 여러 개를 함께 다룬다. 이 작업의 저장소는 ${repoId}이고, 지금 폴더가 그 저장소의 worktree다.`,
@@ -414,7 +426,7 @@ export function taskRepoSection(run: FlowRun, repoId: string | undefined): strin
 
 // What a call is told of the repositories where it works. Empty for a single run.
 function placeSection(run: FlowRun, place: Place, writes = false): string {
-  if (!place.everyRepo) return taskRepoSection(run, place.repoId);
+  if (!place.everyRepo) return taskRepoSection(run, place.repoId, place.lane);
   return writes ? `${reposSection(run)}\n이 호출에서는 참여 저장소를 모두 고칠 수 있다. 고칠 필요가 있는 저장소만 고친다. 커밋은 허브가 바뀐 저장소마다 한다.` : reposSection(run);
 }
 
@@ -493,7 +505,7 @@ export function failAttempt(ctx: StepContext, attemptId: string, error: string):
 }
 
 // Not a failure: onFail would try again or skip the step while a repository is not as the hub left it.
-const repoStop = (error: string): StepOutcome => ({ type: 'pause', pause: { kind: 'failure', error, permission: true } });
+export const repoStop = (error: string): StepOutcome => ({ type: 'pause', pause: { kind: 'failure', error, permission: true } });
 
 // Without a repository, a run over several works in all of them at once.
 function placeOf(ctx: StepContext, repoId?: string): Place {
@@ -712,18 +724,17 @@ export function commitBase(run: FlowRun, attempt: Attempt | undefined): string |
 // unsafe: the repository is not as the hub left it, and the problem names it.
 type RepoCommit = { ok: true; head: string; commits: string[] } | { ok: false; problem: string; unsafe: boolean };
 
-// Records nothing: that is the caller's, in one save with the new confirmedHead.
-async function commitRepo(ctx: StepContext, message: string, worktree: string, repoId: string): Promise<RepoCommit> {
-  const before = await readRunHead(ctx.wt, ctx.run(), repoId);
+// Records nothing: that is the caller's, in one save with the new confirmedHead. read checks the worktree, from is the commit before the first one to record.
+async function commitRepo(ctx: StepContext, message: string, worktree: string, from: string, read: () => Promise<HeadRead>): Promise<RepoCommit> {
+  const before = await read();
   if (!before.ok) return { ...before, unsafe: true };
   try {
     await ctx.wt.commitAll(worktree, message);
     // Read again: the branch may have been changed between the check and the commit.
-    const after = await readRunHead(ctx.wt, ctx.run(), repoId);
+    const after = await read();
     if (!after.ok) return { ...after, unsafe: true };
-    const confirmed = repoCheckpoint(ctx.run(), repoId)!;
     // Also those the AI made itself, or that an earlier try made without recording them.
-    const commits = after.head === confirmed ? [] : (await ctx.wt.commitsSince(worktree, confirmed)).map((c) => c.hash);
+    const commits = after.head === from ? [] : (await ctx.wt.commitsSince(worktree, from)).map((c) => c.hash);
     return { ok: true, head: after.head, commits };
   } catch (err) {
     return { ok: false, problem: `커밋하지 못함: ${messageOf(err)}`, unsafe: false };
@@ -737,10 +748,23 @@ function stopCommit(ctx: StepContext, attemptId: string, problem: string, unsafe
   return unsafe ? repoStop(error) : fail(error);
 }
 
+const commitRunRepo = (ctx: StepContext, message: string, worktree: string, repoId: string) =>
+  commitRepo(ctx, message, worktree, repoCheckpoint(ctx.run(), repoId)!, () => readRunHead(ctx.wt, ctx.run(), repoId));
+
 async function commitInRepo(ctx: StepContext, attemptId: string, message: string, worktree: string, repoId: string): Promise<StepOutcome | null> {
-  const made = await commitRepo(ctx, message, worktree, repoId);
+  const made = await commitRunRepo(ctx, message, worktree, repoId);
   if (!made.ok) return made.unsafe ? stopCommit(ctx, attemptId, made.problem, true) : failAttempt(ctx, attemptId, made.problem);
   return ctx.settle(attemptId, { outcome: 'completed', commits: made.commits, confirmedHead: made.head }) ? null : STALE;
+}
+
+// In the task's own worktree: confirmedHead is of the run branch, which only the merge moves.
+async function commitInLane(ctx: StepContext, attemptId: string, message: string, worktree: string, repoId: string, taskId: string): Promise<StepOutcome | null> {
+  const nodeId = ctx.node.id;
+  const step = ctx.run().steps[nodeId];
+  const from = step.attempts.find((a) => a.id === attemptId)?.checkpoint.base ?? step.tasks![taskId].headBefore!;
+  const made = await commitRepo(ctx, message, worktree, from, () => readTaskHead(ctx.wt, ctx.run(), { nodeId, taskId, repoId, from }));
+  if (!made.ok) return stopCommit(ctx, attemptId, made.unsafe ? made.problem : `저장소 ${repoId}: ${made.problem}`, made.unsafe);
+  return ctx.settle(attemptId, { outcome: 'completed', commits: made.commits }) ? null : STALE;
 }
 
 // Each repository is recorded as soon as it is done, so whatever ends this early leaves only the others for the next try.
@@ -750,7 +774,7 @@ async function commitEveryRepo(ctx: StepContext, attemptId: string, message: str
   let unsafe = false;
   for (const { repoId, worktree } of ctx.repos) {
     if (workIn(ctx.run().steps[ctx.node.id], repoId).status !== 'pending') continue;
-    const made = await commitRepo(ctx, message, worktree, repoId);
+    const made = await commitRunRepo(ctx, message, worktree, repoId);
     if (!made.ok) {
       problems.push(made.unsafe ? made.problem : `저장소 ${repoId}: ${made.problem}`);
       unsafe ||= made.unsafe;
@@ -769,7 +793,10 @@ async function commitEveryRepo(ctx: StepContext, attemptId: string, message: str
 
 export async function commitAttempt(ctx: StepContext, attemptId: string, message: string, place: Place = placeOf(ctx)): Promise<StepOutcome | null> {
   if (place.everyRepo) return commitEveryRepo(ctx, attemptId, message);
-  if (place.repoId !== undefined) return commitInRepo(ctx, attemptId, message, place.worktree, place.repoId);
+  if (place.repoId !== undefined) {
+    return place.lane === undefined ? commitInRepo(ctx, attemptId, message, place.worktree, place.repoId)
+      : commitInLane(ctx, attemptId, message, place.worktree, place.repoId, place.lane);
+  }
   const run = ctx.run();
   const attempt = run.steps[ctx.node.id].attempts.find((a) => a.id === attemptId);
   const base = commitBase(run, attempt);
@@ -969,7 +996,8 @@ async function reviewRound(
 async function headsAt(ctx: StepContext, place: Place): Promise<Awaited<ReturnType<typeof readRunHeads>>> {
   if (place.everyRepo) return readRunHeads(ctx.wt, ctx.run());
   if (place.repoId === undefined) return { ok: true, heads: { [ctx.repos[0].repoId]: await ctx.wt.headOf(place.worktree) } };
-  const found = await readRunHead(ctx.wt, ctx.run(), place.repoId);
+  const found = place.lane === undefined ? await readRunHead(ctx.wt, ctx.run(), place.repoId)
+    : await readTaskHead(ctx.wt, ctx.run(), { nodeId: ctx.node.id, taskId: place.lane, repoId: place.repoId });
   return found.ok ? { ok: true, heads: { [place.repoId]: found.head } } : { ok: false, problems: [found.problem] };
 }
 
