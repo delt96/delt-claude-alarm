@@ -43,7 +43,7 @@ progress: 0%
 ## Global Constraints
 
 - 한 메시지에 10장, 한 장에 10MB(10 * 1024 * 1024바이트)까지. PNG, JPEG, GIF, WebP만 받는다. 형식은 파일 앞부분의 바이트로 판정한다
-- **사진이 없는 실행의 지시문, `readDirs`, 보고서, 기록 파일은 지금과 한 글자도 다르지 않다**
+- **사진이 없는 실행의 지시문, `readDirs`, 보고서, 기록 파일은 지금과 한 글자도 다르지 않다.** 예외는 하나다: reject 결정에는 사진이 없어도 `artifactId`가 생긴다(설계)
 - 기록에 더하는 칸은 모두 선택 항목이다. 1.25.0이 만든 파일을 그대로 연다
 - 사진 파일은 저장소와 작업 폴더에 만들지 않는다. 다른 실행의 사진 폴더를 AI에게 주지 않는다
 - 보내기가 거절되면 쓰던 글, 붙인 사진, pending 파일이 모두 남는다
@@ -61,7 +61,7 @@ progress: 0%
 |---|---|---|
 | H1 | 허브가 `flow_photos` 기능을 알릴 때만 화면에 사진 붙이기를 보인다 | 허브만 옛 버전으로 되돌린 때에 보낼 수 없는 버튼이 남지 않는다. `flow_questions`와 같은 방식이다 |
 | H2 | 복사는 기록을 쓰기 직전에 하고, 기록을 쓰지 못하면 그 복사본만 지운다 | 기록에 없는 파일이 실행 폴더에 남지 않는다 |
-| H3 | 파일이 없는지는 `startCall` 한 곳에서 보고 `failure` 정지로 돌려준다 | 지휘자, 도움 모델, 리뷰가 모두 이 길을 지난다. 지휘자와 도움 호출의 실패는 지금 규칙대로 넘어가지만, 다음 단계 호출이 같은 이유로 멈춘다 |
+| H3 | 파일이 없는지는 `startCall` 한 곳에서 보고 `failure` 정지로 돌려준다 | 지휘자, 도움 모델, 리뷰가 모두 이 길을 지난다. 지휘자와 도움 호출의 실패는 지금 규칙대로 넘어가지만, 다음 단계 호출이 같은 이유로 멈춘다. 단, 작업마다 받는 지휘자 메모와 도움 답은 한 번 저장하면 다시 묻지 않으므로, 작업을 시작할 때 이 둘을 묻기 전에도 같은 검사를 한다 |
 | H4 | 반려의 `artifactId`는 화면에서 받지 않고 허브가 `pause.artifactId`로 적는다 | 화면이 보낸 값을 믿지 않는다 |
 | H5 | 같은 대화를 이어 가는 수정 호출(`reviewTask`의 `resumed`)에는 다시 넣지 않는다 | 그 대화가 처음 지시문에서 이미 받았다 |
 
@@ -69,7 +69,8 @@ progress: 0%
 
 - 보내기가 거절된 뒤 다시 보냄: 같은 id로 성공하고 사진이 두 벌 생기지 않는다 (Task 3, 7)
 - 보내는 동안 사진을 더 붙임: 보낸 것만 비우고 새로 붙인 것은 남는다 (Task 6, 7)
-- 실행 도중 사진 파일이 사라짐: AI를 부르지 않고 어느 사진인지 알리며, 되돌리고 다시 시도하면 이어진다 (Task 4)
+- 실행 도중 사진 파일이 사라짐: AI를 부르지 않고 어느 사진인지 알리며, 되돌리고 다시 시도하면 지휘자 메모와 도움 답까지 빠짐없이 이어진다 (Task 4)
+- 사진을 올리는 도중 다른 실행을 열거나 그 사진을 뺌: 처음 붙인 자리에만 반영되고, 뺀 사진은 돌아오지 않는다 (Task 6, 7)
 - 확장자만 `.png`인 다른 파일, 0바이트 파일, 10MB를 1바이트 넘는 파일: 저장하지 않고 이유를 준다 (Task 1, 2)
 - 기록 파일의 사진 id가 `../` 같은 값: 실행을 읽지 못한 것으로 처리하고 경로를 만들지 않는다 (Task 1)
 
@@ -99,7 +100,7 @@ export class PhotoStore {
   constructor(dir: string, deps?: { now?: () => number; newId?: () => string });
   save(bytes: Buffer): Photo;                              // into pending
   pending(ids: unknown): Photo[];                          // throws bad_request; undefined gives []
-  copy(runId: string, photos: Photo[]): void;              // removes what it copied when one fails
+  copy(runId: string, photos: Photo[]): void;              // removes what it copied when one fails; bad_request when a pending file is gone
   dropCopies(runId: string, photos: Photo[]): void;
   dropPending(photos: Photo[]): void;                      // never throws
   folder(runId: string): string;
@@ -124,9 +125,9 @@ export class PhotoStore {
   - `photoTypeOf`: PNG `89 50 4E 47 0D 0A 1A 0A`, JPEG `FF D8 FF`, `GIF87a`/`GIF89a`, `RIFF????WEBP`를 알아보고, SVG 글, PDF, 빈 `Buffer`, `RIFF????WAVE`는 `null`
   - `save`: 다른 형식과 `PHOTO_BYTES_MAX + 1`바이트는 `bad_request`이고 폴더에 파일이 없다. 딱 10MB는 받는다
   - `pending`: 11개, 겹친 id, 없는 id, 문자열이 아닌 값, `'../x'`를 거절한다. 없는 id의 이유에는 `사진을 다시 붙여야 함`이 든다. 순서는 받은 id의 순서다
-  - `copy`: 두 번째 파일이 없으면 던지고 첫 번째 복사본이 남지 않는다
+  - `copy`: 두 번째 파일이 없으면 `사진을 다시 붙여야 함`이 든 `bad_request`를 던지고 첫 번째 복사본이 남지 않는다
   - `sweep`: 24시간이 지난 것만 지우고 실행 폴더는 건드리지 않는다
-  - `RunStore`: 사진 칸이 없는 기록을 읽는다. `instructionPhotos: [{ id: '../x', … }]`나 모르는 `mimeType`이면 `problems()`에 나온다
+  - `RunStore`: 사진 칸이 없는 기록을 읽는다. `instructionPhotos`, `chat[].photos`, `decisions[].photos` 세 자리 모두에서 id `'../x'`, 모르는 `mimeType`, 숫자가 아닌 `size`, 배열이 아닌 값이면 `problems()`에 나온다. 문자열이 아닌 `artifactId`도 같다
 - [ ] **Step 3: 실패 확인.** `node --import tsx --import ./test/isolate-home.ts --test test/flow-photos.test.ts test/flow-run-store.test.ts`가 모듈이 없어 FAIL
 - [ ] **Step 4: 구현.** 파일은 `pending/<id>.<ext>`, `<runId>/<id>.<ext>`이고 확장자는 `mimeType`에서 정한다(`png`, `jpg`, `gif`, `webp`). `pending()`은 파일에서 형식과 크기를 다시 읽는다. id는 `isSafeId`를 지난 것만 경로에 쓴다
 - [ ] **Step 5: 통과 확인** 뒤 커밋: `feat(flow): keep photos for runs`
@@ -134,7 +135,7 @@ export class PhotoStore {
 ### Task 2: 올리기와 보기
 
 **Files:**
-- Modify: `src/hub/server.ts` (415 검사), `src/hub/auth.ts` (`isPhotoUpload`), `src/hub/flows.ts` (`handleHttp`, `handleRead`, 생성자), `src/shared/constants.ts` (`FLOW_PHOTOS_FEATURE = 'flow_photos'`), 기능 목록을 보내는 곳(`FLOW_QUESTIONS_FEATURE`를 쓰는 자리)
+- Modify: `src/hub/server.ts` (415 검사), `src/hub/auth.ts` (`isPhotoUpload`), `src/hub/flows.ts` (`handleHttp`, `handleRead`, 생성자), `src/shared/constants.ts` (`FLOW_PHOTOS_FEATURE = 'flow_photos'`), 기능 목록을 보내는 곳(`FLOW_QUESTIONS_FEATURE`를 쓰는 자리), `src/flow/engine.ts` (`FlowEngineDeps.photos`), `test/helpers/flow-engine-fixture.ts`
 - Test: `test/hub-flow.test.ts`, `test/hub-flow-gate.test.ts`
 
 **Interfaces:**
@@ -171,12 +172,13 @@ export class PhotoStore {
   - 사진 2장으로 시작하면 `run.instructionPhotos`의 id가 보낸 순서이고, 실행 폴더에 파일이 있고, pending이 비었다
   - worktree를 만들지 못한 시작: 던지고, 기록은 `aborted`이며 복사본이 있고, pending이 남아 같은 id로 다시 시작할 수 있다
   - 저장소가 여럿이면: 성공한 시작은 pending이 비고, 두 번째 저장소의 worktree를 만들지 못한 시작은 위의 실패한 시작과 같다. 시작하는 동안 취소되거나 엔진이 멈춰 `aborted`로 돌아온 시작도 pending을 남긴다
-  - `chatSend(id, 'chat', '', visit, [photo])`는 `text: ''`와 `photos`로 저장한다. 사진 없이 빈 글이면 지금처럼 거절한다
+  - `chatSend(id, 'chat', '', visit, [photo])`는 `text: ''`와 `photos`로 저장한다. 사진 없이 빈 글이면 지금처럼 거절한다. 사진이 있고 글이 `isBlank()`이면(예: `' \u00a0\u3000'`) 엔진이 `''`로 바꿔 저장한다
   - 기록을 쓰지 못한 `chatSend`: pending이 남고 복사본이 없다
-  - 이미 보낸 id로 다시 보내면 거절하고 대화가 늘지 않는다
+  - 이미 보낸 id로 다시 보내면 거절하고 대화가 늘지 않는다. pending 파일을 지우지 못해 남아 있어도 그 실행의 `photosOf(run)`에 있는 id면 거절하고, 앞 메시지의 복사본은 그대로다. reject도 같다
+  - 저장소를 읽는 사이에 pending 파일이 사라진 시작은 500이 아니라 `사진을 다시 붙여야 함`이 든 `bad_request`다
   - reject에 사진을 실으면 결정에 `photos`와 `artifactId`(승인을 기다리던 문서)가 있다. 사진 없는 reject에도 `artifactId`가 있다
   - `approve` 등 다른 결정에 `photos`가 오면 `bad_request`이고 정지가 그대로다. 끝난 실행의 `release`와 `taskId`가 있는 결정도 같다
-  - HTTP와 웹소켓: `photos`가 문자열 배열이 아니면 거절한다. 사진 없는 요청은 지금과 같은 기록을 만든다
+  - HTTP와 웹소켓: `photos`가 문자열 배열이 아니면 거절한다. 사진 없는 요청은 지금과 같은 기록을 만든다(reject의 `artifactId`만 예외)
 - [ ] **Step 2: 실패 확인**
 - [ ] **Step 3: 구현.** 순서는 언제나 `pending()` → 나머지 검사 → `copy()` → 기록 쓰기 → `dropPending()`이다. 기록 쓰기가 던지면 `dropCopies()` 뒤 다시 던진다. `start`는 `store.create` 전에 복사하고, `dropPending`은 `wake` 직전에 한다. 저장소가 여럿이면 `makeRepos`가 끝까지 만든 뒤의 `wake` 직전이다(`start`의 `wake`를 지나지 않는다). `photos`가 비면 칸을 만들지 않는다
 - [ ] **Step 4: 통과 확인** 뒤 커밋: `feat(flow): take photos with a request, an answer and a rejection`
@@ -184,7 +186,7 @@ export class PhotoStore {
 ### Task 4: 지시문과 권한
 
 **Files:**
-- Modify: `src/flow/photos.ts` (`photosSection`), `src/flow/steps.ts`, `src/flow/loop.ts`, `src/flow/conductor.ts`, `src/flow/engine.ts` (`startCall`, `runAttempt`, `consult`, `askHelper`, 단계 컨텍스트)
+- Modify: `src/flow/photos.ts` (`photosSection`), `src/flow/steps.ts`, `src/flow/loop.ts`, `src/flow/parallel.ts`, `src/flow/conductor.ts`, `src/flow/engine.ts` (`startCall`, `runAttempt`, `consult`, `askHelper`, 단계 컨텍스트)
 - Test: `test/flow-photos.test.ts`, `test/flow-steps.test.ts`, `test/flow-loop.test.ts`, `test/flow-conductor.test.ts`, `test/flow-engine.test.ts`, `test/flow-multi-steps.test.ts`
 
 **Interfaces — Produces:**
@@ -194,6 +196,8 @@ export class PhotoStore {
 export function photosSection(run: FlowRun, fileOf: (photo: Photo) => string, opts?: { at?: number; exists?: (file: string) => boolean }): string;
 // StepContext
 photos(at?: number): string;
+photoDir(): string | undefined;        // undefined when the run has no photo
+photosMissing(): StepOutcome | null;   // the same failure pause as startCall
 // steps.ts
 function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean, withPhotos = true): string;
 // conductor.ts
@@ -223,7 +227,7 @@ conductorBrief(run, kind, question, { fresh, photos }: { fresh: boolean; photos:
 
 | 지시문 | 자리 |
 |---|---|
-| `inputText`를 쓰는 것(대화의 첫 부름, 정리, 작성, 구현, 수정, 문서 검토, 최종 리뷰) | `# 작업 지시` 바로 뒤 |
+| `inputText`를 쓰는 것(대화의 첫 부름, 정리, 작성, 구현, 수정, 문서 검토, 최종 리뷰. 말이 오간 대화를 이어서 정리할 때처럼 `inputText`를 넣지 않는 호출에는 이 절도 없다) | `# 작업 지시` 바로 뒤 |
 | 반복 구현(`loop.ts`의 `BRIEF_HEAD.loop`) | 역할 안내 바로 뒤 한 번. `context`는 `withPhotos: false`로 만든다 |
 | 판정(`BRIEF_HEAD.judge`), `taskReviewBrief`, `recheckBrief`, `taskHelperNotes`, `askHelper` | 역할 안내 바로 뒤 |
 | 지휘자(`conductorBrief`) | 새로 부르면 `# 흐름 실행` 바로 뒤, 이어 가면 역할 안내 바로 뒤. 언제나 전체 목록 |
@@ -233,18 +237,19 @@ conductorBrief(run, kind, question, { fresh, photos }: { fresh: boolean; photos:
 
 - [ ] **Step 1: 실패하는 테스트 쓰기**
   - `photosSection`: 위 모양 그대로, 사진이 없으면 `''`, 이전 고칠 점 표시, 시각순, `at`이면 그 메시지만
-  - **빠진 곳 찾기 테스트**: 지휘자, 도움 모델, 작업별 리뷰, 재검토, 최종 리뷰가 모두 있는 루틴을 사진 1장으로 끝까지 돌린다. 가짜 AI가 받은 모든 `brief`에 `# 붙인 사진`이 정확히 한 번 있고, 읽기 호출의 `readDirs`에 그 실행의 사진 폴더가 있다. 반복 구현 루틴, 병렬 구현 루틴, 저장소가 둘인 루틴(차례대로와 병렬)에서도 같은 것을 본다. 예외는 H5의 수정 호출뿐이다
+  - **빠진 곳 찾기 테스트**: 지휘자, 도움 모델, 작업별 리뷰, 재검토, 최종 리뷰가 모두 있는 루틴을 사진 1장으로 끝까지 돌린다. 가짜 AI가 받은 모든 `brief`에 `# 붙인 사진`이 정확히 한 번 있고, 읽기 호출의 `readDirs`에 그 실행의 사진 폴더가 있다. 반복 구현 루틴, 병렬 구현 루틴, 저장소가 둘인 루틴(차례대로와 병렬)에서도 같은 것을 본다. 예외는 셋이다: H5의 수정 호출, 이어 가는 대화(그 메시지의 사진만, 없으면 절도 없음), 말이 오간 대화를 이어서 하는 정리
   - **사진 없는 실행**: 같은 루틴의 `brief`와 `readDirs` 전체가 이 작업 전과 같다. 바꾸기 전 코드로 받은 값을 고정한 기대값과 비교한다
   - 이어 가는 대화의 두 번째 메시지: 새 메시지의 사진만 있고 요청의 사진은 없다. 글이 비면 `(사진만 보냄)`이 있다. 대화를 새로 시작하면 전체 목록이 있고, `transcript`의 빈 글도 `(사진만 보냄)`이다
   - 사진 파일을 지우고 다음 단계로 가면 AI를 부르지 않고 `failure`로 멈추며, 오류에 `붙인 사진 파일이 없음`과 경로가 있다. 되돌리고 다시 시도하면 이어진다
+  - 지휘자와 도움 규칙이 있는 구현 단계 전에 파일을 지운다(차례대로와 병렬 모두): 지휘자도 도움 모델도 부르지 않고 `failure`로 멈추며 `briefNotes`와 `helperNotes`에 아무것도 저장하지 않는다. 되돌리고 다시 시도하면 둘 다 부르고, 구현 지시문에 `도움 호출 실패`가 없다
 - [ ] **Step 2: 실패 확인**
-- [ ] **Step 3: 구현.** `startCall`은 시도를 기록하기 전에 `missing(run)`을 보고 `{ type: 'pause', pause: { kind: 'failure', error } }`를 돌려준다. `runAttempt`의 `readDirs` 끝에 `photosOf(run).length > 0`일 때만 폴더를 더한다. 쓰기 호출에 넘어가도 `agents.ts`가 쓰지 않는다
+- [ ] **Step 3: 구현.** 작업마다 `taskBriefNote`와 `taskHelperNotes`를 부르기 전에 `ctx.photosMissing()`을 보고, 있으면 그 결과로 멈춘다(`runInOrder`와 `parallel.ts`). `startCall`은 시도를 기록하기 전에 `missing(run)`을 보고 `{ type: 'pause', pause: { kind: 'failure', error } }`를 돌려준다. `runAttempt`의 `readDirs` 끝에 `photosOf(run).length > 0`일 때만 폴더를 더한다. 쓰기 호출에 넘어가도 `agents.ts`가 쓰지 않는다
 - [ ] **Step 4: 통과 확인** 뒤 커밋: `feat(flow): tell every AI of a run about its photos`
 
 ### Task 5: 끝난 실행의 질문과 보고
 
 **Files:**
-- Modify: `src/flow/question-brief.ts` (`questionBrief`, `readable`, `readableRepos`), `src/flow/run-questions.ts` (`gather`, `deps.photos`), `src/flow/steps.ts` (`buildReport`)
+- Modify: `src/flow/question-brief.ts` (`questionBrief`, `readable`, `readableRepos`), `src/flow/run-questions.ts` (`gather`, `deps.photos`), `src/flow/steps.ts` (`buildReport`, `reportStep`은 `ctx.photoDir()`을 넘긴다), `src/flow/engine.ts` (`RunQuestions`에 `photos`를 넘김)
 - Test: `test/flow-question-brief.test.ts`, `test/flow-run-questions.test.ts`, `test/flow-multi-questions.test.ts`, `test/flow-steps.test.ts`
 
 **Interfaces:**
@@ -254,7 +259,7 @@ conductorBrief(run, kind, question, { fresh, photos }: { fresh: boolean; photos:
 - [ ] **Step 1: 실패하는 테스트 쓰기**
   - `# 붙인 사진`이 `# 요청` 바로 뒤에 있고, `maxBytes`로 줄여도 그대로 남는다
   - 사진이 있고 `read.code`가 `ai`나 `gone`이면 `저장소는 읽을 수 없지만 붙인 사진은 열 수 있다`가 있다. 사진이 없으면 지금 문구 그대로다. 저장소가 여럿인 실행(`readableRepos`)도 전체의 `read.code`로 똑같이 정한다
-  - `readDirs`에 사진 폴더가 있다(사진이 없으면 없다). 파일이 없어진 사진은 `(파일이 없음)`으로 적고 질문은 진행된다
+  - `readDirs`에 사진 폴더가 있다(사진이 없으면 없다). 파일이 없어진 사진은 `(파일이 없음)`으로 적고 질문은 진행된다. 사진 폴더 자체가 없어졌으면 `readDirs`에 넣지 않는다(없는 폴더를 `--add-dir`로 주지 않는다)
   - 대화 기록의 빈 글은 `(사진만 보냄)`
   - 보고: 작업 지시 아래에 `붙인 사진: 3장 (<폴더>)`. 0장이면 줄이 없고 지금과 같다
 - [ ] **Step 2: 실패 확인** → **Step 3: 구현** → **Step 4: 통과 확인**
@@ -271,7 +276,7 @@ conductorBrief(run, kind, question, { fresh, photos }: { fresh: boolean; photos:
 
 ```js
 // One photo: { key, name, url, status: 'sending' | 'ready' | 'failed', id, error }
-addPhotos(place, files)          // place: { read(): Photo[], write(photos), redraw() }
+addPhotos(place, files)          // place: { read(): Photo[], write(photos), redraw() }, fixed to one run or to state.newRun when it is made
 drawPhotos(root, photos, { notices })   // thumbnails, 'photo n' names, remove and retry buttons, the count
 photosReady(photos)              // true when every one is 'ready', also for []
 idsOf(photos)
@@ -281,6 +286,8 @@ upload(url, file)                // request.js: octet-stream, answers like reque
 ```
 
 - 시작 화면의 사진은 `state.newRun.photos`에 둔다
+- `place`는 붙이는 순간의 실행(또는 시작 화면)에 고정한다. 나중에 `state.selectedRun`을 다시 보지 않는다. 올리기의 답은 그 자리의 지금 목록에서 같은 `key`를 찾아 그 사진만 바꾸고, 없으면(뺐으면) 아무것도 하지 않는다
+- 허브가 올린 파일을 400으로 거절하면(확장자만 사진, 0바이트, 너무 큼) 그 사진을 빼고 이유(`photo.type`, `photo.tooBig`)를 적는다. 연결 실패와 그 밖의 오류만 `failed`로 남겨 다시 올리기를 보인다
 - 문구: `photo.add`(사진 붙이기), `photo.name`(사진 {n}), `photo.count`({n} / 10장), `photo.remove`(사진 {n} 빼기), `photo.open`(사진 {n} 크게 보기), `photo.sending`(올리는 중…), `photo.again`(다시 올리기), `photo.tooMany`(한 번에 10장까지 붙일 수 있습니다. {name}은 빠졌습니다), `photo.tooBig`(한 장에 10MB까지입니다. {name}은 빠졌습니다), `photo.type`(PNG, JPEG, GIF, WebP만 붙일 수 있습니다. {name}은 빠졌습니다), `photo.gone`(사진을 찾지 못함), `photo.unsent`(보내지 않은 사진이 있습니다. 보내거나 뺀 뒤 확정하세요). 영어도 함께 넣는다
 
 - [ ] **Step 1: 실패하는 테스트 쓰기**
@@ -288,10 +295,12 @@ upload(url, file)                // request.js: octet-stream, answers like reque
   - 첫 장을 빼면 남은 것이 `사진 1`이 된다
   - 12개를 한 번에 붙이면 10장만 남고 이유가 나온다. 큰 파일과 PDF는 그 파일만 빠진다
   - 올리는 중과 실패한 사진이 있으면 시작을 누를 수 없다. 다시 올리면 풀린다. 빼도 풀린다
+  - 올리는 중에 뺀 사진은 답이 와도 돌아오지 않는다
+  - 올리기가 400으로 거절되면 사진이 빠지고 이유가 나오며 시작을 누를 수 있다. 500과 연결 실패는 다시 올리기를 보인다
   - 시작 요청 본문에 `photos: [id, id]`. 사진이 없으면 `photos` 칸이 없다
   - 시작이 거절되면 글과 사진이 남는다. 보내는 동안 붙인 사진은 성공 뒤에도 남는다
   - 글 없이 사진만 있으면 시작할 수 없다
-  - 글을 붙여넣을 때는 끼어들지 않는다. 붙일 자리가 없는 곳에 파일을 놓아도 `defaultPrevented`다. 일반 세션 화면의 붙여넣기는 지금처럼 `composer.js`가 받는다
+  - 글을 붙여넣을 때는 끼어들지 않는다. 글 칸에 초점이 있고 클립보드에 글과 사진이 함께 있으면(엑셀 칸, 워드 글) 글로 보고 브라우저에 맡긴다. 붙일 자리가 없는 곳에 파일을 놓아도 `defaultPrevented`다. 일반 세션 화면의 붙여넣기는 지금처럼 `composer.js`가 받는다
   - `flow_photos`가 없는 허브에서는 버튼이 없고 붙여넣기도 받지 않는다
 - [ ] **Step 2: 실패 확인** → **Step 3: 구현.** 배치는 목업 A. 뺀 사진과 보낸 사진의 `URL.createObjectURL`은 놓아준다 → **Step 4: 통과 확인**
 - [ ] **Step 5: 커밋.** `feat(dashboard): attach photos to a new run`
@@ -311,6 +320,7 @@ upload(url, file)                // request.js: octet-stream, answers like reque
   - 보내지 않은 사진이 있으면 확정이 잠기고 `photo.unsent` 문구가 나온다. 글도 있으면 지금 문구(`dock.unsent`)를 쓴다
   - AI가 답하는 중에도 붙일 수 있고, 그동안 보내기는 잠겨 있다
   - 글을 모두 지워도 사진은 남는다. 다른 실행을 보고 돌아와도 남는다
+  - 실행 A에서 사진을 올리는 도중 실행 B를 연 뒤 답이 오면 B에는 사진이 없고 A의 사진이 준비됨으로 바뀐다. 올리는 중에 뺀 사진은 돌아오지 않는다. 대화와 고칠 점 모두 본다
   - 고칠 점은 글이 있어야 보낸다. 결정에 `photos`가 실린다. 거절되면 남고, 받아들여지면 비우되 그동안 붙인 것은 남긴다. 닫았다 열어도 남는다
   - 읽기 창으로 옮긴 고칠 점 칸에서 붙여넣으면 고칠 점에 붙는다. 읽기 창이 열려 있고 고칠 점 칸이 닫혀 있으면 뒤에 있는 대화 칸에 붙지 않는다
   - `#sayNext`와 `#fixAgain`은 사진 버튼 뒤에 그대로 있다
