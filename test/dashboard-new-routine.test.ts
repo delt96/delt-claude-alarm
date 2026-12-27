@@ -315,6 +315,23 @@ test('the checked repositories are saved as a group, which is then the pressed o
   assert.deepEqual([pressed(page), await sentByStart(page)], [['house'], { repoIds: ['fe', 'lcom'], repoGroupName: 'House' }]);
 });
 
+test('why a group was refused goes away once the name or the checks change, and not with a push', async () => {
+  const page = await openNewRoutine({ features: ['feature_settings'], meta: { ...MULTI, repoGroups: [] } });
+  await check(page, 'fe');
+  await page.click('#startSaveGroup');
+  page.type('#startGroupName', 'House');
+  page.reply(GROUPS, () => ({ status: 400, body: { error: 'Repository not found: fe' } }));
+  const changes = { name: () => page.type('#startGroupName', 'House 2'), checks: () => check(page, 'lcom') };
+  for (const [what, change] of Object.entries(changes)) {
+    await page.click('#startGroupSave');
+    await page.receive({ type: 'flow_config' });
+    assert.equal(page.text('#startGroupError'), 'Repository not found: fe', what);
+    await change();
+    assert.equal(page.text('#startGroupError'), '', what);
+  }
+  assert.deepEqual([page.$('#startGroupForm').hidden, page.$('#startGroupName').value], [false, 'House 2']);
+});
+
 test('a read that began before the group was saved does not make it forgotten', async () => {
   const page = await openNewRoutine({ features: ['feature_settings'], meta: MULTI });
   await check(page, 'lcom');

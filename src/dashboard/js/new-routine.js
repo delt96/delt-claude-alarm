@@ -239,7 +239,9 @@ export function drawNewRoutine() {
 
 // What was refused belongs to what was chosen then.
 function choose(choice) {
-  Object.assign(state.newRun, choice, { error: null });
+  const { newRun } = state;
+  Object.assign(newRun, choice, { error: null });
+  if (choice.repoIds && newRun.naming) newRun.naming.error = null;
   refresh('new');
 }
 
@@ -379,7 +381,11 @@ export function initNewRoutine() {
   });
   $('#startRepos').addEventListener('change', ({ target }) => checkRepo(target));
   $('#startSaveGroup').addEventListener('click', openNaming);
-  $('#startGroupName').addEventListener('input', () => refresh('new'));
+  $('#startGroupName').addEventListener('input', () => {
+    // A composition that is broken off by hiding the box still ends with an input.
+    if (state.newRun.naming) state.newRun.naming.error = null;
+    refresh('new');
+  });
   $('#startGroupName').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.isComposing && !event.repeat) $('#startGroupSave').click();
   });
