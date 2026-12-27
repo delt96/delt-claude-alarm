@@ -187,7 +187,7 @@ test('an implementation that waits keeps the reason and tells its tasks', async 
   - 작업 수를 아는 둘째 줄은 `.row-line` 안을 둘로 나눈다: 하는 일(`run.working`/`run.judging`)은 줄면서 말줄임표가 붙고, ` · `와 `run.placeOf`는 줄지 않는다(P5). `list.css`의 `.row-sub`처럼 `display: flex`와 `white-space: pre`를 쓴다. `.row-line` 전체의 `textContent`는 테스트의 글과 같아야 한다. CSS는 `src/dashboard/css/run.css`에 둔다
 - [ ] **Step 4: 통과 확인.** 두 테스트 파일 PASS, 그다음 `npm test`와 `npx tsc --noEmit` 통과
 - [ ] **Step 5: `DESIGN.md`와 `README.md`.** `README.md`의 "In the list" 문장은 `the step it is at`을 `the step it is at (or, during an implementation with several tasks, how many of them are done)`으로 고치고, 구현이 띠에서 넓은 칸이며 작업이 끝날수록 채워진다고 적는다. `DESIGN.md`: "실행의 줄"의 "몇 번째 단계인지"를 "구현 중이면 끝난 작업 수, 그 밖에는 몇 번째 단계인지"로 고치고, 목록의 띠에서 구현 칸은 5배 폭이며 끝난 작업만큼 채우고 나머지는 같은 색의 28%라고 적는다
-- [ ] **Step 6: 눈으로 확인.** 격리한 허브에서 진행 중, 기다림, 시작 전, 반복 구현 카드를 목업과 비교한다. 밝은 테마와 어두운 테마, 720px 이하, 영어를 본다. 긴 제목과 `작업 12/19`가 겹치지 않는지, 긴 단계 이름과 영어 지휘자 문구에서도 단계 순서가 보이는지 확인한다. 기다리는 구현은 노란 칸이 끝난 만큼 채워지고 이유 옆에 작업 수가, 반복 구현은 통째로 칠한 넓은 칸과 `n/m단계`가 보여야 한다. 상시 허브의 옛 `dist`를 보지 않게 이 worktree에서 `npm run build`를 하고, 빈 포트와 임시 `HOME`·`USERPROFILE`로 연 허브를 쓰거나, 이 worktree의 `src/dashboard` 파일을 쓰는 화면 견본 페이지(저장소 밖에 둠)에 카드를 넣어 본다
+- [ ] **Step 6: 눈으로 확인.** 격리한 허브에서 진행 중, 기다림, 시작 전, 반복 구현 카드를 목업과 비교한다. 밝은 테마와 어두운 테마, 720px 이하, 영어를 본다. 긴 제목과 `작업 12/19`가 겹치지 않는지, 긴 단계 이름과 영어 지휘자 문구에서도 단계 순서가 보이는지 확인한다. 기다리는 구현은 노란 칸이 끝난 만큼 채워지고 이유 옆에 작업 수가, 반복 구현은 통째로 칠한 넓은 칸과 `n/m단계`가 보여야 한다. 카드의 상태는 저장소 밖에 만든 견본 페이지로 본다. 이 worktree의 `src/dashboard` 파일을 쓰고, `counted(5, 12)`, `parallel(...)`, `looping()` 같은 실행을 `flowCard`에 넣어 만든 카드를 넣는다. 격리한 허브는 실행이 없어 빈 목록만 나오므로, 빌드한 파일을 확인할 때만 쓴다
 - [ ] **Step 7: 커밋.** `feat(dashboard): tell the tasks of an implementation first in the list`
 
 ## 끝난 뒤
