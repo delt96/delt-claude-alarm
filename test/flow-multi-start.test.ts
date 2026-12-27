@@ -218,7 +218,7 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     const first = saves.find((run) => run.worktree !== undefined)!;
     assert.equal(first.steps.chat.status, 'skipped');
     assert.deepEqual(first.artifacts.map(({ kind, file }) => [kind, fx.readDoc(file)]), [['prior', '# 앞 설계']]);
-    await fx.pauseOf(id, 'failure');
+    await fx.until(id, (r) => r.steps.implement.status === 'done', 60_000);
   });
 
   for (const which of BOTH) {
@@ -469,12 +469,12 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     const error = await stopped(fx, id);
     assert.match(error, /저장소 frontend: 다른 브랜치를 쓰고 있음/);
     assert.doesNotMatch(error, /backend/);
+    assert.equal(fx.agent.calls.length, 0);
 
     git(runLocation(id, 'frontend').worktree, 'checkout', '-q', `flow/${id}`);
     await fx.engine.resolve(id, 'implement', 'retry');
-    // Steps that run Git in the run folder wait for their own support.
-    assert.match(await stopped(fx, id), /^단계 "implement": 여러 저장소 실행에서는 아직 할 수 없음$/);
-    assert.equal(fx.agent.calls.length, 0);
+    await fx.until(id, (r) => r.steps.implement.status === 'done', 60_000);
+    assert.equal(fx.agent.calls.length, 1);
   });
 
   test('a repository that left the settings, moved or was replaced stops the run by its name', async (t) => {

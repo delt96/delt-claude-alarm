@@ -21,11 +21,14 @@ import { containedRealPath } from './paths.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
-import { findRepo, folderNameProblems, hasLeftovers, isMultiRepo, isStartUnfinished, readRunHead, repoCheckpoint, runRepos, usesRepo } from './run-repos.js';
+import {
+  awaitsCommitIn, findRepo, folderNameProblems, hasLeftovers, isBuildCall, isMultiRepo, isStartUnfinished, readRunHead, readRunHeads, repoCheckpoint, runRepos,
+  usesRepo,
+} from './run-repos.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, isWholeFix, join, notCompleted, planTasksOf, recordRuled, ruledBy, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, isWholeFix, join, notCompleted, planTasksOf, recordRuled, reposSection, ruledBy, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
   workBefore,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
@@ -1931,9 +1934,9 @@ export class FlowEngine extends EventEmitter {
   // TODO: drop each kind once its step runs Git in the repositories of ctx.repos. Now it would run in the plain folder around
   // them, where Git answers for whatever repository surrounds that folder.
   private multiStepGap(run: FlowRun, node: StepNode): string[] {
-    if (node.kind === 'implement' && (node.implement?.mode ?? 'sequential') === 'sequential') {
+    if (node.kind === 'implement' && node.implement?.mode !== 'loop') {
       const tasks = planTasksOf(run, node.id);
-      if (tasks.every(({ repoId }) => repoId !== undefined) && !isWholeFix(run, node.id, tasks)) return [];
+      if (!runsSideBySide(run, node, tasks) || isWholeFix(run, node.id, tasks)) return [];
     }
     const usesGit = node.kind === 'implement' || node.kind === 'report' || (node.kind === 'review' && reviewTargetOf(run.definition, node) === 'diff');
     return usesGit ? [`단계 "${stepName(node)}": 여러 저장소 실행에서는 아직 할 수 없음`] : [];
@@ -2029,8 +2032,9 @@ export class FlowEngine extends EventEmitter {
     if (lane !== undefined) return lane;
     if (pause.kind === 'review_exhausted' && 'taskId' in pause) return pause.taskId;
     const node = nodeOf(run.definition, nodeId);
-    if (pause.kind === 'failure' && node?.kind === 'implement' && node.implement?.mode !== 'parallel' && node.implement?.mode !== 'loop') {
-      return planTasksOf(run, nodeId).find((task) => !run.steps[nodeId].tasksDone.includes(task.id))?.id;
+    if (pause.kind === 'failure' && node?.kind === 'implement' && node.implement?.mode !== 'loop') {
+      const tasks = planTasksOf(run, nodeId);
+      return runsSideBySide(run, node, tasks) ? undefined : tasks.find((task) => !run.steps[nodeId].tasksDone.includes(task.id))?.id;
     }
     return undefined;
   }
@@ -2295,11 +2299,12 @@ export class FlowEngine extends EventEmitter {
         a.outcome = patch.outcome;
         if (patch.error !== undefined) a.error = patch.error;
         if (patch.commits) {
+          delete a.error; // Of an earlier try at this commit.
           a.checkpoint.commits.push(...patch.commits);
           delete a.pendingCommit;
           const repo = a.repoId === undefined ? undefined : findRepo(r, a.repoId);
           if (repo && patch.confirmedHead !== undefined) repo.confirmedHead = patch.confirmedHead;
-          const rework = a.taskId && a.checkpoint.headBefore === undefined ? r.steps[nodeId].taskRework[a.taskId] : undefined;
+          const rework = a.taskId && !isBuildCall(a) ? r.steps[nodeId].taskRework[a.taskId] : undefined;
           if (rework?.pendingFix) {
             rework.recheckOf = rework.pendingFix.findings;
             delete rework.pendingFix;
@@ -2408,7 +2413,7 @@ export class FlowEngine extends EventEmitter {
     let launched = false;
     const run = this.mustGet(entry.runId);
     const calling = this.startCall(entry.runId, entry.nodeId, {
-      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, taskRepoSection(run, entry.repoId), `# 질문\n${question}`]), writes: false,
+      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, entry.repoId === undefined ? reposSection(run) : taskRepoSection(run, entry.repoId), `# 질문\n${question}`]), writes: false,
       ...(isMultiRepo(run) && { readDirs: [run.worktree!] }),
       taskId: entry.taskId, repoId: entry.repoId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
       timeoutMs: how.timeoutMs, signal: how.signal, onLaunch: () => { launched = true; },
@@ -2602,11 +2607,16 @@ export class FlowEngine extends EventEmitter {
     let brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
     let base: string | undefined;
     if (call.writes && isMultiRepo(run)) {
-      if (call.repoId === undefined) throw new Error('저장소를 정하지 않은 쓰기 호출');
-      const found = await readRunHead(this.wt, run, call.repoId);
-      if (!found.ok) return { type: 'pause', pause: this.permissionPause([found.problem]) };
-      // Not HEAD: what a call that failed committed by itself is recorded by this one, so it belongs to its changes.
-      base = repoCheckpoint(run, call.repoId);
+      if (call.everyRepo) {
+        const found = await readRunHeads(this.wt, run);
+        if (!found.ok) return { type: 'pause', pause: this.permissionPause(found.problems) };
+      } else {
+        if (call.repoId === undefined) throw new Error('저장소를 정하지 않은 쓰기 호출');
+        const found = await readRunHead(this.wt, run, call.repoId);
+        if (!found.ok) return { type: 'pause', pause: this.permissionPause([found.problem]) };
+        // Not HEAD: what a call that failed committed by itself is recorded by this one, so it belongs to its changes.
+        base = repoCheckpoint(run, call.repoId);
+      }
     } else if (call.writes) {
       try {
         base = await this.wt.headOf(cwd);
@@ -2651,6 +2661,11 @@ export class FlowEngine extends EventEmitter {
       if (call.reviewer !== undefined) attempt.reviewer = call.reviewer;
       if (call.round !== undefined) attempt.round = call.round;
       if (call.headBefore !== undefined) attempt.checkpoint.headBefore = call.headBefore;
+      if (call.writes && call.everyRepo) {
+        // Not HEAD either, for the same reason.
+        attempt.repoWork = Object.fromEntries(runRepos(r).map(({ repoId, confirmedHead }) =>
+          [repoId, { headBefore: confirmedHead!, status: 'pending' as const, commits: [] }]));
+      }
       if (base !== undefined) attempt.checkpoint.base = base;
       const rework = call.taskFix && call.taskId ? s.taskRework[call.taskId] : undefined;
       if (rework?.pendingFix && !rework.pendingFix.charged) {
@@ -2809,7 +2824,7 @@ export class FlowEngine extends EventEmitter {
     if (run.worktree && (recoveryStep || pending.length > 0)) {
       // The folder of a run over several repositories is not a worktree, and Git there would read a repository around it.
       const repos = runRepos(run).filter(({ state, repoId }) => state === 'ready'
-        && (recoveryStep || pending.some((a) => a.repoId === undefined || a.repoId === repoId)));
+        && (recoveryStep || pending.some((a) => awaitsCommitIn(a, repoId))));
       for (const repo of repos) {
         const lock = indexLockOf(repo.worktree!);
         if (lock) locks.push(`${isMultiRepo(run) ? `저장소 ${repo.repoId}: ` : ''}worktree에 index.lock이 남아 있음: ${lock}`);

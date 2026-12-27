@@ -54,6 +54,17 @@ export function commitsIn(run: FlowRun, attempt: Attempt, repoId: string): strin
   return owner === repoId ? attempt.checkpoint.commits : [];
 }
 
+// A call that built a task, not one that fixed it. What a call over every repository began at is in repoWork, so its role tells.
+export function isBuildCall(attempt: Attempt): boolean {
+  return attempt.repoWork ? attempt.role === 'implement' : attempt.checkpoint.headBefore !== undefined;
+}
+
+export function awaitsCommitIn(attempt: Attempt, repoId: string): boolean {
+  if (attempt.pendingCommit === undefined) return false;
+  if (attempt.repoWork) return attempt.repoWork[repoId]?.status === 'pending';
+  return attempt.repoId === undefined || attempt.repoId === repoId;
+}
+
 // Mixes the repositories of a multi run; use repoCheckpoint there.
 export function lastCheckpoint(run: FlowRun): string | undefined {
   let best: { at: number; commit: string } | undefined;
@@ -92,6 +103,20 @@ export async function readRunHead(
   } catch (err) {
     return no(`상태를 확인하지 못함: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/** readRunHead of every repository of the run: the heads by repository id, or what is wrong with each that has a problem */
+export async function readRunHeads(
+  wt: Parameters<typeof readRunHead>[0], run: FlowRun,
+): Promise<{ ok: true; heads: Record<string, string> } | { ok: false; problems: string[] }> {
+  const heads: Record<string, string> = {};
+  const problems: string[] = [];
+  const found = await Promise.all(runRepos(run).map(async ({ repoId }) => ({ repoId, read: await readRunHead(wt, run, repoId) })));
+  for (const { repoId, read } of found) {
+    if (read.ok) heads[repoId] = read.head;
+    else problems.push(read.problem);
+  }
+  return problems.length > 0 ? { ok: false, problems } : { ok: true, heads };
 }
 
 const RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;

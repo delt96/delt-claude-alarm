@@ -1,7 +1,7 @@
 import { mainPath } from './definition.js';
 import { isCopiedWait, outOfChecks } from './limit-wait.js';
 import { runRepos } from './run-repos.js';
-import { planTasksOf } from './steps.js';
+import { planTasksOf, runsSideBySide } from './steps.js';
 import { isBlank, trimBlank } from './text.js';
 import type { FlowRun, LimitAuto, Pause, RunQuestion, RunStatus, StepKind, StepState, TaskPause } from './types.js';
 
@@ -100,10 +100,11 @@ function taskCount(run: FlowRun): FlowCard['tasks'] {
   const node = run.definition.nodes.find(({ id }) => id === run.current);
   const step = node && run.steps[node.id];
   if (!step || node.kind !== 'implement' || node.implement?.mode === 'loop') return undefined;
-  const done = node.implement?.mode === 'parallel'
+  const tasks = planTasksOf(run, node.id);
+  const done = runsSideBySide(run, node, tasks)
     ? Object.values(step.tasks ?? {}).filter(({ status }) => status === 'merged').length
     : step.tasksDone.length;
-  return { done, total: planTasksOf(run, node.id).length };
+  return { done, total: tasks.length };
 }
 
 export function flowCard(run: FlowRun): FlowCard {
