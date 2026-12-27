@@ -114,13 +114,13 @@ export class PhotoStore {
 
   결과(2026-12-27, claude-alarm main `5335e2c`의 `src/flow/agents.ts` 호출 함수 그대로, 작업 폴더 밖의 480x200 사진, 글자·도형·색을 모두 맞혀야 통과):
 
-  | AI | 읽기 PNG | 읽기 GIF | 읽기 WebP | 쓰기 PNG |
-  |---|---|---|---|---|
-  | Claude haiku low | 맞음 | 맞음 | 맞음 | 맞음 |
-  | gpt-6.2-sol low | 맞음 | 맞음 | 맞음 | 맞음 |
-  | gemini-helium-low | 맞음 | 맞음 | 맞음 | 이번에는 하지 않음(설계의 실측에서 맞음) |
+  | AI | 읽기 PNG | 읽기 GIF | 읽기 WebP | 읽기 JPEG | 쓰기 PNG |
+  |---|---|---|---|---|---|
+  | Claude haiku low | 맞음 | 맞음 | 맞음 | 맞음 | 맞음 |
+  | gpt-6.2-sol low | 맞음 | 맞음 | 맞음 | 맞음 | 맞음 |
+  | gemini-helium-low | 맞음 | 맞음 | 맞음 | 맞음 | 이번에는 하지 않음(설계의 실측에서 맞음) |
 
-  뺄 형식이 없다. JPEG는 이 단계의 확인 대상이 아니어서 호출하지 않았다
+  뺄 형식이 없다. JPEG는 최종 리뷰 뒤 2026-12-28에 같은 방법으로 한 장씩 읽혀 확인했다
 - [ ] **Step 2: 실패하는 테스트 쓰기**
   - `photoTypeOf`: PNG `89 50 4E 47 0D 0A 1A 0A`, JPEG `FF D8 FF`, `GIF87a`/`GIF89a`, `RIFF????WEBP`를 알아보고, SVG 글, PDF, 빈 `Buffer`, `RIFF????WAVE`는 `null`
   - `save`: 다른 형식과 `PHOTO_BYTES_MAX + 1`바이트는 `bad_request`이고 폴더에 파일이 없다. 딱 10MB는 받는다
