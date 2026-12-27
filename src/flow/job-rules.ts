@@ -24,10 +24,10 @@ export function pushJobAfter(def: FlowDefinition, nodeId: string): string | null
   return next && isPush(next) ? next.id : null;
 }
 
-/** The nearest earlier job that does not push, or null when an implementation comes after it. */
+/** The nearest earlier job that does not push, or null when an implementation or a push comes after it. */
 export function retestJobBefore(def: FlowDefinition, nodeId: string): string | null {
   const nearest = nodesBefore(def, nodeId).reverse().find((node) => changesWork(node) && !isPush(node));
-  return nearest?.kind === 'job' ? nearest.id : null;
+  return nearest?.kind === 'job' && canReworkTo(def, nodeId, nearest.id) ? nearest.id : null;
 }
 
 /** False when going back from one step to an earlier one would pass or repeat a push. */
@@ -37,7 +37,6 @@ export function canReworkTo(def: FlowDefinition, from: string, target: string): 
   return at >= 0 && !before.slice(at).some(isPush);
 }
 
-/** The last review of the changes before a job. */
 export function mergeReviewerBefore(def: FlowDefinition, jobId: string): StepNode | null {
   return nodesBefore(def, jobId).reverse().find((node) => node.kind === 'review' && reviewTargetOf(def, node) === 'diff') ?? null;
 }
@@ -48,8 +47,11 @@ export function jobOrderProblems(def: FlowDefinition): DefinitionError[] {
   let approved = false;
   let pushed = false;
   for (const node of pathNodes(def)) {
+    const add = (code: DefinitionError['code'], message: string) => problems.push({ code, message, nodeId: node.id });
+    if (pushed && (node.kind === 'chat' || node.kind === 'write' || node.kind === 'implement')) {
+      add('work_after_push', 'A chat, write or implementation step cannot follow the step that pushes.');
+    }
     if (node.kind === 'job') {
-      const add = (code: DefinitionError['code'], message: string) => problems.push({ code, message, nodeId: node.id });
       if (!implemented) add('job_without_implement', 'An AI task must follow an implementation.');
       if (isPush(node)) {
         if (!approved) add('push_without_approval', 'A push needs an approval before it, with no implementation or other AI task in between.');

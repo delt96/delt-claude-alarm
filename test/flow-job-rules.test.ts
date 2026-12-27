@@ -67,8 +67,16 @@ test('a routine pushes once', () => {
   assert.equal(codesOf(['implement', 'approve', 'job:push', 'approve', 'job:push']).includes('push_twice'), true);
   assert.deepEqual(
     errorsOf(defOf(['implement', 'approve', 'job:push', 'implement', 'approve', 'job:push'])),
-    [{ code: 'push_twice', nodeId: 'job-push-2' }],
+    [{ code: 'work_after_push', nodeId: 'implement-2' }, { code: 'push_twice', nodeId: 'job-push-2' }],
   );
+});
+
+test('a chat, document or implementation after a push is refused', () => {
+  for (const kind of ['chat', 'write', 'implement'] as const) {
+    const def = defOf(['implement', 'approve', 'job:push', 'report', kind]);
+    assert.deepEqual(errorsOf(def), [{ code: 'work_after_push', nodeId: def.nodes.at(-1)!.id }], kind);
+  }
+  assert.deepEqual(codesOf(['implement', 'approve', 'job:push', 'review', 'job:test', 'report']), []);
 });
 
 test('Codex or Gemini in a job is refused', () => {
@@ -156,6 +164,9 @@ test('retestJobBefore finds the nearest job that ran after the last implementati
   assert.equal(retestJobBefore(defOf(['implement', 'job:test', 'job:test', 'approve']), 'approve'), 'job-test-2');
   assert.equal(retestJobBefore(defOf(['implement', 'job:test', 'implement', 'approve', 'job:push']), 'approve'), null);
   assert.equal(retestJobBefore(defOf(['implement', 'approve', 'job:push']), 'approve'), null);
+  const across = defOf(['implement', 'job:test', 'approve', 'job:push', 'job:test']);
+  assert.equal(retestJobBefore(across, 'job-test-2'), null);
+  assert.equal(retestJobBefore(across, 'job-push'), 'job-test');
 });
 
 test('canReworkTo stops at a push', () => {

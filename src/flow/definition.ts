@@ -13,7 +13,8 @@ export type DefErrorCode =
   | 'orphan' | 'cycle' | 'branch' | 'merge' | 'reject_not_allowed' | 'bad_reject' | 'reject_mismatch'
   | 'review_without_implement' | 'review_without_work' | 'plan_without_implement' | 'combo_not_allowed' | 'missing_field'
   | 'bad_value' | 'skip_not_allowed'
-  | 'job_without_implement' | 'job_not_claude' | 'push_without_approval' | 'push_twice' | 'push_only_asks';
+  | 'job_without_implement' | 'job_not_claude' | 'push_without_approval' | 'push_twice' | 'push_only_asks'
+  | 'work_after_push';
 
 export type DefinitionError = {
   code: DefErrorCode;

@@ -836,6 +836,7 @@ export const STRINGS = {
   'issue.push_without_approval': ['푸시하는 단계 앞에 사람 확인이 있어야 하고, 그 사이에 구현이나 다른 AI 작업이 없어야 합니다', 'A step that pushes needs an approval before it, with no implement step or other AI task in between'],
   'issue.push_twice': ['푸시하는 단계는 하나만 둘 수 있습니다', 'Only one step can push'],
   'issue.push_only_asks': ['푸시하는 단계는 실패했을 때 나에게 묻기만 고를 수 있습니다', 'A step that pushes can only ask you when it fails'],
+  'issue.work_after_push': ['푸시하는 단계 뒤에는 대화, 작성, 구현 단계를 둘 수 없습니다', 'A chat, write or implementation step cannot follow the step that pushes'],
   'issue.unknown': ['알 수 없는 문제', 'Unknown problem'],
 
   'lane.newName': ['큰 단계 {n}', 'Phase {n}'],

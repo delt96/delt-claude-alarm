@@ -269,7 +269,7 @@ export type JobState = {
   merges?: RepoMerge[];
   sourceAccepted?: true; // A person chose to go on at repo_changed.
   review?: MergeReview;
-  fix?: ReviewFinding[]; // What the next call has to fix.
+  fix?: ReviewFinding[];
   resume?: { reason: string; comment?: string };
   mcpProblems?: string[];
 };
