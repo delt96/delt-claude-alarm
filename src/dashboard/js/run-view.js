@@ -1,6 +1,6 @@
 import { initScroller, notePlace, offerBottom, readingHtml, settleMessagesScroll } from './conversation.js';
 import { $, keyed, setText } from './dom.js';
-import { artifactName, isOpenAttempt, nodeOf, planTasksOf, rolesOfNode, roleText, stepLabel } from './flow-model.js';
+import { artifactName, isOpenAttempt, nodeOf, planTasksOf, repoLabel, reposTitle, rolesOfNode, roleText, stepLabel } from './flow-model.js';
 import { actionName, implementText, pauseName, taskRows } from './flow-text.js';
 import { dateText, formatClock, formatDate, isSameDay, messageTime } from './format.js';
 import { t } from './i18n.js';
@@ -108,12 +108,23 @@ function answerHtml(run, entry) {
   return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), role ? roleText(role) : '', openHtml(`data-answer="${esc(at)}"`))}${live ? said : clipped(said)}</div>`);
 }
 
-function readText({ code, changes, docsMissing }) {
-  return dotted([
-    t(`ask.read.${code}`),
-    ['lost', 'cut'].includes(changes) && t(`ask.changes.${changes}`),
-    docsMissing > 0 && t('ask.docs', { n: docsMissing }),
-  ]);
+const REPO_CHANGES = { whole: 'ask.repoWhole', none: 'ask.repoNone', cut: 'ask.changes.cut', lost: 'ask.changes.lost' };
+// The hub could not confirm the worktree, so it read no further than the commits it had recorded.
+const RECORDED_CHANGES = { ...REPO_CHANGES, whole: 'ask.repoRecorded', none: 'ask.repoNoneRecorded' };
+const REPO_WHY = {
+  off_list: 'ask.whyOffList', moved: 'ask.whyMoved', other_repo: 'ask.whyOtherRepo', worktree: 'ask.whyWorktree', unread: 'ask.whyUnread',
+};
+
+function repoReadHtml({ repoId, code, changes, why }) {
+  // Codex reads no code whatever the repository, which is told once above them.
+  const told = dotted([code !== 'ai' && t(`ask.read.${code}`), t((why === 'worktree' ? RECORDED_CHANGES : REPO_CHANGES)[changes]), why && t(REPO_WHY[why])]);
+  return `<b>${esc(repoId)}</b> ${esc(told)}`;
+}
+
+function readHtml({ code, changes, docsMissing, repos }) {
+  const docs = docsMissing > 0 && t('ask.docs', { n: docsMissing });
+  if (repos) return [code === 'ai' && esc(t('ask.read.ai')), ...repos.map(repoReadHtml), docs && esc(docs)].filter(Boolean).join('<br>');
+  return esc(dotted([t(`ask.read.${code}`), ['lost', 'cut'].includes(changes) && t(`ask.changes.${changes}`), docs]));
 }
 
 function replyHtml(run, entry) {
@@ -121,7 +132,7 @@ function replyHtml(run, entry) {
   if (status === 'stopped') return entryHtml(entry, `<p class="muted">${esc(t('ask.stopped'))}</p>`);
   if (status === 'failed') return entryHtml(entry, `<p class="unanswered">${esc(t('ask.failed', { reason: error }))}</p>`);
   const said = readingHtml(text);
-  return entryHtml(entry, `<div>${whoHtml(t('ask.answer'), roleText(role), openHtml(`data-reply="${esc(id)}"`))}<p class="muted">${esc(readText(read))}</p>${live ? said : clipped(said)}</div>`);
+  return entryHtml(entry, `<div>${whoHtml(t('ask.answer'), roleText(role), openHtml(`data-reply="${esc(id)}"`))}<p class="muted">${readHtml(read)}</p>${live ? said : clipped(said)}</div>`);
 }
 
 function reportHtml(run, entry, doc) {
@@ -175,17 +186,18 @@ function tableOf(run, { nodeId }) {
 
 const orDash = (text) => (text === '' || text === 0 ? '–' : esc(text));
 
-function taskRowHtml({ id, title, tier, who, status, fill, attempts }, tiered) {
+function taskRowHtml({ id, title, repoId, tier, who, status, fill, attempts }, tiered, inRepos) {
   const notes = who.notes.length ? `<p class="task-notes">${esc(dotted(who.notes))}</p>` : '';
-  return `<tr><td class="n num">${esc(id)}</td><td>${esc(title)}${notes}</td>${tiered ? `<td class="n more">${orDash(tier)}</td>` : ''}`
+  return `<tr><td class="n num">${esc(id)}</td><td>${esc(title)}${notes}</td>${inRepos ? `<td class="task-repo">${orDash(repoId ?? '')}</td>` : ''}${tiered ? `<td class="n more">${orDash(tier)}</td>` : ''}`
     + `<td class="n more">${orDash(who.main)}</td><td><span class="tag ${fill}">${esc(status)}</span></td><td class="n num more">${orDash(attempts)}</td></tr>`;
 }
 
 function tasksTable(rows) {
   const tiered = rows.some(({ tier }) => tier);
+  const inRepos = rows.some(({ repoId }) => repoId !== undefined);
   const head = (name) => `<th class="more">${esc(t(name))}</th>`;
-  return `<table class="tasks"><thead><tr><th colspan="2">${esc(t('table.task'))}</th>${tiered ? head('table.tier') : ''}${head('table.who')}<th>${esc(t('table.status'))}</th>${head('table.calls')}</tr></thead>`
-    + `<tbody>${rows.map((row) => taskRowHtml(row, tiered)).join('')}</tbody></table>`;
+  return `<table class="tasks"><thead><tr><th colspan="2">${esc(t('table.task'))}</th>${inRepos ? `<th>${esc(t('past.repo'))}</th>` : ''}${tiered ? head('table.tier') : ''}${head('table.who')}<th>${esc(t('table.status'))}</th>${head('table.calls')}</tr></thead>`
+    + `<tbody>${rows.map((row) => taskRowHtml(row, tiered, inRepos)).join('')}</tbody></table>`;
 }
 
 function roundsTable(rounds) {
@@ -268,7 +280,8 @@ function drawHead(card) {
   setText($('#runTitle'), card?.title ?? '');
   $('#runTitle').title = card?.title ?? '';
   const time = card && [dateText(card.createdAt, Date.now()), formatClock(card.createdAt)].filter(Boolean).join(' ');
-  setText($('#runSub'), card ? dotted([routineName(card), card.repoId, t('talk.startedAt', { time })]) : '');
+  setText($('#runSub'), card ? dotted([routineName(card), repoLabel(card), t('talk.startedAt', { time })]) : '');
+  $('#runSub').title = card ? reposTitle(card) : '';
   $('#runDetails').hidden = !card;
   keyed($('#runStrip'), card ? [card.path] : [], { key: () => 'strip', html: stripHtml });
 }

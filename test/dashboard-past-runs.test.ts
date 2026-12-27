@@ -285,3 +285,156 @@ test('the folder cannot be cleaned up while a question is answered, and a call t
   await page.push(later(run));
   assert.deepEqual([page.$(cleanup).disabled, page.$('#detailFolder [data-act="release"]')], [false, null]);
 });
+
+const CLEANUP = 'POST /api/flows/runs/r1/cleanup';
+const WHOLE = '#detailFolder .acts [data-act="cleanup"]';
+const ofRepo = (id: string) => `#detailFolder [data-act="cleanup"][data-repo="${id}"]`;
+const reposShown = (page: any) => texts(page, '#detailFolder tr').map((text) => text.replace(/ ?(Clean up|정리)$/, ''));
+
+/** Ended, over three repositories, with a commit in the first */
+function reposRun(over: Partial<FlowRun> = {}): FlowRun {
+  const run = finishedRun({
+    id: 'r1', repoId: 'api',
+    repos: ['api', 'web', 'app'].map((repoId, at) => ({
+      repoId, repoKey: repoId, repoPath: `C:/src/${repoId}`, state: 'ready', worktree: `C:/wt/r1/${repoId}`, branch: 'flow/r1', baseCommit: String(at).repeat(40), confirmedHead: String(at).repeat(40),
+    })), ...over,
+  });
+  run.steps.implement.attempts = [callOf('a1', { taskId: 'T1', role: 'implement', repoId: 'api', checkpoint: { commits: ['c'.repeat(40)], artifactIds: [] } })];
+  return run;
+}
+
+function clean(run: FlowRun, ...ids: string[]): FlowRun {
+  for (const repo of run.repos!) {
+    if (!ids.includes(repo.repoId)) continue;
+    repo.state = 'cleaned';
+    delete repo.worktree;
+    delete repo.branch;
+  }
+  return later(run);
+}
+
+const withoutRoot = (run: FlowRun) => {
+  delete run.worktree;
+  delete run.branch;
+  delete run.leftovers;
+  return later(run);
+};
+
+async function openFolder(run: FlowRun, options: Parameters<typeof openRoutines>[0] = {}) {
+  const page = await openRoutines({ language: 'en', runs: [run], ...options });
+  openReader({ kind: 'run', runId: run.id });
+  await page.click('#readerTitle');
+  return page;
+}
+
+test('a run over several repositories is named by its group or its first one, and found by any of them', async () => {
+  const runs = [reposRun(), reposRun({ id: 'r2', repoGroupName: 'All <b>' }), finishedRun({ id: 'r3', repoId: 'other' })];
+  const page = await openRoutines({ language: 'en', runs });
+  const row = page.$('[data-id="run:r1"] .row-line');
+  assert.match(row.textContent, / · api and 2 more · /);
+  assert.deepEqual([row.title, page.$('[data-id="run:r3"] .row-line').title], ['api, web, app', '']);
+  await page.click('[data-id="run:r2"]');
+  assert.match(page.text('#runSub'), / · All <b> · /);
+  assert.equal(page.$('#runSub').title, 'api, web, app');
+  await page.click('[data-id="run:r3"]');
+  assert.deepEqual([/ · other · /.test(page.text('#runSub')), page.$('#runSub').title], [true, '']);
+
+  await page.click('#pastButton');
+  assert.deepEqual(texts(page, '#pastRepo option'), ['All repositories', 'api', 'app', 'other', 'web']);
+  const shown = () => rowsOfPast(page).map(({ dataset }) => dataset.run).sort();
+  for (const [repo, ids] of [['web', ['r1', 'r2']], ['other', ['r3']], ['', ['r1', 'r2', 'r3']]] as const) {
+    page.$('#pastRepo').value = repo;
+    page.$('#pastRepo').dispatchEvent(new page.window.Event('change', { bubbles: true }));
+    assert.deepEqual(shown(), ids);
+  }
+  assert.deepEqual([...page.document.querySelectorAll('#pastRows [title]')].map((el: any) => [el.textContent, el.title]).sort(),
+    [['All <b>', 'api, web, app'], ['api and 2 more', 'api, web, app']]);
+});
+
+test('a notification about several repositories lists them all', async () => {
+  const run = reposRun({ status: 'running', finishedAt: undefined, current: 'implement' });
+  const page = await openRoutines({ language: 'en', runs: [run], sessions: two() });
+  await page.click('[data-id="s1"]');
+  await page.push(later(Object.assign(run, { status: 'done', finishedAt: Date.now(), current: null })));
+  const source = page.$('#notesList .note-text[title]');
+  assert.deepEqual([source.textContent, source.title], ['SDD · api and 2 more', 'api, web, app']);
+});
+
+test('one repository is cleaned up by itself, asked for once more, and its state changes with the run', async () => {
+  const run = reposRun();
+  const page = await openFolder(run, { replies: { [CLEANUP]: () => ({ body: { ok: true } }) } });
+  assert.deepEqual(reposShown(page), ['apiflow/r11 commit', 'webflow/r1no changes', 'appflow/r1no changes']);
+  assert.match(page.text('#detailRun'), /Base commit ?api\s0{40}\sweb\s1{40}\sapp\s2{40}/);
+  assert.deepEqual([page.text(WHOLE), page.$(ofRepo('web')).getAttribute('aria-label')], ['Clean up all', 'web: Clean up']);
+
+  await press(page, ofRepo('api'));
+  assert.equal(page.$(ofRepo('api')).getAttribute('aria-label'), 'api: Delete them?');
+  await press(page, ofRepo('web'));
+  assert.deepEqual([posts(page), page.text(ofRepo('api')), page.text(ofRepo('web'))], [[], 'Clean up', 'Delete them?'], 'each asks by itself');
+  await press(page, ofRepo('web'));
+  assert.deepEqual(posts(page), [['/api/flows/runs/r1/cleanup', { repoId: 'web' }]]);
+
+  await page.push(later(Object.assign(run, { repos: run.repos!.map((repo) => ({ ...repo, ...(repo.repoId === 'web' && { lastCommit: repo.baseCommit }) })) })));
+  assert.equal(page.$(ofRepo('api')).disabled, true, 'the save before the removal is not the end');
+  await page.push(clean(run, 'web'));
+  assert.deepEqual(reposShown(page), ['apiflow/r11 commit', 'webcleaned up', 'appflow/r1no changes']);
+  assert.deepEqual([page.$(ofRepo('web')), page.$(ofRepo('api')).disabled, page.$(WHOLE).disabled], [null, false, false]);
+});
+
+test('what a clean-up leaves is told with its reason, also when the refusal comes before the update', async () => {
+  const run = reposRun();
+  const refusal = 'app: in use';
+  const page = await openFolder(run, { replies: { [CLEANUP]: () => ({ status: 409, body: { error: refusal } }) } });
+  await press(page, WHOLE);
+  await press(page, WHOLE);
+  assert.deepEqual(posts(page), [['/api/flows/runs/r1/cleanup', {}]]);
+  assert.equal(page.text('#readerError'), refusal);
+  run.leftovers = [{ repoId: 'app', folders: ['C:/wt/r1/app', 'C:/wt/r1-tasks/app'], reason: 'in use <b>: C:/wt/r1/app' }];
+  await page.push(clean(run, 'api', 'web'));
+  assert.equal(page.text('#readerError'), refusal, 'the ones that are done do not take it away');
+  assert.deepEqual(reposShown(page), ['apicleaned up', 'webcleaned up', 'appflow/r1no changes']);
+  assert.deepEqual(texts(page, '#detailFolder .kept li'), ['appin use <b>: C:/wt/r1/appFolders left: C:/wt/r1-tasks/app']);
+  assert.equal(page.$(WHOLE).disabled, false);
+});
+
+test('a run whose repositories are all cleaned up can be finished once its folder is free', async () => {
+  const run = clean(reposRun(), 'api', 'web', 'app');
+  run.leftovers = [{ folders: ['C:/wt/r1'], reason: 'busy' }];
+  let answer: (value: object) => void = () => {};
+  const page = await openRoutines({ language: 'ko', runs: [run], replies: { [CLEANUP]: () => new Promise((resolve) => { answer = resolve; }) as any } });
+  await page.click('[data-id="run:r1"]');
+  assert.equal(page.text('#runCards [data-details]'), '작업 폴더 정리');
+  await press(page, '#runCards [data-details]');
+  assert.match(page.text('#detailFolder'), /저장소는 모두 정리했지만 실행 폴더를 지우지 못했습니다/);
+  assert.deepEqual(texts(page, '#detailFolder .kept li'), ['실행 폴더busy남은 폴더: C:/wt/r1']);
+  assert.deepEqual([page.text(WHOLE), page.document.querySelectorAll('#detailFolder [data-repo]').length], ['전체 정리', 0]);
+  await press(page, WHOLE);
+  await press(page, WHOLE);
+  answer({ body: { ok: true } });
+  await page.push(withoutRoot(run));
+  assert.deepEqual([page.$(WHOLE), page.$('#detailFolder .kept'), reposShown(page)], [null, null, ['api정리됨', 'web정리됨', 'app정리됨']]);
+  assert.match(page.text('#detailFolder'), /정리했습니다/);
+  await page.click('#readerClose');
+  assert.equal(page.$('#runCards [data-details]'), null);
+});
+
+test('the folder around the repositories has not failed to go while it is being cleaned up', async () => {
+  const run = reposRun();
+  let answer: (value: object) => void = () => {};
+  const page = await openFolder(run, { replies: { [CLEANUP]: () => new Promise((resolve) => { answer = resolve; }) as any } });
+  await press(page, WHOLE);
+  await press(page, WHOLE);
+  await page.push(clean(run, 'api', 'web', 'app'));
+  assert.doesNotMatch(page.text('#detailFolder'), /could not be deleted/);
+  assert.equal(page.$(WHOLE).disabled, true);
+  answer({ status: 409, body: { error: 'busy' } });
+  await page.click('#readerTitle');
+  assert.match(page.text('#detailFolder'), /could not be deleted/);
+  assert.equal(page.$(WHOLE).disabled, false);
+});
+
+test('a run that goes on shows its repositories, but nothing of them can be cleaned up yet', async () => {
+  const page = await openFolder(reposRun({ status: 'running', finishedAt: undefined, current: 'implement' }));
+  assert.match(page.text('#detailFolder'), /Can be cleaned up once the run is stopped/);
+  assert.deepEqual([ofRepo('api'), ofRepo('web'), WHOLE].map((selector) => page.$(selector).disabled), [true, true, true]);
+});

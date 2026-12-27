@@ -57,16 +57,29 @@ export const HUB_TEXT = {
   'routine.failure': ['실패해서 멈췄습니다', 'Stopped after a failure'],
   'routine.review_exhausted': ['되돌릴 횟수를 다 써서 멈췄습니다', 'Paused: out of reworks'],
   'routine.merge_conflict': ['작업을 합치다 충돌했습니다', 'A task could not be merged'],
+  'routine.stray_changes': ['작업 대상이 아닌 곳에 변경이 있어 멈췄습니다', 'Paused: changes outside the tasks'],
   'routine.loop_max': ['반복 횟수를 다 써서 멈췄습니다', 'Paused: out of rounds'],
   'routine.done': ['끝났습니다', 'Finished'],
   'routine.answerThere': ['작업 루틴에는 대시보드에서 답하세요.', 'Answer routines in the dashboard.'],
+  'routine.repos': ['{repo} 외 {n}개', '{repo} and {n} more'],
   'preset.flow': ['오케스트레이션', 'Orchestration'],
   'preset.design-then-implement': ['설계 후 바로 구현', 'Design, then implement'],
 } as const satisfies Record<string, readonly [ko: string, en: string]>;
+
+export interface RepoNames {
+  repoId: string;
+  repoIds?: string[];
+  repoGroupName?: string;
+}
 
 export type HubTextKey = keyof typeof HUB_TEXT;
 
 export function hubText(language: Language, key: HubTextKey, params: Record<string, string | number> = {}): string {
   const text = HUB_TEXT[key][language === 'ko' ? 0 : 1];
   return text.replace(/\{(\w+)\}/g, (whole, name: string) => (Object.hasOwn(params, name) ? String(params[name]) : whole));
+}
+
+export function repoLabel(language: Language, { repoId, repoIds = [repoId], repoGroupName }: RepoNames): string {
+  if (repoIds.length < 2) return repoId;
+  return repoGroupName ?? hubText(language, 'routine.repos', { repo: repoIds[0], n: repoIds.length - 1 });
 }

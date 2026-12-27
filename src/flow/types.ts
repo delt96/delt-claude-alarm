@@ -9,8 +9,9 @@ export type ReviewEach = { ai: Ai; model?: string; effort?: string; maxRework?: 
 
 export type Assignee = { ai: Ai; model?: string; effort?: string };
 export type RoleList = Assignee[];
-// Model and effort identify who started the thread and may be absent in old runs.
-export type ThreadRef = { ai: Ai; id: string; model?: string; effort?: string };
+// Model and effort identify who started the thread and may be absent in old runs. cwd is the folder it was started in, saved only
+// in runs with several repositories: Claude keeps conversations by working folder and finds none of them from another one.
+export type ThreadRef = { ai: Ai; id: string; model?: string; effort?: string; cwd?: string };
 export type Condition = { kind: 'files' | 'deps'; op: 'gte' | 'lte' | 'eq'; value: number } | { kind: 'mark'; word: string };
 export type When = Condition[][]; // OR of AND groups
 export type TierSetup = { order: string[]; rules: Array<{ tier: string; when: When }>; rest: string; roles: Record<string, RoleList> };
@@ -57,7 +58,7 @@ export type StepNode = {
 
 export type Edge = { from: string; to: string; kind: 'next' | 'reject' };
 export type FlowDefinition = { id: string; name: string; preset: boolean; nodes: StepNode[]; edges: Edge[]; conductor?: ConductorSetup };
-export type PlanTask = { id: string; title: string; body: string; done: string; deps?: string[]; files?: string[]; marks?: string[] };
+export type PlanTask = { id: string; title: string; body: string; done: string; deps?: string[]; files?: string[]; marks?: string[]; repoId?: string };
 
 export type StepStatus = 'pending' | 'running' | 'awaiting' | 'done' | 'failed' | 'skipped' | 'cancelled' | 'aborted' | 'limit_wait';
 export type RunStatus = 'running' | 'awaiting' | 'done' | 'failed' | 'cancelled' | 'aborted';
@@ -84,6 +85,9 @@ export type RoleOverride = { roles: RoleList; use?: Assignee; ignoreLimit?: true
 
 export type AttemptRole = 'implement' | 'review' | 'fix' | 'conductor' | 'helper' | 'judge';
 
+// commits: what this call left in the repository, kept apart because a hash means nothing in another one.
+export type RepoWork = { headBefore: string; status: 'pending' | 'committed' | 'unchanged'; commits: string[] };
+
 export type Attempt = {
   no: number;
   id: string;
@@ -91,6 +95,9 @@ export type Attempt = {
   model?: string;
   effort?: string;
   taskId?: string;
+  repoId?: string; // Runs with several repositories only: the one this call works in.
+  // Keyed by repository id: a call that may change every repository. pendingCommit stays until none of them is pending.
+  repoWork?: Record<string, RepoWork>;
   // Absent on runs saved before roles were recorded.
   role?: AttemptRole;
   slot?: string; // Concurrent calls in the same lane, such as r0 and r1.
@@ -113,7 +120,7 @@ export type Attempt = {
   handles: AgentHandle[];
   // task id of a parallel implementation; absent elsewhere
   lane?: string;
-  // abandoned: a person released the reservation without the end being confirmed.
+  // abandoned: a person released the call without its end being confirmed.
   termination: 'n/a' | 'running' | 'confirmed' | 'unconfirmed' | 'abandoned';
   pendingCommit?: string;
   checkpoint: { headBefore?: string; base?: string; commits: string[]; artifactIds: string[] };
@@ -127,18 +134,44 @@ export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: strin
 export type RuledFinding = { finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; by: '지휘자' | '사람' | '검토자' };
 export type Opinion = { decision: string; reason: string; by: string };
 
+// merge: the task whose work this commit merges.
+export type StrayCommit = { hash: string; subject: string; merge?: string };
+export type StrayFile = { path: string; change: 'added' | 'changed' | 'deleted' };
+// What stands in a run worktree although neither the hub put it there nor a person approved it.
+export type StrayRepo = {
+  repoId: string;
+  worktree: string;
+  confirmed: string;
+  // What a person approves: tree holds the working files as they are, on top of head. Both are absent with blocked.
+  head?: string;
+  tree?: string;
+  // Uncommitted ones, and only the first of them: the comparison goes by tree.
+  files: StrayFile[];
+  fileCount: number;
+  commits: StrayCommit[];
+  commitCount: number;
+  blocked?: string; // Why it cannot be approved.
+};
+// foundBy: the task whose end showed it. running: those at work beside it. Any of them, or an earlier one, can have made the changes.
+type StrayChanges = { repos: StrayRepo[]; foundBy?: string; running: string[] };
+export type StrayPause = { kind: 'stray_changes' } & StrayChanges;
+// What a person answered, one per repository, until the step has carried it out. Without approved it is only looked at again.
+export type StrayAnswer = { repoId: string; taskId?: string; approved?: { head: string; tree: string } } & Omit<StrayChanges, 'repos'>;
+
 // person on a failure: only a person goes on from it, so the conductor is not asked.
 // since: when the wait began. Absent in runs saved before it was recorded.
 export type Pause = { visit: number; since?: number; judging?: true; opinion?: Opinion } & (
   | { kind: 'chat' }
   | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[]; skipped?: Array<{ nodeId: string; detail: string }> }
   | LimitWait
-  | { kind: 'repo_changed'; before: string; after: string }
+  // repos: runs over several repositories only, those whose source changed. before and after then cover all of the run.
+  | { kind: 'repo_changed'; before: string; after: string; repos?: Array<{ repoId: string; repoPath: string }> }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }
   | { kind: 'failure'; error: string; permission?: boolean; person?: true }
   | { kind: 'recovery'; reason: string }
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
   | { kind: 'loop_max'; rounds: number; remaining: string[] }
+  | { kind: 'stray_changes' } & StrayChanges
 );
 
 export type ArtifactRecord = {
@@ -162,6 +195,7 @@ export type TaskPause = { visit: number; since?: number; judging?: true; opinion
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number }
   | LimitWait
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string }
+  | { kind: 'stray_changes' } & StrayChanges
 );
 
 export type TaskState = {
@@ -233,6 +267,8 @@ export type StepState = {
   limitAuto?: LimitAuto;
   limitSince?: number; // When the limit wait began that no completed call has ended yet.
   loop?: LoopState;
+  // taskId: the task that waited for the answer; without one the step did.
+  strayAnswers?: StrayAnswer[];
   tasksDone: string[];
   threadRef?: ThreadRef;
   pause?: Pause;
@@ -240,6 +276,7 @@ export type StepState = {
   // Implement only: the source repository fingerprint from when the step last started fresh. Kept in the file because
   // the step is re-entered after pauses (limit wait, failure, restart) and must compare against its start, not the re-entry.
   repoSnapshot?: string;
+  repoSnapshots?: Record<string, string>; // Its place in a run over several repositories: every one of them, by id.
   startedAt?: number;
   endedAt?: number;
 };
@@ -263,6 +300,14 @@ export type QuestionRead = {
   // none: the run changed nothing. lost: its commits could not be found.
   changes: 'whole' | 'cut' | 'none' | 'lost';
   docsMissing?: number;
+  repos?: QuestionRepo[]; // Runs with several repositories only; code and changes above then sum them up.
+};
+
+export type QuestionRepo = Pick<QuestionRead, 'code' | 'changes'> & {
+  repoId: string;
+  // What was in the way. off_list, moved, other_repo: nothing could be read. worktree: it stands but is not safe to use, so changes
+  // goes only up to the last commit the hub recorded. unread: Git did not give the changes.
+  why?: 'off_list' | 'moved' | 'other_repo' | 'worktree' | 'unread';
 };
 
 export type RunQuestion = {
@@ -281,6 +326,20 @@ export type RunQuestion = {
   termination: Attempt['termination'];
 };
 
+export type RunRepo = {
+  repoId: string;
+  repoKey: string;
+  repoPath: string;
+  // planned: about to be made or being made, with the paths it will have. cleaned: worktree and branch are gone.
+  state: 'planned' | 'ready' | 'cleaned';
+  worktree?: string;
+  branch?: string;
+  baseCommit?: string;
+  lastCommit?: string;
+  // Tip of the run branch that the hub made or a person approved. Never copy the current HEAD here: anything else on the branch must stay visible as unapproved.
+  confirmedHead?: string;
+};
+
 // finishedAt marks a run the user can no longer resume (done, cancelled, user-aborted); a run aborted by
 // restart recovery has no finishedAt and waits for the user. The in-flight "busy" flag lives in engine
 // memory only: persisted, it would survive a hub crash and turn every later request into a 409.
@@ -294,6 +353,14 @@ export type FlowRun = {
   repoId: string;
   repoKey: string;
   repoPath?: string;
+  // Only in runs with two or more repositories. There repoId, repoKey and repoPath name the first one, baseCommit and lastCommit stay
+  // empty, worktree is the plain folder around the worktrees (set once the start is complete) and branch stays until that folder is gone too.
+  repos?: RunRepo[];
+  repoGroupName?: string;
+  folderIds?: Record<string, string>; // Keyed by path: the identity of each folder the hub made for this run.
+  // What the last removal had to leave. Without repoId it is one of the folders around the repositories. The reason need not name
+  // the folders that are still there, and folders is empty when only a branch or a registration is left.
+  leftovers?: Array<{ repoId?: string; folders: string[]; reason: string }>;
   docDirId: string;
   docDirPath?: string;
   baseCommit?: string;

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RunStore } from '../src/flow/run-store.js';
-import type { FlowRun, StepState } from '../src/flow/types.js';
+import type { FlowRun, RunRepo, StepState } from '../src/flow/types.js';
 
 function runsDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-runs-'));
@@ -295,4 +295,38 @@ test('an old run file without a card opens as open unless the run ended', (t) =>
   for (const run of [ended, stopped]) fs.writeFileSync(path.join(dir, run.id + '.json'), JSON.stringify(run));
   const store = new RunStore(dir);
   assert.deepEqual([store.get('ended')!.card, store.get('stopped')!.card], [undefined, 'open']);
+});
+
+const repoEntry = (repoId: string, extra: Partial<RunRepo> = {}): RunRepo =>
+  ({ repoId, repoKey: `c:/${repoId}/.git`, repoPath: `C:/${repoId}`, state: 'planned', worktree: `C:/wt/run/${repoId}`, branch: 'flow/run', baseCommit: 'base', ...extra });
+
+test('a run with several repositories loads as it is, also halfway through its start or cleanup', (t) => {
+  const dir = runsDir(t);
+  const cleaned: RunRepo = { repoId: 'be', repoKey: 'c:/be/.git', repoPath: 'C:/be', state: 'cleaned', baseCommit: 'base', lastCommit: 'last', confirmedHead: 'last' };
+  const ready = (id: string) => repoEntry(id, { state: 'ready', confirmedHead: 'base' });
+  const runs = [
+    makeRun('ending', { repos: [cleaned, ready('fe')], repoGroupName: '내부', folderIds: { 'C:/wt/run': '1-2', 'C:/wt/run-tasks/fe': '1-3' } }),
+    makeRun('starting', { worktree: undefined, repos: [ready('be'), repoEntry('fe')], folderIds: {} }),
+  ];
+  for (const run of runs) fs.writeFileSync(path.join(dir, run.id + '.json'), JSON.stringify(run));
+  const store = new RunStore(dir);
+  assert.deepEqual(store.problems(), []);
+  for (const run of runs) assert.deepEqual(store.get(run.id), JSON.parse(JSON.stringify(run)));
+});
+
+test('a run with damaged repositories or folder ids is reported and not loaded', (t) => {
+  const dir = runsDir(t);
+  const pair = [repoEntry('be'), repoEntry('fe')];
+  const withSecond = (extra: object) => ({ repos: [pair[0], { ...pair[1], ...extra }] });
+  const files: Record<string, object> = {
+    good: { repos: pair, folderIds: { 'C:/wt/run': '1-2' } },
+    object: { repos: {} }, empty: { repos: [] }, one: { repos: [pair[0]] }, entry: { repos: [pair[0], 'fe'] },
+    id: withSecond({ repoId: '../fe' }), key: withSecond({ repoKey: undefined }), path: withSecond({ repoPath: 1 }), state: withSecond({ state: 'gone' }),
+    twice: withSecond({ repoId: 'be' }), worktree: withSecond({ worktree: 1 }), head: withSecond({ confirmedHead: null }),
+    folders: { repos: pair, folderIds: ['1-2'] }, folder: { repos: pair, folderIds: { 'C:/wt/run': 12 } },
+  };
+  for (const [id, extra] of Object.entries(files)) fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify({ ...makeRun(id), ...extra }));
+  const store = new RunStore(dir);
+  assert.deepEqual(store.list().map((r) => r.id), ['good']);
+  assert.deepEqual(store.problems().sort(), Object.keys(files).filter((id) => id !== 'good').map((id) => `실행 파일을 읽지 못함: ${id}.json`).sort());
 });

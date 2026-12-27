@@ -5,8 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { agyFailure, agyFiles, agyLaunch, agySetup, installAgy, uninstallAgy, type AgyFiles, type AgyInstallResult, type AgyLaunch } from '../agy/install.js';
 import type { OwnerState } from '../codex/instance-lock.js';
 import { aiInstalled } from '../flow/agents.js';
-import type { FlowPolicy, SwitchableAi } from '../flow/policy.js';
-import { addRepo, defaultFlowConfig, removeRepo, setAiEnabled, setPauseAt } from '../flow/settings.js';
+import type { FlowPolicy, RepoGroup, SwitchableAi } from '../flow/policy.js';
+import {
+  addRepo, addRepoGroup, defaultFlowConfig, removeRepo, removeRepoGroup, setAiEnabled, setPauseAt, updateRepoGroup,
+} from '../flow/settings.js';
+import { trimBlank } from '../flow/text.js';
 import { readRepositoryKey, repositoryKey, repositoryRoot } from '../flow/worktree.js';
 import { ConfigFileError, readConfigFile, updateConfig } from '../shared/config.js';
 import { CONFIG_DIR } from '../shared/constants.js';
@@ -208,7 +211,7 @@ export class FeatureSettings {
     throw new SettingsError(404, 'Not found');
   }
 
-  private async change(req: IncomingMessage, pathname: string): Promise<boolean | { ids: string[] }> {
+  private async change(req: IncomingMessage, pathname: string): Promise<boolean | { ids: string[] } | { id: string }> {
     switch (pathname) {
       case `${FEATURES}/codex`: {
         const { enabled } = await settingsBody(req, ['enabled']);
@@ -243,6 +246,11 @@ export class FeatureSettings {
         return { ids: await this.addRepositories(await this.flowBody(req, ['path', 'paths'])) };
       case `${FEATURES}/flow/repos/delete`:
         this.removeRepository(await this.flowBody(req, ['id']));
+        return true;
+      case `${FEATURES}/flow/repo-groups`:
+        return { id: this.saveGroup(await this.flowBody(req, ['id', 'name', 'repoIds'])) };
+      case `${FEATURES}/flow/repo-groups/delete`:
+        this.removeGroup(await this.flowBody(req, ['id']));
         return true;
       default:
         return false;
@@ -300,6 +308,7 @@ export class FeatureSettings {
       fullAccess: policy.allowFullAccess(),
       pauseAt: policy.pauseAt(),
       repos: policy.repoIds().map((id) => ({ id, path: policy.repoPath(id)! })),
+      repoGroups: policy.repoGroups(),
     };
   }
 
@@ -421,6 +430,42 @@ export class FeatureSettings {
     if (users.length > 0) throw new SettingsError(409, `Used by a run that is not finished: ${users.join(', ')}`);
     this.changeFlow((flow) => {
       if (!removeRepo(flow, id, root)) throw new SettingsError(404, 'Repository not found');
+    });
+  }
+
+  private savedGroup(id: unknown): RepoGroup {
+    if (!isSafeId(id)) throw new SettingsError(400, 'Invalid id');
+    const group = this.requireFlow().currentPolicy().repoGroups().find((entry) => entry.id === id);
+    if (!group) throw new SettingsError(404, 'Repository group not found');
+    return group;
+  }
+
+  private saveGroup(body: Record<string, unknown>): string {
+    const { name, repoIds } = body;
+    const current = 'id' in body ? this.savedGroup(body.id) : undefined;
+    if (typeof name !== 'string') throw new SettingsError(400, 'Invalid name');
+    const label = trimBlank(name);
+    if (!label) throw new SettingsError(400, 'Enter a name');
+    if (!Array.isArray(repoIds) || !repoIds.every((id) => typeof id === 'string')) throw new SettingsError(400, 'Invalid repoIds');
+    if (repoIds.length === 0) throw new SettingsError(400, 'Choose at least one repository');
+    if (new Set(repoIds).size < repoIds.length) throw new SettingsError(400, 'The same repository is in the list twice');
+    const policy = this.requireFlow().currentPolicy();
+    const unknown = repoIds.find((id) => policy.repoPath(id) === null);
+    if (unknown !== undefined) throw new SettingsError(400, `Repository not found: ${unknown}`);
+
+    const next = { name: label, repoIds };
+    let id = current?.id ?? '';
+    this.changeFlow((flow) => {
+      if (!current) id = addRepoGroup(flow, next);
+      else if (!updateRepoGroup(flow, current, next)) throw new SettingsError(404, 'Repository group not found');
+    });
+    return id;
+  }
+
+  private removeGroup({ id }: Record<string, unknown>): void {
+    const group = this.savedGroup(id);
+    this.changeFlow((flow) => {
+      if (!removeRepoGroup(flow, group)) throw new SettingsError(404, 'Repository group not found');
     });
   }
 

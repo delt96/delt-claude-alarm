@@ -5,7 +5,8 @@ import type { FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { DEFAULT_PAUSE_AT } from './limits.js';
 import type { ModelBook } from './models.js';
-import { isBlank } from './text.js';
+import { isReservedName } from './run-repos.js';
+import { isBlank, trimBlank } from './text.js';
 import type { Ai, PauseAt } from './types.js';
 
 type ModelEffort = { model: string; effort: string };
@@ -32,6 +33,8 @@ export type AllowedCommand = {
   timeoutMs: number;
 };
 
+export type RepoGroup = { id: string; name: string; repoIds: string[] };
+
 export const COMMAND_PLACEHOLDER = /\{([A-Za-z][A-Za-z0-9_]*)\}/g;
 const COMMAND_VARS = new Set(['runId', 'branch', 'baseCommit']);
 const SCRIPT_EXTENSION = /\.(cmd|bat)$/i;
@@ -54,6 +57,7 @@ export class FlowPolicy {
   private readonly combos: Array<ModelEffort & { ai: Ai }> = [];
   private readonly disabled = new Set<SwitchableAi>();
   private readonly repos: Map<string, string>;
+  private readonly groups: Map<string, RepoGroup>;
   private readonly docDirs: Map<string, string>;
   private readonly commands: Map<string, AllowedCommand>;
   private readonly fullAccess: boolean;
@@ -86,7 +90,8 @@ export class FlowPolicy {
       if (ai === 'codex' || ai === 'gemini') this.disabled.add(ai);
       else this.configProblems.push(`disabledAis[${index}] must be codex or gemini.`);
     }
-    this.repos = this.readPaths('repos', cfg?.repos);
+    this.repos = this.readPaths('repos', cfg?.repos, isReservedName);
+    this.groups = this.readRepoGroups(cfg?.repoGroups);
     this.docDirs = this.readPaths('docDirs', cfg?.docDirs);
     this.commands = this.readCommands(cfg?.commands, platform, env);
     this.pausePercents = this.readPauseAt(cfg?.pauseAt);
@@ -119,11 +124,13 @@ export class FlowPolicy {
     return [];
   }
 
-  private readPaths(field: string, value: unknown): Map<string, string> {
+  private readPaths(field: string, value: unknown, reserved: (id: string) => boolean = () => false): Map<string, string> {
     const paths = new Map<string, string>();
     for (const [index, raw] of this.readList(field, value).entries()) {
       if (!isRecord(raw) || !isSafeId(raw.id)) {
         this.configProblems.push(`${field}[${index}] must have a safe id.`);
+      } else if (reserved(raw.id)) {
+        this.configProblems.push(`${field}[${index}] has an id that Windows reserves: "${raw.id}".`);
       } else if (typeof raw.path !== 'string' || isBlank(raw.path)) {
         this.configProblems.push(`${field}[${index}] must have a nonblank path string.`);
       } else if (!path.isAbsolute(raw.path)) {
@@ -135,6 +142,31 @@ export class FlowPolicy {
       }
     }
     return paths;
+  }
+
+  private readRepoGroups(value: unknown): Map<string, RepoGroup> {
+    const groups = new Map<string, RepoGroup>();
+    for (const [index, raw] of this.readList('repoGroups', value).entries()) {
+      const field = `repoGroups[${index}]`;
+      const { id, name, repoIds } = isRecord(raw) ? raw : {};
+      if (!isSafeId(id)) {
+        this.configProblems.push(`${field} must have a safe id.`);
+      } else if (typeof name !== 'string' || isBlank(name)) {
+        this.configProblems.push(`${field} must have a nonblank name string.`);
+      } else if (!Array.isArray(repoIds) || repoIds.length === 0 || !repoIds.every((repoId) => typeof repoId === 'string')) {
+        this.configProblems.push(`${field} must have a nonempty repoIds array of strings.`);
+      } else if (new Set(repoIds).size < repoIds.length) {
+        this.configProblems.push(`${field} lists the same repository twice.`);
+      } else if (!repoIds.every((repoId) => this.repos.has(repoId))) {
+        const unknown = repoIds.filter((repoId) => !this.repos.has(repoId));
+        this.configProblems.push(`${field} lists repositories that are not in repos: ${unknown.join(', ')}.`);
+      } else if (groups.has(id)) {
+        this.configProblems.push(`${field} has duplicate id "${id}".`);
+      } else {
+        groups.set(id, { id, name: trimBlank(name), repoIds: [...repoIds] });
+      }
+    }
+    return groups;
   }
 
   private readCommands(value: unknown, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Map<string, AllowedCommand> {
@@ -195,6 +227,7 @@ export class FlowPolicy {
   repoPath(id: string): string | null { return this.repos.get(id) ?? null; }
   docDirPath(id: string): string | null { return this.docDirs.get(id) ?? null; }
   repoIds(): string[] { return [...this.repos.keys()]; }
+  repoGroups(): RepoGroup[] { return [...this.groups.values()].map((group) => ({ ...group, repoIds: [...group.repoIds] })); }
   docDirIds(): string[] { return [...this.docDirs.keys()]; }
   command(id: string): AllowedCommand | null { return this.commands.get(id) ?? null; }
   commandList(): AllowedCommand[] { return [...this.commands.values()]; }

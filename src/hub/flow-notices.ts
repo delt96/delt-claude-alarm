@@ -1,15 +1,14 @@
 import type { FlowCard, FlowWait } from '../flow/card.js';
-import { HUB_TEXT, hubText, type HubTextKey } from '../shared/hub-text.js';
+import { HUB_TEXT, hubText, repoLabel, type HubTextKey, type RepoNames } from '../shared/hub-text.js';
 import { readJsonObject, writeJsonAtomic } from '../shared/json-file.js';
 import type { Language } from '../shared/language.js';
 import { logger } from '../shared/logger.js';
 import type { NotifyLevel } from '../shared/types.js';
 
-export interface FlowNotice {
+export interface FlowNotice extends RepoNames {
   kind: Exclude<FlowWait['kind'], 'chat'> | 'auto_off' | 'done';
   defId: string;
   defName: string;
-  repoId: string;
   step?: string;
   taskId?: string;
 }
@@ -39,19 +38,20 @@ export class FlowNotices {
   /** With every flow_run that is sent */
   observe(card: FlowCard): void {
     const told = this.told.get(card.id);
-    const { defId, defName, repoId } = card;
+    const { defId, defName, repoId, repoIds, repoGroupName } = card;
+    const about = { defId, defName, repoId, repoIds, ...(repoGroupName !== undefined && { repoGroupName }) };
     const notices: FlowNotice[] = [];
     if (card.finishedAt !== undefined) {
       if (!told) return;
       this.told.delete(card.id);
-      if (card.status === 'done') notices.push({ kind: 'done', defId, defName, repoId });
+      if (card.status === 'done') notices.push({ kind: 'done', ...about });
     } else {
       const keys = [...(told ?? [])];
       const add = (key: string, kind: FlowNotice['kind'], { nodeId, taskId }: FlowWait) => {
         if (keys.includes(key)) return;
         keys.push(key);
         const step = card.path.find(({ id }) => id === nodeId)?.label ?? nodeId;
-        notices.push({ kind, defId, defName, repoId, step, ...(taskId !== undefined && { taskId }) });
+        notices.push({ kind, ...about, step, ...(taskId !== undefined && { taskId }) });
       };
       for (const wait of card.waits) {
         if (wait.kind === 'chat') continue;
@@ -78,12 +78,12 @@ export class FlowNotices {
 const LEVELS: Partial<Record<FlowNotice['kind'], NotifyLevel>> = { failure: 'error', merge_conflict: 'error', done: 'success' };
 
 export function noticeText(notice: FlowNotice, language: Language): { title: string; message: string; level: NotifyLevel } {
-  const { kind, defId, defName, repoId, step, taskId } = notice;
+  const { kind, defId, defName, step, taskId } = notice;
   const preset = `preset.${defId}`;
   const name = Object.hasOwn(HUB_TEXT, preset) ? hubText(language, preset as HubTextKey) : defName;
   return {
     title: `[${name}] ${hubText(language, `routine.${kind}`)}`,
-    message: [repoId, step, taskId].filter((part) => part !== undefined).join(' · '),
+    message: [repoLabel(language, notice), step, taskId].filter((part) => part !== undefined).join(' · '),
     level: LEVELS[kind] ?? 'warning',
   };
 }

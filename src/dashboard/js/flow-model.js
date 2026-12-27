@@ -84,6 +84,13 @@ export function isParallel(node) {
   return !!node && node.kind === 'implement' && !!node.implement && node.implement.mode === 'parallel';
 }
 
+// Same rule as runsSideBySide in src/flow/steps.ts: without a plan a run over several repositories has one task over all of them,
+// which is counted in tasksDone.
+export function runsSideBySide(run, nodeId) {
+  return isParallel(nodeOf(run?.definition, nodeId))
+    && (!run.repos || planTasksOf(run, nodeId).every(({ repoId }) => repoId !== undefined));
+}
+
 export function planTasksOf(run, nodeId) {
   const order = mainPathOf(run?.definition);
   const before = order.slice(0, Math.max(0, order.indexOf(nodeId)));
@@ -91,6 +98,41 @@ export function planTasksOf(run, nodeId) {
     .sort((a, b) => before.indexOf(a.nodeId) - before.indexOf(b.nodeId) || a.version - b.version);
   const tasks = plans.at(-1)?.tasks;
   return tasks?.length ? tasks : [{ id: 'T1', title: t('show.wholeTask') }];
+}
+
+// A card from a hub before runs over several repositories names only one.
+export const repoIdsOf = ({ repoId, repoIds = [repoId] }) => repoIds;
+
+// Same rule as repoLabel in src/shared/hub-text.ts.
+export function repoLabel(card) {
+  const [repo, ...others] = repoIdsOf(card);
+  return others.length ? card.repoGroupName ?? t('repos.more', { repo, n: others.length }) : card.repoId;
+}
+
+// What the label leaves out
+export const reposTitle = (card) => (repoIdsOf(card).length > 1 ? repoIdsOf(card).join(', ') : '');
+
+// Same rule as hasLeftovers in src/flow/run-repos.ts. In a run over several repositories it also holds while only the folder
+// around them is left.
+export const hasLeftovers = (run) => run?.worktree !== undefined || run?.branch !== undefined;
+
+export const onlyRootLeft = (run) => hasLeftovers(run) && run.repos?.every(({ state }) => state === 'cleaned') === true;
+
+// Same rule as commitsIn in src/flow/run-repos.ts, for a run over several repositories.
+function commitsIn({ repoWork, repoId: owner, checkpoint }, repoId) {
+  if (repoWork) return Object.hasOwn(repoWork, repoId) ? repoWork[repoId].commits : [];
+  return owner === repoId ? checkpoint.commits : [];
+}
+
+const commitCount = (run, repoId) => new Set(attemptsOfRun(run).flatMap(({ a }) => commitsIn(a, repoId))).size;
+
+export function repoStateText(run, { repoId, state, baseCommit, confirmedHead }) {
+  if (state === 'cleaned') return t('detail.repoCleaned');
+  if (state === 'planned') return t(run.finishedAt === undefined && run.status === 'running' ? 'detail.repoMaking' : 'detail.repoUnmade');
+  const n = commitCount(run, repoId);
+  if (n > 0) return t('detail.repoCommits', { n });
+  // Changes that a person approved are in no call, and they are lost with the branch all the same.
+  return t(confirmedHead !== undefined && confirmedHead !== baseCommit ? 'detail.repoChanged' : 'detail.repoSame');
 }
 
 export function setKnownModels(models) {

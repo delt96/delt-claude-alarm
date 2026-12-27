@@ -14,7 +14,7 @@ const wait = (key: string, kind: FlowWait['kind'], over: Partial<FlowWait> = {})
 const limit = (since: number, over: Partial<FlowWait> = {}) => wait(`limit:plan::${since}`, 'limit_wait', { auto: true, ...over });
 const recovery = (key: string) => wait(key, 'recovery');
 const card = (over: Partial<FlowCard> = {}): FlowCard => ({
-  id: 'run1', rev: 1, defId: 'mine', defName: '내 방식', repoId: 'repo', status: 'awaiting', current: 'plan', createdAt: 1, updatedAt: 1,
+  id: 'run1', rev: 1, defId: 'mine', defName: '내 방식', repoId: 'repo', repoIds: ['repo'], status: 'awaiting', current: 'plan', createdAt: 1, updatedAt: 1,
   title: '제목', path: [{ id: 'plan', label: '계획', kind: 'write', fill: 'wait' }], waits: [], shown: true, ...over,
 });
 
@@ -107,10 +107,25 @@ test('a notice names the situation, the routine, the repository and the step', (
   assert.deepEqual(noticeText(notice, 'ko'), { title: '[내 방식] 승인을 기다립니다', message: 'repo · 계획 승인', level: 'warning' });
   assert.deepEqual(noticeText({ ...notice, kind: 'merge_conflict', taskId: 'T2' }, 'en'),
     { title: '[내 방식] A task could not be merged', message: 'repo · 계획 승인 · T2', level: 'error' });
+  assert.deepEqual((['ko', 'en'] as const).map((language) => noticeText({ ...notice, kind: 'stray_changes', taskId: 'T2' }, language)), [
+    { title: '[내 방식] 작업 대상이 아닌 곳에 변경이 있어 멈췄습니다', message: 'repo · 계획 승인 · T2', level: 'warning' },
+    { title: '[내 방식] Paused: changes outside the tasks', message: 'repo · 계획 승인 · T2', level: 'warning' },
+  ]);
   assert.equal(noticeText({ ...notice, kind: 'failure' }, 'en').level, 'error');
   assert.deepEqual(noticeText({ kind: 'done', defId: 'flow', defName: 'Flow', repoId: 'repo' }, 'en'),
     { title: '[Orchestration] Finished', message: 'repo', level: 'success' });
   assert.equal(noticeText({ ...notice, defId: 'sdd', defName: 'SDD' }, 'ko').title, '[SDD] 승인을 기다립니다');
+});
+
+test('a notice of a run over several repositories names their group, or the first one and how many more', (t) => {
+  const { notices, sent } = open(tempFile(t));
+  notices.start([]);
+  const several = { repoId: 'be', repoIds: ['be', 'fe', 'portal'] };
+  notices.observe(card({ ...several, waits: [wait('1', 'approve')] }));
+  notices.observe(card({ ...several, repoGroupName: '상원 전체', status: 'done', finishedAt: 5 }));
+  const messages = (language: 'ko' | 'en') => sent.map((notice) => noticeText(notice, language).message);
+  assert.deepEqual(messages('ko'), ['be 외 2개 · 계획', '상원 전체']);
+  assert.deepEqual(messages('en'), ['be and 2 more · 계획', '상원 전체']);
 });
 
 test('a notice holds no text of the request or of an error', (t) => {
@@ -127,6 +142,10 @@ test('a notice holds no text of the request or of an error', (t) => {
     { visit: 6, kind: 'failure', error: secret },
     { visit: 7, kind: 'review_exhausted', findings, reworkCount: 1, maxRework: 1 },
     { visit: 8, kind: 'loop_max', rounds: 1, remaining: [secret] },
+    {
+      visit: 10, kind: 'stray_changes', running: [],
+      repos: [{ repoId: secret, worktree: secret, confirmed: 'c', files: [{ change: 'added', path: secret }], fileCount: 1, commits: [{ hash: 'h', subject: secret }], commitCount: 1 }],
+    },
   ];
   const definition = linearDef('mine', [{ id: 'plan', kind: 'write', instruction: secret }]);
   const run: FlowRun = {

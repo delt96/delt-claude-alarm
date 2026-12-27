@@ -18,11 +18,12 @@ import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../s
 import type { ModelEntry, ModelSources } from '../src/flow/models.js';
 import { toStoredShape } from '../src/flow/roles.js';
 import type { FlowRun, StepNode } from '../src/flow/types.js';
-import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
+import { WORKTREE_IN_USE, runLocation } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
 import { logger } from '../src/shared/logger.js';
 import type { FlowConfigInput } from '../src/shared/types.js';
 import { ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, seedRun } from './helpers/flow-engine-fixture.js';
+import { makeRepo } from './helpers/flow-multi-fixture.js';
 
 const PORT = 7980;
 // Existing hub tests use IPv4 on these ports.
@@ -320,19 +321,13 @@ test('start, list and detail round-trip with increasing revisions and local-only
   }
 });
 
-test('a finished run is closed for every local dashboard, and a refused start names the run in the way', async (t) => {
+test('a finished run is closed for every local dashboard', async (t) => {
   await fixture(t, { clone: true }).start();
   const locals = [await socket(t), await socket(t)];
   const remote = await socket(t, REMOTE);
   const { id } = await startRun();
   await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat');
   assert.equal((await post(`${RUNS}/${id}/close`)).status, 409);
-  const again = await post(RUNS, INPUT);
-  assert.equal(again.status, 409);
-  const refusal = await again.json();
-  assert.deepEqual(Object.keys(refusal), ['error', 'runs']);
-  assert.deepEqual(refusal.runs, [id]);
-
   assert.equal((await post(`${RUNS}/${id}/cancel`)).status, 200);
   const lastCard = (sock: (typeof locals)[number]) => sock.inbox.findLast((m) => m.type === 'flow_run')?.card;
   for (const local of locals) await until(() => lastCard(local), (card) => card?.status === 'cancelled' && card.shown);
@@ -642,7 +637,7 @@ test('release accepts visit zero for a run cancelled during its first attempt', 
   assert.equal(cancelled.pauseSeq, 0);
   assert.equal((await post(`${RUNS}/${run.id}/resolve`, { nodeId: 'implement', action: 'recheck' })).status, 200);
   assert.equal((await detail(run.id)).steps.implement.attempts[0].termination, 'unconfirmed');
-  assert.equal((await post(RUNS, input)).status, 409);
+  assert.equal((await post(`${RUNS}/${run.id}/cleanup`)).status, 409);
 
   const cookie = await socket(t);
   const release = { runId: run.id, nodeId: 'implement', visit: 0, action: 'release' };
@@ -658,8 +653,61 @@ test('release accepts visit zero for a run cancelled during its first attempt', 
   const released = await decide(cookie, release);
   assert.equal(released.ok, true, released.error);
   assert.equal((await detail(run.id)).steps.implement.attempts[0].termination, 'abandoned');
-  const next = await startRun();
-  assert.equal(next.repoId, run.repoId);
+  assert.equal((await post(`${RUNS}/${run.id}/cleanup`)).status, 200);
+  assert.equal(fs.existsSync(run.worktree!), false);
+});
+
+test('runs on one repository, its subfolder and its linked worktree go on while another of them is cancelled and cleaned up', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const repo = path.join(fx.dir, 'repo');
+  const sub = path.join(repo, 'sub');
+  const linked = path.join(fx.dir, 'linked');
+  git(repo, 'config', 'user.name', 'Flow test');
+  git(repo, 'config', 'user.email', 'flow@example.invalid');
+  git(repo, 'worktree', 'add', '--quiet', '--detach', linked);
+  fs.mkdirSync(sub);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  fx.agent.script = async (req) => {
+    if (!req.writes) return undefined;
+    const name = path.basename(req.cwd);
+    fs.writeFileSync(path.join(req.cwd, 'made-by-run.txt'), name);
+    await Promise.race([held, FakeAgent.untilAborted(req)]);
+    return undefined;
+  };
+  await fx.start({ ...fx.flow, repos: [...fx.flow.repos!, { id: 'sub', path: sub }, { id: 'linked', path: linked }] });
+  const input = { ...INPUT, defId: 'design-then-implement', startKind: 'implement' as const };
+  const started = await Promise.all([input, { ...input, repoId: 'sub' }, { ...input, repoId: 'linked' }].map((body) => startRun(body)));
+  await until(() => fx.agent.calls, (calls) => calls.length === 3);
+  assert.equal(new Set(started.map((r) => r.repoKey)).size, 1);
+
+  const [gone, ...others] = started;
+  // The clone brings the branch this checkout is on, which can itself be a flow branch.
+  const ofRuns = (names: string[]) => names.filter((name) => started.some((r) => name.includes(r.id))).sort();
+  const branches = () => ofRuns(git(repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/flow/').split('\n'));
+  const registered = () => ofRuns(git(repo, 'worktree', 'list', '--porcelain').split('\n')
+    .filter((line) => line.startsWith('branch refs/heads/')).map((line) => line.slice('branch refs/heads/'.length)));
+  assert.deepEqual(branches(), started.map((r) => r.branch!).sort());
+  assert.equal((await post(`${RUNS}/${gone.id}/cancel`)).status, 200);
+  await until(() => detail(gone.id), (r) => r.steps.implement.attempts[0].termination === 'confirmed');
+  assert.equal((await post(`${RUNS}/${gone.id}/cleanup`)).status, 200);
+
+  assert.equal(fs.existsSync(gone.worktree!), false);
+  const left = others.map((r) => r.branch!).sort();
+  assert.deepEqual(branches(), left);
+  assert.deepEqual(registered(), left);
+  for (const { id, worktree } of others) {
+    assert.equal(fs.readFileSync(path.join(worktree!, 'made-by-run.txt'), 'utf8'), id);
+    assert.equal((await detail(id)).status, 'running');
+  }
+
+  release();
+  for (const { id, worktree, baseCommit } of others) {
+    const done = await until(() => detail(id), (r) => r.status !== 'running');
+    assert.equal(done.status, 'done', JSON.stringify(done.steps));
+    assert.equal(git(worktree!, 'diff', '--name-only', baseCommit!, 'HEAD').trim(), 'made-by-run.txt');
+    assert.equal(git(worktree!, 'show', 'HEAD:made-by-run.txt'), id);
+  }
 });
 
 test('a chat answer passes on the stop it names', async (t) => {
@@ -956,6 +1004,74 @@ test('cleanup answers 409 while the worktree folder is in use and finishes on a 
   assert.equal(hasBranch(), false);
 });
 
+test('a run over several repositories is started and cleaned up over HTTP, one repository, the rest and the run folder', async (t) => {
+  const fx = fixture(t);
+  const repoIds = ['be', 'fe', 'portal'];
+  const repos = repoIds.map((id) => ({ id, path: makeRepo(path.join(fx.dir, 'sources', id)) }));
+  await fx.start({ ...fx.flow, repos, repoGroups: [{ id: 'senate', name: '상원 전체', repoIds }] });
+  const { repoId: _, ...input } = INPUT;
+  for (const [body, error] of [
+    [{ ...input }, /repoId id가 올바르지 않음/],
+    [{ ...input, repoIds: 'be' }, /repoIds 값이 배열이 아님/],
+    [{ ...input, repoIds: ['be', '../fe'] }, /repoIds id가 올바르지 않음/],
+    [{ ...input, repoIds: [] }, /id가 올바르지 않음/],
+    [{ ...input, repoIds, repoId: 'be' }, /함께 쓸 수 없음/],
+    [{ ...input, repoIds, repoGroupName: 1 }, /repoGroupName 값이 문자열이 아님/],
+  ] as const) {
+    const res = await post(RUNS, body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.match((await res.json()).error, error);
+  }
+  const single = await startRun({ ...input, repoIds: ['fe'] });
+  assert.deepEqual([single.repoId, single.repos], ['fe', undefined]);
+  assert.equal((await startRun({ ...input, repoIds: ['be', 'fe'], repoGroupName: '상원 전체' })).repoGroupName, undefined);
+
+  const { id } = await startRun({ ...input, repoIds, repoGroupName: '상원 전체' });
+  await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat');
+  const card = (await (await get(RUNS)).json()).runs.find((c: { id: string }) => c.id === id);
+  assert.deepEqual([card.repoId, card.repoIds, card.repoGroupName], ['be', repoIds, '상원 전체']);
+  assert.equal((await post(`${RUNS}/${id}/cancel`)).status, 200);
+  await until(() => detail(id), (r) => r.status === 'cancelled');
+
+  const url = `${RUNS}/${id}/cleanup`;
+  for (const body of [{ repoId: 'other' }, { repoId: '../be' }, { repoId: null }, { repo: 'be' }]) {
+    assert.equal((await post(url, body)).status, 400, JSON.stringify(body));
+  }
+  const states = (run: FlowRun) => run.repos!.map(({ state }) => state);
+  assert.deepEqual(states(await detail(id)), ['ready', 'ready', 'ready']);
+  assert.equal((await post(url, { repoId: 'fe' })).status, 200);
+  assert.deepEqual(states(await detail(id)), ['ready', 'cleaned', 'ready']);
+
+  // A folder that is not the one the hub made is kept, first for one repository and then around all of them.
+  const local = await socket(t);
+  const root = runLocation(id).worktree;
+  const portal = runLocation(id, 'portal').worktree;
+  const swap = (folder: string) => {
+    fs.renameSync(folder, path.join(fx.dir, `${path.basename(folder)}-away`));
+    fs.mkdirSync(folder);
+  };
+  swap(portal);
+  const partly = await post(url);
+  assert.equal(partly.status, 409);
+  const { error } = await partly.json();
+  assert.ok(error.includes(portal) && !error.includes('be:'), error);
+  const sent = await until(() => local.inbox.findLast((m) => m.type === 'flow_run' && m.run.id === id && m.run.leftovers), Boolean);
+  assert.deepEqual(states(sent.run), ['cleaned', 'cleaned', 'ready']);
+  assert.deepEqual(sent.run.leftovers.map((left: { repoId: string }) => left.repoId), ['portal']);
+
+  fs.rmdirSync(portal);
+  swap(root);
+  assert.equal((await post(url)).status, 409);
+  const onlyRoot = await detail(id);
+  assert.deepEqual([states(onlyRoot), onlyRoot.worktree], [['cleaned', 'cleaned', 'cleaned'], root]);
+  fs.rmdirSync(root);
+  fs.renameSync(path.join(fx.dir, `${id}-away`), root);
+  assert.equal((await postRaw(url)).status, 200);
+  assert.equal(fs.existsSync(root), false);
+  const cleaned = await detail(id);
+  assert.deepEqual([cleaned.worktree, cleaned.branch, cleaned.leftovers], [undefined, undefined, undefined]);
+});
+
 test('a hub that cannot bind leaves a live run file and its handles alone, including when stopped', async (t) => {
   const fx = fixture(t);
   const run = seedInterrupted(fx.dir);
@@ -1007,17 +1123,12 @@ test('a malformed run is reported and does not block recovery or later writes', 
 
 test('a failed recovery reports the error and exits the temporary write gate', async (t) => {
   const fx = fixture(t, { clone: true });
-  const run = seedInterrupted(fx.dir);
-  const repo = fx.flow.repos![0].path;
-  const repoKey = git(repo, 'rev-parse', '--absolute-git-dir').trim();
-  seedRun(path.join(fx.dir, 'runs'), { ...run, repoPath: repo, repoKey: process.platform === 'win32' ? repoKey.toLowerCase().replaceAll('/', path.sep) : repoKey });
+  seedInterrupted(fx.dir);
   const recovery = t.mock.method(RunStore.prototype, 'markInterrupted', () => { throw new Error('test recovery failure'); });
   try {
     await fx.start();
     assert.ok((await (await get(META)).json()).problems.some((p: string) => p.includes('test recovery failure')));
-    const denied = await post(RUNS, INPUT);
-    assert.equal(denied.status, 409);
-    assert.match((await denied.json()).error, /같은 저장소/);
+    assert.equal((await post(RUNS, INPUT)).status, 201);
     assert.equal((await post(RUNS, { ...INPUT, repoId: 'missing' })).status, 400);
   } finally {
     recovery.mock.restore();

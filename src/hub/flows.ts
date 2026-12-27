@@ -14,6 +14,7 @@ import { writeContainedDoc } from '../flow/paths.js';
 import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
 import { isAsking } from '../flow/run-questions.js';
+import { usesRepo } from '../flow/run-repos.js';
 import { RunStore, unreadableRun } from '../flow/run-store.js';
 import { isBlank } from '../flow/text.js';
 import type { Ai, FlowRun } from '../flow/types.js';
@@ -43,7 +44,7 @@ const LIMIT_ACTIONS = ['use', 'ignore', 'auto'] as const;
 const AIS = ['claude', 'codex', 'gemini'] as const;
 const START_KINDS = ['chat', 'write', 'implement'] as const;
 const DECISION_ACTIONS = [
-  'approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task', 'rule_findings', 'loop_more', 'loop_next_model',
+  'approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task', 'rule_findings', 'loop_more', 'loop_next_model', 'commit_changes',
 ] as const;
 const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
@@ -88,6 +89,11 @@ export async function readFlowBody(req: IncomingMessage, fields: readonly string
 function id(value: unknown, field: string): string {
   if (!isSafeId(value)) throw bad(`${field} id가 올바르지 않음`);
   return value;
+}
+
+function ids(value: unknown, field: string): string[] {
+  if (!Array.isArray(value)) throw bad(`${field} 값이 배열이 아님`);
+  return value.map((entry) => id(entry, field));
 }
 
 function nonblank(value: unknown, field: string): string {
@@ -263,7 +269,7 @@ export class FlowManager {
   }
 
   repoUsers(repoId: string): string[] {
-    return this.store.list().filter((run) => run.finishedAt === undefined && run.repoId === repoId).map((run) => run.defName);
+    return this.store.list().filter((run) => run.finishedAt === undefined && usesRepo(run, repoId)).map((run) => run.defName);
   }
 
   snapshot(): FlowRuns {
@@ -318,12 +324,15 @@ export class FlowManager {
         return;
       }
       if (pathname === '/api/flows/runs') {
-        const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = await readFlowBody(req,
-          ['defId', 'instruction', 'repoId', 'docDirId', 'startKind', 'priorArtifact']);
+        const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact } = await readFlowBody(req,
+          ['defId', 'instruction', 'repoId', 'repoIds', 'repoGroupName', 'docDirId', 'startKind', 'priorArtifact']);
         this.requireWritable();
         const run = await this.engine.start({
           defId: id(defId, 'defId'), instruction: nonblank(instruction, 'instruction'),
-          repoId: id(repoId, 'repoId'), docDirId: id(docDirId, 'docDirId'),
+          repoId: repoId === undefined && repoIds !== undefined ? undefined : id(repoId, 'repoId'),
+          repoIds: repoIds === undefined ? undefined : ids(repoIds, 'repoIds'),
+          repoGroupName: repoGroupName === undefined ? undefined : text(repoGroupName, 'repoGroupName'),
+          docDirId: id(docDirId, 'docDirId'),
           startKind: startKind === undefined ? undefined : oneOf(startKind, START_KINDS, 'startKind'),
           priorArtifact: priorArtifact === undefined ? undefined : nonblank(priorArtifact, 'priorArtifact'),
         });
@@ -337,7 +346,8 @@ export class FlowManager {
       const fields = action === 'chat' ? ['nodeId', 'text', 'visit']
         : action === 'chat/confirm' ? ['nodeId', 'visit'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
           : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on']
-            : action === 'question' ? ['text', 'ai', 'model', 'effort'] : action === 'question/stop' ? ['questionId'] : [];
+            : action === 'question' ? ['text', 'ai', 'model', 'effort'] : action === 'question/stop' ? ['questionId']
+              : action === 'cleanup' ? ['repoId'] : [];
       const body = await readFlowBody(req, fields);
       this.requireWritable();
       const chatVisit = () => (body.visit === undefined ? undefined : integer(body.visit, 'visit', 0));
@@ -373,7 +383,7 @@ export class FlowManager {
           await this.engine.cancel(runId);
           break;
         case 'cleanup':
-          await this.engine.cleanup(runId);
+          await this.engine.cleanup(runId, body.repoId === undefined ? undefined : id(body.repoId, 'repoId'));
           break;
         case 'close':
           this.engine.closeCard(runId);
@@ -485,7 +495,7 @@ export class FlowManager {
         allowFullAccess: policy.allowFullAccess(),
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         models: this.modelLists(policy),
-        repos: policy.repoIds(), docDirs: policy.docDirIds(),
+        repos: policy.repoIds(), repoGroups: policy.repoGroups(), docDirs: policy.docDirIds(),
         commands: policy.commandList().map(({ id, label, cwd, needsApprove }) => ({ id, label, cwd, needsApprove })),
       });
       return;

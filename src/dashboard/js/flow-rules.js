@@ -1,5 +1,5 @@
 import {
-  attemptsOfRun, describeHandle, isOpenAttempt, mainPathOf, nodeOf, reviewTargetOf, rolesOfNode, sameRoles, taskList,
+  attemptsOfRun, describeHandle, hasLeftovers, isOpenAttempt, mainPathOf, nodeOf, reviewTargetOf, rolesOfNode, sameRoles, taskList,
   taskReviewOf,
 } from './flow-model.js';
 import { t } from './i18n.js';
@@ -21,6 +21,7 @@ export function skipRefusal(run, step) {
   if (node && node.kind === 'approve') return t('block.approve');
   if (node && node.kind === 'implement' && node.implement && node.implement.mode === 'parallel') return t('block.parallel');
   if ((step.attempts || []).some((a) => a.pendingCommit)) return t('block.commit');
+  if (step.strayAnswers?.length) return t('block.answers');
   if (pause && pause.kind === 'failure' && pause.permission) return t('block.permission');
   if (pause && pause.kind === 'limit_wait' && !(node && node.kind === 'review')) return t('block.limit');
   if (pause && pause.kind === 'recovery' && !run.worktree) return t('block.noFolder');
@@ -73,6 +74,15 @@ function conductorAskActions(pause) {
   ];
 }
 
+// Same check as requireApprovable in src/flow/engine.ts.
+function strayActions(pause, act) {
+  const repos = pause.repos.filter(({ blocked }) => blocked).map(({ repoId }) => repoId);
+  return [
+    act('commit_changes', t('act.commit_changes'), 'decision', repos.length > 0 ? t('block.stray', { repos: repos.join(', ') }) : null),
+    act('recheck', t('act.recheck'), 'resolve'), act('abort', t('act.abort'), 'resolve'),
+  ];
+}
+
 export function pauseActions(step, run) {
   const pause = step && step.pause;
   if (!pause || !run) return [];
@@ -82,6 +92,8 @@ export function pauseActions(step, run) {
       return [act('recheck', t('act.recheck'), 'resolve'), act('abort', t('act.abort'), 'resolve')];
     case 'repo_changed':
       return [act('continue', t('act.continue'), 'decision'), act('abort', t('act.abort'), 'resolve')];
+    case 'stray_changes':
+      return strayActions(pause, act);
     case 'review_exhausted':
       return [act('proceed', t('act.proceed'), 'decision'), act('extra_rework', t('act.extra_rework'), 'decision'), act('abort', t('act.abort'), 'resolve')];
     case 'conductor_ask':
@@ -126,7 +138,7 @@ export function runActions(run) {
     const nodeId = open[0]?.step.nodeId ?? run.current ?? mainPathOf(run.definition).at(-1);
     actions.push(releaseAction(open, { visit: run.pauseSeq, nodeId }, questions));
   }
-  if (run.worktree || run.branch) {
+  if (hasLeftovers(run)) {
     const isAsking = (run.questions || []).some(({ status }) => status === 'running');
     const blocked = isAsking ? t('block.asking') : isLeft ? t('block.openCalls') : null;
     actions.push({ id: 'cleanup', label: t('act.cleanup'), via: 'cleanup', blocked });
@@ -166,6 +178,8 @@ export function taskPauseActions(run, step, taskId) {
   switch (pause.kind) {
     case 'conductor_ask':
       return conductorAskActions(pause).map((a) => ({ ...a, taskId, visit: pause.visit }));
+    case 'stray_changes':
+      return strayActions(pause, act);
     case 'merge_conflict':
       return [act('rework_task', t('act.rework_task'), 'decision'), act('abort', t('act.abort'), 'resolve')];
     case 'failure': {

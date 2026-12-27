@@ -279,6 +279,32 @@ test('an answer tells what was read and which model gave it', async () => {
   assert.equal(clean(first.querySelector('.clip')), '첫 답', 'an earlier answer is folded');
 });
 
+test('an answer about several repositories tells what was read of each', async () => {
+  const repos = [
+    { repoId: 'api', code: 'worktree', changes: 'whole' }, { repoId: 'web', code: 'repo', changes: 'lost', why: 'unread' },
+    { repoId: '<img src=x>', code: 'gone', changes: 'lost', why: 'off_list' },
+  ];
+  const run = endedRun({ questions: [
+    questionOf('q1', { read: { code: 'worktree', changes: 'cut', docsMissing: 1, repos } }),
+    questionOf('q2', { read: { code: 'ai', changes: 'whole', repos: [{ repoId: 'api', code: 'ai', changes: 'none' }, { repoId: 'web', code: 'ai', changes: 'cut' }] } }),
+    questionOf('q3', { read: { code: 'repo', changes: 'cut', repos: ['whole', 'none'].map((changes) => ({ repoId: changes, code: 'repo', changes, why: 'worktree' })) } }),
+  ] });
+  const page = await openRoutines({ language: 'ko', runs: [run] });
+  await page.click('[data-id="run:r1"]');
+  const told = (id) => page.$(`#runEntries [data-reply="${id}"]`).closest('.ent').querySelector('p.muted').innerHTML.split('<br>');
+  assert.deepEqual(told('q1'), [
+    '<b>api</b> 작업 폴더의 코드를 읽음 · 코드 변경 전체를 봄',
+    '<b>web</b> 저장소의 지금 코드를 읽음 · 코드 변경은 되살리지 못함 · git에서 변경을 읽지 못함',
+    '<b>&lt;img src=x&gt;</b> 저장소를 읽을 수 없어 기록만 봄 · 코드 변경은 되살리지 못함 · 설정에서 제거됨',
+    '문서 1개는 읽지 못함',
+  ]);
+  assert.deepEqual(told('q2'), ['코드는 읽지 않고 기록만 봄', '<b>api</b> 코드 변경 없음', '<b>web</b> 코드 변경은 앞부분만 봄']);
+  assert.deepEqual(told('q3'), [
+    '<b>whole</b> 저장소의 지금 코드를 읽음 · 기록한 커밋까지의 코드 변경을 봄 · 작업 폴더를 확인하지 못함',
+    '<b>none</b> 저장소의 지금 코드를 읽음 · 기록한 커밋까지는 코드 변경 없음 · 작업 폴더를 확인하지 못함',
+  ]);
+});
+
 test('a question without an answer says why, and markup in it is text', async () => {
   const evil = '<img src=x onerror=alert(1)>';
   const at = Date.now() - 5000;
@@ -304,4 +330,17 @@ test('an update keeps an answer that did not change', async () => {
   const answer = page.$('#runEntries .md');
   await page.push(later({ ...run, questions: [...run.questions!, questionOf('q2', { at: Date.now(), status: 'running', answer: undefined, endedAt: undefined })] }));
   same(page.$('#runEntries .md'), answer);
+});
+
+test('the table of tasks names their repositories only in a run over several', async () => {
+  const run = sddRun({ status: 'running', current: 'implement' });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  Object.assign(run.steps.implement, { status: 'running', startedAt: Date.now() });
+  const heads = (page: any) => [...page.document.querySelectorAll('#runEntries .tasks th')].map(clean);
+  assert.equal(heads(await openRun(run)).includes('Repository'), false);
+  run.repos = ['api', 'web'].map((repoId) => ({ repoId, repoKey: repoId, repoPath: repoId, state: 'ready' }));
+  run.artifacts[0].tasks!.forEach((task, at) => { task.repoId = ['api', 'web'][at]; });
+  const page = await openRun(run);
+  assert.deepEqual(heads(page).slice(0, 2), ['Task', 'Repository']);
+  assert.deepEqual([...page.document.querySelectorAll('#runEntries .task-repo')].map(clean), ['api', 'web']);
 });

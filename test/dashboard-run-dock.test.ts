@@ -51,6 +51,7 @@ test('each stop offers its buttons and names the stop it answers', async () => {
   const stops: [Stop, Record<string, unknown>][] = [
     [{ kind: 'failure', error: 'x' }, { retry: resolve('retry'), skip: resolve('skip'), abort: resolve('abort') }],
     [{ kind: 'repo_changed', before: 'a', after: 'b' }, { continue: decision('continue'), abort: resolve('abort') }],
+    [{ kind: 'stray_changes', running: [], repos: [] }, { commit_changes: decision('commit_changes'), recheck: resolve('recheck'), abort: resolve('abort') }],
     [{ kind: 'review_exhausted', findings: [finding], reworkCount: 2, maxRework: 2 }, { proceed: decision('proceed'), extra_rework: decision('extra_rework'), abort: resolve('abort') }],
     [{ kind: 'loop_max', rounds: 5, remaining: ['x'] }, { loop_more: decision('loop_more'), abort: resolve('abort') }],
     [{ kind: 'recovery', reason: 'x' }, { retry: resolve('retry'), skip: resolve('skip'), abort: resolve('abort'), recheck: resolve('recheck') }],
@@ -472,4 +473,38 @@ test('an approval of an earlier result is titled as one', async () => {
   Object.assign(run.steps.approve.pause!, { artifactId: 'prior-v1' });
   const page = await openRun(run);
   assert.equal(page.text('#runWaitTitle'), 'Approve Earlier result v1?');
+});
+
+test('a changed source is named, each of them in a run over several repositories', async () => {
+  const evil = '<b data-evil>x';
+  const changed = { kind: 'repo_changed', before: 'a', after: 'b' } as const;
+  const repos = [{ repoId: 'fe', repoPath: 'C:/src/fe' }, { repoId: evil, repoPath: evil }];
+  const several = await openRun(stoppedRun({ ...changed, repos }, { repoPath: 'C:/src/be' }));
+  assert.deepEqual([...several.document.querySelectorAll('#runCards .facts dd')].map((dd) => dd.textContent).filter(Boolean), ['feC:/src/fe', evil + evil]);
+  assert.equal(several.$('[data-evil]'), null);
+  const single = await openRun(stoppedRun(changed, { repoPath: 'C:/src/be' }));
+  assert.deepEqual([...single.document.querySelectorAll('#runCards .facts dd')].map((dd) => dd.textContent).filter(Boolean), ['C:/src/be']);
+});
+
+test('changes outside the tasks are shown by repository, and one that is not right takes the commit away', async () => {
+  const evil = '<b data-evil>x';
+  const be = {
+    repoId: 'be', worktree: 'C:/w/be', confirmed: 'c', head: 'h', tree: 't',
+    files: [{ change: 'added' as const, path: evil }, { change: 'deleted' as const, path: 'old.ts' }], fileCount: 120,
+    commits: [{ hash: '0123456789abcdef', subject: evil }, { hash: 'fedcba9876543210', subject: 'Merge T2: List', merge: 'T2' }], commitCount: 2,
+  };
+  const page = await openRun(stoppedRun({ kind: 'stray_changes', foundBy: 'T2', running: ['T3', 'T4'], repos: [be] }));
+  assert.equal(page.text('#runWaitTitle'), 'Write plan: there are changes outside the task');
+  const card = page.text('#runCards .ask');
+  for (const text of ['after task T2', 'T3, T4', 'be', 'C:/w/be', '2 new commits', '0123456789ab', evil, 'merge of task T2 by the hub', '120 uncommitted files', '− old.ts', '118 more']) {
+    assert.ok(card.includes(text), `${text} in ${card}`);
+  }
+  assert.equal(page.$('[data-evil]'), null);
+  assert.equal(page.$('#runCards [data-act="commit_changes"]').disabled, false);
+
+  const broken = { repoId: 'fe', worktree: 'C:/w/fe', confirmed: 'c', files: [], fileCount: 0, commits: [], commitCount: 0, blocked: '저장소 fe: git 연결이 끊김' };
+  const other = await openRun(stoppedRun({ kind: 'stray_changes', running: [], repos: [be, broken] }), { language: 'ko' });
+  assert.equal(other.$('#runCards [data-act="commit_changes"]').disabled, true);
+  assert.equal(other.$('#runCards [data-act="recheck"]').disabled, false);
+  assert.match(other.text('#runCards .ask'), /저장소 fe: git 연결이 끊김[^]*커밋하고 계속 불가: fe 저장소를 먼저 바로잡아야 함/);
 });

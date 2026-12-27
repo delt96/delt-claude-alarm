@@ -1,5 +1,5 @@
 import { $, keyed, refreshTimes, setText } from './dom.js';
-import { artifactName, mainPathOf, nodeOf, planTasksOf, reworkRange, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
+import { artifactName, hasLeftovers, mainPathOf, nodeOf, planTasksOf, reworkRange, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
 import { isCopiedWait, pauseActions, rulingsReady, rulingValue, runActions, taskPauseActions } from './flow-rules.js';
 import { actionName } from './flow-text.js';
 import { formatDuration } from './format.js';
@@ -123,12 +123,39 @@ function approveHtml(run, { nodeId, pause }) {
 
 const leftHtml = (items) => factsHtml([factHtml(t('dock.left'), `<ul class="left">${items.join('')}</ul>`)]);
 
+const MARKS = { added: '+', changed: '~', deleted: '−' };
+
+function strayRepoHtml({ repoId, worktree, files, fileCount, commits, commitCount, blocked }) {
+  const rows = (items, count) => [...items, count > items.length && esc(t('dock.strayMore', { n: count - items.length }))].filter(Boolean).join('<br>');
+  const commitHtml = ({ hash, subject, merge }) => `<code>${esc(hash.slice(0, 12))}</code> ${esc(subject)}${merge === undefined ? '' : ` ${toneHtml('note', t('dock.strayMerge', { task: merge }))}`}`;
+  const fileHtml = ({ path, change }) => `<code>${esc(`${MARKS[change] ?? ''} ${path}`)}</code>`;
+  return [
+    factHtml(t('dock.repo'), `<b>${esc(repoId)}</b><br><code>${esc(worktree)}</code>`),
+    blocked && factHtml(t('dock.strayBlocked'), toneHtml('bad', blocked)),
+    commitCount > 0 && factHtml(t('dock.strayCommits', { n: commitCount }), rows(commits.map(commitHtml), commitCount)),
+    fileCount > 0 && factHtml(t('dock.strayFiles', { n: fileCount }), rows(files.map(fileHtml), fileCount)),
+  ].filter(Boolean);
+}
+
+function strayHtml(run, { pause: { repos, foundBy, running } }) {
+  const found = esc(foundBy === undefined ? t('dock.strayBefore') : t('dock.strayAfter', { task: foundBy }));
+  const beside = running.length > 0 ? `<br>${esc(t('dock.strayRunning', { tasks: running.join(', ') }))}` : '';
+  return `<p>${esc(t('dock.strayNote'))}</p>${factsHtml([factHtml(t('dock.strayFound'), found + beside), ...repos.flatMap(strayRepoHtml)])}`;
+}
+
+// repos is only in runs over several repositories: those whose source changed.
+function sourceHtml(run, { pause: { repos } }) {
+  const rows = repos ? repos.map(({ repoId, repoPath }) => `<b>${esc(repoId)}</b><br><code>${esc(repoPath)}</code>`) : [`<code>${esc(run.repoPath ?? run.repoId)}</code>`];
+  return `<p>${esc(t('dock.repoNote'))}</p>${factsHtml(rows.map((row) => factHtml(t('dock.repo'), row)))}`;
+}
+
 // What each kind of stop shows above its buttons
 const STOPS = {
   approve: approveHtml,
   failure: (run, { pause }) => factsHtml([factHtml(t('dock.error'), asIs(pause.error))]),
   recovery: (run, { pause }) => factsHtml([factHtml(t('dock.reason'), asIs(pause.reason))]),
-  repo_changed: (run) => `<p>${esc(t('dock.repoNote'))}</p>${factsHtml([factHtml(t('dock.repo'), `<code>${esc(run.repoPath ?? run.repoId)}</code>`)])}`,
+  repo_changed: sourceHtml,
+  stray_changes: strayHtml,
   review_exhausted: (run, { pause }) => leftHtml(pause.findings.map((finding) => `<li>${findingHtml(finding)}</li>`)),
   loop_max: (run, { pause }) => leftHtml(pause.remaining.map((text) => `<li class="lines">${esc(text)}</li>`)),
   limit_wait: (run, stop) => limitHtml(limitOf(run, stop), (action, look) => buttonHtml(action, look, stop)),
@@ -188,7 +215,7 @@ function endedHtml(run) {
   return `<div class="ended"><b>${esc(t(`dock.ended.${result}`))}</b><span class="muted num">${esc(formatDuration(run.finishedAt - run.createdAt))}</span>`
     + `<span class="ended-acts">${report ? `<button class="txt" type="button" data-doc="${esc(report.id)}">${esc(t('dock.readReport'))}</button>` : ''}`
     + `${state.runs[run.id]?.shown ? `<button class="txt" type="button" data-act="close">${esc(t('dock.closeCard'))}</button>` : ''}`
-    + `${run.worktree || run.branch ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span></div>`;
+    + `${hasLeftovers(run) ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span></div>`;
 }
 
 // The chat step that is current: visit is there while it waits for the person, who names the AI that is answering.

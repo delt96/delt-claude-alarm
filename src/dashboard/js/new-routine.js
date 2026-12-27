@@ -10,7 +10,7 @@ import { request, wordsOf } from './request.js';
 import { needMeta } from './routine-meta.js';
 import { routineName, selectRun } from './runs.js';
 import { isWriting } from './sessions.js';
-import { openSettings } from './settings.js';
+import { groupRefusal, openSettings, passFocus } from './settings.js';
 import { state } from './state.js';
 import { phasesOf } from './strip.js';
 import { esc } from './text.js';
@@ -25,41 +25,86 @@ function readLast() {
   try { return JSON.parse(localStorage.getItem(LAST_STORAGE_KEY)) ?? {}; } catch { return {}; }
 }
 
-function saveLast({ defId, repoId, docDirId }) {
-  try { localStorage.setItem(LAST_STORAGE_KEY, JSON.stringify({ defId, repoId, docDirId })); } catch {}
+function saveLast(last) {
+  try { localStorage.setItem(LAST_STORAGE_KEY, JSON.stringify(last)); } catch {}
+}
+
+const groupsOf = (meta) => meta?.repoGroups ?? [];
+const checkedRepos = () => state.newRun.repoIds ?? [];
+// In the order of the list, whatever was checked first: the first one stands for the run.
+const inListOrder = (meta, ids) => meta.repos.filter((id) => ids.includes(id));
+const isSameSet = (a, b) => a.length === b.length && a.every((id) => b.includes(id));
+
+// Both what is shown as pressed and the name that is sent
+function chosenGroup(meta) {
+  const group = groupsOf(meta).find(({ id }) => id === state.newRun.groupId);
+  return group && isSameSet(group.repoIds, checkedRepos()) ? group : null;
 }
 
 // Only what has not been chosen yet is filled in: a push must not turn the choice into another one right before Start.
 function fillChoices(meta) {
   const { newRun, routineMeta } = state;
   if (newRun.docDirId !== null && !meta.docDirs.includes(newRun.docDirId)) newRun.docsShown = true;
-  if (newRun.recheck && !routineMeta.outdated && !routineMeta.reading) {
-    newRun.recheck = false;
+  if (!routineMeta.outdated && !routineMeta.reading) {
+    if (!routineMeta.error) {
+      newRun.added = [];
+      if (!groupsOf(meta).some(({ id }) => id === newRun.groupId)) newRun.groupId = null;
+      if (newRun.recheck) dropGoneChoices(meta);
+    }
     // After a failed read this is over too: the next one can come with a push, right before Start.
-    if (!routineMeta.error) dropGoneChoices(meta);
+    newRun.recheck = false;
   }
-  const added = newRun.added && meta.repos.find((id) => newRun.added.includes(id));
-  if (added) Object.assign(newRun, { repoId: added, added: null });
   const last = readLast();
   const first = (ids, wanted) => (ids.includes(wanted) ? wanted : ids[0] ?? null);
   newRun.defId ??= first(startableIds(meta), last.defId);
-  if (!newRun.added) newRun.repoId ??= first(meta.repos, last.repoId);
+  if (!newRun.repoIds && meta.repos.length) {
+    const before = inListOrder(meta, Array.isArray(last.repoIds) ? last.repoIds : [last.repoId]);
+    newRun.repoIds = before.length ? before : [meta.repos[0]];
+    if (groupsOf(meta).some(({ id }) => id === last.groupId)) newRun.groupId ??= last.groupId;
+  }
   newRun.docDirId ??= first(meta.docDirs, last.docDirId);
 }
 
 function dropGoneChoices(meta) {
   const { newRun } = state;
   if (!startableIds(meta).includes(newRun.defId)) newRun.defId = null;
-  if (!meta.repos.includes(newRun.repoId)) newRun.repoId = null;
+  const left = inListOrder(meta, checkedRepos());
+  if (left.length < checkedRepos().length) Object.assign(newRun, left.length ? { repoIds: left } : { repoIds: null, repoChosen: false });
   if (!meta.docDirs.includes(newRun.docDirId)) newRun.docDirId = null;
+}
+
+// Not one that was just added: the list that holds it has not been read yet.
+const isGone = (id) => !state.newRun.added.includes(id) && !state.routineMeta.value.repos.includes(id);
+
+// Why the checked repositories cannot start. With several these are the rules of multiProblems() in src/flow/engine.ts.
+function repoProblems(meta) {
+  if (!meta?.repos.length) return [];
+  const ids = checkedRepos();
+  if (!ids.length) return [t('routine.groupNoRepo')];
+  const gone = ids.filter(isGone);
+  const problems = gone.length ? [t('start.repoGone', { ids: gone.join(', ') })] : [];
+  if (ids.length < 2) return problems;
+  const alike = ids.filter((id) => ids.some((other) => other !== id && other.toLowerCase() === id.toLowerCase()));
+  if (alike.length) problems.push(t('start.sameFolder', { ids: alike.join(', ') }));
+  const { def } = meta.flows.find(({ id }) => id === state.newRun.defId) ?? {};
+  // Also a step that is not on the way from the start: a later one can send the run back to it.
+  const loops = (def?.nodes ?? []).filter(({ kind, implement }) => kind === 'implement' && implement?.mode === 'loop');
+  if (loops.length) problems.push(t('start.loopOneRepo', { steps: loops.map(({ id, label }) => label || id).join(', ') }));
+  return problems;
 }
 
 // What Start would send, or null while it cannot start
 function startBody() {
-  const { newRun: { defId, repoId, docDirId, starting, recheck }, routineMeta: { value: meta, reading } } = state;
+  const { newRun: { defId, docDirId, starting, recheck }, routineMeta: { value: meta, reading } } = state;
   const instruction = $('#startRequest').value;
   if (starting || (recheck && reading) || !meta || !instruction.trim() || !startableIds(meta).includes(defId)) return null;
-  return meta.repos.includes(repoId) && meta.docDirs.includes(docDirId) ? { defId, instruction, repoId, docDirId } : null;
+  const repoIds = inListOrder(meta, checkedRepos());
+  // One that was just added is not in the list yet.
+  if (!repoIds.length || repoIds.length < checkedRepos().length || repoProblems(meta).length) return null;
+  if (!meta.docDirs.includes(docDirId)) return null;
+  if (repoIds.length === 1) return { defId, instruction, repoId: repoIds[0], docDirId };
+  const group = chosenGroup(meta);
+  return { defId, instruction, repoIds, ...(group && { repoGroupName: group.name }), docDirId };
 }
 
 function drawNotes({ value: meta, error }) {
@@ -108,7 +153,7 @@ function drawSelect(select, ids, chosen) {
 
 function drawRepoBox(meta) {
   const { open } = state.repoAdds.new;
-  const needed = !!meta && !meta.repos.length && !state.newRun.added;
+  const needed = !!meta && !meta.repos.length && !state.newRun.added.length;
   const shown = state.canConfigure && (open || needed);
   $('#startRepoAdd').hidden = !shown;
   $('#startAddRepo').hidden = !state.canConfigure || shown;
@@ -117,17 +162,60 @@ function drawRepoBox(meta) {
   drawRepoAdd('new', { disabled: false });
 }
 
-function drawStart() {
-  const { starting, error, holders } = state.newRun;
-  lock($('#startGo'), startBody() === null);
-  setText($('#startGo'), t(starting ? 'start.going' : 'start.go'));
-  const held = holders.flatMap((id) => state.runs[id] ?? []);
-  const why = held.length ? t('start.held') : error && t('start.failed', { reason: wordsOf(error) });
-  $('#startError').hidden = !error;
-  setText($('#startWhy'), why || '');
-  keyed($('#startHolders'), held, {
+function drawGroups(meta) {
+  const groups = groupsOf(meta);
+  const chosen = chosenGroup(meta);
+  $('#startGroupRow').hidden = !groups.length;
+  const list = $('#startGroups');
+  // What can change is not in the markup, so that a button keeps the focus.
+  keyed(list, groups, { key: ({ id }) => id, html: ({ id }) => `<button class="btn" type="button" data-group="${esc(id)}"></button>` });
+  [...list.children].forEach((button, i) => {
+    setText(button, groups[i].name);
+    button.title = groups[i].repoIds.join(', ');
+    button.setAttribute('aria-pressed', String(groups[i] === chosen));
+  });
+}
+
+function drawRepos(meta) {
+  const ids = checkedRepos();
+  const list = $('#startRepos');
+  keyed(list, meta?.repos ?? [], {
+    key: (id) => id, html: (id) => `<label><input type="checkbox" data-pick="${esc(id)}"><span>${esc(id)}</span></label>`,
+  });
+  for (const box of list.querySelectorAll('input')) box.checked = ids.includes(box.dataset.pick);
+}
+
+function drawNaming(meta) {
+  const { naming } = state.newRun;
+  const ids = checkedRepos();
+  const saving = !!naming?.saving;
+  const isNew = state.canConfigure && ids.length > 1 && !groupsOf(meta).some(({ repoIds }) => isSameSet(repoIds, ids));
+  const complete = !!meta && ids.every((id) => meta.repos.includes(id));
+  $('#startSaveGroup').hidden = !isNew || !complete || !!naming;
+  $('#startGroupForm').hidden = !naming || !(isNew || saving);
+  setText($('#startGroupError'), wordsOf(naming?.error));
+  lock($('#startGroupName'), saving);
+  lock($('#startGroupSave'), saving || !complete || !$('#startGroupName').value.trim());
+  lock($('#startGroupCancel'), saving);
+}
+
+function drawBusy() {
+  const ids = checkedRepos();
+  const busy = Object.values(state.runs)
+    .filter(({ finishedAt, repoId, repoIds = [repoId] }) => finishedAt === undefined && repoIds.some((id) => ids.includes(id)));
+  $('#startBusy').hidden = !busy.length;
+  keyed($('#startBusyRuns'), busy, {
     key: ({ id }) => id, html: ({ id, title }) => `<button class="txt" type="button" data-run="${esc(id)}">${esc(title || id)}</button>`,
   });
+}
+
+function drawStart() {
+  const { starting, error } = state.newRun;
+  lock($('#startGo'), startBody() === null);
+  setText($('#startGo'), t(starting ? 'start.going' : 'start.go'));
+  keyed($('#startBlocked'), repoProblems(state.routineMeta.value), { key: (problem) => problem, html: (problem) => `<p>${esc(problem)}</p>` });
+  $('#startError').hidden = !error;
+  setText($('#startError'), error ? t('start.failed', { reason: wordsOf(error) }) : '');
 }
 
 export function drawNewRoutine() {
@@ -139,9 +227,11 @@ export function drawNewRoutine() {
   drawNotes(routineMeta);
   drawChoices(meta?.flows ?? []);
   drawRepoBox(meta);
-  const { repoId, docDirId, docsShown } = state.newRun;
-  drawSelect($('#startRepo'), meta?.repos ?? [], repoId);
-  $('#startRepo').hidden = !meta?.repos.length;
+  drawGroups(meta);
+  drawRepos(meta);
+  drawNaming(meta);
+  drawBusy();
+  const { docDirId, docsShown } = state.newRun;
   drawSelect($('#startDoc'), meta?.docDirs ?? [], docDirId);
   $('#startDocs').hidden = !(meta?.docDirs.length > (docsShown ? 0 : 1));
   drawStart();
@@ -149,8 +239,55 @@ export function drawNewRoutine() {
 
 // What was refused belongs to what was chosen then.
 function choose(choice) {
-  Object.assign(state.newRun, choice, { error: null, holders: [] });
+  const { newRun } = state;
+  Object.assign(newRun, choice, { error: null });
+  if (choice.repoIds && newRun.naming) newRun.naming.error = null;
   refresh('new');
+}
+
+function checkRepo({ checked, dataset: { pick } }) {
+  const others = checkedRepos().filter((id) => id !== pick && !isGone(id));
+  choose({ repoIds: checked ? [...others, pick] : others, repoChosen: true });
+}
+
+function pressGroup(id) {
+  const { repoIds } = groupsOf(state.routineMeta.value).find((group) => group.id === id);
+  choose({ repoIds: [...repoIds], groupId: id, repoChosen: true, added: [], naming: null });
+}
+
+function openNaming() {
+  state.newRun.naming = { saving: false, error: null };
+  $('#startGroupName').value = '';
+  refresh('new');
+  $('#startGroupName').focus();
+}
+
+function closeNaming() {
+  state.newRun.naming = null;
+  refresh('new');
+  passFocus($('#startSaveGroup'));
+}
+
+async function saveGroup() {
+  const { newRun, routineMeta } = state;
+  const { naming } = newRun;
+  const name = $('#startGroupName').value.trim();
+  const repoIds = inListOrder(routineMeta.value, checkedRepos());
+  Object.assign(naming, { saving: true, error: null });
+  refresh('new');
+  const { id, error } = await request('/api/settings/features/flow/repo-groups', { name, repoIds });
+  Object.assign(naming, { saving: false, error: error ? groupRefusal(error) : null });
+  if (error) return refresh('new');
+  const meta = routineMeta.value;
+  // Shown at once. The list that is read next has it as the hub keeps it.
+  if (!groupsOf(meta).some((group) => group.id === id)) meta.repoGroups = [...groupsOf(meta), { id, name, repoIds }];
+  routineMeta.outdated = true;
+  // Whoever has pressed a group meanwhile has chosen that one.
+  if (newRun.naming !== naming) return refresh('new');
+  Object.assign(newRun, { naming: null, groupId: id, repoChosen: true });
+  refresh('new');
+  const button = [...$('#startGroups').children].find(({ dataset }) => dataset.group === id);
+  if (button) passFocus(button);
 }
 
 function openRun(id) {
@@ -161,13 +298,14 @@ async function start() {
   const { newRun } = state;
   const body = startBody();
   if (!body) return;
-  Object.assign(newRun, { starting: true, error: null, holders: [] });
+  const last = { defId: body.defId, repoIds: body.repoIds ?? [body.repoId], groupId: newRun.groupId, docDirId: body.docDirId };
+  Object.assign(newRun, { starting: true, error: null });
   refresh('new');
-  const { run, error = null, runs = [] } = await request('/api/flows/runs', body);
-  Object.assign(newRun, { starting: false, error, holders: runs });
+  const { run, error = null } = await request('/api/flows/runs', body);
+  Object.assign(newRun, { starting: false, error });
   const box = $('#startRequest');
   if (!error) {
-    saveLast(body);
+    saveLast(last);
     newRun.docsShown = false;
     if (box.value === body.instruction) box.value = '';
   }
@@ -178,21 +316,23 @@ async function start() {
 
 async function addRepo(body, isDropped) {
   const { newRun, repoAdds, routineMeta } = state;
-  newRun.repoChosen = false;
   const answer = await request('/api/settings/features/flow/repos', body);
   // Whoever typed one that is there already wanted to use it. Of several that were picked none has been added then.
   const ids = answer.error ? body.path !== undefined && answer.id !== undefined && [answer.id] : answer.ids;
   if (!ids) return answer;
-  if (!isDropped()) {
-    if (!newRun.repoChosen) choose({ repoId: null, added: ids });
-    repoAdds.new.open = false;
-  }
   // A read that goes on is followed by another one: the hub tells of the change before it answers.
   if (!routineMeta.reading && !ids.every((id) => routineMeta.value?.repos.includes(id))) routineMeta.outdated = true;
+  if (!isDropped()) {
+    // What nobody has chosen, but was only filled in, gives way.
+    const before = newRun.repoChosen ? checkedRepos().filter((id) => !isGone(id)) : [];
+    repoAdds.new.open = false;
+    choose({ repoIds: [...new Set([...before, ...ids])], added: [...newRun.added, ...ids], repoChosen: true });
+  }
   refresh('new');
   // Whoever has opened the box again meanwhile is writing in it.
   if (!isDropped() && [document.body, ...$('#startRepoAdd').querySelectorAll('*')].includes(document.activeElement)) {
-    $($('#startRepo').hidden ? '#startAddRepo' : '#startRepo').focus();
+    const box = [...$('#startRepos').querySelectorAll('input')].find(({ dataset }) => ids.includes(dataset.pick));
+    (box ?? $('#startAddRepo')).focus();
   }
   return { ids };
 }
@@ -235,10 +375,25 @@ export function initNewRoutine() {
     state.repoAdds.new.parts.path.focus();
   });
   $('#startAddClose').addEventListener('click', closeRepoAdd);
-  $('#startRepo').addEventListener('change', ({ target }) => choose({ repoId: target.value, added: null, repoChosen: true }));
+  $('#startGroups').addEventListener('click', ({ target }) => {
+    const id = target.closest('[data-group]')?.dataset.group;
+    if (id !== undefined) pressGroup(id);
+  });
+  $('#startRepos').addEventListener('change', ({ target }) => checkRepo(target));
+  $('#startSaveGroup').addEventListener('click', openNaming);
+  $('#startGroupName').addEventListener('input', () => {
+    // A composition that is broken off by hiding the box still ends with an input.
+    if (state.newRun.naming) state.newRun.naming.error = null;
+    refresh('new');
+  });
+  $('#startGroupName').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing && !event.repeat) $('#startGroupSave').click();
+  });
+  $('#startGroupSave').addEventListener('click', saveGroup);
+  $('#startGroupCancel').addEventListener('click', closeNaming);
   $('#startDoc').addEventListener('change', ({ target }) => choose({ docDirId: target.value }));
   $('#startGo').addEventListener('click', start);
-  $('#startHolders').addEventListener('click', ({ target }) => {
+  $('#startBusyRuns').addEventListener('click', ({ target }) => {
     const id = target.closest('[data-run]')?.dataset.run;
     if (id !== undefined) openRun(id);
   });

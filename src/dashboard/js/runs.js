@@ -1,3 +1,4 @@
+import { repoLabel, reposTitle } from './flow-model.js';
 import { formatDuration } from './format.js';
 import { t } from './i18n.js';
 import { placeRuns, runRow } from './list.js';
@@ -26,7 +27,8 @@ export function runResult({ status }) {
   return { done: 'run.done', cancelled: 'run.cancelled' }[status] ?? 'run.aborted';
 }
 
-const sourceOf = (card) => `${routineName(card)} · ${card.repoId}`;
+const sourceOf = (card) => `${routineName(card)} · ${repoLabel(card)}`;
+export const reposTitleHtml = (card) => (reposTitle(card) ? ` title="${esc(reposTitle(card))}"` : '');
 
 export function doingOf({ path, current, judging, tasks }) {
   const step = path.find(({ id }) => id === current)?.label ?? '';
@@ -41,20 +43,20 @@ function placeHtml({ path, current }) {
 
 export function runRowHtml(card, { id, wait, grip }) {
   const ended = card.finishedAt !== undefined;
-  const line = (text) => `<span class="row-line">${esc(text)}</span>`;
+  const line = (text, about = '') => `<span class="row-line"${about}>${esc(text)}</span>`;
   const name = `<button class="row-name" type="button" title="${esc(card.title)}">${esc(card.title)}</button>`;
   let rest;
   if (ended) {
     const close = esc(t('run.close'));
     const refused = closeErrorOf(card);
     rest = `<span class="row-side"><span class="row-unread num" role="img" hidden></span>${esc(t(runResult(card)))}</span>
-    ${line(`${sourceOf(card)} · ${formatDuration(card.finishedAt - card.createdAt)}`)}
+    ${line(`${sourceOf(card)} · ${formatDuration(card.finishedAt - card.createdAt)}`, reposTitleHtml(card))}
     <button class="row-close" type="button" title="${close}" aria-label="${close}">${CROSS}</button>${refused && `<span class="row-refused" role="alert">${esc(refused)}</span>`}`;
   } else {
     rest = (wait
       ? `<span class="row-side num" data-wait="${wait.since}"></span><span class="row-state" title="${esc(wait.text)}">${esc(wait.text)}</span>${placeHtml(card)}`
       : placeHtml(card) + line(doingOf(card)))
-      + miniStripHtml(card.path) + line(sourceOf(card));
+      + miniStripHtml(card.path) + line(sourceOf(card), reposTitleHtml(card));
   }
   return `<div class="row run${wait ? ' wait' : ''}${ended ? ' done' : ''}" data-id="${esc(id)}">${grip}${name}${rest}</div>`;
 }
@@ -125,7 +127,7 @@ function tellWaits(card) {
     state.runNotes.add(`${card.id} ${key}`);
     const title = reasonOf(card, wait);
     notify({
-      runId: card.id, title, message: card.title, source: sourceOf(card), level: LEVELS[wait.kind] ?? 'warning',
+      runId: card.id, title, message: card.title, source: sourceOf(card), repos: reposTitle(card), level: LEVELS[wait.kind] ?? 'warning',
       time: wait.autoOff ? card.updatedAt : wait.since, inChat: true,
       isOver: () => !state.runs[card.id]?.waits.some((other) => noteKey(other) === key),
     });
@@ -135,7 +137,7 @@ function tellWaits(card) {
 
 function tellDone(before, card) {
   if (!before || before.finishedAt !== undefined || card.finishedAt === undefined || card.status !== 'done') return;
-  notify({ runId: card.id, title: t('wait.done'), message: card.title, source: sourceOf(card), level: 'success', time: card.finishedAt, inChat: true });
+  notify({ runId: card.id, title: t('wait.done'), message: card.title, source: sourceOf(card), repos: reposTitle(card), level: 'success', time: card.finishedAt, inChat: true });
 }
 
 // Of the last question about an ended run, seen while it was being answered. One that the person stopped has no news.
@@ -145,7 +147,7 @@ function tellAnswered(before, card) {
   const isAnswer = asked.status === 'done';
   if (isAnswer && !runVisible(id)) state.unread[runRow(id)] = (state.unread[runRow(id)] ?? 0) + 1;
   notify({
-    runId: id, title: t(isAnswer ? 'note.answered' : 'note.askFailed'), message: card.title, source: sourceOf(card),
+    runId: id, title: t(isAnswer ? 'note.answered' : 'note.askFailed'), message: card.title, source: sourceOf(card), repos: reposTitle(card),
     level: isAnswer ? 'info' : 'error', time: card.updatedAt, inChat: true,
   });
 }
@@ -161,7 +163,7 @@ function takeRuns({ runs, pauseAt, problems }) {
     tellWaits(card);
   }
   for (const id of wantedRuns()) void readRunAgain(id);
-  refresh('sessions', 'notifications', 'reader');
+  refresh('sessions', 'notifications', 'reader', 'new');
 }
 
 function takeRun({ run, card }) {
@@ -174,7 +176,7 @@ function takeRun({ run, card }) {
   tellDone(before, card);
   tellAnswered(before, card);
   tellWaits(card);
-  refresh('sessions', 'notifications', 'run');
+  refresh('sessions', 'notifications', 'run', 'new');
 }
 
 // The saved order keeps the runs: they have their places again once routines are back on.

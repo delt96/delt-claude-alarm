@@ -3,7 +3,7 @@ import type { Language, LanguageSetting } from './language.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
 import type { FlowCard } from '../flow/card.js';
 import type { DecisionInput } from '../flow/engine.js';
-import type { SwitchableAi } from '../flow/policy.js';
+import type { RepoGroup, SwitchableAi } from '../flow/policy.js';
 import type { Ai, FlowRun, PauseAt } from '../flow/types.js';
 
 export const SESSION_STATUSES = ['idle', 'working', 'waiting_input'] as const;
@@ -230,6 +230,7 @@ export interface FlowConfigInput {
   enabled?: boolean;
   combos?: unknown;
   repos?: unknown;
+  repoGroups?: unknown;
   docDirs?: unknown;
   commands?: unknown;
   allowFullAccessImplement?: unknown;
@@ -253,6 +254,8 @@ export interface FeatureState {
     pauseAt: PauseAt;
     /** Only the ones the policy accepts */
     repos: Array<{ id: string; path: string }>;
+    /** Only the ones the policy accepts */
+    repoGroups: RepoGroup[];
   };
 }
 

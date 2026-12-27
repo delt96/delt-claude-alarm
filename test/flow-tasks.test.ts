@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { effectiveDeps, filesOverlap, parsePlanTasks, PLAN_TASK_FORMAT, wholeAsOneTask } from '../src/flow/tasks.js';
+import { effectiveDeps, filesOverlap, parsePlanTasks, PLAN_TASK_FORMAT, planTaskFormat, wholeAsOneTask } from '../src/flow/tasks.js';
 
 const simplePlan = '### T1: 준비\n설정 파일을 작성한다.\n완료 조건: 설정을 읽을 수 있다.';
 
-function parseErrors(markdown: string) {
-  const result = parsePlanTasks(markdown);
+function parseErrors(markdown: string, repoIds?: string[]) {
+  const result = parsePlanTasks(markdown, repoIds);
   if (result.ok) assert.fail('Expected the plan to be rejected');
   return result.errors;
 }
@@ -236,4 +236,60 @@ test('effectiveDeps makes a task without 의존 depend on the one before it', ()
   const task = (id: string, deps?: string[]) => ({ id, title: id, body: '', done: 'x', ...(deps ? { deps } : {}) });
   const m = effectiveDeps([task('T1'), task('T2', []), task('T3')]);
   assert.deepEqual([...m], [['T1', []], ['T2', []], ['T3', ['T2']]]);
+});
+
+const repos = ['uzbek-backend', 'uzbek-frontend'];
+
+test('the format instruction is unchanged without repositories and adds the 저장소 rules with them', () => {
+  assert.equal(planTaskFormat(), PLAN_TASK_FORMAT);
+  assert.equal(planTaskFormat([]), PLAN_TASK_FORMAT);
+  const format = planTaskFormat(repos);
+  assert.match(format, /`저장소: uzbek-backend`/);
+  assert.match(format, /uzbek-backend, uzbek-frontend/);
+  assert.match(format, /`파일:`[^\n]*상대 경로/);
+});
+
+test('parses a 저장소 line into repoId and leaves it out of the body', () => {
+  for (const line of ['저장소: uzbek-frontend', '\u3000저장소 ：\u3000uzbek-frontend\u00A0', '저장소: `uzbek-frontend`']) {
+    const r = parsePlanTasks(`### T1: 가\n${line}\n본문\n파일: src/a.ts\n완료 조건: 끝`, repos);
+    assert.deepEqual(r, { ok: true, tasks: [{ id: 'T1', title: '가', body: '본문', done: '끝', files: ['src/a.ts'], repoId: 'uzbek-frontend' }] });
+  }
+});
+
+test('rejects a task without a 저장소 line at its heading, also when the completion condition is missing', () => {
+  const missing = parseErrors('### T1: 가\n저장소: uzbek-backend\n완료 조건: 끝\n### T2: 나\n완료 조건: 끝', repos);
+  assert.deepEqual(missing.map((e) => e.line), [4]);
+  assert.match(missing[0].message, /T2 .*저장소.*uzbek-backend, uzbek-frontend/);
+
+  const both = parseErrors('### T1: 가\n본문', repos);
+  assert.deepEqual(both.map((e) => e.line), [1, 1]);
+  assert.ok(both.some((e) => e.message.includes('완료 조건')) && both.some((e) => e.message.includes('저장소')));
+
+  const fenced = parseErrors('### T1: 가\n```\n저장소: uzbek-backend\n```\n완료 조건: 끝', repos);
+  assert.deepEqual(fenced.map((e) => e.line), [1]);
+});
+
+test('rejects an empty, unknown, differently cased or repeated 저장소 value at its own line', () => {
+  const errorsOf = (lines: string) => parseErrors(`### T1: 가\n${lines}\n완료 조건: 끝`, repos);
+  for (const value of ['', ' \u200B', '``', ',']) {
+    const errors = errorsOf(`저장소:${value}`);
+    assert.deepEqual(errors.map((e) => e.line), [2]);
+    assert.match(errors[0].message, /비어 있습니다.*uzbek-backend, uzbek-frontend/);
+  }
+  for (const value of ['other', 'Uzbek-Backend', '없음']) {
+    const errors = errorsOf(`저장소: ${value}`);
+    assert.deepEqual(errors.map((e) => e.line), [2]);
+    assert.ok(errors[0].message.includes(value) && errors[0].message.includes('uzbek-backend, uzbek-frontend'));
+  }
+  for (const value of ['uzbek-backend, uzbek-frontend', '`uzbek-backend`，`uzbek-frontend`']) {
+    const errors = errorsOf(`저장소: ${value}`);
+    assert.deepEqual(errors.map((e) => e.line), [2]);
+    assert.match(errors[0].message, /하나만/);
+  }
+  assert.deepEqual(errorsOf('저장소: uzbek-backend\n저장소: uzbek-frontend').map((e) => e.line), [3]);
+});
+
+test('keeps a 저장소 line in the body when no repositories are given', () => {
+  const r = parsePlanTasks('### T1: 가\n저장소: 아무거나\n완료 조건: 끝');
+  assert.deepEqual(r, { ok: true, tasks: [{ id: 'T1', title: '가', body: '저장소: 아무거나', done: '끝' }] });
 });

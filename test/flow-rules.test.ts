@@ -5,8 +5,10 @@ import { FlowEngine } from '../src/flow/engine.js';
 import { isCopiedWait as isCopiedForHub, waitLists as waitListsOfHub } from '../src/flow/limit-wait.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { reviewersOf as reviewersForHub, roleLabel } from '../src/flow/roles.js';
+import { commitsIn, hasLeftovers as isLeftForHub, onlyRootLeft as onlyRootForHub } from '../src/flow/run-repos.js';
 import { isOpenQuestion } from '../src/flow/run-questions.js';
 import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, RunQuestion, StepState } from '../src/flow/types.js';
+import { repoLabel as labelForHub, type RepoNames } from '../src/shared/hub-text.js';
 import { questionOf } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import { limitView, limitWaitView, modelChoices } from '../src/dashboard/js/flow-limits.js';
@@ -1070,4 +1072,103 @@ test('a model that may not write cannot be picked and says why', () => {
   assert.deepEqual(usable(build(true), { writesAllowed: false }), { ais: [], whys: ['구현 전체 권한이 꺼져 있음'] });
   const picked = (role: object) => viewOf(build(true), 'build', { picks: [JSON.stringify(role)] }).lists[0].value;
   assert.deepEqual([picked(NEON), picked(OPUS)], ['', JSON.stringify(OPUS)], 'a pick that is no longer allowed is dropped');
+});
+
+test('changes outside the tasks offer a commit, another look and a stop, and no commit where the repository is not right', () => {
+  const stray = (blocked?: string) => ({
+    kind: 'stray_changes', running: [], repos: [{ repoId: 'be', worktree: 'w' }, { repoId: 'fe', worktree: 'w', ...(blocked && { blocked }) }],
+  });
+  const sent = (actions: any[]) => actions.map((a) => [a.id, a.label, a.via, a.blocked]);
+  const expected = (blocked: string | null) => [
+    ['commit_changes', '커밋하고 계속', 'decision', blocked], ['recheck', '다시 확인', 'resolve', null], ['abort', '중단', 'resolve', null],
+  ];
+  const { run, nodeId } = parallelRun();
+  for (const [reason, blocked] of [[undefined, null], ['x', 'fe 저장소를 먼저 바로잡아야 함']] as const) {
+    assert.deepEqual(sent(pauseActions(paused(run, nodeId, stray(reason)), run)), expected(blocked));
+    const step: any = run.steps[nodeId];
+    step.tasks = { T1: { status: 'awaiting', pause: { ...stray(reason), visit: 7 } } };
+    const actions = taskPauseActions(run, step, 'T1');
+    assert.deepEqual(sent(actions), expected(blocked));
+    assert.deepEqual(actions.map((a: any) => [a.taskId, a.visit])[0], ['T1', 7]);
+  }
+});
+
+test('between two tasks the step has stopped, not the next task, and an answer not carried out cannot be skipped', () => {
+  const { run, nodeId } = parallelRun();
+  const step: any = paused(run, nodeId, { kind: 'stray_changes', running: [], foundBy: 'T1', repos: [] });
+  step.tasksDone = ['T1'];
+  assert.deepEqual(taskRows(run, nodeId).slice(0, 2).map((r: any) => r.status), ['완료', '대기']);
+  assert.equal(stepStatusText(step), '작업 밖의 변경 확인');
+  step.strayAnswers = [{ repoId: 'be', running: [] }];
+  step.pause = { visit: 4, kind: 'failure', error: 'x' };
+  assert.equal(find(pauseActions(step, run), 'skip').blocked, '확인한 변경의 처리가 남아 있음');
+});
+
+const HASH = (letter: string) => letter.repeat(40);
+
+/** Ended, over the repositories api, web and app */
+function reposRun(over: Partial<FlowRun> = {}): FlowRun {
+  const repo = (repoId: string) => ({ repoId, repoKey: repoId, repoPath: repoId, state: 'ready' as const, worktree: `C:/wt/run1/${repoId}`, branch: 'flow/run1', baseCommit: HASH('0'), confirmedHead: HASH('0') });
+  return sddRun({ repoId: 'api', repos: ['api', 'web', 'app'].map(repo), status: 'done', finishedAt: NOW, ...over });
+}
+
+test('the page names the repositories of a run the way the hub does', () => {
+  const cards: RepoNames[] = [
+    { repoId: 'api' }, { repoId: 'api', repoIds: ['api'], repoGroupName: 'All' }, { repoId: 'api', repoIds: ['api', 'web', 'app'] },
+    { repoId: 'api', repoIds: ['api', 'web'], repoGroupName: 'All' },
+  ];
+  for (const language of ['ko', 'en'] as const) {
+    setLanguageSetting(language);
+    assert.deepEqual(cards.map(model.repoLabel), cards.map((card) => labelForHub(language, card)));
+  }
+  assert.deepEqual(cards.map(model.reposTitle), ['', '', 'api, web, app', 'api, web']);
+});
+
+test('a run over several repositories has something to clean up until the folder around them is gone', () => {
+  const cleaned = reposRun().repos!.map((repo) => ({ ...repo, state: 'cleaned' as const, worktree: undefined, branch: undefined }));
+  const runs = [
+    reposRun(), reposRun({ repos: [cleaned[0], ...reposRun().repos!.slice(1)] }), reposRun({ repos: cleaned }),
+    reposRun({ repos: cleaned, worktree: undefined }), reposRun({ repos: cleaned, worktree: undefined, branch: undefined }), sddRun(),
+  ];
+  assert.deepEqual(runs.map(model.hasLeftovers), runs.map(isLeftForHub));
+  assert.deepEqual(runs.map(model.onlyRootLeft), runs.map(onlyRootForHub));
+  assert.deepEqual(runs.slice(0, 5).map((run) => ids(runActions(run))), [['cleanup'], ['cleanup'], ['cleanup'], ['cleanup'], []]);
+});
+
+test('the state of a repository counts its recorded commits once and tells of changes that are in no call', () => {
+  const run = reposRun();
+  const [api, web, app] = run.repos!;
+  run.steps.implement.attempts = [
+    { ...attempt('confirmed'), repoId: 'api', checkpoint: { commits: [HASH('a'), HASH('b')], artifactIds: [] } },
+    { ...attempt('confirmed'), repoWork: { api: { headBefore: HASH('b'), status: 'committed', commits: [HASH('b'), HASH('c')] }, web: { headBefore: HASH('0'), status: 'unchanged', commits: [] } } },
+  ];
+  web.confirmedHead = HASH('d');
+  const states = () => run.repos!.map((repo) => model.repoStateText(run, repo));
+  assert.deepEqual(states(), ['커밋 3개', '변경 있음', '변경 없음']);
+  const { attempts } = run.steps.implement;
+  assert.equal(new Set(attempts.flatMap((a) => commitsIn(run, a, 'api'))).size, 3, 'as the hub reads them');
+  Object.assign(api, { state: 'cleaned' });
+  Object.assign(app, { state: 'planned' });
+  assert.deepEqual(states(), ['정리됨', '변경 있음', '만들다 멈춤']);
+  Object.assign(run, { status: 'running', finishedAt: undefined, worktree: undefined });
+  assert.equal(states()[2], '만드는 중');
+});
+
+test('the tasks of a run over several repositories name theirs, and one task over all of them is not done side by side', () => {
+  const { run, nodeId } = parallelRun();
+  run.definition.nodes.find(({ id }) => id === nodeId)!.implement = { mode: 'parallel' };
+  assert.deepEqual(taskRows(run, nodeId).map((r: any) => r.repoId).filter(Boolean), []);
+  run.repos = reposRun().repos;
+  const tasks = run.artifacts[0].tasks!;
+  tasks.forEach((task, at) => { task.repoId = ['api', 'web'][at % 2]; });
+  run.steps[nodeId].tasks = { T1: { status: 'merged', failures: 0, conflictRounds: 0, keptBranches: [] } } as any;
+  assert.deepEqual(taskRows(run, nodeId).slice(0, 3).map((r: any) => [r.repoId, r.status]), [['api', '합침'], ['web', '대기'], ['api', '대기']]);
+
+  run.artifacts = [];
+  delete run.steps[nodeId].tasks;
+  const row = () => { const [{ status, repoId }] = taskRows(run, nodeId); return [status, repoId]; };
+  run.steps[nodeId].attempts = [{ ...attempt('running'), taskId: 'T1', role: 'implement' }];
+  assert.deepEqual(row(), ['진행', undefined]);
+  run.steps[nodeId].tasksDone = ['T1'];
+  assert.deepEqual(row(), ['완료', undefined]);
 });

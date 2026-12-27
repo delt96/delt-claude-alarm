@@ -30,7 +30,13 @@ const SWITCHES = {
     allow: () => window.confirm(`${t('routine.fullAccessAsk')}\n\n${t('routine.fullAccessNote')}`),
   },
 };
-const NOTED = ['codex', 'agy', 'flow', 'ais', 'repos', 'fullAccess'];
+const NOTED = ['codex', 'agy', 'flow', 'ais', 'repos', 'repoGroups', 'fullAccess'];
+// The hub words what it refuses in English only.
+const GROUP_REFUSALS = {
+  'Enter a name': 'edit.nameNeeded',
+  'Choose at least one repository': 'routine.groupNoRepo',
+  'Repository group not found': 'routine.groupGone',
+};
 
 export function settingsTab(wanted, canConfigure) {
   return TABS.includes(wanted) && (wanted !== 'routine' || canConfigure) ? wanted : 'general';
@@ -73,6 +79,8 @@ export function featureView(features, logins, busy) {
     gemini: row('gemini', gemini.on, !gemini.installed && !gemini.on),
     pauseAt: row('pauseAt', true, false),
     repos: row('repos', true, false, !flow.repos.length && t('routine.noRepos')),
+    repoGroups: row('repoGroups', true, !flow.repos.length,
+      !flow.repos.length ? t('routine.groupsNeedRepo') : !flow.repoGroups.length && t('routine.noGroups')),
     fullAccess: row('fullAccess', flow.fullAccess, false, t('routine.fullAccessNote')),
   };
 }
@@ -101,8 +109,14 @@ async function readFeatures() {
 function takeFeatures(features) {
   const { settings } = state;
   settings.features = features;
-  if (features.flow.enabled) return;
+  if (features.flow.enabled) {
+    const picked = settings.groupEdit?.picked ?? new Set();
+    // The hub refuses a group with a repository that is gone.
+    for (const id of picked) if (!features.flow.repos.some((repo) => repo.id === id)) picked.delete(id);
+    return;
+  }
   settings.pauseEdits = {};
+  settings.groupEdit = null;
   state.repoAdds.settings.picker = null;
 }
 
@@ -168,6 +182,60 @@ async function removeRepo(id) {
   await changeFeature('repos', true, 'flow/repos/delete', { id }, (error) => { adds.error = error; });
 }
 
+export function groupRefusal(error) {
+  const [, id] = /^Repository not found: (.+)$/.exec(error.text) ?? [];
+  if (id) return { key: 'routine.groupRepoGone', params: { id } };
+  return Object.hasOwn(GROUP_REFUSALS, error.text) ? { key: GROUP_REFUSALS[error.text] } : error;
+}
+
+const changeGroups = (path, body) => changeFeature('repoGroups', true, path, body,
+  (error) => state.settings.errors.set('repoGroups', groupRefusal(error)));
+
+function editGroup(group) {
+  const { settings } = state;
+  const { id, name, repoIds } = group ?? { id: null, name: '', repoIds: [] };
+  if (!settings.groupEdit || settings.groupEdit.id !== id) {
+    settings.groupEdit = { id, was: name, name, picked: new Set(repoIds) };
+    settings.errors.delete('repoGroups');
+  }
+  refresh('settings');
+  $('#repoGroupName').focus();
+}
+
+// For a button that replaces what was pressed. It may be locked until the settings have been read again, and lock() then
+// gives it the focus. Whoever has gone on to another control keeps the focus there.
+export function passFocus(button) {
+  const { activeElement: held, body } = document;
+  if (held && held !== body && !held.disabled && !held.closest('[hidden]')) return;
+  if (button.disabled) state.lockedFocus = button;
+  else button.focus();
+}
+
+function closeGroup() {
+  const { settings } = state;
+  const { id } = settings.groupEdit;
+  settings.groupEdit = null;
+  refresh('settings');
+  const opener = [...$('#repoGroupList').querySelectorAll('[data-edit]')].find(({ dataset }) => dataset.edit === id);
+  passFocus(opener ?? $('#repoGroupNew'));
+}
+
+async function saveGroup() {
+  const { settings } = state;
+  const { groupEdit } = settings;
+  const { id, name, picked } = groupEdit;
+  const { error } = await changeGroups('flow/repo-groups', { ...(id !== null && { id }), name, repoIds: [...picked] });
+  if (!error && settings.groupEdit === groupEdit) closeGroup();
+}
+
+async function removeGroup(id) {
+  const { settings } = state;
+  if ((await changeGroups('flow/repo-groups/delete', { id })).error) return;
+  if (settings.groupEdit?.id === id) settings.groupEdit = null;
+  refresh('settings');
+  passFocus($('#repoGroupNew'));
+}
+
 async function saveLanguage() {
   const { settings } = state;
   const language = $('#language').value;
@@ -231,6 +299,55 @@ function drawRepos(repos, disabled) {
   });
 }
 
+function drawGroups(groups, disabled) {
+  const { groupEdit } = state.settings;
+  const list = $('#repoGroupList');
+  lock($('#repoGroupNew'), disabled);
+  // What can change is not in the markup, so that the buttons of a group that was edited keep the focus.
+  keyed(list, groups, {
+    key: ({ id }) => id,
+    html: ({ id }) => `<li><div><b></b><p class="muted"></p></div><button class="txt" type="button" data-edit="${esc(id)}"></button><button class="txt" type="button" data-rm="${esc(id)}"></button></li>`,
+  });
+  [...list.children].forEach((row, i) => {
+    const { id, name, repoIds } = groups[i];
+    setText(row.querySelector('b'), name);
+    setText(row.querySelector('p'), repoIds.join(', '));
+    if (groupEdit?.id === id) row.setAttribute('aria-current', 'true');
+    else row.removeAttribute('aria-current');
+    for (const [act, word, label] of [['edit', 'common.edit', 'routine.editGroup'], ['rm', 'edit.delete', 'routine.deleteGroup']]) {
+      const button = row.querySelector(`[data-${act}]`);
+      setText(button, t(word));
+      button.setAttribute('aria-label', t(label, { name }));
+      lock(button, disabled);
+    }
+  });
+}
+
+function drawGroupEdit(repos, disabled) {
+  const { groupEdit, busy } = state.settings;
+  const form = $('#repoGroupForm');
+  form.hidden = !groupEdit;
+  if (!groupEdit) return;
+  const { id, was, name, picked } = groupEdit;
+  const saving = busy.has('repoGroups');
+  const box = $('#repoGroupName');
+  form.setAttribute('aria-label', id === null ? t('routine.newGroup') : t('routine.editGroup', { name: was }));
+  // Writing the same text again would move the caret.
+  if (box.value !== name) box.value = name;
+  lock(box, saving);
+  const choices = $('#repoGroupRepos');
+  keyed(choices, repos, {
+    key: (repo) => repo.id,
+    html: (repo) => `<label title="${esc(repo.path)}"><input type="checkbox" data-pick="${esc(repo.id)}"><span>${esc(repo.id)}</span></label>`,
+  });
+  for (const choice of choices.querySelectorAll('input')) {
+    choice.checked = picked.has(choice.dataset.pick);
+    lock(choice, saving);
+  }
+  lock($('#repoGroupSave'), disabled || !name.trim() || !picked.size);
+  lock($('#repoGroupCancel'), saving);
+}
+
 // Nothing that can be typed in is drawn anew: a push may arrive at any time.
 function drawFeatures() {
   const { features, errors, loadError } = state.settings;
@@ -246,11 +363,13 @@ function drawFeatures() {
     lock($(`#feature-${row}`), view[row].disabled);
   }
   for (const row of NOTED) if (view[row]) setText($(`#feature-${row}-note`), view[row].note);
-  for (const row of [...Object.keys(SWITCHES), 'pauseAt']) setText($(`#feature-${row}-error`), wordsOf(errors.get(row)));
+  for (const row of [...Object.keys(SWITCHES), 'pauseAt', 'repoGroups']) setText($(`#feature-${row}-error`), wordsOf(errors.get(row)));
   drawRepoAdd('settings', { disabled: !view.repos || view.repos.disabled });
   if (!view.repos) return;
   drawPauses(features.flow.pauseAt, view.pauseAt.disabled);
   drawRepos(features.flow.repos, view.repos.disabled);
+  drawGroups(features.flow.repoGroups, view.repoGroups.disabled);
+  drawGroupEdit(features.flow.repos, view.repoGroups.disabled);
 }
 
 function showTab(name) {
@@ -320,6 +439,33 @@ export function initSettings() {
   $('#repoList').addEventListener('click', ({ target }) => {
     const id = target.closest('button')?.dataset.rm;
     if (id !== undefined) void removeRepo(id);
+  });
+  $('#repoGroupNew').addEventListener('click', () => editGroup(null));
+  $('#repoGroupList').addEventListener('click', ({ target }) => {
+    const { edit, rm } = target.closest('button')?.dataset ?? {};
+    if (rm !== undefined) void removeGroup(rm);
+    if (edit !== undefined) editGroup(state.settings.features.flow.repoGroups.find(({ id }) => id === edit));
+  });
+  $('#repoGroupName').addEventListener('input', ({ target }) => {
+    const { groupEdit } = state.settings;
+    // A composition that is broken off by hiding the box still ends with an input.
+    if (!groupEdit) return;
+    groupEdit.name = target.value;
+    refresh('settings');
+  });
+  $('#repoGroupName').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing && !event.repeat) $('#repoGroupSave').click();
+  });
+  $('#repoGroupRepos').addEventListener('change', ({ target }) => {
+    const { picked } = state.settings.groupEdit;
+    if (target.checked) picked.add(target.dataset.pick);
+    else picked.delete(target.dataset.pick);
+    refresh('settings');
+  });
+  $('#repoGroupSave').addEventListener('click', saveGroup);
+  $('#repoGroupCancel').addEventListener('click', () => {
+    state.settings.errors.delete('repoGroups');
+    closeGroup();
   });
   initRepoAdd('settings', {
     root: $('#repoRow'),

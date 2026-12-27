@@ -77,6 +77,16 @@ test('tasks are counted only while an implementation that has them is the curren
   assert.equal(flowCard(run).tasks, undefined);
 });
 
+test('without a plan, several repositories are one task that a parallel step counts as done by the step', () => {
+  const repos = ['be', 'fe'].map((id) => ({ repoId: id, repoKey: id, repoPath: id, state: 'ready' as const }));
+  const run = plannedRun({ repos, artifacts: [] });
+  assert.deepEqual(flowCard(run).tasks, { done: 0, total: 1 });
+  run.steps.implement.tasksDone = ['T1'];
+  assert.deepEqual(flowCard(run).tasks, { done: 1, total: 1 });
+  delete run.repos;
+  assert.deepEqual(flowCard(run).tasks, { done: 0, total: 1 }, 'a single run counts its merges');
+});
+
 test('the title is the first line with something in it', () => {
   assert.equal(titleOf('\n\n## 버전 번호를 바꾼다\n본문'), '버전 번호를 바꾼다');
   assert.equal(titleOf(' ###\r\n 다음 줄 \r\n'), '다음 줄');
@@ -150,4 +160,14 @@ test('an answer changes the card but does not make it wait', () => {
   assert.deepEqual(card.asked, { id: 'q2', status: 'done' });
   assert.deepEqual(card.waits, []);
   assert.equal(flowCard(finishedRun()).asked, undefined);
+});
+
+test('the card names every repository of the run', () => {
+  const { repoId, repoIds, ...single } = flowCard(plannedRun());
+  assert.deepEqual([repoId, repoIds, 'repoGroupName' in single], ['repo', ['repo'], false]);
+
+  const repos = ['be', 'fe', 'portal'].map((id) => ({ repoId: id, repoKey: id, repoPath: id, state: 'ready' as const }));
+  const multi = flowCard(plannedRun({ repoId: 'be', repos }));
+  assert.deepEqual([multi.repoId, multi.repoIds, 'repoGroupName' in multi], ['be', ['be', 'fe', 'portal'], false]);
+  assert.equal(flowCard(plannedRun({ repoId: 'be', repos, repoGroupName: '상원 전체' })).repoGroupName, '상원 전체');
 });

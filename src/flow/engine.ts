@@ -21,10 +21,14 @@ import { containedRealPath } from './paths.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
-import type { RunStore } from './run-store.js';
-import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, lastCheckpoint, notCompleted, planTasksOf, recordRuled, ruledBy, skippedReview, unendedFailure, waitOrFailure,
+  awaitsCommitIn, findRepo, folderNameProblems, hasLeftovers, isBuildCall, isMultiRepo, isStartUnfinished, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, runRepos,
+  usesRepo,
+} from './run-repos.js';
+import type { RunStore } from './run-store.js';
+import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
+import {
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, notCompleted, planTasksOf, recordRuled, reposSection, ruledBy, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
   workBefore,
   type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
 } from './steps.js';
@@ -32,10 +36,10 @@ import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
   AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
-  Pause, PauseAt, PlanTask, ReviewFinding, RoleList, RoleOverride, StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
+  Pause, PauseAt, PlanTask, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
-import type { WorktreeOps } from './worktree.js';
+import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
 
 export type DocsWriter = (docDirPath: string, fileName: string, text: string) => string;
 
@@ -68,7 +72,11 @@ export type AskResult = { ok: true; answer: string } | { ok: false; error: strin
 export type StartInput = {
   defId: string;
   instruction: string;
-  repoId: string;
+  // One of the two: repoIds with a single entry starts the same run as repoId.
+  repoId?: string;
+  repoIds?: string[];
+  // Kept only when a saved group has this name and exactly these repositories.
+  repoGroupName?: string;
   docDirId: string;
   startKind?: 'chat' | 'write' | 'implement';
   priorArtifact?: string;
@@ -77,7 +85,7 @@ export type StartInput = {
 export type DecisionInput = {
   nodeId: string;
   visit: number;
-  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model';
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model' | 'commit_changes';
   artifactVersion?: number;
   comment?: string;
   reworkTo?: string;
@@ -92,6 +100,11 @@ type LimitPick = { list: number; role: { ai: Ai; model: string; effort: string }
 export type LimitChoice = { visit: number; taskId?: string } & ({ action: 'use'; picks: LimitPick[] } | { action: 'ignore' } | { action: 'auto'; on: boolean });
 type DecisionRecord = Omit<FlowRun['decisions'][number], 'active' | 'at'>;
 type TaskChange = (s: StepState, t: TaskState, r: FlowRun) => void;
+
+type MultiRun = FlowRun & { repos: RunRepo[] };
+type Source = { repoId: string; repoPath: string };
+// How a run begins once its worktrees are there.
+type Opening = { startId: string; skipped: string[]; docDirPath: string; priorArtifact?: string };
 
 type Signal = { promise: Promise<void>; resolve: () => void };
 
@@ -114,6 +127,7 @@ type AskTicket = {
   nodeId: string;
   lane?: string;
   taskId?: string;
+  repoId?: string;
   attemptId: string;
   askKey: string;
   cwd: string;
@@ -158,6 +172,12 @@ const cutOf = (signal: AbortSignal) => new Promise<null>((resolve) => {
 
 const DEFAULT_WORKTREE: WorktreeOps = {
   repositoryKey: worktreeOps.repositoryKey,
+  readRepositoryKey: worktreeOps.readRepositoryKey,
+  runLocation: worktreeOps.runLocation,
+  tasksFolder: worktreeOps.tasksFolder,
+  makeFlowFolder: worktreeOps.makeFlowFolder,
+  checkOwnership: worktreeOps.checkOwnership,
+  runWorktreeState: worktreeOps.runWorktreeState,
   createRunWorktree: worktreeOps.createRunWorktree,
   snapshotRepo: worktreeOps.snapshotRepo,
   headOf: worktreeOps.headOf,
@@ -167,7 +187,9 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   commitsSince: worktreeOps.commitsSince,
   diffStatSince: worktreeOps.diffStatSince,
   diffSummary: worktreeOps.diffSummary,
+  writeDiff: worktreeOps.writeDiff,
   removeRunWorktree: worktreeOps.removeRunWorktree,
+  removeRunFolders: worktreeOps.removeRunFolders,
   taskLocation: worktreeOps.taskLocation,
   createTaskWorktree: worktreeOps.createTaskWorktree,
   mergeTask: worktreeOps.mergeTask,
@@ -176,6 +198,12 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   abortLeftoverMerge: worktreeOps.abortLeftoverMerge,
   isAncestor: worktreeOps.isAncestor,
   mergeCommitOf: worktreeOps.mergeCommitOf,
+  findMerge: worktreeOps.findMerge,
+  readChanges: worktreeOps.readChanges,
+  commitParts: worktreeOps.commitParts,
+  branchCommits: worktreeOps.branchCommits,
+  commitTree: worktreeOps.commitTree,
+  matchIndex: worktreeOps.matchIndex,
 };
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -261,9 +289,9 @@ function newSignal(): Signal {
 // A dead context's waiters would otherwise wake at once on every call and spin a loop that races them.
 const NEVER: Signal = { promise: new Promise<void>(() => {}), resolve: () => {} };
 
-// Held until the run is finished and no call it made may still be running (abandoned counts as let go).
-export function holdsRepo(run: FlowRun): boolean {
-  return run.finishedAt === undefined || attemptsOf(run).some(isOpen);
+// A call that may still be running can write to the run's folders (abandoned counts as ended).
+function hasOpenCalls(run: FlowRun): boolean {
+  return attemptsOf(run).some(isOpen);
 }
 
 // A finished run keeps no task running and no task decision open.
@@ -296,6 +324,22 @@ function endTaskWaits(r: FlowRun, s: StepState, liveSide: ReadonlySet<string>, n
 
 // Finished work whose merge failed: retrying it merges again instead of building the task over.
 const mergeLeft = (t: TaskState) => t.worktree !== undefined && t.stage === undefined && (t.rework === undefined || t.rework.keptBranch !== undefined);
+
+// Only noted here. The step carries it out in the turn of the merges, one of which can be under way right now.
+function answerStray(s: StepState, { repos, foundBy, running }: StrayPause, approved: boolean, taskId?: string): void {
+  const answered = new Set(repos.map(({ repoId }) => repoId));
+  s.strayAnswers = [
+    ...(s.strayAnswers ?? []).filter(({ repoId }) => !answered.has(repoId)),
+    ...repos.map(({ repoId, head, tree }) => ({
+      repoId, ...(taskId !== undefined && { taskId }), ...(approved && { approved: { head: head!, tree: tree! } }), ...(foundBy !== undefined && { foundBy }), running,
+    })),
+  ];
+}
+
+function requireApprovable({ repos }: StrayPause): void {
+  const blocked = repos.flatMap((repo) => repo.blocked ?? []);
+  if (blocked.length > 0) throw conflict(`커밋하고 계속할 수 없음: ${blocked.join('\n')}`);
+}
 
 function emptyStep(nodeId: string): StepState {
   return { nodeId, status: 'pending', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
@@ -338,7 +382,6 @@ export class FlowEngine extends EventEmitter {
   private readonly caps: typeof AGENT_CAPS;
   private readonly wt: WorktreeOps;
   private readonly newId: () => string;
-  private readonly reservations = new Map<string, Set<string>>();
   private readonly busy = new Set<string>();
   private readonly active = new Map<string, LiveContext>();
   private readonly sideCalls = new Map<string, CallRegistry>();
@@ -346,7 +389,9 @@ export class FlowEngine extends EventEmitter {
   private readonly conductorQueue = new Map<string, Promise<void>>();
   private readonly tickets = new Map<string, AskTicket>();
   private readonly again = new Set<string>();
+  // Runs whose worktrees are being made, or taken away again after a start that broke off.
   private readonly creating = new Set<string>();
+  private readonly starts = new Set<Promise<unknown>>();
   private readonly calls = new Set<Promise<unknown>>();
   private readonly judgments = new Set<Promise<void>>();
   private readonly questions: RunQuestions;
@@ -386,9 +431,12 @@ export class FlowEngine extends EventEmitter {
   async start(input: StartInput): Promise<FlowRun> {
     if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
     const policy = this.deps.policy();
-    const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = isRecord(input) ? input : ({} as Partial<StartInput>);
+    const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact } = isRecord(input) ? input : ({} as Partial<StartInput>);
     if (!isSafeId(defId)) throw bad('작업 루틴 id가 올바르지 않음');
-    if (!isSafeId(repoId) || !isSafeId(docDirId)) throw bad('저장소·문서 폴더 id가 올바르지 않음');
+    if (repoId !== undefined && repoIds !== undefined) throw bad('repoId와 repoIds는 함께 쓸 수 없음');
+    const ids: unknown = repoIds ?? [repoId];
+    if (!Array.isArray(ids) || ids.length === 0 || !ids.every(isSafeId) || !isSafeId(docDirId)) throw bad('저장소·문서 폴더 id가 올바르지 않음');
+    if (repoGroupName !== undefined && typeof repoGroupName !== 'string') throw bad('저장소 묶음 이름이 올바르지 않음');
     if (typeof instruction !== 'string' || isBlank(instruction)) throw bad('작업 지시가 비어 있음');
     if (startKind !== undefined && startKind !== 'chat' && startKind !== 'write' && startKind !== 'implement') throw bad('시작 단계 종류가 올바르지 않음');
     if (priorArtifact !== undefined && (typeof priorArtifact !== 'string' || isBlank(priorArtifact))) throw bad('앞 산출물이 비어 있음');
@@ -407,38 +455,49 @@ export class FlowEngine extends EventEmitter {
         throw bad('시작 단계 앞에 사람 확인이 있어 그 단계부터 시작할 수 없음');
       }
     }
-    const problems = [...this.idProblems(policy, repoId, docDirId), ...this.startProblems(def, startId, policy)];
+    const multi = ids.length > 1;
+    const problems = [
+      ...this.idProblems(policy, [...new Set(ids)], docDirId), ...(multi ? this.multiProblems(def, ids) : []), ...this.startProblems(def, startId, policy),
+    ];
     if (problems.length > 0) throw bad(problems.join('\n'));
 
-    const repoPath = canonicalPath(policy.repoPath(repoId));
+    const sources = ids.map((id): Source => {
+      const repoPath = canonicalPath(policy.repoPath(id));
+      if (!repoPath) throw bad(`저장소 경로 없음: ${id}`);
+      return { repoId: id, repoPath };
+    });
     const docDirPath = canonicalPath(policy.docDirPath(docDirId));
-    if (!repoPath) throw bad(`저장소 경로 없음: ${repoId}`);
     if (!docDirPath) throw bad(`문서 폴더 경로 없음: ${docDirId}`);
-    let repoKey: string;
-    try {
-      repoKey = this.wt.repositoryKey(repoPath);
-    } catch (err) {
-      if (/not a git repository/i.test(messageOf(err))) throw bad(`git 저장소가 아님: ${repoId}`);
-      throw err;
-    }
-    const holders = this.reservations.get(repoKey);
-    if (holders?.size) throw new FlowError('conflict', `같은 저장소에서 끝나지 않은 실행이 있음: ${[...holders].join(', ')}`, { runs: [...holders] });
+    const [{ repoId: firstId, repoPath }] = sources;
+    const read = multi ? await this.readSources(sources) : undefined;
+    if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
+    const repoKey = read ? read[0].repoKey : this.sourceKey(sources[0]);
     const runId = this.newId();
-    this.reserve(repoKey, runId);
     const now = this.deps.now();
     const run: FlowRun = {
-      id: runId, rev: 0, defId, defName: def.name, definition: def, instruction, repoId, repoKey, repoPath, docDirId, docDirPath,
+      id: runId, rev: 0, defId, defName: def.name, definition: def, instruction, repoId: firstId, repoKey, repoPath, docDirId, docDirPath,
       status: 'running', current: startId, steps: Object.fromEntries(def.nodes.map((n) => [n.id, emptyStep(n.id)])),
       artifacts: [], chat: [], decisions: [], card: 'open', pauseSeq: 0, createdAt: now, updatedAt: now,
     };
+    const skipped = order.slice(0, order.indexOf(startId));
+    if (read) {
+      run.repos = read.map((repo) => ({ ...repo, state: 'planned', ...this.wt.runLocation(runId, repo.repoId) }));
+      run.branch = this.wt.runLocation(runId).branch;
+      if (policy.repoGroups().some((group) => group.name === repoGroupName && group.repoIds.length === ids.length
+        && group.repoIds.every((id) => ids.includes(id)))) run.repoGroupName = repoGroupName;
+      // The settings may have changed while the repositories were read.
+      const changed = this.runPaths(run, this.deps.policy()).problems;
+      if (changed.length > 0) throw bad(changed.join('\n'));
+    }
     this.creating.add(runId);
     try {
       this.afterWrite(this.deps.store.create(run));
     } catch (err) {
       this.creating.delete(runId);
-      this.unreserve(runId);
       throw err;
     }
+
+    if (isMultiRepo(run)) return this.whileMaking(runId, () => this.makeRepos(run, { startId, skipped, docDirPath, priorArtifact }));
 
     let made: Awaited<ReturnType<WorktreeOps['createRunWorktree']>>;
     try {
@@ -446,7 +505,7 @@ export class FlowEngine extends EventEmitter {
     } catch (err) {
       this.creating.delete(runId);
       this.closeStart(runId);
-      if (/not a git repository/i.test(messageOf(err))) throw bad(`git 저장소가 아님: ${repoId}`);
+      if (/not a git repository/i.test(messageOf(err))) throw bad(`git 저장소가 아님: ${firstId}`);
       throw err;
     }
     this.creating.delete(runId);
@@ -468,11 +527,237 @@ export class FlowEngine extends EventEmitter {
       r.worktree = made.worktree;
       r.branch = made.branch;
       r.baseCommit = made.baseCommit;
-      for (const id of order.slice(0, order.indexOf(startId))) r.steps[id].status = 'skipped';
+      for (const id of skipped) r.steps[id].status = 'skipped';
       if (prior) r.artifacts.push(prior);
     });
     this.wake(runId);
     return started;
+  }
+
+  private sourceKey({ repoId, repoPath }: Source): string {
+    try {
+      return this.wt.repositoryKey(repoPath);
+    } catch (err) {
+      if (/not a git repository/i.test(messageOf(err))) throw bad(`git 저장소가 아님: ${repoId}`);
+      throw err;
+    }
+  }
+
+  private async readSources(sources: Source[]): Promise<Array<Source & { repoKey: string; baseCommit: string }>> {
+    const read = await Promise.all(sources.map(async (source) => {
+      const { repoId, repoPath } = source;
+      let repoKey: string;
+      try {
+        repoKey = await this.wt.readRepositoryKey(repoPath);
+      } catch (err) {
+        throw bad(`git 저장소로 읽지 못함: ${repoId}\n${messageOf(err)}`);
+      }
+      try {
+        return { ...source, repoKey, baseCommit: await this.wt.headOf(repoPath) };
+      } catch (err) {
+        throw bad(`저장소의 기준 커밋을 읽지 못함(커밋이 하나도 없으면 쓸 수 없음): ${repoId}\n${messageOf(err)}`);
+      }
+    }));
+    for (const [at, { repoId, repoKey }] of read.entries()) {
+      const same = read.slice(0, at).find((other) => other.repoKey === repoKey);
+      if (same) throw bad(`같은 git 저장소라 함께 쓸 수 없음: ${same.repoId}, ${repoId}`);
+    }
+    return read;
+  }
+
+  // Beyond what a run in one repository needs. The start step does not matter for the loop: a rejection can lead back to a step before it.
+  private multiProblems(def: FlowDefinition, repoIds: string[]): string[] {
+    const loops = def.nodes.filter((node) => node.kind === 'implement' && node.implement?.mode === 'loop');
+    return [
+      ...folderNameProblems(repoIds),
+      ...loops.map((node) => `단계 "${stepName(node)}": 반복 구현은 저장소 하나로만 실행할 수 있음`),
+    ];
+  }
+
+  // No cleanup or recovery begins on the run meanwhile, and stop() waits for the work.
+  private async whileMaking<T>(runId: string, work: () => Promise<T>): Promise<T> {
+    this.creating.add(runId);
+    const making = work();
+    this.starts.add(making);
+    try {
+      return await making;
+    } finally {
+      this.creating.delete(runId);
+      this.starts.delete(making);
+    }
+  }
+
+  private async makeRepos({ id: runId, repos }: MultiRun, opening: Opening): Promise<FlowRun> {
+    let started: FlowRun | undefined;
+    try {
+      const root = this.wt.runLocation(runId).worktree;
+      this.saveFolderId(runId, root, this.wt.makeFlowFolder(root));
+      for (const [at, { repoId }] of repos.entries()) {
+        await this.makeRepo(runId, repos[at]);
+        if (this.stopped || this.mustGet(runId).finishedAt !== undefined) break;
+        const ready = (r: FlowRun) => {
+          const repo = findRepo(r, repoId)!;
+          repo.state = 'ready';
+          repo.confirmedHead = repo.baseCommit;
+        };
+        if (at < repos.length - 1) this.write(runId, ready);
+        else started = this.openRepos(runId, root, opening, ready);
+      }
+    } catch (err) {
+      await this.undoStart(runId);
+      throw this.withLeftovers(runId, err);
+    }
+    if (!started) {
+      await this.undoStart(runId);
+      return this.mustGet(runId);
+    }
+    this.wake(runId);
+    return started;
+  }
+
+  private async makeRepo(runId: string, { repoId, repoKey, repoPath, worktree, branch, baseCommit }: RunRepo): Promise<void> {
+    const folder = worktree!;
+    const save = (folderId: string) => this.saveFolderId(runId, folder, folderId);
+    try {
+      const folderId = this.wt.makeFlowFolder(folder);
+      save(folderId);
+      await this.wt.createRunWorktree(repoPath, runId, { repoId, folderId, baseCommit: baseCommit!, onRemade: save });
+      const found = await this.wt.checkOwnership(folder, this.mustGet(runId).folderIds?.[folder], repoKey, branch!);
+      if (found !== 'ok') throw new Error(`${OWNERSHIP_PROBLEM[found]}: ${folder}`);
+    } catch (err) {
+      throw new FlowError(err instanceof FlowError ? err.code : 'conflict', `저장소 ${repoId}의 worktree를 만들지 못함: ${messageOf(err)}`);
+    }
+  }
+
+  // Everything that makes the start complete goes into one save: restart recovery takes a run without a worktree path apart again.
+  private openRepos(runId: string, root: string, { startId, skipped, docDirPath, priorArtifact }: Opening, ready: (r: FlowRun) => void): FlowRun {
+    let prior: ArtifactRecord | undefined;
+    if (priorArtifact !== undefined) {
+      try {
+        prior = this.artifactRecord(this.mustGet(runId), startId, docDirPath, 'prior', priorArtifact);
+      } catch (err) {
+        throw bad(messageOf(err));
+      }
+    }
+    try {
+      return this.write(runId, (r) => {
+        ready(r);
+        r.worktree = root;
+        for (const id of skipped) r.steps[id].status = 'skipped';
+        if (prior) r.artifacts.push(prior);
+      });
+    } catch (err) {
+      if (prior) this.removeUnsaved(runId, prior);
+      throw err;
+    }
+  }
+
+  private saveFolderId(runId: string, folder: string, folderId: string): void {
+    this.write(runId, (r) => { (r.folderIds ??= {})[folder] = folderId; });
+  }
+
+  private async undoStart(runId: string): Promise<void> {
+    try {
+      await this.discardStart(runId);
+    } catch (err) {
+      logger.warn(`flow could not undo the start of ${runId}: ${messageOf(err)}`);
+    }
+    this.closeStart(runId);
+  }
+
+  // The run is closed by now, so whoever started it would not look there for what stayed.
+  private withLeftovers(runId: string, err: unknown): unknown {
+    const { leftovers = [] } = this.mustGet(runId);
+    if (leftovers.length === 0) return err;
+    if (!(err instanceof FlowError)) logger.error(`flow start of ${runId} failed:`, err);
+    const left = leftovers.map(({ repoId, folders, reason }) => {
+      const unnamed = folders.filter((folder) => !reason.includes(folder));
+      return `- ${repoId ?? '실행 폴더'}: ${reason}${unnamed.length > 0 ? ` (${unnamed.join(', ')})` : ''}`;
+    });
+    return new FlowError(
+      err instanceof FlowError ? err.code : 'conflict',
+      [messageOf(err), '만들던 것을 다 지우지 못함. 대시보드의 지난 실행에서 이 실행을 열어 정리할 수 있음:', ...left].join('\n'),
+      err instanceof FlowError ? err.details : undefined,
+    );
+  }
+
+  // Takes apart what a start that did not complete has made. What has to stay is recorded with the reason, for a later cleanup.
+  private async discardStart(runId: string): Promise<void> {
+    for (const repo of runRepos(this.mustGet(runId))) {
+      if (repo.state === 'cleaned') continue;
+      try {
+        await this.checkUnmoved(runId, repo);
+        await this.removeRepo(runId, repo);
+      } catch (err) {
+        this.noteLeftover(runId, messageOf(err), repo.repoId);
+      }
+    }
+    if (runRepos(this.mustGet(runId)).some(({ state }) => state !== 'cleaned')) return;
+    try {
+      await this.removeRunRoot(runId);
+    } catch (err) {
+      this.noteLeftover(runId, messageOf(err));
+    }
+  }
+
+  // No call has worked in a start that did not complete, so a commit on the branch is someone else's.
+  private async checkUnmoved(runId: string, repo: RunRepo): Promise<void> {
+    this.requireRepoPath(repo);
+    const { branch, branchHead, worktree } = await this.wt.runWorktreeState(repo.repoPath, runId, repo.repoId);
+    if (branchHead !== undefined && branchHead !== repo.baseCommit) {
+      throw conflict(`브랜치 ${branch}가 기준 커밋에서 움직여 지우지 않고 남김: ${worktree}`);
+    }
+  }
+
+  private requireRepoPath({ repoId, repoPath }: RunRepo): void {
+    const found = canonicalPath(repoPath);
+    if (!found || keyOf(found) !== keyOf(repoPath)) throw bad(`기록된 저장소 경로를 확인할 수 없음: ${repoId} (${repoPath})`);
+  }
+
+  private async removeRepo(runId: string, repo: RunRepo): Promise<void> {
+    const { repoId, repoKey, repoPath } = repo;
+    this.requireRepoPath(repo);
+    await this.wt.removeRunWorktree(repoPath, runId, { repoId, repoKey, folderIds: this.mustGet(runId).folderIds ?? {} });
+    const { worktree } = this.wt.runLocation(runId, repoId);
+    const tasks = this.wt.tasksFolder(runId, repoId);
+    this.write(runId, (r) => {
+      const cleaned = findRepo(r, repoId)!;
+      cleaned.state = 'cleaned';
+      delete cleaned.worktree;
+      delete cleaned.branch;
+      for (const folder of Object.keys(r.folderIds ?? {})) {
+        if (folder === worktree || folder === tasks || folder.startsWith(tasks + path.sep)) delete r.folderIds![folder];
+      }
+      this.dropLeftover(r, repoId);
+    });
+  }
+
+  // Only once every repository is cleaned. The branch name goes last: while it is there, the run still has something to clean up.
+  private async removeRunRoot(runId: string): Promise<void> {
+    const run = this.mustGet(runId);
+    await this.wt.removeRunFolders(runId, runRepos(run).map(({ repoId }) => repoId), run.folderIds ?? {});
+    this.write(runId, (r) => {
+      delete r.worktree;
+      delete r.branch;
+      delete r.folderIds;
+      delete r.leftovers;
+    });
+  }
+
+  /** Returns the folders that are still there */
+  private noteLeftover(runId: string, reason: string, repoId?: string): string[] {
+    const folders = [this.wt.runLocation(runId, repoId).worktree, this.wt.tasksFolder(runId, repoId)].filter((folder) => fs.existsSync(folder));
+    this.write(runId, (r) => {
+      this.dropLeftover(r, repoId);
+      (r.leftovers ??= []).push({ ...(repoId !== undefined && { repoId }), folders, reason });
+    });
+    return folders;
+  }
+
+  private dropLeftover(r: FlowRun, repoId?: string): void {
+    const left = (r.leftovers ?? []).filter((entry) => entry.repoId !== repoId);
+    if (left.length > 0) r.leftovers = left;
+    else delete r.leftovers;
   }
 
   hasLiveWork(): boolean {
@@ -589,14 +874,20 @@ export class FlowEngine extends EventEmitter {
     this.write(runId, (r) => { r.card = 'closed'; });
   }
 
-  async cleanup(runId: string): Promise<void> {
+  /** Without repoId, every repository of the run that is still there. One that cannot be removed does not keep the others. */
+  async cleanup(runId: string, repoId?: string): Promise<void> {
     const release = this.acquire(runId);
     try {
       const run = this.getRun(runId);
       if (this.creating.has(runId)) throw conflict('worktree 생성 중에는 정리할 수 없음');
       if (run.finishedAt === undefined) throw conflict('끝나지 않은 실행은 정리할 수 없음');
       if (isAsking(run)) throw conflict('질문에 답하는 중에는 정리할 수 없음');
-      if (holdsRepo(run) || run.questions?.some(isOpenQuestion)) throw conflict('종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음');
+      if (hasOpenCalls(run) || run.questions?.some(isOpenQuestion)) throw conflict('종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음');
+      if (repoId !== undefined && !usesRepo(run, repoId)) throw bad(`이 실행에 참여하지 않는 저장소: ${repoId}`);
+      if (isMultiRepo(run)) {
+        await this.whileMaking(runId, () => this.cleanRepos(runId, repoId));
+        return;
+      }
       const repoPath = canonicalPath(run.repoPath ?? run.repoKey);
       const expectedPath = run.repoPath ?? run.repoKey;
       if (!repoPath || keyOf(repoPath) !== keyOf(expectedPath)
@@ -616,6 +907,48 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
+  private async cleanRepos(runId: string, repoId?: string): Promise<void> {
+    const run = this.mustGet(runId);
+    const left = runRepos(run).filter((repo) => repo.state !== 'cleaned' && (repoId === undefined || repo.repoId === repoId));
+    if (!hasLeftovers(run) || (repoId !== undefined && left.length === 0)) return;
+    const failures: string[] = [];
+    const attempt = async (work: () => Promise<void>, of?: string) => {
+      // stop() only waits for a while, and another engine may take over the files after that.
+      if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
+      try {
+        await work();
+      } catch (err) {
+        const reason = messageOf(err);
+        const unnamed = this.noteLeftover(runId, reason, of).filter((folder) => !reason.includes(folder));
+        failures.push(`${of ?? '실행 폴더'}: ${reason}${unnamed.length > 0 ? ` (남은 폴더: ${unnamed.join(', ')})` : ''}`);
+      }
+    };
+    for (const repo of left) {
+      await attempt(async () => {
+        await this.saveLastCommit(runId, repo);
+        await this.removeRepo(runId, repo);
+      }, repo.repoId);
+    }
+    if (runRepos(this.mustGet(runId)).every(({ state }) => state === 'cleaned')) await attempt(() => this.removeRunRoot(runId));
+    if (failures.length > 0) throw conflict(`정리하지 못하고 남은 것이 있음\n${failures.join('\n')}`);
+  }
+
+  // Before the removal and only once, and not for a worktree that will be kept: a saved commit means that the removal has begun.
+  private async saveLastCommit(runId: string, repo: RunRepo): Promise<void> {
+    if (repo.lastCommit !== undefined) return;
+    const { repoId, repoKey, repoPath } = repo;
+    this.requireRepoPath(repo);
+    if (await this.wt.readRepositoryKey(repoPath) !== repoKey) throw conflict(`원본 저장소가 바뀌어 정리하지 않음: ${repoPath}`);
+    const { worktree, branch, folder, branchHead } = await this.wt.runWorktreeState(repoPath, runId, repoId);
+    if (branchHead === undefined) return;
+    if (folder) {
+      const found = await this.wt.checkOwnership(worktree, this.mustGet(runId).folderIds?.[worktree], repoKey, branch);
+      if (found !== 'ok' && found !== 'disconnected') return;
+    }
+    // The HEAD of a worktree that passed the check is this branch, and a disconnected one has no HEAD to read.
+    this.write(runId, (r) => { findRepo(r, repoId)!.lastCommit = branchHead; });
+  }
+
   preflight(def: FlowDefinition, fromNodeId: string): string[] {
     return this.startProblems(def, fromNodeId, this.deps.policy());
   }
@@ -631,16 +964,7 @@ export class FlowEngine extends EventEmitter {
   }
 
   private async recoverRuns(): Promise<void> {
-    // Synchronous up to here: a start that arrives while the checks below await must already see every reservation.
-    for (const run of this.deps.store.list()) {
-      if (!holdsRepo(run)) continue;
-      let key = run.repoKey;
-      if (!run.repoPath) {
-        try { key = this.wt.repositoryKey(run.repoKey); }
-        catch { /* Keep the recorded reservation when the repository is unavailable. */ }
-      }
-      this.reserve(key, run.id);
-    }
+    // Before the first await: a run that starts while the checks below wait must not be marked as interrupted.
     const changed = this.deps.store.markInterrupted();
     const runs = this.deps.store.list();
     for (const run of changed) this.afterWrite(run);
@@ -659,7 +983,11 @@ export class FlowEngine extends EventEmitter {
             }
           });
         }
-        if (recovering || attemptsOf(run).some(isOpen)) await this.inspect(run.id);
+        if (recovering || hasOpenCalls(run)) await this.inspect(run.id);
+        // Finished ones too: what their start had to leave may be removable by now.
+        // Not once the engine stops: stop() waits only for what had begun by then, and another engine may take over the files.
+        // Nor while a cleanup is at the same run: it removes the same folders.
+        if (!this.stopped && !this.creating.has(run.id) && isMultiRepo(run) && isStartUnfinished(run)) await this.whileMaking(run.id, () => this.discardStart(run.id));
       } catch (err) {
         problems.push(`${run.id}: ${messageOf(err)}`);
       }
@@ -695,6 +1023,7 @@ export class FlowEngine extends EventEmitter {
       for (const controller of registry.controllers.values()) controller.abort();
       for (const work of registry.inflight.values()) waits.push(work.catch(() => {}));
     }
+    waits.push(...[...this.starts].map((work) => work.catch(() => {})));
     waits.push(...this.questions.stopAll());
     // Saved before waiting: if the hub dies during the wait, the files already read as a restart would mark them.
     try {
@@ -995,6 +1324,19 @@ export class FlowEngine extends EventEmitter {
         });
         break;
       }
+      case 'commit_changes': {
+        if (pause.kind !== 'stray_changes') throw bad('확인할 변경이 있는 정지가 아님');
+        requireApprovable(pause);
+        if (resumeBlocked()) return;
+        this.write(runId, (r) => {
+          consume(r);
+          const s = r.steps[d.nodeId];
+          answerStray(s, pause, true);
+          s.status = 'running';
+          r.status = 'running';
+        });
+        break;
+      }
       case 'release': {
         if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
         this.write(runId, (r) => {
@@ -1014,7 +1356,7 @@ export class FlowEngine extends EventEmitter {
   }
 
   // Cancel and abort finish a run even while a call's end is unconfirmed; without this a call that stays unknown
-  // (or never got a handle) would hold the repository for good. A finished run has no pause, so the client sends
+  // (or never got a handle) would keep the run from being cleaned up for good. A finished run has no pause, so the client sends
   // the run's pauseSeq as the visit to keep an old screen from releasing.
   private releaseFinished(runId: string, run: FlowRun, d: DecisionInput): void {
     if (d.action !== 'release') throw conflict('이미 끝난 실행');
@@ -1049,6 +1391,19 @@ export class FlowEngine extends EventEmitter {
     const pause = step.pause;
     if (visit !== undefined && pause?.visit !== visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
 
+    if (action === 'recheck' && pause?.kind === 'stray_changes' && run.finishedAt === undefined) {
+      if (this.blockResume(runId, run, nodeId)) throw conflict(NOT_APPLIED);
+      this.write(runId, (r) => {
+        const s = r.steps[nodeId];
+        delete s.pause;
+        answerStray(s, pause, false);
+        s.status = 'running';
+        r.status = 'running';
+        r.decisions.push({ nodeId, visit: pause.visit, action, active: true, at: this.deps.now() });
+      });
+      this.wake(runId);
+      return;
+    }
     if (action === 'recheck' && pause?.kind !== 'limit_wait') {
       if (run.finishedAt === undefined && !pause) throw conflict('기다리는 정지가 없음');
       const liveSide = this.liveSideIds(runId);
@@ -1266,6 +1621,12 @@ export class FlowEngine extends EventEmitter {
         delete s.reviewRounds?.[taskId];
         (s.taskEvents ??= []).push({ at: this.deps.now(), taskId, kind: 'rework', detail: String(t.conflictRounds) });
       });
+    } else if (d.action === 'commit_changes' && pause.kind === 'stray_changes') {
+      requireApprovable(pause);
+      this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
+        t.status = 'merge_wait';
+        answerStray(s, pause, true, taskId);
+      });
     } else if (d.action === 'proceed' && pause.kind === 'review_exhausted') {
       this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
         t.status = 'merge_wait';
@@ -1333,7 +1694,14 @@ export class FlowEngine extends EventEmitter {
         await this.inspect(runId, { nodeId, taskId });
         return;
       }
-      if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
+      if (pause.kind === 'stray_changes') {
+        this.changeTask(runId, nodeId, taskId, answer, (s, t) => {
+          t.status = 'merge_wait';
+          answerStray(s, pause, false, taskId);
+        });
+        return;
+      }
+      if (pause.kind !== 'limit_wait') throw bad('다시 확인할 정지가 아님');
       this.keepAnswer(runId, answer);
       this.endWait(runId, run, nodeId, pause, taskId);
       return;
@@ -1473,6 +1841,7 @@ export class FlowEngine extends EventEmitter {
     // Skipping the whole step would leave task-branch commits unmerged, and the run cleanup deletes those branches.
     if (node?.kind === 'implement' && node.implement?.mode === 'parallel') return '동시에 구현 단계는 건너뛸 수 없음';
     if (run.steps[nodeId]?.attempts.some((a) => a.pendingCommit)) return '완료된 AI 작업의 커밋이 남아 있음';
+    if (run.steps[nodeId]?.strayAnswers?.length) return '확인한 변경의 처리가 남아 있음';
     if (pause?.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
     if (pause?.kind === 'limit_wait' && node?.kind !== 'review') return '한도 대기는 건너뛸 수 없음';
     if (pause?.kind === 'recovery' && !run.worktree) return 'worktree가 없어 건너뛸 수 없음(중단·정리만 가능)';
@@ -1599,12 +1968,19 @@ export class FlowEngine extends EventEmitter {
   }
 
   private async execute(runId: string, nodeId: string, fresh: boolean): Promise<{ outcome: StepOutcome; ctx?: LiveContext }> {
-    const run = this.mustGet(runId);
+    let run = this.mustGet(runId);
     const node = nodeOf(run.definition, nodeId)!;
-    const policy = this.deps.policy();
-    const { repoPath, docDir, problems } = this.runPaths(run, policy);
+    let paths = this.runPaths(run, this.deps.policy());
+    if (isMultiRepo(run) && paths.problems.length === 0) {
+      const found = await this.repoProblems(run, node.kind === 'implement');
+      run = this.mustGet(runId);
+      if (this.stopped || run.status !== 'running') return { outcome: { type: 'stale' } };
+      paths = this.runPaths(run, this.deps.policy());
+      paths.problems.push(...found);
+    }
+    const { repoPath, docDir, problems } = paths;
     if (problems.length) return { outcome: { type: 'pause', pause: this.permissionPause(problems) } };
-    if (!repoPath || !docDir || !run.worktree || !run.baseCommit) {
+    if (!repoPath || !docDir || runRepos(run).some((repo) => !repo.worktree || !repo.baseCommit) || !run.worktree) {
       return { outcome: { type: 'fail', error: '저장소·문서 폴더·worktree 정보가 없어 단계를 시작할 수 없음' } };
     }
     const ctx = this.makeContext(run, node, fresh, repoPath, docDir);
@@ -1616,6 +1992,23 @@ export class FlowEngine extends EventEmitter {
     } finally {
       if (this.active.get(runId) === ctx) this.active.delete(runId);
     }
+  }
+
+  // What runPaths cannot see: another repository put at the same path, and a worktree that is no longer the one the hub made.
+  private async repoProblems(run: MultiRun, writes: boolean): Promise<string[]> {
+    const held = new Set(Object.values(run.steps).flatMap((step) => [...heldRepos(step)]));
+    const found = await Promise.all(run.repos.map(async ({ repoId, repoKey, repoPath }) => {
+      try {
+        if (await this.wt.readRepositoryKey(repoPath) !== repoKey) return `저장소 ${repoId}: 원본 경로의 git 저장소가 시작할 때와 다름: ${repoPath}`;
+        // A person is asked about it already, and the work in the other repositories goes on.
+        if (!writes || held.has(repoId)) return null;
+        const head = await readRunHead(this.wt, run, repoId);
+        return head.ok ? null : head.problem;
+      } catch (err) {
+        return `저장소 ${repoId}: 상태를 확인하지 못함: ${messageOf(err)}`;
+      }
+    }));
+    return found.filter((problem) => problem !== null);
   }
 
   private applyOutcome(runId: string, nodeId: string, outcome: StepOutcome, retries: Map<string, number>): boolean {
@@ -1642,7 +2035,7 @@ export class FlowEngine extends EventEmitter {
         if (!run || !live(run)) return false;
         const node = nodeOf(run.definition, nodeId)!;
         const tasks = planTasksOf(run, nodeId, (record) => this.readArtifact(runId, record.id) ?? '');
-        const idle = idleStatus(tasks, run.steps[nodeId].tasks ?? {}, node.implement?.maxParallel ?? DEFAULT_MAX_PARALLEL);
+        const idle = stepIdle(run.steps[nodeId], tasks, node.implement?.maxParallel ?? DEFAULT_MAX_PARALLEL);
         if (idle !== 'awaiting' && idle !== 'limit_wait') return true;
         this.write(runId, (r) => {
           const s = r.steps[nodeId];
@@ -1708,8 +2101,9 @@ export class FlowEngine extends EventEmitter {
     if (lane !== undefined) return lane;
     if (pause.kind === 'review_exhausted' && 'taskId' in pause) return pause.taskId;
     const node = nodeOf(run.definition, nodeId);
-    if (pause.kind === 'failure' && node?.kind === 'implement' && node.implement?.mode !== 'parallel' && node.implement?.mode !== 'loop') {
-      return planTasksOf(run, nodeId).find((task) => !run.steps[nodeId].tasksDone.includes(task.id))?.id;
+    if (pause.kind === 'failure' && node?.kind === 'implement' && node.implement?.mode !== 'loop') {
+      const tasks = planTasksOf(run, nodeId);
+      return runsSideBySide(run, node, tasks) ? undefined : tasks.find((task) => !run.steps[nodeId].tasksDone.includes(task.id))?.id;
     }
     return undefined;
   }
@@ -1949,8 +2343,12 @@ export class FlowEngine extends EventEmitter {
     const ctx: LiveContext = {
       runId, node, fresh, repoPath, docDir, dead: false, aborting: false, controllers: new Map(), inflight: new Map(), changed: newSignal(),
       stopper, signal: stopper.signal,
+      repos: runRepos(run).map((repo) => ({ repoId: repo.repoId, worktree: repo.worktree!, repoPath: repo.repoPath, baseCommit: repo.baseCommit! })),
       worktree: run.worktree!,
-      baseCommit: run.baseCommit!,
+      get baseCommit() {
+        if (run.baseCommit === undefined) throw new Error('저장소마다 기준 커밋이 다른 실행이라 실행의 기준 커밋을 쓸 수 없음');
+        return run.baseCommit;
+      },
       wt: this.wt,
       now: () => this.deps.now(),
       run: () => this.mustGet(runId),
@@ -1970,9 +2368,12 @@ export class FlowEngine extends EventEmitter {
         a.outcome = patch.outcome;
         if (patch.error !== undefined) a.error = patch.error;
         if (patch.commits) {
+          delete a.error; // Of an earlier try at this commit.
           a.checkpoint.commits.push(...patch.commits);
           delete a.pendingCommit;
-          const rework = a.taskId && a.checkpoint.headBefore === undefined ? r.steps[nodeId].taskRework[a.taskId] : undefined;
+          const repo = a.repoId === undefined ? undefined : findRepo(r, a.repoId);
+          if (repo && patch.confirmedHead !== undefined) repo.confirmedHead = patch.confirmedHead;
+          const rework = a.taskId && !isBuildCall(a) ? r.steps[nodeId].taskRework[a.taskId] : undefined;
           if (rework?.pendingFix) {
             rework.recheckOf = rework.pendingFix.findings;
             delete rework.pendingFix;
@@ -2011,6 +2412,12 @@ export class FlowEngine extends EventEmitter {
         return work.finally(() => ctx.inflight.delete(key));
       },
       waitChange: () => ctx.changed.promise,
+      saveFolder: (folder, folderId) => {
+        this.write(runId, (r) => {
+          if (folderId !== undefined) (r.folderIds ??= {})[folder] = folderId;
+          else delete r.folderIds?.[folder];
+        });
+      },
       alive: () => {
         const current = this.deps.store.get(runId);
         return !!current && liveStep(current);
@@ -2079,9 +2486,11 @@ export class FlowEngine extends EventEmitter {
 
   private async askHelper(entry: AskTicket, roles: Assignee[], question: string, how: AskSetup): Promise<AskReply> {
     let launched = false;
+    const run = this.mustGet(entry.runId);
     const calling = this.startCall(entry.runId, entry.nodeId, {
-      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, `# 질문\n${question}`]), writes: false,
-      taskId: entry.taskId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
+      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, entry.repoId === undefined ? reposSection(run) : taskRepoSection(run, entry.repoId, entry.lane), `# 질문\n${question}`]), writes: false,
+      ...(isMultiRepo(run) && { readDirs: [run.worktree!] }),
+      taskId: entry.taskId, repoId: entry.repoId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
       timeoutMs: how.timeoutMs, signal: how.signal, onLaunch: () => { launched = true; },
     }, { step: how.live, attempt: how.live }, entry.registry);
     // The limit lookup and a launched call's own end can outlast the deadline; the reply does not wait for them.
@@ -2150,7 +2559,7 @@ export class FlowEngine extends EventEmitter {
     if (askable.length === 0 && !conducted) return null;
     const id = randomBytes(24).toString('hex');
     const askKey = implement?.mode === 'loop' && call.round !== undefined ? `loop-${call.round}` : call.taskId ?? 'fix';
-    this.tickets.set(id, { runId: run.id, nodeId, lane: call.lane, taskId: call.taskId, attemptId, askKey, cwd, controllers: new Set(), guard, registry });
+    this.tickets.set(id, { runId: run.id, nodeId, lane: call.lane, taskId: call.taskId, repoId: call.repoId, attemptId, askKey, cwd, controllers: new Set(), guard, registry });
     const command = (this.deps.askCommand ?? ['claude-alarm']).map((part) => `"${part}"`).join(' ');
     const args = `flow ask --ticket ${id} --helper <이름> --brief <질문 파일>`;
     const section = [
@@ -2264,14 +2673,27 @@ export class FlowEngine extends EventEmitter {
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
     if (!pick.ok) return { type: 'pause', pause: pick.pause };
     const { used, index, before, fellBack, override, ignored } = pick;
-    const startedBy = (r: ThreadRef) => r.ai === used.ai && (r.model === undefined || (r.model === used.model && r.effort === used.effort));
-    const ref = [...(call.threads ?? []), ...(call.threadRef ? [call.threadRef] : [])].find(startedBy);
-    const resumed = ref !== undefined;
-    let brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
     const cwd = call.cwd ?? run.worktree;
     if (cwd === undefined) throw new Error('worktree 정보가 없어 AI를 부를 수 없음');
+    const startedBy = (r: ThreadRef) => r.ai === used.ai && (r.model === undefined || (r.model === used.model && r.effort === used.effort));
+    const startedHere = (r: ThreadRef) => r.cwd === undefined || r.cwd === cwd;
+    const ref = [...(call.threads ?? []), ...(call.threadRef ? [call.threadRef] : [])].find((r) => startedBy(r) && startedHere(r));
+    const resumed = ref !== undefined;
+    let brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
     let base: string | undefined;
-    if (call.writes) {
+    if (call.writes && isMultiRepo(run)) {
+      if (call.everyRepo) {
+        const found = await readRunHeads(this.wt, run);
+        if (!found.ok) return { type: 'pause', pause: this.permissionPause(found.problems) };
+      } else {
+        if (call.repoId === undefined) throw new Error('저장소를 정하지 않은 쓰기 호출');
+        const found = call.lane === undefined ? await readRunHead(this.wt, run, call.repoId)
+          : await readTaskHead(this.wt, run, { nodeId, taskId: call.lane, repoId: call.repoId });
+        if (!found.ok) return { type: 'pause', pause: this.permissionPause([found.problem]) };
+        // Not HEAD in a run worktree: what a call that failed committed by itself is recorded by this one, so it belongs to its changes.
+        base = call.lane === undefined ? repoCheckpoint(run, call.repoId) : found.head;
+      }
+    } else if (call.writes) {
       try {
         base = await this.wt.headOf(cwd);
       } catch (err) {
@@ -2303,6 +2725,7 @@ export class FlowEngine extends EventEmitter {
       if (override?.use) attempt.insteadOf = call.roles[0];
       if (ignored) attempt.ignoredLimit = true;
       if (call.taskId !== undefined) attempt.taskId = call.taskId;
+      if (call.repoId !== undefined) attempt.repoId = call.repoId;
       if (call.lane !== undefined) attempt.lane = call.lane;
       if (call.slot !== undefined) attempt.slot = call.slot;
       if (call.role !== undefined) attempt.role = call.role;
@@ -2314,6 +2737,11 @@ export class FlowEngine extends EventEmitter {
       if (call.reviewer !== undefined) attempt.reviewer = call.reviewer;
       if (call.round !== undefined) attempt.round = call.round;
       if (call.headBefore !== undefined) attempt.checkpoint.headBefore = call.headBefore;
+      if (call.writes && call.everyRepo) {
+        // Not HEAD either, for the same reason.
+        attempt.repoWork = Object.fromEntries(runRepos(r).map(({ repoId, confirmedHead }) =>
+          [repoId, { headBefore: confirmedHead!, status: 'pending' as const, commits: [] }]));
+      }
       if (base !== undefined) attempt.checkpoint.base = base;
       const rework = call.taskFix && call.taskId ? s.taskRework[call.taskId] : undefined;
       if (rework?.pendingFix && !rework.pendingFix.charged) {
@@ -2385,7 +2813,7 @@ export class FlowEngine extends EventEmitter {
     const failedPast = result.status === 'failed' && result.terminationConfirmed ? sent.ignored : undefined;
     const ranOut = failedPast && after ? limitReached(after, this.deps.now()) : null;
     let counted = false;
-    // Always written, even for a cancelled or stopped attempt: whether the call ended decides the reservation.
+    // Always written, even for a cancelled or stopped attempt: whether the call ended decides if the run can be cleaned up.
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
       const a = s?.attempts.find((x) => x.id === attemptId);
@@ -2417,7 +2845,7 @@ export class FlowEngine extends EventEmitter {
         delete spot.limitSince;
       }
       if (call.keepThread && result.threadRef && (!call.side || call.role === 'conductor')) {
-        const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort };
+        const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort, ...(isMultiRepo(r) && { cwd: sent.cwd }) };
         if (call.side) (r.conductor ??= { log: [] }).threadRef = kept;
         else if (call.lane === undefined) s.threadRef = kept;
         else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = kept;
@@ -2466,11 +2894,18 @@ export class FlowEngine extends EventEmitter {
       }
     }
     const recoveryStep = run.finishedAt === undefined ? Object.values(run.steps).find((s) => s.pause?.kind === 'recovery') : undefined;
-    let lock: string | null = null;
-    let notes: string[] = [];
-    if (run.worktree && (recoveryStep || attemptsOf(run).some((a) => a.pendingCommit && a.lane === undefined))) {
-      lock = indexLockOf(run.worktree);
-      if (recoveryStep) notes = await this.worktreeNotes(run);
+    const locks: string[] = [];
+    const notes: string[] = [];
+    const pending = attemptsOf(run).filter((a) => a.pendingCommit && a.lane === undefined);
+    if (run.worktree && (recoveryStep || pending.length > 0)) {
+      // The folder of a run over several repositories is not a worktree, and Git there would read a repository around it.
+      const repos = runRepos(run).filter(({ state, repoId }) => state === 'ready'
+        && (recoveryStep || pending.some((a) => awaitsCommitIn(a, repoId))));
+      for (const repo of repos) {
+        const lock = indexLockOf(repo.worktree!);
+        if (lock) locks.push(`${isMultiRepo(run) ? `저장소 ${repo.repoId}: ` : ''}worktree에 index.lock이 남아 있음: ${lock}`);
+        if (recoveryStep) notes.push(...await this.worktreeNotes(run, repo));
+      }
     }
     // A task running in the live context can hold its index.lock for a moment, so only stopped tasks are looked at.
     const stopped = (t: TaskState) => t.status === 'failed' || (!live && (t.status === 'running' || t.status === 'reviewing'));
@@ -2500,7 +2935,7 @@ export class FlowEngine extends EventEmitter {
         }
         const recovering = s.nodeId === recoveryStep?.nodeId && s.pause?.kind === 'recovery';
         const pendingCommit = s.attempts.some((a) => a.pendingCommit && a.lane === undefined);
-        if ((recovering || pendingCommit) && lock) reasons.push(`worktree에 index.lock이 남아 있음: ${lock}`);
+        if (recovering || pendingCommit) reasons.push(...locks);
         if (recovering && s.pause?.kind === 'recovery') s.pause.reason = [firstLine(s.pause.reason), ...notes].join('\n');
         if (reasons.length > 0) s.retryBlockedReason = reasons.join('\n');
         else if (checked || recovering || pendingCommit) delete s.retryBlockedReason;
@@ -2546,16 +2981,19 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private async worktreeNotes(run: FlowRun): Promise<string[]> {
+  private async worktreeNotes(run: FlowRun, { repoId, worktree }: RunRepo): Promise<string[]> {
+    const of = isMultiRepo(run) ? `저장소 ${repoId}: ` : '';
     try {
-      const head = await this.wt.headOf(run.worktree!);
-      const last = lastCheckpoint(run) ?? run.baseCommit;
+      const found = isMultiRepo(run) ? await readRunHead(this.wt, run, repoId) : { ok: true as const, head: await this.wt.headOf(worktree!) };
+      if (!found.ok) return [found.problem];
+      const { head } = found;
+      const last = repoCheckpoint(run, repoId) ?? run.baseCommit;
       const notes: string[] = [];
-      if (last && head !== last) notes.push(`HEAD(${head.slice(0, 12)})가 마지막 체크포인트(${last.slice(0, 12)})와 다름`);
-      if ((await this.wt.diffSince(run.worktree!, head)).length > 0) notes.push('worktree에 커밋되지 않은 변경이 있음');
+      if (last && head !== last) notes.push(`${of}HEAD(${head.slice(0, 12)})가 마지막 체크포인트(${last.slice(0, 12)})와 다름`);
+      if ((await this.wt.diffSince(worktree!, head)).length > 0) notes.push(`${of}worktree에 커밋되지 않은 변경이 있음`);
       return notes;
     } catch (err) {
-      return [`worktree 상태를 읽지 못함: ${messageOf(err)}`];
+      return [`${of}worktree 상태를 읽지 못함: ${messageOf(err)}`];
     }
   }
 
@@ -2648,25 +3086,30 @@ export class FlowEngine extends EventEmitter {
     return [];
   }
 
-  private idProblems(policy: FlowPolicy, repoId: string, docDirId: string): string[] {
-    const problems: string[] = [];
-    if (!policy.repoPath(repoId)) problems.push(`저장소가 허용 목록에 없음: ${repoId}`);
+  private idProblems(policy: FlowPolicy, repoIds: string[], docDirId: string): string[] {
+    const problems = repoIds.filter((id) => !policy.repoPath(id)).map((id) => `저장소가 허용 목록에 없음: ${id}`);
     if (!policy.docDirPath(docDirId)) problems.push(`문서 폴더가 허용 목록에 없음: ${docDirId}`);
     return problems;
   }
 
   private runPaths(run: FlowRun, policy: FlowPolicy) {
-    const problems = this.idProblems(policy, run.repoId, run.docDirId);
+    // A repository that is cleaned up already is not used any more.
+    const repos = isMultiRepo(run) ? run.repos.filter(({ state }) => state !== 'cleaned') : runRepos(run);
+    const problems = this.idProblems(policy, repos.map(({ repoId }) => repoId), run.docDirId);
+    const usableRepo = ({ repoId, repoPath: original }: Source) => {
+      const found = canonicalPath(policy.repoPath(repoId));
+      return found && keyOf(found) === keyOf(original) ? found : undefined;
+    };
     const repoPath = canonicalPath(policy.repoPath(run.repoId));
     const docDir = canonicalPath(policy.docDirPath(run.docDirId));
-    // Older runs stored the original repository path in repoKey and wrote artifacts directly under the docs folder.
-    const originalRepo = run.repoPath ?? run.repoKey;
+    // Older runs wrote artifacts directly under the docs folder.
     const originalDocs = run.docDirPath ?? (run.artifacts.length ? path.dirname(run.artifacts[0].file) : undefined);
     const usable = {
-      repo: repoPath && keyOf(repoPath) === keyOf(originalRepo) ? repoPath : undefined,
+      repo: usableRepo(runRepos(run)[0]),
       docDir: docDir && (!originalDocs || keyOf(docDir) === keyOf(originalDocs)) ? docDir : undefined,
+      repos: runRepos(run).map((repo) => ({ repo, path: usableRepo(repo), listed: policy.repoPath(repo.repoId) !== null })),
     };
-    if (!usable.repo) problems.push(`저장소 경로가 바뀌었거나 없음: ${run.repoId}`);
+    for (const repo of repos) if (!usableRepo(repo)) problems.push(`저장소 경로가 바뀌었거나 없음: ${repo.repoId}`);
     if (!usable.docDir) problems.push(`문서 폴더 경로가 바뀌었거나 없음: ${run.docDirId}`);
     return { repoPath, docDir, usable, problems };
   }
@@ -2729,7 +3172,6 @@ export class FlowEngine extends EventEmitter {
   }
 
   private afterWrite(run: FlowRun): void {
-    if (!holdsRepo(run) && !this.creating.has(run.id)) this.unreserve(run.id);
     this.trackDue(run);
     this.emitRun(run);
   }
@@ -2797,18 +3239,6 @@ export class FlowEngine extends EventEmitter {
       this.emit('run', run);
     } catch (err) {
       logger.warn(`flow run listener failed: ${messageOf(err)}`);
-    }
-  }
-
-  private reserve(key: string, runId: string): void {
-    let holders = this.reservations.get(key);
-    if (!holders) this.reservations.set(key, (holders = new Set()));
-    holders.add(runId);
-  }
-
-  private unreserve(runId: string): void {
-    for (const [key, holders] of this.reservations) {
-      if (holders.delete(runId) && holders.size === 0) this.reservations.delete(key);
     }
   }
 }
