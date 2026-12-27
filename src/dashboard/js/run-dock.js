@@ -143,12 +143,18 @@ function strayHtml(run, { pause: { repos, foundBy, running } }) {
   return `<p>${esc(t('dock.strayNote'))}</p>${factsHtml([factHtml(t('dock.strayFound'), found + beside), ...repos.flatMap(strayRepoHtml)])}`;
 }
 
+// repos is only in runs over several repositories: those whose source changed.
+function sourceHtml(run, { pause: { repos } }) {
+  const rows = repos ? repos.map(({ repoId, repoPath }) => `<b>${esc(repoId)}</b><br><code>${esc(repoPath)}</code>`) : [`<code>${esc(run.repoPath ?? run.repoId)}</code>`];
+  return `<p>${esc(t('dock.repoNote'))}</p>${factsHtml(rows.map((row) => factHtml(t('dock.repo'), row)))}`;
+}
+
 // What each kind of stop shows above its buttons
 const STOPS = {
   approve: approveHtml,
   failure: (run, { pause }) => factsHtml([factHtml(t('dock.error'), asIs(pause.error))]),
   recovery: (run, { pause }) => factsHtml([factHtml(t('dock.reason'), asIs(pause.reason))]),
-  repo_changed: (run) => `<p>${esc(t('dock.repoNote'))}</p>${factsHtml([factHtml(t('dock.repo'), `<code>${esc(run.repoPath ?? run.repoId)}</code>`)])}`,
+  repo_changed: sourceHtml,
   stray_changes: strayHtml,
   review_exhausted: (run, { pause }) => leftHtml(pause.findings.map((finding) => `<li>${findingHtml(finding)}</li>`)),
   loop_max: (run, { pause }) => leftHtml(pause.remaining.map((text) => `<li class="lines">${esc(text)}</li>`)),

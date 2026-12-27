@@ -17,7 +17,7 @@ import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
 import type {
   ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, LimitWait, Pause, PlanTask, ReviewFinding,
-  ReviewRound, RoleList, RuledFinding, Ruling, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
+  ReviewRound, RoleList, RuledFinding, Ruling, RunRepo, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
 
@@ -184,11 +184,12 @@ const REPOS_REVIEW = [
 export const REVIEW_DIFF_LIMIT = 32_768;
 
 // A change too long for a brief, whose whole diff is in file for reviewers that cannot run Git.
-async function cutDiff(ctx: StepContext, { worktree, from, to }: ReviewChange, start: string, file: string, heading = '##'): Promise<string> {
+async function cutDiff(ctx: StepContext, { worktree, from, to }: ReviewChange, start: string, file: string, heading = '##', commands = ''): Promise<string> {
   const { stat, files } = await ctx.wt.diffSummary(worktree, from, to);
   return join([
     `${heading} 변경 통계`, stat, `${heading} 변경 파일`, files,
     `아래는 diff의 앞부분이다. 전체 diff는 다음 파일에 있다. 잘린 부분과 지워진 내용까지 이 파일을 끝까지 읽고 검토한다. 바이너리 파일은 바뀐 사실만 적혀 있다.\n${file}`,
+    commands,
     `${heading} diff 앞부분\n${start}\n… (나머지는 위 파일로 확인)`,
   ]);
 }
@@ -204,23 +205,49 @@ function shareLimit(lengths: number[], limit: number): number[] {
   return shares;
 }
 
+// By repository id. It waits for all of them, and an error names every one that failed.
+async function inEveryRepo<R extends { repoId: string }, T>(repos: R[], read: (repo: R) => Promise<T>): Promise<Record<string, T>> {
+  const found = await Promise.allSettled(repos.map(read));
+  const problems = found.flatMap((r, i) => (r.status === 'rejected' ? [`저장소 ${repos[i].repoId}: ${messageOf(r.reason)}`] : []));
+  if (problems.length > 0) throw new Error(problems.join('\n'));
+  return Object.fromEntries(found.map((r, i) => [repos[i].repoId, (r as PromiseFulfilledResult<T>).value]));
+}
+
 type DiffText = { text: string; files?: ReviewFiles };
+type CommitLine = { hash: string; subject: string };
+
+const commitLines = (commits: CommitLine[]) => commits.map(({ hash, subject }) => `- ${short(hash)} ${subject}`).join('\n') || '(없음)';
+
+// For a reviewer that can run Git and works in the folder around the repositories.
+const repoCommands = ({ repoId, from, to }: ReviewChange) => [
+  '명령을 실행할 수 있으면 지금 폴더에서 다음 명령으로도 볼 수 있다.',
+  `git -C ${repoId} diff --binary --no-ext-diff --no-textconv ${to === undefined ? from : `${from} ${to}`} --`,
+  ...(to === undefined ? [`추적되지 않은 파일은 git -C ${repoId} ls-files --others --exclude-standard로 확인하고, 각 파일의 전체 내용을 읽는다.`] : []),
+].join('\n');
 
 // The changes of several repositories under a heading each, within the limit of one brief. files, the caller's to remove, has the whole of those cut.
-async function reposDiff(ctx: StepContext, changes: ReviewChange[], folder: string): Promise<DiffText> {
-  const diffs = await Promise.all(changes.map(({ worktree, from, to }) => (to === undefined
-    ? ctx.wt.diffSince(worktree, from, REVIEW_DIFF_LIMIT + 1) : ctx.wt.diffRange(worktree, from, to, REVIEW_DIFF_LIMIT + 1))));
+async function reposDiff(ctx: StepContext, changes: ReviewChange[], folder: string, commits?: Record<string, CommitLine[]>): Promise<DiffText> {
+  const read = await inEveryRepo(changes, ({ worktree, from, to }) => (to === undefined
+    ? ctx.wt.diffSince(worktree, from, REVIEW_DIFF_LIMIT + 1) : ctx.wt.diffRange(worktree, from, to, REVIEW_DIFF_LIMIT + 1)));
+  const diffs = changes.map(({ repoId }) => read[repoId]);
   const shares = shareLimit(diffs.map(({ length }) => length), REVIEW_DIFF_LIMIT);
   const cut = changes.filter((_change, i) => diffs[i].length > shares[i]);
   const files = cut.length > 0 ? await writeReviewFiles(ctx.wt, folder, cut) : undefined;
   try {
-    const sections = await Promise.all(changes.map(async (change, i) => {
+    const sections = await inEveryRepo(changes, async (change) => {
       const { repoId, from, to } = change;
+      const i = changes.indexOf(change);
       const file = files?.files[repoId];
-      const text = file === undefined ? diffs[i] : await cutDiff(ctx, change, diffs[i].slice(0, shares[i]), file, '###');
-      return `## 저장소: ${repoId}\n비교 범위: ${short(from)}..${to === undefined ? '작업 파일' : short(to)}\n\n${text || '(변경 없음)'}`;
-    }));
-    return { text: sections.join('\n\n'), files };
+      const text = file === undefined ? diffs[i] || '(변경 없음)' : await cutDiff(ctx, change, diffs[i].slice(0, shares[i]), file, '###', repoCommands(change));
+      const made = commits?.[repoId] ?? [];
+      const listed = commits !== undefined && (made.length > 0 || diffs[i] !== '');
+      return join([
+        `## 저장소: ${repoId}\n비교 범위: ${short(from)}..${to === undefined ? '작업 파일' : short(to)}`,
+        listed ? `### 커밋\n${commitLines(made)}` : '',
+        listed && file === undefined ? `### 전체 변경\n${text}` : text,
+      ]);
+    });
+    return { text: changes.map(({ repoId }) => sections[repoId]).join('\n\n'), files };
   } catch (err) {
     await files?.remove();
     throw err;
@@ -1317,6 +1344,26 @@ async function runInOrder(ctx: StepContext, tasks: PlanTask[], context: string, 
   return apart ? strayStop(ctx) : null;
 }
 
+// One name for the state of all repositories, always in the order of the run.
+const joinStates = (ctx: StepContext, states: Record<string, string>) => ctx.repos.map(({ repoId }) => `${repoId}:${states[repoId]}`).join(' ');
+
+type SourceStates = Pick<StepState, 'repoSnapshot' | 'repoSnapshots'>;
+
+// The original folders, not the worktrees of the run. All or none: one missing at the start could not be compared at the end.
+async function readSources(ctx: StepContext): Promise<SourceStates> {
+  if (!isMultiRepo(ctx.run())) return { repoSnapshot: await ctx.wt.snapshotRepo(ctx.repoPath) };
+  return { repoSnapshots: await inEveryRepo(ctx.repos, ({ repoPath }) => ctx.wt.snapshotRepo(repoPath)) };
+}
+
+function sourceChange(ctx: StepContext, before: SourceStates, after: SourceStates): PauseBody | null {
+  if (!before.repoSnapshots || !after.repoSnapshots) {
+    return before.repoSnapshot === after.repoSnapshot ? null : { kind: 'repo_changed', before: before.repoSnapshot!, after: after.repoSnapshot! };
+  }
+  const [was, is] = [before.repoSnapshots, after.repoSnapshots];
+  const repos = ctx.repos.filter(({ repoId }) => was[repoId] !== is[repoId]).map(({ repoId, repoPath }) => ({ repoId, repoPath }));
+  return repos.length === 0 ? null : { kind: 'repo_changed', before: joinStates(ctx, was), after: joinStates(ctx, is), repos };
+}
+
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
   const answers = openAnswers(ctx.run().steps[node.id]);
@@ -1336,15 +1383,16 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
     const committed = await commitAttempt(ctx, pending.id, pending.pendingCommit!, placeOf(ctx, pending.repoId));
     if (committed) return committed;
   }
-  let before = ctx.fresh ? undefined : ctx.run().steps[node.id].repoSnapshot;
-  if (before === undefined) {
-    let taken: string;
+  const { repoSnapshot, repoSnapshots } = ctx.run().steps[node.id];
+  let before: SourceStates = { repoSnapshot, repoSnapshots };
+  if (ctx.fresh || (repoSnapshot ?? repoSnapshots) === undefined) {
+    let taken: SourceStates;
     try {
-      taken = await ctx.wt.snapshotRepo(ctx.repoPath);
+      taken = await readSources(ctx);
     } catch (err) {
       return fail(`원본 저장소 상태를 읽지 못함: ${messageOf(err)}`);
     }
-    if (!ctx.progress((s) => { s.repoSnapshot = taken; })) return STALE;
+    if (!ctx.progress((s) => { Object.assign(s, taken); })) return STALE;
     before = taken;
   }
   const run = ctx.run();
@@ -1380,13 +1428,14 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
 
   const saved = save(ctx, null, { kind: 'doc', text: implementationSummary(ctx.run(), node, tasks) });
   if (saved) return saved;
-  let after: string;
+  let after: SourceStates;
   try {
-    after = await ctx.wt.snapshotRepo(ctx.repoPath);
+    after = await readSources(ctx);
   } catch (err) {
     return fail(`원본 저장소 상태를 읽지 못함: ${messageOf(err)}`);
   }
-  return after === before ? DONE : { type: 'pause', pause: { kind: 'repo_changed', before, after } };
+  const pause = sourceChange(ctx, before, after);
+  return pause ? { type: 'pause', pause } : DONE;
 }
 
 const VERDICT_NAME = { pass: '통과', reject: '반려', skipped: '건너뜀(일부 검토)' };
@@ -1412,7 +1461,8 @@ export function skippedReview(node: StepNode, step: StepState, detail: string): 
 }
 
 // head identifies what is reviewed: answers are kept across a retry only while it stays the same.
-type ReviewInput = { head: string; brief: string; where: string };
+// files, the caller's to remove, has the diffs too long for the brief.
+type ReviewInput = { head: string; brief: string; where: string; files?: ReviewFiles };
 
 function documentInput(ctx: StepContext): ReviewInput | StepOutcome {
   const run = ctx.run();
@@ -1421,17 +1471,48 @@ function documentInput(ctx: StepContext): ReviewInput | StepOutcome {
   return {
     head: `artifact:${work.id}`,
     brief: join([
-      BRIEF_HEAD.reviewDoc, reposSection(run), inputText(ctx, run, false), ruledSection(run.steps[ctx.node.id].ruled ?? []), REVIEW_FORMAT,
+      BRIEF_HEAD.reviewDoc, reposSection(run), inputText(ctx, run, false), ruledSection(run.steps[ctx.node.id].ruled ?? []), formatFor(placeOf(ctx)),
       '다음 단계에 필요한 자료를 찾았으면 detail에 내용과 출처를 적는다.',
     ]),
     where: `# 단계: ${ctx.node.label}\n검토 대상: ${work.file}`,
   };
 }
 
+async function reposChangesInput(ctx: StepContext, run: FlowRun): Promise<ReviewInput | StepOutcome> {
+  // Before the review files are made: it throws when a document cannot be read, and nobody would remove them.
+  const inputs = inputText(ctx, run, false);
+  let head: string;
+  let changes: DiffText;
+  try {
+    const found = await readRunHeads(ctx.wt, run);
+    if (!found.ok) return repoStop(`실행의 변경을 읽지 못함: ${found.problems.join('\n')}`);
+    head = joinStates(ctx, await inEveryRepo(ctx.repos, ({ worktree }) => ctx.wt.snapshotRepo(worktree)));
+    const commits = await inEveryRepo(ctx.repos, ({ worktree, baseCommit }) => ctx.wt.commitsSince(worktree, baseCommit));
+    changes = await reposDiff(ctx, ctx.repos.map(({ repoId, worktree, baseCommit }) => ({ repoId, worktree, from: baseCommit })), reviewFolder(ctx), commits);
+  } catch (err) {
+    return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);
+  }
+  return {
+    head,
+    brief: join([
+      BRIEF_HEAD.review,
+      '# 최종 리뷰\n저장소마다 기준 커밋부터 이 실행의 전체 변경을 본다.',
+      reposSection(run),
+      inputs,
+      `# 전체 변경\n${changes.text}`,
+      formatFor(placeOf(ctx)),
+    ]),
+    where: `# 단계: ${ctx.node.label}`,
+    files: changes.files,
+  };
+}
+
 async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome> {
+  const run = ctx.run();
+  if (isMultiRepo(run)) return reposChangesInput(ctx, run);
   let head: string;
   let diff: string;
-  let commits: Array<{ hash: string; subject: string }>;
+  let commits: CommitLine[];
   try {
     // Covers uncommitted and untracked changes whole, which HEAD does not show and the brief may cut.
     head = await ctx.wt.snapshotRepo(ctx.worktree);
@@ -1445,8 +1526,8 @@ async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome
     brief: join([
       BRIEF_HEAD.review,
       `# 최종 리뷰\n기준 커밋 ${short(ctx.baseCommit)}부터 이 실행의 전체 변경을 본다.`,
-      inputText(ctx, ctx.run(), false),
-      `# 커밋\n${commits.map((c) => `- ${short(c.hash)} ${c.subject}`).join('\n') || '(없음)'}`,
+      inputText(ctx, run, false),
+      `# 커밋\n${commitLines(commits)}`,
       `# 전체 변경\n${diff || '(변경 없음)'}`,
       REVIEW_FORMAT,
     ]),
@@ -1472,7 +1553,9 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   const input = ofDocument ? documentInput(ctx) : await changesInput(ctx);
   if ('type' in input) return input;
   const reviewers = reviewersOf(node);
-  const round = await reviewRound(ctx, '', reviewers, 'full', input.head, input.brief, { worktree: ctx.worktree });
+  const { files } = input;
+  const round = await reviewRound(ctx, '', reviewers, 'full', input.head, input.brief, { worktree: ctx.worktree }, undefined, files && [files.folder])
+    .finally(() => files?.remove());
   if ('outcome' in round) return round.outcome;
   const { results } = round;
   const conducted = definition.conductor !== undefined;
@@ -1512,16 +1595,34 @@ function usage(snap: LimitSnapshot | undefined, window: 'fiveHour' | 'sevenDay')
   return w ? `${Math.round(w.usedPercent)}%` : '확인 불가';
 }
 
-export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject: string }>, stat: string): string {
+const REPORT_GRAPH_WIDTH = 40;
+
+type RepoResult = { commits: CommitLine[]; stat: string };
+
+function resultLines({ commits, stat }: RepoResult, heading: string): string[] {
+  return [`${heading} 커밋 (${commits.length})`, '', commitLines(commits), '', `${heading} 변경 요약`, '', '```', stat.trimEnd() || '(변경 없음)', '```', ''];
+}
+
+// The report outlives the worktrees and branches of the run, so it says where each repository began and what became of it.
+function repoResultLines({ repoId, repoPath, branch, baseCommit }: RunRepo, result: RepoResult): string[] {
+  return [
+    `## 저장소: ${repoId}`, '', `- 원본: ${repoPath}`, `- 브랜치: ${branch ?? '-'}`, `- 기준 커밋: ${baseCommit ?? '-'}`, '',
+    ...(result.commits.length === 0 && result.stat === '' ? ['(변경 없음)', ''] : resultLines(result, '###')),
+  ];
+}
+
+// results: by repository id.
+export function buildReport(run: FlowRun, results: Record<string, RepoResult>): string {
+  const several = isMultiRepo(run);
   const order = mainPath(run.definition);
   const nodes = new Map(run.definition.nodes.map((n) => [n.id, n]));
   const out = [
     `# 실행 보고: ${run.defName}`,
     '',
     `- 실행: ${run.id}`,
-    `- 저장소: ${run.repoId}`,
-    `- 브랜치: ${run.branch ?? '-'}`,
-    `- 기준 커밋: ${run.baseCommit ?? '-'}`,
+    ...(several
+      ? [...(run.repoGroupName === undefined ? [] : [`- 저장소 묶음: ${run.repoGroupName}`]), `- 저장소: ${run.repos.map(({ repoId }) => repoId).join(', ')}`]
+      : [`- 저장소: ${run.repoId}`, `- 브랜치: ${run.branch ?? '-'}`, `- 기준 커밋: ${run.baseCommit ?? '-'}`]),
     '',
     '## 작업 지시',
     '',
@@ -1567,12 +1668,14 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
     const node = nodes.get(id);
     const tasks = run.steps[id]?.tasks;
     if (node?.kind !== 'implement' || node.implement?.mode !== 'parallel' || !tasks) continue;
-    out.push(`## 작업: ${node.label}`, '', '| 작업 | 상태 | 합친 커밋 | 남긴 브랜치 |', '|---|---|---|---|');
-    const ids = new Set([...planTasksOf(run, id).map((task) => task.id), ...Object.keys(tasks)]);
+    out.push(`## 작업: ${node.label}`, '', ...(several
+      ? ['| 작업 | 저장소 | 상태 | 합친 커밋 | 남긴 브랜치 |', '|---|---|---|---|---|'] : ['| 작업 | 상태 | 합친 커밋 | 남긴 브랜치 |', '|---|---|---|---|']));
+    const repoOf = new Map(planTasksOf(run, id).map((task) => [task.id, task.repoId]));
+    const ids = new Set([...repoOf.keys(), ...Object.keys(tasks)]);
     for (const taskId of [...ids].filter((x) => tasks[x])) {
       const t = tasks[taskId];
       const state = t.status === 'merged' && t.empty ? '합침(변경 없음)' : TASK_STATUS_NAME[t.status];
-      out.push(`| ${cell(taskId)} | ${state} | ${t.mergeCommit ? short(t.mergeCommit) : '-'} | ${cell(t.keptBranches.join(', ') || '-')} |`);
+      out.push(`| ${cell(taskId)} | ${several ? `${cell(repoOf.get(taskId))} | ` : ''}${state} | ${t.mergeCommit ? short(t.mergeCommit) : '-'} | ${cell(t.keptBranches.join(', ') || '-')} |`);
     }
     out.push('');
   }
@@ -1584,22 +1687,31 @@ export function buildReport(run: FlowRun, commits: Array<{ hash: string; subject
   );
   if (limitRows.length === 0) out.push('(기록 없음)');
   else out.push('| 단계 | 호출 | AI | 모델 | 5시간 전 → 후 | 주간 전 → 후 |', '|---|---|---|---|---|---|', ...limitRows);
-  out.push('', `## 커밋 (${commits.length})`, '');
-  out.push(...(commits.length ? commits.map((c) => `- ${short(c.hash)} ${c.subject}`) : ['(없음)']));
-  out.push('', '## 변경 요약', '', '```', stat.trimEnd() || '(변경 없음)', '```', '');
+  out.push('', ...(several ? run.repos.flatMap((repo) => repoResultLines(repo, results[repo.repoId])) : resultLines(results[run.repoId], '##')));
   return out.join('\n');
 }
 
 async function reportStep(ctx: StepContext): Promise<StepOutcome> {
-  let commits: Array<{ hash: string; subject: string }>;
-  let stat: string;
+  const run = ctx.run();
+  let results: Record<string, RepoResult>;
   try {
-    commits = await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit);
-    stat = await ctx.wt.diffStatSince(ctx.worktree, ctx.baseCommit);
+    if (isMultiRepo(run)) {
+      const found = await readRunHeads(ctx.wt, run);
+      if (!found.ok) return repoStop(`커밋 목록을 읽지 못함: ${found.problems.join('\n')}`);
+      results = await inEveryRepo(ctx.repos, async ({ worktree, baseCommit }) => ({
+        commits: await ctx.wt.commitsSince(worktree, baseCommit),
+        // Unlike diffStatSince it cuts no path short and counts untracked files.
+        stat: (await ctx.wt.diffSummary(worktree, baseCommit, undefined, REPORT_GRAPH_WIDTH)).stat,
+      }));
+    } else {
+      results = { [run.repoId]: {
+        commits: await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit), stat: await ctx.wt.diffStatSince(ctx.worktree, ctx.baseCommit),
+      } };
+    }
   } catch (err) {
     return fail(`커밋 목록을 읽지 못함: ${messageOf(err)}`);
   }
-  return save(ctx, null, { kind: 'report', text: buildReport(ctx.run(), commits, stat) }) ?? DONE;
+  return save(ctx, null, { kind: 'report', text: buildReport(ctx.run(), results) }) ?? DONE;
 }
 
 export const EXECUTORS: Record<StepKind, (ctx: StepContext) => Promise<StepOutcome>> = {

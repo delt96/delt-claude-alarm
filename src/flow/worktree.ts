@@ -361,10 +361,11 @@ export function diffStatSince(worktree: string, baseCommit: string): Promise<str
   return git(worktree, 'diff', '--stat', baseCommit, '--');
 }
 
-export async function diffSummary(worktree: string, from: string, to?: string): Promise<{ stat: string; files: string }> {
+// graphWidth: the longest bar of + and - after a file. Without it a bar can take hundreds of characters.
+export async function diffSummary(worktree: string, from: string, to?: string, graphWidth?: number): Promise<{ stat: string; files: string }> {
   const range = to ? [from, to] : [from];
   const [stat, names, untracked] = await Promise.all([
-    git(worktree, 'diff', '--stat', '--stat-width=1000', ...range, '--'),
+    git(worktree, 'diff', '--stat', '--stat-width=1000', ...(graphWidth === undefined ? [] : [`--stat-graph-width=${graphWidth}`]), ...range, '--'),
     git(worktree, 'diff', '--name-only', '-z', ...range, '--'),
     to ? '' : git(worktree, 'ls-files', '--others', '--exclude-standard', '-z'),
   ]);
