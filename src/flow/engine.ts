@@ -2583,12 +2583,13 @@ export class FlowEngine extends EventEmitter {
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
     if (!pick.ok) return { type: 'pause', pause: pick.pause };
     const { used, index, before, fellBack, override, ignored } = pick;
-    const startedBy = (r: ThreadRef) => r.ai === used.ai && (r.model === undefined || (r.model === used.model && r.effort === used.effort));
-    const ref = [...(call.threads ?? []), ...(call.threadRef ? [call.threadRef] : [])].find(startedBy);
-    const resumed = ref !== undefined;
-    let brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
     const cwd = call.cwd ?? run.worktree;
     if (cwd === undefined) throw new Error('worktree 정보가 없어 AI를 부를 수 없음');
+    const startedBy = (r: ThreadRef) => r.ai === used.ai && (r.model === undefined || (r.model === used.model && r.effort === used.effort));
+    const startedHere = (r: ThreadRef) => r.cwd === undefined || r.cwd === cwd;
+    const ref = [...(call.threads ?? []), ...(call.threadRef ? [call.threadRef] : [])].find((r) => startedBy(r) && startedHere(r));
+    const resumed = ref !== undefined;
+    let brief = typeof call.brief === 'function' ? call.brief({ used, index, resumed }) : call.brief;
     let base: string | undefined;
     if (call.writes) {
       try {
@@ -2736,7 +2737,7 @@ export class FlowEngine extends EventEmitter {
         delete spot.limitSince;
       }
       if (call.keepThread && result.threadRef && (!call.side || call.role === 'conductor')) {
-        const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort };
+        const kept: ThreadRef = { ...result.threadRef, model: used.model, effort: used.effort, ...(isMultiRepo(r) && { cwd: sent.cwd }) };
         if (call.side) (r.conductor ??= { log: [] }).threadRef = kept;
         else if (call.lane === undefined) s.threadRef = kept;
         else if (s.tasks?.[call.lane]) s.tasks[call.lane].threadRef = kept;

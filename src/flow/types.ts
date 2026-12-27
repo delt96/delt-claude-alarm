@@ -9,8 +9,9 @@ export type ReviewEach = { ai: Ai; model?: string; effort?: string; maxRework?: 
 
 export type Assignee = { ai: Ai; model?: string; effort?: string };
 export type RoleList = Assignee[];
-// Model and effort identify who started the thread and may be absent in old runs.
-export type ThreadRef = { ai: Ai; id: string; model?: string; effort?: string };
+// Model and effort identify who started the thread and may be absent in old runs. cwd is the folder it was started in, saved only
+// in runs with several repositories: Claude keeps conversations by working folder and finds none of them from another one.
+export type ThreadRef = { ai: Ai; id: string; model?: string; effort?: string; cwd?: string };
 export type Condition = { kind: 'files' | 'deps'; op: 'gte' | 'lte' | 'eq'; value: number } | { kind: 'mark'; word: string };
 export type When = Condition[][]; // OR of AND groups
 export type TierSetup = { order: string[]; rules: Array<{ tier: string; when: When }>; rest: string; roles: Record<string, RoleList> };

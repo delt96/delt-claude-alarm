@@ -8,8 +8,8 @@ import { runParallel } from './parallel.js';
 import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
-import { lastCheckpoint } from './run-repos.js';
-import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
+import { isMultiRepo, lastCheckpoint } from './run-repos.js';
+import { parsePlanTasks, planTaskFormat, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
 import type {
@@ -332,12 +332,24 @@ function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean): string {
   return parts.join('\n\n');
 }
 
+// For a new conversation of a call that runs in the folder around the repositories. Empty for a single run.
+export function reposSection(run: FlowRun): string {
+  if (!isMultiRepo(run)) return '';
+  return [
+    '# 참여 저장소',
+    '이 실행은 저장소 여러 개를 함께 다룬다. 지금 폴더는 git 저장소가 아니고, 저장소마다 아래 하위 폴더에 이 실행의 worktree가 있다.',
+    ...run.repos.map(({ repoId }) => `- ${repoId}: ${repoId}/`),
+    'git 명령은 지금 폴더가 아니라 각 저장소 폴더 안에서 실행한다.',
+    '저장소 폴더에 CLAUDE.md나 AGENTS.md가 있으면 그 저장소를 살펴보기 전에 직접 읽는다. 지금 폴더에서 시작하면 자동으로 읽히지 않을 수 있다.',
+  ].join('\n');
+}
+
 function transcript(messages: FlowRun['chat']): string {
   return `# 지금까지의 대화\n${messages.map((m) => `## ${m.role === 'user' ? '사용자' : 'AI'}\n${m.text}`).join('\n\n')}`;
 }
 
 export const taskSection = (task: PlanTask) => `# 작업 ${task.id}: ${task.title}\n${task.body}${task.done ? `\n완료 조건: ${task.done}` : ''}`;
-// The saved thread as it is: the engine resumes it only when the model it picks is the one that started it.
+// The saved thread as it is: the engine resumes it only for the model and in the folder that started it.
 export const sameThread = (step: StepState, lane?: string): ThreadRef | undefined =>
   (lane === undefined ? step.threadRef : step.tasks?.[lane]?.threadRef);
 // Each model keeps its own thread of the task, so a fallback model's fix does not replace the implementer's thread.
@@ -450,6 +462,7 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
       if (opening) {
         return join([
           BRIEF_HEAD.chat,
+          resumed ? '' : reposSection(run),
           inputText(ctx, run, false),
           !resumed && mine.length > 0 ? transcript(mine) : '',
           resumed ? '' : previousDocument(ctx, run),
@@ -459,6 +472,7 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
       const withContext = !resumed || (turns <= 1 && visit[0].role !== 'ai');
       return join([
         withContext ? BRIEF_HEAD.chat : '',
+        resumed ? '' : reposSection(run),
         withContext ? inputText(ctx, run, false) : '',
         !resumed && mine.length > 1 ? transcript(mine.slice(0, -1)) : '',
         resumed ? '' : previousDocument(ctx, run),
@@ -479,6 +493,7 @@ async function chatStep(ctx: StepContext): Promise<StepOutcome> {
 
   const brief = ({ resumed }: BriefPick) => join([
     BRIEF_HEAD.summary,
+    resumed ? '' : reposSection(run),
     // Nothing said in this visit means the conversation has not been given what came back with it.
     resumed && visit.length > 0 ? '' : inputText(ctx, run, false),
     !resumed && mine.length > 0 ? transcript(mine) : '',
@@ -496,6 +511,8 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
   const run = ctx.run();
   const node = ctx.node;
   const plan = node.write?.plan === true;
+  // Empty for a single run: its plan names no repository.
+  const repoIds = isMultiRepo(run) ? run.repos.map(({ repoId }) => repoId) : [];
   let format = '';
   if (plan) {
     const path = mainPath(run.definition);
@@ -504,10 +521,10 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
       const later = nodes.get(id);
       return later?.kind === 'implement' ? markWords(later.implement) : [];
     }))];
-    format = ['# 계획 형식', ...(words.length ? [markFormatLine(words)] : []), PLAN_TASK_FORMAT].join('\n');
+    format = ['# 계획 형식', ...(words.length ? [markFormatLine(words)] : []), planTaskFormat(repoIds)].join('\n');
   }
   const brief = ({ resumed }: BriefPick) =>
-    join([BRIEF_HEAD.write, inputText(ctx, run, false), resumed ? '' : previousDocument(ctx, run), format]);
+    join([BRIEF_HEAD.write, resumed ? '' : reposSection(run), inputText(ctx, run, false), resumed ? '' : previousDocument(ctx, run), format]);
   const c = await ctx.callAgent({
     roles: nodeRoles(node), limitKind: 'write', brief, writes: false,
     threadRef: sameThread(run.steps[node.id]), keepThread: true,
@@ -518,7 +535,7 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
   if (typeof text !== 'string') return text;
   let tasks: PlanTask[] | undefined;
   if (plan) {
-    const parsed = parsePlanTasks(text);
+    const parsed = parsePlanTasks(text, repoIds);
     if (!parsed.ok) {
       const error = `계획 형식 오류: ${parsed.errors.map((e) => `${e.line}행: ${e.message}`).join('; ')}`;
       return failAttempt(ctx, c.attemptId, refusedError(c.result.denied, error));
@@ -1093,7 +1110,7 @@ function documentInput(ctx: StepContext): ReviewInput | StepOutcome {
   return {
     head: `artifact:${work.id}`,
     brief: join([
-      BRIEF_HEAD.reviewDoc, inputText(ctx, run, false), ruledSection(run.steps[ctx.node.id].ruled ?? []), REVIEW_FORMAT,
+      BRIEF_HEAD.reviewDoc, reposSection(run), inputText(ctx, run, false), ruledSection(run.steps[ctx.node.id].ruled ?? []), REVIEW_FORMAT,
       '다음 단계에 필요한 자료를 찾았으면 detail에 내용과 출처를 적는다.',
     ]),
     where: `# 단계: ${ctx.node.label}\n검토 대상: ${work.file}`,
