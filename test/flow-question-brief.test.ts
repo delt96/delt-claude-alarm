@@ -6,9 +6,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { questionBrief, readChanges, type RunChanges } from '../src/flow/question-brief.js';
+import { joinChanges, questionBrief, readChanges, readRepoChanges, shareChanges, type RepoMaterial, type RunChanges } from '../src/flow/question-brief.js';
 import { BRIEF_HEAD } from '../src/flow/steps.js';
-import type { ArtifactRecord, Attempt, FlowRun, RunQuestion, StepState } from '../src/flow/types.js';
+import type { ArtifactRecord, Attempt, FlowRun, RunQuestion, RunRepo, StepState } from '../src/flow/types.js';
 import * as realOps from '../src/flow/worktree.js';
 import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
@@ -317,4 +317,96 @@ test('a small run has no empty sections and says what can be read', () => {
   assert.deepEqual([...brief.matchAll(/^# (.*)$/gm)].map((m) => m[1]), ['읽을 수 있는 것', '실행', '요청', '질문']);
   assert.match(brief, /저장소를 읽을 수 없다\. 아래 기록만 보고 답한다\.\n이 실행의 코드 변경을 되살리지 못했다\./);
   assert.match(sectionOf(briefOf(finishedRun()), '읽을 수 있는 것')!, /\n이 실행에 저장된 코드 변경은 없다\.$/);
+});
+
+const repoOf = (repoId: string, over: Partial<RunRepo> = {}): RunRepo => ({
+  repoId, repoKey: `key-${repoId}`, repoPath: `C:/src/${repoId}`, state: 'ready', worktree: `C:/w/r1/${repoId}`, branch: 'flow/r1',
+  baseCommit: `base-${repoId}`, confirmedHead: `head-${repoId}`, ...over,
+});
+const multiRun = (repos: RunRepo[], over: Partial<FlowRun> = {}) => finishedRun({ baseCommit: undefined, worktree: 'C:/w/r1', repos, ...over });
+const found = (diff: string, stat = ' 1 file changed'): RunChanges => ({ kind: 'found', diff, stat, whole: true });
+
+function material(repoId: string, over: Partial<RepoMaterial['read']>, changes: RunChanges): RepoMaterial {
+  const read = { repoId, code: 'worktree', changes: changes.kind === 'found' ? 'whole' : changes.kind, ...over } as const;
+  const source = read.code === 'gone' ? undefined : `C:/src/${repoId}`;
+  return { read, changes, source, folder: read.code === 'worktree' ? `C:/w/r1/${repoId}` : source };
+}
+const multiBrief = (run: FlowRun, repos: RepoMaterial[], over: Partial<Parameters<typeof questionBrief>[1]> = {}) => briefOf(run, {
+  read: { code: 'worktree', changes: 'cut', repos: repos.map(({ read }) => read) }, changes: joinChanges(repos), repos, ...over,
+});
+
+test('each repository is told with its own folder, commits and changes', () => {
+  const run = multiRun([repoOf('api'), repoOf('web', { state: 'cleaned', worktree: undefined, branch: undefined, lastCommit: 'tip-web' }), repoOf('old'), repoOf('same')],
+    { repoGroupName: '묶음' });
+  const brief = multiBrief(run, [
+    material('api', {}, found('api diff')), material('web', { code: 'repo', why: 'unread' }, { kind: 'lost' }),
+    material('old', { code: 'gone', why: 'off_list' }, { kind: 'lost' }), material('same', {}, { kind: 'none' }),
+  ], { changesFile: 'C:/x/changes.diff' });
+  const [readable, about, changes] = ['읽을 수 있는 것', '실행', '코드 변경'].map((title) => sectionOf(brief, title)!);
+  const [head, api, web, old, same] = readable.split(/\n(?=- )/);
+  assert.match(head, /지금 폴더는 질문용 폴더라 코드가 없다[^]*적지 않은 저장소 폴더는[^\n]*읽지 않는다/);
+  assert.match(api, /^- api\n  - 읽을 폴더: C:\/w\/r1\/api \(이 실행의 작업 폴더[^]*전체가 있다/);
+  assert.match(web, /읽을 폴더: C:\/src\/web \(원본 저장소[^]*되살리지 못했다: git[^]*정리해서 없다/);
+  assert.doesNotMatch(web, /tip-web/);
+  assert.match(old, /코드를 읽을 수 없다: 설정에서 제거됨[^]*되살리지 못했다: 설정에서 제거됨/);
+  assert.match(same, /저장된 코드 변경은 없다/);
+  assert.match(about, /저장소: 4개 \(묶음\)\n- api: 원본 C:\/src\/api · 기준 커밋 base-api · 마지막 커밋 head-api\n- web: .*마지막 커밋 tip-web\n- old: 기준 커밋 base-old/);
+  assert.match(changes, /## 저장소: api\n[^]*api diff\n\n## 저장소: web\n\(되살리지 못함: git[^]*## 저장소: old\n\(되살리지 못함: 설정[^]*## 저장소: same\n\(변경 없음\)$/);
+  assert.doesNotMatch(brief, /C:\/src\/old|C:\/w\/r1\/old|C:\/w\/r1(?!\/)/);
+});
+
+test('a long diff of one repository leaves the others theirs, in the file and in a brief with a limit in bytes', () => {
+  const [big, small] = [found('가'.repeat(3_000_000), '나'.repeat(50_000)), found('작은 변경')];
+  const shared = shareChanges([big, big, small]);
+  assert.deepEqual(shared.map((c) => c.kind === 'found' && c.whole), [false, false, true]);
+  const names = ['api', 'web', 'app', 'old'];
+  const repos = [...shared.map((changes, i) => material(names[i], {}, changes)), material('old', { code: 'gone', why: 'moved' }, { kind: 'lost' })];
+  const joined = joinChanges(repos);
+  assert.ok(joined.kind === 'found' && !joined.whole && joined.diff.length < 2_001_000, 'the file has the size of one');
+  assert.match(joined.diff, /^## 저장소: api\n가[^]*생략\)\n\n## 저장소: web\n가[^]*생략\)\n\n## 저장소: app\n작은 변경\n\n## 저장소: old\n\(되살리지/);
+
+  const run = multiRun(names.map((id) => repoOf(id)), koreanRun());
+  run.repos = names.map((id) => repoOf(id));
+  const free = sectionOf(multiBrief(run, repos), '코드 변경')!;
+  assert.ok(free.length < 25_500, String(free.length));
+  for (const text of ['왜요?', '다'.repeat(40_000)]) {
+    const brief = multiBrief(run, repos, { text, readDoc: KOREAN.readDoc, maxBytes: 170_000 });
+    assert.ok(Buffer.byteLength(brief) <= 170_000);
+    const section = sectionOf(brief, '코드 변경')!;
+    assert.deepEqual([...section.matchAll(/^## 저장소: (.*)$/gm)].map((m) => m[1]), names);
+    assert.match(section, /작은 변경/);
+    assert.deepEqual([...sectionOf(brief, '읽을 수 있는 것')!.matchAll(/^- (.*)$/gm)].map((m) => m[1]), names);
+  }
+});
+
+test('what a repository was left with is found without its worktree', async () => {
+  const ranges: string[] = [];
+  const ops: typeof realOps = {
+    ...realOps,
+    diffRange: async (_repo, from, to) => { ranges.push(`${from}..${to}`); return 'd'; },
+    diffSince: async (_folder, from) => { ranges.push(from); return 'd'; },
+    diffSummary: async () => ({ stat: 's', files: '' }),
+  };
+  const kinds = async (over: Partial<RunRepo>, at: Parameters<typeof readRepoChanges>[2] = { repo: 'C:/src/api' }) => (await readRepoChanges(ops, repoOf('api', over), at)).kind;
+  assert.equal(await kinds({}, { worktree: 'C:/w', repo: 'C:/src/api' }), 'found');
+  assert.equal(await kinds({ lastCommit: 'tip' }), 'found');
+  assert.equal(await kinds({}), 'found', 'the last commit the hub recorded');
+  assert.deepEqual(ranges, ['base-api', 'base-api..tip', 'base-api..head-api']);
+  assert.equal(await kinds({ lastCommit: 'base-api' }, {}), 'none');
+  assert.equal(await kinds({ state: 'planned', confirmedHead: 'base-api' }, {}), 'none');
+  assert.equal(await kinds({ confirmedHead: 'base-api' }, {}), 'lost', 'its worktree may hold more');
+  assert.equal(await kinds({ lastCommit: 'tip' }, {}), 'lost');
+  assert.equal(ranges.length, 3);
+});
+
+test('an earlier answer about several repositories says what it could read of each', () => {
+  const repos = [{ repoId: 'api', code: 'worktree', changes: 'whole' }, { repoId: 'app', code: 'worktree', changes: 'none' },
+    { repoId: 'web', code: 'gone', changes: 'lost', why: 'moved' }] as const;
+  const run = finishedRun({ questions: [asked('q', { answer: '답', read: { code: 'worktree', changes: 'cut', repos: [...repos] } })] });
+  assert.match(sectionOf(briefOf(run), '앞선 질문과 답')!, /읽을 수 있던 것: api, app: 이 실행의 작업 폴더[^\n]* \/ web: 기록만[^\n]*되살리지 못함\)/);
+});
+
+test('changes a person had committed are told in words', () => {
+  const run = finishedRun({ decisions: [{ nodeId: 'implement', visit: 1, action: 'commit_changes', active: true, at: 5 }] });
+  assert.match(sectionOf(briefOf(run), '결정과 오류')!, /사람: 커밋하고 계속$/);
 });

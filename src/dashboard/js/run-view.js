@@ -108,12 +108,21 @@ function answerHtml(run, entry) {
   return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), role ? roleText(role) : '', openHtml(`data-answer="${esc(at)}"`))}${live ? said : clipped(said)}</div>`);
 }
 
-function readText({ code, changes, docsMissing }) {
-  return dotted([
-    t(`ask.read.${code}`),
-    ['lost', 'cut'].includes(changes) && t(`ask.changes.${changes}`),
-    docsMissing > 0 && t('ask.docs', { n: docsMissing }),
-  ]);
+const REPO_CHANGES = { whole: 'ask.repoWhole', none: 'ask.repoNone', cut: 'ask.changes.cut', lost: 'ask.changes.lost' };
+const REPO_WHY = {
+  off_list: 'ask.whyOffList', moved: 'ask.whyMoved', other_repo: 'ask.whyOtherRepo', worktree: 'ask.whyWorktree', unread: 'ask.whyUnread',
+};
+
+function repoReadHtml({ repoId, code, changes, why }) {
+  // Codex reads no code whatever the repository, which is told once above them.
+  const told = dotted([code !== 'ai' && t(`ask.read.${code}`), t(REPO_CHANGES[changes]), why && t(REPO_WHY[why])]);
+  return `<b>${esc(repoId)}</b> ${esc(told)}`;
+}
+
+function readHtml({ code, changes, docsMissing, repos }) {
+  const docs = docsMissing > 0 && t('ask.docs', { n: docsMissing });
+  if (repos) return [code === 'ai' && esc(t('ask.read.ai')), ...repos.map(repoReadHtml), docs && esc(docs)].filter(Boolean).join('<br>');
+  return esc(dotted([t(`ask.read.${code}`), ['lost', 'cut'].includes(changes) && t(`ask.changes.${changes}`), docs]));
 }
 
 function replyHtml(run, entry) {
@@ -121,7 +130,7 @@ function replyHtml(run, entry) {
   if (status === 'stopped') return entryHtml(entry, `<p class="muted">${esc(t('ask.stopped'))}</p>`);
   if (status === 'failed') return entryHtml(entry, `<p class="unanswered">${esc(t('ask.failed', { reason: error }))}</p>`);
   const said = readingHtml(text);
-  return entryHtml(entry, `<div>${whoHtml(t('ask.answer'), roleText(role), openHtml(`data-reply="${esc(id)}"`))}<p class="muted">${esc(readText(read))}</p>${live ? said : clipped(said)}</div>`);
+  return entryHtml(entry, `<div>${whoHtml(t('ask.answer'), roleText(role), openHtml(`data-reply="${esc(id)}"`))}<p class="muted">${readHtml(read)}</p>${live ? said : clipped(said)}</div>`);
 }
 
 function reportHtml(run, entry, doc) {

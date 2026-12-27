@@ -279,6 +279,27 @@ test('an answer tells what was read and which model gave it', async () => {
   assert.equal(clean(first.querySelector('.clip')), '첫 답', 'an earlier answer is folded');
 });
 
+test('an answer about several repositories tells what was read of each', async () => {
+  const repos = [
+    { repoId: 'api', code: 'worktree', changes: 'whole' }, { repoId: 'web', code: 'repo', changes: 'lost', why: 'unread' },
+    { repoId: '<img src=x>', code: 'gone', changes: 'lost', why: 'off_list' },
+  ];
+  const run = endedRun({ questions: [
+    questionOf('q1', { read: { code: 'worktree', changes: 'cut', docsMissing: 1, repos } }),
+    questionOf('q2', { read: { code: 'ai', changes: 'whole', repos: [{ repoId: 'api', code: 'ai', changes: 'none' }, { repoId: 'web', code: 'ai', changes: 'cut' }] } }),
+  ] });
+  const page = await openRoutines({ language: 'ko', runs: [run] });
+  await page.click('[data-id="run:r1"]');
+  const told = (id) => page.$(`#runEntries [data-reply="${id}"]`).closest('.ent').querySelector('p.muted').innerHTML.split('<br>');
+  assert.deepEqual(told('q1'), [
+    '<b>api</b> 작업 폴더의 코드를 읽음 · 코드 변경 전체를 봄',
+    '<b>web</b> 저장소의 지금 코드를 읽음 · 코드 변경은 되살리지 못함 · git에서 변경을 읽지 못함',
+    '<b>&lt;img src=x&gt;</b> 저장소를 읽을 수 없어 기록만 봄 · 코드 변경은 되살리지 못함 · 설정에서 제거됨',
+    '문서 1개는 읽지 못함',
+  ]);
+  assert.deepEqual(told('q2'), ['코드는 읽지 않고 기록만 봄', '<b>api</b> 코드 변경 없음', '<b>web</b> 코드 변경은 앞부분만 봄']);
+});
+
 test('a question without an answer says why, and markup in it is text', async () => {
   const evil = '<img src=x onerror=alert(1)>';
   const at = Date.now() - 5000;

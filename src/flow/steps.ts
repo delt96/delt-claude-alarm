@@ -195,7 +195,7 @@ async function cutDiff(ctx: StepContext, { worktree, from, to }: ReviewChange, s
 }
 
 // What a short one leaves of its part goes to the longer ones, so that none pushes another out of the brief.
-function shareLimit(lengths: number[], limit: number): number[] {
+export function shareLimit(lengths: number[], limit: number): number[] {
   const shares = lengths.map(() => 0);
   let left = limit;
   lengths.map((length, i) => ({ length, i })).sort((a, b) => a.length - b.length).forEach(({ length, i }, at) => {
