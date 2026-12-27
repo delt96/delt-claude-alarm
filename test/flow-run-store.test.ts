@@ -322,7 +322,7 @@ test('a run with damaged repositories or folder ids is reported and not loaded',
     good: { repos: pair, folderIds: { 'C:/wt/run': '1-2' } },
     object: { repos: {} }, empty: { repos: [] }, one: { repos: [pair[0]] }, entry: { repos: [pair[0], 'fe'] },
     id: withSecond({ repoId: '../fe' }), key: withSecond({ repoKey: undefined }), path: withSecond({ repoPath: 1 }), state: withSecond({ state: 'gone' }),
-    worktree: withSecond({ worktree: 1 }), head: withSecond({ confirmedHead: null }),
+    twice: withSecond({ repoId: 'be' }), worktree: withSecond({ worktree: 1 }), head: withSecond({ confirmedHead: null }),
     folders: { repos: pair, folderIds: ['1-2'] }, folder: { repos: pair, folderIds: { 'C:/wt/run': 12 } },
   };
   for (const [id, extra] of Object.entries(files)) fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify({ ...makeRun(id), ...extra }));

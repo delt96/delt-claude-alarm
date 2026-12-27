@@ -18,12 +18,16 @@ const isRunRepo = (repo: unknown): boolean => isRecord(repo) && isSafeId(repo.re
   && typeof repo.state === 'string' && REPO_STATES.has(repo.state)
   && REPO_OPTIONAL.every((key) => repo[key] === undefined || typeof repo[key] === 'string');
 
+// Commits and checkpoints are looked up by repository id, so a repeated id would hide the second repository.
+const isRepoList = (repos: unknown): boolean => Array.isArray(repos) && repos.length > 1 && repos.every(isRunRepo)
+  && new Set(repos.map(({ repoId }) => repoId)).size === repos.length;
+
 function hasRunShape(run: Record<string, unknown>): boolean {
   return typeof run.repoKey === 'string' && typeof run.instruction === 'string' && typeof run.status === 'string' && RUN_STATUSES.has(run.status)
     && Number.isSafeInteger(run.pauseSeq) && typeof run.rev === 'number'
     && (run.current === null || isSafeId(run.current))
     && Array.isArray(run.artifacts) && Array.isArray(run.chat) && Array.isArray(run.decisions)
-    && (run.repos === undefined || (Array.isArray(run.repos) && run.repos.length > 1 && run.repos.every(isRunRepo)))
+    && (run.repos === undefined || isRepoList(run.repos))
     && (run.folderIds === undefined || (isRecord(run.folderIds) && Object.values(run.folderIds).every((id) => typeof id === 'string')))
     && (run.questions === undefined || (Array.isArray(run.questions) && run.questions.every((q) => isRecord(q)
       && typeof q.id === 'string' && typeof q.text === 'string' && typeof q.status === 'string' && Array.isArray(q.handles))))
