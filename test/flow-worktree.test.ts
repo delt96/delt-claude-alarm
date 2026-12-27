@@ -773,7 +773,8 @@ describe('a run over several repositories', { concurrency: 8 }, () => {
     });
     assert.equal(fs.existsSync(marker), true);
     assert.deepEqual(remade, [{ id: folderIdOf(worktree)!, filled: false }]);
-    assert.notEqual(remade[0].id, folderId);
+    // As in the test above, ext4 can give the folder that is made again the inode Git just freed.
+    if (process.platform !== 'linux') assert.notEqual(remade[0].id, folderId);
     assert.equal(await headOf(worktree), f.base);
   });
 
@@ -978,6 +979,25 @@ describe('a run over several repositories', { concurrency: 8 }, () => {
     });
     assert.deepEqual(flowBranches(a.repo), [branch]);
     assert.equal(fs.existsSync(moved), true);
+  });
+
+  test('a kept branch that the original repository has checked out asks to switch it, not to remove the folder', async (t) => {
+    const { runId, addTask, a } = await multiFixture(t);
+    await addTask(a, 'T1');
+    const kept = await keepTaskBranch(a.repo, runId, 'T1', 1, a.owned);
+    git(a.repo, 'checkout', '-q', kept);
+
+    await assert.rejects(removeRunWorktree(a.repo, runId, a.owned), (err) => {
+      assert.ok(err instanceof FlowError && err.code === 'conflict', String(err));
+      assert.ok(err.message.includes(kept) && err.message.includes('다른 브랜치로 바꾼 뒤'), err.message);
+      assert.doesNotMatch(err.message, /남긴 폴더|직접 치운/);
+      return true;
+    });
+    assert.deepEqual(flowBranches(a.repo), [kept]);
+
+    git(a.repo, 'checkout', '-q', '-');
+    await removeRunWorktree(a.repo, runId, a.owned);
+    assert.deepEqual(flowBranches(a.repo), []);
   });
 
   test('an intermediate task folder the hub cannot confirm is reported and stays', async (t) => {

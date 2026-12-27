@@ -482,11 +482,18 @@ async function deleteFolder(folder: string): Promise<void> {
 }
 
 function keptError(kept: Kept[]): FlowError {
-  const list = kept.map(({ folder, reason, branch, holds }) => {
-    const why = reason === 'branch_in_use' ? `브랜치 ${branch}를 쓰고 있음` : KEPT_BECAUSE[reason];
-    return `${folder} (${holds ? `${why}: ${holds}` : why})`;
-  });
-  return new FlowError('conflict', `지우지 않고 남긴 폴더가 있음: ${list.join(', ')}. 원인을 바로잡거나 폴더를 직접 치운 뒤 다시 정리`,
+  const folders: string[] = [];
+  const branches: string[] = [];
+  for (const { folder, reason, branch, holds } of kept) {
+    // The folder that uses a branch can be the original repository, so it must not be listed as one to remove.
+    if (reason === 'branch_in_use') branches.push(`${branch} (${folder}에서 쓰는 중)`);
+    else folders.push(`${folder} (${holds ? `${KEPT_BECAUSE[reason]}: ${holds}` : KEPT_BECAUSE[reason]})`);
+  }
+  const notes = [
+    folders.length && `지우지 않고 남긴 폴더가 있음: ${folders.join(', ')}. 원인을 바로잡거나 폴더를 직접 치운 뒤 다시 정리`,
+    branches.length && `사용 중이라 남긴 브랜치가 있음: ${branches.join(', ')}. 그 폴더에서 다른 브랜치로 바꾼 뒤 다시 정리`,
+  ].filter(Boolean);
+  return new FlowError('conflict', notes.join('. '),
     { kept: kept.map(({ folder, reason, branch }) => ({ folder, reason, ...(branch && { branch }) })) });
 }
 
