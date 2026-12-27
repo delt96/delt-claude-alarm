@@ -353,6 +353,8 @@ upload(url, file)                // request.js: octet-stream, answers like reque
 - [ ] **Step 4:** 저장소의 `git status`에 사진이 없는지 본다
 - [ ] **Step 5:** 결과를 이 문서에 적고 커밋한다. `docs: photos in routines`
 
+  결과(2026-12-28, 격리한 허브 7981, 버려도 되는 저장소): 실행 my63kao5-7f4e0fe7 — 대화 Claude haiku, 계획 gpt-6.2-sol low, 구현 Claude haiku, 작업 리뷰와 최종 리뷰 gemini-helium-low. 요청·대화·반려에 한 장씩 붙였고, 사진에만 있는 값(버튼 id·색·글자, 파일 이름, 안내 문구와 3초)이 답·계획·구현·리뷰에 들어갔다. 끝난 실행에 Codex로 물어 사진 내용을 맞게 답했다. 보고에 3장. 작업 폴더 정리 뒤에도 사진 3장이 보인다. 저장소 git status에 사진 없음. 따로: gemini-helium-low 계획 단계가 사진 있는 실행 4번 중 1번 계획 형식 오류(완료 조건 없음)로 멈췄고 다시 시도도 같았다. 사진 없는 2번은 통과. 원인은 확인하지 못함. Step 3(화면 비교)은 아직 안 함
+
 ## 끝난 뒤
 
 - 설계와 이 계획을 `obsidian_complete_note`로 옮긴다. 상시 허브를 재시작해야 볼 수 있는 확인은 테스트 문서로 넘긴다
