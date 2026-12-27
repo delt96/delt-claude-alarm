@@ -295,6 +295,41 @@ describe('cleaning up a run over several repositories', { concurrency: 4 }, () =
     assertAllGone(fx, id, { backend: theirs });
   });
 
+  /** A run whose start was cut by the death of its hub, closed by a person and seen by a new hub */
+  async function cutStart(t: TestContext) {
+    const fx = setupMulti(t);
+    fx.atSave('before', (r) => r.repos!.every(({ state }) => state === 'ready'), fx.die);
+    const { id, repos } = await fx.startAndDie();
+    const next = restartMulti(t, fx);
+    next.store.update(id, (r) => { r.finishedAt = r.updatedAt; r.status = 'aborted'; });
+    return { next, id, tips: Object.fromEntries(repos!.map(({ repoId, baseCommit }) => [repoId, baseCommit!])) };
+  }
+  const removals = (fx: MultiFixture) => fx.calls.filter(({ op }) => op === 'removeRunWorktree').map(({ args }) => (args[2] as { repoId: string }).repoId);
+
+  test('a recovery that begins during the cleanup of a start that was cut leaves the folders to it', async (t) => {
+    const { next, id, tips } = await cutStart(t);
+    const recovered = deferred();
+    next.at('before', 'removeRunWorktree', async () => {
+      await next.engine.recover();
+      recovered.resolve();
+    }, forRepo('backend'));
+    await next.engine.cleanup(id);
+    await recovered.promise;
+    assert.deepEqual(removals(next), ['backend', 'frontend']);
+    assertAllGone(next, id, tips);
+  });
+
+  test('a cleanup during the recovery of a start that was cut is refused', async (t) => {
+    const { next, id } = await cutStart(t);
+    let refused: Promise<Error> | undefined;
+    next.at('before', 'removeRunWorktree', async () => { await (refused = conflict(next, id)); }, forRepo('backend'));
+    await next.engine.recover();
+    assert.match((await refused!).message, /worktree 생성 중/);
+    assert.deepEqual(removals(next), ['backend', 'frontend']);
+    // What the recovery takes apart has no last commit: no call had worked there.
+    assertAllGone(next, id, {});
+  });
+
   const deaths: Array<{ name: string; set: (fx: MultiFixture, id: string) => void }> = [
     { name: 'after the last commit was saved', set: (fx) => fx.atSave('after', (r) => r.repos![0].lastCommit !== undefined, fx.die) },
     { name: 'after a repository was removed and before its save', set: (fx) => fx.at('after', 'removeRunWorktree', fx.die) },

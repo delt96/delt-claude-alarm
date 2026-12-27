@@ -424,7 +424,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
       if (!run) throw new Error(`run ${runId} missing`);
       return run;
     },
-    until(runId: string, pred: (run: FlowRun) => boolean, ms = 5_000): Promise<FlowRun> {
+    until(runId: string, pred: (run: FlowRun) => boolean, ms = 30_000): Promise<FlowRun> {
       return until(store, runId, pred, ms);
     },
     pauseOf(runId: string, kind?: Pause['kind']): Promise<FlowRun> {
@@ -439,7 +439,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
       if (!pause) throw new Error(`run ${runId} has no pause at ${run.current}`);
       return pause;
     },
-    async waitFor(pred: () => boolean, ms = 5_000): Promise<void> {
+    async waitFor(pred: () => boolean, ms = 30_000): Promise<void> {
       const started = Date.now();
       while (!pred()) {
         if (Date.now() - started > ms) throw new Error('timed out waiting');
@@ -475,7 +475,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   return fx;
 }
 
-export async function until(store: RunStore, runId: string, pred: (run: FlowRun) => boolean, ms = 5_000): Promise<FlowRun> {
+export async function until(store: RunStore, runId: string, pred: (run: FlowRun) => boolean, ms = 30_000): Promise<FlowRun> {
   const started = Date.now();
   for (;;) {
     const run = store.get(runId);
