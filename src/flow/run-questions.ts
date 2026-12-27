@@ -4,10 +4,13 @@ import { logger } from '../shared/logger.js';
 import { isRecord } from '../shared/usage-limits.js';
 import { refusedError, type AgentRequest, type AgentResult, type AgentRunner } from './agents.js';
 import { FlowError } from './errors.js';
-import { BRIEF_DIFF_MAX, questionBrief, readChanges, type RunChanges } from './question-brief.js';
+import {
+  BRIEF_DIFF_MAX, fitBrief, joinChanges, questionBrief, readChanges, readRepoChanges, shareChanges, type RepoMaterial, type RunChanges,
+} from './question-brief.js';
+import { isMultiRepo, isStarted } from './run-repos.js';
 import { CALL_FAILURE } from './steps.js';
 import { isBlank } from './text.js';
-import type { AgentHandle, Ai, FlowRun, QuestionRead, RunQuestion } from './types.js';
+import type { AgentHandle, Ai, FlowRun, QuestionRead, QuestionRepo, RunQuestion, RunRepo } from './types.js';
 import type { WorktreeOps } from './worktree.js';
 
 type QuestionModel = { ai: Ai; model: string; effort: string };
@@ -25,15 +28,17 @@ export interface RunQuestionsDeps {
   getRun: (runId: string) => FlowRun;
   write: (runId: string, mutate: (r: FlowRun) => void) => FlowRun;
   // The folders of the run that may still be read. Absent: off the list, moved or missing.
-  folders: (run: FlowRun) => { repo?: string; docDir?: string };
+  folders: (run: FlowRun) => { repo?: string; docDir?: string; repos: RepoSource[] };
   readArtifact: (runId: string, artifactId: string) => string | null;
   modelProblems: (role: QuestionModel) => string[];
   limitProblem: (role: QuestionModel) => Promise<string | null>;
   confirm: (call: { handles: AgentHandle[] }) => Promise<{ termination: 'confirmed' | 'unconfirmed' }>;
 }
 
+// path: the source of the repository, while it is where it was. listed: the settings still have it.
+type RepoSource = { repo: RunRepo; path?: string; listed: boolean };
 type LiveCall = { runId: string; controller: AbortController; stopped: boolean; work: Promise<void> };
-type Material = { read: QuestionRead; changes: RunChanges; docs: Map<string, string | null>; folder: string; cwd: string; readDirs: string[] };
+type Material = { read: QuestionRead; changes: RunChanges; repos?: RepoMaterial[]; docs: Map<string, string | null>; folder: string; cwd: string; readDirs: string[] };
 
 const TIMEOUT_MS = 20 * 60_000;
 // agy cuts a message after about 187,600 bytes and drops its end, which is where the question stands.
@@ -47,6 +52,16 @@ const conflict = (message: string) => new FlowError('conflict', message);
 
 export const isAsking = (run: FlowRun) => (run.questions ?? []).some(({ status }) => status === 'running');
 export const isOpenQuestion = (q: RunQuestion) => q.status !== 'running' && (q.termination === 'running' || q.termination === 'unconfirmed');
+
+// What the repositories of a run come to as a whole.
+function sumOf(repos: QuestionRepo[]): Pick<QuestionRead, 'code' | 'changes'> {
+  const code = (['ai', 'worktree', 'repo'] as const).find((kind) => repos.some((r) => r.code === kind)) ?? 'gone';
+  const seen = new Set(repos.map(({ changes }) => changes));
+  const recovered = seen.has('whole') || seen.has('cut');
+  if (!recovered) return { code, changes: seen.has('lost') ? 'lost' : 'none' };
+  const short = seen.has('lost') || seen.has('cut') || repos.some(({ why }) => why === 'worktree');
+  return { code, changes: short ? 'cut' : 'whole' };
+}
 
 function answerOf(result: AgentResult): string | null {
   // The text of a call that was cut may also be a remark on the way or an error, so the runner has to say that it is whole.
@@ -74,14 +89,14 @@ export class RunQuestions {
       if (limit !== null) throw conflict(limit);
 
       const run = this.deps.getRun(runId);
-      const { read, changes, docs, folder, cwd, readDirs } = await this.gather(run, role.ai);
+      const { read, changes, repos, docs, folder, cwd, readDirs } = await this.gather(run, role.ai);
       if (this.closing.signal.aborted) throw conflict('작업 루틴 엔진이 멈춰 있음');
       // The settings may have changed while the limit and git were read.
       this.checkModel(role);
 
       const changesFile = changes.kind === 'found' && read.code !== 'ai' ? this.changesFile(runId) : undefined;
       const maxBytes = role.ai === 'gemini' ? GEMINI_BRIEF_BYTES : undefined;
-      const brief = questionBrief(run, { text, read, changes, changesFile, readDoc: (record) => docs.get(record.id) ?? null, maxBytes });
+      const brief = questionBrief(run, { text, read, changes, repos, changesFile, readDoc: (record) => docs.get(record.id) ?? null, maxBytes });
       if (maxBytes !== undefined && Buffer.byteLength(brief) > maxBytes) throw bad('질문이 너무 길어 Gemini에 물을 수 없음. 질문을 줄이거나 다른 모델을 골라야 함');
 
       const id = this.deps.newId();
@@ -161,21 +176,62 @@ export class RunQuestions {
   }
 
   private async gather(run: FlowRun, ai: Ai): Promise<Material> {
-    const { repo, docDir } = this.deps.folders(run);
+    const { repo, docDir, repos: sources } = this.deps.folders(run);
+    const docs = new Map(run.artifacts.filter(({ active }) => active).map(({ id }) => [id, this.deps.readArtifact(run.id, id)]));
+    const missing = [...docs.values()].filter((text) => text === null).length;
+    const docsMissing = missing > 0 ? { docsMissing: missing } : {};
+    const folder = path.dirname(this.changesFile(run.id));
+    const readDirs = [folder, ...(docDir === undefined ? [] : [docDir])];
+    if (isMultiRepo(run)) {
+      const repos = await this.gatherRepos(run, sources, ai);
+      const reads = repos.map(({ read }) => read);
+      return {
+        read: { ...sumOf(reads), ...docsMissing, repos: reads }, changes: joinChanges(repos), repos, docs, folder,
+        // The folder around the worktrees also has those that must not be read.
+        cwd: folder,
+        readDirs: [...readDirs, ...repos.flatMap((r) => r.folder ?? [])],
+      };
+    }
     // With lastCommit saved a cleanup has begun: a folder that is still there may be half removed.
     const worktree = repo !== undefined && run.lastCommit === undefined && run.worktree !== undefined && fs.existsSync(run.worktree) ? run.worktree : undefined;
     const code = ai === 'codex' ? 'ai' : repo === undefined ? 'gone' : worktree !== undefined ? 'worktree' : 'repo';
     const changes: RunChanges = repo === undefined ? { kind: 'lost' } : await readChanges(this.deps.wt, run, { worktree, repo });
-    const docs = new Map(run.artifacts.filter(({ active }) => active).map(({ id }) => [id, this.deps.readArtifact(run.id, id)]));
-    const docsMissing = [...docs.values()].filter((text) => text === null).length;
     const seen = changes.kind !== 'found' ? changes.kind
       : changes.whole && (ai !== 'codex' || changes.diff.length <= BRIEF_DIFF_MAX) ? 'whole' : 'cut';
-    const folder = path.dirname(this.changesFile(run.id));
     return {
-      read: { code, changes: seen, ...(docsMissing > 0 && { docsMissing }) }, changes, docs, folder,
+      read: { code, changes: seen, ...docsMissing }, changes, docs, folder,
       cwd: (code === 'worktree' || code === 'repo' ? worktree ?? repo : undefined) ?? folder,
-      readDirs: [folder, ...(docDir === undefined ? [] : [docDir])],
+      readDirs,
     };
+  }
+
+  private async gatherRepos(run: FlowRun, sources: RepoSource[], ai: Ai): Promise<RepoMaterial[]> {
+    const found = await Promise.all(sources.map((source) => this.readRepo(run, source)));
+    const all = shareChanges(found.map(({ changes }) => changes));
+    const fits = fitBrief(all);
+    return found.map(({ code, folder, source, why }, i) => {
+      const changes = all[i];
+      const seen = changes.kind !== 'found' ? changes.kind : changes.whole && (ai !== 'codex' || fits[i]) ? 'whole' : 'cut';
+      const read: QuestionRepo = { repoId: sources[i].repo.repoId, code: ai === 'codex' ? 'ai' : code, changes: seen, ...(why !== undefined && { why }) };
+      return { read, changes, source, ...(ai !== 'codex' && { folder }) };
+    });
+  }
+
+  private async readRepo(run: FlowRun, { repo, path: at, listed }: RepoSource): Promise<{
+    code: 'worktree' | 'repo' | 'gone'; folder?: string; source?: string; why?: QuestionRepo['why']; changes: RunChanges;
+  }> {
+    const { wt } = this.deps;
+    const { state, worktree, branch, repoKey, lastCommit } = repo;
+    const gone = !listed ? 'off_list' : at === undefined ? 'moved'
+      : await wt.readRepositoryKey(at).catch(() => undefined) !== repoKey ? 'other_repo' : undefined;
+    if (gone !== undefined) return { code: 'gone', why: gone, changes: await readRepoChanges(wt, repo, {}) };
+    // With lastCommit saved its cleanup has begun, as in gather. A start that did not complete is taken apart without saving one.
+    const stands = isStarted(run) && state === 'ready' && lastCommit === undefined;
+    const usable = stands && worktree !== undefined && branch !== undefined
+      && await wt.checkOwnership(worktree, run.folderIds?.[worktree], repoKey, branch).catch(() => undefined) === 'ok';
+    const changes = await readRepoChanges(wt, repo, { worktree: usable ? worktree : undefined, repo: at });
+    const why = changes.kind === 'lost' ? 'unread' : stands && !usable ? 'worktree' : undefined;
+    return { code: usable ? 'worktree' : 'repo', folder: usable ? worktree : at, source: at, why, changes };
   }
 
   private launch(runId: string, id: string, req: Pick<AgentRequest, 'ai' | 'model' | 'effort' | 'brief' | 'cwd' | 'readDirs'>): void {

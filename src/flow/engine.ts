@@ -3091,6 +3091,7 @@ export class FlowEngine extends EventEmitter {
     const usable = {
       repo: usableRepo(runRepos(run)[0]),
       docDir: docDir && (!originalDocs || keyOf(docDir) === keyOf(originalDocs)) ? docDir : undefined,
+      repos: runRepos(run).map((repo) => ({ repo, path: usableRepo(repo), listed: policy.repoPath(repo.repoId) !== null })),
     };
     for (const repo of repos) if (!usableRepo(repo)) problems.push(`저장소 경로가 바뀌었거나 없음: ${repo.repoId}`);
     if (!usable.docDir) problems.push(`문서 폴더 경로가 바뀌었거나 없음: ${run.docDirId}`);

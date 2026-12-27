@@ -300,6 +300,14 @@ export type QuestionRead = {
   // none: the run changed nothing. lost: its commits could not be found.
   changes: 'whole' | 'cut' | 'none' | 'lost';
   docsMissing?: number;
+  repos?: QuestionRepo[]; // Runs with several repositories only; code and changes above then sum them up.
+};
+
+export type QuestionRepo = Pick<QuestionRead, 'code' | 'changes'> & {
+  repoId: string;
+  // What was in the way. off_list, moved, other_repo: nothing could be read. worktree: it stands but is not safe to use, so changes
+  // goes only up to the last commit the hub recorded. unread: Git did not give the changes.
+  why?: 'off_list' | 'moved' | 'other_repo' | 'worktree' | 'unread';
 };
 
 export type RunQuestion = {
