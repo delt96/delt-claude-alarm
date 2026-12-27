@@ -18,11 +18,12 @@ import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../s
 import type { ModelEntry, ModelSources } from '../src/flow/models.js';
 import { toStoredShape } from '../src/flow/roles.js';
 import type { FlowRun, StepNode } from '../src/flow/types.js';
-import { WORKTREE_IN_USE } from '../src/flow/worktree.js';
+import { WORKTREE_IN_USE, runLocation } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
 import { logger } from '../src/shared/logger.js';
 import type { FlowConfigInput } from '../src/shared/types.js';
 import { ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, seedRun } from './helpers/flow-engine-fixture.js';
+import { makeRepo } from './helpers/flow-multi-fixture.js';
 
 const PORT = 7980;
 // Existing hub tests use IPv4 on these ports.
@@ -1001,6 +1002,74 @@ test('cleanup answers 409 while the worktree folder is in use and finishes on a 
   assert.deepEqual([cleaned.worktree, cleaned.branch], [undefined, undefined]);
   assert.equal(fs.existsSync(worktree), false);
   assert.equal(hasBranch(), false);
+});
+
+test('a run over several repositories is started and cleaned up over HTTP, one repository, the rest and the run folder', async (t) => {
+  const fx = fixture(t);
+  const repoIds = ['be', 'fe', 'portal'];
+  const repos = repoIds.map((id) => ({ id, path: makeRepo(path.join(fx.dir, 'sources', id)) }));
+  await fx.start({ ...fx.flow, repos, repoGroups: [{ id: 'senate', name: '상원 전체', repoIds }] });
+  const { repoId: _, ...input } = INPUT;
+  for (const [body, error] of [
+    [{ ...input }, /repoId id가 올바르지 않음/],
+    [{ ...input, repoIds: 'be' }, /repoIds 값이 배열이 아님/],
+    [{ ...input, repoIds: ['be', '../fe'] }, /repoIds id가 올바르지 않음/],
+    [{ ...input, repoIds: [] }, /id가 올바르지 않음/],
+    [{ ...input, repoIds, repoId: 'be' }, /함께 쓸 수 없음/],
+    [{ ...input, repoIds, repoGroupName: 1 }, /repoGroupName 값이 문자열이 아님/],
+  ] as const) {
+    const res = await post(RUNS, body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.match((await res.json()).error, error);
+  }
+  const single = await startRun({ ...input, repoIds: ['fe'] });
+  assert.deepEqual([single.repoId, single.repos], ['fe', undefined]);
+  assert.equal((await startRun({ ...input, repoIds: ['be', 'fe'], repoGroupName: '상원 전체' })).repoGroupName, undefined);
+
+  const { id } = await startRun({ ...input, repoIds, repoGroupName: '상원 전체' });
+  await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat');
+  const card = (await (await get(RUNS)).json()).runs.find((c: { id: string }) => c.id === id);
+  assert.deepEqual([card.repoId, card.repoIds, card.repoGroupName], ['be', repoIds, '상원 전체']);
+  assert.equal((await post(`${RUNS}/${id}/cancel`)).status, 200);
+  await until(() => detail(id), (r) => r.status === 'cancelled');
+
+  const url = `${RUNS}/${id}/cleanup`;
+  for (const body of [{ repoId: 'other' }, { repoId: '../be' }, { repoId: null }, { repo: 'be' }]) {
+    assert.equal((await post(url, body)).status, 400, JSON.stringify(body));
+  }
+  const states = (run: FlowRun) => run.repos!.map(({ state }) => state);
+  assert.deepEqual(states(await detail(id)), ['ready', 'ready', 'ready']);
+  assert.equal((await post(url, { repoId: 'fe' })).status, 200);
+  assert.deepEqual(states(await detail(id)), ['ready', 'cleaned', 'ready']);
+
+  // A folder that is not the one the hub made is kept, first for one repository and then around all of them.
+  const local = await socket(t);
+  const root = runLocation(id).worktree;
+  const portal = runLocation(id, 'portal').worktree;
+  const swap = (folder: string) => {
+    fs.renameSync(folder, path.join(fx.dir, `${path.basename(folder)}-away`));
+    fs.mkdirSync(folder);
+  };
+  swap(portal);
+  const partly = await post(url);
+  assert.equal(partly.status, 409);
+  const { error } = await partly.json();
+  assert.ok(error.includes(portal) && !error.includes('be:'), error);
+  const sent = await until(() => local.inbox.findLast((m) => m.type === 'flow_run' && m.run.id === id && m.run.leftovers), Boolean);
+  assert.deepEqual(states(sent.run), ['cleaned', 'cleaned', 'ready']);
+  assert.deepEqual(sent.run.leftovers.map((left: { repoId: string }) => left.repoId), ['portal']);
+
+  fs.rmdirSync(portal);
+  swap(root);
+  assert.equal((await post(url)).status, 409);
+  const onlyRoot = await detail(id);
+  assert.deepEqual([states(onlyRoot), onlyRoot.worktree], [['cleaned', 'cleaned', 'cleaned'], root]);
+  fs.rmdirSync(root);
+  fs.renameSync(path.join(fx.dir, `${id}-away`), root);
+  assert.equal((await postRaw(url)).status, 200);
+  assert.equal(fs.existsSync(root), false);
+  const cleaned = await detail(id);
+  assert.deepEqual([cleaned.worktree, cleaned.branch, cleaned.leftovers], [undefined, undefined, undefined]);
 });
 
 test('a hub that cannot bind leaves a live run file and its handles alone, including when stopped', async (t) => {

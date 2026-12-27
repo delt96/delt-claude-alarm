@@ -1,5 +1,6 @@
 import { mainPath } from './definition.js';
 import { isCopiedWait, outOfChecks } from './limit-wait.js';
+import { runRepos } from './run-repos.js';
 import { planTasksOf } from './steps.js';
 import { isBlank, trimBlank } from './text.js';
 import type { FlowRun, LimitAuto, Pause, RunQuestion, RunStatus, StepKind, StepState, TaskPause } from './types.js';
@@ -29,7 +30,10 @@ export interface FlowCard {
   rev: number;
   defId: string;
   defName: string;
+  /** The first of repoIds */
   repoId: string;
+  repoIds: string[];
+  repoGroupName?: string;
   status: RunStatus;
   current: string | null;
   createdAt: number;
@@ -103,7 +107,7 @@ function taskCount(run: FlowRun): FlowCard['tasks'] {
 }
 
 export function flowCard(run: FlowRun): FlowCard {
-  const { id, rev, defId, defName, repoId, status, current, createdAt, updatedAt, finishedAt } = run;
+  const { id, rev, defId, defName, repoId, repoGroupName, status, current, createdAt, updatedAt, finishedAt } = run;
   const order = mainPath(run.definition);
   const stops = stopsOf(run, order);
   const waits = stops.filter(({ pause }) => !pause.judging).map((stop) => waitOf(run, stop));
@@ -111,7 +115,8 @@ export function flowCard(run: FlowRun): FlowCard {
   const asked = run.questions?.at(-1);
   const beingMade = status === 'running' && run.worktree === undefined && finishedAt === undefined;
   return {
-    id, rev, defId, defName, repoId, status, current, createdAt, updatedAt, ...(finishedAt !== undefined && { finishedAt }),
+    id, rev, defId, defName, repoId, repoIds: runRepos(run).map((repo) => repo.repoId), ...(repoGroupName !== undefined && { repoGroupName }),
+    status, current, createdAt, updatedAt, ...(finishedAt !== undefined && { finishedAt }),
     title: titleOf(run.instruction) || id,
     path: order.map((nodeId) => {
       const { label, phase, kind } = run.definition.nodes.find((node) => node.id === nodeId)!;

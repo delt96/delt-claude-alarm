@@ -3,16 +3,18 @@ import { containedRealPath } from './flow/paths.js';
 import type { FlowPolicy } from './flow/policy.js';
 import type { RunStore } from './flow/run-store.js';
 import { isSafeId } from './shared/control-protocol.js';
+import { repoLabel } from './shared/hub-text.js';
 import type { AppConfig } from './shared/types.js';
 import { isRecord } from './shared/usage-limits.js';
 import { resolveWorkflowsHub } from './workflows-cli.js';
 
-export const FLOW_USAGE = `  claude-alarm flow start --flow <id> --task <text|-> --repo <id> --docs <id> [--from chat|write|implement] [--prior <file|->]
+export const FLOW_USAGE = `  claude-alarm flow start --flow <id> --task <text|-> {--repo <id> | --group <id>} --docs <id> [--from chat|write|implement] [--prior <file|->]
+                                (--repo: repeat it for a run over several repositories; --group: the repositories of a saved group, together with any --repo)
   claude-alarm flow status <runId>
   claude-alarm flow list
   claude-alarm flow ask --ticket <ticket> --helper <name> --brief <file|->`;
 
-const START_FLAGS = ['--flow', '--task', '--repo', '--docs', '--from', '--prior'];
+const START_FLAGS = ['--flow', '--task', '--repo', '--group', '--docs', '--from', '--prior'];
 const RUNS_PATH = '/api/flows/runs';
 
 type FlowCliDeps = {
@@ -41,19 +43,35 @@ function parseOptions(args: string[], flags: readonly string[]): Map<string, str
   return options;
 }
 
+type RepoChoice = Pick<StartInput, 'repoId' | 'repoIds' | 'repoGroupName'>;
+
+function chosenRepos(repos: string[], groupId: string | undefined, deps: FlowCliDeps): RepoChoice {
+  const group = groupId === undefined ? undefined : deps.policy.repoGroups().find(({ id }) => id === groupId);
+  if (groupId !== undefined && !group) throw new Error(`등록된 저장소 묶음이 없음 (${groupId})`);
+  const repoIds = [...new Set([...(group?.repoIds ?? []), ...repos])];
+  if (repoIds.length === 1) return { repoId: repoIds[0] };
+  return { repoIds, ...(group?.repoIds.length === repoIds.length && { repoGroupName: group.name }) };
+}
+
 async function startInput(args: string[], deps: FlowCliDeps): Promise<StartInput> {
   const options = parseOptions(args, START_FLAGS);
   const defId = options.get('--flow');
   const task = options.get('--task');
-  const repoId = options.get('--repo');
+  // parseOptions has checked that flags and values take turns.
+  const repos = args.filter((_, at) => at % 2 === 1 && args[at - 1] === '--repo');
+  const groupId = options.get('--group');
   const docDirId = options.get('--docs');
   const startKind = options.get('--from');
   const prior = options.get('--prior');
-  if (!defId || !task || !repoId || !docDirId) throw new Error('--flow, --task, --repo, --docs 값이 필요함');
+  const named = groupId === undefined ? repos : [groupId, ...repos];
+  if (!defId || !task || !docDirId || named.length === 0 || named.includes('')) {
+    throw new Error('--flow, --task, --docs 값과 --repo 또는 --group 값이 필요함');
+  }
   if (startKind !== undefined && startKind !== 'chat' && startKind !== 'write' && startKind !== 'implement') {
     throw new Error('--from 값은 chat, write, implement 중 하나여야 함');
   }
   if (task === '-' && prior === '-') throw new Error('--task -와 --prior -를 함께 쓸 수 없음');
+  const chosen = chosenRepos(repos, groupId, deps);
 
   let priorArtifact: string | undefined;
   if (prior === '-') {
@@ -66,12 +84,23 @@ async function startInput(args: string[], deps: FlowCliDeps): Promise<StartInput
     priorArtifact = deps.readFile(file);
   }
   const instruction = task === '-' ? await deps.readStdin() : task;
-  return { defId, instruction, repoId, docDirId, startKind, priorArtifact };
+  return { defId, instruction, ...chosen, docDirId, startKind, priorArtifact };
+}
+
+// A run carries repos and a card repoIds. The card of an older hub has only repoId.
+function repoName({ repoId, repos, repoIds, repoGroupName }: Record<string, unknown>): string | undefined {
+  if (typeof repoId !== 'string') return undefined;
+  const ids: unknown = Array.isArray(repos) ? repos.map((repo) => isRecord(repo) && repo.repoId) : repoIds;
+  return repoLabel('ko', {
+    repoId,
+    ...(Array.isArray(ids) && ids.every((id) => typeof id === 'string') && { repoIds: ids }),
+    ...(typeof repoGroupName === 'string' && { repoGroupName }),
+  });
 }
 
 function runLine(run: unknown): string | undefined {
   if (!isRecord(run) || !isSafeId(run.id) || typeof run.status !== 'string') return undefined;
-  return [run.id, run.status, run.defName, run.repoId, run.current]
+  return [run.id, run.status, run.defName, repoName(run), run.current]
     .filter((part) => typeof part === 'string' && part !== '').join('  ');
 }
 

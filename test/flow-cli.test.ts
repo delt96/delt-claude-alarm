@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { runFlowCli } from '../src/flow-cli.js';
+import { flowCard } from '../src/flow/card.js';
 import { FlowPolicy } from '../src/flow/policy.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { RunStore } from '../src/flow/run-store.js';
@@ -201,6 +202,68 @@ for (const [status, message] of [[401, 'Unauthorized'], [404, 'Not found']] as c
     assert.equal(fx.store.mock.callCount(), 0);
   });
 }
+
+const GROUP = { id: 'senate', name: '상원 전체', repoIds: ['be', 'fe'] };
+
+function groupFixture(t: TestContext) {
+  const fx = fixture(t, Response.json({ run: hubRun }, { status: 201 }));
+  fx.deps.policy = new FlowPolicy({
+    repos: ['be', 'fe', 'portal'].map((id) => ({ id, path: path.join(fx.dir, id) })),
+    repoGroups: [GROUP, { id: 'alone', name: '하나', repoIds: ['be'] }],
+  });
+  return fx;
+}
+
+for (const [options, sent] of [
+  [['--repo', 'fe', '--repo', 'be'], { repoIds: ['fe', 'be'] }],
+  [['--repo', 'be', '--repo', 'be'], { repoId: 'be' }],
+  [['--group', 'senate'], { repoIds: ['be', 'fe'], repoGroupName: GROUP.name }],
+  [['--repo', 'fe', '--group', 'senate'], { repoIds: ['be', 'fe'], repoGroupName: GROUP.name }],
+  [['--repo', 'portal', '--group', 'senate'], { repoIds: ['be', 'fe', 'portal'] }],
+  [['--group', 'alone'], { repoId: 'be' }],
+] as const) {
+  test(`start ${options.join(' ')} sends ${JSON.stringify(sent)}`, async (t) => {
+    const fx = groupFixture(t);
+    assert.equal(await fx.run(['start', '--flow', 'sdd', '--task', '첫 지시', ...options, '--docs', 'docs', '--task', INPUT.instruction]), 0, fx.err.join());
+    assert.deepEqual(JSON.parse(String(fx.fetch.mock.calls[0].arguments[1]?.body)),
+      { defId: INPUT.defId, instruction: INPUT.instruction, docDirId: 'docs', ...sent });
+  });
+}
+
+test('start refuses an unknown group, no repository and an empty value before it reads or sends anything', async (t) => {
+  const fx = groupFixture(t);
+  const start = (...options: string[]) => fx.run(['start', '--flow', 'sdd', '--task', '-', '--docs', 'docs', ...options]);
+  assert.equal(await start('--group', 'missing', '--repo', 'be'), 1);
+  assert.match(fx.err[0], /등록된 저장소 묶음이 없음 \(missing\)/);
+  for (const options of [[], ['--group', '', '--repo', 'be'], ['--repo', '', '--repo', 'be']]) {
+    assert.equal(await start(...options), 1);
+    assert.match(fx.err.at(-1)!, /--repo 또는 --group 값이 필요함/);
+  }
+  assert.equal(fx.readStdin.mock.callCount(), 0);
+  assert.equal(fx.fetch.mock.callCount(), 0);
+});
+
+test('list and status name the repositories alike from cards, whole runs and saved files', async (t) => {
+  const repos = GROUP.repoIds.map((repoId) => ({ repoId, repoKey: repoId, repoPath: repoId, state: 'ready' as const }));
+  const several: FlowRun = { ...localRun, id: 'run-several', repoId: 'be', repos };
+  const grouped: FlowRun = { ...several, id: 'run-grouped', repoGroupName: GROUP.name };
+  const { repoIds: _, ...oldCard } = flowCard(localRun);
+  const lines = (label: string, run: FlowRun) => `${run.id}  running  ${definition.name}  ${label}  chat`;
+
+  const list = fixture(t, Response.json({ runs: [flowCard(several), flowCard(grouped), oldCard] }));
+  assert.equal(await list.run(['list']), 0);
+  assert.deepEqual(list.out[0].split('\n'), [lines('be 외 1개', several), lines(GROUP.name, grouped), lines('repo', localRun)]);
+
+  for (const [run, label] of [[several, 'be 외 1개'], [grouped, GROUP.name]] as const) {
+    const on = fixture(t, Response.json({ run }));
+    const off = fixture(t, REFUSED);
+    new RunStore(off.runs).create(run);
+    for (const fx of [on, off]) assert.equal(await fx.run(['status', run.id]), 0);
+    assert.equal(await off.run(['list']), 0);
+    assert.deepEqual([on.out[0], off.out[0]], [lines(label, run), lines(label, run)]);
+    assert.ok(off.out[1].split('\n').includes(lines(label, run)), off.out[1]);
+  }
+});
 
 for (const command of ['list', 'status'] as const) {
   const argv = command === 'list' ? ['list'] : ['status', 'run-local'];

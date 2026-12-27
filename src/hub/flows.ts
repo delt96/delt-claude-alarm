@@ -91,6 +91,11 @@ function id(value: unknown, field: string): string {
   return value;
 }
 
+function ids(value: unknown, field: string): string[] {
+  if (!Array.isArray(value)) throw bad(`${field} 값이 배열이 아님`);
+  return value.map((entry) => id(entry, field));
+}
+
 function nonblank(value: unknown, field: string): string {
   if (typeof value !== 'string' || isBlank(value)) throw bad(`${field} 값이 비어 있거나 문자열이 아님`);
   return value;
@@ -319,12 +324,15 @@ export class FlowManager {
         return;
       }
       if (pathname === '/api/flows/runs') {
-        const { defId, instruction, repoId, docDirId, startKind, priorArtifact } = await readFlowBody(req,
-          ['defId', 'instruction', 'repoId', 'docDirId', 'startKind', 'priorArtifact']);
+        const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact } = await readFlowBody(req,
+          ['defId', 'instruction', 'repoId', 'repoIds', 'repoGroupName', 'docDirId', 'startKind', 'priorArtifact']);
         this.requireWritable();
         const run = await this.engine.start({
           defId: id(defId, 'defId'), instruction: nonblank(instruction, 'instruction'),
-          repoId: id(repoId, 'repoId'), docDirId: id(docDirId, 'docDirId'),
+          repoId: repoId === undefined && repoIds !== undefined ? undefined : id(repoId, 'repoId'),
+          repoIds: repoIds === undefined ? undefined : ids(repoIds, 'repoIds'),
+          repoGroupName: repoGroupName === undefined ? undefined : text(repoGroupName, 'repoGroupName'),
+          docDirId: id(docDirId, 'docDirId'),
           startKind: startKind === undefined ? undefined : oneOf(startKind, START_KINDS, 'startKind'),
           priorArtifact: priorArtifact === undefined ? undefined : nonblank(priorArtifact, 'priorArtifact'),
         });
@@ -338,7 +346,8 @@ export class FlowManager {
       const fields = action === 'chat' ? ['nodeId', 'text', 'visit']
         : action === 'chat/confirm' ? ['nodeId', 'visit'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
           : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on']
-            : action === 'question' ? ['text', 'ai', 'model', 'effort'] : action === 'question/stop' ? ['questionId'] : [];
+            : action === 'question' ? ['text', 'ai', 'model', 'effort'] : action === 'question/stop' ? ['questionId']
+              : action === 'cleanup' ? ['repoId'] : [];
       const body = await readFlowBody(req, fields);
       this.requireWritable();
       const chatVisit = () => (body.visit === undefined ? undefined : integer(body.visit, 'visit', 0));
@@ -374,7 +383,7 @@ export class FlowManager {
           await this.engine.cancel(runId);
           break;
         case 'cleanup':
-          await this.engine.cleanup(runId);
+          await this.engine.cleanup(runId, body.repoId === undefined ? undefined : id(body.repoId, 'repoId'));
           break;
         case 'close':
           this.engine.closeCard(runId);
