@@ -8,6 +8,7 @@ import { runParallel } from './parallel.js';
 import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
+import { lastCheckpoint } from './run-repos.js';
 import { PLAN_TASK_FORMAT, parsePlanTasks, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
@@ -16,6 +17,8 @@ import type {
   ReviewRound, RoleList, RuledFinding, Ruling, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
 import type { WorktreeOps } from './worktree.js';
+
+export { lastCheckpoint };
 
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 export type PauseBody = DistributiveOmit<Pause, 'visit'>;
@@ -305,17 +308,6 @@ function skipDetail(run: FlowRun, nodeId: string): string | undefined {
 
 export function reworkNotes(run: FlowRun, nodeId: string) {
   return run.decisions.filter((d) => d.active && d.reworkTo === nodeId && typeof d.comment === 'string' && !isBlank(d.comment));
-}
-
-export function lastCheckpoint(run: FlowRun): string | undefined {
-  let best: { at: number; commit: string } | undefined;
-  for (const step of Object.values(run.steps)) {
-    for (const a of step.attempts) {
-      const commit = a.checkpoint.commits.at(-1);
-      if (commit && (!best || a.startedAt >= best.at)) best = { at: a.startedAt, commit };
-    }
-  }
-  return best?.commit;
 }
 
 function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean): string {
