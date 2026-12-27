@@ -1,8 +1,12 @@
 import { isBlank } from './text.js';
 import type { PlanTask } from './types.js';
 
+function stripTicks(raw: string): string {
+  return raw.trim().replace(/^`+|`+$/g, '').trim();
+}
+
 export function normalizePlanPath(raw: string): string {
-  return raw.trim().replace(/^`+|`+$/g, '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  return stripTicks(raw).replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
 export function markWord(s: string): string {
@@ -49,6 +53,16 @@ export const PLAN_TASK_FORMAT = [
   '각 작업에는 `파일:` 줄을 넣는다. 이 작업이 만들거나 고칠 파일을 저장소 기준 경로로 쉼표로 적는다(`파일: src/a.ts, test/a.test.ts`). 폴더 전체면 `/`로 끝내고, 고칠 파일이 없으면 `파일: 없음`이라고 적는다.',
 ].join('\n');
 
+export function planTaskFormat(repoIds: string[] = []): string {
+  if (repoIds.length === 0) return PLAN_TASK_FORMAT;
+  return [
+    PLAN_TASK_FORMAT,
+    `각 작업에는 \`저장소:\` 줄을 넣는다. 이 작업이 고칠 저장소의 ID를 하나만 적는다(\`저장소: ${repoIds[0]}\`). 쓸 수 있는 ID: ${repoIds.join(', ')}`,
+    '작업 하나는 저장소 하나만 고친다. 여러 저장소를 고쳐야 하면 저장소마다 작업을 나누고 `의존:`으로 순서를 정한다.',
+    '`파일:`에는 그 작업의 저장소를 기준으로 한 상대 경로를 적는다. 경로 앞에 저장소 ID를 붙이지 않는다.',
+  ].join('\n');
+}
+
 type Fence = { marker: string; info: string };
 type PendingTask = {
   id: string;
@@ -60,6 +74,8 @@ type PendingTask = {
   deps?: string[];
   files?: string[];
   marks?: string[];
+  repoId?: string;
+  repoSeen?: boolean;
   depsSeen?: boolean;
   filesSeen?: boolean;
   marksSeen?: boolean;
@@ -81,7 +97,7 @@ function closesFence(opener: Fence, fence: Fence): boolean {
   return fence.marker.startsWith(opener.marker) && isBlank(fence.info);
 }
 
-export function parsePlanTasks(markdown: string):
+export function parsePlanTasks(markdown: string, repoIds: string[] = []):
   { ok: true; tasks: PlanTask[] } | { ok: false; errors: Array<{ line: number; message: string }> } {
   const lines = markdown.split(/\r?\n/);
   let first = lines.findIndex(line => !isBlank(line));
@@ -103,8 +119,12 @@ export function parsePlanTasks(markdown: string):
   const ids = new Set<string>();
   let current: PendingTask | undefined;
   let codeFence: (Fence & { line: number }) | undefined;
+  const allowedRepos = `쓸 수 있는 저장소: ${repoIds.join(', ')}`;
 
   function finishTask(task: PendingTask): void {
+    if (repoIds.length > 0 && !task.repoSeen) {
+      errors.push({ line: task.line, message: `${task.id} 작업에 저장소 줄이 없습니다. ${allowedRepos}` });
+    }
     if (!task.completion) {
       errors.push({ line: task.line, message: `${task.id} 작업에 완료 조건이 없습니다.` });
     } else if (isBlank(task.completion.value)) {
@@ -114,6 +134,7 @@ export function parsePlanTasks(markdown: string):
       if (task.deps) planTask.deps = task.deps;
       if (task.files) planTask.files = task.files;
       if (task.marks) planTask.marks = task.marks;
+      if (task.repoId) planTask.repoId = task.repoId;
       tasks.push(planTask);
     }
   }
@@ -145,6 +166,23 @@ export function parsePlanTasks(markdown: string):
           ids.add(id);
           current = { id, title, line, body: [], bodyEnd: 0 };
         }
+        continue;
+      }
+
+      if (current && repoIds.length > 0 && /^저장소\s*[:：]/.test(content)) {
+        const items = splitList(content.replace(/^저장소\s*[:：]/, '')).map(stripTicks).filter(item => !isBlank(item));
+        if (current.repoSeen) {
+          errors.push({ line, message: `${current.id} 작업에 저장소 줄이 두 번 이상 있습니다. 한 줄만 적어야 합니다.` });
+        } else if (items.length === 0) {
+          errors.push({ line, message: `${current.id} 작업의 저장소가 비어 있습니다. ${allowedRepos}` });
+        } else if (items.length > 1) {
+          errors.push({ line, message: `${current.id} 작업의 저장소는 하나만 적어야 합니다. 여러 저장소를 고치면 작업을 나눕니다. ${allowedRepos}` });
+        } else if (!repoIds.includes(items[0])) {
+          errors.push({ line, message: `${current.id} 작업의 저장소 ${items[0]}는 이 실행에 참여하는 저장소가 아닙니다. ${allowedRepos}` });
+        } else {
+          current.repoId = items[0];
+        }
+        current.repoSeen = true;
         continue;
       }
 
