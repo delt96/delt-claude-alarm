@@ -8,7 +8,7 @@ import { endedRun, openRoutines, questionOf, sddRun } from './helpers/routines.j
 // @ts-expect-error plain browser module without types
 import { chosenRun, routineName, selectRun } from '../src/dashboard/js/runs.js';
 // @ts-expect-error plain browser module without types
-import { phasesOf, stripHtml } from '../src/dashboard/js/strip.js';
+import { miniStripHtml, phasesOf, stripHtml } from '../src/dashboard/js/strip.js';
 // @ts-expect-error plain browser module without types
 import { closeView, openView, runVisible } from '../src/dashboard/js/views.js';
 
@@ -355,6 +355,51 @@ test('steps next to each other with the same phase stand together', () => {
     .map(([id, phase], at) => ({ id, label: id, phase, kind: 'write', fill: at === 1 ? 'wait' : 'todo' }));
   assert.deepEqual(phasesOf(path).map(({ phase, steps }: any) => [phase, steps.length]), [['Design', 2], [undefined, 1], ['Build', 1], ['Design', 1]]);
   assert.deepEqual(stripHtml(path).match(/<button[^>]*aria-current="step"[^>]*>/g)?.map((tag: string) => /data-node="(\w)"/.exec(tag)![1]), ['b']);
+});
+
+// Tasks T1 to T<total>; the first <done> of them are done
+function counted(done: number, total: number, run = working()): FlowRun {
+  run.artifacts[0].tasks = Array.from({ length: total }, (_, at) => ({ id: `T${at + 1}`, title: `Task ${at + 1}`, body: '', done: '' }));
+  run.steps.implement.tasksDone = run.artifacts[0].tasks.slice(0, done).map(({ id }) => id);
+  return run;
+}
+// Routines without a plan: the hub counts the whole work as one task, and tells no count for a loop
+const noPlan = (over: Partial<FlowRun> = {}) => working({ artifacts: [], ...over });
+function looping(over: Partial<FlowRun> = {}): FlowRun {
+  const run = structuredClone(working(over));
+  const node: any = run.definition.nodes.find(({ id }) => id === 'implement');
+  node.implement = { ...node.implement, mode: 'loop' };
+  return run;
+}
+const cells = (page: any, id = 'run:r1') => [...row(page, id).querySelectorAll('.mini b')].map((b: any) => [b.className, b.getAttribute('style') ?? '']);
+
+test('the implementation is five times as wide in the list and fills with its tasks', async () => {
+  const page = await openRoutines({ language: 'ko', runs: [counted(5, 12)] });
+  assert.deepEqual(cells(page).filter(([look]) => look.includes('run')), [['run part', '--w:5;--p:42%']]);
+  await page.push(later(counted(0, 12)));
+  assert.deepEqual(cells(page).filter(([look]) => look.includes('run')), [['run part', '--w:5;--p:0%']]);
+});
+
+test('without a count the whole implementation is painted', async () => {
+  assert.deepEqual(flowCard(noPlan()).tasks, { done: 0, total: 1 });
+  assert.equal(flowCard(looping()).tasks, undefined);
+  const page = await openRoutines({ language: 'ko', runs: [noPlan(), looping({ id: 'r2' })] });
+  for (const id of ['run:r1', 'run:r2']) assert.deepEqual(cells(page, id).filter(([look]) => look.includes('run')), [['run', '--w:5']]);
+});
+
+test('an implementation that waits fills in the colour of waiting', async () => {
+  const run = parallel({ T2: { kind: 'merge_conflict', files: ['a'] } as any });
+  run.steps.implement.tasks!.T1.status = 'merged';
+  const page = await openRoutines({ language: 'ko', runs: [run] });
+  assert.deepEqual(cells(page).filter(([look]) => look.includes('wait')), [['wait part', '--w:5;--p:50%']]);
+});
+
+test('of two implementations both are wide and only the present one fills', () => {
+  const path = [['a', 'Design', 'write', 'done'], ['b', 'Build', 'implement', 'done'], ['c', 'Build', 'implement', 'run']]
+    .map(([id, phase, kind, fill]) => ({ id, label: id, phase, kind, fill }));
+  assert.equal(miniStripHtml(path, { done: 1, total: 4 }), '<span class="mini" aria-hidden="true">'
+    + '<i style="--n:1"><b class="done"></b></i>'
+    + '<i style="--n:10"><b class="done" style="--w:5"></b><b class="run part" style="--w:5;--p:25%"></b></i></span>');
 });
 
 test('a built-in routine is called by its name in the language of the page', async () => {

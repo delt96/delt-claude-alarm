@@ -30,6 +30,9 @@ export function runResult({ status }) {
 const sourceOf = (card) => `${routineName(card)} · ${repoLabel(card)}`;
 export const reposTitleHtml = (card) => (reposTitle(card) ? ` title="${esc(reposTitle(card))}"` : '');
 
+// Without a plan the hub counts the whole work as one task, so a single one says nothing of what is left.
+const tasksKnown = ({ tasks }) => (tasks?.total > 1 ? tasks : null);
+
 export function doingOf({ path, current, judging, tasks }) {
   const step = path.find(({ id }) => id === current)?.label ?? '';
   if (judging) return t('run.judging', { step });
@@ -56,7 +59,7 @@ export function runRowHtml(card, { id, wait, grip }) {
     rest = (wait
       ? `<span class="row-side num" data-wait="${wait.since}"></span><span class="row-state" title="${esc(wait.text)}">${esc(wait.text)}</span>${placeHtml(card)}`
       : placeHtml(card) + line(doingOf(card)))
-      + miniStripHtml(card.path) + line(sourceOf(card), reposTitleHtml(card));
+      + miniStripHtml(card.path, tasksKnown(card)) + line(sourceOf(card), reposTitleHtml(card));
   }
   return `<div class="row run${wait ? ' wait' : ''}${ended ? ' done' : ''}" data-id="${esc(id)}">${grip}${name}${rest}</div>`;
 }
