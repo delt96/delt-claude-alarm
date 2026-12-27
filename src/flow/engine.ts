@@ -21,7 +21,7 @@ import { containedRealPath } from './paths.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
-import { findRepo, folderNameProblems, isMultiRepo, isStartUnfinished, runRepos } from './run-repos.js';
+import { findRepo, folderNameProblems, hasLeftovers, isMultiRepo, isStartUnfinished, runRepos, usesRepo } from './run-repos.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
 import {
@@ -547,7 +547,7 @@ export class FlowEngine extends EventEmitter {
     ];
   }
 
-  // The cleanup keeps off the run meanwhile, and stop() waits for the work.
+  // No cleanup or recovery begins on the run meanwhile, and stop() waits for the work.
   private async whileMaking<T>(runId: string, work: () => Promise<T>): Promise<T> {
     this.creating.add(runId);
     const making = work();
@@ -701,12 +701,14 @@ export class FlowEngine extends EventEmitter {
     });
   }
 
-  private noteLeftover(runId: string, reason: string, repoId?: string): void {
+  /** Returns the folders that are still there */
+  private noteLeftover(runId: string, reason: string, repoId?: string): string[] {
     const folders = [this.wt.runLocation(runId, repoId).worktree, this.wt.tasksFolder(runId, repoId)].filter((folder) => fs.existsSync(folder));
     this.write(runId, (r) => {
       this.dropLeftover(r, repoId);
       (r.leftovers ??= []).push({ ...(repoId !== undefined && { repoId }), folders, reason });
     });
+    return folders;
   }
 
   private dropLeftover(r: FlowRun, repoId?: string): void {
@@ -829,16 +831,20 @@ export class FlowEngine extends EventEmitter {
     this.write(runId, (r) => { r.card = 'closed'; });
   }
 
-  async cleanup(runId: string): Promise<void> {
+  /** Without repoId, every repository of the run that is still there. One that cannot be removed does not keep the others. */
+  async cleanup(runId: string, repoId?: string): Promise<void> {
     const release = this.acquire(runId);
     try {
       const run = this.getRun(runId);
       if (this.creating.has(runId)) throw conflict('worktree 생성 중에는 정리할 수 없음');
-      // TODO: clean up repository by repository. Until then this must refuse: the removal below deletes the whole run folder unchecked.
-      if (isMultiRepo(run)) throw conflict('여러 저장소 실행의 정리는 아직 할 수 없음');
       if (run.finishedAt === undefined) throw conflict('끝나지 않은 실행은 정리할 수 없음');
       if (isAsking(run)) throw conflict('질문에 답하는 중에는 정리할 수 없음');
       if (hasOpenCalls(run) || run.questions?.some(isOpenQuestion)) throw conflict('종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음');
+      if (repoId !== undefined && !usesRepo(run, repoId)) throw bad(`이 실행에 참여하지 않는 저장소: ${repoId}`);
+      if (isMultiRepo(run)) {
+        await this.whileMaking(runId, () => this.cleanRepos(runId, repoId));
+        return;
+      }
       const repoPath = canonicalPath(run.repoPath ?? run.repoKey);
       const expectedPath = run.repoPath ?? run.repoKey;
       if (!repoPath || keyOf(repoPath) !== keyOf(expectedPath)
@@ -856,6 +862,48 @@ export class FlowEngine extends EventEmitter {
     } finally {
       release();
     }
+  }
+
+  private async cleanRepos(runId: string, repoId?: string): Promise<void> {
+    const run = this.mustGet(runId);
+    const left = runRepos(run).filter((repo) => repo.state !== 'cleaned' && (repoId === undefined || repo.repoId === repoId));
+    if (!hasLeftovers(run) || (repoId !== undefined && left.length === 0)) return;
+    const failures: string[] = [];
+    const attempt = async (work: () => Promise<void>, of?: string) => {
+      // stop() only waits for a while, and another engine may take over the files after that.
+      if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
+      try {
+        await work();
+      } catch (err) {
+        const reason = messageOf(err);
+        const unnamed = this.noteLeftover(runId, reason, of).filter((folder) => !reason.includes(folder));
+        failures.push(`${of ?? '실행 폴더'}: ${reason}${unnamed.length > 0 ? ` (남은 폴더: ${unnamed.join(', ')})` : ''}`);
+      }
+    };
+    for (const repo of left) {
+      await attempt(async () => {
+        await this.saveLastCommit(runId, repo);
+        await this.removeRepo(runId, repo);
+      }, repo.repoId);
+    }
+    if (runRepos(this.mustGet(runId)).every(({ state }) => state === 'cleaned')) await attempt(() => this.removeRunRoot(runId));
+    if (failures.length > 0) throw conflict(`정리하지 못하고 남은 것이 있음\n${failures.join('\n')}`);
+  }
+
+  // Before the removal and only once, and not for a worktree that will be kept: a saved commit means that the removal has begun.
+  private async saveLastCommit(runId: string, repo: RunRepo): Promise<void> {
+    if (repo.lastCommit !== undefined) return;
+    const { repoId, repoKey, repoPath } = repo;
+    this.requireRepoPath(repo);
+    if (await this.wt.readRepositoryKey(repoPath) !== repoKey) throw conflict(`원본 저장소가 바뀌어 정리하지 않음: ${repoPath}`);
+    const { worktree, branch, folder, branchHead } = await this.wt.runWorktreeState(repoPath, runId, repoId);
+    if (branchHead === undefined) return;
+    if (folder) {
+      const found = await this.wt.checkOwnership(worktree, this.mustGet(runId).folderIds?.[worktree], repoKey, branch);
+      if (found !== 'ok' && found !== 'disconnected') return;
+    }
+    // The HEAD of a worktree that passed the check is this branch, and a disconnected one has no HEAD to read.
+    this.write(runId, (r) => { findRepo(r, repoId)!.lastCommit = branchHead; });
   }
 
   preflight(def: FlowDefinition, fromNodeId: string): string[] {
@@ -895,7 +943,8 @@ export class FlowEngine extends EventEmitter {
         if (recovering || hasOpenCalls(run)) await this.inspect(run.id);
         // Finished ones too: what their start had to leave may be removable by now.
         // Not once the engine stops: stop() waits only for what had begun by then, and another engine may take over the files.
-        if (!this.stopped && isMultiRepo(run) && isStartUnfinished(run)) await this.whileMaking(run.id, () => this.discardStart(run.id));
+        // Nor while a cleanup is at the same run: it removes the same folders.
+        if (!this.stopped && !this.creating.has(run.id) && isMultiRepo(run) && isStartUnfinished(run)) await this.whileMaking(run.id, () => this.discardStart(run.id));
       } catch (err) {
         problems.push(`${run.id}: ${messageOf(err)}`);
       }
