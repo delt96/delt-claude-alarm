@@ -20,8 +20,7 @@ export type QuestionInput = QuestionModel & { text: string };
 export interface RunQuestionsDeps {
   agent: AgentRunner;
   wt: WorktreeOps;
-  // TODO: make required once FlowEngine passes it. Without it a question is told of no photo.
-  photos?: PhotoStore;
+  photos: PhotoStore;
   now: () => number;
   newId: () => string;
   runDir: string;
@@ -213,7 +212,7 @@ export class RunQuestions {
 
   private photoMaterial(run: FlowRun): { photos: string; photoDirs: string[] } {
     const store = this.deps.photos;
-    if (!store || photosOf(run).length === 0) return { photos: '', photoDirs: [] };
+    if (photosOf(run).length === 0) return { photos: '', photoDirs: [] };
     const folder = store.folder(run.id);
     return {
       photos: photosSection(run, (photo) => store.file(run.id, photo), { exists: fs.existsSync }),

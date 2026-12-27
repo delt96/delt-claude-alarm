@@ -194,7 +194,7 @@ describe('questions about a run over several repositories', { concurrency: 4 }, 
   });
 });
 
-test('a question about a run over several repositories with photos', { todo: 'needs engine.ts to give RunQuestions the photo store' }, async (t) => {
+test('a question about a run over several repositories with photos', async (t) => {
   const fx = setupMulti(t);
   const { id } = await fx.start({ photos: [fx.attach()] });
   await fx.pauseOf(id, 'chat');

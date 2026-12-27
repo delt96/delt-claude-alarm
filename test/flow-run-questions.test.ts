@@ -8,7 +8,6 @@ import type { AgentResult } from '../src/flow/agents.js';
 import type { AgentHandle, FlowRun, RunQuestion } from '../src/flow/types.js';
 import { FakeAgent, deferred, rejectsWith, setup, settle, type Fixture, type SetupOptions } from './helpers/flow-engine-fixture.js';
 
-const PENDING_WIRING = { todo: 'needs engine.ts to give RunQuestions the photo store' };
 const ASK = { text: '왜 이렇게 했나요?', ai: 'claude', model: 'claude-m', effort: 'low' } as const;
 const CODEX = { ...ASK, ai: 'codex', model: 'codex-m', effort: 'high' } as const;
 const GEMINI = { ...ASK, ai: 'gemini', model: 'gemini-4-neon-low' } as const;
@@ -463,7 +462,7 @@ async function finishedWithPhotos(t: TestContext): Promise<{ fx: Fixture; id: st
   return { fx, id, files: fx.get(id).instructionPhotos!.map((photo) => fx.photos.file(id, photo)) };
 }
 
-test('a question is given the photos of the run and may open their folder', PENDING_WIRING, async (t) => {
+test('a question is given the photos of the run and may open their folder', async (t) => {
   const { fx, id, files } = await finishedWithPhotos(t);
   await answered(fx, id, CODEX);
   const call = fx.agent.calls.at(-1)!;
@@ -472,7 +471,7 @@ test('a question is given the photos of the run and may open their folder', PEND
   assert.match(call.brief, /저장소는 읽을 수 없지만 붙인 사진은 열 수 있다/);
 });
 
-test('a photo that is gone is named as such and the question goes on', PENDING_WIRING, async (t) => {
+test('a photo that is gone is named as such and the question goes on', async (t) => {
   const { fx, id, files } = await finishedWithPhotos(t);
   fs.rmSync(files[1]);
   assert.equal((await answered(fx, id)).questions!.at(-1)!.status, 'done');
