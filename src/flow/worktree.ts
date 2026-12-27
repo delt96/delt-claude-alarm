@@ -18,6 +18,27 @@ const HALF_WRITTEN = /unknown error occurred while reading the configuration fil
 const HALF_WRITTEN_RETRIES = 10;
 const HALF_WRITTEN_WAIT_MS = 50;
 const isHalfWritten = (error: unknown) => HALF_WRITTEN.test(String((error as Error).message));
+const LOST_LINK = /not a git repository|invalid gitfile format|must be run in a work tree/;
+const TASK_ID = /^T[0-9]+$/;
+
+/** The empty folder made for one repository of a run over several, with the identity the caller has saved for it */
+export type ClaimedRepo = { repoId: string; folderId: string; onRemade: (folderId: string) => void | Promise<void> };
+
+/** What tells the folders of one repository of a run over several apart from anything else found at their paths */
+export type OwnedRepo = { repoId: string; repoKey: string; folderIds: Record<string, string> };
+
+export type Ownership = 'ok' | 'other_folder' | 'disconnected' | 'other_repo' | 'other_branch' | 'detached';
+
+type KeptReason = Exclude<Ownership, 'ok' | 'disconnected'> | 'occupied' | 'branch_in_use';
+type Kept = { folder: string; reason: KeptReason; branch?: string; holds?: string };
+
+const KEPT_BECAUSE: Record<Exclude<KeptReason, 'branch_in_use'>, string> = {
+  other_folder: '이 실행이 만든 폴더인지 확인하지 못함',
+  other_repo: '다른 저장소에 연결됨',
+  other_branch: '다른 브랜치를 쓰고 있음',
+  detached: '브랜치에 붙어 있지 않음',
+  occupied: '안에 저장소 폴더가 남아 있음',
+};
 
 async function retryHalfWritten<T>(run: () => Promise<T>): Promise<T> {
   for (let left = HALF_WRITTEN_RETRIES; ; left--) {
@@ -85,37 +106,42 @@ async function gitDiff(cwd: string, args: string[], maxChars?: number): Promise<
   }
 }
 
-function runLocation(runId: string): { worktree: string; branch: string } {
+export function runLocation(runId: string, repoId?: string): { worktree: string; branch: string } {
   if (!isSafeId(runId)) throw new FlowError('bad_request', 'Run id is invalid.');
-  return { worktree: path.join(FLOW_DIR, 'worktrees', runId), branch: `flow/${runId}` };
+  if (repoId !== undefined && !isSafeId(repoId)) throw new FlowError('bad_request', 'Repository id is invalid.');
+  const folder = path.join(FLOW_DIR, 'worktrees', runId);
+  return { worktree: repoId === undefined ? folder : path.join(folder, repoId), branch: `flow/${runId}` };
 }
 
-function taskLocationOf(runId: string, taskId: string): { worktree: string; branch: string; name: string } {
-  runLocation(runId);
-  if (!/^T[0-9]+$/.test(taskId)) throw new FlowError('bad_request', 'Task id is invalid.');
+/** Where a run over several repositories keeps its task worktrees: outside the run folder, one folder per repository */
+export function tasksFolder(runId: string, repoId?: string): string {
+  runLocation(runId, repoId);
+  const folder = path.join(FLOW_DIR, 'worktrees', `${runId}-tasks`);
+  return repoId === undefined ? folder : path.join(folder, repoId);
+}
+
+export function taskLocation(runId: string, taskId: string, repoId?: string): { worktree: string; branch: string } {
+  runLocation(runId, repoId);
+  if (!TASK_ID.test(taskId)) throw new FlowError('bad_request', 'Task id is invalid.');
   const name = `${runId}-${taskId}`;
-  return { worktree: path.join(FLOW_DIR, 'worktrees', name), branch: `flow/${name}`, name };
+  const worktree = repoId === undefined ? path.join(FLOW_DIR, 'worktrees', name) : path.join(tasksFolder(runId, repoId), taskId);
+  return { worktree, branch: `flow/${name}` };
 }
 
-export function taskLocation(runId: string, taskId: string): { worktree: string; branch: string } {
-  const { worktree, branch } = taskLocationOf(runId, taskId);
-  return { worktree, branch };
-}
-
-function commonDirKey(repoPath: string, common: string): string {
-  const real = fs.realpathSync.native(path.resolve(repoPath, common.trimEnd()));
+function realKey(base: string, target: string): string {
+  const real = fs.realpathSync.native(path.resolve(base, target.trimEnd()));
   return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 
 export function repositoryKey(repoPath: string): string {
-  return commonDirKey(repoPath, retryHalfWrittenSync(() => execFileSync('git', ['rev-parse', '--git-common-dir'], {
+  return realKey(repoPath, retryHalfWrittenSync(() => execFileSync('git', ['rev-parse', '--git-common-dir'], {
     cwd: repoPath, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
   })));
 }
 
 /** The same key as repositoryKey, without blocking the hub while many repositories are looked up */
 export async function readRepositoryKey(repoPath: string): Promise<string> {
-  return commonDirKey(repoPath, await git(repoPath, 'rev-parse', '--git-common-dir'));
+  return realKey(repoPath, await git(repoPath, 'rev-parse', '--git-common-dir'));
 }
 
 const registryQueues = new Map<string, Promise<unknown>>();
@@ -143,10 +169,50 @@ async function branchExists(repoPath: string, branch: string): Promise<boolean> 
   return (await git(repoPath, 'for-each-ref', '--format=%(refname)', ref)).split('\n').includes(ref);
 }
 
-function addWorktree(repoPath: string, worktree: string, branch: string, from: string): Promise<void> {
+/** Stays with a folder that is moved, and differs for one made again or copied to the same path */
+export function folderIdOf(folder: string): string | undefined {
+  let stat: fs.BigIntStats;
+  try {
+    // lstat, so that a link put where the folder was does not pass for the folder it leads to.
+    stat = fs.lstatSync(folder, { bigint: true });
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw error;
+  }
+  // Only Windows is sure to keep the birth time: Linux can report the last status change in its place.
+  const born = process.platform === 'win32' ? `:${stat.birthtimeNs}` : '';
+  return `${stat.dev}:${stat.ino}${born}`;
+}
+
+/** Makes an empty folder, or takes up one that is already there only when it has the saved identity. */
+export function makeFlowFolder(folder: string, savedId?: string): string {
+  const found = folderIdOf(folder);
+  if (found !== undefined) {
+    if (found === savedId) return found;
+    throw new FlowError('conflict', `이미 있는 폴더라 쓰지 않음: ${folder}`);
+  }
+  fs.mkdirSync(path.join(FLOW_DIR, 'worktrees'), { recursive: true });
+  // Not recursive below that: every folder of a run needs its own saved identity.
+  fs.mkdirSync(folder);
+  return folderIdOf(folder)!;
+}
+
+function addWorktree(repoPath: string, worktree: string, branch: string, from: string, claimed?: ClaimedRepo): Promise<void> {
   return inRegistryTurn(repoPath, async () => {
     const existed = await branchExists(repoPath, branch);
+    let folderId = claimed?.folderId;
     await retryHalfWritten(async () => {
+      if (claimed) {
+        // Git removes the folder of an add that fails, and would make the next one before the caller could record it.
+        if (folderIdOf(worktree) === undefined) {
+          folderId = makeFlowFolder(worktree);
+          await claimed.onRemade(folderId);
+        }
+        if (folderIdOf(worktree) !== folderId || fs.readdirSync(worktree).length > 0) {
+          throw new FlowError('conflict', `만들어 둔 빈 폴더가 아니라 쓰지 않음: ${worktree}`);
+        }
+      }
       try {
         await gitOnce(repoPath, ['worktree', 'add', '-b', branch, '--', worktree, from]);
       } catch (error) {
@@ -173,11 +239,13 @@ export async function repositoryRoot(dir: string): Promise<string> {
   return path.resolve(root);
 }
 
-export async function createRunWorktree(repoPath: string, runId: string): Promise<{ worktree: string; branch: string; baseCommit: string }> {
-  const { worktree, branch } = runLocation(runId);
-  const baseCommit = await headOf(repoPath);
-  fs.mkdirSync(path.dirname(worktree), { recursive: true });
-  await addWorktree(repoPath, worktree, branch, baseCommit);
+export async function createRunWorktree(
+  repoPath: string, runId: string, into?: ClaimedRepo & { baseCommit: string },
+): Promise<{ worktree: string; branch: string; baseCommit: string }> {
+  const { worktree, branch } = runLocation(runId, into?.repoId);
+  const baseCommit = into?.baseCommit ?? await headOf(repoPath);
+  if (!into) fs.mkdirSync(path.dirname(worktree), { recursive: true });
+  await addWorktree(repoPath, worktree, branch, baseCommit, into);
   return { worktree, branch, baseCommit };
 }
 
@@ -328,7 +396,205 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export async function removeRunWorktree(repoPath: string, runId: string): Promise<void> {
+/**
+ * Git can report a canonical path when a folder above is a link. The folder itself is not resolved: a link may have
+ * taken its place.
+ */
+function sameFolderAs(folder: string): (candidate: string) => boolean {
+  let above = path.dirname(folder);
+  const below = [path.basename(folder)];
+  while (!fs.existsSync(above) && path.dirname(above) !== above) {
+    below.unshift(path.basename(above));
+    above = path.dirname(above);
+  }
+  const canonical = path.join(fs.existsSync(above) ? fs.realpathSync.native(above) : above, ...below);
+  return (candidate) => path.relative(folder, candidate) === '' || path.relative(canonical, candidate) === '';
+}
+
+/** The main worktree comes first */
+async function listWorktrees(repoPath: string): Promise<Array<{ folder: string; branch?: string }>> {
+  const entries: Array<{ folder: string; branch?: string }> = [];
+  for (const field of (await registryGit(repoPath, 'worktree', 'list', '--porcelain', '-z')).split('\0')) {
+    if (field.startsWith('worktree ')) entries.push({ folder: field.slice('worktree '.length) });
+    else if (field.startsWith('branch refs/heads/')) entries[entries.length - 1].branch = field.slice('branch refs/heads/'.length);
+  }
+  return entries;
+}
+
+async function registrationOf(repoPath: string, folder: string): Promise<string | undefined> {
+  const matches = sameFolderAs(folder);
+  return (await listWorktrees(repoPath)).slice(1).find((entry) => matches(entry.folder))?.folder;
+}
+
+/** Whether the folder is still the worktree the hub made there. A missing folder counts as another one. */
+export async function checkOwnership(
+  folder: string, savedId: string | undefined, repoKey: string, branch: string,
+): Promise<Ownership> {
+  if (savedId === undefined || folderIdOf(folder) !== savedId) return 'other_folder';
+  let found: string;
+  try {
+    found = await retryHalfWritten(async () => (await execFileAsync('git', ['rev-parse', '--show-toplevel', '--git-common-dir'], {
+      cwd: folder, windowsHide: true, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' },
+    })).stdout);
+  } catch (error) {
+    if (LOST_LINK.test(String((error as Error).message))) return 'disconnected';
+    throw error;
+  }
+  const [top, common] = found.split('\n');
+  // Without its .git, Git answers for whatever repository surrounds the folder.
+  if (realKey(folder, top) !== realKey(folder, '.')) return 'disconnected';
+  if (realKey(folder, common) !== repoKey) return 'other_repo';
+  let head: string;
+  try {
+    head = (await git(folder, 'symbolic-ref', '-q', 'HEAD')).trim();
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return 'detached';
+    throw error;
+  }
+  return head === `refs/heads/${branch}` ? 'ok' : 'other_branch';
+}
+
+/** What is actually there for a run worktree, for a hub that stopped while making it */
+export async function runWorktreeState(
+  repoPath: string, runId: string, repoId?: string,
+): Promise<{ worktree: string; branch: string; folder: boolean; registered: boolean; branchHead?: string }> {
+  const { worktree, branch } = runLocation(runId, repoId);
+  const ref = `refs/heads/${branch}`;
+  const [branchHead] = (await git(repoPath, 'for-each-ref', '--format=%(refname) %(objectname)', ref)).split('\n')
+    .filter((line) => line.startsWith(`${ref} `))
+    .map((line) => line.slice(ref.length + 1));
+  return {
+    worktree, branch,
+    folder: folderIdOf(worktree) !== undefined,
+    registered: await registrationOf(repoPath, worktree) !== undefined,
+    ...(branchHead && { branchHead }),
+  };
+}
+
+async function deleteFolder(folder: string): Promise<void> {
+  try {
+    await unlinkWorktreeLinks(folder);
+    await fs.promises.rm(folder, { recursive: true, force: true });
+  } catch (error) {
+    if (folderInUse(error)) throw new FlowError('conflict', WORKTREE_IN_USE);
+    throw error;
+  }
+}
+
+function keptError(kept: Kept[]): FlowError {
+  const folders: string[] = [];
+  const branches: string[] = [];
+  for (const { folder, reason, branch, holds } of kept) {
+    // The folder that uses a branch can be the original repository, so it must not be listed as one to remove.
+    if (reason === 'branch_in_use') branches.push(`${branch} (${folder}에서 쓰는 중)`);
+    else folders.push(`${folder} (${holds ? `${KEPT_BECAUSE[reason]}: ${holds}` : KEPT_BECAUSE[reason]})`);
+  }
+  const notes = [
+    folders.length && `지우지 않고 남긴 폴더가 있음: ${folders.join(', ')}. 원인을 바로잡거나 폴더를 직접 치운 뒤 다시 정리`,
+    branches.length && `사용 중이라 남긴 브랜치가 있음: ${branches.join(', ')}. 그 폴더에서 다른 브랜치로 바꾼 뒤 다시 정리`,
+  ].filter(Boolean);
+  return new FlowError('conflict', notes.join('. '),
+    { kept: kept.map(({ folder, reason, branch }) => ({ folder, reason, ...(branch && { branch }) })) });
+}
+
+// The ownership checks compare what a folder links to, so a path that now names another repository would pass them
+// with the folder gone, and its registrations and branches would be taken for the run's.
+async function requireRepository(repoPath: string, repoKey: string): Promise<void> {
+  if (await readRepositoryKey(repoPath) !== repoKey) {
+    throw new FlowError('conflict', `원본 저장소가 바뀌어 정리하지 않음: ${repoPath}`);
+  }
+}
+
+/** Removes the worktree and its registration, or returns why both have to stay. The branch is left to the caller. */
+async function removeOwnedFolder(
+  repoPath: string, at: { worktree: string; branch: string }, owned: OwnedRepo,
+): Promise<KeptReason | undefined> {
+  if (folderIdOf(at.worktree) !== undefined) {
+    const found = await checkOwnership(at.worktree, owned.folderIds[at.worktree], owned.repoKey, at.branch);
+    if (found !== 'ok' && found !== 'disconnected') return found;
+    // git worktree remove refuses a folder that lost its .git, so the folder goes first.
+    await deleteFolder(at.worktree);
+  }
+  // Not git worktree prune, which also drops the entries of other worktrees whose folders were moved away.
+  const registered = await registrationOf(repoPath, at.worktree);
+  if (registered) await registryGit(repoPath, 'worktree', 'remove', '--force', '--force', '--', registered);
+  return undefined;
+}
+
+/** A worktree at any depth, moved ones included: it still has its .git, or the identity of a folder the hub made */
+async function worktreeBelow(folder: string, ids: Set<string>): Promise<string | undefined> {
+  for (const entry of await fs.promises.readdir(folder, { withFileTypes: true })) {
+    // Links, junctions included, are not directories here: what they lead to is not removed with the folder.
+    if (!entry.isDirectory()) continue;
+    const child = path.join(folder, entry.name);
+    const id = folderIdOf(child);
+    if (fs.existsSync(path.join(child, '.git')) || (id !== undefined && ids.has(id))) return child;
+    const deeper = await worktreeBelow(child, ids);
+    if (deeper) return deeper;
+  }
+  return undefined;
+}
+
+/** Removes a folder that only holds worktrees, together with whatever AI calls left in it */
+async function removeHubFolder(
+  folder: string, folderIds: Record<string, string>, repoIds: string[],
+): Promise<Kept | undefined> {
+  const found = folderIdOf(folder);
+  if (found === undefined) return undefined;
+  if (found !== folderIds[folder]) return { folder, reason: 'other_folder' };
+  const names = repoIds.map((repoId) => repoId.toLowerCase());
+  const repoFolder = (await fs.promises.readdir(folder)).find((name) => names.includes(name.toLowerCase()));
+  const holds = repoFolder ? path.join(folder, repoFolder) : await worktreeBelow(folder, new Set(Object.values(folderIds)));
+  if (holds) return { folder, reason: 'occupied', holds };
+  await deleteFolder(folder);
+  return undefined;
+}
+
+/** The two folders around the repositories of a run over several, once those are cleaned */
+export async function removeRunFolders(runId: string, repoIds: string[], folderIds: Record<string, string>): Promise<void> {
+  const kept: Kept[] = [];
+  for (const folder of [tasksFolder(runId), runLocation(runId).worktree]) {
+    const left = await removeHubFolder(folder, folderIds, repoIds);
+    if (left) kept.push(left);
+  }
+  if (kept.length) throw keptError(kept);
+}
+
+async function removeOwnedRun(repoPath: string, runId: string, owned: OwnedRepo): Promise<void> {
+  await requireRepository(repoPath, owned.repoKey);
+  const tasks = tasksFolder(runId, owned.repoId);
+  const isTasks = sameFolderAs(tasks);
+  const onDisk = fs.existsSync(tasks) ? fs.readdirSync(tasks) : [];
+  const registered = (await listWorktrees(repoPath)).slice(1)
+    .filter((entry) => isTasks(path.dirname(entry.folder)))
+    .map((entry) => path.basename(entry.folder));
+  const taskIds = new Set([...onDisk, ...registered].filter((name) => TASK_ID.test(name)));
+
+  const kept: Kept[] = [];
+  const places = [runLocation(runId, owned.repoId), ...[...taskIds].map((id) => taskLocation(runId, id, owned.repoId))];
+  for (const at of places) {
+    const reason = await removeOwnedFolder(repoPath, at, owned);
+    if (reason) kept.push({ folder: at.worktree, reason, branch: at.branch });
+  }
+  if (!kept.some((entry) => path.dirname(entry.folder) === tasks)) {
+    const left = await removeHubFolder(tasks, owned.folderIds, []);
+    if (left) kept.push(left);
+  }
+
+  const ofRun = new RegExp(`^flow/${escapeRegExp(runId)}(-T[0-9]+(-r[0-9]+)?)?$`);
+  const heads = (await git(repoPath, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/flow/')).split('\n')
+    .filter((name) => ofRun.test(name) && !kept.some((entry) => entry.branch === name));
+  const worktrees = await listWorktrees(repoPath);
+  for (const branch of heads) {
+    const user = worktrees.find((entry) => entry.branch === branch);
+    if (user) kept.push({ folder: path.resolve(user.folder), reason: 'branch_in_use', branch });
+    else await deleteBranch(repoPath, branch);
+  }
+  if (kept.length) throw keptError(kept);
+}
+
+export async function removeRunWorktree(repoPath: string, runId: string, owned?: OwnedRepo): Promise<void> {
+  if (owned) return removeOwnedRun(repoPath, runId, owned);
   const { worktree, branch } = runLocation(runId);
   await removeWorktreeAt(repoPath, worktree, branch);
 
@@ -348,25 +614,34 @@ export async function removeRunWorktree(repoPath: string, runId: string): Promis
 }
 
 export async function createTaskWorktree(
-  repoPath: string, runId: string, taskId: string, from: string,
+  repoPath: string, runId: string, taskId: string, from: string, into?: ClaimedRepo,
 ): Promise<{ worktree: string; branch: string }> {
-  const { worktree, branch } = taskLocation(runId, taskId);
-  fs.mkdirSync(path.dirname(worktree), { recursive: true });
-  await addWorktree(repoPath, worktree, branch, from);
+  const { worktree, branch } = taskLocation(runId, taskId, into?.repoId);
+  if (!into) fs.mkdirSync(path.dirname(worktree), { recursive: true });
+  await addWorktree(repoPath, worktree, branch, from, into);
   return { worktree, branch };
 }
 
 export async function removeTaskWorktree(
-  repoPath: string, runId: string, taskId: string, opts: { keepBranch?: boolean } = {},
+  repoPath: string, runId: string, taskId: string, opts: { keepBranch?: boolean; owned?: OwnedRepo } = {},
 ): Promise<void> {
-  const { worktree, branch } = taskLocation(runId, taskId);
-  await removeWorktreeAt(repoPath, worktree, opts.keepBranch ? null : branch, { mainCheck: false });
+  const at = taskLocation(runId, taskId, opts.owned?.repoId);
+  if (!opts.owned) {
+    await removeWorktreeAt(repoPath, at.worktree, opts.keepBranch ? null : at.branch, { mainCheck: false });
+    return;
+  }
+  await requireRepository(repoPath, opts.owned.repoKey);
+  const reason = await removeOwnedFolder(repoPath, at, opts.owned);
+  if (reason) throw keptError([{ folder: at.worktree, reason, branch: at.branch }]);
+  if (!opts.keepBranch) await deleteBranch(repoPath, at.branch);
 }
 
-export async function keepTaskBranch(repoPath: string, runId: string, taskId: string, round: number): Promise<string> {
+export async function keepTaskBranch(
+  repoPath: string, runId: string, taskId: string, round: number, owned?: OwnedRepo,
+): Promise<string> {
   if (!Number.isInteger(round) || round < 1) throw new FlowError('bad_request', 'Round is invalid.');
   const { branch } = taskLocation(runId, taskId);
-  await removeTaskWorktree(repoPath, runId, taskId, { keepBranch: true });
+  await removeTaskWorktree(repoPath, runId, taskId, { keepBranch: true, owned });
   const heads = (await git(repoPath, 'for-each-ref', '--format=%(refname:short)', `refs/heads/${branch}`, `refs/heads/${branch}-r*`))
     .split('\n').filter(Boolean);
   const taken = heads.map((name) => (name.startsWith(`${branch}-r`) ? Number(name.slice(branch.length + 2)) : NaN))
