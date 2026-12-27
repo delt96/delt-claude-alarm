@@ -5,6 +5,7 @@ import { upload, wordsOf } from './request.js';
 import { fixPlace, talkPlace } from './run-drafts.js';
 import { state } from './state.js';
 import { esc } from './text.js';
+import { runVisible } from './views.js';
 
 // The same limits as in src/flow/photos.ts.
 const PHOTOS_MAX = 10;
@@ -37,6 +38,7 @@ export function placeNow() {
   if (page) return !fix.hidden && $('#readerFix').contains(fix) ? fixPlace(page.runId) : null;
   if (state.railOpen) return null;
   if (state.view === 'run') {
+    if (!runVisible(state.selectedRun)) return null;
     if (!fix.hidden) return fixPlace(state.selectedRun);
     return $('#sayBox').hidden ? null : talkPlace(state.selectedRun);
   }

@@ -89,9 +89,9 @@ const CHAT = '/api/flows/runs/r1/chat';
 // Clicks on an answer are not taken right after the buttons have changed.
 const REST = 400;
 
-async function openRuns(t: TestContext, runs: FlowRun[], { features = ['flow_photos'], replies = {} }: any = {}) {
+async function openRuns(t: TestContext, runs: FlowRun[], { features = ['flow_photos'], replies = {}, width }: any = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const page = withPhotos(await openRoutines({ language: 'ko', features, runs, replies }));
+  const page = withPhotos(await openRoutines({ language: 'ko', features, runs, replies, width }));
   const press = (target: any) => { t.mock.timers.tick(REST); return page.click(target); };
   const open = (id: string) => press(`[data-id="run:${id}"]`);
   await open(runs[0].id);
@@ -508,6 +508,21 @@ test('nothing behind the reader takes a photo', async (t) => {
   assert.equal(await page.paste([page.file('a.png')]), false);
   assert.equal(await page.drop([page.file('a.png')]), true);
   assert.deepEqual([page.uploads, page.state.drafts], [[], {}]);
+});
+
+test('a run that a phone has left for the list takes no photo', async (t) => {
+  for (const [runs, box] of [[talks(), '#sayBox'], [approvals(), '#fixBox']] as const) {
+    const page = await openRuns(t, [...runs], { width: 390 });
+    if (box === '#fixBox') await openFix(page);
+    await page.press('#runBack');
+    assert.equal(await page.paste([page.file('a.png')]), false, box);
+    assert.equal(await page.drop([page.file('b.png')]), true, box);
+    assert.deepEqual([page.uploads, page.state.drafts, page.state.fixes.r1?.photos], [[], {}, undefined], box);
+    await page.open('r1');
+    assert.equal(await page.paste([page.file('c.png')]), true, box);
+    assert.deepEqual(page.names(box), ['사진 1'], box);
+    t.mock.timers.reset();
+  }
 });
 
 test('a hub without photos has no button in the talk and in the changes', async (t) => {
