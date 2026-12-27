@@ -1,6 +1,6 @@
 import { mainPath } from './definition.js';
 import { roleLabel } from './roles.js';
-import { findRepo } from './run-repos.js';
+import { findRepo, isStarted } from './run-repos.js';
 import { BRIEF_HEAD, clipReport, implementationSummary, join, planTasksOf, shareLimit } from './steps.js';
 import type { ArtifactRecord, FlowRun, QuestionRead, QuestionRepo, RunRepo, StepStatus } from './types.js';
 import type { WorktreeOps } from './worktree.js';
@@ -98,8 +98,10 @@ export function fitBrief(all: RunChanges[]): boolean[] {
   return shareLimit(lengths, BRIEF_DIFF_MAX).map((share, i) => lengths[i] <= share);
 }
 
-const repoSection = ({ read }: RepoMaterial, body: string) =>
-  `## 저장소: ${read.repoId}\n${body || (read.changes === 'lost' ? `(되살리지 못함: ${WHY[read.why ?? 'unread']})` : '(변경 없음)')}`;
+function repoSection({ read }: RepoMaterial, body: string): string {
+  const none = read.changes === 'lost' ? `되살리지 못함: ${WHY[read.why ?? 'unread']}` : read.why === 'worktree' ? '기록한 커밋까지는 변경 없음' : '변경 없음';
+  return `## 저장소: ${read.repoId}\n${body || `(${none})`}`;
+}
 
 /** All repositories in one text, for the file with the changes */
 export function joinChanges(repos: RepoMaterial[]): RunChanges {
@@ -189,6 +191,8 @@ function readable(run: FlowRun, read: QuestionRead, changes: RunChanges, changes
 const SEEN: Record<'whole' | 'cut' | 'none', string> = {
   whole: '코드 변경은 전체가 있다.', cut: '코드 변경은 너무 커서 앞부분만 있고 뒤는 생략했다.', none: '저장된 코드 변경은 없다.',
 };
+// For a worktree that could not be confirmed.
+const RECORDED = { ...SEEN, whole: '코드 변경은 허브가 마지막으로 기록한 커밋까지만 있다.', none: '허브가 마지막으로 기록한 커밋까지는 코드 변경이 없다.' };
 
 function repoLines(run: FlowRun, { read, folder, changes }: RepoMaterial): string {
   const { state, lastCommit, confirmedHead } = findRepo(run, read.repoId)!;
@@ -198,10 +202,11 @@ function repoLines(run: FlowRun, { read, folder, changes }: RepoMaterial): strin
     ...(read.code === 'worktree' ? [`읽을 폴더: ${folder} (이 실행의 작업 폴더. 실행이 끝난 때의 코드가 있다)`] : []),
     ...(read.code === 'repo' ? [`읽을 폴더: ${folder} (원본 저장소의 지금 코드. 실행이 끝난 뒤에 바뀌었을 수 있다)`] : []),
     ...(read.code === 'gone' ? [`코드를 읽을 수 없다: ${why}`] : []),
-    read.changes === 'lost' ? `코드 변경을 되살리지 못했다: ${why}` : SEEN[read.changes],
-    ...(read.why === 'worktree' ? ['이 실행의 작업 폴더를 확인하지 못해, 마지막으로 기록한 커밋 뒤에 바뀐 것은 빠져 있을 수 있다.'] : []),
+    read.changes === 'lost' ? `코드 변경을 되살리지 못했다: ${why}` : (read.why === 'worktree' ? RECORDED : SEEN)[read.changes],
+    ...(read.why === 'worktree' ? ['이 실행의 작업 폴더를 확인하지 못해, 그 커밋 뒤에 바뀐 것은 빠져 있을 수 있다.'] : []),
     ...(state === 'cleaned' ? [branchGone(changes, lastCommit ?? confirmedHead)] : []),
     ...(state !== 'cleaned' && lastCommit !== undefined ? ['정리하다 만 저장소라 이 실행의 작업 폴더는 읽지 않는다.'] : []),
+    ...(state !== 'cleaned' && lastCommit === undefined && !isStarted(run) ? ['시작을 마치지 못한 실행이라 이 실행의 작업 폴더는 읽지 않는다.'] : []),
   ].join('\n  - ');
 }
 
@@ -209,7 +214,7 @@ function readableRepos(run: FlowRun, read: QuestionRead, repos: RepoMaterial[], 
   const any = repos.some(({ folder }) => folder !== undefined);
   return [
     any ? '지금 폴더는 질문용 폴더라 코드가 없다. 코드는 아래에 저장소마다 적은 폴더에서 절대 경로로 읽는다.' : CODE[read.code],
-    ...(read.code === 'ai' ? [] : ['아래에 읽을 폴더로 적지 않은 저장소 폴더는 기록에 경로가 나와도 읽지 않는다.']),
+    ...(read.code === 'ai' ? [] : ['아래에 읽을 폴더로 적지 않은 저장소와 작업 폴더(worktree)는 기록에 경로가 나와도 읽지 않는다. 병렬 작업의 작업 폴더도 마찬가지다.']),
     ...repos.map((repo) => repoLines(run, repo)),
     ...(changesFile === undefined ? [] : [`코드 변경은 ${changesFile}에 저장소별로 나눠 두었다. 크면 나눠 읽거나 검색한다.`]),
     ...(read.docsMissing ? [`읽지 못한 문서: ${read.docsMissing}개`] : []),

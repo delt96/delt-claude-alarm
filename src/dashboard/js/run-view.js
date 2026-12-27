@@ -109,13 +109,15 @@ function answerHtml(run, entry) {
 }
 
 const REPO_CHANGES = { whole: 'ask.repoWhole', none: 'ask.repoNone', cut: 'ask.changes.cut', lost: 'ask.changes.lost' };
+// The hub could not confirm the worktree, so it read no further than the commits it had recorded.
+const RECORDED_CHANGES = { ...REPO_CHANGES, whole: 'ask.repoRecorded', none: 'ask.repoNoneRecorded' };
 const REPO_WHY = {
   off_list: 'ask.whyOffList', moved: 'ask.whyMoved', other_repo: 'ask.whyOtherRepo', worktree: 'ask.whyWorktree', unread: 'ask.whyUnread',
 };
 
 function repoReadHtml({ repoId, code, changes, why }) {
   // Codex reads no code whatever the repository, which is told once above them.
-  const told = dotted([code !== 'ai' && t(`ask.read.${code}`), t(REPO_CHANGES[changes]), why && t(REPO_WHY[why])]);
+  const told = dotted([code !== 'ai' && t(`ask.read.${code}`), t((why === 'worktree' ? RECORDED_CHANGES : REPO_CHANGES)[changes]), why && t(REPO_WHY[why])]);
   return `<b>${esc(repoId)}</b> ${esc(told)}`;
 }
 

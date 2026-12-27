@@ -7,7 +7,7 @@ import { FlowError } from './errors.js';
 import {
   BRIEF_DIFF_MAX, fitBrief, joinChanges, questionBrief, readChanges, readRepoChanges, shareChanges, type RepoMaterial, type RunChanges,
 } from './question-brief.js';
-import { isMultiRepo } from './run-repos.js';
+import { isMultiRepo, isStarted } from './run-repos.js';
 import { CALL_FAILURE } from './steps.js';
 import { isBlank } from './text.js';
 import type { AgentHandle, Ai, FlowRun, QuestionRead, QuestionRepo, RunQuestion, RunRepo } from './types.js';
@@ -59,7 +59,8 @@ function sumOf(repos: QuestionRepo[]): Pick<QuestionRead, 'code' | 'changes'> {
   const seen = new Set(repos.map(({ changes }) => changes));
   const recovered = seen.has('whole') || seen.has('cut');
   if (!recovered) return { code, changes: seen.has('lost') ? 'lost' : 'none' };
-  return { code, changes: seen.has('lost') || seen.has('cut') ? 'cut' : 'whole' };
+  const short = seen.has('lost') || seen.has('cut') || repos.some(({ why }) => why === 'worktree');
+  return { code, changes: short ? 'cut' : 'whole' };
 }
 
 function answerOf(result: AgentResult): string | null {
@@ -224,8 +225,8 @@ export class RunQuestions {
     const gone = !listed ? 'off_list' : at === undefined ? 'moved'
       : await wt.readRepositoryKey(at).catch(() => undefined) !== repoKey ? 'other_repo' : undefined;
     if (gone !== undefined) return { code: 'gone', why: gone, changes: await readRepoChanges(wt, repo, {}) };
-    // With lastCommit saved its cleanup has begun, as in gather.
-    const stands = state === 'ready' && lastCommit === undefined;
+    // With lastCommit saved its cleanup has begun, as in gather. A start that did not complete is taken apart without saving one.
+    const stands = isStarted(run) && state === 'ready' && lastCommit === undefined;
     const usable = stands && worktree !== undefined && branch !== undefined
       && await wt.checkOwnership(worktree, run.folderIds?.[worktree], repoKey, branch).catch(() => undefined) === 'ok';
     const changes = await readRepoChanges(wt, repo, { worktree: usable ? worktree : undefined, repo: at });

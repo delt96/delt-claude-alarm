@@ -344,7 +344,7 @@ test('each repository is told with its own folder, commits and changes', () => {
   ], { changesFile: 'C:/x/changes.diff' });
   const [readable, about, changes] = ['읽을 수 있는 것', '실행', '코드 변경'].map((title) => sectionOf(brief, title)!);
   const [head, api, web, old, same] = readable.split(/\n(?=- )/);
-  assert.match(head, /지금 폴더는 질문용 폴더라 코드가 없다[^]*적지 않은 저장소 폴더는[^\n]*읽지 않는다/);
+  assert.match(head, /지금 폴더는 질문용 폴더라 코드가 없다[^]*적지 않은 저장소와 작업 폴더\(worktree\)는[^\n]*읽지 않는다/);
   assert.match(api, /^- api\n  - 읽을 폴더: C:\/w\/r1\/api \(이 실행의 작업 폴더[^]*전체가 있다/);
   assert.match(web, /읽을 폴더: C:\/src\/web \(원본 저장소[^]*되살리지 못했다: git[^]*정리해서 없다/);
   assert.doesNotMatch(web, /tip-web/);
@@ -353,6 +353,18 @@ test('each repository is told with its own folder, commits and changes', () => {
   assert.match(about, /저장소: 4개 \(묶음\)\n- api: 원본 C:\/src\/api · 기준 커밋 base-api · 마지막 커밋 head-api\n- web: .*마지막 커밋 tip-web\n- old: 기준 커밋 base-old/);
   assert.match(changes, /## 저장소: api\n[^]*api diff\n\n## 저장소: web\n\(되살리지 못함: git[^]*## 저장소: old\n\(되살리지 못함: 설정[^]*## 저장소: same\n\(변경 없음\)$/);
   assert.doesNotMatch(brief, /C:\/src\/old|C:\/w\/r1\/old|C:\/w\/r1(?!\/)/);
+});
+
+test('a worktree that could not be confirmed is not said to have given all of its changes', () => {
+  const run = multiRun([repoOf('api'), repoOf('web')]);
+  const brief = multiBrief(run, [
+    material('api', { code: 'repo', why: 'worktree' }, found('api diff')), material('web', { code: 'repo', why: 'worktree' }, { kind: 'none' }),
+  ]);
+  const [, api, web] = sectionOf(brief, '읽을 수 있는 것')!.split(/\n(?=- )/);
+  assert.match(api, /기록한 커밋까지만 있다[^]*그 커밋 뒤에 바뀐 것은 빠져 있을 수 있다/);
+  assert.match(web, /기록한 커밋까지는 코드 변경이 없다[^]*그 커밋 뒤에/);
+  assert.doesNotMatch(api + web, /전체가 있다|저장된 코드 변경은 없다/);
+  assert.match(sectionOf(brief, '코드 변경')!, /## 저장소: web\n\(기록한 커밋까지는 변경 없음\)$/);
 });
 
 test('a long diff of one repository leaves the others theirs, in the file and in a brief with a limit in bytes', () => {

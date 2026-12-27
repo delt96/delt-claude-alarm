@@ -241,6 +241,8 @@ export const STRINGS = {
   'ask.changes.cut': ['코드 변경은 앞부분만 봄', 'saw only the first part of the changes'],
   'ask.repoWhole': ['코드 변경 전체를 봄', 'saw all of the changes'],
   'ask.repoNone': ['코드 변경 없음', 'no changes'],
+  'ask.repoRecorded': ['기록한 커밋까지의 코드 변경을 봄', 'saw the changes up to the last recorded commit'],
+  'ask.repoNoneRecorded': ['기록한 커밋까지는 코드 변경 없음', 'no changes up to the last recorded commit'],
   'ask.whyOffList': ['설정에서 제거됨', 'removed from the settings'],
   'ask.whyMoved': ['원본 경로가 바뀌었거나 없음', 'its path has changed or is missing'],
   'ask.whyOtherRepo': ['원본 경로에서 실행 때의 저장소를 확인하지 못함', 'its path could not be confirmed as the repository of the run'],

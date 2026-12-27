@@ -143,10 +143,27 @@ describe('questions about a run over several repositories', { concurrency: 4 }, 
     git(fx.location(id, API).worktree, 'switch', '-qc', 'elsewhere');
     commitFile(fx.location(id, API).worktree, 'late.txt', 'late\n');
     const asked = await ask(fx, id);
-    assert.deepEqual(reads(asked), ['repo whole worktree', 'worktree whole']);
+    assert.deepEqual([reads(asked), sums(asked)], [['repo whole worktree', 'worktree whole'], ['worktree', 'cut']]);
     assert.match(asked.file, /\+backend text/);
     assert.doesNotMatch(asked.file, /late/);
-    assert.match(asked.call.brief, /마지막으로 기록한 커밋 뒤에 바뀐 것은 빠져 있을 수 있다/);
+    assert.match(asked.call.brief, /마지막으로 기록한 커밋까지만 있다[^]*그 커밋 뒤에 바뀐 것은 빠져 있을 수 있다/);
+  });
+
+  test('a start that could not be undone: the half removed worktree is not read', async (t) => {
+    const fx = setupMulti(t);
+    fx.at('before', 'createRunWorktree', () => { throw new Error('no space'); }, (repo) => path.basename(repo) === WEB);
+    fx.at('before', 'removeRunWorktree', () => {
+      const { worktree } = fx.location(fx.store.list()[0].id, API);
+      fs.rmSync(path.join(worktree, git(worktree, 'ls-files').split('\n')[0]));
+      throw new Error('held');
+    }, (_repo, _run, owned) => owned.repoId === API);
+    await assert.rejects(fx.start(), /no space/);
+    const { id } = fx.store.list()[0];
+    const { state, lastCommit, worktree } = fx.repo(id, API);
+    assert.deepEqual([state, lastCommit, git(worktree!, 'status', '--porcelain').startsWith(' D')], ['ready', undefined, true]);
+    const asked = await ask(fx, id);
+    assert.deepEqual([reads(asked), sums(asked)], [['repo none', 'repo none'], ['repo', 'none']]);
+    assert.match(asked.call.brief, /시작을 마치지 못한 실행이라/);
   });
 
   test('a repository whose worktree was never completed gives its source', async (t) => {
