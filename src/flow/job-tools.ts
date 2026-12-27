@@ -8,6 +8,7 @@ import { logger } from '../shared/logger.js';
 import { isRecord } from '../shared/usage-limits.js';
 
 const GUIDE_FILES = ['CLAUDE.md', 'CLAUDE.local.md'];
+const SETTINGS_FILES = ['settings.local.json', 'settings.json'];
 
 export interface FolderTools {
   servers: Record<string, unknown>;
@@ -21,6 +22,8 @@ function folderKey(folder: string): string {
   return process.platform === 'win32' ? full.toLowerCase() : full;
 }
 
+const namesOf = (list: unknown): unknown[] => (Array.isArray(list) ? list : []);
+
 function foldersUp(from: string): string[] {
   const folders = [path.resolve(from)];
   for (;;) {
@@ -30,33 +33,41 @@ function foldersUp(from: string): string[] {
   }
 }
 
-const isFile = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true;
-
 /** What Claude would find by itself in the repositories' own folders, which the folder of a run is not under. */
 export function folderTools(repoPaths: string[], opts: { home?: string } = {}): FolderTools {
   const servers = new Map<string, unknown>();
   const guides = new Set<string>();
   const problems = new Set<string>();
 
+  const statOf = (file: string): fs.Stats | undefined => {
+    try {
+      return fs.statSync(file, { throwIfNoEntry: false });
+    } catch {
+      problems.add(file);
+      return undefined;
+    }
+  };
   const read = (file: string): Record<string, unknown> => {
+    if (!statOf(file)) return {};
     const found = readJsonObject(file);
     if (!found.ok) problems.add(file);
     return (found.ok && found.value) || {};
   };
-  const add = (file: string, found: unknown, off?: Set<string>) => {
+  const add = (file: string, found: unknown, off: Set<unknown>) => {
     if (found === undefined) return;
     if (!isRecord(found)) {
       problems.add(file);
       return;
     }
     for (const [name, server] of Object.entries(found)) {
-      if (name === CHANNEL_SERVER_NAME || off?.has(name) || servers.has(name)) continue;
+      if (name === CHANNEL_SERVER_NAME || off.has(name) || servers.has(name)) continue;
       if (isRecord(server)) servers.set(name, server);
       else problems.add(file);
     }
   };
 
-  const homeFile = path.join(opts.home ?? os.homedir(), '.claude.json');
+  const home = opts.home ?? os.homedir();
+  const homeFile = path.join(home, '.claude.json');
   const { projects } = read(homeFile);
   // Keys that differ only in slashes or case name one folder on Windows, so a folder can have several entries.
   const entries = new Map<string, Array<Record<string, unknown>>>();
@@ -64,21 +75,24 @@ export function folderTools(repoPaths: string[], opts: { home?: string } = {}): 
     if (isRecord(entry)) entries.set(folderKey(folder), [...(entries.get(folderKey(folder)) ?? []), entry]);
   }
 
+  const userOff = namesOf(read(path.join(home, '.claude', 'settings.json')).disabledMcpjsonServers);
+
   for (const repoPath of repoPaths) {
     const folders = foldersUp(repoPath);
     // Claude started in a folder also reads the .mcp.json files above it, so a name switched off there stays off further up.
-    const off = new Set<string>();
+    const off = new Set<unknown>();
+    const fileOff = new Set<unknown>(userOff);
     for (const folder of folders) {
       const own = entries.get(folderKey(folder)) ?? [];
-      for (const { mcpServers, disabledMcpjsonServers } of own) {
-        add(homeFile, mcpServers);
-        if (Array.isArray(disabledMcpjsonServers)) for (const name of disabledMcpjsonServers) off.add(name);
-      }
+      const settings = SETTINGS_FILES.map((name) => read(path.join(folder, '.claude', name)));
+      for (const { disabledMcpServers } of own) for (const name of namesOf(disabledMcpServers)) off.add(name);
+      for (const { disabledMcpjsonServers } of [...own, ...settings]) for (const name of namesOf(disabledMcpjsonServers)) fileOff.add(name);
+      for (const { mcpServers } of own) add(homeFile, mcpServers, off);
       const mcpFile = path.join(folder, '.mcp.json');
-      add(mcpFile, read(mcpFile).mcpServers, off);
+      add(mcpFile, read(mcpFile).mcpServers, new Set([...off, ...fileOff]));
     }
     for (const folder of folders.reverse()) {
-      for (const name of GUIDE_FILES) if (isFile(path.join(folder, name))) guides.add(path.join(folder, name));
+      for (const name of GUIDE_FILES) if (statOf(path.join(folder, name))?.isFile()) guides.add(path.join(folder, name));
     }
   }
   return { servers: Object.fromEntries(servers), guides: [...guides], problems: [...problems] };

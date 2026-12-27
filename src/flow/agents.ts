@@ -570,7 +570,7 @@ async function runClaudeAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
   else if (violation) error = violation;
   else if (outcome.failure) error = `Claude를 시작하지 못함: ${outcome.failure.message}`;
   else if (notJson !== null) error = `Claude 출력에 JSON이 아닌 줄이 있음: ${notJson}`;
-  else if (!init) error = 'Claude init 이벤트가 없어 도구 제한을 확인하지 못함';
+  else if (!init) error = req.job ? 'Claude init 이벤트가 없음' : 'Claude init 이벤트가 없어 도구 제한을 확인하지 못함';
   else if (!result) error = `claude가 결과 없이 끝남(종료 코드 ${outcome.code})${stderrNote}`;
   else if (outcome.code !== 0) error = `claude 종료 코드 ${outcome.code}${result.is_error && text ? `: ${text}` : stderrNote}`;
   else if (result.is_error) error = text || `claude 결과 오류(${result.subtype})`;

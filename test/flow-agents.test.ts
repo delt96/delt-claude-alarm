@@ -415,6 +415,11 @@ test('a job runs with tools the hub does not know', async () => {
   assert.deepEqual(kill.killed, []);
 });
 
+test('a job without an init event is not blamed on the tool limit', async () => {
+  assert.equal((await claudeRunner('no-init').runner(asJob())).error, 'Claude init 이벤트가 없음');
+  assert.equal((await claudeRunner('no-init').runner(asJob({ job: undefined }))).error, 'Claude init 이벤트가 없어 도구 제한을 확인하지 못함');
+});
+
 test('an implementation still refuses them', async () => {
   const r = await claudeRunner('user-setup').runner(asJob({ job: undefined }));
   assert.equal(r.status, 'failed');

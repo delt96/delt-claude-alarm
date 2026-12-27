@@ -73,6 +73,74 @@ test('a server switched off for that folder is left out', (t) => {
   assert.deepEqual(folderTools([be], { home }).servers, { notes: server('private') });
 });
 
+test('a server switched off in a settings file is left out', (t) => {
+  const { home, parent, be, fe, put } = folders(t);
+  put(parent, '.mcp.json', mcp({ obsidian: server('obsidian'), notes: server('notes') }));
+  const off = json({ disabledMcpjsonServers: ['obsidian'] });
+  for (const [dir, name, others] of [
+    [be, 'settings.local.json', true], [be, 'settings.json', true],
+    [parent, 'settings.local.json', false], [parent, 'settings.json', false],
+    [home, 'settings.json', false],
+  ] as const) {
+    const folder = path.join(dir, '.claude');
+    fs.mkdirSync(folder, { recursive: true });
+    put(folder, name, off);
+    const where = path.join(folder, name);
+    assert.deepEqual(folderTools([be], { home }), { servers: { notes: server('notes') }, guides: [], problems: [] }, where);
+    assert.equal('obsidian' in folderTools([fe], { home }).servers, others, where);
+    fs.rmSync(path.join(folder, name));
+  }
+});
+
+test('a settings file switches off only .mcp.json servers', (t) => {
+  const { home, be, put, projects } = folders(t);
+  fs.mkdirSync(path.join(home, '.claude'));
+  put(path.join(home, '.claude'), 'settings.json', json({ disabledMcpjsonServers: ['notes'] }));
+  projects({ [be]: { mcpServers: { notes: server('private') } } });
+  assert.deepEqual(folderTools([be], { home }).servers, { notes: server('private') });
+});
+
+test('disabledMcpServers of the folder switches off its own servers and those of .mcp.json', (t) => {
+  const { home, parent, be, fe, put, projects } = folders(t);
+  put(parent, '.mcp.json', mcp({ obsidian: server('obsidian'), notes: server('notes') }));
+  projects({
+    [be]: { mcpServers: { private: server('private') }, disabledMcpServers: ['private', 'obsidian', 'outer'] },
+    [parent]: { mcpServers: { outer: server('outer') } },
+  });
+  assert.deepEqual(folderTools([be], { home }).servers, { notes: server('notes') });
+  assert.deepEqual(folderTools([fe], { home }).servers, { outer: server('outer'), obsidian: server('obsidian'), notes: server('notes') });
+});
+
+test('a settings file that is not JSON is named', (t) => {
+  const { home, be, put } = folders(t);
+  put(be, '.mcp.json', mcp({ notes: server('notes') }));
+  const files = [path.join(home, '.claude', 'settings.json'), path.join(be, '.claude', 'settings.local.json'), path.join(be, '.claude', 'settings.json')];
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{ "token": "made-up-secret", ');
+  }
+  assert.deepEqual(folderTools([be], { home }), { servers: { notes: server('notes') }, guides: [], problems: files });
+});
+
+test('a file that cannot be accessed is named and the rest is still gathered', (t) => {
+  const { home, parent, be, put } = folders(t);
+  put(parent, 'CLAUDE.md', 'outer');
+  put(parent, '.mcp.json', mcp({ hidden: server('hidden') }));
+  put(be, 'CLAUDE.md', 'be');
+  put(be, '.mcp.json', mcp({ notes: server('notes') }));
+  const denied = new Map([[path.join(parent, 'CLAUDE.md'), 'EPERM'], [path.join(parent, '.mcp.json'), 'EACCES']]);
+  const stat = fs.statSync;
+  t.mock.method(fs, 'statSync', ((file: string, options: object) => {
+    const code = denied.get(file);
+    if (code) throw Object.assign(new Error(code), { code });
+    return stat(file, options);
+  }) as typeof fs.statSync);
+  const found = folderTools([be], { home });
+  assert.deepEqual(found.servers, { notes: server('notes') });
+  assert.deepEqual(found.guides, [path.join(be, 'CLAUDE.md')]);
+  assert.deepEqual(found.problems.sort(), [...denied.keys()].sort());
+});
+
 test('a file that is not JSON is skipped and named', (t) => {
   const { home, parent, be, fe, put } = folders(t);
   put(parent, '.mcp.json', '{ "token": "made-up-secret", ');
