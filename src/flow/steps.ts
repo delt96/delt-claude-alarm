@@ -7,8 +7,9 @@ import { loopStep, roundSummaryLine } from './loop.js';
 import { runParallel } from './parallel.js';
 import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
+import { writeReviewFiles, type ReviewFiles } from './review-files.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
-import { isMultiRepo, lastCheckpoint } from './run-repos.js';
+import { isMultiRepo, lastCheckpoint, readRunHead, repoCheckpoint } from './run-repos.js';
 import { parsePlanTasks, planTaskFormat, wholeAsOneTask } from './tasks.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
@@ -40,6 +41,8 @@ export type AgentCall = {
   brief: string | ((pick: BriefPick) => string);
   writes: boolean;
   taskId?: string;
+  // Runs over several repositories only: the one whose worktree is cwd. A call for a task has it, and a writing call must.
+  repoId?: string;
   headBefore?: string;
   cwd?: string;
   lane?: string;
@@ -64,7 +67,7 @@ export type AgentCall = {
   role?: AttemptRole;
 };
 
-export type Place = { worktree: string; lane?: string };
+export type Place = { worktree: string; lane?: string; repoId?: string };
 
 export type CallResult =
   | { type: 'ok'; attemptId: string; result: AgentResult; used: Assignee; index: number }
@@ -93,7 +96,8 @@ export interface StepContext {
   logConductor(entry: Omit<ConductorEntry, 'at' | 'nodeId'>, progress?: (step: StepState) => void): boolean;
   pausedTask(taskId: string): void;
   liveSideIds(): ReadonlySet<string>;
-  settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[] }): boolean;
+  // commits ends the pending commit. confirmedHead, in a run over several repositories, is the tip they leave in the one of the call.
+  settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[]; confirmedHead?: string }): boolean;
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
   // A review document also takes the place of the step's live one.
   writeArtifact(
@@ -166,9 +170,17 @@ const REVIEW_FORMAT = [
 ].join('\n');
 export const REVIEW_DIFF_LIMIT = 32_768;
 
-async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: string, worktree = ctx.worktree): Promise<string> {
+// file: the whole diff, for reviewers that cannot run Git.
+async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: string, worktree = ctx.worktree, file?: string): Promise<string> {
   if (diff.length <= REVIEW_DIFF_LIMIT) return diff;
   const { stat, files } = await ctx.wt.diffSummary(worktree, from, to);
+  if (file !== undefined) {
+    return join([
+      '## 변경 통계', stat, '## 변경 파일', files,
+      `아래는 diff의 앞부분이다. 전체 diff는 다음 파일에 있다. 잘린 부분과 지워진 내용까지 이 파일을 끝까지 읽고 검토한다. 바이너리 파일은 바뀐 사실만 적혀 있다.\n${file}`,
+      `## diff 앞부분\n${diff.slice(0, REVIEW_DIFF_LIMIT)}\n… (나머지는 위 파일로 확인)`,
+    ]);
+  }
   const range = to ? `${from} ${to}` : from;
   return join([
     '## 변경 통계', stat, '## 변경 파일', files,
@@ -344,6 +356,18 @@ export function reposSection(run: FlowRun): string {
   ].join('\n');
 }
 
+// For a call that works in one repository of several.
+export function taskRepoSection(run: FlowRun, repoId: string | undefined): string {
+  if (!isMultiRepo(run) || repoId === undefined) return '';
+  return [
+    '# 작업 저장소',
+    `이 실행은 저장소 여러 개를 함께 다룬다. 이 작업의 저장소는 ${repoId}이고, 지금 폴더가 그 저장소의 worktree다.`,
+    '다른 저장소의 worktree는 아래 경로에 있다. 앞선 작업의 결과가 들어 있으니, 맞춰야 할 코드는 이 경로에서 직접 읽는다.',
+    ...run.repos.filter((repo) => repo.repoId !== repoId).map((repo) => `- ${repo.repoId}: ${repo.worktree}`),
+    `다른 저장소는 읽기만 한다. 그 안의 파일을 만들거나 고치거나 지우지 않고, git 상태도 바꾸지 않는다. 이 작업이 고치는 저장소는 ${repoId}뿐이다.`,
+  ].join('\n');
+}
+
 function transcript(messages: FlowRun['chat']): string {
   return `# 지금까지의 대화\n${messages.map((m) => `## ${m.role === 'user' ? '사용자' : 'AI'}\n${m.text}`).join('\n\n')}`;
 }
@@ -410,6 +434,17 @@ export function waitOrFailure(pause: PauseBody, unended: string | null): PauseBo
 export function failAttempt(ctx: StepContext, attemptId: string, error: string): StepOutcome {
   ctx.settle(attemptId, { outcome: 'failed', error });
   return fail(error);
+}
+
+// Not a failure: onFail would try again or skip the step while a repository is not as the hub left it.
+const repoStop = (error: string): StepOutcome => ({ type: 'pause', pause: { kind: 'failure', error, permission: true } });
+
+// In a run over several repositories, never the folder around them: Git there answers for whatever repository surrounds it.
+function placeOf(ctx: StepContext, repoId?: string): Place {
+  if (!isMultiRepo(ctx.run())) return { worktree: ctx.worktree };
+  const repo = ctx.repos.find((r) => r.repoId === repoId);
+  if (!repo) throw new Error(`작업할 저장소를 알 수 없음: ${repoId ?? '(없음)'}`);
+  return { worktree: repo.worktree, repoId: repo.repoId };
 }
 
 function save(ctx: StepContext, attemptId: string | null, artifact: Parameters<StepContext['writeArtifact']>[1]): StepOutcome | null {
@@ -617,7 +652,33 @@ export function commitBase(run: FlowRun, attempt: Attempt | undefined): string |
   return (parallel ? attempt?.checkpoint.base : undefined) ?? lastCheckpoint(run) ?? run.baseCommit;
 }
 
-export async function commitAttempt(ctx: StepContext, attemptId: string, message: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
+async function commitInRepo(ctx: StepContext, attemptId: string, message: string, worktree: string, repoId: string): Promise<StepOutcome | null> {
+  // Settled without commits, the attempt keeps its pending commit: the next try begins here again instead of calling the AI.
+  const stop = (problem: string): StepOutcome => {
+    const error = `AI의 변경을 커밋하지 못함: ${problem}\n바로잡고 다시 시도하면 AI를 다시 부르지 않고 커밋부터 이어 간다.`;
+    return ctx.settle(attemptId, { outcome: 'failed', error }) ? repoStop(error) : STALE;
+  };
+  const before = await readRunHead(ctx.wt, ctx.run(), repoId);
+  if (!before.ok) return stop(before.problem);
+  let head: string;
+  let commits: string[];
+  try {
+    await ctx.wt.commitAll(worktree, message);
+    // Read again: the branch may have been changed between the check and the commit.
+    const after = await readRunHead(ctx.wt, ctx.run(), repoId);
+    if (!after.ok) return stop(after.problem);
+    head = after.head;
+    const confirmed = repoCheckpoint(ctx.run(), repoId)!;
+    // Also those the AI made itself, or that an earlier try made without recording them.
+    commits = head === confirmed ? [] : (await ctx.wt.commitsSince(worktree, confirmed)).map((c) => c.hash);
+  } catch (err) {
+    return failAttempt(ctx, attemptId, `커밋하지 못함: ${messageOf(err)}`);
+  }
+  return ctx.settle(attemptId, { outcome: 'completed', commits, confirmedHead: head }) ? null : STALE;
+}
+
+export async function commitAttempt(ctx: StepContext, attemptId: string, message: string, place: Place = placeOf(ctx)): Promise<StepOutcome | null> {
+  if (place.repoId !== undefined) return commitInRepo(ctx, attemptId, message, place.worktree, place.repoId);
   const run = ctx.run();
   const attempt = run.steps[ctx.node.id].attempts.find((a) => a.id === attemptId);
   const base = commitBase(run, attempt);
@@ -643,12 +704,12 @@ export async function commitAttempt(ctx: StepContext, attemptId: string, message
 export type FixAssignee = { roles: RoleList; threads?: ThreadRef[]; keepThread: boolean; round?: number };
 
 export async function fixCall(
-  ctx: StepContext, brief: AgentCall['brief'], message: string, taskId?: string, place: Place = { worktree: ctx.worktree }, who?: FixAssignee,
+  ctx: StepContext, brief: AgentCall['brief'], message: string, taskId?: string, place: Place = placeOf(ctx), who?: FixAssignee,
 ): Promise<StepOutcome | null> {
   const node = ctx.node;
   const c = await ctx.callAgent({
     roles: who?.roles ?? (taskId === undefined ? wholeFixRoles(node) : nodeRoles(node)), limitKind: 'implement', brief, writes: true,
-    ...(taskId && { taskId, taskFix: true }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
+    ...(taskId && { taskId, taskFix: true }), repoId: place.repoId, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
     ...(who ? { threads: who.threads } : { threadRef: sameThread(ctx.run().steps[node.id], place.lane) }), keepThread: who?.keepThread ?? true,
     ...(who?.round !== undefined && { round: who.round }), commitMessage: message, role: 'fix', withAsk: true,
   });
@@ -694,30 +755,53 @@ function reportSection(step: StepState, taskId: string): string {
 
 const RECHECK_HEAD = '# 재검토\n아래 직전 지적이 고쳐졌는지만 본다. 고쳐지지 않은 지적만 findings에 다시 적는다.';
 
-async function taskReviewBrief(ctx: StepContext, task: PlanTask, headBefore: string, head: string, place: Place): Promise<string> {
-  const diff = await reviewDiff(ctx, await ctx.wt.diffRange(place.worktree, headBefore, head, REVIEW_DIFF_LIMIT + 1), headBefore, head, place.worktree);
-  return join([
-    BRIEF_HEAD.review,
-    '# 작업별 리뷰\n이 작업 하나의 변경만 본다.',
-    taskSection(task),
-    reportSection(ctx.run().steps[ctx.node.id], task.id),
-    `# 변경 (${short(headBefore)}..${short(head)})\n${diff || '(변경 없음)'}`,
-    REVIEW_FORMAT,
-  ]);
+type ReviewText = { brief: string; files?: ReviewFiles };
+
+// files are the caller's to remove.
+async function taskDiff(ctx: StepContext, task: PlanTask, from: string, head: string, place: Place): Promise<{ text: string; files?: ReviewFiles }> {
+  const { worktree, repoId } = place;
+  const diff = await ctx.wt.diffRange(worktree, from, head, REVIEW_DIFF_LIMIT + 1);
+  if (repoId === undefined || diff.length <= REVIEW_DIFF_LIMIT) return { text: await reviewDiff(ctx, diff, from, head, worktree) };
+  const files = await writeReviewFiles(ctx.wt, reviewFolder(ctx, task.id), [{ repoId, worktree, from, to: head }]);
+  try {
+    return { text: await reviewDiff(ctx, diff, from, head, worktree, files.files[repoId]), files };
+  } catch (err) {
+    await files.remove();
+    throw err;
+  }
 }
 
-async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFinding[], headBefore: string, head: string, place: Place): Promise<string> {
-  const fix = ctx.run().steps[ctx.node.id].attempts.filter((a) => a.taskId === task.id && a.role === 'fix' && a.outcome === 'completed').at(-1);
-  const from = fix?.checkpoint.base ?? headBefore;
-  const diff = await reviewDiff(ctx, await ctx.wt.diffRange(place.worktree, from, head, REVIEW_DIFF_LIMIT + 1), from, head, place.worktree);
-  return join([
+// A dot is in no step or task id, so no two of them share a folder.
+export const reviewFolder = (ctx: StepContext, taskId?: string) => ctx.runFile(`review.${ctx.node.id}${taskId === undefined ? '' : `.${taskId}`}`);
+
+async function taskReviewBrief(ctx: StepContext, task: PlanTask, headBefore: string, head: string, place: Place): Promise<ReviewText> {
+  const { text, files } = await taskDiff(ctx, task, headBefore, head, place);
+  const brief = join([
     BRIEF_HEAD.review,
-    `${RECHECK_HEAD}\n${findingsText(findings)}`,
+    '# 작업별 리뷰\n이 작업 하나의 변경만 본다.',
+    taskRepoSection(ctx.run(), place.repoId),
     taskSection(task),
     reportSection(ctx.run().steps[ctx.node.id], task.id),
-    `# 수정 변경 (${short(from)}..${short(head)})\n${diff || '(변경 없음)'}`,
+    `# 변경 (${short(headBefore)}..${short(head)})\n${text || '(변경 없음)'}`,
     REVIEW_FORMAT,
   ]);
+  return { brief, files };
+}
+
+async function recheckBrief(ctx: StepContext, task: PlanTask, findings: ReviewFinding[], headBefore: string, head: string, place: Place): Promise<ReviewText> {
+  const fix = ctx.run().steps[ctx.node.id].attempts.filter((a) => a.taskId === task.id && a.role === 'fix' && a.outcome === 'completed').at(-1);
+  const from = fix?.checkpoint.base ?? headBefore;
+  const { text, files } = await taskDiff(ctx, task, from, head, place);
+  const brief = join([
+    BRIEF_HEAD.review,
+    `${RECHECK_HEAD}\n${findingsText(findings)}`,
+    taskRepoSection(ctx.run(), place.repoId),
+    taskSection(task),
+    reportSection(ctx.run().steps[ctx.node.id], task.id),
+    `# 수정 변경 (${short(from)}..${short(head)})\n${text || '(변경 없음)'}`,
+    REVIEW_FORMAT,
+  ]);
+  return { brief, files };
 }
 
 // Limit waits come after the other pauses: going on from a wait calls every reviewer without an answer, so one stopped for another reason would
@@ -736,6 +820,7 @@ function firstStop(stopped: StepOutcome[]): StepOutcome | undefined {
 // reviewers without one; a recheck's results never stand in for a full review's.
 async function reviewRound(
   ctx: StepContext, key: string, reviewers: RoleList[], scope: NonNullable<ReviewRound['scope']>, head: string, brief: string, place: Place, taskId?: string,
+  readDirs?: string[],
 ): Promise<{ results: ReviewResult[] } | { outcome: StepOutcome }> {
   const nodeId = ctx.node.id;
   const saved = ctx.run().steps[nodeId].reviewRounds?.[key];
@@ -753,7 +838,8 @@ async function reviewRound(
   const outcomes = await Promise.all(missing.map(async (i): Promise<StepOutcome | null> => {
     const c = await ctx.callAgent({
       roles: reviewers[i], limitKind: 'review', brief, writes: false,
-      ...(taskId !== undefined && { taskId }), cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }), slot: `r${i}`, reviewer: i,
+      ...(taskId !== undefined && { taskId }), repoId: place.repoId, cwd: place.worktree, readDirs,
+      ...(place.lane !== undefined && { lane: place.lane }), slot: `r${i}`, reviewer: i,
       outputSchema: REVIEW_SCHEMA, keepThread: false, role: 'review',
     });
     const bad = notCompleted(c);
@@ -780,7 +866,7 @@ async function reviewRound(
   return { results: results as ReviewResult[] };
 }
 
-export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string, place: Place = { worktree: ctx.worktree }): Promise<StepOutcome | null> {
+export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string, place: Place): Promise<StepOutcome | null> {
   const review = taskReviewOf(ctx.node.implement)!;
   const max = review.maxRework ?? 2;
   const nodeId = ctx.node.id;
@@ -798,6 +884,7 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
         BRIEF_HEAD.fix,
         resumed ? '' : inputText(ctx, ctx.run(), true),
         resumed || place.lane === undefined ? '' : folderSection(task),
+        resumed ? '' : taskRepoSection(ctx.run(), place.repoId),
         taskSection(task),
         resumed ? '' : `# 이 작업의 변경\n이 작업의 커밋은 ${headBefore}..HEAD 범위다. git log ${headBefore}..HEAD 와 git diff ${headBefore}..HEAD 로 본다.`,
         `# 리뷰 지적\n${findingsText(findings)}`,
@@ -810,16 +897,24 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
     // Old reviewEach, presets and task reviews without fix rounds keep the full review after a fix.
     const scoped = recheckOf !== undefined && (review.recheck !== undefined || review.fixRounds !== undefined);
     let head: string;
-    let brief: string;
+    let text: ReviewText;
     try {
-      head = await ctx.wt.headOf(place.worktree);
-      brief = scoped
+      if (place.repoId === undefined) head = await ctx.wt.headOf(place.worktree);
+      else {
+        const found = await readRunHead(ctx.wt, ctx.run(), place.repoId);
+        if (!found.ok) return repoStop(`작업 ${task.id}의 변경을 읽지 못함: ${found.problem}`);
+        head = found.head;
+      }
+      text = scoped
         ? await recheckBrief(ctx, task, recheckOf, headBefore, head, place)
         : await taskReviewBrief(ctx, task, headBefore, head, place);
     } catch (err) {
       return fail(`작업 ${task.id}의 변경을 읽지 못함: ${messageOf(err)}`);
     }
-    const round = await reviewRound(ctx, task.id, reviewers, scoped ? 'recheck' : 'full', head, brief, place, task.id);
+    const { brief, files } = text;
+    const readDirs = place.repoId === undefined ? undefined : [ctx.worktree, ...(files ? [files.folder] : [])];
+    const round = await reviewRound(ctx, task.id, reviewers, scoped ? 'recheck' : 'full', head, brief, place, task.id, readDirs)
+      .finally(() => files?.remove());
     if ('outcome' in round) return round.outcome;
     const verdict = mergeVerdicts(round.results);
     let fix = verdict.verdict === 'pass' ? null : verdict.findings;
@@ -851,7 +946,9 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
   }
 }
 
-const planList = (tasks: PlanTask[]) => `# 계획의 작업 목록\n${tasks.map(({ id, title }) => `- ${id} ${title}`).join('\n')}`;
+// Only tasks of a run over several repositories have one.
+const taskName = ({ id, title, repoId }: PlanTask) => `${id} ${title}${repoId === undefined ? '' : ` (저장소 ${repoId})`}`;
+const planList = (tasks: PlanTask[]) => `# 계획의 작업 목록\n${tasks.map((task) => `- ${taskName(task)}`).join('\n')}`;
 
 export async function taskBriefNote(ctx: StepContext, tasks: PlanTask[], task: PlanTask, lane?: string): Promise<string> {
   const run = ctx.run();
@@ -895,9 +992,10 @@ export async function taskHelperNotes(ctx: StepContext, tasks: PlanTask[], task:
     const answers: string[] = [];
     for (const rule of rules) {
       const c = await ctx.callAgent({
-        roles: rule.roles, limitKind: 'review', writes: false, taskId: task.id, cwd: place.worktree,
+        roles: rule.roles, limitKind: 'review', writes: false, taskId: task.id, repoId: place.repoId, cwd: place.worktree,
+        ...(place.repoId !== undefined && { readDirs: [ctx.worktree] }),
         ...(place.lane !== undefined && { lane: place.lane }), side: {}, keepThread: false, role: 'helper',
-        brief: join([BRIEF_HEAD.helper, `# 할 일\n${rule.task}`, planList(tasks), taskSection(task)]),
+        brief: join([BRIEF_HEAD.helper, `# 할 일\n${rule.task}`, planList(tasks), taskRepoSection(ctx.run(), place.repoId), taskSection(task)]),
       });
       if (c.type === 'stale') return null;
       answers.push(`## ${roleLabel(c.type === 'ok' ? c.used : rule.roles[0])} — ${rule.task}\n${helperAnswer(c)}`);
@@ -910,12 +1008,16 @@ export async function taskHelperNotes(ctx: StepContext, tasks: PlanTask[], task:
 
 async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, context: string, leftover: string): Promise<StepOutcome | null> {
   const node = ctx.node;
+  const place = placeOf(ctx, task.repoId);
+  const { repoId } = place;
   const tier = await taskTier(ctx, tasks, task);
   const attempts = implementationAttempts(ctx.run().steps[node.id], task.id);
   let headBefore = attempts[0]?.checkpoint.headBefore;
+  // The last recorded commit, so that the review covers everything the commit of this task will record.
+  if (headBefore === undefined && repoId !== undefined) headBefore = repoCheckpoint(ctx.run(), repoId);
   if (headBefore === undefined) {
     try {
-      headBefore = await ctx.wt.headOf(ctx.worktree);
+      headBefore = await ctx.wt.headOf(place.worktree);
     } catch (err) {
       return fail(`worktree HEAD를 읽지 못함: ${messageOf(err)}`);
     }
@@ -923,20 +1025,21 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
   if (!attempts.some((a) => a.outcome === 'completed')) {
     const message = `flow: ${task.id} ${task.title}`;
     const note = await taskBriefNote(ctx, tasks, task);
-    const help = await taskHelperNotes(ctx, tasks, task, { worktree: ctx.worktree });
+    const help = await taskHelperNotes(ctx, tasks, task, place);
     if (help === null) return STALE;
+    const left = repoId === undefined || ctx.fresh ? leftover : await leftoverNote(ctx, place);
     const c = await ctx.callAgent({
       roles: implementRoles(node, tier), limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([BRIEF_HEAD.implement, context, leftover, taskSection(task), note, help]), writes: true,
-      taskId: task.id, headBefore, keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
+      brief: join([BRIEF_HEAD.implement, context, left, taskRepoSection(ctx.run(), repoId), taskSection(task), note, help]), writes: true,
+      taskId: task.id, repoId, cwd: place.worktree, headBefore, keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
-    const committed = await commitAttempt(ctx, c.attemptId, message);
+    const committed = await commitAttempt(ctx, c.attemptId, message, place);
     if (committed) return committed;
   }
   if (taskReviewOf(node.implement)) {
-    const reviewed = await reviewTask(ctx, task, headBefore);
+    const reviewed = await reviewTask(ctx, task, headBefore, place);
     if (reviewed) return reviewed;
   }
   return ctx.progress((s) => {
@@ -944,14 +1047,22 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
   }) ? null : STALE;
 }
 
-async function leftoverNote(ctx: StepContext, run: FlowRun): Promise<string> {
+async function leftoverNote(ctx: StepContext, { worktree, repoId }: Place): Promise<string> {
+  const run = ctx.run();
   try {
-    const head = await ctx.wt.headOf(ctx.worktree);
-    const last = lastCheckpoint(run) ?? run.baseCommit;
+    let head: string;
+    if (repoId === undefined) head = await ctx.wt.headOf(worktree);
+    else {
+      const found = await readRunHead(ctx.wt, run, repoId);
+      // The call checks the same again and stops with the reason.
+      if (!found.ok) return '';
+      head = found.head;
+    }
+    const last = repoId === undefined ? lastCheckpoint(run) ?? run.baseCommit : repoCheckpoint(run, repoId);
     const notes: string[] = [];
     if (last && head !== last) notes.push(`HEAD(${short(head)})가 마지막 체크포인트(${short(last)})와 다르다.`);
-    if ((await ctx.wt.diffSince(ctx.worktree, head)).length > 0) notes.push('커밋되지 않은 변경이 남아 있다.');
-    return notes.length ? `# 이전 시도가 남긴 상태\n${notes.join('\n')}\n이 변경을 확인하고 이어서 작업한다.` : '';
+    if ((await ctx.wt.diffSince(worktree, head)).length > 0) notes.push('커밋되지 않은 변경이 남아 있다.');
+    return notes.length ? `# 이전 시도가 남긴 상태\n${repoId === undefined ? '' : `저장소 ${repoId}:\n`}${notes.join('\n')}\n이 변경을 확인하고 이어서 작업한다.` : '';
   } catch {
     return '';
   }
@@ -978,7 +1089,7 @@ const TASK_STATUS_NAME: Record<TaskStatus, string> = {
 
 function taskResultLine(step: StepState, task: PlanTask, parallel: boolean): string {
   const commits = step.attempts.filter((a) => a.taskId === task.id).flatMap((a) => a.checkpoint.commits);
-  const prefix = `- ${task.id} ${task.title}: `;
+  const prefix = `- ${taskName(task)}: `;
   if (parallel) {
     const t = step.tasks?.[task.id];
     const parts = [commits.length ? `커밋 ${commits.map(short).join(', ')}` : '', t?.mergeCommit ? `합친 커밋 ${short(t.mergeCommit)}` : ''];
@@ -1013,6 +1124,11 @@ export function implementationSummary(run: FlowRun, node: StepNode, tasks: PlanT
   return join([lines.join('\n'), summaryReports(step, tasks, false)]);
 }
 
+// Everything was built already: a rejection comes back as one fix on top of the committed work, never a reset.
+export function isWholeFix(run: FlowRun, nodeId: string, tasks: PlanTask[]): boolean {
+  return reworkNotes(run, nodeId).length > 0 && tasks.every((t) => run.steps[nodeId].tasksDone.includes(t.id));
+}
+
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
   const initial = ctx.run().steps[node.id];
@@ -1024,7 +1140,7 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
       const lanes = (s.currentAttemptIds ?? []).filter((id) => s.attempts.find((a) => a.id === id)?.lane !== undefined);
       s.currentAttemptIds = [...lanes, pending.id];
     })) return STALE;
-    const committed = await commitAttempt(ctx, pending.id, pending.pendingCommit!);
+    const committed = await commitAttempt(ctx, pending.id, pending.pendingCommit!, placeOf(ctx, pending.repoId));
     if (committed) return committed;
   }
   let before = ctx.fresh ? undefined : ctx.run().steps[node.id].repoSnapshot;
@@ -1042,14 +1158,14 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const loop = node.implement?.mode === 'loop';
   const tasks = loop ? [] : planTasksOf(run, node.id, ctx.readArtifact);
   const context = inputText(ctx, run, true);
-  const leftover = ctx.fresh || loop ? '' : await leftoverNote(ctx, run);
+  // With several repositories each task is told of its own only.
+  const leftover = ctx.fresh || loop || isMultiRepo(run) ? '' : await leftoverNote(ctx, placeOf(ctx));
   const notes = reworkNotes(run, node.id);
 
   if (loop) {
     const out = await loopStep(ctx, context);
     if (out) return out;
-  } else if (notes.length > 0 && tasks.every((t) => run.steps[node.id].tasksDone.includes(t.id))) {
-    // Everything was built already: a rejection comes back as one fix on top of the committed work, never a reset.
+  } else if (isWholeFix(run, node.id, tasks)) {
     const fixedThisPass = run.steps[node.id].attempts.some((a) => !a.side && a.taskId === undefined
       && a.outcome === 'completed' && a.startedAt >= (run.steps[node.id].startedAt ?? 0));
     if (!fixedThisPass) {

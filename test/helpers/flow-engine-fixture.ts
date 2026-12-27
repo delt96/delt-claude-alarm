@@ -9,7 +9,6 @@ import { writeContainedDoc } from '../../src/flow/paths.js';
 import { FlowPolicy } from '../../src/flow/policy.js';
 import { RunStore } from '../../src/flow/run-store.js';
 import { BRIEF_HEAD } from '../../src/flow/steps.js';
-import { PLAN_TASK_FORMAT } from '../../src/flow/tasks.js';
 import type { Ai, FlowDefinition, FlowRun, LimitSnapshot, Pause } from '../../src/flow/types.js';
 import type { WorktreeOps } from '../../src/flow/worktree.js';
 import type { writeJsonAtomic } from '../../src/shared/json-file.js';
@@ -52,7 +51,7 @@ export function roleOf(req: AgentRequest): Role {
   if (req.brief.startsWith(BRIEF_HEAD.fix)) return 'fix';
   if (req.writes) return 'implement';
   if (req.brief.startsWith(BRIEF_HEAD.summary)) return 'summary';
-  if (req.brief.startsWith(BRIEF_HEAD.write)) return req.brief.trimEnd().endsWith(PLAN_TASK_FORMAT) ? 'plan' : 'write';
+  if (req.brief.startsWith(BRIEF_HEAD.write)) return req.brief.includes('\n# 계획 형식\n') ? 'plan' : 'write';
   return 'chat';
 }
 

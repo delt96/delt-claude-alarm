@@ -33,7 +33,6 @@ const planText = (repos: Array<string | null>) => ['# 계획', ...repos.flatMap(
   `### T${i + 1}: 작업 ${i + 1}`, `본문 ${i + 1}`, ...(repo === null ? [] : [`저장소: ${repo}`]), '의존: 없음', '파일: src/a.ts', '완료 조건: 끝남',
 ])].join('\n');
 
-const isPlan = (req: AgentRequest) => req.brief.startsWith(BRIEF_HEAD.write);
 const callsBy = (fx: MultiFixture, head: keyof typeof BRIEF_HEAD) => fx.agent.calls.filter((req) => req.brief.startsWith(BRIEF_HEAD[head]));
 const rootOf = (fx: MultiFixture, run: FlowRun) => fx.location(run.id).worktree;
 
@@ -41,7 +40,7 @@ const rootOf = (fx: MultiFixture, run: FlowRun) => fx.location(run.id).worktree;
 const script = (rejects: number, plan = planText(BOTH)): Script => {
   let reviews = 0;
   return (req, role) => {
-    if (isPlan(req)) return { text: plan };
+    if (role === 'plan') return { text: plan };
     if (role === 'review' && ++reviews <= rejects) {
       return { structured: { verdict: 'reject', findings: [{ severity: 'important', title: `지적 ${reviews}`, detail: '빠짐', file: null }] } };
     }
