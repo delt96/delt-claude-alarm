@@ -475,6 +475,17 @@ test('an approval of an earlier result is titled as one', async () => {
   assert.equal(page.text('#runWaitTitle'), 'Approve Earlier result v1?');
 });
 
+test('a changed source is named, each of them in a run over several repositories', async () => {
+  const evil = '<b data-evil>x';
+  const changed = { kind: 'repo_changed', before: 'a', after: 'b' } as const;
+  const repos = [{ repoId: 'fe', repoPath: 'C:/src/fe' }, { repoId: evil, repoPath: evil }];
+  const several = await openRun(stoppedRun({ ...changed, repos }, { repoPath: 'C:/src/be' }));
+  assert.deepEqual([...several.document.querySelectorAll('#runCards .facts dd')].map((dd) => dd.textContent).filter(Boolean), ['feC:/src/fe', evil + evil]);
+  assert.equal(several.$('[data-evil]'), null);
+  const single = await openRun(stoppedRun(changed, { repoPath: 'C:/src/be' }));
+  assert.deepEqual([...single.document.querySelectorAll('#runCards .facts dd')].map((dd) => dd.textContent).filter(Boolean), ['C:/src/be']);
+});
+
 test('changes outside the tasks are shown by repository, and one that is not right takes the commit away', async () => {
   const evil = '<b data-evil>x';
   const be = {

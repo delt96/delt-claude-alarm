@@ -164,7 +164,8 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | { kind: 'chat' }
   | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[]; skipped?: Array<{ nodeId: string; detail: string }> }
   | LimitWait
-  | { kind: 'repo_changed'; before: string; after: string }
+  // repos: runs over several repositories only, those whose source changed. before and after then cover all of the run.
+  | { kind: 'repo_changed'; before: string; after: string; repos?: Array<{ repoId: string; repoPath: string }> }
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }
   | { kind: 'failure'; error: string; permission?: boolean; person?: true }
   | { kind: 'recovery'; reason: string }
@@ -275,6 +276,7 @@ export type StepState = {
   // Implement only: the source repository fingerprint from when the step last started fresh. Kept in the file because
   // the step is re-entered after pauses (limit wait, failure, restart) and must compare against its start, not the re-entry.
   repoSnapshot?: string;
+  repoSnapshots?: Record<string, string>; // Its place in a run over several repositories: every one of them, by id.
   startedAt?: number;
   endedAt?: number;
 };

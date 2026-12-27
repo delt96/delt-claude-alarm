@@ -1956,7 +1956,7 @@ export class FlowEngine extends EventEmitter {
     const node = nodeOf(run.definition, nodeId)!;
     let paths = this.runPaths(run, this.deps.policy());
     if (isMultiRepo(run) && paths.problems.length === 0) {
-      const found = [...await this.repoProblems(run, node.kind === 'implement'), ...this.multiStepGap(run, node)];
+      const found = await this.repoProblems(run, node.kind === 'implement');
       run = this.mustGet(runId);
       if (this.stopped || run.status !== 'running') return { outcome: { type: 'stale' } };
       paths = this.runPaths(run, this.deps.policy());
@@ -1993,13 +1993,6 @@ export class FlowEngine extends EventEmitter {
       }
     }));
     return found.filter((problem) => problem !== null);
-  }
-
-  // TODO: drop each kind once its step runs Git in the repositories of ctx.repos. Now it would run in the plain folder around
-  // them, where Git answers for whatever repository surrounds that folder.
-  private multiStepGap(run: FlowRun, node: StepNode): string[] {
-    const usesGit = (node.kind === 'implement' && node.implement?.mode === 'loop') || node.kind === 'report' || (node.kind === 'review' && reviewTargetOf(run.definition, node) === 'diff');
-    return usesGit ? [`단계 "${stepName(node)}": 여러 저장소 실행에서는 아직 할 수 없음`] : [];
   }
 
   private applyOutcome(runId: string, nodeId: string, outcome: StepOutcome, retries: Map<string, number>): boolean {
