@@ -100,6 +100,10 @@ label.lb[for="startRequest"] { margin-top: 0; }
 .repos span { min-width: 0; }
 .repos .txt { flex: none; }
 .repos .txt:disabled { opacity: .45; cursor: not-allowed; }
+.repos li > div { flex: 1; min-width: 0; }
+.repos b { display: block; }
+.repos [aria-current] { margin-inline: -8px; padding-inline: 8px; background: var(--active); }
+#repoGroupList:not(:empty) { margin-top: 6px; }
 .set-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin-top: 6px; }
 .found { margin-top: 10px; }
 .found label, .tg-enable { display: flex; align-items: center; gap: 10px; cursor: pointer; }
@@ -108,6 +112,13 @@ label.lb[for="startRequest"] { margin-top: 0; }
 .found-list label > span:first-of-type { flex: 1; min-width: 0; }
 :is(#settingsBody, .addrepo) input[type="checkbox"] { flex: none; width: 16px; height: 16px; accent-color: var(--primary); }
 .found > .muted:not(:empty) { margin-top: 6px; }
+.group-form { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px 12px; }
+.group-form .field { padding-block: 5px; }
+.group-form .field:disabled { opacity: .45; cursor: not-allowed; }
+.group-form > div { grid-column: 1 / -1; }
+.group-repos { display: flex; flex-wrap: wrap; gap: 6px 20px; }
+.group-repos span { min-width: 0; }
+.group-acts { display: flex; flex-wrap: wrap; gap: 8px; }
 .set-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
 .set-acts > :first-child:not(:only-child) { margin-right: auto; }
 .set-status { margin-top: 10px; }

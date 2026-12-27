@@ -37,6 +37,7 @@ function featureState(): any {
       fullAccess: false,
       pauseAt: { claude: 80, codex: 80, gemini: 85 },
       repos: [{ id: 'alarm', path: 'C:\\work\\alarm' }],
+      repoGroups: [],
     },
   };
 }
@@ -67,7 +68,7 @@ async function load(over: Record<string, unknown> = {}) {
     ['GET ' + FEATURES]: () => ({ body: server.features }),
     ['GET ' + LOGINS]: () => ({ body: server.logins }),
   };
-  for (const path of ['codex', 'agy', 'flow', 'flow/ai', 'flow/full-access', 'flow/pause-at', 'flow/repos', 'flow/repos/delete']) {
+  for (const path of ['codex', 'agy', 'flow', 'flow/ai', 'flow/full-access', 'flow/pause-at', 'flow/repos', 'flow/repos/delete', 'flow/repo-groups', 'flow/repo-groups/delete']) {
     replies['POST ' + FEATURES + '/' + path] = done;
   }
   // Copied: the page must not see what the test changes before it reads again.
@@ -1710,6 +1711,259 @@ test('names and paths in the list are text, and each checkbox sits in its label'
   assert.equal($('#repoPickAll').closest('label').textContent.trim(), 'Select all');
   assert.equal($('#repoPicker').getAttribute('role'), 'group');
   assert.match(page.text('#' + $('#repoPicker').getAttribute('aria-labelledby')), /has 2 inside$/);
+});
+
+const GROUPS = FEATURES + '/flow/repo-groups';
+const REPOS = ['be', 'fe', 'lcom'].map((id) => ({ id, path: 'C:\\work\\' + id }));
+
+/** The tab with three repositories and the group "Senate" of the first two */
+async function loadGroups(over: Record<string, unknown> = {}) {
+  const loaded = await load(over);
+  const { page, $, all, server, openRoutine, change } = loaded;
+  Object.assign(server.features.flow, {
+    repos: structuredClone(REPOS), repoGroups: [{ id: 'senate', name: 'Senate', repoIds: ['fe', 'be'] }],
+  });
+  await openRoutine();
+  const checks = () => all('#repoGroupRepos input');
+  return {
+    ...loaded, checks,
+    rows: () => all('#repoGroupList > li').map((row) => [row.querySelector('b').textContent, row.querySelector('p').textContent]),
+    button: (act: 'edit' | 'rm', id = 'senate') => all('#repoGroupList [data-' + act + ']').find((el) => el.dataset[act] === id),
+    form: () => ({
+      open: !$('#repoGroupForm').hidden, name: $('#repoGroupName').value,
+      picked: checks().filter((box) => box.checked).map((box) => box.dataset.pick), save: !$('#repoGroupSave').disabled,
+    }),
+    async check(id: string, on = true) {
+      const box = checks().find((el) => el.dataset.pick === id);
+      box.checked = on;
+      await change(box);
+    },
+    error: () => page.text('#feature-repoGroups-error'),
+  };
+}
+
+test('a group is added with a name and at least one repository', async () => {
+  const { page, $, server, posts, rows, form, check } = await loadGroups();
+  assert.deepEqual(rows(), [['Senate', 'fe, be']]);
+  assert.equal(form().open, false);
+  await page.click('#repoGroupNew');
+  assert.deepEqual(form(), { open: true, name: '', picked: [], save: false });
+  same(page.document.activeElement, $('#repoGroupName'));
+  assert.equal($('#repoGroupForm').getAttribute('aria-label'), 'New repository group');
+  page.type('#repoGroupName', 'House');
+  assert.equal(form().save, false, 'no repository');
+  await check('lcom');
+  assert.equal(form().save, true);
+  page.type('#repoGroupName', '  ');
+  assert.equal(form().save, false, 'no name');
+  await page.key('Enter');
+  assert.deepEqual(posts(), []);
+  page.type('#repoGroupName', 'House');
+  await page.key('Enter', { isComposing: true });
+  await page.key('Enter', { repeat: true });
+  assert.deepEqual(posts(), []);
+  server.features.flow.repoGroups.push({ id: 'house', name: 'House', repoIds: ['lcom'] });
+  await page.key('Enter');
+  assert.deepEqual(posts(), [{ method: 'POST', url: GROUPS, body: { name: 'House', repoIds: ['lcom'] } }]);
+  assert.equal(form().open, false);
+  assert.deepEqual(rows(), [['Senate', 'fe, be'], ['House', 'lcom']]);
+  same(page.document.activeElement, $('#repoGroupNew'));
+});
+
+test('a group is changed in the same box, and Edit gets the focus back', async () => {
+  const { page, $, server, replies, posts, rows, button, form, check, checks, dropFocus } = await loadGroups();
+  const edit = button('edit');
+  assert.deepEqual([edit.textContent, edit.getAttribute('aria-label')], ['Edit', 'Edit group Senate']);
+  await page.click(edit);
+  assert.deepEqual(form(), { open: true, name: 'Senate', picked: ['be', 'fe'], save: true });
+  assert.equal(edit.closest('li').getAttribute('aria-current'), 'true');
+  page.type('#repoGroupName', 'Senate all');
+  await check('lcom');
+  const post = deferred();
+  replies['POST ' + GROUPS] = () => post.promise;
+  $('#repoGroupSave').focus();
+  await page.click('#repoGroupSave');
+  assert.deepEqual(posts()[0].body, { id: 'senate', name: 'Senate all', repoIds: ['fe', 'be', 'lcom'] });
+  const locked = ['#repoGroupNew', '#repoGroupName', '#repoGroupSave', '#repoGroupCancel'].map($);
+  for (const el of [...locked, ...checks(), edit, button('rm')]) assert.equal(el.disabled, true, el.id);
+  dropFocus();
+  server.features.flow.repoGroups = [{ id: 'senate', name: 'Senate all', repoIds: ['fe', 'be', 'lcom'] }];
+  post.resolve({ body: { ok: true, id: 'senate' } });
+  await settle();
+  assert.equal(form().open, false);
+  assert.deepEqual(rows(), [['Senate all', 'fe, be, lcom']]);
+  same(button('edit'), edit);
+  same(page.document.activeElement, edit);
+  assert.equal(edit.closest('li').hasAttribute('aria-current'), false);
+});
+
+test('Cancel drops the change and its error, and the next box starts anew', async () => {
+  const { page, $, replies, posts, button, form, error } = await loadGroups();
+  await page.click(button('edit'));
+  page.type('#repoGroupName', 'Other');
+  replies['POST ' + GROUPS] = lost;
+  await page.click('#repoGroupSave');
+  assert.equal(error(), OFFLINE);
+  $('#repoGroupCancel').focus();
+  await page.click('#repoGroupCancel');
+  assert.deepEqual([form().open, error()], [false, '']);
+  same(page.document.activeElement, button('edit'));
+  await page.click('#repoGroupNew');
+  assert.deepEqual(form(), { open: true, name: '', picked: [], save: false });
+  await page.click(button('edit'));
+  assert.deepEqual([form().name, form().picked], ['Senate', ['be', 'fe']]);
+  assert.equal(posts().length, 1);
+});
+
+test('a refused group keeps the box and says why in both languages', async () => {
+  const { page, $, replies, button, form, check, error } = await loadGroups();
+  await page.click(button('edit'));
+  page.type('#repoGroupName', 'Senate 2');
+  await check('be', false);
+  const reasons = [
+    ['Enter a name', 'Enter a name', '이름을 적으세요'],
+    ['Choose at least one repository', 'Choose at least one repository', '저장소를 하나 이상 고르세요'],
+    ['Repository group not found', 'This group was not found. It may have been deleted', '이 묶음을 찾을 수 없습니다. 이미 삭제되었을 수 있습니다'],
+    ['Repository not found: fe', 'Repository not found: fe', '저장소를 찾을 수 없습니다: fe'],
+    [BROKEN, BROKEN, BROKEN],
+  ];
+  for (const [told, en, ko] of reasons) {
+    replies['POST ' + GROUPS] = () => ({ status: 400, body: { error: told } });
+    $('#repoGroupName').focus();
+    await page.key('Enter');
+    assert.deepEqual([error(), form()], [en, { open: true, name: 'Senate 2', picked: ['fe'], save: true }]);
+    same(page.document.activeElement, $('#repoGroupName'));
+    await page.receive(korean);
+    assert.equal(error(), ko);
+    await page.receive({ type: 'language', setting: 'en' });
+  }
+  await page.receive(korean);
+  assert.deepEqual([page.text('#repoGroupNew'), button('edit').textContent, button('rm').textContent], ['묶음 추가', '수정', '삭제']);
+  assert.equal($('#repoGroupForm').getAttribute('aria-label'), 'Senate 묶음 수정');
+  assert.equal(form().name, 'Senate 2');
+});
+
+test('Delete removes the group at once and goes on to Add group', async () => {
+  const { page, $, server, replies, posts, rows, button, form, error } = await loadGroups();
+  await page.click(button('edit'));
+  replies['POST ' + GROUPS + '/delete'] = broken;
+  button('rm').focus();
+  await page.click(button('rm'));
+  assert.deepEqual([error(), rows().length, form().open], [BROKEN, 1, true]);
+  same(page.document.activeElement, button('rm'));
+  replies['POST ' + GROUPS + '/delete'] = () => ({ body: { ok: true } });
+  server.features.flow.repoGroups = [];
+  await page.click(button('rm'));
+  assert.deepEqual(posts().at(-1), { method: 'POST', url: GROUPS + '/delete', body: { id: 'senate' } });
+  assert.deepEqual([error(), rows(), form().open], ['', [], false]);
+  same(page.document.activeElement, $('#repoGroupNew'));
+});
+
+test('whoever has gone on during a save keeps the focus', async () => {
+  const { page, $, replies, button, form, dropFocus } = await loadGroups();
+  await page.click(button('edit'));
+  const post = deferred();
+  replies['POST ' + GROUPS] = () => post.promise;
+  await page.key('Enter');
+  dropFocus();
+  page.type('#repoPath', 'C:\\work\\next');
+  post.resolve({ body: { ok: true, id: 'senate' } });
+  await settle();
+  assert.equal(form().open, false);
+  same(page.document.activeElement, $('#repoPath'));
+});
+
+test('a push keeps the typed name, the picks and the focus of a group', async () => {
+  const { page, $, server, push, button, form, check, checks } = await loadGroups();
+  await page.click(button('edit'));
+  const box = $('#repoGroupName');
+  page.type(box, 'Senate of');
+  box.setSelectionRange(2, 4);
+  await check('lcom');
+  const [first] = checks();
+  server.features.flow.repos.push({ id: 'new', path: 'C:\\work\\new' });
+  server.features.flow.repoGroups[0].name = 'Renamed elsewhere';
+  await push();
+  same(page.document.activeElement, box);
+  assert.deepEqual([box.selectionStart, box.selectionEnd], [2, 4]);
+  assert.deepEqual(form(), { open: true, name: 'Senate of', picked: ['be', 'fe', 'lcom'], save: true });
+  assert.equal(checks().length, 4);
+  first.focus();
+  await push();
+  same(page.document.activeElement, first);
+});
+
+test('a repository that is removed meanwhile leaves the picks, but not because a read failed', async () => {
+  const { page, server, replies, posts, push, rows, button, form } = await loadGroups();
+  await page.click(button('edit'));
+  page.type('#repoGroupName', 'Mine');
+  const read = replies['GET ' + FEATURES];
+  replies['GET ' + FEATURES] = lost;
+  await push();
+  assert.deepEqual(form().picked, ['be', 'fe']);
+  replies['GET ' + FEATURES] = read;
+  const { flow } = server.features;
+  flow.repos = flow.repos.filter(({ id }: any) => id !== 'be');
+  flow.repoGroups[0].repoIds = ['fe'];
+  await page.click('#repoList [data-rm="be"]');
+  assert.deepEqual(rows(), [['Senate', 'fe']]);
+  assert.deepEqual(form(), { open: true, name: 'Mine', picked: ['fe'], save: true });
+  await page.click('#repoGroupSave');
+  assert.deepEqual(posts().at(-1).body, { id: 'senate', name: 'Mine', repoIds: ['fe'] });
+});
+
+test('a group that is deleted elsewhere is not saved as a new one', async () => {
+  const { page, $, server, replies, posts, push, button, form, error } = await loadGroups();
+  await page.click(button('edit'));
+  page.type('#repoGroupName', 'Mine');
+  server.features.flow.repoGroups = [];
+  await push();
+  assert.equal(form().name, 'Mine');
+  replies['POST ' + GROUPS] = () => ({ status: 404, body: { error: 'Repository group not found' } });
+  await page.click('#repoGroupSave');
+  assert.equal(posts()[0].body.id, 'senate');
+  assert.match(error(), /^This group was not found/);
+  assert.deepEqual([form().open, form().name], [true, 'Mine']);
+  await page.click('#repoGroupCancel');
+  same(page.document.activeElement, $('#repoGroupNew'));
+});
+
+test('without a repository Add group is locked and the page says why', async () => {
+  const { page, $, server, push } = await loadGroups();
+  Object.assign(server.features.flow, { repos: [], repoGroups: [] });
+  await push();
+  assert.equal($('#repoGroupNew').disabled, true);
+  assert.equal(page.text('#feature-repoGroups-note'), 'Add a repository first to make a group');
+  assert.equal($('#repoGroupNew').getAttribute('aria-describedby'), 'feature-repoGroups-note');
+  server.features.flow.repos = structuredClone(REPOS);
+  await push();
+  assert.equal($('#repoGroupNew').disabled, false);
+  assert.match(page.text('#feature-repoGroups-note'), /^Group the repositories/);
+});
+
+test('the box of a group goes away when Routine is turned off', async () => {
+  const { page, server, push, button, form } = await loadGroups();
+  await page.click(button('edit'));
+  const { flow } = server.features;
+  server.features.flow = { enabled: false };
+  await push();
+  server.features.flow = flow;
+  await push();
+  assert.equal(form().open, false);
+});
+
+test('names and ids of groups are text, and each checkbox sits in its label', async () => {
+  const { all, page, server, push, rows, button, form } = await loadGroups();
+  const name = '"><img src=x onerror=alert(1)>{name}$&';
+  server.features.flow.repoGroups = [{ id: 'x"y', name, repoIds: ['be'] }];
+  await push();
+  assert.equal(rows()[0][0], name);
+  assert.equal(button('rm', 'x"y').getAttribute('aria-label'), 'Delete group ' + name);
+  await page.click(button('edit', 'x"y'));
+  assert.equal(form().name, name);
+  assert.equal(all('#routinePane img').length, 0);
+  assert.deepEqual(all('#repoGroupRepos > label').map((label) => [label.title, label.textContent, label.querySelectorAll('input').length]),
+    REPOS.map(({ id, path }) => [path, id, 1]));
 });
 
 test('no old menu name is left', () => {
