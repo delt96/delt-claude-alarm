@@ -2,7 +2,8 @@
 import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1410,6 +1411,40 @@ test('runs on a checkout, its subfolder and its linked worktree share a reposito
     await fx.confirmChat(id);
     await fx.until(id, (r) => r.status === 'done');
   }
+});
+
+test('start and cleanup wait out a git file that another process is writing', async (t) => {
+  const root = seededRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  const linked = path.join(root, 'linked');
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+  git('init', '-q');
+  git('-c', 'user.name=Flow Test', '-c', 'user.email=flow@example.invalid', 'commit', '--allow-empty', '-qm', 'initial');
+  git('worktree', 'add', '--detach', linked);
+  const commondir = path.join(repo, '.git', 'worktrees', 'linked', 'commondir');
+  const content = fs.readFileSync(commondir, 'utf8');
+  // The key is read synchronously, so only another process can finish the file meanwhile.
+  const whileWritten = async (run: () => Promise<unknown>) => {
+    const script = 'process.stdin.once("data", () => setTimeout(() => { require("fs").writeFileSync(process.argv[1], process.argv[2]); process.exit(); }, 350)); console.log("ready")';
+    const writer = spawn(process.execPath, ['-e', script, commondir, content], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
+    const exited = once(writer, 'exit');
+    await once(writer.stdout, 'data');
+    fs.writeFileSync(commondir, '');
+    await new Promise<void>((resolve) => { writer.stdin.write('go', () => resolve()); });
+    try {
+      await run();
+    } finally {
+      await exited;
+    }
+  };
+  const fx = setup(t, { root, realRepositoryKey: true, extraRepos: [{ id: 'linked', path: linked }] });
+  let id = '';
+  await whileWritten(async () => { ({ id } = await fx.start({ repoId: 'linked' })); });
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.cancel(id);
+  await whileWritten(() => fx.engine.cleanup(id));
+  assert.deepEqual(fx.wt.removed, [id]);
 });
 
 test('every writing call records the worktree HEAD it started from and commits from there', async (t) => {

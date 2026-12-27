@@ -15,14 +15,29 @@ export const WORKTREE_IN_USE = 'worktree 폴더를 다른 프로세스가 쓰고
 // while it is being replaced (git branch -D and -m replace it even with nothing to change), and a new entry of
 // .git/worktrees has an empty commondir for a moment.
 const HALF_WRITTEN = /unknown error occurred while reading the configuration files|failed to read .*commondir/;
+const HALF_WRITTEN_RETRIES = 10;
+const HALF_WRITTEN_WAIT_MS = 50;
+const isHalfWritten = (error: unknown) => HALF_WRITTEN.test(String((error as Error).message));
 
 async function retryHalfWritten<T>(run: () => Promise<T>): Promise<T> {
-  for (let left = 10; ; left--) {
+  for (let left = HALF_WRITTEN_RETRIES; ; left--) {
     try {
       return await run();
     } catch (error) {
-      if (left === 0 || !HALF_WRITTEN.test(String((error as Error).message))) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (left === 0 || !isHalfWritten(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, HALF_WRITTEN_WAIT_MS));
+    }
+  }
+}
+
+// Blocks the process while it waits, which is safe because the file is being written by another process.
+function retryHalfWrittenSync<T>(run: () => T): T {
+  for (let left = HALF_WRITTEN_RETRIES; ; left--) {
+    try {
+      return run();
+    } catch (error) {
+      if (left === 0 || !isHalfWritten(error)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HALF_WRITTEN_WAIT_MS);
     }
   }
 }
@@ -93,9 +108,9 @@ function commonDirKey(repoPath: string, common: string): string {
 }
 
 export function repositoryKey(repoPath: string): string {
-  return commonDirKey(repoPath, execFileSync('git', ['rev-parse', '--git-common-dir'], {
+  return commonDirKey(repoPath, retryHalfWrittenSync(() => execFileSync('git', ['rev-parse', '--git-common-dir'], {
     cwd: repoPath, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-  }));
+  })));
 }
 
 /** The same key as repositoryKey, without blocking the hub while many repositories are looked up */

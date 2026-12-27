@@ -1000,7 +1000,7 @@ export class FlowEngine extends EventEmitter {
   }
 
   // Cancel and abort finish a run even while a call's end is unconfirmed; without this a call that stays unknown
-  // (or never got a handle) would hold the repository for good. A finished run has no pause, so the client sends
+  // (or never got a handle) would keep the run from being cleaned up for good. A finished run has no pause, so the client sends
   // the run's pauseSeq as the visit to keep an old screen from releasing.
   private releaseFinished(runId: string, run: FlowRun, d: DecisionInput): void {
     if (d.action !== 'release') throw conflict('이미 끝난 실행');
