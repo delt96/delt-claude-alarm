@@ -261,9 +261,9 @@ function newSignal(): Signal {
 // A dead context's waiters would otherwise wake at once on every call and spin a loop that races them.
 const NEVER: Signal = { promise: new Promise<void>(() => {}), resolve: () => {} };
 
-// Held until the run is finished and no call it made may still be running (abandoned counts as let go).
-export function holdsRepo(run: FlowRun): boolean {
-  return run.finishedAt === undefined || attemptsOf(run).some(isOpen);
+// A call that may still be running can write to the run's folders (abandoned counts as ended).
+function hasOpenCalls(run: FlowRun): boolean {
+  return attemptsOf(run).some(isOpen);
 }
 
 // A finished run keeps no task running and no task decision open.
@@ -338,7 +338,6 @@ export class FlowEngine extends EventEmitter {
   private readonly caps: typeof AGENT_CAPS;
   private readonly wt: WorktreeOps;
   private readonly newId: () => string;
-  private readonly reservations = new Map<string, Set<string>>();
   private readonly busy = new Set<string>();
   private readonly active = new Map<string, LiveContext>();
   private readonly sideCalls = new Map<string, CallRegistry>();
@@ -421,10 +420,7 @@ export class FlowEngine extends EventEmitter {
       if (/not a git repository/i.test(messageOf(err))) throw bad(`git 저장소가 아님: ${repoId}`);
       throw err;
     }
-    const holders = this.reservations.get(repoKey);
-    if (holders?.size) throw new FlowError('conflict', `같은 저장소에서 끝나지 않은 실행이 있음: ${[...holders].join(', ')}`, { runs: [...holders] });
     const runId = this.newId();
-    this.reserve(repoKey, runId);
     const now = this.deps.now();
     const run: FlowRun = {
       id: runId, rev: 0, defId, defName: def.name, definition: def, instruction, repoId, repoKey, repoPath, docDirId, docDirPath,
@@ -436,7 +432,6 @@ export class FlowEngine extends EventEmitter {
       this.afterWrite(this.deps.store.create(run));
     } catch (err) {
       this.creating.delete(runId);
-      this.unreserve(runId);
       throw err;
     }
 
@@ -596,7 +591,7 @@ export class FlowEngine extends EventEmitter {
       if (this.creating.has(runId)) throw conflict('worktree 생성 중에는 정리할 수 없음');
       if (run.finishedAt === undefined) throw conflict('끝나지 않은 실행은 정리할 수 없음');
       if (isAsking(run)) throw conflict('질문에 답하는 중에는 정리할 수 없음');
-      if (holdsRepo(run) || run.questions?.some(isOpenQuestion)) throw conflict('종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음');
+      if (hasOpenCalls(run) || run.questions?.some(isOpenQuestion)) throw conflict('종료를 확인하지 못한 AI 호출이 있어 정리할 수 없음');
       const repoPath = canonicalPath(run.repoPath ?? run.repoKey);
       const expectedPath = run.repoPath ?? run.repoKey;
       if (!repoPath || keyOf(repoPath) !== keyOf(expectedPath)
@@ -631,16 +626,7 @@ export class FlowEngine extends EventEmitter {
   }
 
   private async recoverRuns(): Promise<void> {
-    // Synchronous up to here: a start that arrives while the checks below await must already see every reservation.
-    for (const run of this.deps.store.list()) {
-      if (!holdsRepo(run)) continue;
-      let key = run.repoKey;
-      if (!run.repoPath) {
-        try { key = this.wt.repositoryKey(run.repoKey); }
-        catch { /* Keep the recorded reservation when the repository is unavailable. */ }
-      }
-      this.reserve(key, run.id);
-    }
+    // Before the first await: a run that starts while the checks below wait must not be marked as interrupted.
     const changed = this.deps.store.markInterrupted();
     const runs = this.deps.store.list();
     for (const run of changed) this.afterWrite(run);
@@ -659,7 +645,7 @@ export class FlowEngine extends EventEmitter {
             }
           });
         }
-        if (recovering || attemptsOf(run).some(isOpen)) await this.inspect(run.id);
+        if (recovering || hasOpenCalls(run)) await this.inspect(run.id);
       } catch (err) {
         problems.push(`${run.id}: ${messageOf(err)}`);
       }
@@ -2385,7 +2371,7 @@ export class FlowEngine extends EventEmitter {
     const failedPast = result.status === 'failed' && result.terminationConfirmed ? sent.ignored : undefined;
     const ranOut = failedPast && after ? limitReached(after, this.deps.now()) : null;
     let counted = false;
-    // Always written, even for a cancelled or stopped attempt: whether the call ended decides the reservation.
+    // Always written, even for a cancelled or stopped attempt: whether the call ended decides if the run can be cleaned up.
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
       const a = s?.attempts.find((x) => x.id === attemptId);
@@ -2729,7 +2715,6 @@ export class FlowEngine extends EventEmitter {
   }
 
   private afterWrite(run: FlowRun): void {
-    if (!holdsRepo(run) && !this.creating.has(run.id)) this.unreserve(run.id);
     this.trackDue(run);
     this.emitRun(run);
   }
@@ -2797,18 +2782,6 @@ export class FlowEngine extends EventEmitter {
       this.emit('run', run);
     } catch (err) {
       logger.warn(`flow run listener failed: ${messageOf(err)}`);
-    }
-  }
-
-  private reserve(key: string, runId: string): void {
-    let holders = this.reservations.get(key);
-    if (!holders) this.reservations.set(key, (holders = new Set()));
-    holders.add(runId);
-  }
-
-  private unreserve(runId: string): void {
-    for (const [key, holders] of this.reservations) {
-      if (holders.delete(runId) && holders.size === 0) this.reservations.delete(key);
     }
   }
 }

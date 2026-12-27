@@ -291,7 +291,7 @@ function roleOfAttempt(run: FlowRun, attemptId: string): string {
   return 'missing';
 }
 
-test('(e) a second start on the same repository, also through a junction, is a conflict while the first creates its worktree', async (t) => {
+test('(e) a second start on the same repository, also through a junction, goes on while the first creates its worktree', async (t) => {
   const root = seededRoot();
   const alias = path.join(root, 'alias');
   fs.symlinkSync(path.join(root, 'repo'), alias, 'junction');
@@ -300,14 +300,17 @@ test('(e) a second start on the same repository, also through a junction, is a c
   const gate = deferred();
   fx.wt.createGate = gate.promise;
   const first = fx.start();
-  await rejectsWith(fx.start(), 'conflict');
-  await rejectsWith(fx.start({ repoId: 'alias' }), 'conflict');
+  fx.wt.createGate = null;
+  const others = [await fx.start(), await fx.start({ repoId: 'alias' })];
+  for (const { id } of others) await fx.pauseOf(id, 'chat');
   gate.resolve();
   const run = await first;
-  assert.equal(run.repoKey, repoKeyOf(path.join(root, 'repo')));
+  await fx.pauseOf(run.id, 'chat');
+  assert.deepEqual([run, ...others].map((r) => r.repoKey), Array(3).fill(repoKeyOf(path.join(root, 'repo'))));
+  assert.equal(new Set([run, ...others].map((r) => r.worktree)).size, 3);
 });
 
-test('(e) a failed worktree creation closes the run and frees the repository', async (t) => {
+test('(e) a failed worktree creation closes the run and a later start works', async (t) => {
   const fx = setup(t);
   fx.wt.createError = new Error('disk full');
   await assert.rejects(fx.start(), /disk full/);
@@ -601,7 +604,7 @@ test('(j) an unconfirmed end blocks retry until recheck confirms it', async (t) 
   await fx.until(id, (r) => r.status === 'done');
 });
 
-test('(j) abort keeps the reservation while the end is unconfirmed and a recheck on the closed run frees it', async (t) => {
+test('(j) an aborted run cannot be cleaned up while the end is unconfirmed, until a recheck on the closed run confirms it', async (t) => {
   let state: 'ended' | 'unknown' = 'unknown';
   const fx = setup(t, { confirmEnded: async () => state });
   fx.agent.script = (req, role) => {
@@ -616,13 +619,13 @@ test('(j) abort keeps the reservation while the end is unconfirmed and a recheck
   const closed = fx.get(id);
   assert.equal(closed.status, 'aborted');
   assert.ok(closed.finishedAt);
-  await rejectsWith(fx.start(), 'conflict');
-  await rejectsWith(fx.engine.cleanup(id), 'conflict');
+  await rejectsWith(fx.engine.cleanup(id), 'conflict', /종료를 확인하지 못한/);
+  assert.deepEqual(fx.wt.removed, []);
   state = 'ended';
   await fx.engine.resolve(id, 'implement', 'recheck');
   assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'confirmed');
-  const next = await fx.start();
-  assert.equal(next.status, 'running');
+  await fx.engine.cleanup(id);
+  assert.deepEqual(fx.wt.removed, [id]);
 });
 
 test('(j) recover() ends a live process by its recorded identity, takes a reused pid as ended and leaves an unreadable Codex turn unconfirmed', async (t) => {
@@ -688,11 +691,11 @@ test('(j) an unconfirmed attempt without any handle stays unconfirmed on recheck
   assert.match(run.steps.implement.retryBlockedReason ?? '', /핸들/);
   assert.equal(fx.confirmCalls.length, 0);
   await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict', /종료/);
-  await rejectsWith(fx.start(), 'conflict');
   const pause = fx.pause(id);
   await fx.engine.decide(id, { nodeId: 'implement', visit: pause.visit, action: 'release' });
   assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'abandoned');
-  assert.equal((await fx.start()).status, 'running');
+  await fx.engine.cleanup(id);
+  assert.deepEqual(fx.wt.removed, [id]);
 });
 
 test('(n) recover() blocks retry while index.lock remains and notes a moved HEAD and uncommitted changes, which the retried brief mentions', async (t) => {
@@ -1164,7 +1167,7 @@ test('(q) a handle without a creation time whose pid is gone counts as ended', a
   assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'confirmed');
 });
 
-test('(q) release abandons an attempt that stays unknown; the repository is free, retry stays refused and cleanup works', async (t) => {
+test('(q) release abandons an attempt that stays unknown; retry stays refused and cleanup works', async (t) => {
   const fx = setup(t, { confirmEnded: async () => 'unknown' });
   fx.agent.script = (req, role) => {
     if (role !== 'implement') return undefined;
@@ -1182,14 +1185,12 @@ test('(q) release abandons an attempt that stays unknown; the repository is free
   assert.equal(run.steps.implement.attempts[0].termination, 'abandoned');
   assert.equal(run.status, 'aborted');
   assert.ok(run.finishedAt);
-  const next = await fx.start();
-  assert.equal(next.status, 'running');
   await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict');
   await fx.engine.cleanup(id);
   assert.deepEqual(fx.wt.removed, [id]);
 });
 
-test('(q) release frees a finished run whose attempt has no handle, after abort and after cancel; the repository starts again and cleanup works', async (t) => {
+test('(q) release lets a finished run whose attempt has no handle be cleaned up, after abort and after cancel', async (t) => {
   for (const close of ['abort', 'cancel'] as const) {
     const fx = setup(t, { confirmEnded: async () => 'ended' });
     fx.agent.script = (_req, role) => (role === 'implement' ? FAIL('turn/start was not answered', { terminationConfirmed: false }) : undefined);
@@ -1203,8 +1204,7 @@ test('(q) release frees a finished run whose attempt has no handle, after abort 
     await fx.engine.resolve(id, 'implement', 'recheck');
     assert.equal(fx.get(id).steps.implement.attempts[0].termination, 'unconfirmed');
     assert.deepEqual(fx.get(id).decisions.slice(1).map((d) => [d.action, d.nodeId, d.visit]), [[close, 'implement', closed.pauseSeq], ['recheck', 'implement', closed.pauseSeq]]);
-    await rejectsWith(fx.start(), 'conflict');
-    await rejectsWith(fx.engine.cleanup(id), 'conflict');
+    await rejectsWith(fx.engine.cleanup(id), 'conflict', /종료를 확인하지 못한/);
 
     await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: closed.pauseSeq - 1, action: 'release' }), 'conflict', /오래된/);
     await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: closed.pauseSeq, action: 'proceed' }), 'conflict', /끝난/);
@@ -1216,7 +1216,6 @@ test('(q) release frees a finished run whose attempt has no handle, after abort 
     assert.deepEqual(released.decisions.at(-1) && { action: released.decisions.at(-1)!.action, visit: released.decisions.at(-1)!.visit }, { action: 'release', visit: closed.pauseSeq });
     await rejectsWith(fx.engine.decide(id, { nodeId: 'implement', visit: closed.pauseSeq, action: 'release' }), 'bad_request', /종료 미확인/);
     await rejectsWith(fx.engine.resolve(id, 'implement', 'retry'), 'conflict');
-    assert.equal((await fx.start()).status, 'running');
     await fx.engine.cleanup(id);
     assert.deepEqual(fx.wt.removed, [id]);
   }
@@ -1243,7 +1242,7 @@ test('(q) release is refused for a pause without an unconfirmed attempt', async 
   assert.equal(fx.get(id).status, 'failed');
 });
 
-test('(r) start is a conflict while recover() waits on its first termination check', async (t) => {
+test('(r) a run started while recover() waits on its first termination check goes on and leaves the old run alone', async (t) => {
   const root = seededRoot();
   seedRun(path.join(root, 'runs'), await seededRun('old', 'design-then-implement', {
     worktree: path.join(root, 'wt'), baseCommit: 'base0', current: 'chat', repoKey: repoKeyOf(path.join(root, 'repo')),
@@ -1260,15 +1259,20 @@ test('(r) start is a conflict while recover() waits on its first termination che
   const fx = setup(t, { root, confirmEnded: () => gate.promise });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const recovering = fx.engine.recover();
-  await rejectsWith(fx.start(), 'conflict');
+  const { id } = await fx.start();
+  await fx.pauseOf(id, 'chat');
   // Before the check finishes the old attempt is still 'running', so retrying could start a second writer.
   await rejectsWith(fx.engine.resolve('old', 'chat', 'retry'), 'conflict', /종료/);
   gate.resolve('ended');
   await recovering;
-  // The old run is aborted but not finished, so it still holds the repository.
-  await rejectsWith(fx.start(), 'conflict');
+  assert.equal(fx.get('old').status, 'aborted');
+  await rejectsWith(fx.engine.cleanup('old'), 'conflict', /끝나지 않은 실행/);
   await fx.engine.resolve('old', 'chat', 'abort');
-  assert.equal((await fx.start()).status, 'running');
+  await fx.engine.cleanup('old');
+  assert.deepEqual(fx.wt.removed, ['old']);
+  assert.equal(fx.pause(id).kind, 'chat');
+  await fx.confirmChat(id);
+  await fx.until(id, (r) => r.status === 'done');
 });
 
 test('(s) a missing repository path or a folder that is not a git repository is a bad_request with the reason', async (t) => {
@@ -1292,7 +1296,7 @@ test('(s) a missing documents folder prevents start with the folder id in the re
   assert.equal(fs.existsSync(docs), false);
 });
 
-test('cancel during worktree creation holds the repository and cleanup until creation settles', async (t) => {
+test('cancel during worktree creation holds cleanup until creation settles, and another run starts meanwhile', async (t) => {
   const fx = setup(t);
   const gate = deferred<void>();
   fx.wt.createGate = gate.promise;
@@ -1300,7 +1304,10 @@ test('cancel during worktree creation holds the repository and cleanup until cre
   try {
     const [run] = fx.store.list();
     await fx.engine.cancel(run.id);
-    await rejectsWith(fx.start(), 'conflict', /같은 저장소/);
+    await rejectsWith(fx.engine.cleanup(run.id), 'conflict', /worktree 생성 중/);
+    fx.wt.createGate = null;
+    const other = await fx.start();
+    await fx.pauseOf(other.id, 'chat');
     await rejectsWith(fx.engine.cleanup(run.id), 'conflict', /worktree 생성 중/);
     gate.resolve();
     const cancelled = await starting;
@@ -1309,7 +1316,7 @@ test('cancel during worktree creation holds the repository and cleanup until cre
     assert.deepEqual(fs.readdirSync(fx.docs), []);
     await fx.engine.cleanup(run.id);
     assert.deepEqual(fx.wt.removed, [run.id]);
-    assert.ok(await fx.start());
+    assert.equal(fx.pause(other.id).kind, 'chat');
   } finally {
     gate.resolve();
   }
@@ -1380,7 +1387,7 @@ test('reassigned repo and docs ids refuse resume and cleanup uses the recorded r
   assert.deepEqual(fx.wt.removedFrom, [fs.realpathSync.native(fx.repo)]);
 });
 
-test('the git common directory reserves a checkout, its subfolder and its linked worktree together', async (t) => {
+test('runs on a checkout, its subfolder and its linked worktree share a repository key and go on independently', async (t) => {
   const root = seededRoot();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, 'repo');
@@ -1392,11 +1399,17 @@ test('the git common directory reserves a checkout, its subfolder and its linked
   fs.mkdirSync(sub);
   git('worktree', 'add', '--detach', linked);
   const fx = setup(t, { root, realRepositoryKey: true, extraRepos: [{ id: 'sub', path: sub }, { id: 'linked', path: linked }] });
-  const { id } = await fx.start();
-  await rejectsWith(fx.start({ repoId: 'sub' }), 'conflict');
-  await rejectsWith(fx.start({ repoId: 'linked' }), 'conflict');
-  await fx.engine.cancel(id);
-  assert.ok(await fx.start({ repoId: 'linked' }));
+  const runs = [await fx.start(), await fx.start({ repoId: 'sub' }), await fx.start({ repoId: 'linked' })];
+  assert.equal(new Set(runs.map((r) => r.repoKey)).size, 1);
+  for (const { id } of runs) await fx.pauseOf(id, 'chat');
+  const [cancelled, ...others] = runs;
+  await fx.engine.cancel(cancelled.id);
+  await fx.engine.cleanup(cancelled.id);
+  assert.deepEqual(fx.wt.removed, [cancelled.id]);
+  for (const { id } of others) {
+    await fx.confirmChat(id);
+    await fx.until(id, (r) => r.status === 'done');
+  }
 });
 
 test('every writing call records the worktree HEAD it started from and commits from there', async (t) => {
