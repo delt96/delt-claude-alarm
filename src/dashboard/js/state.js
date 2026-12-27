@@ -129,15 +129,16 @@ function fresh() {
     newTab: undefined,  // the tab seen last: 'routine' | 'claude' | 'codex'
     newRun: {
       defId: null,  // null until there is one to choose
-      repoId: null,
+      repoIds: null,  // the same. One that is gone stays in it until the person chooses again
+      groupId: null,  // the group that was pressed last, also while other repositories than its own are checked
       docDirId: null,
       recheck: false,  // choices that are gone are to be dropped once the routines have been read again
-      repoChosen: false,  // a person chose a repository since the last one was added
+      repoChosen: false,  // the person has checked or added a repository, or pressed a group
       docsShown: false,  // the only document folder is another one than before
-      added: null,  // the ids of repositories just added, until the list that holds them has been read
+      added: [],  // the ids of repositories just added, until the list that holds them has been read
+      naming: null,  // the open box that saves the checked repositories as a group: { saving, error }
       starting: false,
       error: null,
-      holders: [],  // the runs that keep the repository from being used
     },
     webhook: { rows: null, lastRow: 0, read: 0, ready: false, failed: false, saving: false, edits: 0, status: null },
     telegram: { step: 1, read: 0, ready: false, failed: null, loadError: null, saving: false, status: null, detect: null, chats: [] },

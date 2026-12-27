@@ -170,7 +170,7 @@ claude-alarm hub start -d</pre>
             <p class="muted" id="startFirstLine" data-t="start.firstLine"></p>
             <div class="lb" id="startRoutineName" data-t="start.routine"></div>
             <div id="startRoutines" role="radiogroup" aria-labelledby="startRoutineName"></div>
-            <div class="lbrow"><label class="lb" for="startRepo" data-t="start.repo"></label><button class="txt" id="startAddRepo" type="button" data-t="start.addRepo"></button></div>
+            <div class="lbrow"><div class="lb" id="startReposName" data-t="start.repo"></div><button class="txt" id="startAddRepo" type="button" data-t="start.addRepo"></button></div>
             <div class="addrepo" id="startRepoAdd" hidden>
               <div class="line"><input class="field path" data-repo="path" type="text" data-t-label="routine.repoPath" placeholder="C:\path\to\git\repo" aria-describedby="startRepoHint startRepoError" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn" data-repo="add" type="button" data-t="common.add"></button><button class="btn bare" id="startAddClose" type="button" data-t="common.cancel"></button></div>
               <p class="muted" id="startRepoHint" data-t="start.repoHint"></p>
@@ -182,12 +182,22 @@ claude-alarm hub start -d</pre>
               </div>
               <p class="set-error" id="startRepoError" data-repo="error" role="alert"></p>
             </div>
+            <div class="start-groups" id="startGroupRow" hidden><span class="muted" id="startGroupsName" data-t="start.groups"></span><div id="startGroups" role="group" aria-labelledby="startGroupsName"></div></div>
+            <div class="start-repos" id="startRepos" role="group" aria-labelledby="startReposName"></div>
+            <button class="txt" id="startSaveGroup" type="button" data-t="start.saveGroup" hidden></button>
+            <div class="found group-form" id="startGroupForm" role="group" data-t-label="routine.newGroup" hidden>
+              <label for="startGroupName" data-t="routine.groupName"></label>
+              <input class="field" id="startGroupName" type="text" aria-describedby="startGroupError" autocomplete="off" spellcheck="false">
+              <div class="group-acts"><button class="btn go" id="startGroupSave" type="button" data-t="common.save"></button><button class="btn" id="startGroupCancel" type="button" data-t="common.cancel"></button></div>
+              <p class="set-error" id="startGroupError" role="alert"></p>
+            </div>
+            <p class="start-busy" id="startBusy" role="status" hidden><span data-t="start.busy"></span> <span id="startBusyRuns"></span></p>
             <div class="start-line">
-              <select id="startRepo"></select>
               <div id="startDocs" hidden><label class="lb" for="startDoc" data-t="start.docs"></label><select id="startDoc"></select></div>
               <button class="btn go" id="startGo" type="button" disabled></button>
             </div>
-            <p class="codex-error" id="startError" role="alert" hidden><span id="startWhy"></span> <span id="startHolders"></span></p>
+            <div class="start-blocked" id="startBlocked" role="status"></div>
+            <p class="codex-error" id="startError" role="alert" hidden></p>
           </div>
           <div id="newClaude">
             <h2>Claude</h2>

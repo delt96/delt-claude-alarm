@@ -161,7 +161,7 @@ function takeRuns({ runs, pauseAt, problems }) {
     tellWaits(card);
   }
   for (const id of wantedRuns()) void readRunAgain(id);
-  refresh('sessions', 'notifications', 'reader');
+  refresh('sessions', 'notifications', 'reader', 'new');
 }
 
 function takeRun({ run, card }) {
@@ -174,7 +174,7 @@ function takeRun({ run, card }) {
   tellDone(before, card);
   tellAnswered(before, card);
   tellWaits(card);
-  refresh('sessions', 'notifications', 'run');
+  refresh('sessions', 'notifications', 'run', 'new');
 }
 
 // The saved order keeps the runs: they have their places again once routines are back on.
