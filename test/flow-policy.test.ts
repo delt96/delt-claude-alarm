@@ -293,3 +293,60 @@ test('a bare command found only as a .cmd on PATH needs a shell', (t) => {
   assert.deepEqual(executable.problems(), []);
   assert.deepEqual(executable.commandList().map(({ id }) => id), ['test', 'missing']);
 });
+
+test('a repository id cannot be a name Windows reserves, but other ids can', () => {
+  const entries = ['CON', 'aux', 'com1', 'console'].map((id) => ({ id, path: path.resolve(id) }));
+  const command = { id: 'nul', label: 'Test', run: ['node'], cwd: 'repo', needsApprove: false };
+  const policy = new FlowPolicy({ repos: entries, docDirs: entries, commands: [command] });
+  assert.deepEqual(policy.repoIds(), ['console']);
+  assert.deepEqual(policy.docDirIds(), ['CON', 'aux', 'com1', 'console']);
+  assert.equal(policy.command('nul')?.id, 'nul');
+  assert.deepEqual(policy.problems(), [
+    'repos[0] has an id that Windows reserves: "CON".',
+    'repos[1] has an id that Windows reserves: "aux".',
+    'repos[2] has an id that Windows reserves: "com1".',
+  ]);
+});
+
+test('repository groups are read and bad ones are reported and left out', () => {
+  const repos = ['be', 'BE', 'fe', 'con'].map((id) => ({ id, path: path.resolve(id) }));
+  const policy = new FlowPolicy({ repos, repoGroups: [
+    'junk',
+    { id: 'bad id', name: 'A', repoIds: ['be'] },
+    { id: 'g', name: ' \u200b ', repoIds: ['be'] },
+    { id: 'g', name: 'A', repoIds: 'be' },
+    { id: 'g', name: 'A', repoIds: [] },
+    { id: 'g', name: 'A', repoIds: ['be', 1] },
+    { id: 'g', name: 'A', repoIds: ['be', 'be'] },
+    { id: 'g', name: 'A', repoIds: ['be', 'gone', 'con'] },
+    { id: 'g', name: ' 상원 BE+FE ', repoIds: ['fe', 'be'] },
+    { id: 'g', name: 'Later', repoIds: ['be'] },
+    { id: 'same-letters', name: '상원 BE+FE', repoIds: ['be', 'BE'] },
+  ] });
+  const groups = [
+    { id: 'g', name: '상원 BE+FE', repoIds: ['fe', 'be'] },
+    { id: 'same-letters', name: '상원 BE+FE', repoIds: ['be', 'BE'] },
+  ];
+  assert.deepEqual(policy.repoGroups(), groups);
+  assert.deepEqual(policy.problems(), [
+    'repos[3] has an id that Windows reserves: "con".',
+    'repoGroups[0] must have a safe id.',
+    'repoGroups[1] must have a safe id.',
+    'repoGroups[2] must have a nonblank name string.',
+    'repoGroups[3] must have a nonempty repoIds array of strings.',
+    'repoGroups[4] must have a nonempty repoIds array of strings.',
+    'repoGroups[5] must have a nonempty repoIds array of strings.',
+    'repoGroups[6] lists the same repository twice.',
+    'repoGroups[7] lists repositories that are not in repos: gone, con.',
+    'repoGroups[9] has duplicate id "g".',
+  ]);
+  policy.repoGroups()[0].repoIds.push('changed');
+  assert.deepEqual(policy.repoGroups(), groups);
+});
+
+test('repoGroups can be left out, and a value that is not an array is reported', () => {
+  assert.deepEqual(new FlowPolicy({}).repoGroups(), []);
+  const policy = new FlowPolicy({ repoGroups: { id: 'g' } });
+  assert.deepEqual(policy.repoGroups(), []);
+  assert.deepEqual(policy.problems(), ['repoGroups must be an array.']);
+});

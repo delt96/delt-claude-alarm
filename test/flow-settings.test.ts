@@ -2,7 +2,9 @@ import './isolate-home.js';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
-import { addRepo, removeRepo, repoIdFor, setAiEnabled, setPauseAt } from '../src/flow/settings.js';
+import {
+  addRepo, addRepoGroup, removeRepo, removeRepoGroup, repoIdFor, setAiEnabled, setPauseAt, updateRepoGroup,
+} from '../src/flow/settings.js';
 import { ConfigFileError } from '../src/shared/config.js';
 import { isSafeId } from '../src/shared/control-protocol.js';
 
@@ -35,6 +37,15 @@ test('a taken repository id gets a number', () => {
   const folder = path.join(DRIVE, 'work', 'my app');
   assert.equal(repoIdFor(folder, new Set(['my-app'])), 'my-app-2');
   assert.equal(repoIdFor(folder, new Set(['my-app', 'my-app-2'])), 'my-app-3');
+});
+
+test('a new repository id differs from the taken ones by more than letter case and is never a reserved name', () => {
+  const id = (name: string, ...taken: string[]) => repoIdFor(path.join(DRIVE, 'work', name), new Set(taken));
+  assert.equal(id('be', 'BE'), 'be-2');
+  assert.equal(id('BE', 'be', 'Be-2'), 'BE-3');
+  assert.equal(id('con'), 'con-2');
+  assert.equal(id('(AUX)', 'aux-2'), 'AUX-3');
+  assert.equal(id('console'), 'console');
 });
 
 test('a very long folder name still makes a usable id', () => {
@@ -142,5 +153,73 @@ test('a path written another way is still found when removing', () => {
     const flow: Flow = { repos: [{ id: 'app', path: written }] };
     assert.equal(removeRepo(flow, 'app', APP), true, written);
     assert.deepEqual(flow, { repos: [] });
+  }
+});
+
+const repoEntry = (id: string) => ({ id, path: path.join(DRIVE, 'work', id) });
+
+test('a group gets an id nothing in the file uses, even an entry the policy refuses', () => {
+  const flow: Flow = {};
+  assert.equal(addRepoGroup(flow, { name: '상원', repoIds: ['be'] }), 'group-1');
+  assert.deepEqual(flow, { repoGroups: [{ id: 'group-1', name: '상원', repoIds: ['be'] }] });
+  const refused = [{ id: 'group-1' }, { id: 'group-3', name: 'X', repoIds: ['gone'] }, 'junk'];
+  const busy: Flow = { repoGroups: structuredClone(refused) };
+  assert.equal(addRepoGroup(busy, { name: 'A', repoIds: ['be'] }), 'group-2');
+  assert.equal(addRepoGroup(busy, { name: 'A', repoIds: ['be'] }), 'group-4');
+  assert.deepEqual((busy.repoGroups as unknown[]).slice(0, 3), refused);
+});
+
+test('only the group the policy uses is changed or removed', () => {
+  const before = { id: 'g', name: 'A', repoIds: ['gone'] };
+  const after = { id: 'g', name: 'A', repoIds: ['be'] };
+  const used = { id: 'g', name: ' A ', repoIds: ['be'], note: 'mine' };
+  const current = { id: 'g', name: 'A', repoIds: ['be'] };
+  const flow: Flow = { repoGroups: [before, used, after] };
+  assert.equal(updateRepoGroup(flow, current, { name: 'B', repoIds: ['fe', 'be'] }), true);
+  const changed = { id: 'g', name: 'B', repoIds: ['fe', 'be'] };
+  assert.deepEqual(flow, { repoGroups: [before, { ...changed, note: 'mine' }, after] });
+  assert.equal(removeRepoGroup(flow, changed), true);
+  assert.deepEqual(flow, { repoGroups: [before, after] });
+  assert.equal(removeRepoGroup(flow, changed), false);
+  assert.equal(updateRepoGroup(flow, changed, { name: 'C', repoIds: ['be'] }), false);
+  assert.deepEqual(flow, { repoGroups: [before, after] });
+});
+
+test('repoGroups that is not an array is left for the person to fix', () => {
+  const group = { id: 'g', name: 'A', repoIds: ['be'] };
+  for (const value of [null, {}, 'x']) {
+    const flow: Flow = { repoGroups: value };
+    assert.throws(() => addRepoGroup(flow, group), mustBeArray('repoGroups'));
+    assert.throws(() => updateRepoGroup(flow, group, group), mustBeArray('repoGroups'));
+    assert.throws(() => removeRepoGroup(flow, group), mustBeArray('repoGroups'));
+    assert.deepEqual(flow, { repoGroups: value });
+  }
+});
+
+test('removing a repository takes it out of the groups in use and drops the ones left empty', () => {
+  const refused = [
+    { id: 'both', name: 'Unknown one', repoIds: ['be', 'gone'] },
+    { id: 'was-empty', name: 'Empty', repoIds: [] },
+    'junk',
+  ];
+  const flow: Flow = { repos: ['be', 'fe'].map(repoEntry), repoGroups: [
+    ...refused,
+    { id: 'both', name: 'Both', repoIds: ['be', 'fe'], note: 'mine' },
+    { id: 'only', name: 'Only', repoIds: ['be'] },
+    { id: 'other', name: 'Other', repoIds: ['fe'] },
+  ] };
+  assert.equal(removeRepo(flow, 'be', repoEntry('be').path), true);
+  assert.deepEqual(flow, { repos: [repoEntry('fe')], repoGroups: [
+    ...refused,
+    { id: 'both', name: 'Both', repoIds: ['fe'], note: 'mine' },
+    { id: 'other', name: 'Other', repoIds: ['fe'] },
+  ] });
+});
+
+test('a repository can be removed while repoGroups is not an array', () => {
+  for (const value of [null, {}, 'x']) {
+    const flow: Flow = { repos: [repoEntry('be')], repoGroups: value };
+    assert.equal(removeRepo(flow, 'be', repoEntry('be').path), true);
+    assert.deepEqual(flow, { repos: [], repoGroups: value });
   }
 });
