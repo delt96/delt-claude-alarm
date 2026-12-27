@@ -103,8 +103,8 @@ function requestHtml(request) {
     + `<button class="btn bad note-perm-deny" type="button" data-act="deny"${off}>${esc(t('perm.deny'))}</button></div>`;
 }
 
-function aboutHtml({ sessionId, runId, message, source, permRequestId }) {
-  if (runId !== undefined) return `<p class="note-text note-run">${esc(message)}</p> <p class="note-text">${esc(source)}</p>`;
+function aboutHtml({ sessionId, runId, message, source, repos, permRequestId }) {
+  if (runId !== undefined) return `<p class="note-text note-run">${esc(message)}</p> <p class="note-text"${repos ? ` title="${esc(repos)}"` : ''}>${esc(source)}</p>`;
   const session = state.sessions[sessionId];
   const name = session ? displayName(session) : sessionId.slice(0, 8);
   return `<p class="note-text">${esc(name)}: ${esc(permRequestId ? message : stripMarkdown(message))}</p>`;

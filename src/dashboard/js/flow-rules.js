@@ -1,5 +1,5 @@
 import {
-  attemptsOfRun, describeHandle, isOpenAttempt, mainPathOf, nodeOf, reviewTargetOf, rolesOfNode, sameRoles, taskList,
+  attemptsOfRun, describeHandle, hasLeftovers, isOpenAttempt, mainPathOf, nodeOf, reviewTargetOf, rolesOfNode, sameRoles, taskList,
   taskReviewOf,
 } from './flow-model.js';
 import { t } from './i18n.js';
@@ -138,7 +138,7 @@ export function runActions(run) {
     const nodeId = open[0]?.step.nodeId ?? run.current ?? mainPathOf(run.definition).at(-1);
     actions.push(releaseAction(open, { visit: run.pauseSeq, nodeId }, questions));
   }
-  if (run.worktree || run.branch) {
+  if (hasLeftovers(run)) {
     const isAsking = (run.questions || []).some(({ status }) => status === 'running');
     const blocked = isAsking ? t('block.asking') : isLeft ? t('block.openCalls') : null;
     actions.push({ id: 'cleanup', label: t('act.cleanup'), via: 'cleanup', blocked });

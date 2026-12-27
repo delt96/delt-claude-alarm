@@ -1,6 +1,6 @@
 import {
-  artifactName, isOpenAttempt, isParallel, isWork, nodeOf, planTasksOf, reviewersOf, reviewTargetOf,
-  roleListText, roleModelText, rolesOfNode, roleText, stepsBefore, taskList, taskReviewOf, writerOf,
+  artifactName, isOpenAttempt, isWork, nodeOf, planTasksOf, reviewersOf, reviewTargetOf,
+  roleListText, roleModelText, rolesOfNode, roleText, runsSideBySide, stepsBefore, taskList, taskReviewOf, writerOf,
 } from './flow-model.js';
 import { t } from './i18n.js';
 import { STRINGS } from './strings.js';
@@ -116,7 +116,7 @@ function taskWho(step, taskId) {
 export function taskRows(run, nodeId) {
   const step = run?.steps?.[nodeId];
   const tasks = planTasksOf(run, nodeId);
-  const parallel = isParallel(nodeOf(run?.definition, nodeId)) || !!step?.tasks;
+  const parallel = runsSideBySide(run, nodeId) || !!step?.tasks;
   const done = step?.tasksDone || [];
   const pause = step?.pause;
   // Changes outside the tasks are looked for between two of them, so none is stopped in the middle.
@@ -134,6 +134,7 @@ export function taskRows(run, nodeId) {
     return {
       id: task.id,
       title: task.title,
+      repoId: run.repos && task.repoId,
       tier: tier ? tier.tier + (tier.by === 'conductor' ? '↑' : '') : '',
       who: taskWho(step, task.id),
       status,

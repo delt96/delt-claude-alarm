@@ -1,3 +1,4 @@
+import { hasLeftovers, onlyRootLeft } from './flow-model.js';
 import { t } from './i18n.js';
 import { refresh } from './render.js';
 import { request, wordsOf } from './request.js';
@@ -13,8 +14,11 @@ const stopIsOver = (nodeId, visit, taskId) => (run) => {
   const step = run.steps[nodeId];
   return (taskId === undefined ? step : step?.tasks?.[taskId])?.pause?.visit !== visit;
 };
-const hasFolder = (run) => run?.worktree !== undefined || run?.branch !== undefined;
 const runHasEnded = (run) => run.finishedAt !== undefined;
+// The run is saved several times on the way, so a newer rev does not tell that a clean-up is over. The one of the last
+// repository also takes the folder around them.
+const isCleanedUp = (repoId) => (run) => !hasLeftovers(run)
+  || (repoId !== undefined && !onlyRootLeft(run) && run.repos.some((repo) => repo.repoId === repoId && repo.state === 'cleaned'));
 
 // For what can leave the same stop there
 function runHasChanged(runId) {
@@ -92,7 +96,8 @@ export const confirmTalk = (runId, nodeId, visit) => post(runId, stopIsOver(node
 export const cancelRun = (runId) => post(runId, runHasEnded, 'cancel');
 export const stopQuestion = (runId, questionId) =>
   post(runId, (run) => run.questions?.find(({ id }) => id === questionId)?.status !== 'running', 'question/stop', { questionId });
-export const cleanUp = (runId) => post(runId, runHasChanged(runId), 'cleanup', {}, { isSlow: true });
+// Without repoId: everything that is left
+export const cleanUp = (runId, repoId) => post(runId, isCleanedUp(repoId), 'cleanup', { repoId }, { isSlow: true });
 
 // The hub answers once it has read what the run changed and has called the AI.
 export function askRun(runId, text, { ai, model, effort }) {
@@ -119,7 +124,7 @@ export function initAnswers() {
     // A hub from before the cards sends none.
     if (!state.runsOffered) return;
     const before = state.runs[card.id];
-    const isCleaned = hasFolder(state.fullRuns[card.id]?.run) && !hasFolder(run);
+    const isCleaned = hasLeftovers(state.fullRuns[card.id]?.run) && !hasLeftovers(run);
     if (card.rev >= before?.rev && (stopsOf(card) !== stopsOf(before) || isCleaned)) delete state.runErrors[card.id];
   });
 }

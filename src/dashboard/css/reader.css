@@ -48,6 +48,7 @@
 .runs tbody tr { cursor: pointer; }
 .runs tbody tr:hover { background: var(--raised); }
 .runs td.muted { white-space: nowrap; }
+.runs .past-repo[title] { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
 .past-title button { display: block; padding: 0; border: 0; background: none; font-weight: 550; text-align: left; }
 
 #readerBody .strip { padding-top: 6px; }
@@ -69,6 +70,13 @@
 .hist summary { cursor: pointer; }
 .hist summary span { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
 .hist details > p { padding: 4px 0 4px 46px; color: var(--muted); white-space: pre-wrap; }
+.folders { width: 100%; border-collapse: collapse; }
+.folders tr { border-bottom: 1px solid var(--rule); }
+.folders :is(th, td) { padding: 6px 12px 6px 0; text-align: left; }
+.folders th { font-weight: 550; }
+.folders .act { width: 1%; padding-right: 0; text-align: right; }
+.folders + .muted { margin-top: 8px; }
+.kept { margin-top: 8px; }
 #detailFolder:focus { outline: none; }
 #detailFolder .acts { position: static; margin-top: 8px; }
 #detailFolder .acts .bare { margin: 0; }
@@ -105,6 +113,13 @@
   .runs tr::before { content: ""; order: 1; flex-basis: 100%; height: 0; margin-top: -4px; }
   .runs td:not(.past-title, .past-state) { order: 2; }
   .runs .past-state + td { margin-left: auto; }
+  .runs .past-repo[title] { max-width: 100%; }
+  /* Each repository with its branch and its state below it, and the button beside them. */
+  .folders, .folders tbody { display: block; }
+  .folders tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 12px; padding: 8px 0; }
+  .folders :is(th, td) { padding: 0; }
+  .folders td:empty { display: none; }
+  .folders .act { grid-area: 1 / 2 / span 3; width: auto; }
   .past-unread { padding-inline: 16px; }
   /* The thin bar names the step that is shown below it, and not the present one. */
   #readerBody .seg[aria-pressed="true"] { flex: 0 0 auto; max-width: 60vw; padding: 0 8px; border-block-width: 10px; text-indent: 0; }

@@ -1,6 +1,6 @@
 import { initScroller, notePlace, offerBottom, readingHtml, settleMessagesScroll } from './conversation.js';
 import { $, keyed, setText } from './dom.js';
-import { artifactName, isOpenAttempt, nodeOf, planTasksOf, rolesOfNode, roleText, stepLabel } from './flow-model.js';
+import { artifactName, isOpenAttempt, nodeOf, planTasksOf, repoLabel, reposTitle, rolesOfNode, roleText, stepLabel } from './flow-model.js';
 import { actionName, implementText, pauseName, taskRows } from './flow-text.js';
 import { dateText, formatClock, formatDate, isSameDay, messageTime } from './format.js';
 import { t } from './i18n.js';
@@ -186,17 +186,18 @@ function tableOf(run, { nodeId }) {
 
 const orDash = (text) => (text === '' || text === 0 ? '–' : esc(text));
 
-function taskRowHtml({ id, title, tier, who, status, fill, attempts }, tiered) {
+function taskRowHtml({ id, title, repoId, tier, who, status, fill, attempts }, tiered, inRepos) {
   const notes = who.notes.length ? `<p class="task-notes">${esc(dotted(who.notes))}</p>` : '';
-  return `<tr><td class="n num">${esc(id)}</td><td>${esc(title)}${notes}</td>${tiered ? `<td class="n more">${orDash(tier)}</td>` : ''}`
+  return `<tr><td class="n num">${esc(id)}</td><td>${esc(title)}${notes}</td>${inRepos ? `<td class="task-repo">${orDash(repoId ?? '')}</td>` : ''}${tiered ? `<td class="n more">${orDash(tier)}</td>` : ''}`
     + `<td class="n more">${orDash(who.main)}</td><td><span class="tag ${fill}">${esc(status)}</span></td><td class="n num more">${orDash(attempts)}</td></tr>`;
 }
 
 function tasksTable(rows) {
   const tiered = rows.some(({ tier }) => tier);
+  const inRepos = rows.some(({ repoId }) => repoId !== undefined);
   const head = (name) => `<th class="more">${esc(t(name))}</th>`;
-  return `<table class="tasks"><thead><tr><th colspan="2">${esc(t('table.task'))}</th>${tiered ? head('table.tier') : ''}${head('table.who')}<th>${esc(t('table.status'))}</th>${head('table.calls')}</tr></thead>`
-    + `<tbody>${rows.map((row) => taskRowHtml(row, tiered)).join('')}</tbody></table>`;
+  return `<table class="tasks"><thead><tr><th colspan="2">${esc(t('table.task'))}</th>${inRepos ? `<th>${esc(t('past.repo'))}</th>` : ''}${tiered ? head('table.tier') : ''}${head('table.who')}<th>${esc(t('table.status'))}</th>${head('table.calls')}</tr></thead>`
+    + `<tbody>${rows.map((row) => taskRowHtml(row, tiered, inRepos)).join('')}</tbody></table>`;
 }
 
 function roundsTable(rounds) {
@@ -279,7 +280,8 @@ function drawHead(card) {
   setText($('#runTitle'), card?.title ?? '');
   $('#runTitle').title = card?.title ?? '';
   const time = card && [dateText(card.createdAt, Date.now()), formatClock(card.createdAt)].filter(Boolean).join(' ');
-  setText($('#runSub'), card ? dotted([routineName(card), card.repoId, t('talk.startedAt', { time })]) : '');
+  setText($('#runSub'), card ? dotted([routineName(card), repoLabel(card), t('talk.startedAt', { time })]) : '');
+  $('#runSub').title = card ? reposTitle(card) : '';
   $('#runDetails').hidden = !card;
   keyed($('#runStrip'), card ? [card.path] : [], { key: () => 'strip', html: stripHtml });
 }

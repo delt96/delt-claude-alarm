@@ -331,3 +331,16 @@ test('an update keeps an answer that did not change', async () => {
   await page.push(later({ ...run, questions: [...run.questions!, questionOf('q2', { at: Date.now(), status: 'running', answer: undefined, endedAt: undefined })] }));
   same(page.$('#runEntries .md'), answer);
 });
+
+test('the table of tasks names their repositories only in a run over several', async () => {
+  const run = sddRun({ status: 'running', current: 'implement' });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  Object.assign(run.steps.implement, { status: 'running', startedAt: Date.now() });
+  const heads = (page: any) => [...page.document.querySelectorAll('#runEntries .tasks th')].map(clean);
+  assert.equal(heads(await openRun(run)).includes('Repository'), false);
+  run.repos = ['api', 'web'].map((repoId) => ({ repoId, repoKey: repoId, repoPath: repoId, state: 'ready' }));
+  run.artifacts[0].tasks!.forEach((task, at) => { task.repoId = ['api', 'web'][at]; });
+  const page = await openRun(run);
+  assert.deepEqual(heads(page).slice(0, 2), ['Task', 'Repository']);
+  assert.deepEqual([...page.document.querySelectorAll('#runEntries .task-repo')].map(clean), ['api', 'web']);
+});
