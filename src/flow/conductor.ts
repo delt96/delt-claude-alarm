@@ -1,5 +1,5 @@
 import { isRecord } from '../shared/usage-limits.js';
-import { BRIEF_HEAD, join } from './steps.js';
+import { BRIEF_HEAD, join, reposSection } from './steps.js';
 import type { ConductorKind, FlowRun, Ruling } from './types.js';
 
 export type ConsultResult =
@@ -39,6 +39,7 @@ export function conductorBrief(run: FlowRun, kind: ConductorKind, question: stri
   return join([
     BRIEF_HEAD.conductor,
     fresh ? `# 흐름 실행\n흐름 이름: ${run.defName}\n작업 지시: ${run.instruction}\n지금 노드: ${run.current ?? ''}` : '',
+    fresh ? reposSection(run) : '',
     fresh ? ['# 지금까지의 판단', ...log.map((e) => `- [${e.kind}] ${e.decision} — ${e.reason}`)].join('\n') : '',
     question,
     `# 답 형식\n${FORMAT[kind]}`,
