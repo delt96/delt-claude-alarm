@@ -221,6 +221,26 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     await fx.until(id, (r) => r.steps.implement.status === 'done', 60_000);
   });
 
+  test('overlapping multi-repository starts cannot use the same pending photo', async (t) => {
+    const fx = setupMulti(t);
+    const photo = fx.attach();
+    const reached = deferred();
+    const gate = deferred();
+    fx.at('before', 'createRunWorktree', () => { reached.resolve(); return gate.promise; });
+    const first = fx.start({ photos: [photo] });
+    await reached.promise;
+    try {
+      await rejectsWith(fx.start({ photos: [photo] }), 'conflict', /다른 실행에서 사용 중인 사진/);
+    } finally {
+      gate.resolve();
+      await first;
+    }
+    const { id } = await first;
+    assert.deepEqual(fx.store.list().map((run) => run.id), [id]);
+    assert.deepEqual(fs.readdirSync(fx.photosDir).filter((name) => name !== 'pending'), [id]);
+    assert.deepEqual([fx.photoFiles(id), fx.photoFiles('pending')], [[`${photo}.png`], []]);
+  });
+
   test('photos leave pending only once every worktree is made', async (t) => {
     const fx = setupMulti(t);
     const photos = [fx.attach()];

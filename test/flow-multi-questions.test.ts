@@ -196,12 +196,25 @@ describe('questions about a run over several repositories', { concurrency: 4 }, 
 
 test('a question about a run over several repositories with photos', async (t) => {
   const fx = setupMulti(t);
-  const { id } = await fx.start({ photos: [fx.attach()] });
+  const { id, instructionPhotos } = await fx.start({ photos: [fx.attach('one'), fx.attach('two')] });
   await fx.pauseOf(id, 'chat');
   await fx.engine.cancel(id);
-  await fx.engine.askRun(id, CODEX);
-  await fx.until(id, (r) => r.questions?.at(-1)?.status === 'done');
-  const call = fx.agent.calls.at(-1)!;
-  assert.equal(call.readDirs.at(-1), fx.photos.folder(id));
-  assert.match(call.brief, /저장소는 읽을 수 없지만 붙인 사진은 열 수 있다[^]*\n# 붙인 사진\n/);
+  const files = instructionPhotos!.map((photo) => fx.photos.file(id, photo));
+  const question = async () => {
+    await fx.engine.askRun(id, CODEX);
+    await fx.until(id, (r) => r.questions?.at(-1)?.status === 'done');
+    return fx.agent.calls.at(-1)!;
+  };
+
+  fs.rmSync(files[1]);
+  const one = await question();
+  assert.equal(one.readDirs.at(-1), fx.photos.folder(id));
+  assert.match(one.brief, /저장소는 읽을 수 없지만 붙인 사진은 열 수 있다[^]*\n# 붙인 사진\n/);
+  assert.ok(one.brief.includes(`- 사진 1: ${files[0]}\n- 사진 2: ${files[1]} (파일이 없음)`));
+
+  fs.rmSync(files[0]);
+  const none = await question();
+  assert.equal(none.readDirs.at(-1), fx.photos.folder(id));
+  assert.equal(none.brief.match(/ \(파일이 없음\)/g)?.length, 2);
+  assert.match(none.brief, /파일을 읽을 수 없다\. 아래 기록만 보고 답한다\./);
 });

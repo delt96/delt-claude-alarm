@@ -308,6 +308,7 @@ async function start() {
   const { newRun } = state;
   const body = startBody();
   if (!body) return;
+  const { photoNotices } = newRun;
   const last = { defId: body.defId, repoIds: body.repoIds ?? [body.repoId], groupId: newRun.groupId, docDirId: body.docDirId };
   Object.assign(newRun, { starting: true, error: null });
   refresh('new');
@@ -319,7 +320,7 @@ async function start() {
     newRun.docsShown = false;
     if (box.value === body.instruction) box.value = '';
     newRun.photos = withoutSent(newRun.photos, body.photos ?? []);
-    newRun.photoNotices = [];
+    newRun.photoNotices = newRun.photoNotices.filter((notice) => !photoNotices.includes(notice));
   }
   refresh('new');
   const isHere = state.view === 'new' && !$('#newRoutine').hidden && !state.reader;

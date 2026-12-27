@@ -484,13 +484,17 @@ export async function pressAnswer(target, runId) {
   else if (act === 'closeFix') closeFix(runId);
   else if (act === 'approve') leavePage(await decide(...at, 'approve', approved));
   else if (act === 'sendFix') {
-    const { text: comment, photos = [] } = state.fixes[runId];
+    const { text: comment, photos = [], photoNotices = [] } = state.fixes[runId];
     const ids = idsOf(photos);
     const taken = await decide(...at, 'reject', { ...approved, comment, reworkTo: $('#fixTo').value, ...(ids.length && { photos: ids }) });
     if (taken) {
-      const text = unsent(state.fixes[runId].text, comment);
-      const left = withoutSent(state.fixes[runId].photos ?? [], ids);
-      if (text || left.length) state.fixes[runId] = { text, open: false, ...(left.length && { photos: left }) };
+      const { text: currentText, photos: currentPhotos = [], photoNotices: currentNotices = [] } = state.fixes[runId];
+      const text = unsent(currentText, comment);
+      const left = withoutSent(currentPhotos, ids);
+      const notices = currentNotices.filter((notice) => !photoNotices.includes(notice));
+      if (text || left.length || notices.length) state.fixes[runId] = {
+        text, open: false, ...(left.length && { photos: left }), ...(notices.length && { photoNotices: notices }),
+      };
       else delete state.fixes[runId];
     }
     refresh('runDock', 'reader');

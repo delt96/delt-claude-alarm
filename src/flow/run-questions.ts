@@ -41,7 +41,8 @@ export interface RunQuestionsDeps {
 type RepoSource = { repo: RunRepo; path?: string; listed: boolean };
 type LiveCall = { runId: string; controller: AbortController; stopped: boolean; work: Promise<void> };
 type Material = {
-  read: QuestionRead; changes: RunChanges; repos?: RepoMaterial[]; docs: Map<string, string | null>; photos: string; folder: string; cwd: string; readDirs: string[];
+  read: QuestionRead; changes: RunChanges; repos?: RepoMaterial[]; docs: Map<string, string | null>;
+  photos: string; hasPhotoFiles: boolean; folder: string; cwd: string; readDirs: string[];
 };
 
 const TIMEOUT_MS = 20 * 60_000;
@@ -93,14 +94,14 @@ export class RunQuestions {
       if (limit !== null) throw conflict(limit);
 
       const run = this.deps.getRun(runId);
-      const { read, changes, repos, docs, photos, folder, cwd, readDirs } = await this.gather(run, role.ai);
+      const { read, changes, repos, docs, photos, hasPhotoFiles, folder, cwd, readDirs } = await this.gather(run, role.ai);
       if (this.closing.signal.aborted) throw conflict('작업 루틴 엔진이 멈춰 있음');
       // The settings may have changed while the limit and git were read.
       this.checkModel(role);
 
       const changesFile = changes.kind === 'found' && read.code !== 'ai' ? this.changesFile(runId) : undefined;
       const maxBytes = role.ai === 'gemini' ? GEMINI_BRIEF_BYTES : undefined;
-      const brief = questionBrief(run, { text, read, changes, repos, changesFile, readDoc: (record) => docs.get(record.id) ?? null, maxBytes, photos });
+      const brief = questionBrief(run, { text, read, changes, repos, changesFile, readDoc: (record) => docs.get(record.id) ?? null, maxBytes, photos, hasPhotoFiles });
       if (maxBytes !== undefined && Buffer.byteLength(brief) > maxBytes) throw bad('질문이 너무 길어 Gemini에 물을 수 없음. 질문을 줄이거나 다른 모델을 골라야 함');
 
       const id = this.deps.newId();
@@ -186,12 +187,12 @@ export class RunQuestions {
     const docsMissing = missing > 0 ? { docsMissing: missing } : {};
     const folder = path.dirname(this.changesFile(run.id));
     const readDirs = [folder, ...(docDir === undefined ? [] : [docDir])];
-    const { photos, photoDirs } = this.photoMaterial(run);
+    const { photos, hasPhotoFiles, photoDirs } = this.photoMaterial(run);
     if (isMultiRepo(run)) {
       const repos = await this.gatherRepos(run, sources, ai);
       const reads = repos.map(({ read }) => read);
       return {
-        read: { ...sumOf(reads), ...docsMissing, repos: reads }, changes: joinChanges(repos), repos, docs, photos, folder,
+        read: { ...sumOf(reads), ...docsMissing, repos: reads }, changes: joinChanges(repos), repos, docs, photos, hasPhotoFiles, folder,
         // The folder around the worktrees also has those that must not be read.
         cwd: folder,
         readDirs: [...readDirs, ...repos.flatMap((r) => r.folder ?? []), ...photoDirs],
@@ -204,18 +205,26 @@ export class RunQuestions {
     const seen = changes.kind !== 'found' ? changes.kind
       : changes.whole && (ai !== 'codex' || changes.diff.length <= BRIEF_DIFF_MAX) ? 'whole' : 'cut';
     return {
-      read: { code, changes: seen, ...docsMissing }, changes, docs, photos, folder,
+      read: { code, changes: seen, ...docsMissing }, changes, docs, photos, hasPhotoFiles, folder,
       cwd: (code === 'worktree' || code === 'repo' ? worktree ?? repo : undefined) ?? folder,
       readDirs: [...readDirs, ...photoDirs],
     };
   }
 
-  private photoMaterial(run: FlowRun): { photos: string; photoDirs: string[] } {
+  private photoMaterial(run: FlowRun): { photos: string; hasPhotoFiles: boolean; photoDirs: string[] } {
     const store = this.deps.photos;
-    if (photosOf(run).length === 0) return { photos: '', photoDirs: [] };
+    if (photosOf(run).length === 0) return { photos: '', hasPhotoFiles: false, photoDirs: [] };
     const folder = store.folder(run.id);
+    let hasPhotoFiles = false;
+    const photos = photosSection(run, (photo) => store.file(run.id, photo), {
+      exists: (file) => {
+        const exists = fs.existsSync(file);
+        hasPhotoFiles ||= exists;
+        return exists;
+      },
+    });
     return {
-      photos: photosSection(run, (photo) => store.file(run.id, photo), { exists: fs.existsSync }),
+      photos, hasPhotoFiles,
       // A folder that is not there must not reach --add-dir.
       photoDirs: fs.existsSync(folder) ? [folder] : [],
     };

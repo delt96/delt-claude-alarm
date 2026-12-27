@@ -33,10 +33,15 @@ export function drawDraft(input, key) {
 
 // send(text, photoIds) resolves to whether the hub took it. The talk can send photos without a text.
 export async function sendDraft(key, send) {
-  const { text = '', photos = [] } = state.drafts[key] ?? {};
+  const { text = '', photos = [], photoNotices = [] } = state.drafts[key] ?? {};
   const ids = idsOf(photos);
   if ((!text.trim() && !photos.length) || !photosReady(photos) || !(await send(text, ids))) return;
-  keepDraft(key, { text: unsent(draftOf(key), text), photos: withoutSent(state.drafts[key]?.photos ?? [], ids), photoNotices: [] });
+  const { photos: currentPhotos = [], photoNotices: currentNotices = [] } = state.drafts[key] ?? {};
+  keepDraft(key, {
+    text: unsent(draftOf(key), text),
+    photos: withoutSent(currentPhotos, ids),
+    photoNotices: currentNotices.filter((notice) => !photoNotices.includes(notice)),
+  });
   refresh('runDock');
 }
 

@@ -82,7 +82,7 @@ export function addPhotos(place, files) {
   const added = [];
   const notices = [];
   for (const file of files) {
-    const refused = !TYPES.includes(file.type) ? 'photo.type'
+    const refused = file.type && !TYPES.includes(file.type) ? 'photo.type'
       : file.size > BYTES_MAX ? 'photo.tooBig'
         : before.length + added.length >= PHOTOS_MAX ? 'photo.tooMany' : null;
     if (refused) notices.push({ key: refused, params: { name: file.name } });
@@ -142,7 +142,8 @@ const itemHtml = ({ key, url }) => `<li class="ph" data-photo="${key}"><button c
 function drawItem(item, { status, error }, n) {
   item.dataset.status = status;
   setText(item.querySelector('.ph-name'), t('photo.name', { n }));
-  item.querySelector('[data-photo-open]').setAttribute('aria-label', t('photo.open', { n }));
+  const open = item.querySelector('[data-photo-open]');
+  if (open.querySelector('img')) open.setAttribute('aria-label', t('photo.open', { n }));
   const remove = item.querySelector('[data-photo-remove]');
   remove.title = t('photo.remove', { n });
   remove.setAttribute('aria-label', t('photo.remove', { n }));
@@ -197,7 +198,11 @@ function initView() {
     event.stopPropagation();
     view.close();
   }, true);
-  view.addEventListener('click', ({ target }) => { if (target === view) view.close(); });
+  view.addEventListener('mousedown', ({ target }) => { state.photoViewPressedOutside = target === view; });
+  view.addEventListener('click', ({ target }) => {
+    if (target === view && state.photoViewPressedOutside) view.close();
+    state.photoViewPressedOutside = false;
+  });
   view.addEventListener('close', backToThumbnail);
   $('#photoViewClose').addEventListener('click', () => view.close());
 }

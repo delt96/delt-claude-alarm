@@ -395,6 +395,7 @@ export class FlowEngine extends EventEmitter {
   private readonly again = new Set<string>();
   // Runs whose worktrees are being made, or taken away again after a start that broke off.
   private readonly creating = new Set<string>();
+  private readonly claimedPhotos = new Set<string>();
   private readonly starts = new Set<Promise<unknown>>();
   private readonly calls = new Set<Promise<unknown>>();
   private readonly judgments = new Set<Promise<void>>();
@@ -435,11 +436,21 @@ export class FlowEngine extends EventEmitter {
 
   async start(input: StartInput): Promise<FlowRun> {
     if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
+    const fields = isRecord(input) ? input : ({} as Partial<StartInput>);
+    const photos = this.pendingPhotos(fields.photos);
+    for (const { id } of photos) this.claimedPhotos.add(id);
+    try {
+      return await this.startRun(fields, photos);
+    } finally {
+      for (const { id } of photos) this.claimedPhotos.delete(id);
+    }
+  }
+
+  private async startRun(input: Partial<StartInput>, photos: Photo[]): Promise<FlowRun> {
     const policy = this.deps.policy();
     const {
-      defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact, photos: photoIds,
-    } = isRecord(input) ? input : ({} as Partial<StartInput>);
-    const photos = this.deps.photos.pending(photoIds);
+      defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact,
+    } = input;
     if (!isSafeId(defId)) throw bad('작업 루틴 id가 올바르지 않음');
     if (repoId !== undefined && repoIds !== undefined) throw bad('repoId와 repoIds는 함께 쓸 수 없음');
     const ids: unknown = repoIds ?? [repoId];
@@ -556,9 +567,15 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
+  private pendingPhotos(ids: string[] | undefined): Photo[] {
+    const photos = this.deps.photos.pending(ids);
+    if (photos.some(({ id }) => this.claimedPhotos.has(id))) throw conflict('다른 실행에서 사용 중인 사진이 들어 있음. 잠시 뒤 다시 시도해야 함');
+    return photos;
+  }
+
   // A pending file can outlast its message. Sent again, its copy would take the place of the first one.
   private unsentPhotos(run: FlowRun, ids: string[] | undefined): Photo[] {
-    const photos = this.deps.photos.pending(ids);
+    const photos = this.pendingPhotos(ids);
     const sent = new Set(photosOf(run).map(({ id }) => id));
     if (photos.some(({ id }) => sent.has(id))) throw bad('이미 보낸 사진이 들어 있음. 빼거나 다시 붙여야 함');
     return photos;

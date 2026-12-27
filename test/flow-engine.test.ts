@@ -4844,6 +4844,44 @@ test('a start keeps its photos in the order they were sent and empties pending',
   }
 });
 
+test('overlapping single-repository starts cannot use the same pending photo', async (t) => {
+  const fx = setup(t);
+  const photo = fx.attach();
+  const gate = deferred();
+  fx.wt.createGate = gate.promise;
+  const first = fx.start({ photos: [photo] });
+  const second = rejectsWith(fx.start({ photos: [photo] }), 'conflict', /다른 실행에서 사용 중인 사진/);
+  gate.resolve();
+  const [run] = await Promise.all([first, second]);
+  assert.deepEqual(fx.store.list().map(({ id }) => id), [run.id]);
+  assert.deepEqual(fs.readdirSync(fx.photosDir).filter((name) => name !== 'pending'), [run.id]);
+  assert.deepEqual([fx.photoFiles(run.id), fx.photoFiles('pending')], [[png(photo)], []]);
+});
+
+test('a chat or rejection cannot use a pending photo claimed by a start', async (t) => {
+  const fx = setup(t);
+  const { id: chatId } = await fx.start();
+  await fx.pauseOf(chatId, 'chat');
+  const { id: approvalId, decision } = await atApproval(fx);
+  const chat = fx.get(chatId).chat;
+  const decisions = fx.get(approvalId).decisions;
+  const photo = fx.attach();
+  const gate = deferred();
+  fx.wt.createGate = gate.promise;
+  const starting = fx.start({ photos: [photo] });
+
+  try {
+    await rejectsWith(fx.engine.chatSend(chatId, 'chat', '이렇게', fx.pause(chatId).visit, [photo]), 'conflict', /다른 실행에서 사용 중인 사진/);
+    await rejectsWith(fx.engine.decide(approvalId, { ...decision, action: 'reject', comment: '다시', photos: [photo] }), 'conflict', /다른 실행에서 사용 중인 사진/);
+    assert.deepEqual(fx.get(chatId).chat, chat);
+    assert.deepEqual(fx.get(approvalId).decisions, decisions);
+    assert.deepEqual([fx.photoFiles(chatId), fx.photoFiles(approvalId), fx.photoFiles('pending')], [[], [], [png(photo)]]);
+  } finally {
+    gate.resolve();
+    await starting;
+  }
+});
+
 test('a start that fails keeps its photos in pending, so the same ids start again', async (t) => {
   const fx = setup(t);
   const photos = [fx.attach()];
@@ -4941,7 +4979,7 @@ test('a chat answer that cannot be saved keeps its photo in pending and leaves n
 test('a photo already sent in the run is refused, also while its pending file is still there', async (t) => {
   const fx = setup(t);
   const { id, decision } = await atApproval(fx);
-  const [photo] = [fx.attach('original')];
+  const photo = fx.attach('original');
   await fx.engine.decide(id, { ...decision, action: 'reject', comment: '다시', reworkTo: 'chat', photos: [photo] });
   await fx.pauseOf(id, 'chat');
   const { chat, decisions } = fx.get(id);

@@ -474,14 +474,16 @@ test('a question is given the photos of the run and may open their folder', asyn
 test('a photo that is gone is named as such and the question goes on', async (t) => {
   const { fx, id, files } = await finishedWithPhotos(t);
   fs.rmSync(files[1]);
-  assert.equal((await answered(fx, id)).questions!.at(-1)!.status, 'done');
+  assert.equal((await answered(fx, id, CODEX)).questions!.at(-1)!.status, 'done');
   const one = fx.agent.calls.at(-1)!;
+  assert.match(one.brief, /저장소는 읽을 수 없지만 붙인 사진은 열 수 있다/);
   assert.ok(one.brief.includes(`- 사진 1: ${files[0]}\n- 사진 2: ${files[1]} (파일이 없음)`), one.brief);
   assert.ok(one.readDirs.includes(fx.photos.folder(id)));
 
   fs.rmSync(fx.photos.folder(id), { recursive: true });
-  assert.equal((await answered(fx, id)).questions!.at(-1)!.status, 'done');
+  assert.equal((await answered(fx, id, CODEX)).questions!.at(-1)!.status, 'done');
   const none = fx.agent.calls.at(-1)!;
   assert.equal(none.brief.match(/ \(파일이 없음\)/g)?.length, 2);
+  assert.match(none.brief, /파일을 읽을 수 없다\. 아래 기록만 보고 답한다\./);
   assert.ok(!none.readDirs.includes(fx.photos.folder(id)), JSON.stringify(none.readDirs));
 });

@@ -61,6 +61,7 @@ function fresh() {
     readerOpener: null,
     readerShown: null,  // what the text in it was made from
     pressedOutside: false,
+    photoViewPressedOutside: false,
     readerAsked: null,  // the document in the reader that a run waited for: { runId, artifactId }
     releasing: null,  // the calls whose release is being asked about: run id and visit
     readerFootShown: null,  // what the buttons under it were for

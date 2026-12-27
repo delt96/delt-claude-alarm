@@ -225,6 +225,28 @@ test('a file the hub refuses is taken off with the reason', async () => {
   assert.deepEqual(page.notes(), ['empty.png', 'text.png'].map((name) => `PNG, JPEG, GIF, WebP만 붙일 수 있습니다. ${name}은 빠졌습니다`));
 });
 
+test('files without a browser type are uploaded for the hub to decide', async () => {
+  const page = await openStart();
+  page.type('#startRequest', '고쳐 줘');
+  page.reply(RUNS, () => ({ status: 400, body: { error: 'no' } }));
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr1sAAAAASUVORK5CYII=', 'base64');
+  const image = new page.window.File([png], 'screenshot', { type: '' });
+  const broken = page.file('broken', '');
+  const pdf = page.file('doc.pdf', 'application/pdf');
+  page.hub.upload = (file) => file === image
+    ? { status: 201, body: { id: 'screenshot' } }
+    : { status: 400, body: { error: 'PNG, JPEG, GIF, WebP만 붙일 수 있음' } };
+  await page.drop([image, broken]);
+  assert.deepEqual(page.uploads.map(({ file }) => file.name), ['screenshot', 'broken']);
+  assert.deepEqual(page.names(), ['사진 1']);
+  assert.deepEqual(page.notes(), ['PNG, JPEG, GIF, WebP만 붙일 수 있습니다. broken은 빠졌습니다']);
+  await page.drop([pdf]);
+  assert.equal(page.uploads.length, 2);
+  assert.deepEqual(page.notes(), ['PNG, JPEG, GIF, WebP만 붙일 수 있습니다. doc.pdf은 빠졌습니다']);
+  await page.click('#startGo');
+  assert.deepEqual(page.starts()[0].photos, ['screenshot']);
+});
+
 test('Start sends the ids of the photos, and no field without one', async () => {
   const page = await openStart();
   page.reply(RUNS, () => ({ status: 400, body: { error: 'no' } }));
@@ -254,13 +276,16 @@ test('a start that is taken clears what was sent and keeps what was attached mea
   const held = deferred();
   page.reply(RUNS, () => held.answer);
   await page.click('#startGo');
-  await page.paste([page.file('b.png')]);
+  await page.drop([page.file('b.png'), page.file('late.pdf', 'application/pdf')]);
   held.resolve({ status: 201, body: { run: sddRun({ id: 'new1' }) } });
   await page.settle();
   assert.deepEqual(page.state.newRun.photos.map(({ id }: any) => id), ['p2']);
-  assert.deepEqual([page.revoked, page.state.newRun.photoNotices], [[sent], []]);
+  assert.deepEqual(page.revoked, [sent]);
   await page.click('#newButton');
-  assert.deepEqual([page.names(), page.notes()], [['사진 1'], []]);
+  assert.deepEqual([page.names(), page.notes()], [['사진 1'], ['PNG, JPEG, GIF, WebP만 붙일 수 있습니다. late.pdf은 빠졌습니다']]);
+  page.type('#startRequest', '다시');
+  await page.click('#startGo');
+  assert.deepEqual(page.state.newRun.photoNotices, []);
 });
 
 test('text that is pasted is left to the browser', async () => {
@@ -378,7 +403,8 @@ test('an answer of the talk waits for every photo, and a refused one keeps the t
 });
 
 test('a taken answer keeps what was written and attached meanwhile', async (t) => {
-  const page = await openRuns(t, talks());
+  const runs = talks();
+  const page = await openRuns(t, runs);
   page.type('#sayInput', '이렇게');
   await page.paste([page.file('a.png'), page.file('doc.pdf', 'application/pdf')]);
   assert.equal(page.notes('#sayBox').length, 1);
@@ -386,10 +412,17 @@ test('a taken answer keeps what was written and attached meanwhile', async (t) =
   page.reply(CHAT, () => held.answer);
   await page.press('#saySend');
   page.type('#sayInput', '이렇게 그리고');
-  await page.paste([page.file('b.png')]);
+  await page.drop([page.file('b.png'), page.file('late.pdf', 'application/pdf')]);
   held.resolve({ status: 202, body: { ok: true } });
   await page.settle();
-  assert.deepEqual([page.$('#sayInput').value, idsIn(page.state.drafts['run:r1'].photos), page.notes('#sayBox')], [' 그리고', ['p2'], []]);
+  assert.deepEqual([page.$('#sayInput').value, idsIn(page.state.drafts['run:r1'].photos)], [' 그리고', ['p2']]);
+  assert.deepEqual(page.notes('#sayBox'), ['PNG, JPEG, GIF, WebP만 붙일 수 있습니다. late.pdf은 빠졌습니다']);
+  runs[0].rev += 1;
+  runs[0].steps.chat.pause!.visit += 1;
+  await page.push(runs[0]);
+  await page.press('#saySend');
+  assert.equal(page.chats().length, 2);
+  assert.deepEqual(page.notes('#sayBox'), []);
 });
 
 test('a talk is not confirmed over a photo that was not sent', async (t) => {
@@ -478,10 +511,26 @@ test('changes without a photo are sent as before, and nothing is left of them', 
   const page = await openRuns(t, approvals());
   await openFix(page);
   page.type('#fixInput', 'split T2');
+  await page.drop([page.file('old.pdf', 'application/pdf')]);
+  assert.equal(page.notes('#fixBox').length, 1);
   await page.press('#fixSend');
   assert.equal('photos' in page.decisions()[0], false);
   await page.decided(true);
   assert.equal(page.state.fixes.r1, undefined);
+});
+
+test('accepted changes keep a new photo notice even when the draft is otherwise empty', async (t) => {
+  const page = await openRuns(t, approvals());
+  await openFix(page);
+  page.type('#fixInput', 'split T2');
+  await page.drop([page.file('old.pdf', 'application/pdf')]);
+  await page.press('#fixSend');
+  await page.drop([page.file('late.pdf', 'application/pdf')]);
+  await page.decided(true);
+  assert.equal(page.state.fixes.r1?.text, '');
+  await openFix(page);
+  assert.deepEqual(page.notes('#fixBox'), ['PNG, JPEG, GIF, WebP만 붙일 수 있습니다. late.pdf은 빠졌습니다']);
+  assert.equal(page.off('#fixSend'), true);
 });
 
 test('the field for changes takes photos also in the reader', async (t) => {
@@ -557,13 +606,44 @@ test('a photo of the record is shown large, and closing goes back to it', async 
     assert.deepEqual(viewed(page), [true, '/api/flows/photos/r1/b', '사진 2'], way);
     assert.equal(page.$('#photoViewImg').alt, '사진 2');
     if (way === 'Escape') await page.key('Escape');
-    else await page.click(way === 'close' ? '#photoViewClose' : '#photoView');
+    else {
+      if (way === 'outside') page.$('#photoView').dispatchEvent(new page.window.MouseEvent('mousedown', { bubbles: true }));
+      await page.click(way === 'close' ? '#photoViewClose' : '#photoView');
+    }
     assert.equal(page.$('#photoView').open, false, way);
     hasFocus(page, thumbnails(page, '#runEntries')[1], way);
   }
   await page.click(thumbnails(page, '#runEntries')[0]);
   await page.click('#photoViewImg');
   assert.equal(page.$('#photoView').open, true, 'a click on the picture keeps it');
+});
+
+test('the large photo closes only when an outside click also started outside', async (t) => {
+  const page = await openRuns(t, talks());
+  await page.paste([page.file('a.png')]);
+  await page.click('#sayBox [data-photo-open]');
+  const press = (target: any) => target.dispatchEvent(new page.window.MouseEvent('mousedown', { bubbles: true }));
+  const row = page.$('#photoViewImg').parentElement;
+  press(row);
+  await page.click(row);
+  assert.equal(page.$('#photoView').open, true, 'space beside the picture is inside the viewer');
+  press(page.$('#photoViewImg'));
+  await page.click('#photoView');
+  assert.equal(page.$('#photoView').open, true);
+  press(page.$('#photoView'));
+  await page.click('#photoView');
+  assert.equal(page.$('#photoView').open, false);
+});
+
+test('a lost unsent photo keeps its own accessible name after another draw', async () => {
+  const page = await openStart();
+  await page.paste([page.file('a.png')]);
+  const button = page.items()[0].querySelector('[data-photo-open]');
+  button.querySelector('img').dispatchEvent(new page.window.Event('error'));
+  assert.equal(button.hasAttribute('aria-label'), false);
+  await page.paste([page.file('b.png')]);
+  assert.equal(page.items()[0].querySelector('[data-photo-open]').hasAttribute('aria-label'), false);
+  assert.equal(button.textContent, '사진을 찾지 못함');
 });
 
 test('a photo that was not sent yet is shown in the same window', async (t) => {

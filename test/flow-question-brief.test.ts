@@ -439,29 +439,31 @@ test('the photos follow the request and stay when the brief is shortened', () =>
 test('an AI that cannot read the repository is told that it can open the photos', () => {
   for (const [code, before] of [['ai', '파일을 읽을 수 없다. 아래 기록만 보고 답한다.'], ['gone', '저장소를 읽을 수 없다. 아래 기록만 보고 답한다.']] as const) {
     const over = { read: { code, changes: 'none' } } as const;
-    const brief = briefOf(finishedRun(), { ...over, photos: PHOTOS });
+    const brief = briefOf(finishedRun(), { ...over, photos: PHOTOS, hasPhotoFiles: true });
     assert.match(brief, OPENABLE);
     assert.ok(!brief.includes(before), brief);
     assert.ok(briefOf(finishedRun(), over).includes(before));
     assert.doesNotMatch(briefOf(finishedRun(), over), OPENABLE);
+    assert.ok(briefOf(finishedRun(), { ...over, photos: `${PHOTOS} (파일이 없음)` }).includes(before));
   }
   for (const code of ['worktree', 'repo'] as const) {
-    assert.doesNotMatch(briefOf(finishedRun(), { read: { code, changes: 'none' }, photos: PHOTOS }), OPENABLE);
+    assert.doesNotMatch(briefOf(finishedRun(), { read: { code, changes: 'none' }, photos: PHOTOS, hasPhotoFiles: true }), OPENABLE);
   }
 });
 
 test('over several repositories the run as a whole decides what is said about the photos', () => {
   const run = multiRun([repoOf('api'), repoOf('web')]);
-  const head = (code: 'ai' | 'gone' | 'worktree', photos?: string) => {
+  const head = (code: 'ai' | 'gone' | 'worktree', photos?: string, hasPhotoFiles = false) => {
     const repos = ['api', 'web'].map((id) => material(id, { code }, { kind: 'none' }));
     if (code === 'ai') for (const repo of repos) delete repo.folder;
-    return sectionOf(multiBrief(run, repos, { read: { code, changes: 'none', repos: repos.map(({ read }) => read) }, photos }), '읽을 수 있는 것')!;
+    return sectionOf(multiBrief(run, repos, { read: { code, changes: 'none', repos: repos.map(({ read }) => read) }, photos, hasPhotoFiles }), '읽을 수 있는 것')!;
   };
   for (const code of ['ai', 'gone'] as const) {
-    assert.match(head(code, PHOTOS), OPENABLE);
+    assert.match(head(code, PHOTOS, true), OPENABLE);
     assert.doesNotMatch(head(code), OPENABLE);
+    assert.equal(head(code, `${PHOTOS} (파일이 없음)`), head(code));
   }
-  assert.equal(head('worktree', PHOTOS), head('worktree'));
+  assert.equal(head('worktree', PHOTOS, true), head('worktree'));
 });
 
 test('a message of photos only is not told as an empty one', () => {
