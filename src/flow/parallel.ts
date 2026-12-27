@@ -447,12 +447,13 @@ async function recoverActive(ctx: StepContext, task: PlanTask): Promise<StepOutc
     }
   }
   if (found || (head !== undefined && head !== state.headBefore)) {
-    const built = step.attempts.some((a) => a.lane === task.id && a.outcome === 'completed'
+    const built = !found && step.attempts.some((a) => a.lane === task.id && a.outcome === 'completed'
       && a.checkpoint.headBefore === state.headBefore && a.checkpoint.commits.length > 0);
     return ctx.progress((s) => {
       const t = s.tasks![task.id];
       t.status = 'queued';
-      if (found) Object.assign(t, found);
+      // Without a stage, a retry would take the task for one that only has to be merged.
+      if (found) Object.assign(t, found, { stage: 'implement' });
       if (built) t.stage = 'review';
     }) ? null : STALE;
   }
@@ -481,7 +482,10 @@ async function recoverMerge(ctx: StepContext, task: PlanTask): Promise<StepOutco
     } catch (err) {
       return pauseTask(ctx, task.id, 'failed', { kind: 'failure', error: `${nameOf(task)}이 이미 합쳐졌는지 확인하지 못함: ${messageOf(err)}` }) ? null : STALE;
     }
-    return found.type === 'open' ? null : settleMerge(ctx, task, found);
+    // What stands there can be the hub's own merge of a task that comes later in the plan and is not recorded yet. The check right
+    // before the merge comes after all of them are.
+    if (found.type === 'open' || (found.type === 'unconfirmed' && found.merge === undefined)) return null;
+    return settleMerge(ctx, task, found);
   }
   const state = taskStates(ctx)[task.id];
   if (state.worktree === undefined || state.headBefore === undefined) return null;

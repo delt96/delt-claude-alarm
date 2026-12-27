@@ -298,6 +298,37 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
     });
   }
 
+  test('a restart takes the merge of a later task for its own, not for an unconfirmed commit under an earlier one', async (t) => {
+    const fx = setupMulti(t, { defs: [defOf()] });
+    const gate = deferred();
+    fx.agent.script = script([['backend', '없음', 'a.txt'], ['backend', '없음', 'b.txt']], async (req, role) => {
+      if (role !== 'implement') return undefined;
+      fs.rmSync(path.join(req.cwd, 'src'), { recursive: true }); // The two must not conflict.
+      if (taskOf(req) === 'T1') await gate.promise;
+      return undefined;
+    });
+    fx.at('before', 'mergeTask', async () => {
+      gate.resolve();
+      await fx.until(firstRun(fx), (r) => taskIn(r, 'T1').status === 'merge_wait', 60_000);
+    }, isMergeOf('T2'));
+    let merge = '';
+    fx.at('after', 'mergeTask', () => {
+      merge = git(wtOf(fx, 'backend'), 'rev-parse', 'HEAD');
+      fx.die();
+    }, isMergeOf('T2'));
+    const { id } = await start(fx);
+    await fx.waitFor(() => merge !== '', 60_000);
+
+    const next = restartMulti(t, fx);
+    await next.engine.recover();
+    await next.engine.resolve(id, 'implement', 'retry');
+    const run = await next.until(id, (r) => r.status === 'done' || r.steps.implement.tasks!.T1.pause !== undefined, 60_000);
+    assert.equal(taskIn(run, 'T1').pause, undefined);
+    const { head } = next.look(id, 'backend');
+    assert.deepEqual([taskIn(run, 'T1').mergeCommit, taskIn(run, 'T2').mergeCommit, next.repo(id, 'backend').confirmedHead], [head, merge, head]);
+    assert.deepEqual([next.agent.calls.length, mergesOf(next, 'T1'), mergesOf(next, 'T2')], [0, 1, 0]);
+  });
+
   test('a merge left half done in one repository is undone there, and the task is merged again', async (t) => {
     const fx = setupMulti(t, { defs: [defOf()] });
     const specs: Spec[] = [['backend'], ['frontend']];
@@ -420,10 +451,20 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
       if (moved) commitFile(worktree, 'own.txt', 'own\n', 'own commit');
 
       const next = restartMulti(t, fx);
-      next.agent.script = script(specs);
+      let failed = !moved;
+      next.agent.script = script(specs, (_req, role) => {
+        if (role !== 'implement' || failed) return undefined;
+        failed = true;
+        return { status: 'failed', text: null, error: '끊김' };
+      });
       await next.engine.recover();
       await next.engine.resolve(id, 'implement', 'retry');
+      if (moved) {
+        assert.match(await taskError(next, id, 'T1', false), /끊김/);
+        await retry(next, id, 'T1'); // Calls the AI again: what is on the branch is not the task's work.
+      }
       await done(next, id);
+      assert.equal(callsOf(next, 'implement').length, moved ? 2 : 1);
       assert.deepEqual(next.look(id, 'backend').commits.toSorted(), ['Merge T1: 작업 1', 'flow: T1 작업 1', ...(moved ? ['own commit'] : [])]);
       assert.equal(next.calls.filter(({ op }) => op === 'createTaskWorktree').length, moved ? 0 : 1);
       await cleansUp(next, id);
