@@ -14,7 +14,7 @@ const wait = (key: string, kind: FlowWait['kind'], over: Partial<FlowWait> = {})
 const limit = (since: number, over: Partial<FlowWait> = {}) => wait(`limit:plan::${since}`, 'limit_wait', { auto: true, ...over });
 const recovery = (key: string) => wait(key, 'recovery');
 const card = (over: Partial<FlowCard> = {}): FlowCard => ({
-  id: 'run1', rev: 1, defId: 'mine', defName: '내 방식', repoId: 'repo', status: 'awaiting', current: 'plan', createdAt: 1, updatedAt: 1,
+  id: 'run1', rev: 1, defId: 'mine', defName: '내 방식', repoId: 'repo', repoIds: ['repo'], status: 'awaiting', current: 'plan', createdAt: 1, updatedAt: 1,
   title: '제목', path: [{ id: 'plan', label: '계획', kind: 'write', fill: 'wait' }], waits: [], shown: true, ...over,
 });
 
@@ -111,6 +111,17 @@ test('a notice names the situation, the routine, the repository and the step', (
   assert.deepEqual(noticeText({ kind: 'done', defId: 'flow', defName: 'Flow', repoId: 'repo' }, 'en'),
     { title: '[Orchestration] Finished', message: 'repo', level: 'success' });
   assert.equal(noticeText({ ...notice, defId: 'sdd', defName: 'SDD' }, 'ko').title, '[SDD] 승인을 기다립니다');
+});
+
+test('a notice of a run over several repositories names their group, or the first one and how many more', (t) => {
+  const { notices, sent } = open(tempFile(t));
+  notices.start([]);
+  const several = { repoId: 'be', repoIds: ['be', 'fe', 'portal'] };
+  notices.observe(card({ ...several, waits: [wait('1', 'approve')] }));
+  notices.observe(card({ ...several, repoGroupName: '상원 전체', status: 'done', finishedAt: 5 }));
+  const messages = (language: 'ko' | 'en') => sent.map((notice) => noticeText(notice, language).message);
+  assert.deepEqual(messages('ko'), ['be 외 2개 · 계획', '상원 전체']);
+  assert.deepEqual(messages('en'), ['be and 2 more · 계획', '상원 전체']);
 });
 
 test('a notice holds no text of the request or of an error', (t) => {

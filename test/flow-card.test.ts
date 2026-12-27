@@ -151,3 +151,13 @@ test('an answer changes the card but does not make it wait', () => {
   assert.deepEqual(card.waits, []);
   assert.equal(flowCard(finishedRun()).asked, undefined);
 });
+
+test('the card names every repository of the run', () => {
+  const { repoId, repoIds, ...single } = flowCard(plannedRun());
+  assert.deepEqual([repoId, repoIds, 'repoGroupName' in single], ['repo', ['repo'], false]);
+
+  const repos = ['be', 'fe', 'portal'].map((id) => ({ repoId: id, repoKey: id, repoPath: id, state: 'ready' as const }));
+  const multi = flowCard(plannedRun({ repoId: 'be', repos }));
+  assert.deepEqual([multi.repoId, multi.repoIds, 'repoGroupName' in multi], ['be', ['be', 'fe', 'portal'], false]);
+  assert.equal(flowCard(plannedRun({ repoId: 'be', repos, repoGroupName: '상원 전체' })).repoGroupName, '상원 전체');
+});
