@@ -1,0 +1,1599 @@
+{
+ "done": {
+  "id": "old-done",
+  "rev": 57,
+  "defId": "sdd",
+  "defName": "SDD",
+  "definition": {
+   "id": "sdd",
+   "name": "SDD",
+   "preset": true,
+   "nodes": [
+    {
+     "id": "chat",
+     "kind": "chat",
+     "label": "Design",
+     "x": 0,
+     "y": 0,
+     "roles": [
+      {
+       "ai": "claude",
+       "model": "claude-m",
+       "effort": "low"
+      }
+     ]
+    },
+    {
+     "id": "plan",
+     "kind": "write",
+     "label": "Write plan",
+     "x": 240,
+     "y": 0,
+     "write": {
+      "plan": true
+     },
+     "roles": [
+      {
+       "ai": "claude",
+       "model": "claude-m",
+       "effort": "low"
+      }
+     ]
+    },
+    {
+     "id": "approve",
+     "kind": "approve",
+     "label": "Approve plan",
+     "x": 480,
+     "y": 0,
+     "approve": {
+      "reworkTo": "plan"
+     }
+    },
+    {
+     "id": "implement",
+     "kind": "implement",
+     "label": "Implement",
+     "x": 720,
+     "y": 0,
+     "implement": {
+      "mode": "sequential",
+      "taskReview": {
+       "reviewers": [
+        [
+         {
+          "ai": "codex",
+          "model": "codex-m",
+          "effort": "high"
+         }
+        ]
+       ],
+       "maxRework": 2
+      }
+     },
+     "roles": [
+      {
+       "ai": "codex",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ]
+    },
+    {
+     "id": "final-review",
+     "kind": "review",
+     "label": "Final review",
+     "x": 960,
+     "y": 0,
+     "review": {
+      "reworkTo": "implement",
+      "maxRework": 2
+     },
+     "roles": [
+      {
+       "ai": "codex",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ]
+    },
+    {
+     "id": "report",
+     "kind": "report",
+     "label": "Report",
+     "x": 1200,
+     "y": 0
+    }
+   ],
+   "edges": [
+    {
+     "from": "chat",
+     "to": "plan",
+     "kind": "next"
+    },
+    {
+     "from": "plan",
+     "to": "approve",
+     "kind": "next"
+    },
+    {
+     "from": "approve",
+     "to": "implement",
+     "kind": "next"
+    },
+    {
+     "from": "implement",
+     "to": "final-review",
+     "kind": "next"
+    },
+    {
+     "from": "final-review",
+     "to": "report",
+     "kind": "next"
+    },
+    {
+     "from": "approve",
+     "to": "plan",
+     "kind": "reject"
+    },
+    {
+     "from": "final-review",
+     "to": "implement",
+     "kind": "reject"
+    }
+   ]
+  },
+  "instruction": "할 일",
+  "repoId": "repo",
+  "repoKey": "<repo key>",
+  "repoPath": "<root>/repo",
+  "docDirId": "docs",
+  "docDirPath": "<root>/docs",
+  "status": "done",
+  "current": null,
+  "steps": {
+   "chat": {
+    "nodeId": "chat",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id2",
+      "ai": "claude",
+      "model": "claude-m",
+      "effort": "low",
+      "roleIndex": 0,
+      "startedAt": 1007,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": [
+        "chat-v1"
+       ]
+      },
+      "limitBefore": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1005,
+       "limits": null
+      },
+      "endedAt": 1009,
+      "limitAfter": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1008,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1002,
+    "threadRef": {
+     "ai": "claude",
+     "id": "thread-0",
+     "model": "claude-m",
+     "effort": "low"
+    },
+    "endedAt": 1011
+   },
+   "plan": {
+    "nodeId": "plan",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id3",
+      "ai": "claude",
+      "model": "claude-m",
+      "effort": "low",
+      "roleIndex": 0,
+      "startedAt": 1015,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": [
+        "plan-v1"
+       ]
+      },
+      "limitBefore": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1013,
+       "limits": null
+      },
+      "endedAt": 1017,
+      "limitAfter": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1016,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1012,
+    "threadRef": {
+     "ai": "claude",
+     "id": "thread-1",
+     "model": "claude-m",
+     "effort": "low"
+    },
+    "endedAt": 1019
+   },
+   "approve": {
+    "nodeId": "approve",
+    "status": "done",
+    "attempts": [],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1020,
+    "endedAt": 1023
+   },
+   "implement": {
+    "nodeId": "implement",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id4",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1027,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [
+        "<commit 1>"
+       ],
+       "artifactIds": [],
+       "headBefore": "<base>",
+       "base": "<base>"
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1025,
+       "limits": null
+      },
+      "taskId": "T1",
+      "role": "implement",
+      "endedAt": 1029,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1028,
+       "limits": null
+      },
+      "report": "implement answer 2",
+      "outcome": "completed"
+     },
+     {
+      "no": 2,
+      "id": "id5",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1032,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": []
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1030,
+       "limits": null
+      },
+      "taskId": "T1",
+      "slot": "r0",
+      "role": "review",
+      "reviewer": 0,
+      "endedAt": 1034,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1033,
+       "limits": null
+      },
+      "outcome": "completed"
+     },
+     {
+      "no": 3,
+      "id": "id6",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1037,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [
+        "<commit 2>"
+       ],
+       "artifactIds": [],
+       "headBefore": "<commit 1>",
+       "base": "<commit 1>"
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1035,
+       "limits": null
+      },
+      "taskId": "T2",
+      "role": "implement",
+      "endedAt": 1039,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1038,
+       "limits": null
+      },
+      "report": "implement answer 4",
+      "outcome": "completed"
+     },
+     {
+      "no": 4,
+      "id": "id7",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1042,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": []
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1040,
+       "limits": null
+      },
+      "taskId": "T2",
+      "slot": "r0",
+      "role": "review",
+      "reviewer": 0,
+      "endedAt": 1044,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1043,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [
+     "T1",
+     "T2"
+    ],
+    "startedAt": 1024,
+    "repoSnapshot": "f5eaebd03c046b741623699402c45b03e165c4654f8d44a56f2876645534da59",
+    "helperNotes": {
+     "T1": [],
+     "T2": []
+    },
+    "threadRef": {
+     "ai": "codex",
+     "id": "thread-4",
+     "model": "codex-m",
+     "effort": "high"
+    },
+    "taskThreads": {
+     "T1": [
+      {
+       "ai": "codex",
+       "id": "thread-2",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ],
+     "T2": [
+      {
+       "ai": "codex",
+       "id": "thread-4",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ]
+    },
+    "reviewRounds": {},
+    "endedAt": 1046
+   },
+   "final-review": {
+    "nodeId": "final-review",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id8",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1050,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": []
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1048,
+       "limits": null
+      },
+      "slot": "r0",
+      "role": "review",
+      "reviewer": 0,
+      "endedAt": 1052,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1051,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1047,
+    "reviewRounds": {
+     "": {
+      "head": "9bd42f03e7a8a6a4f527737aacded590758939237e1a8f7708eb6e477aff0834",
+      "scope": "full",
+      "reviewers": [
+       [
+        {
+         "ai": "codex",
+         "model": "codex-m",
+         "effort": "high"
+        }
+       ]
+      ],
+      "results": [
+       {
+        "verdict": "pass",
+        "findings": [],
+        "by": "codex-m high"
+       }
+      ]
+     }
+    },
+    "endedAt": 1054
+   },
+   "report": {
+    "nodeId": "report",
+    "status": "done",
+    "attempts": [],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1055,
+    "endedAt": 1057
+   }
+  },
+  "artifacts": [
+   {
+    "id": "chat-v1",
+    "nodeId": "chat",
+    "version": 1,
+    "file": "<root>/docs/old-done-chat-v1.md",
+    "kind": "doc",
+    "active": true,
+    "createdAt": 1010
+   },
+   {
+    "id": "plan-v1",
+    "nodeId": "plan",
+    "version": 1,
+    "file": "<root>/docs/old-done-plan-v1.md",
+    "kind": "plan",
+    "active": true,
+    "tasks": [
+     {
+      "id": "T1",
+      "title": "첫 작업",
+      "body": "첫 작업 본문",
+      "done": "첫 작업이 끝남"
+     },
+     {
+      "id": "T2",
+      "title": "둘째 작업",
+      "body": "둘째 작업 본문",
+      "done": "둘째 작업이 끝남"
+     }
+    ],
+    "createdAt": 1018
+   },
+   {
+    "id": "implement-v1",
+    "nodeId": "implement",
+    "version": 1,
+    "file": "<root>/docs/old-done-implement-v1.md",
+    "kind": "doc",
+    "active": true,
+    "createdAt": 1045
+   },
+   {
+    "id": "final-review-v1",
+    "nodeId": "final-review",
+    "version": 1,
+    "file": "<root>/docs/old-done-final-review-v1.md",
+    "kind": "doc",
+    "active": true,
+    "review": {
+     "verdict": "pass",
+     "findings": 0,
+     "by": [
+      "codex-m high"
+     ]
+    },
+    "createdAt": 1053
+   },
+   {
+    "id": "report-v1",
+    "nodeId": "report",
+    "version": 1,
+    "file": "<root>/docs/old-done-report-v1.md",
+    "kind": "report",
+    "active": true,
+    "createdAt": 1056
+   }
+  ],
+  "chat": [],
+  "decisions": [
+   {
+    "nodeId": "chat",
+    "visit": 1,
+    "action": "confirm",
+    "active": true,
+    "at": 1004
+   },
+   {
+    "nodeId": "approve",
+    "visit": 2,
+    "action": "approve",
+    "artifactVersion": 1,
+    "active": true,
+    "at": 1022
+   }
+  ],
+  "card": "open",
+  "pauseSeq": 2,
+  "createdAt": 1001,
+  "updatedAt": 1798375062533,
+  "worktree": "<home>/.claude-alarm/flows/worktrees/old-done",
+  "branch": "flow/old-done",
+  "baseCommit": "<base>",
+  "finishedAt": 1058
+ },
+ "cleaned": {
+  "id": "old-cleaned",
+  "rev": 59,
+  "defId": "sdd",
+  "defName": "SDD",
+  "definition": {
+   "id": "sdd",
+   "name": "SDD",
+   "preset": true,
+   "nodes": [
+    {
+     "id": "chat",
+     "kind": "chat",
+     "label": "Design",
+     "x": 0,
+     "y": 0,
+     "roles": [
+      {
+       "ai": "claude",
+       "model": "claude-m",
+       "effort": "low"
+      }
+     ]
+    },
+    {
+     "id": "plan",
+     "kind": "write",
+     "label": "Write plan",
+     "x": 240,
+     "y": 0,
+     "write": {
+      "plan": true
+     },
+     "roles": [
+      {
+       "ai": "claude",
+       "model": "claude-m",
+       "effort": "low"
+      }
+     ]
+    },
+    {
+     "id": "approve",
+     "kind": "approve",
+     "label": "Approve plan",
+     "x": 480,
+     "y": 0,
+     "approve": {
+      "reworkTo": "plan"
+     }
+    },
+    {
+     "id": "implement",
+     "kind": "implement",
+     "label": "Implement",
+     "x": 720,
+     "y": 0,
+     "implement": {
+      "mode": "sequential",
+      "taskReview": {
+       "reviewers": [
+        [
+         {
+          "ai": "codex",
+          "model": "codex-m",
+          "effort": "high"
+         }
+        ]
+       ],
+       "maxRework": 2
+      }
+     },
+     "roles": [
+      {
+       "ai": "codex",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ]
+    },
+    {
+     "id": "final-review",
+     "kind": "review",
+     "label": "Final review",
+     "x": 960,
+     "y": 0,
+     "review": {
+      "reworkTo": "implement",
+      "maxRework": 2
+     },
+     "roles": [
+      {
+       "ai": "codex",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ]
+    },
+    {
+     "id": "report",
+     "kind": "report",
+     "label": "Report",
+     "x": 1200,
+     "y": 0
+    }
+   ],
+   "edges": [
+    {
+     "from": "chat",
+     "to": "plan",
+     "kind": "next"
+    },
+    {
+     "from": "plan",
+     "to": "approve",
+     "kind": "next"
+    },
+    {
+     "from": "approve",
+     "to": "implement",
+     "kind": "next"
+    },
+    {
+     "from": "implement",
+     "to": "final-review",
+     "kind": "next"
+    },
+    {
+     "from": "final-review",
+     "to": "report",
+     "kind": "next"
+    },
+    {
+     "from": "approve",
+     "to": "plan",
+     "kind": "reject"
+    },
+    {
+     "from": "final-review",
+     "to": "implement",
+     "kind": "reject"
+    }
+   ]
+  },
+  "instruction": "할 일",
+  "repoId": "repo",
+  "repoKey": "<repo key>",
+  "repoPath": "<root>/repo",
+  "docDirId": "docs",
+  "docDirPath": "<root>/docs",
+  "status": "done",
+  "current": null,
+  "steps": {
+   "chat": {
+    "nodeId": "chat",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id10",
+      "ai": "claude",
+      "model": "claude-m",
+      "effort": "low",
+      "roleIndex": 0,
+      "startedAt": 1065,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": [
+        "chat-v1"
+       ]
+      },
+      "limitBefore": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1063,
+       "limits": null
+      },
+      "endedAt": 1067,
+      "limitAfter": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1066,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1060,
+    "threadRef": {
+     "ai": "claude",
+     "id": "thread-7",
+     "model": "claude-m",
+     "effort": "low"
+    },
+    "endedAt": 1069
+   },
+   "plan": {
+    "nodeId": "plan",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id11",
+      "ai": "claude",
+      "model": "claude-m",
+      "effort": "low",
+      "roleIndex": 0,
+      "startedAt": 1073,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": [
+        "plan-v1"
+       ]
+      },
+      "limitBefore": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1071,
+       "limits": null
+      },
+      "endedAt": 1075,
+      "limitAfter": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1074,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1070,
+    "threadRef": {
+     "ai": "claude",
+     "id": "thread-8",
+     "model": "claude-m",
+     "effort": "low"
+    },
+    "endedAt": 1077
+   },
+   "approve": {
+    "nodeId": "approve",
+    "status": "done",
+    "attempts": [],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1078,
+    "endedAt": 1081
+   },
+   "implement": {
+    "nodeId": "implement",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id12",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1085,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [
+        "<commit 1>"
+       ],
+       "artifactIds": [],
+       "headBefore": "<base>",
+       "base": "<base>"
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1083,
+       "limits": null
+      },
+      "taskId": "T1",
+      "role": "implement",
+      "endedAt": 1087,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1086,
+       "limits": null
+      },
+      "report": "implement answer 9",
+      "outcome": "completed"
+     },
+     {
+      "no": 2,
+      "id": "id13",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1090,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": []
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1088,
+       "limits": null
+      },
+      "taskId": "T1",
+      "slot": "r0",
+      "role": "review",
+      "reviewer": 0,
+      "endedAt": 1092,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1091,
+       "limits": null
+      },
+      "outcome": "completed"
+     },
+     {
+      "no": 3,
+      "id": "id14",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1095,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [
+        "<commit 2>"
+       ],
+       "artifactIds": [],
+       "headBefore": "<commit 1>",
+       "base": "<commit 1>"
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1093,
+       "limits": null
+      },
+      "taskId": "T2",
+      "role": "implement",
+      "endedAt": 1097,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1096,
+       "limits": null
+      },
+      "report": "implement answer 11",
+      "outcome": "completed"
+     },
+     {
+      "no": 4,
+      "id": "id15",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1100,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": []
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1098,
+       "limits": null
+      },
+      "taskId": "T2",
+      "slot": "r0",
+      "role": "review",
+      "reviewer": 0,
+      "endedAt": 1102,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1101,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [
+     "T1",
+     "T2"
+    ],
+    "startedAt": 1082,
+    "repoSnapshot": "f5eaebd03c046b741623699402c45b03e165c4654f8d44a56f2876645534da59",
+    "helperNotes": {
+     "T1": [],
+     "T2": []
+    },
+    "threadRef": {
+     "ai": "codex",
+     "id": "thread-11",
+     "model": "codex-m",
+     "effort": "high"
+    },
+    "taskThreads": {
+     "T1": [
+      {
+       "ai": "codex",
+       "id": "thread-9",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ],
+     "T2": [
+      {
+       "ai": "codex",
+       "id": "thread-11",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ]
+    },
+    "reviewRounds": {},
+    "endedAt": 1104
+   },
+   "final-review": {
+    "nodeId": "final-review",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id16",
+      "ai": "codex",
+      "model": "codex-m",
+      "effort": "high",
+      "roleIndex": 0,
+      "startedAt": 1108,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": []
+      },
+      "limitBefore": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1106,
+       "limits": null
+      },
+      "slot": "r0",
+      "role": "review",
+      "reviewer": 0,
+      "endedAt": 1110,
+      "limitAfter": {
+       "ai": "codex",
+       "model": "codex-m",
+       "readAt": 1109,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1105,
+    "reviewRounds": {
+     "": {
+      "head": "5f7543e155f7a432cec38400f19e45cba2b52fc991d039587e869544e9ffe6c0",
+      "scope": "full",
+      "reviewers": [
+       [
+        {
+         "ai": "codex",
+         "model": "codex-m",
+         "effort": "high"
+        }
+       ]
+      ],
+      "results": [
+       {
+        "verdict": "pass",
+        "findings": [],
+        "by": "codex-m high"
+       }
+      ]
+     }
+    },
+    "endedAt": 1112
+   },
+   "report": {
+    "nodeId": "report",
+    "status": "done",
+    "attempts": [],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1113,
+    "endedAt": 1115
+   }
+  },
+  "artifacts": [
+   {
+    "id": "chat-v1",
+    "nodeId": "chat",
+    "version": 1,
+    "file": "<root>/docs/old-cleaned-chat-v1.md",
+    "kind": "doc",
+    "active": true,
+    "createdAt": 1068
+   },
+   {
+    "id": "plan-v1",
+    "nodeId": "plan",
+    "version": 1,
+    "file": "<root>/docs/old-cleaned-plan-v1.md",
+    "kind": "plan",
+    "active": true,
+    "tasks": [
+     {
+      "id": "T1",
+      "title": "첫 작업",
+      "body": "첫 작업 본문",
+      "done": "첫 작업이 끝남"
+     },
+     {
+      "id": "T2",
+      "title": "둘째 작업",
+      "body": "둘째 작업 본문",
+      "done": "둘째 작업이 끝남"
+     }
+    ],
+    "createdAt": 1076
+   },
+   {
+    "id": "implement-v1",
+    "nodeId": "implement",
+    "version": 1,
+    "file": "<root>/docs/old-cleaned-implement-v1.md",
+    "kind": "doc",
+    "active": true,
+    "createdAt": 1103
+   },
+   {
+    "id": "final-review-v1",
+    "nodeId": "final-review",
+    "version": 1,
+    "file": "<root>/docs/old-cleaned-final-review-v1.md",
+    "kind": "doc",
+    "active": true,
+    "review": {
+     "verdict": "pass",
+     "findings": 0,
+     "by": [
+      "codex-m high"
+     ]
+    },
+    "createdAt": 1111
+   },
+   {
+    "id": "report-v1",
+    "nodeId": "report",
+    "version": 1,
+    "file": "<root>/docs/old-cleaned-report-v1.md",
+    "kind": "report",
+    "active": true,
+    "createdAt": 1114
+   }
+  ],
+  "chat": [],
+  "decisions": [
+   {
+    "nodeId": "chat",
+    "visit": 1,
+    "action": "confirm",
+    "active": true,
+    "at": 1062
+   },
+   {
+    "nodeId": "approve",
+    "visit": 2,
+    "action": "approve",
+    "artifactVersion": 1,
+    "active": true,
+    "at": 1080
+   }
+  ],
+  "card": "open",
+  "pauseSeq": 2,
+  "createdAt": 1059,
+  "updatedAt": 1798375065385,
+  "baseCommit": "<base>",
+  "finishedAt": 1116,
+  "lastCommit": "<commit 2>"
+ },
+ "waiting": {
+  "id": "old-waiting",
+  "rev": 17,
+  "defId": "sdd",
+  "defName": "SDD",
+  "definition": {
+   "id": "sdd",
+   "name": "SDD",
+   "preset": true,
+   "nodes": [
+    {
+     "id": "chat",
+     "kind": "chat",
+     "label": "Design",
+     "x": 0,
+     "y": 0,
+     "roles": [
+      {
+       "ai": "claude",
+       "model": "claude-m",
+       "effort": "low"
+      }
+     ]
+    },
+    {
+     "id": "plan",
+     "kind": "write",
+     "label": "Write plan",
+     "x": 240,
+     "y": 0,
+     "write": {
+      "plan": true
+     },
+     "roles": [
+      {
+       "ai": "claude",
+       "model": "claude-m",
+       "effort": "low"
+      }
+     ]
+    },
+    {
+     "id": "approve",
+     "kind": "approve",
+     "label": "Approve plan",
+     "x": 480,
+     "y": 0,
+     "approve": {
+      "reworkTo": "plan"
+     }
+    },
+    {
+     "id": "implement",
+     "kind": "implement",
+     "label": "Implement",
+     "x": 720,
+     "y": 0,
+     "implement": {
+      "mode": "sequential",
+      "taskReview": {
+       "reviewers": [
+        [
+         {
+          "ai": "codex",
+          "model": "codex-m",
+          "effort": "high"
+         }
+        ]
+       ],
+       "maxRework": 2
+      }
+     },
+     "roles": [
+      {
+       "ai": "codex",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ]
+    },
+    {
+     "id": "final-review",
+     "kind": "review",
+     "label": "Final review",
+     "x": 960,
+     "y": 0,
+     "review": {
+      "reworkTo": "implement",
+      "maxRework": 2
+     },
+     "roles": [
+      {
+       "ai": "codex",
+       "model": "codex-m",
+       "effort": "high"
+      }
+     ]
+    },
+    {
+     "id": "report",
+     "kind": "report",
+     "label": "Report",
+     "x": 1200,
+     "y": 0
+    }
+   ],
+   "edges": [
+    {
+     "from": "chat",
+     "to": "plan",
+     "kind": "next"
+    },
+    {
+     "from": "plan",
+     "to": "approve",
+     "kind": "next"
+    },
+    {
+     "from": "approve",
+     "to": "implement",
+     "kind": "next"
+    },
+    {
+     "from": "implement",
+     "to": "final-review",
+     "kind": "next"
+    },
+    {
+     "from": "final-review",
+     "to": "report",
+     "kind": "next"
+    },
+    {
+     "from": "approve",
+     "to": "plan",
+     "kind": "reject"
+    },
+    {
+     "from": "final-review",
+     "to": "implement",
+     "kind": "reject"
+    }
+   ]
+  },
+  "instruction": "할 일",
+  "repoId": "repo",
+  "repoKey": "<repo key>",
+  "repoPath": "<root>/repo",
+  "docDirId": "docs",
+  "docDirPath": "<root>/docs",
+  "status": "awaiting",
+  "current": "approve",
+  "steps": {
+   "chat": {
+    "nodeId": "chat",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id18",
+      "ai": "claude",
+      "model": "claude-m",
+      "effort": "low",
+      "roleIndex": 0,
+      "startedAt": 1123,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": [
+        "chat-v1"
+       ]
+      },
+      "limitBefore": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1121,
+       "limits": null
+      },
+      "endedAt": 1125,
+      "limitAfter": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1124,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1118,
+    "threadRef": {
+     "ai": "claude",
+     "id": "thread-14",
+     "model": "claude-m",
+     "effort": "low"
+    },
+    "endedAt": 1127
+   },
+   "plan": {
+    "nodeId": "plan",
+    "status": "done",
+    "attempts": [
+     {
+      "no": 1,
+      "id": "id19",
+      "ai": "claude",
+      "model": "claude-m",
+      "effort": "low",
+      "roleIndex": 0,
+      "startedAt": 1131,
+      "handles": [],
+      "termination": "confirmed",
+      "checkpoint": {
+       "commits": [],
+       "artifactIds": [
+        "plan-v1"
+       ]
+      },
+      "limitBefore": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1129,
+       "limits": null
+      },
+      "endedAt": 1133,
+      "limitAfter": {
+       "ai": "claude",
+       "model": "claude-m",
+       "readAt": 1132,
+       "limits": null
+      },
+      "outcome": "completed"
+     }
+    ],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1128,
+    "threadRef": {
+     "ai": "claude",
+     "id": "thread-15",
+     "model": "claude-m",
+     "effort": "low"
+    },
+    "endedAt": 1135
+   },
+   "approve": {
+    "nodeId": "approve",
+    "status": "awaiting",
+    "attempts": [],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": [],
+    "startedAt": 1136,
+    "pause": {
+     "kind": "approve",
+     "artifactId": "plan-v1",
+     "artifactVersion": 1,
+     "tasks": [
+      {
+       "id": "T1",
+       "title": "첫 작업",
+       "body": "첫 작업 본문",
+       "done": "첫 작업이 끝남"
+      },
+      {
+       "id": "T2",
+       "title": "둘째 작업",
+       "body": "둘째 작업 본문",
+       "done": "둘째 작업이 끝남"
+      }
+     ],
+     "visit": 2,
+     "since": 1137
+    }
+   },
+   "implement": {
+    "nodeId": "implement",
+    "status": "pending",
+    "attempts": [],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": []
+   },
+   "final-review": {
+    "nodeId": "final-review",
+    "status": "pending",
+    "attempts": [],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": []
+   },
+   "report": {
+    "nodeId": "report",
+    "status": "pending",
+    "attempts": [],
+    "reworkCount": 0,
+    "reworkExtra": 0,
+    "taskRework": {},
+    "tasksDone": []
+   }
+  },
+  "artifacts": [
+   {
+    "id": "chat-v1",
+    "nodeId": "chat",
+    "version": 1,
+    "file": "<root>/docs/old-waiting-chat-v1.md",
+    "kind": "doc",
+    "active": true,
+    "createdAt": 1126
+   },
+   {
+    "id": "plan-v1",
+    "nodeId": "plan",
+    "version": 1,
+    "file": "<root>/docs/old-waiting-plan-v1.md",
+    "kind": "plan",
+    "active": true,
+    "tasks": [
+     {
+      "id": "T1",
+      "title": "첫 작업",
+      "body": "첫 작업 본문",
+      "done": "첫 작업이 끝남"
+     },
+     {
+      "id": "T2",
+      "title": "둘째 작업",
+      "body": "둘째 작업 본문",
+      "done": "둘째 작업이 끝남"
+     }
+    ],
+    "createdAt": 1134
+   }
+  ],
+  "chat": [],
+  "decisions": [
+   {
+    "nodeId": "chat",
+    "visit": 1,
+    "action": "confirm",
+    "active": true,
+    "at": 1120
+   }
+  ],
+  "card": "open",
+  "pauseSeq": 2,
+  "createdAt": 1117,
+  "updatedAt": 1798375065754,
+  "worktree": "<home>/.claude-alarm/flows/worktrees/old-waiting",
+  "branch": "flow/old-waiting",
+  "baseCommit": "<base>"
+ }
+}
