@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { flowCard } from '../src/flow/card.js';
 import type { FlowRun, LimitWait, Pause, TaskPause } from '../src/flow/types.js';
 import { openDashboard, session } from './helpers/dashboard.js';
@@ -376,17 +375,9 @@ const cells = (page: any, id = 'run:r1') => [...row(page, id).querySelectorAll('
 
 test('the implementation is five times as wide in the list and fills with its tasks', async () => {
   const page = await openRoutines({ language: 'ko', runs: [counted(5, 12)] });
-  assert.deepEqual(cells(page).filter(([look]) => look.includes('run')), [['run part', '--w:5;--p:42%']]);
+  assert.deepEqual(cells(page).filter(([look]) => look.includes('run')), [['run counted', '--w:5;--p:42%']]);
   await page.push(later(counted(0, 12)));
-  assert.deepEqual(cells(page).filter(([look]) => look.includes('run')), [['run part', '--w:5;--p:0%']]);
-});
-
-// happy-dom lays nothing out, so a box that a rule of another sheet adds to the cell shows only in the CSS
-test('the partly filled cell takes no padding or border from the global .part', () => {
-  const css = fs.readFileSync(new URL('../src/dashboard/css/run.css', import.meta.url), 'utf8');
-  const rule = /^\.mini b\.part \{([^}]*)\}/m.exec(css)![1];
-  assert.match(rule, /(^|;)\s*padding:\s*0\s*;/);
-  assert.match(rule, /(^|;)\s*border:\s*0\s*;/);
+  assert.deepEqual(cells(page).filter(([look]) => look.includes('run')), [['run counted', '--w:5;--p:0%']]);
 });
 
 test('without a count the whole implementation is painted', async () => {
@@ -400,7 +391,7 @@ test('an implementation that waits fills in the colour of waiting', async () => 
   const run = parallel({ T2: { kind: 'merge_conflict', files: ['a'] } as any });
   run.steps.implement.tasks!.T1.status = 'merged';
   const page = await openRoutines({ language: 'ko', runs: [run] });
-  assert.deepEqual(cells(page).filter(([look]) => look.includes('wait')), [['wait part', '--w:5;--p:50%']]);
+  assert.deepEqual(cells(page).filter(([look]) => look.includes('wait')), [['wait counted', '--w:5;--p:50%']]);
 });
 
 test('of two implementations both are wide and only the present one fills', () => {
@@ -408,7 +399,7 @@ test('of two implementations both are wide and only the present one fills', () =
     .map(([id, phase, kind, fill]) => ({ id, label: id, phase, kind, fill }));
   assert.equal(miniStripHtml(path, { done: 1, total: 4 }), '<span class="mini" aria-hidden="true">'
     + '<i style="--n:1"><b class="done"></b></i>'
-    + '<i style="--n:10"><b class="done" style="--w:5"></b><b class="run part" style="--w:5;--p:25%"></b></i></span>');
+    + '<i style="--n:10"><b class="done" style="--w:5"></b><b class="run counted" style="--w:5;--p:25%"></b></i></span>');
 });
 
 const side = (page: any, id = 'run:r1') => row(page, id).querySelector('[role="img"]');

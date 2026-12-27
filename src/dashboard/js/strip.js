@@ -20,7 +20,7 @@ export function miniStripHtml(path, tasks) {
     const width = widthOf(step);
     if (width === 1) return `<b class="${step.fill}"></b>`;
     const share = tasks && isCurrent(step) ? Math.round((tasks.done / tasks.total) * 100) : null;
-    return `<b class="${step.fill}${share === null ? '' : ' part'}" style="--w:${width}${share === null ? '' : `;--p:${share}%`}"></b>`;
+    return `<b class="${step.fill}${share === null ? '' : ' counted'}" style="--w:${width}${share === null ? '' : `;--p:${share}%`}"></b>`;
   };
   const groups = phasesOf(path).map(({ steps }) =>
     `<i style="--n:${steps.reduce((sum, step) => sum + widthOf(step), 0)}">${steps.map(cellHtml).join('')}</i>`);
