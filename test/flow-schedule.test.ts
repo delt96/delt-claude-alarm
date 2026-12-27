@@ -45,6 +45,33 @@ test('a paused task keeps its files but frees its slot', () => {
   assert.deepEqual(pickStartable(tasks, states, 2, none), ['T3', 'T4']);
 });
 
+test('tasks in different repositories never overlap, with the same path or without 파일', () => {
+  const inRepo = (repoId: string, t: PlanTask): PlanTask => ({ ...t, repoId });
+  const tasks = [
+    inRepo('be', task('T1', ['src/a.ts'], [])),
+    inRepo('fe', task('T2', ['src/a.ts'], [])),
+    inRepo('be', task('T3', ['src/a.ts'], [])),
+    inRepo('lcom', task('T4', undefined, [])),
+  ];
+  assert.deepEqual(pickStartable(tasks, {}, 4, none), ['T1', 'T2', 'T4']);
+  const states = { T1: state('running', { worktree: 'w' }) };
+  assert.deepEqual(pickStartable(tasks, states, 4, none), ['T2', 'T4']);
+});
+
+test('a dependency in another repository still has to be merged first', () => {
+  const tasks: PlanTask[] = [
+    { ...task('T1', ['a'], []), repoId: 'be' },
+    { ...task('T2', ['b'], ['T1']), repoId: 'fe' },
+    { ...task('T3', ['c']), repoId: 'lcom' },
+  ];
+  assert.deepEqual(pickStartable(tasks, {}, 3, none), ['T1']);
+  for (const status of ['running', 'reviewing', 'merge_wait'] as const) {
+    assert.deepEqual(pickStartable(tasks, { T1: state(status, { worktree: 'w' }) }, 3, none), []);
+  }
+  assert.deepEqual(pickStartable(tasks, { T1: state('merged') }, 3, none), ['T2']);
+  assert.deepEqual(pickStartable(tasks, { T1: state('merged'), T2: state('merged') }, 3, none), ['T3']);
+});
+
 test('limited tasks are picked only when asked, and only those that go on by themselves', () => {
   const tasks = ['a', 'b', 'c'].map((f, i) => task('T' + (i + 1), [f], []));
   const waiting = (autoResume?: boolean) => state('limit_wait', {
