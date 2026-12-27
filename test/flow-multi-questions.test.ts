@@ -193,3 +193,15 @@ describe('questions about a run over several repositories', { concurrency: 4 }, 
     assert.deepEqual(reads(await ask(fx, id, CODEX)), ['ai cut', 'ai whole']);
   });
 });
+
+test('a question about a run over several repositories with photos', { todo: 'needs engine.ts to give RunQuestions the photo store' }, async (t) => {
+  const fx = setupMulti(t);
+  const { id } = await fx.start({ photos: [fx.attach()] });
+  await fx.pauseOf(id, 'chat');
+  await fx.engine.cancel(id);
+  await fx.engine.askRun(id, CODEX);
+  await fx.until(id, (r) => r.questions?.at(-1)?.status === 'done');
+  const call = fx.agent.calls.at(-1)!;
+  assert.equal(call.readDirs.at(-1), fx.photos.folder(id));
+  assert.match(call.brief, /저장소는 읽을 수 없지만 붙인 사진은 열 수 있다[^]*\n# 붙인 사진\n/);
+});

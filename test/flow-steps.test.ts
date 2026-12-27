@@ -2326,3 +2326,21 @@ for (const [name, routine] of Object.entries(ROUTINES)) {
     assert.deepEqual(digests(root, runId, calls), WITHOUT_PHOTOS[name].split(' '));
   });
 }
+
+test('report: says how many photos the run has and where they are, and nothing without any', async (t) => {
+  const def = linearDef('photo-report', [{ id: 'chat', kind: 'chat', ai: 'claude' }, { id: 'report', kind: 'report' }]);
+  for (const withPhotos of [false, true]) {
+    const fx = setup(t, { defs: [def] });
+    const { id } = await fx.start({ defId: def.id, ...(withPhotos && { photos: [fx.attach('one'), fx.attach('two')] }) });
+    await fx.pauseOf(id, 'chat');
+    if (withPhotos) {
+      await fx.engine.chatSend(id, 'chat', '', undefined, [fx.attach('three')]);
+      await fx.until(id, (r) => r.chat.length === 2 && r.steps.chat.pause?.kind === 'chat');
+    }
+    await fx.confirmChat(id);
+    const run = await fx.until(id, (r) => r.status === 'done');
+    const text = fx.readDoc(run.artifacts.find((a) => a.kind === 'report')!.file);
+    const line = withPhotos ? `붙인 사진: 3장 (${fx.photos.folder(id)})\n\n` : '';
+    assert.ok(text.includes(`## 작업 지시\n\n할 일\n\n${line}## 산출물\n`), text);
+  }
+});

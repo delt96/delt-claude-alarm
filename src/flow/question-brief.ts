@@ -1,4 +1,5 @@
 import { mainPath } from './definition.js';
+import { messageText } from './photos.js';
 import { roleLabel } from './roles.js';
 import { findRepo, isStarted } from './run-repos.js';
 import { BRIEF_HEAD, clipReport, implementationSummary, join, planTasksOf, shareLimit } from './steps.js';
@@ -121,6 +122,13 @@ const CODE: Record<QuestionRead['code'], string> = {
   gone: '저장소를 읽을 수 없다. 아래 기록만 보고 답한다.',
 };
 
+// Its photo folder is given to the call even where the repository is not.
+const CODE_WITH_PHOTOS: Partial<typeof CODE> = {
+  ai: '저장소는 읽을 수 없지만 붙인 사진은 열 수 있다. 사진 말고는 아래 기록만 보고 답한다.',
+  gone: '저장소는 읽을 수 없지만 붙인 사진은 열 수 있다. 사진 말고는 아래 기록만 보고 답한다.',
+};
+const codeText = (code: QuestionRead['code'], photos: string) => (photos && CODE_WITH_PHOTOS[code]) || CODE[code];
+
 const COULD_READ: Record<QuestionRead['code'], string> = {
   worktree: '이 실행의 작업 폴더(실행이 끝난 때의 코드)',
   repo: '저장소의 그때 코드(실행이 끝난 뒤에 바뀌었을 수 있음)',
@@ -175,9 +183,9 @@ function branchGone(changes: RunChanges, recorded?: string): string {
   return `이 실행의 작업 폴더와 브랜치는 정리해서 없다. 기록에 나오는 브랜치 이름으로는 찾을 수 없${last === undefined ? '다' : `고 마지막 커밋 ${last}만 남아 있다`}.`;
 }
 
-function readable(run: FlowRun, read: QuestionRead, changes: RunChanges, changesFile?: string): string {
+function readable(run: FlowRun, read: QuestionRead, changes: RunChanges, photos: string, changesFile?: string): string {
   return [
-    CODE[read.code],
+    codeText(read.code, photos),
     ...(run.baseCommit !== undefined && run.branch === undefined ? [branchGone(changes, run.lastCommit)] : []),
     ...(changesFile === undefined ? [] : [`코드 변경 전체는 ${changesFile}에 있다. 크면 나눠 읽거나 검색한다.`]),
     ...(changesFile !== undefined && changes.kind === 'found' && !changes.whole
@@ -210,10 +218,10 @@ function repoLines(run: FlowRun, { read, folder, changes }: RepoMaterial): strin
   ].join('\n  - ');
 }
 
-function readableRepos(run: FlowRun, read: QuestionRead, repos: RepoMaterial[], changesFile?: string): string {
+function readableRepos(run: FlowRun, read: QuestionRead, repos: RepoMaterial[], photos: string, changesFile?: string): string {
   const any = repos.some(({ folder }) => folder !== undefined);
   return [
-    any ? '지금 폴더는 질문용 폴더라 코드가 없다. 코드는 아래에 저장소마다 적은 폴더에서 절대 경로로 읽는다.' : CODE[read.code],
+    any ? '지금 폴더는 질문용 폴더라 코드가 없다. 코드는 아래에 저장소마다 적은 폴더에서 절대 경로로 읽는다.' : codeText(read.code, photos),
     ...(read.code === 'ai' ? [] : ['아래에 읽을 폴더로 적지 않은 저장소와 작업 폴더(worktree)는 기록에 경로가 나와도 읽지 않는다. 병렬 작업의 작업 폴더도 마찬가지다.']),
     ...repos.map((repo) => repoLines(run, repo)),
     ...(changesFile === undefined ? [] : [`코드 변경은 ${changesFile}에 저장소별로 나눠 두었다. 크면 나눠 읽거나 검색한다.`]),
@@ -286,8 +294,8 @@ function documents(run: FlowRun, readDoc: ReadDoc, share: number): string {
 }
 
 function talk(run: FlowRun, share: number): string {
-  return latest(run.chat.map(({ nodeId, role, text }) =>
-    `## ${role === 'user' ? '사용자' : 'AI'} (${labelOf(run, nodeId)})\n${clipReport(text, 4_000 * share)}`), 15_000 * share);
+  return latest(run.chat.map(({ nodeId, role, text, photos }) =>
+    `## ${role === 'user' ? '사용자' : 'AI'} (${labelOf(run, nodeId)})\n${clipReport(photos ? messageText(text) : text, 4_000 * share)}`), 15_000 * share);
 }
 
 function decisions(run: FlowRun, share: number): string {
@@ -361,17 +369,19 @@ function* shares(): Generator<{ docs: number; said: number; rest: number }> {
   for (let n = 9; n >= 1; n -= 1) yield { docs: 0, said: 0, rest: n / 10 };
 }
 
-// With maxBytes the record is shortened to fit. The question never is, so the brief can still be longer where it leaves no room.
+// With maxBytes the record is shortened to fit. The question and the photos never are, so the brief can still be longer where they leave no room.
 export function questionBrief(run: FlowRun, about: {
   // repos: runs over several repositories only, which are then told apart instead of by changes.
-  text: string; read: QuestionRead; changes: RunChanges; repos?: RepoMaterial[]; changesFile?: string; readDoc: ReadDoc; maxBytes?: number;
+  // photos: the section of photosSection, '' without one.
+  text: string; read: QuestionRead; changes: RunChanges; repos?: RepoMaterial[]; changesFile?: string; readDoc: ReadDoc; maxBytes?: number; photos?: string;
 }): string {
-  const { text, read, changes, repos, changesFile, readDoc, maxBytes = Infinity } = about;
+  const { text, read, changes, repos, changesFile, readDoc, maxBytes = Infinity, photos = '' } = about;
   const build = ({ docs, said, rest }: { docs: number; said: number; rest: number }) => join([
     BRIEF_HEAD.question,
-    section('읽을 수 있는 것', repos ? readableRepos(run, read, repos, changesFile) : readable(run, read, changes, changesFile)),
+    section('읽을 수 있는 것', repos ? readableRepos(run, read, repos, photos, changesFile) : readable(run, read, changes, photos, changesFile)),
     section('실행', overview(run, repos)),
     section('요청', clipReport(run.instruction, 10_000 * rest)),
+    photos,
     section('문서', documents(run, readDoc, docs)),
     section('대화', talk(run, said)),
     section('결정과 오류', decisions(run, rest)),

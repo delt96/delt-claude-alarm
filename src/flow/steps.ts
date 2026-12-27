@@ -4,7 +4,7 @@ import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult }
 import { mainPath, reviewTargetOf } from './definition.js';
 import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
-import { messageText } from './photos.js';
+import { messageText, photosOf } from './photos.js';
 import { runParallel } from './parallel.js';
 import { openAnswers } from './schedule.js';
 import { findStrays, settleAnswers, strayPause } from './stray.js';
@@ -1636,8 +1636,8 @@ function repoResultLines({ repoId, repoPath, branch, baseCommit }: RunRepo, resu
   ];
 }
 
-// results: by repository id.
-export function buildReport(run: FlowRun, results: Record<string, RepoResult>): string {
+// results: by repository id. photoDir: the folder of the run's photos, undefined without any.
+export function buildReport(run: FlowRun, results: Record<string, RepoResult>, photoDir?: string): string {
   const several = isMultiRepo(run);
   const order = mainPath(run.definition);
   const nodes = new Map(run.definition.nodes.map((n) => [n.id, n]));
@@ -1653,6 +1653,7 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>): 
     '',
     run.instruction,
     '',
+    ...(photoDir === undefined ? [] : [`붙인 사진: ${photosOf(run).length}장 (${photoDir})`, '']),
     '## 산출물',
     '',
   ];
@@ -1736,7 +1737,7 @@ async function reportStep(ctx: StepContext): Promise<StepOutcome> {
   } catch (err) {
     return fail(`커밋 목록을 읽지 못함: ${messageOf(err)}`);
   }
-  return save(ctx, null, { kind: 'report', text: buildReport(ctx.run(), results) }) ?? DONE;
+  return save(ctx, null, { kind: 'report', text: buildReport(ctx.run(), results, ctx.photoDir()) }) ?? DONE;
 }
 
 export const EXECUTORS: Record<StepKind, (ctx: StepContext) => Promise<StepOutcome>> = {

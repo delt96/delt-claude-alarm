@@ -8,6 +8,7 @@ import type { AgentResult } from '../src/flow/agents.js';
 import type { AgentHandle, FlowRun, RunQuestion } from '../src/flow/types.js';
 import { FakeAgent, deferred, rejectsWith, setup, settle, type Fixture, type SetupOptions } from './helpers/flow-engine-fixture.js';
 
+const PENDING_WIRING = { todo: 'needs engine.ts to give RunQuestions the photo store' };
 const ASK = { text: '왜 이렇게 했나요?', ai: 'claude', model: 'claude-m', effort: 'low' } as const;
 const CODEX = { ...ASK, ai: 'codex', model: 'codex-m', effort: 'high' } as const;
 const GEMINI = { ...ASK, ai: 'gemini', model: 'gemini-4-neon-low' } as const;
@@ -451,4 +452,37 @@ test('a question that cannot be saved calls no AI and leaves no file', async (t)
   assert.equal(fx.agent.calls.length, calls);
   assert.equal(fs.existsSync(changesFile(fx, id)), false);
   assert.equal(fx.engine.hasLiveWork(), false);
+});
+
+async function finishedWithPhotos(t: TestContext): Promise<{ fx: Fixture; id: string; files: string[] }> {
+  const fx = setup(t);
+  const { id } = await fx.start({ photos: [fx.attach('one'), fx.attach('two')] });
+  await fx.confirmChat(id);
+  await fx.until(id, (r) => r.finishedAt !== undefined);
+  await fx.waitFor(() => !fx.engine.hasLiveWork());
+  return { fx, id, files: fx.get(id).instructionPhotos!.map((photo) => fx.photos.file(id, photo)) };
+}
+
+test('a question is given the photos of the run and may open their folder', PENDING_WIRING, async (t) => {
+  const { fx, id, files } = await finishedWithPhotos(t);
+  await answered(fx, id, CODEX);
+  const call = fx.agent.calls.at(-1)!;
+  assert.equal(call.readDirs.at(-1), fx.photos.folder(id));
+  assert.ok(call.brief.includes(`- 사진 1: ${files[0]}\n- 사진 2: ${files[1]}\n\n# `), call.brief);
+  assert.match(call.brief, /저장소는 읽을 수 없지만 붙인 사진은 열 수 있다/);
+});
+
+test('a photo that is gone is named as such and the question goes on', PENDING_WIRING, async (t) => {
+  const { fx, id, files } = await finishedWithPhotos(t);
+  fs.rmSync(files[1]);
+  assert.equal((await answered(fx, id)).questions!.at(-1)!.status, 'done');
+  const one = fx.agent.calls.at(-1)!;
+  assert.ok(one.brief.includes(`- 사진 1: ${files[0]}\n- 사진 2: ${files[1]} (파일이 없음)`), one.brief);
+  assert.ok(one.readDirs.includes(fx.photos.folder(id)));
+
+  fs.rmSync(fx.photos.folder(id), { recursive: true });
+  assert.equal((await answered(fx, id)).questions!.at(-1)!.status, 'done');
+  const none = fx.agent.calls.at(-1)!;
+  assert.equal(none.brief.match(/ \(파일이 없음\)/g)?.length, 2);
+  assert.ok(!none.readDirs.includes(fx.photos.folder(id)), JSON.stringify(none.readDirs));
 });
