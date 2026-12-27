@@ -107,6 +107,9 @@ function fresh() {
     runDockShown: null,  // what the buttons there were for
     runNotes: new Set(),  // the waits that a notification was made for
     canConfigure: false,
+    canAttachPhotos: false,  // the hub takes photos of runs
+    lastPhoto: 0,  // the key of the newest attached photo
+    photoPicker: null,  // the place that the file picker was opened for
     routinesOffered: false,
     settingsPane: undefined,  // the tab: 'general' | 'routine' | 'webhook' | 'telegram'
     // What goes wrong there is kept as { text } from the hub, or { key, params }: see request.js.
@@ -135,6 +138,8 @@ function fresh() {
       recheck: false,  // choices that are gone are to be dropped once the routines have been read again
       repoChosen: false,  // the person has checked or added a repository, or pressed a group
       docsShown: false,  // the only document folder is another one than before
+      photos: [],  // the attached ones: see photos.js
+      photoNotices: [],  // why files were left out: { key, params }
       added: [],  // the ids of repositories just added, until the list that holds them has been read
       naming: null,  // the open box that saves the checked repositories as a group: { saving, error }
       starting: false,

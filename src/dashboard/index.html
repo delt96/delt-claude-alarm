@@ -26,6 +26,7 @@
 <link rel="stylesheet" href="/assets/css/rail.css" onerror="needRestart()">
 <link rel="stylesheet" href="/assets/css/pages.css" onerror="needRestart()">
 <link rel="stylesheet" href="/assets/css/edit.css" onerror="needRestart()">
+<link rel="stylesheet" href="/assets/css/photos.css" onerror="needRestart()">
 <!-- blocking="render": the first paint already has the chosen theme and language. -->
 <script type="module" src="/assets/js/boot.js" blocking="render" onerror="needRestart()"></script>
 </head>
@@ -167,6 +168,12 @@ claude-alarm hub start -d</pre>
             </div>
             <label class="lb" for="startRequest" data-t="start.request"></label>
             <textarea class="field" id="startRequest" rows="6" data-t-placeholder="start.requestHint" aria-describedby="startFirstLine" autocomplete="off"></textarea>
+            <div class="photos" id="startPhotos" hidden>
+              <ul class="ph-list" data-photos="list"></ul>
+              <button class="btn" type="button" data-photos="add" hidden><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 7.5 8 12.4a3 3 0 0 1-4.3-4.3l5.2-5.1a2 2 0 0 1 2.9 2.8L6.7 10.9a1 1 0 0 1-1.4-1.4L9.9 5"/></svg><span data-t="photo.add"></span></button>
+              <span class="muted" data-photos="count"></span>
+              <div class="ph-notes" data-photos="notes" role="status"></div>
+            </div>
             <p class="muted" id="startFirstLine" data-t="start.firstLine"></p>
             <div class="lb" id="startRoutineName" data-t="start.routine"></div>
             <div id="startRoutines" role="radiogroup" aria-labelledby="startRoutineName"></div>
@@ -426,5 +433,7 @@ claude-alarm hub start -d</pre>
     <div id="readerFix"></div>
   </footer>
 </dialog>
+
+<input id="photoInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
 </body>
 </html>
