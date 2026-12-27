@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { flowCard } from '../src/flow/card.js';
 import type { FlowRun, LimitWait, Pause, TaskPause } from '../src/flow/types.js';
 import { openDashboard, session } from './helpers/dashboard.js';
@@ -378,6 +379,14 @@ test('the implementation is five times as wide in the list and fills with its ta
   assert.deepEqual(cells(page).filter(([look]) => look.includes('run')), [['run part', '--w:5;--p:42%']]);
   await page.push(later(counted(0, 12)));
   assert.deepEqual(cells(page).filter(([look]) => look.includes('run')), [['run part', '--w:5;--p:0%']]);
+});
+
+// happy-dom lays nothing out, so a box that a rule of another sheet adds to the cell shows only in the CSS
+test('the partly filled cell takes no padding or border from the global .part', () => {
+  const css = fs.readFileSync(new URL('../src/dashboard/css/run.css', import.meta.url), 'utf8');
+  const rule = /^\.mini b\.part \{([^}]*)\}/m.exec(css)![1];
+  assert.match(rule, /(^|;)\s*padding:\s*0\s*;/);
+  assert.match(rule, /(^|;)\s*border:\s*0\s*;/);
 });
 
 test('without a count the whole implementation is painted', async () => {

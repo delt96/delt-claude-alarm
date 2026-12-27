@@ -9,7 +9,8 @@
 .mini b.done { background: color-mix(in srgb, var(--text) 42%, transparent); }
 .mini b.run { --tone: var(--run); background: var(--tone); }
 .mini b.wait { --tone: var(--wait); background: var(--tone); }
-.mini b.part { background: color-mix(in srgb, var(--tone) 28%, transparent); }
+/* edit.css has a global .part with a top padding and border, which would leave the fill no height */
+.mini b.part { padding: 0; border: 0; background: color-mix(in srgb, var(--tone) 28%, transparent); }
 .mini b.part::before { content: ""; display: block; width: var(--p); height: 100%; background: var(--tone); }
 .mini b.fail { background: var(--fail); }
 
