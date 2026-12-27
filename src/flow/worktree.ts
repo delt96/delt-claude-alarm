@@ -47,7 +47,7 @@ const KEPT_BECAUSE: Record<Exclude<KeptReason, 'branch_in_use'>, string> = {
   occupied: '안에 저장소 폴더가 남아 있음',
 };
 
-async function retryHalfWritten<T>(run: () => Promise<T>): Promise<T> {
+export async function retryHalfWritten<T>(run: () => Promise<T>): Promise<T> {
   for (let left = HALF_WRITTEN_RETRIES; ; left--) {
     try {
       return await run();
@@ -70,14 +70,14 @@ function retryHalfWrittenSync<T>(run: () => T): T {
   }
 }
 
-async function gitOnce(cwd: string, args: string[], env?: Record<string, string>): Promise<string> {
+export async function gitOnce(cwd: string, args: string[], env?: Record<string, string>): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...(env && { env: { ...process.env, ...env } }),
   });
   return stdout;
 }
 
-function git(cwd: string, ...args: string[]): Promise<string> {
+export function git(cwd: string, ...args: string[]): Promise<string> {
   return retryHalfWritten(() => gitOnce(cwd, args));
 }
 
@@ -347,14 +347,22 @@ export async function writeDiff(worktree: string, file: string, from: string, to
   });
 }
 
-export async function commitsSince(worktree: string, baseCommit: string): Promise<Array<{ hash: string; subject: string }>> {
-  const log = await git(worktree, 'log', '--reverse', '-z', '--format=%H%x00%s', `${baseCommit}..HEAD`, '--');
+export type CommitLine = { hash: string; subject: string };
+
+/** Oldest first: the commits in head that are in none of exclude */
+export async function listCommits(worktree: string, head: string, exclude: string[], ...options: string[]): Promise<CommitLine[]> {
+  const log = await git(worktree, 'log', '--reverse', '--no-show-signature', '-z', '--format=%H%x00%s', ...options,
+    head, ...exclude.map((commit) => `^${commit}`), '--');
   const fields = log.split('\0');
-  const commits: Array<{ hash: string; subject: string }> = [];
+  const commits: CommitLine[] = [];
   for (let index = 0; index + 1 < fields.length; index += 2) {
     commits.push({ hash: fields[index], subject: fields[index + 1] });
   }
   return commits;
+}
+
+export function commitsSince(worktree: string, baseCommit: string, exclude: string[] = []): Promise<CommitLine[]> {
+  return listCommits(worktree, 'HEAD', [baseCommit, ...exclude]);
 }
 
 export function diffStatSince(worktree: string, baseCommit: string): Promise<string> {

@@ -1,0 +1,231 @@
+import { spawn } from 'node:child_process';
+import { processTreeKiller } from './agents.js';
+import type { RepoPush, RepoTarget, RunRepo } from './types.js';
+import { git, gitOnce, isAncestor, listCommits, retryHalfWritten, type CommitLine } from './worktree.js';
+
+const READ_TIMEOUT_MS = 30_000;
+const READ_TRIES = 3;
+const BRANCH_REF = 'refs/heads/';
+
+export type RemoteRead = { ok: true; commit: string } | { ok: false; error: string };
+export type MergeEdit = { hash: string; subject: string; merge: boolean; diff: string };
+type Merged = Pick<RunRepo, 'baseCommit' | 'mergedUpstream'>;
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+// Exit 1 is how these commands say "there is none"; anything else is a failure.
+async function orNull(run: Promise<string>): Promise<string | null> {
+  try {
+    return (await run).trim() || null;
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return null;
+    throw error;
+  }
+}
+
+function baseOf(repo: Merged): string {
+  if (!repo.baseCommit) throw new Error('The run has no base commit.');
+  return repo.baseCommit;
+}
+
+export async function readTarget(repoPath: string): Promise<RepoTarget | null> {
+  const branch = await orNull(git(repoPath, 'symbolic-ref', '--quiet', '--short', 'HEAD'));
+  if (!branch) return null;
+  const remote = await orNull(git(repoPath, 'config', '--get', `branch.${branch}.remote`));
+  const merge = await orNull(git(repoPath, 'config', '--get', `branch.${branch}.merge`));
+  if (!remote || remote === '.' || !merge?.startsWith(BRANCH_REF)) return null;
+  return { remote, branch: merge.slice(BRANCH_REF.length) };
+}
+
+// GIT_SSH_COMMAND takes the place of what the user has set, so the option that forbids questions is added to that.
+async function sshCommand(worktree: string): Promise<string> {
+  const { GIT_SSH_COMMAND, GIT_SSH } = process.env;
+  const command = GIT_SSH_COMMAND || await orNull(git(worktree, 'config', '--get', 'core.sshCommand'))
+    || (GIT_SSH ? `'${GIT_SSH.replaceAll("'", "'\\''")}'` : 'ssh');
+  return `${command} ${/plink/i.test(command) ? '-batch' : '-o BatchMode=yes'}`;
+}
+
+function remoteGit(cwd: string, args: string[], env: Record<string, string>, timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    // Its own process group outside Windows, so that ending the group also ends the ssh or https helper Git has started.
+    const ownGroup = process.platform !== 'win32';
+    const child = spawn('git', args, {
+      cwd, windowsHide: true, detached: ownGroup, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-4096); });
+    const timer = setTimeout(() => {
+      reject(new Error('제한 시간 안에 원격이 답하지 않음'));
+      child.stdout.destroy();
+      child.stderr.destroy();
+      if (!ownGroup) {
+        // Finding the tree takes seconds on Windows, so the caller does not wait for it.
+        processTreeKiller()(child).catch(() => {});
+      } else if (child.pid !== undefined) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* It has just ended by itself. */ }
+      }
+    }, timeoutMs);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout);
+      else reject(new Error(stderr.trim() || `git ${args[0]} exited with code ${code}`));
+    });
+  });
+}
+
+/** The commit the remote branch is at, with its objects here. Only objects are added: no ref, FETCH_HEAD or file changes. */
+export async function readRemote(
+  worktree: string, target: RepoTarget, opts: { timeoutMs?: number; tries?: number } = {},
+): Promise<RemoteRead> {
+  const { timeoutMs = READ_TIMEOUT_MS, tries = READ_TRIES } = opts;
+  const ref = `${BRANCH_REF}${target.branch}`;
+  let ssh: string | undefined;
+  let error = '';
+  for (let left = tries; left > 0; left--) {
+    try {
+      ssh ??= await sshCommand(worktree);
+      const env = {
+        GIT_TERMINAL_PROMPT: '0',
+        GCM_INTERACTIVE: 'never',
+        // Empty, not unset: Git would go on to core.askPass and SSH_ASKPASS, which can open a window.
+        GIT_ASKPASS: '',
+        GIT_SSH_COMMAND: ssh,
+      };
+      const deadline = Date.now() + timeoutMs;
+      const run = (...args: string[]) => retryHalfWritten(() => remoteGit(worktree, args, env, Math.max(0, deadline - Date.now())));
+
+      const listed = await run('ls-remote', '--', target.remote, ref);
+      // ls-remote also lists refs that only end with the name.
+      const commit = listed.split('\n').map((line) => line.trimEnd().split('\t')).find(([, name]) => name === ref)?.[0];
+      if (!commit) return { ok: false, error: `원격 ${target.remote}에 브랜치 ${target.branch}가 없음` };
+      if (!(await hasCommit(worktree, commit))) {
+        // An empty refmap keeps the tracking refs as they are: two runs that fetch at once would fail on the lock of the same ref.
+        await run('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--no-auto-gc', '--refmap=',
+          '--', target.remote, ref);
+        if (!(await hasCommit(worktree, commit))) throw new Error(`원격 커밋 ${commit.slice(0, 12)}을 받지 못함`);
+      }
+      return { ok: true, commit };
+    } catch (err) {
+      error = messageOf(err);
+    }
+  }
+  return { ok: false, error };
+}
+
+async function hasCommit(worktree: string, commit: string): Promise<boolean> {
+  try {
+    // A partial clone would otherwise go to the remote here, without the time limit.
+    await retryHalfWritten(() => gitOnce(worktree, ['cat-file', '-e', commit], { GIT_NO_LAZY_FETCH: '1' }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The commits of the run itself: neither merges nor what came with them */
+export async function runCommits(worktree: string, repo: Merged, head: string): Promise<CommitLine[]> {
+  return listCommits(worktree, head, [baseOf(repo), ...(repo.mergedUpstream ? [repo.mergedUpstream] : [])], '--no-merges');
+}
+
+/** What to compare HEAD with to see only the changes of the run. mixed: commits from before the run could not be kept out. */
+export async function changeBase(worktree: string, repo: Merged): Promise<{ from: string; exclude: string[]; mixed?: true }> {
+  const base = baseOf(repo);
+  const { mergedUpstream } = repo;
+  if (!mergedUpstream) return { from: base, exclude: [] };
+  const exclude = [mergedUpstream];
+  if (await isAncestor(worktree, base, mergedUpstream)) return { from: mergedUpstream, exclude };
+  const tree = await orNull(git(worktree, 'merge-tree', '--write-tree', '--no-messages', base, mergedUpstream));
+  return tree ? { from: tree, exclude } : { from: mergedUpstream, exclude, mixed: true };
+}
+
+/** The newest commit of the remote branch in head, or the one known so far when that is no step forward */
+export async function nextUpstream(
+  worktree: string, repo: Merged & Pick<RunRepo, 'pushed'>, head: string, remote: string,
+): Promise<string | undefined> {
+  const { mergedUpstream, pushed } = repo;
+  const found = await orNull(git(worktree, 'merge-base', head, remote));
+  if (!found) return mergedUpstream;
+  // From the push on, the remote holds the work of the run itself, and comparing with it would hide that work.
+  if (pushed && await isAncestor(worktree, pushed, found)) return mergedUpstream;
+  for (const known of [baseOf(repo), mergedUpstream]) {
+    if (known && await isAncestor(worktree, found, known)) return mergedUpstream;
+  }
+  return found;
+}
+
+function showCommit(worktree: string, commit: string, merge: boolean): Promise<string> {
+  // The conflict notes of a remerge diff are translated in other locales.
+  return retryHalfWritten(() => gitOnce(worktree, [
+    'show', '--format=', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', ...(merge ? ['--remerge-diff'] : []), commit, '--',
+  ], { LC_ALL: 'C' }));
+}
+
+/** What someone wrote in these commits: every commit that is no merge, and the merges that differ from what Git makes by itself */
+async function editsIn(worktree: string, head: string, exclude: string[]): Promise<{ edits: MergeEdit[]; merges: number }> {
+  const commits = await listCommits(worktree, head, exclude);
+  const merges = new Set((await listCommits(worktree, head, exclude, '--merges')).map(({ hash }) => hash));
+  const edits: MergeEdit[] = [];
+  for (const { hash, subject } of commits) {
+    const merge = merges.has(hash);
+    const diff = await showCommit(worktree, hash, merge);
+    if (!merge || diff) edits.push({ hash, subject, merge, diff });
+  }
+  return { edits, merges: merges.size };
+}
+
+export async function pushOf(
+  worktree: string, repo: Merged & Pick<RunRepo, 'repoId' | 'pushed'>, head: string, remote: RemoteRead,
+): Promise<RepoPush> {
+  const { repoId, pushed } = repo;
+  const result = { repoId, head, remote: remote.ok ? remote.commit : null };
+  if ((await runCommits(worktree, repo, head)).length === 0) return { ...result, status: 'none' };
+  if (!remote.ok) return { ...result, status: 'unread', error: remote.error };
+  if (await isAncestor(worktree, head, remote.commit)) return { ...result, status: 'pushed' };
+  const onlyMerged = pushed !== undefined && await isAncestor(worktree, pushed, remote.commit)
+    && (await editsIn(worktree, head, [pushed, remote.commit])).edits.length === 0;
+  return { ...result, status: onlyMerged ? 'pushed' : 'not_pushed' };
+}
+
+function conflictFiles(diff: string): string[] {
+  const files = new Set<string>();
+  let file = '';
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) file = line;
+    else if (line.startsWith('remerge CONFLICT')) files.add(file);
+  }
+  return [...files];
+}
+
+/** What was done between from and head beside taking over upstream. merged is also true for a fast-forward to it. */
+export async function mergeWork(
+  worktree: string, from: string, head: string, upstream: string | undefined,
+): Promise<{ conflicts: number; merged: boolean; edits: MergeEdit[] }> {
+  const { edits, merges } = await editsIn(worktree, head, [from, ...(upstream ? [upstream] : [])]);
+  const merged = merges > 0
+    || (upstream !== undefined && await isAncestor(worktree, upstream, head) && !(await isAncestor(worktree, upstream, from)));
+  const conflicts = new Set(edits.filter(({ merge }) => merge).flatMap(({ diff }) => conflictFiles(diff))).size;
+  return { conflicts, merged, edits };
+}
+
+export function aheadOf(worktree: string, commit: string, than: string[]): Promise<CommitLine[]> {
+  return listCommits(worktree, commit, than);
+}
+
+export type RemoteOps = {
+  readTarget: typeof readTarget;
+  readRemote: typeof readRemote;
+  runCommits: typeof runCommits;
+  changeBase: typeof changeBase;
+  nextUpstream: typeof nextUpstream;
+  pushOf: typeof pushOf;
+  mergeWork: typeof mergeWork;
+  aheadOf: typeof aheadOf;
+};
+
+export const remoteOps: RemoteOps = { readTarget, readRemote, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf };

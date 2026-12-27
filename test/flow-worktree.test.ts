@@ -67,6 +67,7 @@ test('limits a range to the requested commits and lists commits after the base',
     { hash: second, subject: 'second change' },
   ]);
   assert.deepEqual(await commitsSince(repo, second), []);
+  assert.deepEqual(await commitsSince(repo, base, [first]), [{ hash: second, subject: 'second change' }]);
   const stat = await diffStatSince(repo, base);
   assert.match(stat, /first\.txt/);
   assert.match(stat, /second\.txt/);

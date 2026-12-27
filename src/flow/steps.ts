@@ -19,7 +19,7 @@ import type {
   ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, LimitWait, Pause, PlanTask, ReviewFinding,
   ReviewRound, RoleList, RuledFinding, Ruling, RunRepo, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
-import type { WorktreeOps } from './worktree.js';
+import type { CommitLine, WorktreeOps } from './worktree.js';
 
 export { lastCheckpoint };
 
@@ -216,7 +216,6 @@ async function inEveryRepo<R extends { repoId: string }, T>(repos: R[], read: (r
 }
 
 type DiffText = { text: string; files?: ReviewFiles };
-type CommitLine = { hash: string; subject: string };
 
 const commitLines = (commits: CommitLine[]) => commits.map(({ hash, subject }) => `- ${short(hash)} ${subject}`).join('\n') || '(없음)';
 
