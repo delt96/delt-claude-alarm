@@ -57,7 +57,7 @@ export type StepNode = {
 
 export type Edge = { from: string; to: string; kind: 'next' | 'reject' };
 export type FlowDefinition = { id: string; name: string; preset: boolean; nodes: StepNode[]; edges: Edge[]; conductor?: ConductorSetup };
-export type PlanTask = { id: string; title: string; body: string; done: string; deps?: string[]; files?: string[]; marks?: string[] };
+export type PlanTask = { id: string; title: string; body: string; done: string; deps?: string[]; files?: string[]; marks?: string[]; repoId?: string };
 
 export type StepStatus = 'pending' | 'running' | 'awaiting' | 'done' | 'failed' | 'skipped' | 'cancelled' | 'aborted' | 'limit_wait';
 export type RunStatus = 'running' | 'awaiting' | 'done' | 'failed' | 'cancelled' | 'aborted';
@@ -84,6 +84,9 @@ export type RoleOverride = { roles: RoleList; use?: Assignee; ignoreLimit?: true
 
 export type AttemptRole = 'implement' | 'review' | 'fix' | 'conductor' | 'helper' | 'judge';
 
+// commits: what this call left in the repository, kept apart because a hash means nothing in another one.
+export type RepoWork = { headBefore: string; status: 'pending' | 'committed' | 'unchanged'; commits: string[] };
+
 export type Attempt = {
   no: number;
   id: string;
@@ -91,6 +94,9 @@ export type Attempt = {
   model?: string;
   effort?: string;
   taskId?: string;
+  repoId?: string; // Runs with several repositories only: the one this call works in.
+  // Keyed by repository id: a call that may change every repository. pendingCommit stays until none of them is pending.
+  repoWork?: Record<string, RepoWork>;
   // Absent on runs saved before roles were recorded.
   role?: AttemptRole;
   slot?: string; // Concurrent calls in the same lane, such as r0 and r1.
@@ -281,6 +287,20 @@ export type RunQuestion = {
   termination: Attempt['termination'];
 };
 
+export type RunRepo = {
+  repoId: string;
+  repoKey: string;
+  repoPath: string;
+  // planned: about to be made or being made, with the paths it will have. cleaned: worktree and branch are gone.
+  state: 'planned' | 'ready' | 'cleaned';
+  worktree?: string;
+  branch?: string;
+  baseCommit?: string;
+  lastCommit?: string;
+  // Tip of the run branch that the hub made or a person approved. Never copy the current HEAD here: anything else on the branch must stay visible as unapproved.
+  confirmedHead?: string;
+};
+
 // finishedAt marks a run the user can no longer resume (done, cancelled, user-aborted); a run aborted by
 // restart recovery has no finishedAt and waits for the user. The in-flight "busy" flag lives in engine
 // memory only: persisted, it would survive a hub crash and turn every later request into a 409.
@@ -294,6 +314,11 @@ export type FlowRun = {
   repoId: string;
   repoKey: string;
   repoPath?: string;
+  // Only in runs with two or more repositories. There repoId, repoKey and repoPath name the first one, baseCommit and lastCommit stay
+  // empty, worktree is the plain folder around the worktrees (set once the start is complete) and branch stays until that folder is gone too.
+  repos?: RunRepo[];
+  repoGroupName?: string;
+  folderIds?: Record<string, string>; // Keyed by path: the identity of each folder the hub made for this run.
   docDirId: string;
   docDirPath?: string;
   baseCommit?: string;
