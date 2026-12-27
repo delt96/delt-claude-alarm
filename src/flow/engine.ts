@@ -702,9 +702,10 @@ export class FlowEngine extends EventEmitter {
   }
 
   private noteLeftover(runId: string, reason: string, repoId?: string): void {
+    const folders = [this.wt.runLocation(runId, repoId).worktree, this.wt.tasksFolder(runId, repoId)].filter((folder) => fs.existsSync(folder));
     this.write(runId, (r) => {
       this.dropLeftover(r, repoId);
-      (r.leftovers ??= []).push({ ...(repoId !== undefined && { repoId }), reason });
+      (r.leftovers ??= []).push({ ...(repoId !== undefined && { repoId }), folders, reason });
     });
   }
 
@@ -893,7 +894,8 @@ export class FlowEngine extends EventEmitter {
         }
         if (recovering || hasOpenCalls(run)) await this.inspect(run.id);
         // Finished ones too: what their start had to leave may be removable by now.
-        if (isMultiRepo(run) && isStartUnfinished(run)) await this.whileMaking(run.id, () => this.discardStart(run.id));
+        // Not once the engine stops: stop() waits only for what had begun by then, and another engine may take over the files.
+        if (!this.stopped && isMultiRepo(run) && isStartUnfinished(run)) await this.whileMaking(run.id, () => this.discardStart(run.id));
       } catch (err) {
         problems.push(`${run.id}: ${messageOf(err)}`);
       }

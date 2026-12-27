@@ -4,9 +4,10 @@ import { describe, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { FlowError } from '../src/flow/errors.js';
 import { EXECUTORS, type StepContext } from '../src/flow/steps.js';
 import type { FlowDefinition, FlowRun, StepNode } from '../src/flow/types.js';
-import { folderIdOf, repositoryKey, runLocation, tasksFolder } from '../src/flow/worktree.js';
+import { WORKTREE_IN_USE, folderIdOf, repositoryKey, runLocation, tasksFolder } from '../src/flow/worktree.js';
 import { FLOW_DIR } from '../src/shared/constants.js';
 import { deferred, emptyStep, linearDef, rejectsWith, seedRun, settle } from './helpers/flow-engine-fixture.js';
 import { commitFile, git, makeRepo, restartMulti, setupMulti, type MultiFixture } from './helpers/flow-multi-fixture.js';
@@ -196,8 +197,8 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     const { id } = await fx.start();
     await fx.pauseOf(id, 'chat');
     await fx.engine.stop();
-    seedRun(fx.runsDir, { ...fx.get(id), id: 'kept', leftovers: [{ repoId: 'backend', reason: '이유' }] });
-    seedRun(fx.runsDir, { ...fx.get(id), id: 'broken', leftovers: [{ repoId: 'backend' }] as unknown as FlowRun['leftovers'] });
+    seedRun(fx.runsDir, { ...fx.get(id), id: 'kept', leftovers: [{ repoId: 'backend', folders: [], reason: '이유' }] });
+    seedRun(fx.runsDir, { ...fx.get(id), id: 'broken', leftovers: [{ repoId: 'backend', reason: '이유' }] as unknown as FlowRun['leftovers'] });
     const next = restartMulti(t, fx);
     assert.deepEqual(next.store.list().map((run) => run.id).sort(), [id, 'kept'].sort());
     assert.equal(next.store.problems().length, 1);
@@ -267,7 +268,7 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     assert.ok(run.finishedAt);
     assert.deepEqual(run.repos!.map(({ state }) => state), ['ready', 'cleaned']);
     assert.deepEqual([run.branch, run.worktree], [`flow/${run.id}`, undefined]);
-    assert.deepEqual(run.leftovers!.map(({ repoId }) => repoId), ['backend']);
+    assert.deepEqual(run.leftovers!.map(({ repoId, folders }) => [repoId, folders]), [['backend', [worktree]]]);
     assert.ok(run.leftovers![0].reason.includes(worktree) && run.leftovers![0].reason.includes('기준 커밋에서 움직여'));
     // The removal in cleanup() does not check what it deletes.
     await rejectsWith(fx.engine.cleanup(run.id), 'conflict', /여러 저장소/);
@@ -384,7 +385,7 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
       await next.engine.recover();
       const run = next.get(id);
       assert.equal(fs.existsSync(folder(id)), true);
-      assert.deepEqual(run.leftovers!.map((left) => left.repoId), [repoId]);
+      assert.deepEqual(run.leftovers!.map((left) => [left.repoId, left.folders]), [[repoId, [folder(id)]]]);
       assert.ok(run.leftovers![0].reason.includes(folder(id)), run.leftovers![0].reason);
       assert.equal(run.branch, `flow/${id}`);
       assertGone(next, id, repoId ? ['backend'] : BOTH);
@@ -413,7 +414,7 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     const run = next.get(first.id);
     assertGone(next, first.id, BOTH);
     assert.deepEqual(run.repos!.map(({ state }) => state), ['ready', 'cleaned', 'cleaned']);
-    assert.deepEqual(run.leftovers!.map(({ repoId }) => repoId), ['gone']);
+    assert.deepEqual(run.leftovers!.map(({ repoId, folders }) => [repoId, folders]), [['gone', [run.repos![0].worktree]]]);
     assert.equal(fs.existsSync(run.repos![0].worktree!), true);
     assertTakenApart({ ...next, repoIds: BOTH }, second.id);
 
@@ -422,6 +423,45 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     const last = restartMulti(t, next);
     await last.engine.recover();
     assertTakenApart(last, first.id);
+  });
+
+  test('a folder in use is recorded with its path, which the reason does not name', async (t) => {
+    const fx = setupMulti(t);
+    const inUse = () => { throw new FlowError('conflict', WORKTREE_IN_USE); };
+    fx.at('after', 'createRunWorktree', () => { throw new Error('cut'); }, into('frontend'));
+    fx.at('before', 'removeRunWorktree', inUse);
+    await rejectsWith(fx.start(), 'conflict', /cut/);
+    const [{ id, leftovers }] = fx.store.list();
+    assert.deepEqual(leftovers, [{ repoId: 'backend', folders: [runLocation(id, 'backend').worktree], reason: WORKTREE_IN_USE }]);
+
+    await fx.engine.stop();
+    const next = restartMulti(t, fx);
+    next.at('before', 'removeRunFolders', inUse);
+    await next.engine.recover();
+    assert.deepEqual(next.get(id).leftovers, [{ folders: [runLocation(id).worktree], reason: WORKTREE_IN_USE }]);
+  });
+
+  test('a recovery cut by stop() finishes the start it is taking apart and leaves the next one to the next engine', async (t) => {
+    const fx = setupMulti(t);
+    fx.atSave('before', (r) => readyIn(r) === 2, fx.die);
+    const first = await fx.startAndDie();
+    const middle = restartMulti(t, fx);
+    middle.atSave('before', (r) => readyIn(r) === 2, middle.die);
+    const second = await middle.startAndDie();
+
+    const next = restartMulti(t, middle);
+    let stop: Promise<void> | undefined;
+    next.at('before', 'removeRunWorktree', () => { stop = next.engine.stop(); });
+    await next.engine.recover();
+    await stop;
+    const [done, left] = next.get(first.id).branch === undefined ? [first.id, second.id] : [second.id, first.id];
+    assertTakenApart(next, done);
+    assert.deepEqual(BOTH.map((repoId) => next.look(left, repoId).registered), [true, true]);
+    assert.equal(next.calls.some(({ op, args }) => op === 'removeRunWorktree' && args[1] === left), false);
+
+    const last = restartMulti(t, next);
+    await last.engine.recover();
+    assertTakenApart(last, left);
   });
 
   test('a writing step does not begin while a worktree is not the one the hub made, and names the repository', async (t) => {

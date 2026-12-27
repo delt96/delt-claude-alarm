@@ -30,7 +30,7 @@ function hasRunShape(run: Record<string, unknown>): boolean {
     && (run.repos === undefined || isRepoList(run.repos))
     && (run.folderIds === undefined || (isRecord(run.folderIds) && Object.values(run.folderIds).every((id) => typeof id === 'string')))
     && (run.leftovers === undefined || (Array.isArray(run.leftovers) && run.leftovers.every((left) => isRecord(left)
-      && typeof left.reason === 'string' && (left.repoId === undefined || typeof left.repoId === 'string'))))
+      && typeof left.reason === 'string' && Array.isArray(left.folders) && left.folders.every((folder) => typeof folder === 'string') && (left.repoId === undefined || typeof left.repoId === 'string'))))
     && (run.questions === undefined || (Array.isArray(run.questions) && run.questions.every((q) => isRecord(q)
       && typeof q.id === 'string' && typeof q.text === 'string' && typeof q.status === 'string' && Array.isArray(q.handles))))
     && isRecord(run.definition)

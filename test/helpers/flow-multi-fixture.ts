@@ -188,7 +188,6 @@ export function setupMulti(t: TestContext, opts: MultiOptions = {}) {
       if (!file) throw new Error('the hub died before it saved the run');
       return JSON.parse(fs.readFileSync(path.join(base.runsDir, file), 'utf8')) as FlowRun;
     },
-    /** A new hub over the same files. The old one must be dead or stopped. */
     location: (runId: string, repoId?: string) => worktreeOps.runLocation(runId, repoId),
     repo(runId: string, repoId: string): RunRepo {
       const found = base.get(runId).repos?.find((repo) => repo.repoId === repoId);
