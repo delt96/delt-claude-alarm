@@ -21,6 +21,7 @@
 #codexCreate[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
 .codex-note { margin-top: 8px; color: var(--note); }
 .codex-error { margin-top: 8px; color: var(--bad-text); }
+#startError { white-space: pre-line; overflow-wrap: anywhere; }
 
 .start-notes { display: grid; gap: 6px; justify-items: start; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid var(--rule); }
 #startProblems > p { color: var(--note); font-weight: 600; }

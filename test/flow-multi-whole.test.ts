@@ -89,6 +89,7 @@ describe('one call over several repositories', { concurrency: 4 }, () => {
       const attempt = workOf(run);
       assert.deepEqual([attempt.outcome, attempt.pendingCommit, attempt.repoId, attempt.checkpoint.headBefore], ['completed', undefined, undefined, undefined]);
       assert.ok(call.brief.includes('# 참여 저장소\n') && call.brief.includes('참여 저장소를 모두 고칠 수 있다'), call.brief);
+      assert.ok(call.brief.startsWith(BRIEF_HEAD.implementRepos) && call.brief.includes('파일은 위 저장소 폴더 안에만 만든다'), call.brief);
       assert.ok(!call.brief.includes('# 작업 저장소') && !call.brief.includes('다른 저장소는 읽기만 한다'));
       assert.ok(callsOf(fx, 'helper')[0].brief.includes('# 참여 저장소\n'));
 
@@ -311,7 +312,7 @@ describe('one call over several repositories', { concurrency: 4 }, () => {
     const [fix] = callsOf(fx, 'fix');
     assert.equal(fix.threadRef, undefined);
     for (const { repoId, baseCommit } of run.repos!) assert.ok(fix.brief.includes(`- ${repoId}: ${baseCommit}..HEAD`), fix.brief);
-    assert.ok(fix.brief.includes('참여 저장소를 모두 고칠 수 있다'));
+    assert.ok(fix.brief.startsWith(BRIEF_HEAD.fixRepos) && fix.brief.includes('참여 저장소를 모두 고칠 수 있다'));
     checkRecorded(fx, run);
   });
 
@@ -332,7 +333,7 @@ describe('one call over several repositories', { concurrency: 4 }, () => {
     await reject(fx, id, '둘 다 고쳐라');
     await fx.waitFor(() => died, 60_000);
     const [fix] = callsOf(fx, 'fix');
-    assert.ok(fix.brief.startsWith(BRIEF_HEAD.fix) && fix.brief.includes('둘 다 고쳐라') && fix.brief.includes('참여 저장소를 모두 고칠 수 있다'));
+    assert.ok(fix.brief.startsWith(BRIEF_HEAD.fixRepos) && fix.brief.includes('둘 다 고쳐라') && fix.brief.includes('참여 저장소를 모두 고칠 수 있다'));
     assert.deepEqual([fix.cwd, fix.threadRef], [fx.location(id).worktree, undefined]);
     for (const repoId of ['backend', 'frontend']) assert.ok(fix.brief.includes(`- ${repoId}: ${fx.repo(id, repoId).baseCommit}..HEAD`));
 

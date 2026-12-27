@@ -48,7 +48,7 @@ export function roleOf(req: AgentRequest): Role {
   });
   if (side) return side;
   if (req.outputSchema !== undefined) return 'review';
-  if (req.brief.startsWith(BRIEF_HEAD.fix)) return 'fix';
+  if ([BRIEF_HEAD.fix, BRIEF_HEAD.fixRepos].some((head) => req.brief.startsWith(head))) return 'fix';
   if (req.writes) return 'implement';
   if (req.brief.startsWith(BRIEF_HEAD.summary)) return 'summary';
   if (req.brief.startsWith(BRIEF_HEAD.write)) return req.brief.includes('\n# 계획 형식\n') ? 'plan' : 'write';

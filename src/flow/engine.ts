@@ -605,7 +605,7 @@ export class FlowEngine extends EventEmitter {
       }
     } catch (err) {
       await this.undoStart(runId);
-      throw err;
+      throw this.withLeftovers(runId, err);
     }
     if (!started) {
       await this.undoStart(runId);
@@ -663,6 +663,22 @@ export class FlowEngine extends EventEmitter {
       logger.warn(`flow could not undo the start of ${runId}: ${messageOf(err)}`);
     }
     this.closeStart(runId);
+  }
+
+  // The run is closed by now, so whoever started it would not look there for what stayed.
+  private withLeftovers(runId: string, err: unknown): unknown {
+    const { leftovers = [] } = this.mustGet(runId);
+    if (leftovers.length === 0) return err;
+    if (!(err instanceof FlowError)) logger.error(`flow start of ${runId} failed:`, err);
+    const left = leftovers.map(({ repoId, folders, reason }) => {
+      const unnamed = folders.filter((folder) => !reason.includes(folder));
+      return `- ${repoId ?? '실행 폴더'}: ${reason}${unnamed.length > 0 ? ` (${unnamed.join(', ')})` : ''}`;
+    });
+    return new FlowError(
+      err instanceof FlowError ? err.code : 'conflict',
+      [messageOf(err), '만들던 것을 다 지우지 못함. 대시보드의 지난 실행에서 이 실행을 열어 정리할 수 있음:', ...left].join('\n'),
+      err instanceof FlowError ? err.details : undefined,
+    );
   }
 
   // Takes apart what a start that did not complete has made. What has to stay is recorded with the reason, for a later cleanup.

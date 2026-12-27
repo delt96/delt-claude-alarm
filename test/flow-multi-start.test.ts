@@ -428,8 +428,11 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     const inUse = () => { throw new FlowError('conflict', WORKTREE_IN_USE); };
     fx.at('after', 'createRunWorktree', () => { throw new Error('cut'); }, into('frontend'));
     fx.at('before', 'removeRunWorktree', inUse);
-    await rejectsWith(fx.start(), 'conflict', /cut/);
+    const failure = await fx.start().then(() => assert.fail('the start succeeded'), (err: unknown) => err as FlowError);
     const [{ id, leftovers }] = fx.store.list();
+    assert.equal(failure.code, 'conflict');
+    assert.match(failure.message, /frontend.*cut\n.*지난 실행/);
+    assert.ok(failure.message.endsWith(`\n- backend: ${WORKTREE_IN_USE} (${runLocation(id, 'backend').worktree})`), failure.message);
     assert.deepEqual(leftovers, [{ repoId: 'backend', folders: [runLocation(id, 'backend').worktree], reason: WORKTREE_IN_USE }]);
 
     await fx.engine.stop();

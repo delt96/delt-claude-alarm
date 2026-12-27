@@ -135,6 +135,8 @@ export const BRIEF_HEAD = {
   write: '작성 단계다. 아래 입력과 지시로 문서를 쓴다. 파일을 만들거나 고치지 말고 문서 본문(마크다운)만 답한다.',
   implement: '구현 단계다. 지금 폴더(이 실행의 worktree)에서 아래 작업 하나를 구현한다. 커밋은 하지 않는다(허브가 작업마다 커밋한다).',
   fix: '수정 단계다. 지금 폴더(이 실행의 worktree)에서 아래 지적을 고친다. 커밋은 하지 않는다(허브가 커밋한다).',
+  implementRepos: '구현 단계다. 아래 참여 저장소에서 작업 하나를 구현한다. 커밋은 하지 않는다(허브가 바뀐 저장소마다 커밋한다).',
+  fixRepos: '수정 단계다. 아래 참여 저장소에서 지적을 고친다. 커밋은 하지 않는다(허브가 바뀐 저장소마다 커밋한다).',
   review: '리뷰 단계다. 아래 변경을 검토한다. 파일을 만들거나 고치지 않는다.',
   reviewDoc: '검토 단계다. 아래 문서를 검토한다. 필요하면 저장소를 읽어 빠진 것, 틀린 것, 서로 맞지 않는 것을 찾는다. 파일을 만들거나 고치지 않는다.',
   conductor: '지휘 단계다. 이 흐름 실행의 판단을 맡는다. 파일을 만들거나 고치지 않는다. 묻는 것에 정해진 형식으로만 답한다.',
@@ -453,10 +455,12 @@ export function taskRepoSection(run: FlowRun, repoId: string | undefined, lane?:
   ].join('\n');
 }
 
+const workHead = (kind: 'implement' | 'fix', place: Place) => BRIEF_HEAD[place.everyRepo ? `${kind}Repos` as const : kind];
+
 // What a call is told of the repositories where it works. Empty for a single run.
 function placeSection(run: FlowRun, place: Place, writes = false): string {
   if (!place.everyRepo) return taskRepoSection(run, place.repoId, place.lane);
-  return writes ? `${reposSection(run)}\n이 호출에서는 참여 저장소를 모두 고칠 수 있다. 고칠 필요가 있는 저장소만 고친다. 커밋은 허브가 바뀐 저장소마다 한다.` : reposSection(run);
+  return writes ? `${reposSection(run)}\n이 호출에서는 참여 저장소를 모두 고칠 수 있다. 고칠 필요가 있는 저장소만 고친다.\n파일은 위 저장소 폴더 안에만 만든다. 지금 폴더에 바로 만든 파일은 커밋되지 않고, 실행을 정리할 때 지워진다.` : reposSection(run);
 }
 
 // from: the commit before the first one, by repository.
@@ -1046,7 +1050,7 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
       const findings = pending.findings;
       // A new thread has none of the implementation's conversation, so it gets the run's input, the task's folder and range again.
       const brief = ({ resumed }: BriefPick) => join([
-        BRIEF_HEAD.fix,
+        workHead('fix', place),
         resumed ? '' : inputText(ctx, ctx.run(), true),
         resumed || place.lane === undefined ? '' : folderSection(task),
         resumed ? '' : placeSection(ctx.run(), place, true),
@@ -1198,7 +1202,7 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
     const left = repoId === undefined || ctx.fresh ? leftover : await leftoverNote(ctx, place);
     const c = await ctx.callAgent({
       roles: implementRoles(node, tier), limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([BRIEF_HEAD.implement, context, left, placeSection(ctx.run(), place, true), taskSection(task), note, help]), writes: true,
+      brief: join([workHead('implement', place), context, left, placeSection(ctx.run(), place, true), taskSection(task), note, help]), writes: true,
       taskId: task.id, repoId, everyRepo: place.everyRepo, cwd: place.worktree,
       ...(typeof headBefore === 'string' && { headBefore }), keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
     });
@@ -1414,7 +1418,8 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
     if (!fixedThisPass) {
       const work = isMultiRepo(run)
         ? `# 이 실행의 변경\n지금까지의 커밋은 ${rangeLines(Object.fromEntries(ctx.repos.map(({ repoId, baseCommit }) => [repoId, baseCommit])))}` : '';
-      const brief = join([BRIEF_HEAD.fix, context, leftover, placeSection(run, placeOf(ctx), true), work]);
+      const place = placeOf(ctx);
+      const brief = join([workHead('fix', place), context, leftover, placeSection(run, place, true), work]);
       const fixed = await fixCall(ctx, brief, fixMessage(run, node.id, notes));
       if (fixed) return fixed;
     }
