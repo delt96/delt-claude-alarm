@@ -77,8 +77,9 @@ async function send(place, { key, file }) {
   place.redraw();
 }
 
+// A dropped folder is a File too: in Chrome on Windows it has a size of 0, elsewhere it cannot be read.
 async function refusalOf(file) {
-  if (file.type && !TYPES.includes(file.type)) return 'photo.type';
+  if (!file.size || (file.type && !TYPES.includes(file.type))) return 'photo.type';
   if (file.size > BYTES_MAX) return 'photo.tooBig';
   try {
     await file.slice(0, 1).arrayBuffer();
@@ -92,7 +93,7 @@ let pendingAttachments = Promise.resolve();
 
 export function addPhotos(place, files) {
   const checked = Promise.all(files.map(async (file) => [file, await refusalOf(file)]));
-  pendingAttachments = pendingAttachments.then(async () => attachPhotos(place, await checked));
+  pendingAttachments = pendingAttachments.then(async () => attachPhotos(place, await checked)).catch(console.error);
 }
 
 function attachPhotos(place, checked) {

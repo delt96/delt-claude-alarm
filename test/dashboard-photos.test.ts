@@ -224,9 +224,9 @@ test('a file the hub refuses is taken off with the reason', async () => {
   const page = await openStart();
   page.type('#startRequest', '고쳐 줘');
   page.hub.upload = () => ({ status: 400, body: { error: 'PNG, JPEG, GIF, WebP만 붙일 수 있음' } });
-  await page.paste([page.file('empty.png', 'image/png', 0), page.file('text.png')]);
+  await page.paste([page.file('page.png'), page.file('text.png')]);
   assert.deepEqual([page.names(), page.count(), page.canStart(), page.revoked.length], [[], '', true, 2]);
-  assert.deepEqual(page.notes(), ['empty.png', 'text.png'].map((name) => `PNG, JPEG, GIF, WebP만 붙일 수 있습니다. ${name}은 빠졌습니다`));
+  assert.deepEqual(page.notes(), ['page.png', 'text.png'].map((name) => `PNG, JPEG, GIF, WebP만 붙일 수 있습니다. ${name}은 빠졌습니다`));
 });
 
 test('a dropped folder is left out while the photos around it are attached in order', async () => {
@@ -237,16 +237,21 @@ test('a dropped folder is left out while the photos around it are attached in or
   folder.slice = () => Object.assign(new page.window.Blob(), {
     arrayBuffer: async () => { throw new page.window.DOMException('Cannot read a directory', 'NotReadableError'); },
   });
+  // Chrome on Windows: a size of 0, and an empty slice of it can be read.
+  const emptyFolder = page.file('shots', '', 0);
   const last = page.file('last.png');
   page.hub.upload = async (file) => {
     await file.slice(0, 1).arrayBuffer();
     return { status: 201, body: { id: file.name } };
   };
 
-  assert.equal(await page.drop([first, folder, last]), true);
+  assert.equal(await page.drop([first, folder, emptyFolder, last]), true);
   assert.deepEqual(page.uploads.map(({ file }) => file.name), ['first.png', 'last.png']);
   assert.deepEqual(page.names(), ['사진 1', '사진 2']);
-  assert.deepEqual(page.notes(), ['PNG, JPEG, GIF, WebP만 붙일 수 있습니다. folder.png은 빠졌습니다']);
+  assert.deepEqual(page.notes(), [
+    'PNG, JPEG, GIF, WebP만 붙일 수 있습니다. folder.png은 빠졌습니다',
+    'PNG, JPEG, GIF, WebP만 붙일 수 있습니다. shots은 빠졌습니다',
+  ]);
   assert.equal(page.canStart(), true);
 });
 
