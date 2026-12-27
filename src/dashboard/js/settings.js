@@ -182,7 +182,7 @@ async function removeRepo(id) {
   await changeFeature('repos', true, 'flow/repos/delete', { id }, (error) => { adds.error = error; });
 }
 
-function groupRefusal(error) {
+export function groupRefusal(error) {
   const [, id] = /^Repository not found: (.+)$/.exec(error.text) ?? [];
   if (id) return { key: 'routine.groupRepoGone', params: { id } };
   return Object.hasOwn(GROUP_REFUSALS, error.text) ? { key: GROUP_REFUSALS[error.text] } : error;
@@ -204,7 +204,7 @@ function editGroup(group) {
 
 // For a button that replaces what was pressed. It may be locked until the settings have been read again, and lock() then
 // gives it the focus. Whoever has gone on to another control keeps the focus there.
-function passFocus(button) {
+export function passFocus(button) {
   const { activeElement: held, body } = document;
   if (held && held !== body && !held.disabled && !held.closest('[hidden]')) return;
   if (button.disabled) state.lockedFocus = button;
