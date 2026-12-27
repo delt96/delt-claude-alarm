@@ -1,5 +1,5 @@
 import { $, keyed, refreshTimes, setText } from './dom.js';
-import { artifactName, mainPathOf, nodeOf, planTasksOf, reworkRange, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
+import { artifactName, hasLeftovers, mainPathOf, nodeOf, planTasksOf, reworkRange, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
 import { isCopiedWait, pauseActions, rulingsReady, rulingValue, runActions, taskPauseActions } from './flow-rules.js';
 import { actionName } from './flow-text.js';
 import { formatDuration } from './format.js';
@@ -215,7 +215,7 @@ function endedHtml(run) {
   return `<div class="ended"><b>${esc(t(`dock.ended.${result}`))}</b><span class="muted num">${esc(formatDuration(run.finishedAt - run.createdAt))}</span>`
     + `<span class="ended-acts">${report ? `<button class="txt" type="button" data-doc="${esc(report.id)}">${esc(t('dock.readReport'))}</button>` : ''}`
     + `${state.runs[run.id]?.shown ? `<button class="txt" type="button" data-act="close">${esc(t('dock.closeCard'))}</button>` : ''}`
-    + `${run.worktree || run.branch ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span></div>`;
+    + `${hasLeftovers(run) ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span></div>`;
 }
 
 // The chat step that is current: visit is there while it waits for the person, who names the AI that is answering.

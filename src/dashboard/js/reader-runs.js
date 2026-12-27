@@ -1,5 +1,7 @@
 import { $, keyed, setText } from './dom.js';
-import { isParallel, mainPathOf, nodeOf, openAttempts, roleText, stepLabel } from './flow-model.js';
+import {
+  hasLeftovers, mainPathOf, nodeOf, onlyRootLeft, openAttempts, repoIdsOf, repoLabel, repoStateText, roleText, runsSideBySide, stepLabel,
+} from './flow-model.js';
 import { pauseActions, runActions } from './flow-rules.js';
 import { conductorRows, kindName, outcomeName, roleKindName, runHistory, settingsRows, stepStatusText, terminationText } from './flow-text.js';
 import { formatClock, formatDate, formatDuration, isSameDay } from './format.js';
@@ -10,7 +12,7 @@ import { refresh } from './render.js';
 import { cancelRun, cleanUp, decide, isAnswering } from './run-answers.js';
 import { cancelKey, drawArmed, isConfirmed } from './run-dock.js';
 import { dotted, readingItems, toneHtml, workTableHtml } from './run-view.js';
-import { doingOf, readRunAgain, routineName, runResult, selectRun } from './runs.js';
+import { doingOf, readRunAgain, reposTitleHtml, routineName, runResult, selectRun } from './runs.js';
 import { state } from './state.js';
 import { stripHtml } from './strip.js';
 import { esc } from './text.js';
@@ -37,7 +39,7 @@ function stateOf(card) {
 function pastRowHtml(card) {
   const [fill, text] = stateOf(card);
   const took = card.finishedAt === undefined ? '' : formatDuration(card.finishedAt - card.createdAt);
-  return `<tr data-run="${esc(card.id)}"><td class="past-title"><button type="button" data-of="${esc(card.id)}">${esc(card.title)}</button></td><td class="muted">${esc(routineName(card))}</td><td class="muted">${esc(card.repoId)}</td>`
+  return `<tr data-run="${esc(card.id)}"><td class="past-title"><button type="button" data-of="${esc(card.id)}">${esc(card.title)}</button></td><td class="muted">${esc(routineName(card))}</td><td class="muted past-repo"${reposTitleHtml(card)}>${esc(repoLabel(card))}</td>`
     + `<td class="past-state"><span class="tag ${fill}">${esc(text)}</span></td><td class="r num muted">${esc(startText(card.createdAt))}</td><td class="r num">${orDash(took)}</td></tr>`;
 }
 
@@ -50,7 +52,7 @@ function pastTableHtml() {
 export function drawPast(body, page) {
   const cards = Object.values(state.runs).sort((a, b) => b.createdAt - a.createdAt);
   const select = $('#pastRepo');
-  keyed(select, ['', ...[...new Set(cards.map(({ repoId }) => repoId))].sort()], {
+  keyed(select, ['', ...[...new Set(cards.flatMap(repoIdsOf))].sort()], {
     key: (repo) => repo, html: (repo) => `<option value="${esc(repo)}">${esc(repo || t('past.allRepos'))}</option>`,
   });
   const repo = page.repo ?? '';
@@ -61,7 +63,7 @@ export function drawPast(body, page) {
     files && ['unread', () => `<p class="past-unread">${esc(t('past.unread', { files }))}</p>`],
     cards.length ? ['table', pastTableHtml] : ['empty', () => `<p class="muted past-empty">${esc(t('past.empty'))}</p>`],
   ].filter(Boolean), { key: ([key]) => key, html: ([, html]) => html() });
-  if (cards.length) keyed($('#pastRows'), cards.filter(({ repoId }) => !repo || repoId === repo), { key: ({ id }) => id, html: pastRowHtml });
+  if (cards.length) keyed($('#pastRows'), cards.filter((card) => !repo || repoIdsOf(card).includes(repo)), { key: ({ id }) => id, html: pastRowHtml });
 }
 
 const sectionHtml = (name, body, about = '') => `<section${about}><h2>${esc(name)}</h2>${body}</section>`;
@@ -125,21 +127,43 @@ function releaseHtml({ confirm, reasons, nodeId, visit }) {
     + `<div class="acts"><button class="btn bad" type="button" data-act="release" data-of="${esc(nodeId)}" data-visit="${esc(visit)}">${esc(t('act.release'))}</button><button class="btn bare" type="button" data-act="keep">${esc(t('common.cancel'))}</button></div></div>`;
 }
 
+const cleanupHtml = (blocked, about = '') => `<button class="btn" type="button" data-act="cleanup"${about}${blocked ? ' data-blocked' : ''}></button>`;
+
+function reposHtml(run, blocked) {
+  const rows = run.repos.map((repo) => `<tr><th scope="row">${esc(repo.repoId)}</th><td class="num muted">${esc(repo.branch ?? '')}</td><td>${esc(repoStateText(run, repo))}</td>`
+    + `<td class="act">${repo.state === 'cleaned' ? '' : cleanupHtml(blocked, ` data-repo="${esc(repo.repoId)}"`)}</td></tr>`);
+  return `<table class="folders"><tbody>${rows.join('')}</tbody></table>`;
+}
+
+// The reason says itself what the person has to do, where there is something to do. Only a path that it leaves out is added.
+function keptHtml({ leftovers }) {
+  if (!leftovers?.length) return '';
+  const rows = leftovers.map(({ repoId, folders, reason }) => {
+    const unnamed = folders.filter((folder) => !reason.includes(folder));
+    return `<li><b>${esc(repoId ?? t('detail.runFolder'))}</b><p class="lines">${esc(reason)}</p>${unnamed.length ? `<p>${esc(t('detail.keptFolders', { folders: unnamed.join(', ') }))}</p>` : ''}</li>`;
+  });
+  return `<div class="kept"><p>${esc(t('detail.kept'))}</p><ul class="left">${rows.join('')}</ul></div>`;
+}
+
 function folderHtml(run) {
   const { cleanup, release } = actionsOf(run);
-  const isThere = run.worktree !== undefined || run.branch !== undefined;
+  const isThere = hasLeftovers(run);
   // One that could not start has never had a folder.
-  const isCleaned = !isThere && run.finishedAt !== undefined && run.baseCommit !== undefined;
+  const isCleaned = !isThere && run.finishedAt !== undefined && (run.repos !== undefined || run.baseCommit !== undefined);
+  // Between the last repository and the folder around them, a clean-up that goes on has not failed.
+  const isRootKept = onlyRootLeft(run) && (!isAnswering(run.id) || run.leftovers?.some(({ repoId }) => repoId === undefined));
   if (!isThere && !release && !isCleaned) return null;
   const isAsked = release && state.releasing === releaseKey(run, release);
   const blocked = cleanup ? cleanup.blocked : t('block.cleanLater');
   const buttons = [
-    isThere && `<button class="btn" type="button" data-act="cleanup"${blocked ? ' data-blocked' : ''}></button>`,
+    isThere && cleanupHtml(blocked),
     release && !isAsked && `<button class="btn" type="button" data-act="askRelease">${esc(t('act.release'))}</button>`,
   ].filter(Boolean).join('');
   return sectionHtml(t('detail.folder'), [
     isCleaned && `<p class="muted">${esc(t('detail.cleaned'))}</p>`,
-    isThere && `<p class="muted">${esc(t('detail.folderNote'))}</p>`,
+    run.repos && reposHtml(run, blocked),
+    isThere && `<p class="muted">${esc(t(isRootKept ? 'detail.rootLeft' : 'detail.folderNote'))}</p>`,
+    keptHtml(run),
     isThere && blocked && `<p>${esc(t('dock.cannot', { action: t('act.cleanup'), reason: blocked }))}</p>`,
     buttons && `<div class="acts">${buttons}</div>`,
     isAsked && releaseHtml(release),
@@ -152,7 +176,7 @@ function stepItems(run, nodeId) {
   const left = openAttempts(step);
   const reasons = [step.retryBlockedReason, ...Object.entries(step.tasks ?? {}).map(([id, task]) => task.retryBlockedReason && `${id}: ${task.retryBlockedReason}`)].filter(Boolean);
   const table = node.kind === 'implement' && step.startedAt !== undefined ? workTableHtml(run, nodeId) : '';
-  const status = `<p class="muted">${esc(stepStatusText(step, !isParallel(node)))}</p>`;
+  const status = `<p class="muted">${esc(stepStatusText(step, !runsSideBySide(run, nodeId)))}</p>`;
   const items = [
     ['about', sectionHtml(stepLabel(run, nodeId), status + pairsHtml(settingsRows(run.definition, node, run)))],
     table && ['work', `<section>${table}</section>`],
@@ -182,7 +206,8 @@ function drawRunParts(run, nodeId) {
   drawItems($('#detailStep'), stepItems(run, nodeId));
   const ruled = conductorRows(run, nodeId);
   if (ruled.length) drawItems($('#detailConductor'), withKeys(ruled).map(([key, row]) => [key, entryHtml(row)]));
-  const about = [[t('detail.id'), run.id, 'num'], run.branch && [t('detail.branch'), run.branch, 'num'], run.baseCommit && [t('detail.base'), run.baseCommit, 'num']];
+  const base = run.repos ? run.repos.filter(({ baseCommit }) => baseCommit).map(({ repoId, baseCommit }) => `${repoId}\n${baseCommit}`).join('\n') : run.baseCommit;
+  const about = [[t('detail.id'), run.id, 'num'], run.branch && [t('detail.branch'), run.branch, 'num'], base && [t('detail.base'), base, 'num']];
   drawItems($('#detailRun'), [
     ['about', sectionHtml(t('detail.run'), pairsHtml(about.filter(Boolean)))],
     ['history', sectionHtml(t('detail.history'), '<ul class="hist" id="detailHistory"></ul>')],
@@ -190,14 +215,16 @@ function drawRunParts(run, nodeId) {
   drawItems($('#detailHistory'), historyItems(run));
 }
 
-const cleanupKey = (runId) => `${runId} cleanup`;
-const folderTop = () => $('#detailFolder')?.getBoundingClientRect().top;
+const cleanupKey = (runId, repoId) => `${runId} cleanup${repoId === undefined ? '' : ` ${repoId}`}`;
+const folderButtons = () => [...$('#detailFolder')?.querySelectorAll('[data-act]') ?? []];
+const placesOf = (buttons) => buttons.map((button) => [button, button.getBoundingClientRect().top]);
 
 function drawFolderButtons(run) {
   const off = !state.connected || isAnswering(run.id);
-  for (const button of $('#detailFolder')?.querySelectorAll('[data-act]') ?? []) {
-    const { act, blocked } = button.dataset;
-    if (act === 'cleanup') drawArmed(button, cleanupKey(run.id), 'act.cleanup', 'act.cleanupConfirm');
+  for (const button of folderButtons()) {
+    const { act, blocked, repo } = button.dataset;
+    if (act === 'cleanup') drawArmed(button, cleanupKey(run.id, repo), run.repos && repo === undefined ? 'act.cleanupAll' : 'act.cleanup', 'act.cleanupConfirm');
+    if (repo !== undefined) button.setAttribute('aria-label', `${repo}: ${button.textContent}`);
     if (act === 'cleanup' || act === 'release') lock(button, off || blocked !== undefined);
   }
 }
@@ -207,10 +234,10 @@ export function drawDetail(body, page) {
   const card = state.runs[runId];
   const full = state.fullRuns[runId] ?? {};
   const { run } = full;
-  const before = [$('#detailFolder'), folderTop()];
+  const before = placesOf(folderButtons());
   if (run) page.nodeId ??= run.current ?? mainPathOf(run.definition).at(-1);
   drawItems(body, [
-    card && ['about', `<p class="muted">${esc(dotted([routineName(card), card.repoId, t('talk.startedAt', { time: startText(card.createdAt) })]))}</p>`],
+    card && ['about', `<p class="muted"${reposTitleHtml(card)}>${esc(dotted([routineName(card), repoLabel(card), t('talk.startedAt', { time: startText(card.createdAt) })]))}</p>`],
     card && ['strip', '<div id="detailStrip"></div>'],
     run && ['parts', '<div class="detail-parts"><div id="detailStep"></div><div id="detailRun"></div></div>'],
     ...readingItems(full).map(([key, html]) => [key, html()]),
@@ -222,7 +249,8 @@ export function drawDetail(body, page) {
   if (!run) return;
   drawRunParts(run, page.nodeId);
   drawFolderButtons(run);
-  if (before[0] !== $('#detailFolder') || before[1] !== folderTop()) restClicks('run');
+  const now = placesOf(folderButtons());
+  if (before.length !== now.length || now.some(([button, top], at) => button !== before[at][0] || top !== before[at][1])) restClicks('run');
 }
 
 export function drawRunTools({ kind, runId }) {
@@ -251,13 +279,13 @@ function pressPart(target) {
   const button = target.closest('button');
   if (!button) return;
   const { runId } = page;
-  const { node, doc, act, again } = button.dataset;
+  const { node, doc, act, again, repo } = button.dataset;
   if (node !== undefined) {
     page.nodeId = node;
     refresh('reader');
   } else if (doc !== undefined) openReader({ kind: 'doc', runId, artifactId: doc });
   else if (again !== undefined) void readRunAgain(runId);
-  else if (act === 'cleanup' && isConfirmed(cleanupKey(runId))) void cleanUp(runId);
+  else if (act === 'cleanup' && isConfirmed(cleanupKey(runId, repo))) void cleanUp(runId, repo);
   else if (act === 'askRelease') {
     askRelease(releaseKey({ id: runId }, actionsOf(state.fullRuns[runId].run).release));
     $('#detailFolder').scrollIntoView({ block: 'nearest' });

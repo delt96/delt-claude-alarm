@@ -80,6 +80,14 @@ function endedRun(): FlowRun {
   return run;
 }
 
+function overRepos(run: FlowRun): FlowRun {
+  run.repos = [EVIL, 'web'].map((repoId) => ({ repoId, repoKey: EVIL, repoPath: EVIL, state: 'ready', worktree: EVIL, branch: EVIL, baseCommit: EVIL }));
+  run.leftovers = [{ repoId: EVIL, folders: [EVIL], reason: EVIL }, { folders: [EVIL], reason: 'x' }];
+  for (const task of run.artifacts[0].tasks!) task.repoId = EVIL;
+  Object.assign(run.steps.implement, { status: 'done', startedAt: run.updatedAt });
+  return run;
+}
+
 const models = { claude: { list: [{ name: EVIL, options: [{ ai: 'claude', model: EVIL, effort: EVIL }] }] }, codex: { list: [], error: EVIL }, gemini: { list: [] } };
 const replies = {
   'GET /api/flows/meta': () => ({ body: { models, combos: { claude: [], codex: [], gemini: [] }, disabledAis: [], geminiWrite: null, allowFullAccess: true } }),
@@ -118,4 +126,5 @@ test('markup in what people and AIs wrote is text, whatever the run waits for', 
   assert.equal(page.$('#runCards [data-act="rule_findings"]').disabled, false, 'the id of a finding is found again');
   await look('running', stoppedTasks([]));
   await look('ended', endedRun(), false);
+  await look('repositories', overRepos(endedRun()), false);
 });
