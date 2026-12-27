@@ -5,6 +5,8 @@ import { mainPath, reviewTargetOf } from './definition.js';
 import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
 import { runParallel } from './parallel.js';
+import { openAnswers } from './schedule.js';
+import { findStrays, settleAnswers, strayPause } from './stray.js';
 import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
 import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-files.js';
@@ -1291,8 +1293,37 @@ export function isWholeFix(run: FlowRun, nodeId: string, tasks: PlanTask[]): boo
   return reworkNotes(run, nodeId).length > 0 && tasks.every((t) => run.steps[nodeId].tasksDone.includes(t.id));
 }
 
+async function strayStop(ctx: StepContext, foundBy?: string, except?: string): Promise<StepOutcome | null> {
+  const strays = await findStrays(ctx, except);
+  return strays.length > 0 ? { type: 'pause', pause: strayPause(ctx, strays, foundBy) } : null;
+}
+
+// Each task has one repository, and whatever changed in the others is not committed with it: a person decides.
+async function runInOrder(ctx: StepContext, tasks: PlanTask[], context: string, leftover: string, apart: boolean): Promise<StepOutcome | null> {
+  const stepNow = () => ctx.run().steps[ctx.node.id];
+  const left = tasks.filter(({ id }) => !stepNow().tasksDone.includes(id));
+  const [next] = left;
+  if (apart && !ctx.fresh && next) {
+    // What a call of this task that failed has left is taken up by the next one. Before its first call nothing there is its own.
+    const begun = implementationAttempts(stepNow(), next.id).length > 0;
+    const stop = await strayStop(ctx, undefined, begun ? next.repoId : undefined);
+    if (stop) return stop;
+  }
+  for (const task of left) {
+    // Looked at once the task is recorded as done, or going on after the answer would review it again.
+    const out = await runTask(ctx, tasks, task, context, leftover) ?? (apart ? await strayStop(ctx, task.id, task.repoId) : null);
+    if (out) return out;
+  }
+  return apart ? strayStop(ctx) : null;
+}
+
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
+  const answers = openAnswers(ctx.run().steps[node.id]);
+  if (answers.length > 0 && !runsSideBySide(ctx.run(), node, planTasksOf(ctx.run(), node.id))) {
+    const settled = await settleAnswers(ctx, answers);
+    if (settled.type !== 'done') return settled;
+  }
   const initial = ctx.run().steps[node.id];
   const pending = initial.attempts.find((a) => a.pendingCommit && a.lane === undefined);
   if (pending) {
@@ -1343,11 +1374,8 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
     const out = await runParallel(ctx, tasks, context);
     if (out) return out;
   } else {
-    for (const task of tasks) {
-      if (ctx.run().steps[node.id].tasksDone.includes(task.id)) continue;
-      const out = await runTask(ctx, tasks, task, context, leftover);
-      if (out) return out;
-    }
+    const out = await runInOrder(ctx, tasks, context, leftover, apart);
+    if (out) return out;
   }
 
   const saved = save(ctx, null, { kind: 'doc', text: implementationSummary(ctx.run(), node, tasks) });

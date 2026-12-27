@@ -1,11 +1,13 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { FLOW_DIR } from '../shared/constants.js';
 import { isSafeId } from '../shared/control-protocol.js';
 import { FlowError } from './errors.js';
+import type { StrayFile } from './types.js';
 
 const execFileAsync = promisify(execFile);
 const diffOptions = ['--binary', '--no-ext-diff', '--no-textconv'];
@@ -68,9 +70,9 @@ function retryHalfWrittenSync<T>(run: () => T): T {
   }
 }
 
-async function gitOnce(cwd: string, args: string[]): Promise<string> {
+async function gitOnce(cwd: string, args: string[], env?: Record<string, string>): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
-    cwd, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    cwd, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...(env && { env: { ...process.env, ...env } }),
   });
   return stdout;
 }
@@ -752,6 +754,84 @@ export async function findMerge(
   return null;
 }
 
+// The working files as a tree, untracked ones included, through a copy of the index: the shared one stays as it is.
+async function workingTree(worktree: string): Promise<string> {
+  const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claude-alarm-index-'));
+  try {
+    const copy = path.join(folder, 'index');
+    const index = path.resolve(worktree, (await git(worktree, 'rev-parse', '--git-path', 'index')).replace(/\r?\n$/, ''));
+    const stat = await fs.promises.stat(index).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (stat) {
+      await fs.promises.copyFile(index, copy);
+      // Git reads a file again only when it is as new as the index, so the copy must not look newer than the original.
+      const time = Math.floor(stat.mtimeMs / 1000);
+      await fs.promises.utimes(copy, time, time);
+    }
+    const env = { GIT_INDEX_FILE: copy };
+    await retryHalfWritten(() => gitOnce(worktree, ['-c', 'core.safecrlf=false', 'add', '-A'], env));
+    return (await retryHalfWritten(() => gitOnce(worktree, ['write-tree'], env))).trim();
+  } finally {
+    await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+  }
+}
+
+const CHANGE: Record<string, StrayFile['change']> = { A: 'added', D: 'deleted' };
+
+/** The working files as a tree when they differ from head, and what differs. The index is not told apart from them. */
+export async function readChanges(worktree: string, head: string): Promise<{ tree: string; files: StrayFile[] } | null> {
+  // Without the option, status writes the shared index anew.
+  if (!(await git(worktree, '--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all'))) return null;
+  const tree = await workingTree(worktree);
+  const fields = (await git(worktree, 'diff-tree', '-r', '--no-renames', '--name-status', '-z', head, tree, '--')).split('\0');
+  const files: StrayFile[] = [];
+  for (let index = 0; index + 1 < fields.length; index += 2) files.push({ change: CHANGE[fields[index]] ?? 'changed', path: fields[index + 1] });
+  return files.length > 0 ? { tree, files } : null;
+}
+
+export async function commitParts(worktree: string, commit: string): Promise<{ tree: string; parents: string[] }> {
+  const [tree, ...parents] = (await git(worktree, 'log', '-1', '--no-show-signature', '--format=%T %P', commit, '--')).trim().split(' ');
+  return { tree, parents };
+}
+
+/** Oldest first. What a merge brought in is not listed by itself: parents tells of it. */
+export async function branchCommits(
+  worktree: string, from: string, to: string,
+): Promise<Array<{ hash: string; subject: string; parents: string[] }>> {
+  const log = await git(worktree, 'log', '--first-parent', '--reverse', '--no-show-signature', '-z', '--format=%H%x00%P%x00%s', `${from}..${to}`, '--');
+  const fields = log.split('\0');
+  const commits: Array<{ hash: string; subject: string; parents: string[] }> = [];
+  for (let index = 0; index + 2 < fields.length; index += 3) {
+    commits.push({ hash: fields[index], parents: fields[index + 1].split(' '), subject: fields[index + 2] });
+  }
+  return commits;
+}
+
+/**
+ * Commits exactly this tree on top of head, and only while the branch is still there: null when it has moved. Not git commit,
+ * which would take what someone has staged meanwhile and run hooks that can change the files.
+ */
+export async function commitTree(
+  worktree: string, branch: string, { head, tree }: { head: string; tree: string }, message: string,
+): Promise<string | null> {
+  const ref = `refs/heads/${branch}`;
+  const commit = (await git(worktree, 'commit-tree', tree, '-p', head, '-m', message)).trim();
+  try {
+    await git(worktree, 'update-ref', '-m', message, ref, commit, head);
+  } catch (error) {
+    if ((await git(worktree, 'rev-parse', '--verify', ref)).trim() !== head) return null;
+    throw error;
+  }
+  return commit;
+}
+
+/** Makes the shared index read as the commit does. The working files stay, so whatever differs shows as uncommitted. */
+export async function matchIndex(worktree: string, commit: string): Promise<void> {
+  await git(worktree, 'read-tree', '--reset', commit);
+}
+
 export type WorktreeOps = {
   repositoryKey: typeof repositoryKey;
   readRepositoryKey: typeof readRepositoryKey;
@@ -781,4 +861,9 @@ export type WorktreeOps = {
   isAncestor: typeof isAncestor;
   mergeCommitOf: typeof mergeCommitOf;
   findMerge: typeof findMerge;
+  readChanges: typeof readChanges;
+  commitParts: typeof commitParts;
+  branchCommits: typeof branchCommits;
+  commitTree: typeof commitTree;
+  matchIndex: typeof matchIndex;
 };

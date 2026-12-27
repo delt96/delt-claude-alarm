@@ -1071,3 +1071,33 @@ test('a model that may not write cannot be picked and says why', () => {
   const picked = (role: object) => viewOf(build(true), 'build', { picks: [JSON.stringify(role)] }).lists[0].value;
   assert.deepEqual([picked(NEON), picked(OPUS)], ['', JSON.stringify(OPUS)], 'a pick that is no longer allowed is dropped');
 });
+
+test('changes outside the tasks offer a commit, another look and a stop, and no commit where the repository is not right', () => {
+  const stray = (blocked?: string) => ({
+    kind: 'stray_changes', running: [], repos: [{ repoId: 'be', worktree: 'w' }, { repoId: 'fe', worktree: 'w', ...(blocked && { blocked }) }],
+  });
+  const sent = (actions: any[]) => actions.map((a) => [a.id, a.label, a.via, a.blocked]);
+  const expected = (blocked: string | null) => [
+    ['commit_changes', '커밋하고 계속', 'decision', blocked], ['recheck', '다시 확인', 'resolve', null], ['abort', '중단', 'resolve', null],
+  ];
+  const { run, nodeId } = parallelRun();
+  for (const [reason, blocked] of [[undefined, null], ['x', 'fe 저장소를 먼저 바로잡아야 함']] as const) {
+    assert.deepEqual(sent(pauseActions(paused(run, nodeId, stray(reason)), run)), expected(blocked));
+    const step: any = run.steps[nodeId];
+    step.tasks = { T1: { status: 'awaiting', pause: { ...stray(reason), visit: 7 } } };
+    const actions = taskPauseActions(run, step, 'T1');
+    assert.deepEqual(sent(actions), expected(blocked));
+    assert.deepEqual(actions.map((a: any) => [a.taskId, a.visit])[0], ['T1', 7]);
+  }
+});
+
+test('between two tasks the step has stopped, not the next task, and an answer not carried out cannot be skipped', () => {
+  const { run, nodeId } = parallelRun();
+  const step: any = paused(run, nodeId, { kind: 'stray_changes', running: [], foundBy: 'T1', repos: [] });
+  step.tasksDone = ['T1'];
+  assert.deepEqual(taskRows(run, nodeId).slice(0, 2).map((r: any) => r.status), ['완료', '대기']);
+  assert.equal(stepStatusText(step), '작업 밖의 변경 확인');
+  step.strayAnswers = [{ repoId: 'be', running: [] }];
+  step.pause = { visit: 4, kind: 'failure', error: 'x' };
+  assert.equal(find(pauseActions(step, run), 'skip').blocked, '확인한 변경의 처리가 남아 있음');
+});

@@ -195,7 +195,8 @@ describe('sequential implementation over several repositories', { concurrency: 4
   test('a branch changed after the step began stops the next call before it is made', async (t) => {
     const fx = setupMulti(t, { defs: [defOf()] });
     fx.agent.script = script(['backend', 'frontend']);
-    fx.atSave('after', (r) => r.steps.implement.tasksDone.length === 1, () => git(fx.look(fx.store.list()[0].id, 'frontend').worktree, 'checkout', '-q', '--detach'));
+    // Right after the look at the other repositories that follows T1.
+    fx.at('after', 'readChanges', () => git(fx.look(fx.store.list()[0].id, 'frontend').worktree, 'checkout', '-q', '--detach'));
     const { id } = await start(fx);
     assert.match(await stopError(fx, id), /저장소 frontend: 브랜치에 붙어 있지 않음/);
     assert.deepEqual(callsOf(fx, 'implement').map(taskOf), ['T1']);
@@ -255,11 +256,16 @@ describe('sequential implementation over several repositories', { concurrency: 4
     fs.rmSync(lock);
     await next.engine.resolve(id, 'implement', 'recheck');
     await next.engine.resolve(id, 'implement', 'retry');
+    // The one of the next task is left to its call, which goes on with what the last one left there.
+    await next.until(id, (r) => r.steps.implement.pause?.kind === 'stray_changes', 60_000);
+    const stray = next.pause(id);
+    assert.ok(stray.kind === 'stray_changes');
+    assert.deepEqual(stray.repos.map(({ repoId, files }) => [repoId, files]), [['backend', [{ change: 'added', path: 'stray.txt' }]]]);
+    await next.engine.decide(id, { nodeId: 'implement', visit: stray.visit, action: 'commit_changes' });
     await done(next, id);
     const [second, third] = callsOf(next, 'implement');
     assert.match(second.brief, /# 이전 시도가 남긴 상태\n저장소 frontend:\n커밋되지 않은 변경이 남아 있다\./);
-    assert.match(third.brief, /# 이전 시도가 남긴 상태\n저장소 backend:\n/);
-    assert.ok(!second.brief.includes('저장소 backend:\n') && !third.brief.includes('저장소 frontend:\n'));
+    assert.ok(!second.brief.includes('저장소 backend:\n') && !third.brief.includes('# 이전 시도가 남긴 상태'));
   });
 
   test('a rejected task is fixed and checked again in its repository', async (t) => {

@@ -59,6 +59,18 @@ async function taskError(fx: MultiFixture, runId: string, taskId: string, permis
   return pause.error;
 }
 
+async function strayOf(fx: MultiFixture, runId: string, taskId: string, after = 0) {
+  const run = await fx.until(runId, (r) => (r.steps.implement.tasks?.[taskId]?.pause?.visit ?? 0) > after, 60_000);
+  const pause = taskIn(run, taskId).pause!;
+  assert.ok(pause.kind === 'stray_changes', JSON.stringify(pause));
+  return pause;
+}
+
+const recheck = (fx: MultiFixture, runId: string, taskId: string) =>
+  fx.engine.resolve(runId, 'implement', 'recheck', { taskId, visit: taskIn(fx.get(runId), taskId).pause!.visit });
+const commitChanges = (fx: MultiFixture, runId: string, taskId: string) =>
+  fx.engine.decide(runId, { nodeId: 'implement', taskId, visit: taskIn(fx.get(runId), taskId).pause!.visit, action: 'commit_changes' });
+
 const retry = (fx: MultiFixture, runId: string, taskId: string) =>
   fx.engine.resolve(runId, 'implement', 'retry', { taskId, visit: taskIn(fx.get(runId), taskId).pause!.visit });
 
@@ -176,22 +188,23 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
     let stray = '';
     fx.at('before', 'mergeTask', () => { stray = commitFile(wtOf(fx, 'backend'), 'stray.txt', 'stray\n'); }, isMergeOf('T1'));
     const { id } = await start(fx);
-    const error = await taskError(fx, id, 'T1');
+    const first = await strayOf(fx, id, 'T1');
     const { baseCommit } = fx.repo(id, 'backend');
     const merge = fx.look(id, 'backend').head!;
     assert.deepEqual(git(wtOf(fx, 'backend'), 'log', '-1', '--format=%P').split(' ')[0], stray);
-    assert.match(error, /^작업 T1\(저장소 backend\): 실행 브랜치에 확인되지 않은 커밋이 있음/);
-    assert.ok(error.includes(`${baseCommit!.slice(0, 12)}..${merge.slice(0, 12)}`) && error.includes(`합친 커밋 ${merge.slice(0, 12)}`), error);
+    const [found] = first.repos;
+    assert.deepEqual([first.repos.length, found.repoId, found.confirmed, found.head, found.fileCount], [1, 'backend', baseCommit, merge, 0]);
+    assert.deepEqual(found.commits, [{ hash: stray, subject: 'add stray.txt' }, { hash: merge, subject: 'Merge T1: 작업 1', merge: 'T1' }]);
     const stopped = await fx.until(id, (r) => r.steps.implement.status === 'awaiting', 60_000);
     assert.deepEqual([taskIn(stopped, 'T1').mergeCommit, taskIn(stopped, 'T3').status], [undefined, 'merged']);
     assert.equal(fx.repo(id, 'backend').confirmedHead, baseCommit);
 
-    await retry(fx, id, 'T1');
-    assert.equal(await taskError(fx, id, 'T1'), error);
+    await recheck(fx, id, 'T1');
+    assert.deepEqual((await strayOf(fx, id, 'T1', first.visit)).repos, first.repos);
     assert.deepEqual([mergesOf(fx, 'T1'), fx.look(id, 'backend').head], [1, merge]);
 
     git(wtOf(fx, 'backend'), 'reset', '-q', '--hard', baseCommit!);
-    await retry(fx, id, 'T1');
+    await recheck(fx, id, 'T1');
     const run = await done(fx, id);
     const { head, commits } = fx.look(id, 'backend');
     assert.deepEqual([commits.toSorted(), taskIn(run, 'T1').mergeCommit, fx.repo(id, 'backend').confirmedHead], [['Merge T1: 작업 1', 'flow: T1 작업 1'], head, head]);
@@ -204,11 +217,13 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
     fx.agent.script = script([['backend'], ['frontend']]);
     fx.at('before', 'mergeTask', () => commitFile(wtOf(fx, 'backend'), 'stray.txt', 'stray\n'), isMergeOf('T1'));
     const { id } = await start(fx);
-    await taskError(fx, id, 'T1');
+    const { visit } = await strayOf(fx, id, 'T1');
     const merge = fx.look(id, 'backend').head!;
     const later = commitFile(wtOf(fx, 'backend'), 'later.txt', 'later\n');
-    fx.store.update(id, (r) => { r.repos![0].confirmedHead = later; });
-    await retry(fx, id, 'T1');
+    await commitChanges(fx, id, 'T1');
+    assert.deepEqual((await strayOf(fx, id, 'T1', visit)).repos[0].commits.map(({ hash, merge: of }) => [hash, of]).slice(1), [[merge, 'T1'], [later, undefined]]);
+    assert.equal(fx.repo(id, 'backend').confirmedHead, fx.repo(id, 'backend').baseCommit);
+    await commitChanges(fx, id, 'T1');
     const run = await done(fx, id);
     assert.deepEqual([taskIn(run, 'T1').mergeCommit, taskIn(run, 'T1').empty, fx.repo(id, 'backend').confirmedHead], [merge, undefined, later]);
     assert.deepEqual([fx.look(id, 'backend').head, mergesOf(fx, 'T1')], [later, 1]);
@@ -219,10 +234,8 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
     fx.agent.script = script([['backend'], ['frontend']]);
     fx.at('before', 'mergeTask', () => { git(wtOf(fx, 'backend'), 'merge', '-q', '--ff-only', `flow/${firstRun(fx)}-T1`); }, isMergeOf('T1'));
     const { id } = await start(fx);
-    assert.match(await taskError(fx, id, 'T1'), /확인되지 않은 커밋이 있음/);
-    const tip = fx.look(id, 'backend').head!;
-    fx.store.update(id, (r) => { r.repos![0].confirmedHead = tip; });
-    await retry(fx, id, 'T1');
+    const tip = (await strayOf(fx, id, 'T1')).repos[0].head!;
+    await commitChanges(fx, id, 'T1');
     const run = await done(fx, id);
     assert.deepEqual([taskIn(run, 'T1').mergeCommit, taskIn(run, 'T1').empty, fx.look(id, 'backend').head], [undefined, undefined, tip]);
     assert.deepEqual(run.steps.implement.taskEvents!.filter(({ taskId }) => taskId === 'T1').map(({ kind, detail }) => [kind, detail]), [['merged', tip.slice(0, 12)]]);
@@ -237,10 +250,11 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
     });
     fx.at('before', 'mergeTask', () => commitFile(wtOf(fx, 'backend'), 'src/a.ts', 'other\n'), isMergeOf('T1'));
     const { id } = await start(fx);
-    assert.match(await taskError(fx, id, 'T1'), /확인되지 않은 커밋이 있음[^]*합치지 않았다/);
+    const [inBackend] = (await strayOf(fx, id, 'T1')).repos;
+    assert.deepEqual(inBackend.commits.map(({ subject, merge }) => [subject, merge]), [['add src/a.ts', undefined]]);
     commitFile(wtOf(fx, 'frontend'), 'stray.txt', 'stray\n');
     gate.resolve();
-    assert.match(await taskError(fx, id, 'T2'), /저장소 frontend\): 실행 브랜치에 확인되지 않은 커밋이 있음/);
+    assert.deepEqual((await strayOf(fx, id, 'T2')).repos.map(({ repoId }) => repoId), ['frontend']);
     assert.equal(mergesOf(fx, 'T2'), 0);
     for (const repoId of fx.repoIds) {
       assert.equal(fx.repo(id, repoId).confirmedHead, fx.repo(id, repoId).baseCommit);
@@ -253,7 +267,7 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
     fx.agent.script = script([['frontend'], ['backend', 'T1']]);
     fx.at('after', 'mergeTask', () => commitFile(wtOf(fx, 'backend'), 'stray.txt', 'stray\n'), isMergeOf('T1'));
     const { id } = await start(fx);
-    assert.match(await taskError(fx, id, 'T2'), /확인되지 않은 커밋이 있음/);
+    await strayOf(fx, id, 'T2');
     const { headBefore, worktree } = taskIn(fx.get(id), 'T2');
     assert.deepEqual([headBefore, fs.existsSync(path.join(worktree!, 'stray.txt'))], [fx.repo(id, 'backend').baseCommit, false]);
   });
@@ -282,17 +296,17 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
       await next.engine.resolve(id, 'implement', 'retry');
       const { baseCommit } = next.repo(id, 'backend');
       if (stray) {
-        assert.match(await taskError(next, id, 'T1'), new RegExp(`확인되지 않은 커밋이 있음[^]*합친 커밋 ${merge.slice(0, 12)}`));
+        assert.deepEqual((await strayOf(next, id, 'T1')).repos[0].commits.at(-1), { hash: merge, subject: 'Merge T1: 작업 1', merge: 'T1' });
         assert.equal(next.repo(id, 'backend').confirmedHead, baseCommit);
         assert.deepEqual([next.look(id, 'backend').head, next.look(id, 'frontend').head], [merge, frontend]);
         assert.equal(next.agent.calls.length, 0);
       } else {
-        // The commit on top of the merge stays unconfirmed, and stops the next merge into that repository.
-        assert.match(await taskError(next, id, 'T3'), /확인되지 않은 커밋이 있음/);
+        // The commit on top of the merge stays unconfirmed: the next task that is done asks about it, and not about the merge.
+        const [found] = (await strayOf(next, id, 'T2')).repos;
+        assert.deepEqual([found.confirmed, found.commits.map(({ subject }) => subject)], [merge, ['add after.txt']]);
         const run = next.get(id);
-        assert.deepEqual([taskIn(run, 'T1').mergeCommit, next.repo(id, 'backend').confirmedHead, taskIn(run, 'T3').headBefore], [merge, merge, merge]);
-        assert.deepEqual(callsOf(next, 'implement').map(taskOf), ['T2', 'T3']);
-        assert.equal(taskIn(run, 'T2').status, 'merged');
+        assert.deepEqual([taskIn(run, 'T1').mergeCommit, next.repo(id, 'backend').confirmedHead, taskIn(run, 'T3').status], [merge, merge, 'queued']);
+        assert.deepEqual(callsOf(next, 'implement').map(taskOf), ['T2']);
       }
       assert.equal(mergesOf(next, 'T1'), 0);
     });
@@ -362,14 +376,17 @@ describe('parallel implementation over several repositories', { concurrency: 4 }
       return undefined;
     });
     const { id } = await start(fx);
-    assert.match(await taskError(fx, id, 'T1'), /저장소 backend: 다른 브랜치를 쓰고 있음/);
+    const [found] = (await strayOf(fx, id, 'T1')).repos;
+    assert.match(found.blocked!, /^저장소 backend: 다른 브랜치를 쓰고 있음/);
+    assert.deepEqual([found.head, found.tree], [undefined, undefined]);
+    await assert.rejects(commitChanges(fx, id, 'T1'), /다른 브랜치를 쓰고 있음/);
     const { baseCommit } = fx.repo(id, 'backend');
     assert.deepEqual([mergesOf(fx, 'T1'), git(wtOf(fx, 'backend'), 'rev-parse', 'elsewhere')], [0, baseCommit]);
     gate.resolve();
     await fx.until(id, (r) => r.steps.implement.status === 'awaiting', 60_000);
     assert.equal(taskIn(fx.get(id), 'T2').status, 'merged');
     git(wtOf(fx, 'backend'), 'checkout', '-q', `flow/${id}`);
-    await retry(fx, id, 'T1');
+    await recheck(fx, id, 'T1');
     await done(fx, id);
     assert.equal(callsOf(fx, 'implement').length, 2);
   });

@@ -12,6 +12,7 @@ import {
   WORKTREE_IN_USE, commitAll, commitsSince, createRunWorktree, diffRange, diffSince, diffStatSince,
   abortLeftoverMerge, createTaskWorktree, headOf, isAncestor, keepTaskBranch, mergeCommitOf, mergeTask, removeRunWorktree,
   removeTaskWorktree, snapshotRepo, taskLocation,
+  branchCommits, commitParts, commitTree, matchIndex, readChanges,
   checkOwnership, folderIdOf, makeFlowFolder, removeRunFolders, repositoryKey, runLocation, runWorktreeState, tasksFolder,
   type OwnedRepo,
 } from '../src/flow/worktree.js';
@@ -1177,4 +1178,86 @@ describe('a run over several repositories', { concurrency: 8 }, () => {
     assert.deepEqual(flowBranches(f.repo), []);
     assert.deepEqual(registrations(f.repo), []);
   });
+});
+
+test('reads the working files as a tree without a change to the shared index', async (t) => {
+  const { repo, base } = fixture(t);
+  assert.equal(await readChanges(repo, base), null);
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.txt\n');
+  fs.writeFileSync(path.join(repo, 'ignored.txt'), 'ignored\n');
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'staged\n');
+  git(repo, 'add', 'tracked.txt');
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'in the worktree\n');
+  fs.rmSync(path.join(repo, 'data.bin'));
+  fs.mkdirSync(path.join(repo, '새 폴더'));
+  fs.writeFileSync(path.join(repo, '새 폴더', 'a b.txt'), 'new\n');
+  const index = path.join(repo, '.git', 'index');
+  const before = [fs.readFileSync(index), git(repo, 'status', '--porcelain', '-uall')];
+  fs.writeFileSync(index, before[0]);
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(index, old, old);
+  const temporary = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('claude-alarm-index-'));
+  const left = temporary();
+
+  const found = await readChanges(repo, base);
+  assert.ok(found);
+  assert.deepEqual(found.files, [
+    { change: 'added', path: '.gitignore' }, { change: 'deleted', path: 'data.bin' }, { change: 'changed', path: 'tracked.txt' }, { change: 'added', path: '새 폴더/a b.txt' },
+  ]);
+  assert.equal(git(repo, 'show', `${found.tree}:tracked.txt`), 'in the worktree\n');
+  assert.equal(fs.statSync(index).mtimeMs, old.getTime(), 'the index was not written');
+  assert.deepEqual([fs.readFileSync(index), git(repo, 'status', '--porcelain', '-uall')], before);
+  assert.deepEqual(temporary(), left);
+
+  // Only the index differs: the working files are what counts.
+  git(repo, 'reset', '-q', '--hard');
+  git(repo, 'clean', '-fdxq');
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'staged\n');
+  git(repo, 'add', 'tracked.txt');
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'base text\n');
+  assert.equal(await readChanges(repo, base), null);
+});
+
+test('commits a tree only while the branch is where it was, without hooks, and leaves the working files', async (t) => {
+  const { repo, base } = fixture(t);
+  const branch = git(repo, 'branch', '--show-current').trim();
+  for (const hook of ['pre-commit', 'commit-msg']) fs.writeFileSync(path.join(repo, '.git', 'hooks', hook), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'approved\n');
+  const { tree } = (await readChanges(repo, base))!;
+  fs.writeFileSync(path.join(repo, 'later.txt'), 'later\n');
+  git(repo, 'add', '-A');
+  const commit = await commitTree(repo, branch, { head: base, tree }, '확인한 변경');
+  assert.ok(commit);
+  assert.equal(await headOf(repo), commit);
+  assert.deepEqual(await commitParts(repo, commit), { tree, parents: [base] });
+  await matchIndex(repo, commit);
+  assert.equal(git(repo, 'status', '--porcelain'), '?? later.txt\n');
+  assert.equal(await commitTree(repo, branch, { head: base, tree }, 'again'), null);
+  assert.equal(await headOf(repo), commit);
+
+  // An index with a conflict in it is matched as well.
+  git(repo, 'checkout', '-q', '-b', 'side', base);
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'side\n');
+  git(repo, 'commit', '-qam', 'side', '--no-verify');
+  assert.throws(() => git(repo, 'merge', '-q', branch));
+  await matchIndex(repo, 'HEAD');
+  assert.equal(git(repo, 'ls-files', '-u'), '');
+  assert.match(fs.readFileSync(path.join(repo, 'tracked.txt'), 'utf8'), /<<<<<<< HEAD/);
+});
+
+test('lists the commits of a branch without those that a merge brought in', async (t) => {
+  const { repo, base } = fixture(t);
+  const branch = git(repo, 'branch', '--show-current').trim();
+  git(repo, 'checkout', '-q', '-b', 'side');
+  git(repo, 'commit', '-q', '--allow-empty', '-m', 'of the side');
+  const side = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'checkout', '-q', branch);
+  git(repo, 'commit', '-q', '--allow-empty', '-m', '첫 커밋');
+  const first = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'merge', '-q', '--no-ff', '-m', 'merged', 'side');
+  const merge = git(repo, 'rev-parse', 'HEAD').trim();
+  assert.deepEqual(await branchCommits(repo, base, merge), [
+    { hash: first, subject: '첫 커밋', parents: [base] }, { hash: merge, subject: 'merged', parents: [first, side] },
+  ]);
+  assert.deepEqual(await branchCommits(repo, merge, merge), []);
 });
