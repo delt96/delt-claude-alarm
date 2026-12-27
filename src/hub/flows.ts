@@ -14,6 +14,7 @@ import { writeContainedDoc } from '../flow/paths.js';
 import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
 import { isAsking } from '../flow/run-questions.js';
+import { usesRepo } from '../flow/run-repos.js';
 import { RunStore, unreadableRun } from '../flow/run-store.js';
 import { isBlank } from '../flow/text.js';
 import type { Ai, FlowRun } from '../flow/types.js';
@@ -263,7 +264,7 @@ export class FlowManager {
   }
 
   repoUsers(repoId: string): string[] {
-    return this.store.list().filter((run) => run.finishedAt === undefined && run.repoId === repoId).map((run) => run.defName);
+    return this.store.list().filter((run) => run.finishedAt === undefined && usesRepo(run, repoId)).map((run) => run.defName);
   }
 
   snapshot(): FlowRuns {
@@ -485,7 +486,7 @@ export class FlowManager {
         allowFullAccess: policy.allowFullAccess(),
         combos: { claude: policy.combosFor('claude'), codex: policy.combosFor('codex'), gemini: policy.combosFor('gemini') },
         models: this.modelLists(policy),
-        repos: policy.repoIds(), docDirs: policy.docDirIds(),
+        repos: policy.repoIds(), repoGroups: policy.repoGroups(), docDirs: policy.docDirIds(),
         commands: policy.commandList().map(({ id, label, cwd, needsApprove }) => ({ id, label, cwd, needsApprove })),
       });
       return;

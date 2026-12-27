@@ -6,11 +6,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { AgentResult } from '../src/flow/agents.js';
+import { PRESETS } from '../src/flow/presets.js';
+import type { FlowRun } from '../src/flow/types.js';
 import { repositoryRoot } from '../src/flow/worktree.js';
 import type { FeatureOptions } from '../src/hub/features.js';
 import { findRepositories } from '../src/hub/repo-search.js';
 import { isSafeId } from '../src/shared/control-protocol.js';
-import { deferred, linearDef } from './helpers/flow-engine-fixture.js';
+import { deferred, emptyStep, linearDef, seedRun } from './helpers/flow-engine-fixture.js';
 import { AUTH, FEATURES, REMOTE, TOKEN, featureHub, gitRepo, until } from './helpers/hub-features-fixture.js';
 
 const PORT = 7942;
@@ -18,6 +20,8 @@ const AI = `${FEATURES}/flow/ai`;
 const FULL_ACCESS = `${FEATURES}/flow/full-access`;
 const REPOS = `${FEATURES}/flow/repos`;
 const REMOVE = `${REPOS}/delete`;
+const GROUPS = `${FEATURES}/flow/repo-groups`;
+const REMOVE_GROUP = `${GROUPS}/delete`;
 const PAUSE_AT = `${FEATURES}/flow/pause-at`;
 const META = '/api/flows/meta';
 const RUNS = '/api/flows/runs';
@@ -381,6 +385,8 @@ test('sub-settings need Flow on', async (t) => {
     [FULL_ACCESS, { enabled: true, confirmed: true }],
     [REPOS, { path: fx.repo }],
     [REMOVE, { id: 'repo' }],
+    [GROUPS, { name: 'A', repoIds: ['repo'] }],
+    [REMOVE_GROUP, { id: 'group-1' }],
   ] as const) await refused(fx, url, body, 409, 'Turn Routine on first');
   assert.deepEqual(await flowState(fx), { enabled: false });
 });
@@ -389,7 +395,7 @@ test('sub-settings are refused to anyone but a cookie dashboard on this PC', asy
   const { fx } = await startHub(t);
   const bytes = fx.bytes();
   for (const headers of [AUTH, REMOTE]) {
-    for (const url of [AI, FULL_ACCESS, REPOS, REMOVE]) {
+    for (const url of [AI, FULL_ACCESS, REPOS, REMOVE, GROUPS, REMOVE_GROUP]) {
       assert.equal((await fx.post(url, { enabled: true, confirmed: true }, headers)).status, 403, url);
     }
   }
@@ -663,4 +669,115 @@ test('a list of the wrong shape is refused', async (t) => {
     [{ paths: [fx.repo, 1] }, 'Invalid paths'],
     [{ paths: Array(101).fill(fx.repo) }, 'Invalid paths'],
   ] as const) await refused(fx, REPOS, body, 400, error);
+});
+
+/** The folders need not exist: only adding a repository looks at them. */
+const reposAt = (fx: Fixture, ...ids: string[]) => ids.map((id) => ({ id, path: path.join(fx.dir, id) }));
+
+async function startWithRepos(t: TestContext, ids: string[], repoGroups?: unknown) {
+  const { fx } = await startHub(t);
+  const flow = { ...fx.flowConfig, repos: reposAt(fx, ...ids), ...(repoGroups !== undefined && { repoGroups }) };
+  fx.write({ hub: { token: TOKEN }, flow });
+  return { fx, flow };
+}
+
+async function groupsSeen(fx: Fixture) {
+  const { repoGroups } = await flowState(fx);
+  assert.deepEqual((await fx.get(META)).json.repoGroups, repoGroups);
+  return repoGroups;
+}
+
+test('repository groups are added, changed and removed', async (t) => {
+  const { fx, flow } = await startWithRepos(t, ['be', 'fe']);
+  assert.deepEqual(await groupsSeen(fx), []);
+  const local = await fx.socket();
+  const seen = local.inbox.length;
+
+  const added = await fx.post(GROUPS, { name: ' 상원 BE+FE ', repoIds: ['fe', 'be'] });
+  assert.deepEqual([added.status, added.json], [200, { ok: true, id: 'group-1' }]);
+  const first = { id: 'group-1', name: '상원 BE+FE', repoIds: ['fe', 'be'] };
+  assert.deepEqual(fx.saved().flow, { ...flow, repoGroups: [first] });
+  assert.deepEqual(await groupsSeen(fx), [first]);
+  const news = await until(() => local.inbox.slice(seen), (messages) => messages.some((m) => m.type === 'features_changed'));
+  assert.deepEqual(news.map((m) => m.type), ['flow_config', 'features_changed']);
+
+  assert.equal((await fx.post(GROUPS, { name: '상원 BE+FE', repoIds: ['fe', 'be'] })).json.id, 'group-2');
+  const changed = await fx.post(GROUPS, { id: 'group-1', name: 'BE', repoIds: ['be'] });
+  assert.deepEqual([changed.status, changed.json], [200, { ok: true, id: 'group-1' }]);
+  assert.deepEqual(await groupsSeen(fx), [{ id: 'group-1', name: 'BE', repoIds: ['be'] }, { ...first, id: 'group-2' }]);
+
+  await accepted(fx, REMOVE_GROUP, { id: 'group-1' });
+  assert.deepEqual(await groupsSeen(fx), [{ ...first, id: 'group-2' }]);
+  await refused(fx, REMOVE_GROUP, { id: 'group-1' }, 404, 'Repository group not found');
+  await refused(fx, GROUPS, { id: 'group-1', name: 'BE', repoIds: ['be'] }, 404, 'Repository group not found');
+});
+
+test('a wrong repository group is refused', async (t) => {
+  const { fx } = await startWithRepos(t, ['be', 'fe'], [{ id: 'g', name: 'A', repoIds: ['be'] }]);
+  for (const [url, body, error] of [
+    [GROUPS, { repoIds: ['be'] }, 'Invalid name'],
+    [GROUPS, { name: 1, repoIds: ['be'] }, 'Invalid name'],
+    [GROUPS, { name: ' \u3000', repoIds: ['be'] }, 'Enter a name'],
+    [GROUPS, { name: 'A' }, 'Invalid repoIds'],
+    [GROUPS, { name: 'A', repoIds: 'be' }, 'Invalid repoIds'],
+    [GROUPS, { name: 'A', repoIds: ['be', 1] }, 'Invalid repoIds'],
+    [GROUPS, { name: 'A', repoIds: [] }, 'Choose at least one repository'],
+    [GROUPS, { name: 'A', repoIds: ['be', 'be'] }, 'The same repository is in the list twice'],
+    [GROUPS, { name: 'A', repoIds: ['be', 'gone'] }, 'Repository not found: gone'],
+    [GROUPS, { id: 'g', name: 'A', repoIds: ['gone'] }, 'Repository not found: gone'],
+    [GROUPS, { id: null, name: 'A', repoIds: ['be'] }, 'Invalid id'],
+    [GROUPS, { name: 'A', repoIds: ['be'], other: 1 }, 'Invalid request body'],
+    [REMOVE_GROUP, {}, 'Invalid id'],
+    [REMOVE_GROUP, { id: 'g', name: 'A' }, 'Invalid request body'],
+  ] as const) await refused(fx, url, body, 400, error);
+});
+
+test('saving a group leaves the ones the policy refuses', async (t) => {
+  const bad = [{ id: 'g', name: 'Gone', repoIds: ['gone'] }, { id: 'group-1', name: '', repoIds: ['be'] }];
+  const { fx } = await startWithRepos(t, ['be', 'fe'], [...bad, { id: 'g', name: 'A', repoIds: ['be'] }]);
+  assert.deepEqual(await groupsSeen(fx), [{ id: 'g', name: 'A', repoIds: ['be'] }]);
+  const { problems, repos } = (await fx.get(META)).json;
+  assert.deepEqual([repos, problems.filter((p: string) => p.startsWith('repoGroups')).length], [['be', 'fe'], 2]);
+
+  assert.equal((await fx.post(GROUPS, { name: 'New', repoIds: ['fe'] })).json.id, 'group-2');
+  await accepted(fx, REMOVE_GROUP, { id: 'g' });
+  assert.deepEqual(fx.saved().flow.repoGroups, [...bad, { id: 'group-2', name: 'New', repoIds: ['fe'] }]);
+  await refused(fx, REMOVE_GROUP, { id: 'group-1' }, 404, 'Repository group not found');
+
+  fx.write({ hub: { token: TOKEN }, flow: { ...fx.flowConfig, repoGroups: {} } });
+  await refused(fx, GROUPS, { name: 'New', repoIds: ['repo'] }, 409, 'flow.repoGroups in config.json must be an array');
+});
+
+test('removing a repository changes its groups in the same save', async (t) => {
+  const { fx, flow } = await startWithRepos(t, ['be', 'fe'], [
+    { id: 'both', name: 'Both', repoIds: ['be', 'fe'] }, { id: 'only', name: 'Only', repoIds: ['be'] },
+  ]);
+  const local = await fx.socket();
+  const seen = local.inbox.length;
+  await accepted(fx, REMOVE, { id: 'be' });
+  const left = [{ id: 'both', name: 'Both', repoIds: ['fe'] }];
+  assert.deepEqual(fx.saved().flow, { ...flow, repos: reposAt(fx, 'fe'), repoGroups: left });
+  assert.deepEqual(await groupsSeen(fx), left);
+  const news = await until(() => local.inbox.slice(seen), (messages) => messages.some((m) => m.type === 'features_changed'));
+  assert.equal(news.filter((m) => m.type === 'flow_config').length, 1);
+});
+
+test('every repository of an unfinished run is kept, and those of a finished one are not', async (t) => {
+  const fx = featureHub(t, PORT);
+  const definition = PRESETS[0];
+  const seed = (id: string, repoIds: string[], extra: Partial<FlowRun>) => {
+    const repos = reposAt(fx, ...repoIds).map((repo) => ({ repoId: repo.id, repoKey: repo.path, repoPath: repo.path, state: 'cleaned' as const }));
+    const { repoId, repoKey, repoPath } = repos[0];
+    seedRun(path.join(fx.dir, 'runs'), {
+      id, rev: 1, definition, defId: definition.id, defName: definition.name, instruction: 'x', repoId, repoKey, repoPath, repos, docDirId: 'docs',
+      status: 'awaiting', current: 'chat', steps: { chat: emptyStep('chat', { status: 'awaiting', pause: { kind: 'chat', visit: 1, since: 1 } }) },
+      artifacts: [], chat: [], decisions: [], pauseSeq: 1, createdAt: 1, updatedAt: 1, ...extra,
+    });
+  };
+  seed('open', ['be', 'fe', 'app'], {});
+  seed('ended', ['be', 'old'], { status: 'cancelled', finishedAt: 2 });
+  await fx.start({ config: { flow: { ...fx.flowConfig, repos: reposAt(fx, 'be', 'fe', 'app', 'old') } } });
+  const used = `Used by a run that is not finished: ${definition.name}`;
+  for (const id of ['be', 'fe', 'app']) await refused(fx, REMOVE, { id }, 409, used);
+  await accepted(fx, REMOVE, { id: 'old' });
 });
