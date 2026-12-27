@@ -1,0 +1,307 @@
+<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>목록 진행 표시 목업</title><style>
+
+/* Two files cover every weight of Hangul: 450 to 599 stays regular, 600 and up is bold. */
+
+
+
+:root {
+  color-scheme: light;
+  --font: "Public Sans", "Pretendard", "Malgun Gothic", sans-serif;
+  --mono: "JetBrains Mono", "Pretendard", Consolas, monospace;
+  --ground: #eceded; --surface: #f8f8f8; --raised: #e2e3e3; --active: #dcdede;
+  --border: #c9cbcc; --rule: #d9dadb; --control: #a9adaf;
+  --text: #111213; --muted: #565a5e; --primary: #111213; --primary-ink: #fff; --focus: #1f66b8; --link: #1b5ca8;
+  --wait: #f1b63a; --wait-ink: #1d1400; --wait-sub: #4a3500;
+  --run: #1f66b8; --run-ink: #fff; --done: #a7adb2; --done-ink: #14171a; --todo: #dfe0e1; --todo-ink: #565a5e;
+  --fail: #c62828; --fail-ink: #fff; --bad-text: #b3211f; --note: #7a4b00;
+  --me: #e2e6ea; --code: #e4e5e6; --scrim: rgb(15 18 19 / .45);
+  --r-card: 0px; --r-ctl: 3px; --r-seg: 0px;
+  --fs: 13px; --fs-s: 12px; --fs-title: 16px; --fs-read: 14px; --lh-read: 1.66; --row-pad: 7px 16px; --gut: 20px; --line: 854px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #232327; --surface: #1c1c1f; --raised: #2b2b30; --active: #33333a;
+  --border: #3f3f46; --rule: #323237; --control: #62626b;
+  --text: #f4f4f5; --muted: #a9abb2; --primary: #f4f4f5; --primary-ink: #111; --focus: #6aa5e8; --link: #7fb3ee;
+  --wait: #e3ab35; --wait-ink: #1a1200; --wait-sub: #3d2c00;
+  --run: #5a97df; --run-ink: #04111f; --done: #595a62; --done-ink: #eeeef0; --todo: #2f2f34; --todo-ink: #a9abb2;
+  --fail: #e5484d; --fail-ink: #1a0000; --bad-text: #ff8f8f; --note: #e9bd63;
+  --me: #2a333d; --code: #2f2f35; --scrim: rgb(0 0 0 / .62);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+[hidden] { display: none !important; }
+
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { height: 100vh; height: 100dvh; overflow: hidden; background: var(--ground); color: var(--text); font: var(--fs)/1.5 var(--font); font-variant-numeric: tabular-nums; word-break: keep-all; overflow-wrap: anywhere; }
+button, select, textarea, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+::selection { background: color-mix(in srgb, var(--focus) 35%, transparent); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+.num { font-family: var(--mono); font-size: 12px; letter-spacing: -.02em; }
+.muted { color: var(--muted); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; padding: 0 12px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: transparent; font-weight: 500; white-space: nowrap; transition: background-color .15s, border-color .15s; }
+.btn:hover { background: var(--raised); }
+.btn:active { transform: translateY(1px); }
+.btn.go { border-color: var(--primary); background: var(--primary); color: var(--primary-ink); font-weight: 600; }
+.btn.go:hover { opacity: .88; }
+.btn.bare { border-color: transparent; color: var(--muted); }
+.btn.bare:hover { color: var(--text); }
+.btn.bad { color: var(--bad-text); }
+:is(.btn, .icon):disabled { opacity: .45; cursor: not-allowed; }
+
+.txt { border: 0; background: none; font-weight: 550; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
+.txt:hover { text-decoration-color: currentColor; }
+
+.icon { display: inline-grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: var(--r-ctl); background: none; }
+.icon:hover { background: var(--raised); }
+
+.field { width: 100%; padding: 9px 12px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); resize: none; }
+.field::placeholder { color: var(--muted); opacity: 1; }
+select { height: 30px; padding: 0 28px 0 10px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5l3-3' fill='none' stroke='%23858b8e' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 9px center; appearance: none; }
+
+@media (max-width: 720px) {
+  .btn, .field, select { min-height: 44px; }
+  .icon { width: 44px; height: 44px; }
+}
+
+.row { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 10px; padding: var(--row-pad); border-top: 1px solid var(--rule); cursor: pointer; }
+.row:hover { background: var(--raised); }
+.row.sel { background: var(--active); }
+.row.sel::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 2px; background: var(--focus); }
+#sessionsEmpty { padding: 7px 16px; }
+#waitingGroup[hidden] + .group { margin-top: 4px; }
+.past { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px; border: 0; border-top: 1px solid var(--rule); background: none; color: var(--muted); }
+.past:hover { background: var(--raised); color: var(--text); }
+
+.row-name { overflow: hidden; padding: 0; border: 0; background: none; text-align: left; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.row-side { color: var(--muted); font-size: var(--fs-s); line-height: 21px; text-align: right; white-space: nowrap; }
+.row-unread { margin-right: 8px; padding: 0 4px; border: 1px solid var(--control); border-radius: var(--r-ctl); color: var(--text); font-weight: 600; }
+.row.wait .row-state { grid-column: 1 / -1; justify-self: start; max-width: 100%; overflow: hidden; padding: 0 6px; background: var(--wait); color: var(--wait-ink); text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
+/* The folder gives way first, so that the note at the end stays readable. */
+.row-sub { display: flex; min-width: 0; overflow: hidden; color: var(--muted); font-size: var(--fs-s); white-space: pre; }
+.row-sub:last-child { grid-column: 1 / -1; }
+.row-sub > * { flex: none; }
+.row-sub > :is(.row-folder, .row-flows) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row-sub > .row-folder { flex-shrink: 1000; min-width: 1em; }
+.row-note { color: var(--note); font-weight: 600; }
+
+.row-rename { width: calc(100% + 6px); height: 22px; margin: -1px 0 -1px -6px; padding: 0 5px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); font-weight: 550; }
+.row-rename:focus-visible { outline-offset: -1px; }
+.row-rename[aria-invalid="true"] { border-color: var(--bad-text); }
+:is(.row-error, .row-refused) { grid-column: 1 / -1; color: var(--bad-text); font-size: var(--fs-s); }
+.row-error:empty { display: none; }
+
+/* The handle lies in the space left of the text. */
+.row-grip { position: absolute; inset: 0 auto 0 0; display: grid; place-items: center; width: 16px; color: var(--muted); cursor: grab; }
+.row-grip:hover { color: var(--text); }
+.row-grip:active { cursor: grabbing; }
+.row.dragging { opacity: .4; }
+.row:is(.drop-before, .drop-after)::before { content: ""; position: absolute; inset: -2px 0 auto; z-index: 1; height: 2px; background: var(--focus); pointer-events: none; }
+.row.drop-after::before { inset: auto 0 -2px; }
+
+.row-close { position: relative; justify-self: end; display: grid; place-items: center; min-width: 22px; height: 18px; margin-right: -4px; border: 0; border-radius: var(--r-ctl); background: none; color: var(--muted); font-size: var(--fs-s); }
+.row-close::before { content: ""; position: absolute; inset: -3px 0 -6px; }
+.row-close:hover { color: var(--text); }
+.row-close.armed { margin-right: 0; color: var(--bad-text); font-weight: 600; }
+
+@media (hover: hover) and (min-width: 721px) {
+  .row:not(:hover) .row-grip, .row:not(:hover, :focus-within) .row-close:not(.armed) { opacity: 0; }
+}
+@media (hover: none), (max-width: 720px) {
+  .row-close { min-width: 44px; margin-right: -16px; }
+  .row-close::before { inset: -14px 0 -12px; }
+}
+@media (max-width: 720px) {
+  .row { padding-block: 12px; }
+  .past { min-height: 44px; }
+}
+
+.row-line { grid-column: 1 / -1; overflow: hidden; color: var(--muted); font-size: var(--fs-s); text-overflow: ellipsis; white-space: nowrap; }
+.row.run.wait .row-state { grid-column: 1; }
+.row.done .row-name { color: var(--muted); font-weight: 450; }
+.row.done .row-line { grid-column: 1; }
+
+.mini { grid-column: 1 / -1; display: flex; gap: 3px; margin-top: 5px; }
+.mini i { flex: var(--n) 1 0; display: flex; gap: 1px; }
+.mini b { flex: 1; height: 5px; background: color-mix(in srgb, var(--text) 13%, transparent); }
+.mini b.done { background: color-mix(in srgb, var(--text) 42%, transparent); }
+.mini b.run { background: var(--run); }
+.mini b.wait { background: var(--wait); }
+.mini b.fail { background: var(--fail); }
+
+.note-run { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* js/views.js and css/layout.css use the same width. */
+#runRailOpen { display: none; }
+@media (max-width: 720px) { .long { display: none; } }
+@media (max-width: 1180px) { #runRailOpen { display: inline-grid; } }
+#runTitle { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+
+/* Holds the hidden texts for screen readers: placed by the page, they would make the page itself scroll. */
+#runStream { position: relative; }
+
+.strip { display: flex; gap: 10px; padding: 14px 0 16px; border-bottom: 1px solid var(--rule); list-style: none; }
+.phase { flex: var(--n) 1 0; min-width: 0; }
+.phase > span { display: block; margin-bottom: 4px; color: var(--muted); font-size: var(--fs-s); }
+.segs { display: flex; gap: 1px; }
+.seg { flex: 1 1 0; min-width: 0; height: 26px; padding: 0 9px; overflow: hidden; border: 0; border-radius: var(--r-seg); background-color: var(--todo); color: var(--todo-ink); text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.seg:focus-visible { outline-offset: -2px; }
+.seg.done { background-color: var(--done); color: var(--done-ink); }
+.seg.run { background-color: var(--run); color: var(--run-ink); font-weight: 600; }
+.seg.wait { background-color: var(--wait); color: var(--wait-ink); font-weight: 650; }
+.seg.fail { background-color: var(--fail); color: var(--fail-ink); }
+.seg.skip { color: var(--note); }
+
+.ent.log + .ent.log { margin-top: 6px; }
+/* The date stands above the time, which stays on the line of its text. */
+#runEntries time { position: relative; }
+.day { position: absolute; bottom: 100%; left: 0; line-height: 18px; }
+.ent:has(.day:not(:empty)) { padding-top: 18px; }
+.log-line { max-width: var(--line); line-height: 22px; }
+.log-line b { font-weight: 600; }
+.log-line .bad { color: var(--bad-text); }
+.log-line .note { color: var(--note); }
+/* The button stands in the line and what it opens below it. */
+.log-line details { display: inline; }
+.log-line summary { display: inline-block; cursor: pointer; }
+.log-line details > p { padding: 2px 0 6px; color: var(--muted); line-height: 1.6; white-space: pre-wrap; }
+.said { width: fit-content; max-width: min(100%, 700px); margin: 4px 0; padding: 6px 11px; background: var(--me); line-height: 1.5; white-space: pre-wrap; }
+.who .txt { flex: none; margin-left: auto; }
+.who + :is(.clip, .tasks) { margin-top: 6px; }
+.who + .muted + :is(.md, .clip) { margin-top: 6px; }
+.unanswered { max-width: var(--line); color: var(--bad-text); white-space: pre-wrap; }
+.clip { max-height: 260px; overflow: hidden; }
+.clip.lines { max-height: 9em; }
+.clip.cut { mask-image: linear-gradient(#000 calc(100% - 56px), transparent); }
+.clip.lines.cut { mask-image: linear-gradient(#000 calc(100% - 1.5em), transparent); }
+.clip:not(.cut) + .txt { display: none; }
+.talk-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; color: var(--bad-text); }
+.talk-failed .btn { color: var(--text); }
+.ent + .talk-failed { margin-top: 18px; }
+
+.tasks { width: 100%; max-width: var(--line); border-collapse: collapse; }
+.tasks th { padding: 4px 12px 6px 0; border-bottom: 1px solid var(--border); color: var(--muted); font-size: var(--fs-s); font-weight: 400; text-align: left; white-space: nowrap; }
+.tasks td { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--rule); vertical-align: baseline; }
+.tasks tr:last-child td { border-bottom: 0; }
+.tasks .n { color: var(--muted); white-space: nowrap; }
+.task-notes { color: var(--muted); font-size: var(--fs-s); }
+.tag { display: inline-block; padding: 0 7px; border-radius: 3px; background: var(--todo); color: var(--todo-ink); font-size: var(--fs-s); line-height: 20px; white-space: nowrap; }
+.tag.run { background: var(--run); color: var(--run-ink); }
+.tag.done { background: var(--done); color: var(--done-ink); }
+.tag.wait { background: var(--wait); color: var(--wait-ink); font-weight: 600; }
+.tag.fail { background: var(--fail); color: var(--fail-ink); }
+
+/* As #dock: half of the screen at most, and only the cards scroll. Where the screen is low the field alone takes more. */
+#runDock { display: flex; flex-direction: column; max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
+#runDock > :not(.asks) { flex: none; }
+.run-error { flex: none; padding: 7px var(--gut); color: var(--bad-text); white-space: pre-wrap; }
+.quiet { display: flex; align-items: center; gap: 10px; padding: 11px var(--gut); color: var(--muted); }
+.quiet:has(+ .asks:not(:empty)) { border-bottom: 1px solid var(--rule); }
+.beat { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--run); animation: beat 1.6s ease-in-out infinite; }
+@keyframes beat { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .beat { animation: none; } }
+#runCards:has(> .ended) { min-height: 0; }
+#runCards .acts { padding-bottom: 14px; }
+#runCards .lines { white-space: pre-wrap; }
+#runCards code { font: 12px/1.6 var(--mono); }
+.facts { display: grid; grid-template-columns: minmax(92px, max-content) minmax(0, 1fr) auto; gap: 7px 12px; align-items: baseline; }
+.facts > dt { max-width: 160px; color: var(--muted); font-size: var(--fs-s); }
+.facts > dd b { font-weight: 600; }
+.facts > dd:nth-child(3n) { justify-self: end; }
+.facts .bad, .sev.critical { color: var(--bad-text); }
+.facts .note, .sev.important { color: var(--note); }
+.facts .sev { font-size: var(--fs-s); }
+.facts .btn { min-height: 28px; }
+.left { list-style: none; }
+.left li + li { margin-top: 8px; }
+.acts > .next { margin-left: auto; }
+.ended { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 10px var(--gut); }
+.ended > b { font-weight: 600; }
+#runDock:has(#runQuiet:not([hidden])) .ended { border-top: 1px solid var(--rule); }
+#runDock:has(#askBox:not([hidden])) .ended { border-bottom: 1px solid var(--rule); }
+.ended-acts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-left: auto; }
+.answerbox { display: grid; gap: 10px; }
+.answerbox .field { min-height: 62px; max-height: 24vh; field-sizing: content; }
+.answerbox .acts > .next { flex: 1 1 200px; margin-left: 0; }
+.answerbox .acts label { display: flex; align-items: center; gap: 8px; }
+.answerbox .bare { margin: 0; }
+/* Among several cards, buttons that stay in sight would stand under the text of another one. */
+#runCards > .ask:not(:only-child) > .acts { position: static; }
+.ask + .ask { padding-top: 14px; }
+.check { display: flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; }
+.check input { flex: none; width: 16px; height: 16px; accent-color: var(--primary); }
+.opts { margin-top: 6px; border-top: 1px solid var(--rule); }
+.opt { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.opt b { font-weight: 600; }
+.opt span { display: block; color: var(--muted); font-size: var(--fs-s); }
+.opt > .btn { grid-column: 3; }
+.opt > .muted { grid-column: 1 / -1; }
+.picks { display: grid; gap: 8px; max-width: 320px; }
+.pick select { width: 100%; }
+.ask:has(.opts) .acts .bare { margin: 0; }
+.ask:has(.opts) .acts .bare:first-child { margin-left: -12px; }
+.rulings { border-top: 1px solid var(--rule); list-style: none; }
+.rulings > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; align-items: start; padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.rulings .sev { font-size: var(--fs-s); }
+.rulings b { font-weight: 600; }
+.rule { display: flex; }
+.rule .btn { min-width: 60px; }
+.rule .btn + .btn { margin-left: -1px; }
+.rule .btn[aria-pressed="true"] { position: relative; border-color: var(--text); background: var(--active); font-weight: 600; }
+/* The way to approve it is under the field in the meantime. */
+.dock:has(#fixBox:not([hidden])) .ask { padding-bottom: 2px; }
+/* The card has no buttons then, so it gives way to the field. */
+.dock:has(#fixBox:not([hidden])) .asks { min-height: 0; }
+/* The buttons stay in sight at the end of the dock: where the field did not fit in, they would cover the lines being written. */
+@media (max-height: 600px) { #runDock:has(#fixBox:not([hidden])) { max-height: 60vh; max-height: 60dvh; } }
+
+@media (max-width: 720px) {
+  .facts { grid-template-columns: minmax(0, 1fr) auto; }
+  .facts > dt { grid-column: 1 / -1; max-width: none; }
+  .facts > dt:empty { display: none; }
+  .facts .btn, .facts .txt, .ended .txt { min-height: 44px; }
+  .check { min-height: 44px; }
+  .picks { grid-row: 2; grid-column: 1 / -1; max-width: none; }
+  .opt { grid-template-columns: minmax(0, 1fr) auto; }
+  .opt > .btn { grid-column: 2; }
+  .rulings > li { grid-template-columns: minmax(0, 1fr); }
+  .ended-acts { flex-basis: 100%; margin: 0; }
+  .acts > .next { flex-basis: 100%; margin: 0; }
+  .answerbox .acts > .next { flex-basis: 100%; }
+  .answerbox .acts > .btn.go { margin-left: auto; }
+  /* The model and the buttons share a line, and what is said of the model stands under it. */
+  #askModel { flex: 1 1 120px; min-width: 0; }
+  #askNote { order: 1; }
+  /* A thin bar, with the name of the present step alone. The border is part of the button, so that it stays 44px high. */
+  .strip { gap: 3px; padding: 0 0 2px; }
+  .strip, .segs { align-items: center; }
+  .phase { flex-basis: auto; }
+  .phase > span { display: none; }
+  .seg { height: 44px; padding: 0; border-block: 17px solid transparent; background-clip: padding-box; text-indent: -999px; }
+  .seg[aria-current] { flex: 0 0 auto; max-width: 60vw; padding: 0 8px; border-block-width: 10px; text-indent: 0; }
+  .seg[aria-current]:only-child { flex-grow: 1; max-width: none; }
+  .ent.log { grid-template-columns: 46px minmax(0, 1fr); }
+  .ent.log > time { line-height: 22px; }
+  .ent:not(.log) .day { position: static; }
+  .ent:not(.log):has(.day:not(:empty)) { padding-top: 0; }
+  .day:empty { display: none; }
+  /* The buttons in the text are pressed on 44px, for which the lines leave room. */
+  .ent.log + .ent.log { margin-top: 22px; }
+  #runEntries .txt { position: relative; }
+  #runEntries .txt::after { content: ""; position: absolute; inset: calc(50% - 22px) -4px; }
+  .tasks .more { display: none; }
+}
+
+body{height:auto;overflow:auto;padding:28px 32px 60px}.wrap{max-width:1100px;margin:auto}h1{font-size:22px;margin-bottom:20px}
+.g{display:grid;grid-template-columns:290px 290px 1fr;gap:32px}.g h2{font-size:15px;margin-bottom:10px}.box{background:var(--ground);border:1px solid var(--control)}
+.row-line{grid-column:1/-1;color:var(--muted);font-size:12px}.part{background:linear-gradient(90deg,var(--run) var(--p),color-mix(in srgb,var(--run) 28%,transparent) var(--p))!important}
+.n{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:#d1511b;color:#fff;font-size:12px}.d li{display:grid;grid-template-columns:24px 1fr;gap:8px;margin-bottom:12px}.d ol{list-style:none}
+.chg{outline:2px dashed #d1511b;outline-offset:2px}</style></head><body><div class="wrap"><h1>목록의 진행 표시</h1><div class="g">
+<div><h2>지금</h2><div class="box"><div class="row run"><button class="row-name">산출물 처음을 어떻게 시작하나</button><span class="row-side num">7/8</span><span class="row-line">구현 진행 중 · 작업 5/12</span><span class="mini"><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:2"><b class="run"></b><b class=""></b></i></span><span class="row-line">내 작업 방식 · document-mcp</span></div><div class="row run"><button class="row-name">지금은 실행 하나가 저장소 하나에서만 돈다</button><span class="row-side num">7/8</span><span class="row-line">구현 진행 중 · 작업 6/19</span><span class="mini"><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:2"><b class="run"></b><b class=""></b></i></span><span class="row-line">내 작업 방식 · claude-alarm</span></div><div class="row run"><button class="row-name">계획 검토 단계인 작업</button><span class="row-side num">5/8</span><span class="row-line">계획 검토 진행 중</span><span class="mini"><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:3"><b class="done"></b><b class="run"></b><b class=""></b></i><i style="--n:2"><b class=""></b><b class=""></b></i></span><span class="row-line">내 작업 방식 · uzb</span></div><div class="row run"><button class="row-name">최종 검토 단계인 작업</button><span class="row-side num">8/8</span><span class="row-line">최종 검토 진행 중</span><span class="mini"><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:2"><b class="done"></b><b class="run"></b></i></span><span class="row-line">내 작업 방식 · uzb</span></div></div></div>
+<div><h2>바꿀 모습</h2><div class="box"><div class="row run"><button class="row-name">산출물 처음을 어떻게 시작하나</button><span class="row-side num"><span class="chg">작업 5/12</span></span><span class="row-line">구현 진행 중 · 8단계 중 7번째</span><span class="mini"><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:6"><b class="part" style="flex:5;--p:42%"></b><b class=""></b></i></span><span class="row-line">내 작업 방식 · document-mcp</span></div><div class="row run"><button class="row-name">지금은 실행 하나가 저장소 하나에서만 돈다</button><span class="row-side num"><span class="chg">작업 6/19</span></span><span class="row-line">구현 진행 중 · 8단계 중 7번째</span><span class="mini"><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:6"><b class="part" style="flex:5;--p:32%"></b><b class=""></b></i></span><span class="row-line">내 작업 방식 · claude-alarm</span></div><div class="row run"><button class="row-name">계획 검토 단계인 작업</button><span class="row-side num">5/8단계</span><span class="row-line">계획 검토 진행 중</span><span class="mini"><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:3"><b class="done"></b><b class="run"></b><b class=""></b></i><i style="--n:6"><b class="" style="flex:5"></b><b class=""></b></i></span><span class="row-line">내 작업 방식 · uzb</span></div><div class="row run"><button class="row-name">최종 검토 단계인 작업</button><span class="row-side num">8/8단계</span><span class="row-line">최종 검토 진행 중</span><span class="mini"><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:3"><b class="done"></b><b class="done"></b><b class="done"></b></i><i style="--n:6"><b class="done" style="flex:5"></b><b class="run"></b></i></span><span class="row-line">내 작업 방식 · uzb</span></div></div></div>
+<div class="d"><h2>바뀌는 점</h2><ol><li><b class="n">1</b><span>구현 중에는 오른쪽 위에 단계 대신 끝난 작업 수를 보입니다. 단계 순서는 둘째 줄로 옮깁니다.</span></li><li><b class="n">2</b><span>막대에서 구현 칸을 다른 단계보다 5배 넓게 그리고, 끝난 작업만큼만 진하게 채웁니다.</span></li><li><b class="n">3</b><span>다른 단계에서는 "5/8단계"로 적어 작업 수와 헷갈리지 않게 합니다.</span></li></ol></div></div></div></body></html>

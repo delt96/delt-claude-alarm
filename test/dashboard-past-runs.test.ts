@@ -54,6 +54,15 @@ test('the past runs lead into one run and back', async () => {
   assert.equal(rowsOfPast(page).length, 1, 'the filter is kept');
 });
 
+test('the table of past runs keeps the count of an implementation after its step', async () => {
+  const run = sddRun({ status: 'running', current: 'implement' });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  run.steps.implement.status = 'running';
+  const page = await openRoutines({ language: 'en', runs: [run] });
+  await page.click('#pastButton');
+  assert.deepEqual(texts(page, '#pastRows .past-state'), ['Implement in progress · tasks 0/2']);
+});
+
 test('releasing shows the calls that are left and names the run as it is', async () => {
   const stopped = withLeftCall(sddRun({ current: 'plan' }));
   Object.assign(stopped.steps.plan, { status: 'awaiting', pause: { kind: 'failure', error: 'x', visit: 3 } });
