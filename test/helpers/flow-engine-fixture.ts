@@ -6,6 +6,7 @@ import type { AgentRequest, AgentResult, AgentRunner, confirmEnded, endHandle } 
 import { FlowCatalog } from '../../src/flow/catalog.js';
 import { FlowEngine, type DocsWriter } from '../../src/flow/engine.js';
 import { writeContainedDoc } from '../../src/flow/paths.js';
+import { PhotoStore } from '../../src/flow/photos.js';
 import { FlowPolicy } from '../../src/flow/policy.js';
 import { RunStore } from '../../src/flow/run-store.js';
 import { BRIEF_HEAD } from '../../src/flow/steps.js';
@@ -350,6 +351,8 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   const runsDir = opts.runsDir ?? path.join(root, 'runs');
   const runDir = path.join(root, 'loop');
   const store = new RunStore(runsDir, opts.storeWrite && { write: opts.storeWrite });
+  const photosDir = path.join(root, 'photos');
+  const photos = new PhotoStore(photosDir);
   const catalog = new FlowCatalog({ policy: () => policyBox.current, file: defsFile });
   const agent = new FakeAgent();
   const wt = new FakeWorktree(root);
@@ -388,6 +391,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     caps: opts.caps ?? ALL_CAPS,
     worktree: ops,
     docsWriter: opts.docsWriter ?? writeContainedDoc,
+    photos,
     now,
     timer: (run, ms) => {
       const set = { run, ms };
@@ -411,7 +415,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   }
 
   const fx = {
-    root, repo, docs, defsFile, runsDir, runDir, clock, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
+    root, repo, docs, defsFile, runsDir, runDir, photosDir, photos, clock, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
     confirmCalls, endCalls, policyBox, config,
     setPolicy(next: Record<string, unknown>) {
       policyBox.current = new FlowPolicy({ ...config, ...next } as ConstructorParameters<typeof FlowPolicy>[0]);

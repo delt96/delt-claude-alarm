@@ -30,6 +30,8 @@ export const FLOW_FEATURE = 'flow';
 export const FLOW_CARDS_FEATURE = 'flow_cards';
 // Sent together with FLOW_CARDS_FEATURE. A hub of 1.24.0 that was not restarted has no address for questions.
 export const FLOW_QUESTIONS_FEATURE = 'flow_questions';
+// Sent together with FLOW_CARDS_FEATURE. A hub without it has no address for photos.
+export const FLOW_PHOTOS_FEATURE = 'flow_photos';
 // Sent only to dashboard sockets that may use /api/settings, so it stays out of HUB_FEATURES too.
 export const FEATURE_SETTINGS = 'feature_settings';
 

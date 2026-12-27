@@ -13,11 +13,12 @@ import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { flowCard } from '../src/flow/card.js';
 import { RunStore } from '../src/flow/run-store.js';
+import { PHOTO_BYTES_MAX } from '../src/flow/photos.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../src/flow/engine.js';
 import type { ModelEntry, ModelSources } from '../src/flow/models.js';
 import { toStoredShape } from '../src/flow/roles.js';
-import type { FlowRun, StepNode } from '../src/flow/types.js';
+import type { FlowRun, Photo, StepNode } from '../src/flow/types.js';
 import { WORKTREE_IN_USE, runLocation } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
 import { logger } from '../src/shared/logger.js';
@@ -519,6 +520,9 @@ test('recovery gates HTTP writes and socket decisions while reads remain availab
       assert.equal(refused.status, 409, path);
       assert.match((await refused.json()).error, /복구 중/);
     }
+    const upload = await send('POST', PHOTOS, { headers: { ...AUTH, ...OCTET }, body: PNG });
+    assert.equal(upload.status, 409);
+    assert.match(upload.body.toString(), /복구 중/);
     const client = await socket(t);
     const result = await decide(client, { runId: run.id, nodeId: 'chat', visit: 1, action: 'release' });
     assert.equal(result.ok, false);
@@ -1569,4 +1573,181 @@ test('saving or deleting a flow tells the other local dashboards', async (t) => 
   await saveDef(`${DEFS}/${created.id}/delete`, { baseHash: updated.hash }, 200);
   assert.equal(await configNews(local), 3);
   assert.equal(await configNews(remote), 0);
+});
+
+const PHOTOS = '/api/flows/photos';
+const OCTET = { 'Content-Type': 'application/octet-stream' };
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('png body')]);
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from('jpeg body')]);
+const WEBP = Buffer.from('RIFF0000WEBPwebp body', 'latin1');
+
+type Sent = { status: number; headers: http.IncomingHttpHeaders; body: Buffer; reused: boolean };
+
+// fetch adds headers of its own and hides which connection it used.
+function send(method: string, url: string,
+  opts: { headers?: Record<string, string>; body?: Buffer; chunked?: boolean; agent?: http.Agent } = {}): Promise<Sent> {
+  return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = { ...(opts.headers ?? AUTH) };
+    if (opts.body && !opts.chunked) headers['Content-Length'] = String(opts.body.length);
+    if (opts.chunked) headers['Transfer-Encoding'] = 'chunked';
+    const req = http.request({ host: '::1', port: PORT, path: url, method, headers, agent: opts.agent ?? false }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks), reused: req.reusedSocket }));
+    });
+    req.on('error', reject);
+    req.end(opts.body);
+  });
+}
+
+const upload = (body: Buffer, opts: { chunked?: boolean; agent?: http.Agent } = {}) =>
+  send('POST', PHOTOS, { ...opts, headers: { ...AUTH, ...OCTET }, body });
+
+async function uploaded(body: Buffer): Promise<string> {
+  const res = await upload(body);
+  assert.equal(res.status, 201, res.body.toString());
+  return JSON.parse(res.body.toString()).id;
+}
+
+function pendingPhotos(dir: string): string[] {
+  const pending = path.join(dir, 'photos', 'pending');
+  return fs.existsSync(pending) ? fs.readdirSync(pending).sort() : [];
+}
+
+function putPhoto(dir: string, folder: string, name: string, bytes: Buffer, hoursOld = 0): void {
+  const file = path.join(dir, 'photos', folder, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes);
+  const at = new Date(Date.now() - hoursOld * 3_600_000);
+  fs.utimesSync(file, at, at);
+}
+
+function seedEnded(dir: string, id: string, over: Partial<FlowRun>): void {
+  const definition = PRESETS[0];
+  seedRun(path.join(dir, 'runs'), {
+    id, rev: 1, definition, defId: definition.id, defName: definition.name,
+    instruction: 'photos', repoId: 'repo', repoKey: 'repo-key', docDirId: 'docs',
+    status: 'cancelled', current: 'chat', artifacts: [], chat: [], decisions: [], pauseSeq: 0,
+    createdAt: 1, updatedAt: 2, finishedAt: 2, steps: { chat: emptyStep('chat', { status: 'done' }) },
+    ...over,
+  });
+}
+
+test('a photo is taken as raw bytes and waits in pending', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+
+  const res = await upload(PNG);
+  assert.equal(res.status, 201, res.body.toString());
+  assert.equal(res.headers['content-type'], 'application/json');
+  const answer = JSON.parse(res.body.toString());
+  assert.deepEqual(Object.keys(answer), ['id']);
+  assert.deepEqual(pendingPhotos(fx.dir), [`${answer.id}.png`]);
+  assert.deepEqual(fs.readFileSync(path.join(fx.dir, 'photos', 'pending', `${answer.id}.png`)), PNG);
+
+  for (const body of [Buffer.alloc(0), Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')]) {
+    const refused = await upload(body);
+    assert.equal(refused.status, 400);
+    assert.match(JSON.parse(refused.body.toString()).error, /PNG, JPEG, GIF, WebP/);
+  }
+  const json = await send('POST', PHOTOS, { headers: { ...AUTH, 'Content-Type': 'application/json' }, body: PNG });
+  assert.equal(json.status, 404, 'only raw bytes are an upload');
+  assert.equal(pendingPhotos(fx.dir).length, 1);
+});
+
+test('only an octet-stream upload of a photo gets past the JSON check', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+
+  for (const type of ['text/plain', 'image/png', 'multipart/form-data; boundary=x', 'text/plain;application/octet-stream', undefined]) {
+    const res = await send('POST', PHOTOS, { headers: { ...AUTH, ...(type && { 'Content-Type': type }) }, body: PNG });
+    assert.equal(res.status, 415, String(type));
+  }
+  for (const url of [RUNS, '/api/login', ASK, `${PHOTOS}/`, `${PHOTOS}/run/photo`]) {
+    const res = await send('POST', url, { headers: { ...AUTH, ...OCTET }, body: PNG });
+    assert.equal(res.status, 415, url);
+  }
+  assert.deepEqual(pendingPhotos(fx.dir), []);
+});
+
+test('a photo over 10MB leaves no file and the connection takes the next request', { timeout: 60_000 }, async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const sized = (size: number) => {
+    const bytes = Buffer.alloc(size);
+    PNG.copy(bytes);
+    return bytes;
+  };
+
+  for (const chunked of [false, true]) {
+    for (const size of [PHOTO_BYTES_MAX + 1, PHOTO_BYTES_MAX + 4 * 1024 * 1024]) {
+      const label = `${size} bytes, chunked ${chunked}`;
+      const refused = await upload(sized(size), { chunked, agent });
+      assert.equal(refused.status, 400, label);
+      assert.match(JSON.parse(refused.body.toString()).error, /10MB/);
+      const next = await send('GET', META, { agent });
+      assert.equal(next.status, 200, label);
+      assert.equal(next.reused, true, label);
+    }
+  }
+  assert.deepEqual(pendingPhotos(fx.dir), []);
+
+  assert.equal((await upload(sized(PHOTO_BYTES_MAX), { agent })).status, 201, 'exactly 10MB is taken');
+  assert.equal(pendingPhotos(fx.dir).length, 1);
+});
+
+test('a photo is shown only for the run whose record holds it', async (t) => {
+  const fx = fixture(t);
+  const photo = (id: string, mimeType: Photo['mimeType'], bytes: Buffer): Photo => ({ id, mimeType, size: bytes.length });
+  const asked = photo('asked', 'image/png', PNG);
+  const said = photo('said', 'image/jpeg', JPEG);
+  const fixed = photo('fixed', 'image/webp', WEBP);
+  const gone = photo('gone', 'image/png', PNG);
+  const other = photo('other', 'image/png', PNG);
+  seedEnded(fx.dir, 'one', {
+    instructionPhotos: [asked, gone],
+    chat: [{ nodeId: 'chat', role: 'user', text: '', at: 1, attemptId: 'a1', photos: [said] }],
+    decisions: [{ nodeId: 'chat', visit: 1, action: 'reject', active: true, at: 1, photos: [fixed] }],
+  });
+  seedEnded(fx.dir, 'two', { instructionPhotos: [other] });
+  putPhoto(fx.dir, 'one', 'asked.png', PNG);
+  putPhoto(fx.dir, 'one', 'said.jpg', JPEG);
+  putPhoto(fx.dir, 'one', 'fixed.webp', WEBP);
+  putPhoto(fx.dir, 'two', 'other.png', PNG);
+  // A copy that no record names, as a send that failed half way could leave.
+  putPhoto(fx.dir, 'one', 'stray.png', PNG);
+  await fx.start();
+  const pending = await uploaded(PNG);
+  // An img element sends the cookie only.
+  const view = (run: string, id: string) => send('GET', `${PHOTOS}/${run}/${id}`, { headers: COOKIE });
+
+  for (const [{ id, mimeType }, bytes] of [[asked, PNG], [said, JPEG], [fixed, WEBP]] as const) {
+    const res = await view('one', id);
+    assert.equal(res.status, 200, id);
+    assert.equal(res.headers['content-type'], mimeType);
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
+    assert.deepEqual(res.body, bytes);
+  }
+  for (const [run, id] of [['one', 'other'], ['one', pending], ['pending', pending], ['one', 'gone'], ['one', 'stray'],
+    ['missing', 'asked'], ['one', 'asked.png'], ['..', 'asked']] as const) {
+    assert.equal((await view(run, id)).status, 404, `${run}/${id}`);
+  }
+  assert.equal((await send('GET', `${PHOTOS}/one/asked`, { headers: {} })).status, 401);
+  assert.equal((await send('GET', `${PHOTOS}/one/asked`, { headers: REMOTE })).status, 404);
+});
+
+test('pending photos older than a day go when the hub starts and when a photo arrives', async (t) => {
+  const fx = fixture(t);
+  putPhoto(fx.dir, 'pending', 'old.png', PNG, 25);
+  putPhoto(fx.dir, 'pending', 'fresh.png', PNG, 23);
+  putPhoto(fx.dir, 'kept', 'sent.png', PNG, 25);
+  await fx.start();
+  assert.deepEqual(pendingPhotos(fx.dir), ['fresh.png']);
+
+  putPhoto(fx.dir, 'pending', 'later.png', PNG, 25);
+  const id = await uploaded(PNG);
+  assert.deepEqual(pendingPhotos(fx.dir), [`${id}.png`, 'fresh.png'].sort());
+  assert.ok(fs.existsSync(path.join(fx.dir, 'photos', 'kept', 'sent.png')), 'a sent photo stays');
 });

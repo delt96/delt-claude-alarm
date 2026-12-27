@@ -18,6 +18,7 @@ import { checkLimit, limitReached, type LimitCheck, type LimitReader } from './l
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
+import type { PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
@@ -55,6 +56,7 @@ export interface FlowEngineDeps {
   aiInstalled?: (ai: SwitchableAi) => boolean;
   worktree?: Partial<WorktreeOps>;
   docsWriter: DocsWriter;
+  photos: PhotoStore;
   now: () => number;
   /** Calls run once after ms unless the returned function is called first. */
   timer?: (run: () => void, ms: number) => () => void;
