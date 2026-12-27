@@ -1,4 +1,4 @@
-import type { Attempt, FlowRun, RunRepo } from './types.js';
+import type { Attempt, FlowRun, RepoGit, RunRepo } from './types.js';
 import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
 
 export function isMultiRepo(run: FlowRun): run is FlowRun & { repos: RunRepo[] } {
@@ -19,11 +19,19 @@ export function runRepos(run: FlowRun): RunRepo[] {
     ...(branch !== undefined && { branch }),
     ...(baseCommit !== undefined && { baseCommit }),
     ...(lastCommit !== undefined && { lastCommit }),
+    ...run.repoGit,
   }];
 }
 
 export function findRepo(run: FlowRun, repoId: string): RunRepo | undefined {
   return runRepos(run).find((repo) => repo.repoId === repoId);
+}
+
+export function setRepoGit(run: FlowRun, repoId: string, patch: Partial<RepoGit>): void {
+  const repo = findRepo(run, repoId);
+  if (!repo) throw new Error(`Repository ${repoId} is not in run ${run.id}.`);
+  if (isMultiRepo(run)) Object.assign(repo, patch);
+  else run.repoGit = { ...run.repoGit, ...patch };
 }
 
 export function usesRepo(run: FlowRun, repoId: string): boolean {

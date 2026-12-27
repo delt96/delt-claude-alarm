@@ -1,0 +1,65 @@
+import { mainPath, reviewTargetOf, type DefinitionError } from './definition.js';
+import type { FlowDefinition, StepNode } from './types.js';
+
+const isPush = (node: StepNode): boolean => node.kind === 'job' && node.job?.push === true;
+// What an approval no longer covers once it comes after it.
+const changesWork = ({ kind }: StepNode): boolean => kind === 'implement' || kind === 'job';
+
+function pathNodes(def: FlowDefinition): StepNode[] {
+  const byId = new Map(def.nodes.map((node) => [node.id, node]));
+  return mainPath(def).map((id) => byId.get(id)!);
+}
+
+function nodesBefore(def: FlowDefinition, nodeId: string): StepNode[] {
+  const path = pathNodes(def);
+  return path.slice(0, Math.max(path.findIndex(({ id }) => id === nodeId), 0));
+}
+
+/** The push an approval leads to with no implementation or other job in between. */
+export function pushJobAfter(def: FlowDefinition, nodeId: string): string | null {
+  const path = pathNodes(def);
+  const at = path.findIndex(({ id }) => id === nodeId);
+  if (path[at]?.kind !== 'approve') return null;
+  const next = path.slice(at + 1).find(changesWork);
+  return next && isPush(next) ? next.id : null;
+}
+
+/** The nearest earlier job that does not push, or null when an implementation comes after it. */
+export function retestJobBefore(def: FlowDefinition, nodeId: string): string | null {
+  const nearest = nodesBefore(def, nodeId).reverse().find((node) => changesWork(node) && !isPush(node));
+  return nearest?.kind === 'job' ? nearest.id : null;
+}
+
+/** False when going back from one step to an earlier one would pass or repeat a push. */
+export function canReworkTo(def: FlowDefinition, from: string, target: string): boolean {
+  const before = nodesBefore(def, from);
+  const at = before.findIndex(({ id }) => id === target);
+  return at >= 0 && !before.slice(at).some(isPush);
+}
+
+/** The last review of the changes before a job. */
+export function mergeReviewerBefore(def: FlowDefinition, jobId: string): StepNode | null {
+  return nodesBefore(def, jobId).reverse().find((node) => node.kind === 'review' && reviewTargetOf(def, node) === 'diff') ?? null;
+}
+
+export function jobOrderProblems(def: FlowDefinition): DefinitionError[] {
+  const problems: DefinitionError[] = [];
+  let implemented = false;
+  let approved = false;
+  let pushed = false;
+  for (const node of pathNodes(def)) {
+    if (node.kind === 'job') {
+      const add = (code: DefinitionError['code'], message: string) => problems.push({ code, message, nodeId: node.id });
+      if (!implemented) add('job_without_implement', 'An AI task must follow an implementation.');
+      if (isPush(node)) {
+        if (!approved) add('push_without_approval', 'A push needs an approval before it, with no implementation or other AI task in between.');
+        if (pushed) add('push_twice', 'Only one step can push.');
+        pushed = true;
+      }
+    }
+    if (node.kind === 'implement') implemented = true;
+    if (node.kind === 'approve') approved = true;
+    else if (changesWork(node)) approved = false;
+  }
+  return problems;
+}

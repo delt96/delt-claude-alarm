@@ -831,6 +831,11 @@ export const STRINGS = {
   'issue.missing_field': ['꼭 있어야 하는 값이 비었습니다', 'A value that is needed is empty'],
   'issue.bad_value': ['쓸 수 없는 값입니다', 'This value cannot be used'],
   'issue.skip_not_allowed': ['실패했을 때 건너뛸 수 없는 단계입니다', 'This step cannot be skipped when it fails'],
+  'issue.job_without_implement': ['AI 작업 앞에 구현 단계가 있어야 합니다', 'An AI task needs an implement step before it'],
+  'issue.job_not_claude': ['AI 작업은 Claude만 맡을 수 있습니다', 'Only Claude can do an AI task'],
+  'issue.push_without_approval': ['푸시하는 단계 앞에 사람 확인이 있어야 하고, 그 사이에 구현이나 다른 AI 작업이 없어야 합니다', 'A step that pushes needs an approval before it, with no implement step or other AI task in between'],
+  'issue.push_twice': ['푸시하는 단계는 하나만 둘 수 있습니다', 'Only one step can push'],
+  'issue.push_only_asks': ['푸시하는 단계는 실패했을 때 나에게 묻기만 고를 수 있습니다', 'A step that pushes can only ask you when it fails'],
   'issue.unknown': ['알 수 없는 문제', 'Unknown problem'],
 
   'lane.newName': ['큰 단계 {n}', 'Phase {n}'],

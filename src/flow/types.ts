@@ -1,6 +1,6 @@
 import type { AgentLimits } from '../shared/types.js';
 
-export type StepKind = 'chat' | 'write' | 'implement' | 'review' | 'approve' | 'report';
+export type StepKind = 'chat' | 'write' | 'implement' | 'review' | 'approve' | 'report' | 'job';
 export type Ai = 'claude' | 'codex' | 'gemini';
 export type PauseAt = Record<Ai, number>;
 export type OnFail = { mode: 'ask' } | { mode: 'retry'; times: number } | { mode: 'skip' };
@@ -54,6 +54,7 @@ export type StepNode = {
   // roles is the first reviewer and more holds the rest. Without reworkTo the findings are only handed on.
   review?: { maxRework?: number; reworkTo?: string; target?: ReviewTarget; more?: RoleList[] };
   approve?: { reworkTo?: string };
+  job?: { push: boolean };
 };
 
 export type Edge = { from: string; to: string; kind: 'next' | 'reject' };
@@ -172,6 +173,7 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
   | { kind: 'loop_max'; rounds: number; remaining: string[] }
   | { kind: 'stray_changes' } & StrayChanges
+  | { kind: 'job'; why: 'stopped' | 'not_pushed' | 'pushed_early'; reason?: string; push?: RepoPush[] }
 );
 
 export type ArtifactRecord = {
@@ -184,6 +186,8 @@ export type ArtifactRecord = {
   tasks?: PlanTask[];
   // Review documents only, absent in old runs; by names the models that answered. skipped: the step was skipped, whatever they answered.
   review?: { verdict: 'pass' | 'reject' | 'skipped'; findings: number; by: string[] };
+  job?: { answer: JobAnswer; push: RepoPush[]; merges: RepoMerge[]; review: MergeReview };
+  copyOf?: string; // The path of the original when this is a copy of a document in the vault.
   createdAt: number;
 };
 
@@ -239,6 +243,37 @@ export type LoopRound = {
 // reworkAt: the time of the latest rework decision into this node already turned into one more round.
 export type LoopState = { roleIndex: number; budget: number; remaining: string[]; rounds: LoopRound[]; done?: true; reworkAt?: number };
 
+export type RepoTarget = { remote: string; branch: string };
+export type RepoGit = { target?: RepoTarget; mergedUpstream?: string; pushed?: string };
+
+export type PushStatus = 'none' | 'unread' | 'pushed' | 'not_pushed';
+export type RepoPush = { repoId: string; status: PushStatus; head: string; remote: string | null; error?: string };
+
+export type JobAnswer = {
+  status: 'done' | 'stopped';
+  summary: string;
+  reason: string | null;
+  tests: Array<{ repoId: string; name: string; result: 'pass' | 'fail' | 'not_run'; note: string }>;
+  unchecked: Array<{ repoId: string; item: string; how: string }>;
+  documents: Array<{ title: string; path: string }>;
+};
+export type MergeReview = { verdict: 'pass' | 'left' | 'none'; findings: number };
+export type RepoMerge = { repoId: string; conflicts: number; merged: boolean };
+
+// Dropped when the step starts afresh.
+export type JobState = {
+  startHeads: Record<string, string>;
+  answer?: JobAnswer; // Once it is here the AI is not called again: the step goes on with the checks.
+  attemptId?: string;
+  push?: RepoPush[];
+  merges?: RepoMerge[];
+  sourceAccepted?: true; // A person chose to go on at repo_changed.
+  review?: MergeReview;
+  fix?: ReviewFinding[]; // What the next call has to fix.
+  resume?: { reason: string; comment?: string };
+  mcpProblems?: string[];
+};
+
 export type StepState = {
   nodeId: string;
   status: StepStatus;
@@ -267,6 +302,7 @@ export type StepState = {
   limitAuto?: LimitAuto;
   limitSince?: number; // When the limit wait began that no completed call has ended yet.
   loop?: LoopState;
+  job?: JobState;
   // taskId: the task that waited for the answer; without one the step did.
   strayAnswers?: StrayAnswer[];
   tasksDone: string[];
@@ -338,7 +374,7 @@ export type RunRepo = {
   lastCommit?: string;
   // Tip of the run branch that the hub made or a person approved. Never copy the current HEAD here: anything else on the branch must stay visible as unapproved.
   confirmedHead?: string;
-};
+} & RepoGit;
 
 // finishedAt marks a run the user can no longer resume (done, cancelled, user-aborted); a run aborted by
 // restart recovery has no finishedAt and waits for the user. The in-flight "busy" flag lives in engine
@@ -366,6 +402,7 @@ export type FlowRun = {
   baseCommit?: string;
   worktree?: string;
   branch?: string;
+  repoGit?: RepoGit; // Runs with one repository only. With several, each entry of repos has its own.
   status: RunStatus;
   current: string | null;
   steps: Record<string, StepState>;
@@ -384,6 +421,7 @@ export type FlowRun = {
     at: number;
     by?: 'conductor' | 'auto';
     rulings?: Record<string, 'fix' | 'keep'>;
+    seen?: Record<string, { head: string; remote: string | null }>;
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };
   questions?: RunQuestion[];

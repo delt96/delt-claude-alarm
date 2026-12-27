@@ -42,13 +42,15 @@ export function toStoredShape(node: StepNode): StepNode {
   return stored;
 }
 
-export function roleLists(def: FlowDefinition): Array<{ nodeId?: string; path: string; roles: RoleList; writes: boolean }> {
-  const lists: Array<{ nodeId?: string; path: string; roles: RoleList; writes: boolean }> = [];
+type ListedRoles = { nodeId?: string; path: string; roles: RoleList; writes: boolean; job?: true };
+
+export function roleLists(def: FlowDefinition): ListedRoles[] {
+  const lists: ListedRoles[] = [];
   for (const node of def.nodes) {
     const add = (path: string, roles: RoleList | undefined, writes = false) => {
-      if (roles !== undefined) lists.push({ nodeId: node.id, path, roles, writes });
+      if (roles !== undefined) lists.push({ nodeId: node.id, path, roles, writes, ...(node.kind === 'job' && { job: true }) });
     };
-    const writes = node.kind === 'implement';
+    const writes = node.kind === 'implement' || node.kind === 'job';
     if (node.roles !== undefined || node.ai !== undefined) add('roles', nodeRoles(node), writes);
     if (node.kind === 'review') node.review?.more?.forEach((roles, i) => add(`review.more[${i}]`, roles));
 

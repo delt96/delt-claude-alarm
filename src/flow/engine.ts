@@ -155,6 +155,7 @@ const MAX_CONDUCTOR_EXTRA = 1;
 const DUE_RETRY_MS = 5_000;
 const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
+  job: 120 * 60_000,
 };
 const STALE: CallResult = { type: 'stale' };
 const ASK_DRAIN_MS = 5_000;

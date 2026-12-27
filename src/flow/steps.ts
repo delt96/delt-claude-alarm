@@ -1726,4 +1726,5 @@ export const EXECUTORS: Record<StepKind, (ctx: StepContext) => Promise<StepOutco
   review: reviewStep,
   approve: approveStep,
   report: reportStep,
+  job: async () => fail('AI 작업 단계를 아직 실행할 수 없음'),
 };

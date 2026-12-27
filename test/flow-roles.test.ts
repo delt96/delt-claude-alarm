@@ -128,6 +128,11 @@ test('a review node lists its first reviewer and then the others', () => {
   ]);
 });
 
+test('the models of a job are marked as writing for a job', () => {
+  const node: StepNode = { id: 'job', kind: 'job', label: 'Job', x: 0, y: 0, roles: [{ ai: 'claude' }], instruction: 'Test it', job: { push: false } };
+  assert.deepEqual(roleLists(definition(node)), [{ nodeId: 'job', path: 'roles', roles: node.roles, writes: true, job: true }]);
+});
+
 test('reviewers left on a node that is not a review are not listed', () => {
   const node: StepNode = { id: 'plan', kind: 'write', label: 'Plan', x: 0, y: 0, roles: [{ ai: 'codex' }], review: { more: [[{ ai: 'claude' }]] } };
   assert.deepEqual(roleLists(definition(node)).map(({ path }) => path), ['roles']);

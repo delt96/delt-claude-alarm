@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   commitsIn, findRepo, folderNameProblems, hasLeftovers, isMultiRepo, isReservedName, isStarted, isStartUnfinished, lastCheckpoint, onlyRootLeft,
-  repoCheckpoint, runRepos, usesRepo,
+  repoCheckpoint, runRepos, setRepoGit, usesRepo,
 } from '../src/flow/run-repos.js';
 import { lastCheckpoint as fromSteps } from '../src/flow/steps.js';
 import type { Attempt, FlowRun, RunRepo, StepState } from '../src/flow/types.js';
@@ -61,6 +61,23 @@ test('the state of a single run follows the fields it has', () => {
   assert.equal(state({ baseCommit: undefined }), 'ready');
   assert.equal(state({ worktree: undefined, branch: undefined }), 'cleaned');
   assert.equal(state({ worktree: undefined, branch: undefined, baseCommit: undefined }), 'planned');
+});
+
+test('what is known of the remote is kept per repository in both kinds of run', () => {
+  const target = { remote: 'origin', branch: 'release/1.0' };
+  const one = single();
+  setRepoGit(one, 'be', { target });
+  setRepoGit(one, 'be', { pushed: 'abc' });
+  assert.deepEqual(one.repoGit, { target, pushed: 'abc' });
+  assert.deepEqual(findRepo(one, 'be'), { ...runRepos(single())[0], target, pushed: 'abc' });
+
+  const several = multi();
+  setRepoGit(several, 'fe', { target });
+  setRepoGit(several, 'fe', { mergedUpstream: 'def' });
+  assert.deepEqual(several.repos, [repo('be'), repo('fe', { target, mergedUpstream: 'def' })]);
+  assert.equal(several.repoGit, undefined);
+
+  for (const run of [one, several]) assert.throws(() => setRepoGit(run, 'gone', { target }), /gone/);
 });
 
 test('repositories are found by id in both kinds of run', () => {

@@ -1,4 +1,5 @@
 import { isSafeId } from '../shared/control-protocol.js';
+import { canReworkTo, jobOrderProblems } from './job-rules.js';
 import { roleLists, toStoredShape } from './roles.js';
 import { isBlank } from './text.js';
 import { markWord } from './tiers.js';
@@ -11,7 +12,8 @@ export type DefErrorCode =
   | 'duplicate_id' | 'duplicate_name' | 'unknown_endpoint' | 'no_start' | 'multiple_start' | 'no_end' | 'multiple_end'
   | 'orphan' | 'cycle' | 'branch' | 'merge' | 'reject_not_allowed' | 'bad_reject' | 'reject_mismatch'
   | 'review_without_implement' | 'review_without_work' | 'plan_without_implement' | 'combo_not_allowed' | 'missing_field'
-  | 'bad_value' | 'skip_not_allowed';
+  | 'bad_value' | 'skip_not_allowed'
+  | 'job_without_implement' | 'job_not_claude' | 'push_without_approval' | 'push_twice' | 'push_only_asks';
 
 export type DefinitionError = {
   code: DefErrorCode;
@@ -118,7 +120,7 @@ const isIntegerIn = (value: unknown, min: number, max: number): boolean =>
 const isTierName = (name: unknown): boolean => typeof name === 'string' && !isBlank(name) && !/[,，]/.test(name);
 const LOOP_REFUSED_KEYS = ['maxParallel', 'taskReview', 'reviewEach', 'tiers', 'fixAll', 'helpers'] as const;
 const ASKABLE_NAME = /^[a-z0-9-]{1,32}$/;
-const WORK_KINDS: ReadonlySet<StepKind> = new Set<StepKind>(['chat', 'write', 'implement']);
+const WORK_KINDS: ReadonlySet<StepKind> = new Set<StepKind>(['chat', 'write', 'implement', 'job']);
 
 function isGoodCondition(condition: Condition): boolean {
   if (condition.kind === 'mark') return typeof condition.word === 'string' && isTierName(markWord(condition.word));
@@ -240,6 +242,15 @@ function checkRoleList(
   roles.forEach((role, j) => validateCombo(role, nodeId, opts, addError, `${path}[${j}].`));
 }
 
+function checkJob({ id, roles, instruction, job, onFail }: StepNode, addError: AddError): void {
+  if (typeof job?.push !== 'boolean') addError('missing_field', 'job.push is required.', id);
+  if (instruction === undefined || isBlank(instruction)) addError('missing_field', 'instruction is required.', id);
+  if (roles?.some(({ ai }) => ai !== undefined && ai !== 'claude')) addError('job_not_claude', 'Only Claude can do an AI task.', id);
+  if (job?.push && onFail !== undefined && onFail.mode !== 'ask') {
+    addError('push_only_asks', 'A step that pushes can only ask on failure.', id);
+  }
+}
+
 function normalizeNode(sent: StepNode, opts: ValidationOptions, addError: AddError): StepNode {
   if (sent.kind === 'implement' && sent.implement) checkSentShape(sent.implement, sent.id, addError);
   const node = toStoredShape(sent);
@@ -266,6 +277,7 @@ function normalizeNode(sent: StepNode, opts: ValidationOptions, addError: AddErr
     };
   }
   if (node.kind === 'implement' && node.implement) result.implement = normalizeImplement(node, node.implement, addError);
+  if (node.kind === 'job') checkJob(node, addError);
 
   for (const list of roleLists({ id: '', name: '', preset: false, nodes: [result], edges: [] })) checkRoleList(list, opts, addError);
   return result;
@@ -347,12 +359,12 @@ export function validateDefinition(
     else rejects.set(edge.from, [edge.to]);
   }
 
-  const positions = new Map(path.map((id, index) => [id, index]));
   const kinds = path.map((id) => byId.get(id)!.kind);
   const firstImplement = kinds.indexOf('implement');
   const firstWork = kinds.findIndex((kind) => WORK_KINDS.has(kind));
   const lastImplement = kinds.lastIndexOf('implement');
   let precedingWork: string | undefined;
+  errors.push(...jobOrderProblems(def));
 
   for (const [index, id] of path.entries()) {
     const node = byId.get(id)!;
@@ -380,7 +392,7 @@ export function validateDefinition(
         addError('missing_field', 'review.reworkTo is required.', id);
       }
     } else if (reworkTo === undefined && targets.length === 0) {
-      if (precedingWork === undefined) {
+      if (precedingWork === undefined || !canReworkTo(def, id, precedingWork)) {
         addError('missing_field', 'Approval needs a reject target or a preceding write or implementation.', id);
       } else {
         node.approve = { reworkTo: precedingWork };
@@ -395,7 +407,7 @@ export function validateDefinition(
     }
     const [target] = targets;
     if (target !== undefined) {
-      if (positions.get(target)! >= index || !WORK_KINDS.has(byId.get(target)!.kind)) {
+      if (!canReworkTo(def, id, target) || !WORK_KINDS.has(byId.get(target)!.kind)) {
         addError('bad_reject', `Invalid reject target ${target} for ${node.kind}.`, id);
       }
     }

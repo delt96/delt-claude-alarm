@@ -8,7 +8,7 @@ import { roleLists, toStoredShape } from './roles.js';
 import { isBlank } from './text.js';
 import type { Assignee, ConductorSetup, Edge, FlowDefinition, StepKind, StepNode } from './types.js';
 
-const stepKinds: ReadonlySet<string> = new Set<StepKind>(['chat', 'write', 'implement', 'review', 'approve', 'report']);
+const stepKinds: ReadonlySet<string> = new Set<StepKind>(['chat', 'write', 'implement', 'review', 'approve', 'report', 'job']);
 const optionalString = (value: unknown): boolean => value === undefined || typeof value === 'string';
 const optionalNumber = (value: unknown): boolean => value === undefined || typeof value === 'number';
 
@@ -83,7 +83,7 @@ function isStoredImplement(implement: unknown): boolean {
 // Check the JSON shape before passing it to the graph validator, which expects typed nodes and edges.
 export function isStoredNode(value: unknown): value is StepNode {
   if (!isRecord(value)) return false;
-  const { id, kind, label, phase, x, y, ai, model, effort, roles, instruction, onFail, write, implement, chat, review, approve } = value;
+  const { id, kind, label, phase, x, y, ai, model, effort, roles, instruction, onFail, write, implement, chat, review, approve, job } = value;
   if (!isSafeId(id) || typeof kind !== 'string' || !stepKinds.has(kind) || typeof label !== 'string'
     || !Number.isFinite(x) || !Number.isFinite(y)) return false;
   if (!optionalString(phase) || !optionalString(ai) || !optionalString(model) || !optionalString(effort)
@@ -97,6 +97,7 @@ export function isStoredNode(value: unknown): value is StepNode {
   if (chat !== undefined && (!isRecord(chat) || !optionalBoolean(chat.aiStarts))) return false;
   if (review !== undefined && !isStoredReview(review)) return false;
   if (approve !== undefined && (!isRecord(approve) || !optionalString(approve.reworkTo))) return false;
+  if (job !== undefined && (!isRecord(job) || typeof job.push !== 'boolean')) return false;
   return implement === undefined || isStoredImplement(implement);
 }
 
