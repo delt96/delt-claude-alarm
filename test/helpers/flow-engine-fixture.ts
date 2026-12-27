@@ -12,6 +12,7 @@ import { BRIEF_HEAD } from '../../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../../src/flow/tasks.js';
 import type { Ai, FlowDefinition, FlowRun, LimitSnapshot, Pause } from '../../src/flow/types.js';
 import type { WorktreeOps } from '../../src/flow/worktree.js';
+import type { writeJsonAtomic } from '../../src/shared/json-file.js';
 import type { AgentLimits } from '../../src/shared/types.js';
 
 export const COMBOS = [
@@ -305,6 +306,13 @@ export type SetupOptions = {
   confirmEnded?: typeof confirmEnded;
   endHandle?: typeof endHandle;
   extraRepos?: Array<{ id: string; path: string }>;
+  // Takes the place of the fake worktree and of the default repository.
+  worktree?: Partial<WorktreeOps>;
+  repos?: Array<{ id: string; path: string }>;
+  repoGroups?: Array<{ id: string; name: string; repoIds: string[] }>;
+  storeWrite?: typeof writeJsonAtomic;
+  // Runs with real worktrees share one folder of the test process, so their ids must differ between tests.
+  idPrefix?: string;
   repoPath?: string;
   docDirPath?: string;
   runsDir?: string;
@@ -320,6 +328,11 @@ export type SetupOptions = {
 // Engines that share a root (a restarted hub) are stopped before the owner removes the folder.
 const enginesByRoot = new Map<string, FlowEngine[]>();
 
+// For an engine that is made to hang as if its hub had died: stopping it would wait for calls that never end.
+export function dropEngine(root: string, engine: FlowEngine): void {
+  enginesByRoot.set(root, (enginesByRoot.get(root) ?? []).filter((other) => other !== engine));
+}
+
 export function setup(t: TestContext, opts: SetupOptions = {}) {
   const root = opts.root ?? fs.mkdtempSync(path.join(os.tmpdir(), 'flow-engine-'));
   const repo = opts.repoPath ?? path.join(root, 'repo');
@@ -330,17 +343,18 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   if (opts.defs) fs.writeFileSync(defsFile, JSON.stringify(opts.defs));
   const config = {
     combos: (opts.combos ?? COMBOS).map((c) => ({ ...c })),
-    repos: [{ id: 'repo', path: repo }, ...(opts.extraRepos ?? [])],
+    repos: opts.repos ?? [{ id: 'repo', path: repo }, ...(opts.extraRepos ?? [])],
+    ...(opts.repoGroups && { repoGroups: opts.repoGroups }),
     docDirs: [{ id: 'docs', path: docs }],
   };
   const policyBox = { current: new FlowPolicy(config) };
   const runsDir = opts.runsDir ?? path.join(root, 'runs');
   const runDir = path.join(root, 'loop');
-  const store = new RunStore(runsDir);
+  const store = new RunStore(runsDir, opts.storeWrite && { write: opts.storeWrite });
   const catalog = new FlowCatalog({ policy: () => policyBox.current, file: defsFile });
   const agent = new FakeAgent();
   const wt = new FakeWorktree(root);
-  const ops = wt.ops();
+  const ops = opts.worktree ?? wt.ops();
   if (opts.realCreate) delete ops.createRunWorktree;
   if (opts.realRepositoryKey) delete ops.repositoryKey;
   const limitCalls: Array<[Ai, string]> = [];
@@ -350,7 +364,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   const clock = opts.clock ?? { value: 1_000 };
   const now = () => ++clock.value;
   let ids = 0;
-  const newId = () => `id${++ids}`;
+  const newId = () => `${opts.idPrefix ?? 'id'}${++ids}`;
   let timer: { run: () => void; ms: number } | null = null;
   const confirmCalls: unknown[] = [];
   const endCalls: unknown[] = [];
@@ -398,7 +412,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   }
 
   const fx = {
-    root, repo, docs, defsFile, runsDir, runDir, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
+    root, repo, docs, defsFile, runsDir, runDir, clock, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
     confirmCalls, endCalls, policyBox, config,
     setPolicy(next: Record<string, unknown>) {
       policyBox.current = new FlowPolicy({ ...config, ...next } as ConstructorParameters<typeof FlowPolicy>[0]);

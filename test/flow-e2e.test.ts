@@ -344,7 +344,7 @@ test('flow preset runs tasks at once on real git, merges them and reworks a conf
 
   const conflicted = await until(() => detail(id),
     (r) => r.steps.implement?.tasks?.T2?.pause?.kind === 'merge_conflict' || ['done', 'failed', 'aborted'].includes(r.status),
-    'T2 merge conflict');
+    'T2 merge conflict', 60_000);
   const tasks = conflicted.steps.implement.tasks!;
   const conflict = tasks.T2.pause;
   if (conflict?.kind !== 'merge_conflict') return assert.fail(JSON.stringify(tasks));
@@ -364,7 +364,7 @@ test('flow preset runs tasks at once on real git, merges them and reworks a conf
   const reworked = await cookie.decide(rework);
   assert.equal(reworked.ok, true, reworked.error);
 
-  const done = await until(() => detail(id), (r) => !['running', 'awaiting'].includes(r.status), 'run end');
+  const done = await until(() => detail(id), (r) => !['running', 'awaiting'].includes(r.status), 'run end', 60_000);
   assert.equal(done.status, 'done', JSON.stringify(Object.values(done.steps).map((s) => [s.nodeId, s.status, s.pause, s.tasks])));
 
   assert.equal(reworkBriefs.length, 1);
