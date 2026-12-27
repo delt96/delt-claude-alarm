@@ -241,9 +241,9 @@ conductorBrief(run, kind, question, { fresh, photos }: { fresh: boolean; photos:
   - **사진 없는 실행**: 같은 루틴의 `brief`와 `readDirs` 전체가 이 작업 전과 같다. 바꾸기 전 코드로 받은 값을 고정한 기대값과 비교한다
   - 이어 가는 대화의 두 번째 메시지: 새 메시지의 사진만 있고 요청의 사진은 없다. 글이 비면 `(사진만 보냄)`이 있다. 대화를 새로 시작하면 전체 목록이 있고, `transcript`의 빈 글도 `(사진만 보냄)`이다
   - 사진 파일을 지우고 다음 단계로 가면 AI를 부르지 않고 `failure`로 멈추며, 오류에 `붙인 사진 파일이 없음`과 경로가 있다. 되돌리고 다시 시도하면 이어진다
-  - 지휘자와 도움 규칙이 있는 구현 단계 전에 파일을 지운다(차례대로와 병렬 모두): 지휘자도 도움 모델도 부르지 않고 `failure`로 멈추며 `briefNotes`와 `helperNotes`에 아무것도 저장하지 않는다. 되돌리고 다시 시도하면 둘 다 부르고, 구현 지시문에 `도움 호출 실패`가 없다
+  - 지휘자와 도움 규칙이 있는 구현 단계 전에 파일을 지운다(차례대로와 병렬 모두): 지휘자도 도움 모델도 부르지 않고 `failure`로 멈추며 `briefNotes`와 `helperNotes`에 아무것도 저장하지 않는다. 되돌리고 다시 시도하면 둘 다 부르고, 구현 지시문에 `도움 호출 실패`가 없다. 지휘자가 메모를 답하는 동안 파일을 지워도 같다: `helperNotes`를 저장하지 않고 멈추며, 되돌리고 다시 시도하면 도움 모델을 부른다
 - [ ] **Step 2: 실패 확인**
-- [ ] **Step 3: 구현.** 작업마다 `taskBriefNote`와 `taskHelperNotes`를 부르기 전에 `ctx.photosMissing()`을 보고, 있으면 그 결과로 멈춘다(`runInOrder`와 `parallel.ts`). `startCall`은 시도를 기록하기 전에 `missing(run)`을 보고 `{ type: 'pause', pause: { kind: 'failure', error } }`를 돌려준다. `runAttempt`의 `readDirs` 끝에 `photosOf(run).length > 0`일 때만 폴더를 더한다. 쓰기 호출에 넘어가도 `agents.ts`가 쓰지 않는다
+- [ ] **Step 3: 구현.** 작업마다 `taskBriefNote`와 `taskHelperNotes`를 부르기 전에 `ctx.photosMissing()`을 보고, 있으면 그 결과로 멈춘다(`runInOrder`와 `parallel.ts`). 묻는 동안 사라질 수도 있으므로 `briefNotes`와 `helperNotes`를 저장하기 바로 전에도 다시 보고, 있으면 저장하지 않고 멈춘다. `startCall`은 시도를 기록하기 전에 `missing(run)`을 보고 `{ type: 'pause', pause: { kind: 'failure', error } }`를 돌려준다. `runAttempt`의 `readDirs` 끝에 `photosOf(run).length > 0`일 때만 폴더를 더한다. 쓰기 호출에 넘어가도 `agents.ts`가 쓰지 않는다
 - [ ] **Step 4: 통과 확인** 뒤 커밋: `feat(flow): tell every AI of a run about its photos`
 
 ### Task 5: 끝난 실행의 질문과 보고
@@ -254,7 +254,7 @@ conductorBrief(run, kind, question, { fresh, photos }: { fresh: boolean; photos:
 
 **Interfaces:**
 - Consumes: `photosSection(run, fileOf, { exists })`. `exists`를 주면 없는 파일의 줄 끝에 ` (파일이 없음)`을 붙인다
-- Produces: `questionBrief(run, { …, photos?: string })`, `buildReport(run, commits, stat, photoDir?: string)`
+- Produces: `questionBrief(run, { …, photos?: string })`, `buildReport(run, results, photoDir?: string)`
 
 - [ ] **Step 1: 실패하는 테스트 쓰기**
   - `# 붙인 사진`이 `# 요청` 바로 뒤에 있고, `maxBytes`로 줄여도 그대로 남는다
@@ -275,8 +275,8 @@ conductorBrief(run, kind, question, { fresh, photos }: { fresh: boolean; photos:
 **Interfaces — Produces:**
 
 ```js
-// One photo: { key, name, url, status: 'sending' | 'ready' | 'failed', id, error }
-addPhotos(place, files)          // place: { read(): Photo[], write(photos), redraw() }, fixed to one run or to state.newRun when it is made
+// One photo: { key, name, url, file, status: 'sending' | 'ready' | 'failed', id, error }; file is what Retry sends again
+addPhotos(place, files)          // place: { read(): Photo[], write(photos), tell(notices), redraw() }, fixed to one run or to state.newRun when it is made
 drawPhotos(root, photos, { notices })   // thumbnails, 'photo n' names, remove and retry buttons, the count
 photosReady(photos)              // true when every one is 'ready', also for []
 idsOf(photos)
@@ -288,6 +288,7 @@ upload(url, file)                // request.js: octet-stream, answers like reque
 - 시작 화면의 사진은 `state.newRun.photos`에 둔다
 - `place`는 붙이는 순간의 실행(또는 시작 화면)에 고정한다. 나중에 `state.selectedRun`을 다시 보지 않는다. 올리기의 답은 그 자리의 지금 목록에서 같은 `key`를 찾아 그 사진만 바꾸고, 없으면(뺐으면) 아무것도 하지 않는다
 - 허브가 올린 파일을 400으로 거절하면(확장자만 사진, 0바이트, 너무 큼) 그 사진을 빼고 이유(`photo.type`, `photo.tooBig`)를 적는다. 연결 실패와 그 밖의 오류만 `failed`로 남겨 다시 올리기를 보인다
+- 뺀 이유(`notices`)도 사진처럼 자리마다 둔다: `state.newRun`, `state.drafts['run:<id>']`, `state.fixes[id]`의 `photoNotices`. 그 자리에 다음 사진을 붙이거나 보내기에 성공하면 지운다. 이유만 있는 자리는 보내지 않은 것으로 치지 않는다
 - 문구: `photo.add`(사진 붙이기), `photo.name`(사진 {n}), `photo.count`({n} / 10장), `photo.remove`(사진 {n} 빼기), `photo.open`(사진 {n} 크게 보기), `photo.sending`(올리는 중…), `photo.again`(다시 올리기), `photo.tooMany`(한 번에 10장까지 붙일 수 있습니다. {name}은 빠졌습니다), `photo.tooBig`(한 장에 10MB까지입니다. {name}은 빠졌습니다), `photo.type`(PNG, JPEG, GIF, WebP만 붙일 수 있습니다. {name}은 빠졌습니다), `photo.gone`(사진을 찾지 못함), `photo.unsent`(보내지 않은 사진이 있습니다. 보내거나 뺀 뒤 확정하세요). 영어도 함께 넣는다
 
 - [ ] **Step 1: 실패하는 테스트 쓰기**
@@ -300,7 +301,7 @@ upload(url, file)                // request.js: octet-stream, answers like reque
   - 시작 요청 본문에 `photos: [id, id]`. 사진이 없으면 `photos` 칸이 없다
   - 시작이 거절되면 글과 사진이 남는다. 보내는 동안 붙인 사진은 성공 뒤에도 남는다
   - 글 없이 사진만 있으면 시작할 수 없다
-  - 글을 붙여넣을 때는 끼어들지 않는다. 글 칸에 초점이 있고 클립보드에 글과 사진이 함께 있으면(엑셀 칸, 워드 글) 글로 보고 브라우저에 맡긴다. 붙일 자리가 없는 곳에 파일을 놓아도 `defaultPrevented`다. 일반 세션 화면의 붙여넣기는 지금처럼 `composer.js`가 받는다
+  - 글을 붙여넣을 때는 끼어들지 않는다. 글 칸에 초점이 있고 클립보드에 `text/plain`과 사진이 함께 있으면(엑셀 칸, 워드 글) 글로 보고 브라우저에 맡긴다. `text/plain`만 글로 친다: 브라우저의 이미지 복사처럼 `text/html`과 `image/png`만 있으면 사진을 붙인다(둘 다 테스트한다). 붙일 자리가 없는 곳에 파일을 놓아도 `defaultPrevented`다. 일반 세션 화면의 붙여넣기는 지금처럼 `composer.js`가 받는다
   - `flow_photos`가 없는 허브에서는 버튼이 없고 붙여넣기도 받지 않는다
 - [ ] **Step 2: 실패 확인** → **Step 3: 구현.** 배치는 목업 A. 뺀 사진과 보낸 사진의 `URL.createObjectURL`은 놓아준다 → **Step 4: 통과 확인**
 - [ ] **Step 5: 커밋.** `feat(dashboard): attach photos to a new run`
@@ -320,7 +321,7 @@ upload(url, file)                // request.js: octet-stream, answers like reque
   - 보내지 않은 사진이 있으면 확정이 잠기고 `photo.unsent` 문구가 나온다. 글도 있으면 지금 문구(`dock.unsent`)를 쓴다
   - AI가 답하는 중에도 붙일 수 있고, 그동안 보내기는 잠겨 있다
   - 글을 모두 지워도 사진은 남는다. 다른 실행을 보고 돌아와도 남는다
-  - 실행 A에서 사진을 올리는 도중 실행 B를 연 뒤 답이 오면 B에는 사진이 없고 A의 사진이 준비됨으로 바뀐다. 올리는 중에 뺀 사진은 돌아오지 않는다. 대화와 고칠 점 모두 본다
+  - 실행 A에서 사진을 올리는 도중 실행 B를 연 뒤 답이 오면 B에는 사진이 없고 A의 사진이 준비됨으로 바뀐다. 올리는 중에 뺀 사진은 돌아오지 않는다. 대화와 고칠 점 모두 본다. B를 보는 동안 A의 사진이 400으로 거절되면 이유는 B에 나오지 않고 A에 나온다
   - 고칠 점은 글이 있어야 보낸다. 결정에 `photos`가 실린다. 거절되면 남고, 받아들여지면 비우되 그동안 붙인 것은 남긴다. 닫았다 열어도 남는다
   - 읽기 창으로 옮긴 고칠 점 칸에서 붙여넣으면 고칠 점에 붙는다. 읽기 창이 열려 있고 고칠 점 칸이 닫혀 있으면 뒤에 있는 대화 칸에 붙지 않는다
   - `#sayNext`와 `#fixAgain`은 사진 버튼 뒤에 그대로 있다
