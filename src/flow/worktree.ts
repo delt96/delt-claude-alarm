@@ -307,6 +307,44 @@ export async function diffSince(worktree: string, baseCommit: string, maxChars?:
   return diff;
 }
 
+function gitToFile(cwd: string, args: string[], fd: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, { cwd, windowsHide: true, stdio: ['ignore', fd, 'pipe'] });
+    let stderr = '';
+    child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
+      if (stderr.length < 4096) stderr += chunk.slice(0, 4096 - stderr.length);
+    });
+    child.once('error', reject);
+    child.once('close', (code) => {
+      // A no-index diff exits with 1 when it finds changes, and also when it cannot read the file.
+      if (code === 0 || (code === 1 && args.includes('--no-index') && !stderr)) resolve();
+      else reject(new Error(stderr.trim() || `git diff exited with code ${code}`));
+    });
+  });
+}
+
+/**
+ * The whole diff in a new file, for a reader without Git: straight from Git, so its size has no limit. A binary file is only
+ * named as changed. Without to, it runs to the working files, the untracked ones included.
+ */
+export async function writeDiff(worktree: string, file: string, from: string, to?: string): Promise<void> {
+  const options = ['--no-color', '--no-ext-diff', '--no-textconv'];
+  const untracked = to ? '' : await git(worktree, 'ls-files', '--others', '--exclude-standard', '-z');
+  const diffs = [
+    ['diff', ...options, from, ...(to ? [to] : []), '--'],
+    ...untracked.split('\0').filter((name) => name && !name.endsWith('/'))
+      .map((name) => ['-c', 'core.safecrlf=false', 'diff', '--no-index', ...options, '--', '/dev/null', name]),
+  ];
+  await retryHalfWritten(async () => {
+    const out = await fs.promises.open(file, 'w');
+    try {
+      for (const args of diffs) await gitToFile(worktree, args, out.fd);
+    } finally {
+      await out.close();
+    }
+  });
+}
+
 export async function commitsSince(worktree: string, baseCommit: string): Promise<Array<{ hash: string; subject: string }>> {
   const log = await git(worktree, 'log', '--reverse', '-z', '--format=%H%x00%s', `${baseCommit}..HEAD`, '--');
   const fields = log.split('\0');
@@ -724,6 +762,7 @@ export type WorktreeOps = {
   commitsSince: typeof commitsSince;
   diffStatSince: typeof diffStatSince;
   diffSummary: typeof diffSummary;
+  writeDiff: typeof writeDiff;
   removeRunWorktree: typeof removeRunWorktree;
   removeRunFolders: typeof removeRunFolders;
   taskLocation: typeof taskLocation;

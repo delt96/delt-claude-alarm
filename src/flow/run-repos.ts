@@ -1,4 +1,5 @@
 import type { Attempt, FlowRun, RunRepo } from './types.js';
+import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
 
 export function isMultiRepo(run: FlowRun): run is FlowRun & { repos: RunRepo[] } {
   return run.repos !== undefined;
@@ -68,6 +69,29 @@ export function lastCheckpoint(run: FlowRun): string | undefined {
 export function repoCheckpoint(run: FlowRun, repoId: string): string | undefined {
   if (isMultiRepo(run)) return findRepo(run, repoId)?.confirmedHead;
   return repoId === run.repoId ? lastCheckpoint(run) : undefined;
+}
+
+/**
+ * The HEAD of a repository's run worktree in a run over several, once it is sure that Git there answers for that worktree and
+ * that HEAD goes on from the last commit the hub recorded.
+ */
+export async function readRunHead(
+  wt: Pick<WorktreeOps, 'checkOwnership' | 'headOf' | 'isAncestor'>, run: FlowRun, repoId: string,
+): Promise<{ ok: true; head: string } | { ok: false; problem: string }> {
+  const no = (what: string) => ({ ok: false as const, problem: `저장소 ${repoId}: ${what}` });
+  const { worktree, branch, repoKey, confirmedHead } = findRepo(run, repoId) ?? {};
+  if (!worktree || !branch || !repoKey || !confirmedHead) return no('worktree 정보가 없음');
+  try {
+    const owned = await wt.checkOwnership(worktree, run.folderIds?.[worktree], repoKey, branch);
+    if (owned !== 'ok') return no(`${OWNERSHIP_PROBLEM[owned]}: ${worktree}`);
+    const head = await wt.headOf(worktree);
+    if (head !== confirmedHead && !(await wt.isAncestor(worktree, confirmedHead, head))) {
+      return no(`실행 브랜치가 마지막으로 기록한 커밋(${confirmedHead.slice(0, 12)})에서 이어지지 않음: ${worktree}`);
+    }
+    return { ok: true, head };
+  } catch (err) {
+    return no(`상태를 확인하지 못함: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 const RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
