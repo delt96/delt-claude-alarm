@@ -2,13 +2,14 @@ import { logger } from '../shared/logger.js';
 import { openWait, sameRoles, sinceOf } from './limit-wait.js';
 import { taskReviewOf } from './roles.js';
 import { findRepo, isMultiRepo, readRunHead, readTaskHead } from './run-repos.js';
-import { DEFAULT_MAX_PARALLEL, idleStatus, pickStartable } from './schedule.js';
+import { DEFAULT_MAX_PARALLEL, heldRepos, openAnswers, pickStartable, stepIdle } from './schedule.js';
 import {
   BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, folderSection, implementRoles, join, messageOf, notCompleted, repoStop, reviewTask, sameThread, short,
   taskBriefNote, taskHelperNotes, taskSection, taskTier, waitOrFailure,
   taskRepoSection, type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
 } from './steps.js';
-import type { Attempt, LimitWait, PlanTask, RoleOverride, StepState, TaskPause, TaskState } from './types.js';
+import { findStrays, readStray, settleAnswers, strayPause } from './stray.js';
+import type { Attempt, LimitWait, PlanTask, RoleOverride, StepState, StrayRepo, TaskPause, TaskState } from './types.js';
 import type { OwnedRepo } from './worktree.js';
 
 type TaskPauseBody = DistributiveOmit<TaskPause, 'visit'>;
@@ -58,6 +59,8 @@ function asTaskPause(body: PauseBody): { status: TaskState['status']; pause: Tas
       return { status: 'awaiting', pause: { kind: 'review_exhausted', findings: body.findings, reworkCount: body.reworkCount, maxRework: body.maxRework } };
     case 'conductor_ask':
       return { status: 'awaiting', pause: { kind: 'conductor_ask', findings: body.findings, rulings: body.rulings, summary: body.summary } };
+    case 'stray_changes':
+      return { status: 'awaiting', pause: body };
     case 'failure':
       return { status: 'failed', pause: body };
     default:
@@ -282,7 +285,7 @@ type MergeCheck =
   // confirmedHead: where this merge moves it. Without one, a person has approved the merge with what came before it.
   | { type: 'merged'; tip: string; commit?: string; confirmedHead?: string }
   // Commits on the run branch that neither the hub made nor a person approved. merge: the hub's own, made on top of them.
-  | { type: 'unconfirmed'; confirmed: string; head: string; merge?: string }
+  | { type: 'unconfirmed'; merge?: string }
   | { type: 'unsafe'; problem: string };
 
 // Another task has full access while a merge is made and can commit to the run branch at any moment, so what the merge returned does
@@ -301,24 +304,25 @@ async function checkMerge(ctx: StepContext, task: RepoTask): Promise<MergeCheck>
   const repo = findRepo(run, repoId)!;
   const worktree = repo.worktree!;
   const confirmed = repo.confirmedHead!;
-  if (!(await ctx.wt.isAncestor(worktree, tip, head))) return head === confirmed ? { type: 'open' } : { type: 'unconfirmed', confirmed, head };
+  if (!(await ctx.wt.isAncestor(worktree, tip, head))) return head === confirmed ? { type: 'open' } : { type: 'unconfirmed' };
   const merge = await ctx.wt.findMerge(worktree, tip, headBefore, head);
   if (merge?.onto === confirmed) return { type: 'merged', tip, commit: merge.commit, confirmedHead: merge.commit };
   if (await ctx.wt.isAncestor(worktree, merge?.commit ?? tip, confirmed)) return { type: 'merged', tip, commit: merge?.commit };
-  return { type: 'unconfirmed', confirmed, head, merge: merge?.commit };
+  return { type: 'unconfirmed', merge: merge?.commit };
 }
 
+const askTask = (ctx: StepContext, taskId: string, strays: StrayRepo[]): StepOutcome | null =>
+  (pauseTask(ctx, taskId, 'awaiting', strayPause(ctx, strays, taskId)) ? null : STALE);
+
 async function settleMerge(ctx: StepContext, task: RepoTask, found: Exclude<MergeCheck, { type: 'open' }>): Promise<StepOutcome | null> {
-  const stop = (error: string) => (pauseTask(ctx, task.id, 'failed', { kind: 'failure', error, permission: true }) ? null : STALE);
   const { repoId } = task;
-  if (found.type === 'unsafe') return stop(`${nameOf(task)}을 합치지 못함: ${found.problem}`);
+  if (found.type === 'unsafe') {
+    return pauseTask(ctx, task.id, 'failed', { kind: 'failure', error: `${nameOf(task)}을 합치지 못함: ${found.problem}`, permission: true }) ? null : STALE;
+  }
   if (found.type === 'unconfirmed') {
-    const { confirmed, head, merge } = found;
-    return stop([
-      `${nameOf(task)}: 실행 브랜치에 확인되지 않은 커밋이 있음(${short(confirmed)}..${short(head)}): ${findRepo(ctx.run(), repoId)!.worktree}`,
-      merge === undefined ? '이 작업은 합치지 않았다.' : `허브가 이 작업을 합친 커밋 ${short(merge)}이 그 위에 있다. 되돌리지 않고 그대로 두었다.`,
-      `필요한 커밋을 옮겨 두고 실행 브랜치를 ${short(confirmed)}로 되돌린 뒤 다시 시도하면 AI를 다시 부르지 않고 합치기부터 이어 간다.`,
-    ].join('\n'));
+    // Approved, the merge is within the confirmed commits and the task is recorded as merged. Gone meanwhile, the task takes its turn again.
+    const stray = await readStray(ctx, ctx.run(), repoId);
+    return stray ? askTask(ctx, task.id, [stray]) : null;
   }
   if (!ctx.progress((s, r) => {
     if (found.type === 'empty') return recordMerged(s, task.id, ctx.now(), null);
@@ -335,6 +339,10 @@ async function mergeInRepo(ctx: StepContext, task: RepoTask): Promise<StepOutcom
   try {
     // A task tried again can be merged already, and Git would answer "already up to date" to one more merge.
     let found = await checkMerge(ctx, task);
+    if (found.type === 'merged') return await settleMerge(ctx, task, found);
+    // Also in the repository of the task, which was built in a worktree of its own.
+    const strays = await findStrays(ctx);
+    if (strays.length > 0) return askTask(ctx, task.id, strays);
     if (found.type !== 'open') return await settleMerge(ctx, task, found);
     if (!ctx.alive()) return STALE;
     const worktree = findRepo(ctx.run(), task.repoId)!.worktree!;
@@ -346,19 +354,30 @@ async function mergeInRepo(ctx: StepContext, task: RepoTask): Promise<StepOutcom
       if (!merged.ok) files = merged.files;
     } catch (err) {
       problem = err;
+      // What the hub's own merge left must not be taken for changes of someone else.
+      await ctx.wt.abortLeftoverMerge(worktree).catch(() => {});
     }
     found = await checkMerge(ctx, task);
     if (found.type !== 'open') return await settleMerge(ctx, task, found);
+    // Changes that came in after the check above can be why it was not merged.
+    const stray = await readStray(ctx, ctx.run(), task.repoId);
+    if (stray) return askTask(ctx, task.id, [stray]);
     return files ? pauseConflict(ctx, task.id, files) : failed(problem);
   } catch (err) {
     return failed(err);
   }
 }
 
+// Held back, a task stays in merge_wait without a stop of its own until the answer it waits for is carried out.
+function canMerge(step: StepState, { id, repoId }: PlanTask): boolean {
+  if (repoId === undefined) return true;
+  return !heldRepos(step).has(repoId) && !openAnswers(step).some(({ taskId }) => taskId === id);
+}
+
 async function mergeOne(ctx: StepContext, task: PlanTask): Promise<StepOutcome | null> {
   if (!ctx.alive()) return STALE;
   const state = taskStates(ctx)[task.id];
-  if (state.status !== 'merge_wait') return null;
+  if (state.status !== 'merge_wait' || !canMerge(ctx.run().steps[ctx.node.id], task)) return null;
   if (inRepo(task)) return mergeInRepo(ctx, task);
   const failed = (what: string, err: unknown) =>
     (pauseTask(ctx, task.id, 'failed', { kind: 'failure', error: `작업 ${task.id} ${what}: ${messageOf(err)}` }) ? null : STALE);
@@ -476,6 +495,8 @@ async function recoverActive(ctx: StepContext, task: PlanTask): Promise<StepOutc
 
 async function recoverMerge(ctx: StepContext, task: PlanTask): Promise<StepOutcome | null> {
   if (inRepo(task)) {
+    // Nothing was merged there since it is held, and what stands there now is asked about already.
+    if (!canMerge(ctx.run().steps[ctx.node.id], task)) return null;
     let found: MergeCheck;
     try {
       found = await checkMerge(ctx, task);
@@ -506,8 +527,11 @@ async function recoverMerge(ctx: StepContext, task: PlanTask): Promise<StepOutco
 // Runs on re-entry before any task starts. No task of this step runs then, so each one is put back by its recorded state.
 async function recoverTasks(ctx: StepContext, tasks: PlanTask[]): Promise<StepOutcome | null> {
   const run = ctx.run();
+  const held = heldRepos(run.steps[ctx.node.id]);
   for (const { repoId, worktree } of ctx.repos) {
     if (!ctx.alive()) return STALE;
+    // A person looks at what stands there, and that must neither change nor hold back the other repositories.
+    if (held.has(repoId)) continue;
     if (isMultiRepo(run)) {
       const at = await readRunHead(ctx.wt, run, repoId);
       if (!at.ok) return repoStop(at.problem);
@@ -526,6 +550,19 @@ async function recoverTasks(ctx: StepContext, tasks: PlanTask[]): Promise<StepOu
     if (out) return out;
   }
   return null;
+}
+
+async function carryOutAnswers(ctx: StepContext): Promise<StepOutcome | null> {
+  const open = openAnswers(ctx.run().steps[ctx.node.id]);
+  const { taskId } = open[0];
+  const settled = await settleAnswers(ctx, open.filter((answer) => answer.taskId === taskId));
+  if (settled.type === 'stale') return STALE;
+  if (settled.type === 'done') return null;
+  if (taskId === undefined) return settled.type === 'fail' ? fail(settled.error) : settled;
+  const stopped = settled.type === 'fail'
+    ? pauseTask(ctx, taskId, 'failed', { kind: 'failure', error: settled.error })
+    : pauseTask(ctx, taskId, 'awaiting', settled.pause);
+  return stopped ? null : STALE;
 }
 
 // Runs the plan's tasks in their own worktrees, at most maxParallel at once, and merges each finished task
@@ -621,8 +658,15 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
     for (;;) {
       if (crash) throw crash.error;
       if (stale) return STALE;
+      const now = ctx.run().steps[ctx.node.id];
+      if (openAnswers(now).length > 0) {
+        const stopped = await carryOutAnswers(ctx);
+        if (stopped) return stopped;
+        includeLimited = true;
+        continue;
+      }
       let stopped = false;
-      for (const id of pickStartable(tasks, taskStates(ctx), max, { includeLimited })) {
+      for (const id of pickStartable(tasks, taskStates(ctx), max, { includeLimited, held: heldRepos(now) })) {
         const step = ctx.run().steps[ctx.node.id];
         const { pause } = step.tasks![id];
         const stop = pause?.kind === 'limit_wait' ? waitOrFailure(pause, taskRetryBlock(step, id, ctx.liveSideIds())) : undefined;
@@ -634,10 +678,10 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
       // The slot and the files a stopped task was picked with may let another task start.
       if (stopped) continue;
       includeLimited = false;
-      const states = taskStates(ctx);
+      const step = ctx.run().steps[ctx.node.id];
       // A task between its last write and its finish handler is queued by that handler.
       for (const task of tasks) {
-        if (states[task.id]?.status === 'merge_wait' && !queue.includes(task.id) && !running.has(task.id)) queue.push(task.id);
+        if (step.tasks![task.id]?.status === 'merge_wait' && !queue.includes(task.id) && !running.has(task.id) && canMerge(step, task)) queue.push(task.id);
       }
       if (queue.length > 0) {
         while (queue.length > 0) {
@@ -651,8 +695,11 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
         continue;
       }
       if (running.size === 0) {
-        const idle = idleStatus(tasks, states, max);
-        if (idle === 'done') return null;
+        const idle = stepIdle(step, tasks, max);
+        if (idle === 'done') {
+          const strays = await findStrays(ctx);
+          return strays.length > 0 ? { type: 'pause', pause: strayPause(ctx, strays) } : null;
+        }
         if (idle !== null) return { type: 'idle' };
         return fail('시작할 수 있는 작업을 시작하지 못함');
       }

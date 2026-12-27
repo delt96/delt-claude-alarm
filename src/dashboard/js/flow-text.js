@@ -119,7 +119,8 @@ export function taskRows(run, nodeId) {
   const parallel = isParallel(nodeOf(run?.definition, nodeId)) || !!step?.tasks;
   const done = step?.tasksDone || [];
   const pause = step?.pause;
-  const pausedTask = pause && (pause.taskId ?? tasks.find((t) => !done.includes(t.id))?.id);
+  // Changes outside the tasks are looked for between two of them, so none is stopped in the middle.
+  const pausedTask = pause && pause.kind !== 'stray_changes' && (pause.taskId ?? tasks.find((t) => !done.includes(t.id))?.id);
   const attempts = step?.attempts || [];
   return tasks.map((task) => {
     const s = step?.tasks?.[task.id];

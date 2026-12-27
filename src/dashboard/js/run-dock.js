@@ -123,12 +123,33 @@ function approveHtml(run, { nodeId, pause }) {
 
 const leftHtml = (items) => factsHtml([factHtml(t('dock.left'), `<ul class="left">${items.join('')}</ul>`)]);
 
+const MARKS = { added: '+', changed: '~', deleted: '−' };
+
+function strayRepoHtml({ repoId, worktree, files, fileCount, commits, commitCount, blocked }) {
+  const rows = (items, count) => [...items, count > items.length && esc(t('dock.strayMore', { n: count - items.length }))].filter(Boolean).join('<br>');
+  const commitHtml = ({ hash, subject, merge }) => `<code>${esc(hash.slice(0, 12))}</code> ${esc(subject)}${merge === undefined ? '' : ` ${toneHtml('note', t('dock.strayMerge', { task: merge }))}`}`;
+  const fileHtml = ({ path, change }) => `<code>${esc(`${MARKS[change] ?? ''} ${path}`)}</code>`;
+  return [
+    factHtml(t('dock.repo'), `<b>${esc(repoId)}</b><br><code>${esc(worktree)}</code>`),
+    blocked && factHtml(t('dock.strayBlocked'), toneHtml('bad', blocked)),
+    commitCount > 0 && factHtml(t('dock.strayCommits', { n: commitCount }), rows(commits.map(commitHtml), commitCount)),
+    fileCount > 0 && factHtml(t('dock.strayFiles', { n: fileCount }), rows(files.map(fileHtml), fileCount)),
+  ].filter(Boolean);
+}
+
+function strayHtml(run, { pause: { repos, foundBy, running } }) {
+  const found = esc(foundBy === undefined ? t('dock.strayBefore') : t('dock.strayAfter', { task: foundBy }));
+  const beside = running.length > 0 ? `<br>${esc(t('dock.strayRunning', { tasks: running.join(', ') }))}` : '';
+  return `<p>${esc(t('dock.strayNote'))}</p>${factsHtml([factHtml(t('dock.strayFound'), found + beside), ...repos.flatMap(strayRepoHtml)])}`;
+}
+
 // What each kind of stop shows above its buttons
 const STOPS = {
   approve: approveHtml,
   failure: (run, { pause }) => factsHtml([factHtml(t('dock.error'), asIs(pause.error))]),
   recovery: (run, { pause }) => factsHtml([factHtml(t('dock.reason'), asIs(pause.reason))]),
   repo_changed: (run) => `<p>${esc(t('dock.repoNote'))}</p>${factsHtml([factHtml(t('dock.repo'), `<code>${esc(run.repoPath ?? run.repoId)}</code>`)])}`,
+  stray_changes: strayHtml,
   review_exhausted: (run, { pause }) => leftHtml(pause.findings.map((finding) => `<li>${findingHtml(finding)}</li>`)),
   loop_max: (run, { pause }) => leftHtml(pause.remaining.map((text) => `<li class="lines">${esc(text)}</li>`)),
   limit_wait: (run, stop) => limitHtml(limitOf(run, stop), (action, look) => buttonHtml(action, look, stop)),

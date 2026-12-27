@@ -57,6 +57,7 @@ export const HUB_TEXT = {
   'routine.failure': ['실패해서 멈췄습니다', 'Stopped after a failure'],
   'routine.review_exhausted': ['되돌릴 횟수를 다 써서 멈췄습니다', 'Paused: out of reworks'],
   'routine.merge_conflict': ['작업을 합치다 충돌했습니다', 'A task could not be merged'],
+  'routine.stray_changes': ['작업 대상이 아닌 곳에 변경이 있어 멈췄습니다', 'Paused: changes outside the tasks'],
   'routine.loop_max': ['반복 횟수를 다 써서 멈췄습니다', 'Paused: out of rounds'],
   'routine.done': ['끝났습니다', 'Finished'],
   'routine.answerThere': ['작업 루틴에는 대시보드에서 답하세요.', 'Answer routines in the dashboard.'],

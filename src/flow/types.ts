@@ -134,6 +134,30 @@ export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: strin
 export type RuledFinding = { finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; by: '지휘자' | '사람' | '검토자' };
 export type Opinion = { decision: string; reason: string; by: string };
 
+// merge: the task whose work this commit merges.
+export type StrayCommit = { hash: string; subject: string; merge?: string };
+export type StrayFile = { path: string; change: 'added' | 'changed' | 'deleted' };
+// What stands in a run worktree although neither the hub put it there nor a person approved it.
+export type StrayRepo = {
+  repoId: string;
+  worktree: string;
+  confirmed: string;
+  // What a person approves: tree holds the working files as they are, on top of head. Both are absent with blocked.
+  head?: string;
+  tree?: string;
+  // Uncommitted ones, and only the first of them: the comparison goes by tree.
+  files: StrayFile[];
+  fileCount: number;
+  commits: StrayCommit[];
+  commitCount: number;
+  blocked?: string; // Why it cannot be approved.
+};
+// foundBy: the task whose end showed it. running: those at work beside it. Any of them, or an earlier one, can have made the changes.
+type StrayChanges = { repos: StrayRepo[]; foundBy?: string; running: string[] };
+export type StrayPause = { kind: 'stray_changes' } & StrayChanges;
+// What a person answered, one per repository, until the step has carried it out. Without approved it is only looked at again.
+export type StrayAnswer = { repoId: string; taskId?: string; approved?: { head: string; tree: string } } & Omit<StrayChanges, 'repos'>;
+
 // person on a failure: only a person goes on from it, so the conductor is not asked.
 // since: when the wait began. Absent in runs saved before it was recorded.
 export type Pause = { visit: number; since?: number; judging?: true; opinion?: Opinion } & (
@@ -146,6 +170,7 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | { kind: 'recovery'; reason: string }
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
   | { kind: 'loop_max'; rounds: number; remaining: string[] }
+  | { kind: 'stray_changes' } & StrayChanges
 );
 
 export type ArtifactRecord = {
@@ -169,6 +194,7 @@ export type TaskPause = { visit: number; since?: number; judging?: true; opinion
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number }
   | LimitWait
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string }
+  | { kind: 'stray_changes' } & StrayChanges
 );
 
 export type TaskState = {
@@ -240,6 +266,8 @@ export type StepState = {
   limitAuto?: LimitAuto;
   limitSince?: number; // When the limit wait began that no completed call has ended yet.
   loop?: LoopState;
+  // taskId: the task that waited for the answer; without one the step did.
+  strayAnswers?: StrayAnswer[];
   tasksDone: string[];
   threadRef?: ThreadRef;
   pause?: Pause;

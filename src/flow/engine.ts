@@ -26,7 +26,7 @@ import {
   usesRepo,
 } from './run-repos.js';
 import type { RunStore } from './run-store.js';
-import { DEFAULT_MAX_PARALLEL, idleStatus } from './schedule.js';
+import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
 import {
   BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, notCompleted, planTasksOf, recordRuled, reposSection, ruledBy, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
   workBefore,
@@ -36,7 +36,7 @@ import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
   AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
-  Pause, PauseAt, PlanTask, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, TaskPause, TaskState, ThreadRef,
+  Pause, PauseAt, PlanTask, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
@@ -85,7 +85,7 @@ export type StartInput = {
 export type DecisionInput = {
   nodeId: string;
   visit: number;
-  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model';
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model' | 'commit_changes';
   artifactVersion?: number;
   comment?: string;
   reworkTo?: string;
@@ -199,6 +199,11 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   isAncestor: worktreeOps.isAncestor,
   mergeCommitOf: worktreeOps.mergeCommitOf,
   findMerge: worktreeOps.findMerge,
+  readChanges: worktreeOps.readChanges,
+  commitParts: worktreeOps.commitParts,
+  branchCommits: worktreeOps.branchCommits,
+  commitTree: worktreeOps.commitTree,
+  matchIndex: worktreeOps.matchIndex,
 };
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -319,6 +324,22 @@ function endTaskWaits(r: FlowRun, s: StepState, liveSide: ReadonlySet<string>, n
 
 // Finished work whose merge failed: retrying it merges again instead of building the task over.
 const mergeLeft = (t: TaskState) => t.worktree !== undefined && t.stage === undefined && (t.rework === undefined || t.rework.keptBranch !== undefined);
+
+// Only noted here. The step carries it out in the turn of the merges, one of which can be under way right now.
+function answerStray(s: StepState, { repos, foundBy, running }: StrayPause, approved: boolean, taskId?: string): void {
+  const answered = new Set(repos.map(({ repoId }) => repoId));
+  s.strayAnswers = [
+    ...(s.strayAnswers ?? []).filter(({ repoId }) => !answered.has(repoId)),
+    ...repos.map(({ repoId, head, tree }) => ({
+      repoId, ...(taskId !== undefined && { taskId }), ...(approved && { approved: { head: head!, tree: tree! } }), ...(foundBy !== undefined && { foundBy }), running,
+    })),
+  ];
+}
+
+function requireApprovable({ repos }: StrayPause): void {
+  const blocked = repos.flatMap((repo) => repo.blocked ?? []);
+  if (blocked.length > 0) throw conflict(`커밋하고 계속할 수 없음: ${blocked.join('\n')}`);
+}
 
 function emptyStep(nodeId: string): StepState {
   return { nodeId, status: 'pending', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
@@ -1287,6 +1308,19 @@ export class FlowEngine extends EventEmitter {
         });
         break;
       }
+      case 'commit_changes': {
+        if (pause.kind !== 'stray_changes') throw bad('확인할 변경이 있는 정지가 아님');
+        requireApprovable(pause);
+        if (resumeBlocked()) return;
+        this.write(runId, (r) => {
+          consume(r);
+          const s = r.steps[d.nodeId];
+          answerStray(s, pause, true);
+          s.status = 'running';
+          r.status = 'running';
+        });
+        break;
+      }
       case 'release': {
         if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
         this.write(runId, (r) => {
@@ -1341,6 +1375,19 @@ export class FlowEngine extends EventEmitter {
     const pause = step.pause;
     if (visit !== undefined && pause?.visit !== visit) throw conflict('정지가 바뀌었음(오래된 화면이거나 이미 처리됨)');
 
+    if (action === 'recheck' && pause?.kind === 'stray_changes' && run.finishedAt === undefined) {
+      if (this.blockResume(runId, run, nodeId)) throw conflict(NOT_APPLIED);
+      this.write(runId, (r) => {
+        const s = r.steps[nodeId];
+        delete s.pause;
+        answerStray(s, pause, false);
+        s.status = 'running';
+        r.status = 'running';
+        r.decisions.push({ nodeId, visit: pause.visit, action, active: true, at: this.deps.now() });
+      });
+      this.wake(runId);
+      return;
+    }
     if (action === 'recheck' && pause?.kind !== 'limit_wait') {
       if (run.finishedAt === undefined && !pause) throw conflict('기다리는 정지가 없음');
       const liveSide = this.liveSideIds(runId);
@@ -1558,6 +1605,12 @@ export class FlowEngine extends EventEmitter {
         delete s.reviewRounds?.[taskId];
         (s.taskEvents ??= []).push({ at: this.deps.now(), taskId, kind: 'rework', detail: String(t.conflictRounds) });
       });
+    } else if (d.action === 'commit_changes' && pause.kind === 'stray_changes') {
+      requireApprovable(pause);
+      this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
+        t.status = 'merge_wait';
+        answerStray(s, pause, true, taskId);
+      });
     } else if (d.action === 'proceed' && pause.kind === 'review_exhausted') {
       this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
         t.status = 'merge_wait';
@@ -1625,7 +1678,14 @@ export class FlowEngine extends EventEmitter {
         await this.inspect(runId, { nodeId, taskId });
         return;
       }
-      if (pause.kind !== 'limit_wait') throw bad('한도 대기 정지가 아님');
+      if (pause.kind === 'stray_changes') {
+        this.changeTask(runId, nodeId, taskId, answer, (s, t) => {
+          t.status = 'merge_wait';
+          answerStray(s, pause, false, taskId);
+        });
+        return;
+      }
+      if (pause.kind !== 'limit_wait') throw bad('다시 확인할 정지가 아님');
       this.keepAnswer(runId, answer);
       this.endWait(runId, run, nodeId, pause, taskId);
       return;
@@ -1765,6 +1825,7 @@ export class FlowEngine extends EventEmitter {
     // Skipping the whole step would leave task-branch commits unmerged, and the run cleanup deletes those branches.
     if (node?.kind === 'implement' && node.implement?.mode === 'parallel') return '동시에 구현 단계는 건너뛸 수 없음';
     if (run.steps[nodeId]?.attempts.some((a) => a.pendingCommit)) return '완료된 AI 작업의 커밋이 남아 있음';
+    if (run.steps[nodeId]?.strayAnswers?.length) return '확인한 변경의 처리가 남아 있음';
     if (pause?.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
     if (pause?.kind === 'limit_wait' && node?.kind !== 'review') return '한도 대기는 건너뛸 수 없음';
     if (pause?.kind === 'recovery' && !run.worktree) return 'worktree가 없어 건너뛸 수 없음(중단·정리만 가능)';
@@ -1919,10 +1980,12 @@ export class FlowEngine extends EventEmitter {
 
   // What runPaths cannot see: another repository put at the same path, and a worktree that is no longer the one the hub made.
   private async repoProblems(run: MultiRun, writes: boolean): Promise<string[]> {
+    const held = new Set(Object.values(run.steps).flatMap((step) => [...heldRepos(step)]));
     const found = await Promise.all(run.repos.map(async ({ repoId, repoKey, repoPath }) => {
       try {
         if (await this.wt.readRepositoryKey(repoPath) !== repoKey) return `저장소 ${repoId}: 원본 경로의 git 저장소가 시작할 때와 다름: ${repoPath}`;
-        if (!writes) return null;
+        // A person is asked about it already, and the work in the other repositories goes on.
+        if (!writes || held.has(repoId)) return null;
         const head = await readRunHead(this.wt, run, repoId);
         return head.ok ? null : head.problem;
       } catch (err) {
@@ -1963,7 +2026,7 @@ export class FlowEngine extends EventEmitter {
         if (!run || !live(run)) return false;
         const node = nodeOf(run.definition, nodeId)!;
         const tasks = planTasksOf(run, nodeId, (record) => this.readArtifact(runId, record.id) ?? '');
-        const idle = idleStatus(tasks, run.steps[nodeId].tasks ?? {}, node.implement?.maxParallel ?? DEFAULT_MAX_PARALLEL);
+        const idle = stepIdle(run.steps[nodeId], tasks, node.implement?.maxParallel ?? DEFAULT_MAX_PARALLEL);
         if (idle !== 'awaiting' && idle !== 'limit_wait') return true;
         this.write(runId, (r) => {
           const s = r.steps[nodeId];
