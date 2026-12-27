@@ -269,7 +269,7 @@ conductorBrief(run, kind, question, { fresh, photos }: { fresh: boolean; photos:
 
 **Files:**
 - Create: `src/dashboard/js/photos.js`, `src/dashboard/css/photos.css`
-- Modify: `src/dashboard/index.html`, `src/dashboard/js/new-routine.js`, `request.js`(`upload`), `state.js`, `strings.js`, `main.js`(`state.canAttachPhotos`), CSS와 정적 파일을 등록하는 곳
+- Modify: `src/dashboard/index.html`, `src/dashboard/js/new-routine.js`, `src/dashboard/js/request.js`(`upload`), `src/dashboard/js/state.js`, `src/dashboard/js/strings.js`, `src/dashboard/js/main.js`(`state.canAttachPhotos`), CSS와 정적 파일을 등록하는 곳
 - Test: `test/dashboard-photos.test.ts`, `test/dashboard-new-routine.test.ts`
 
 **Interfaces — Produces:**
@@ -309,7 +309,7 @@ upload(url, file)                // request.js: octet-stream, answers like reque
 ### Task 7: 진행 중 대화와 고칠 점
 
 **Files:**
-- Modify: `src/dashboard/index.html`, `src/dashboard/js/run-drafts.js`, `run-dock.js`, `run-answers.js`(`say`), `photos.js`(`placeNow`)
+- Modify: `src/dashboard/index.html`, `src/dashboard/js/run-drafts.js`, `src/dashboard/js/run-dock.js`, `src/dashboard/js/run-answers.js`(`say`), `src/dashboard/js/photos.js`(`placeNow`)
 - Test: `test/dashboard-photos.test.ts`, `test/dashboard-run-dock.test.ts`, `test/dashboard-reader.test.ts`
 
 **Interfaces:**
@@ -331,7 +331,7 @@ upload(url, file)                // request.js: octet-stream, answers like reque
 ### Task 8: 실행 기록에서 보기
 
 **Files:**
-- Modify: `src/dashboard/js/run-timeline.js` (`talkOf`, `decisionsOf`, 요청 항목에 `photos`), `run-view.js` (`mineHtml`, `personHtml`), `photos.js` (크게 보기), `index.html` (`<dialog id="photoView">`), `photos.css`, `DESIGN.md`
+- Modify: `src/dashboard/js/run-timeline.js` (`talkOf`, `decisionsOf`, 요청 항목에 `photos`), `src/dashboard/js/run-view.js` (`mineHtml`, `personHtml`), `src/dashboard/js/photos.js` (크게 보기), `src/dashboard/index.html` (`<dialog id="photoView">`), `src/dashboard/css/photos.css`, `DESIGN.md`
 - Test: `test/dashboard-run-timeline.test.ts`, `test/dashboard-run-view.test.ts`, `test/dashboard-photos.test.ts`
 
 - [ ] **Step 1: 실패하는 테스트 쓰기**
