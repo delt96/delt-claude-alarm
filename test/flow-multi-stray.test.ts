@@ -296,6 +296,35 @@ describe('changes outside the tasks of a sequential implementation', { concurren
     await done(next, id);
   });
 
+  test('a call of the plan that was sent back does not stand for one of the new plan', async (t) => {
+    const check = { id: 'check', kind: 'approve' as const, approve: { reworkTo: 'plan' } };
+    const fx = setupMulti(t, { defs: [linearDef('replanned', [...defOf('sequential').nodes, check], [['check', 'plan']])] });
+    const specs: Spec[] = [['backend'], ['frontend']];
+    fx.agent.script = script(specs);
+    const { id } = await fx.start({ defId: 'replanned' });
+    const pause = (await fx.until(id, (r) => r.steps.check.pause !== undefined, 60_000)).steps.check.pause!;
+    assert.ok(pause.kind === 'approve');
+    assert.deepEqual(fx.get(id).steps.implement.attempts.map(({ taskId }) => taskId), ['T1', 'T2']);
+
+    fx.agent.script = script(specs, { T1: () => put(wtOf(fx, 'frontend'), 'one.txt', '1\n') });
+    let died = false;
+    fx.atSave('after', (r) => r.steps.implement.tasksDone.length === 1, () => { fx.die(); died = true; });
+    await fx.engine.decide(id, { nodeId: 'check', visit: pause.visit, artifactVersion: pause.artifactVersion, action: 'reject', comment: '계획을 다시' });
+    await fx.waitFor(() => died, 60_000);
+
+    const next = restartMulti(t, fx);
+    next.agent.script = script(specs);
+    await next.engine.recover();
+    await next.engine.resolve(id, 'implement', 'retry');
+    const run = await next.until(id, (r) => r.steps.implement.pause !== undefined || r.steps.implement.status === 'done', 60_000);
+    const stop = run.steps.implement.pause;
+    assert.ok(stop?.kind === 'stray_changes', JSON.stringify(run.steps.implement.status));
+    assert.deepEqual([stop.repos.map(({ repoId }) => repoId), next.agent.calls.length], [['frontend'], 0]);
+    await accept(next, id, stop.visit);
+    await next.until(id, (r) => r.steps.implement.status === 'done', 60_000);
+    assert.ok(next.look(id, 'frontend').commits.includes('flow: 확인한 변경'));
+  });
+
   test('a run over one repository is not looked at', async (t) => {
     const fx = setupMulti(t, { repoIds: ['backend'], defs: [defOf('sequential'), defOf('parallel')] });
     fx.agent.script = script([[''], ['']]);

@@ -1305,7 +1305,7 @@ async function runInOrder(ctx: StepContext, tasks: PlanTask[], context: string, 
   const [next] = left;
   if (apart && !ctx.fresh && next) {
     // What a call of this task that failed has left is taken up by the next one. Before its first call nothing there is its own.
-    const begun = stepNow().attempts.some((a) => a.taskId === next.id && (a.role === 'implement' || a.role === 'fix'));
+    const begun = implementationAttempts(stepNow(), next.id).length > 0;
     const stop = await strayStop(ctx, undefined, begun ? next.repoId : undefined);
     if (stop) return stop;
   }
