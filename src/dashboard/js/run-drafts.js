@@ -1,14 +1,26 @@
+import { idsOf, photosReady, placeOf, withoutSent } from './photos.js';
 import { isResting } from './presses.js';
 import { refresh } from './render.js';
 import { state } from './state.js';
 
-// The texts for a run that are not sent yet. A key is the kind of the field and the id of the run.
+// What is written for a run and not sent yet, with the photos for it. A key is the kind of the field and the id of the run.
 export const draftOf = (key) => state.drafts[key]?.text ?? '';
+export const talkKey = (runId) => `run:${runId}`;
 
-function keepDraft(key, text) {
-  if (text) state.drafts[key] = { text };
-  else delete state.drafts[key];
+function keepDraft(key, change) {
+  const { text, photos = [], photoNotices = [] } = { text: '', ...state.drafts[key], ...change };
+  if (!text && !photos.length && !photoNotices.length) delete state.drafts[key];
+  else state.drafts[key] = { text, ...(photos.length && { photos }), ...(photoNotices.length && { photoNotices }) };
 }
+
+export const talkPlace = (runId) => {
+  const key = talkKey(runId);
+  return placeOf(() => state.drafts[key], (change) => keepDraft(key, change), () => refresh('runDock'));
+};
+
+export const fixPlace = (runId) => placeOf(() => state.fixes[runId],
+  (change) => { state.fixes[runId] = { text: '', ...state.fixes[runId], ...change }; },
+  () => refresh('runDock', 'reader'));
 
 // Something more can have been written until the hub answered.
 export const unsent = (now, sent) => (now.startsWith(sent) ? now.slice(sent.length) : now);
@@ -19,18 +31,19 @@ export function drawDraft(input, key) {
   if (input.value !== text) input.value = text;
 }
 
-// send(text) resolves to whether the hub took it.
+// send(text, photoIds) resolves to whether the hub took it. The talk can send photos without a text.
 export async function sendDraft(key, send) {
-  const text = draftOf(key);
-  if (!text.trim() || !(await send(text))) return;
-  keepDraft(key, unsent(draftOf(key), text));
+  const { text = '', photos = [] } = state.drafts[key] ?? {};
+  const ids = idsOf(photos);
+  if ((!text.trim() && !photos.length) || !photosReady(photos) || !(await send(text, ids))) return;
+  keepDraft(key, { text: unsent(draftOf(key), text), photos: withoutSent(state.drafts[key]?.photos ?? [], ids), photoNotices: [] });
   refresh('runDock');
 }
 
 // Enter does what a press of the button does, but only while that is this act.
 export function initDraft(input, button, { act, keyOf, press }) {
   input.addEventListener('input', () => {
-    keepDraft(keyOf(state.selectedRun), input.value);
+    keepDraft(keyOf(state.selectedRun), { text: input.value });
     refresh('runDock');
   });
   input.addEventListener('keydown', (event) => {

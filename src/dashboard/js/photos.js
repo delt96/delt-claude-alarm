@@ -2,6 +2,7 @@ import { $, keyed, setText } from './dom.js';
 import { t } from './i18n.js';
 import { refresh } from './render.js';
 import { upload, wordsOf } from './request.js';
+import { fixPlace, talkPlace } from './run-drafts.js';
 import { state } from './state.js';
 import { esc } from './text.js';
 
@@ -29,7 +30,16 @@ export function startPlace() {
 
 // The place that is on screen and takes photos now, or null.
 export function placeNow() {
-  if (!state.canAttachPhotos || state.reader || state.railOpen) return null;
+  if (!state.canAttachPhotos) return null;
+  const fix = $('#fixBox');
+  const page = state.reader?.pages.at(-1);
+  // Nothing behind the reader takes anything.
+  if (page) return !fix.hidden && $('#readerFix').contains(fix) ? fixPlace(page.runId) : null;
+  if (state.railOpen) return null;
+  if (state.view === 'run') {
+    if (!fix.hidden) return fixPlace(state.selectedRun);
+    return $('#sayBox').hidden ? null : talkPlace(state.selectedRun);
+  }
   return state.view === 'new' && !$('#newRoutine').hidden ? startPlace() : null;
 }
 
@@ -147,6 +157,8 @@ export function drawPhotos(root, photos, { notices = [] } = {}) {
   [...list.children].forEach((item, at) => drawItem(item, photos[at], at + 1));
   part('add').hidden = !state.canAttachPhotos;
   setText(part('count'), photos.length ? t('photo.count', { n: photos.length }) : '');
+  // An empty one would still take a gap in the row of buttons.
+  part('count').hidden = !photos.length;
   keyed(part('notes'), notices.map((notice, at) => ({ ...notice, at })), {
     key: ({ at, key, params }) => `${at} ${key} ${params.name}`, html: ({ key, params }) => `<p>${esc(t(key, params))}</p>`,
   });

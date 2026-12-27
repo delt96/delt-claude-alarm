@@ -1,9 +1,11 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { PRESETS } from '../src/flow/presets.js';
+import type { FlowRun } from '../src/flow/types.js';
 import { session } from './helpers/dashboard.js';
-import { openRoutines, sddRun } from './helpers/routines.js';
+import { openRoutines, sddRun, talkingRun } from './helpers/routines.js';
+import { openReader } from '../src/dashboard/js/reader.js';
 
 const UPLOAD = '/api/flows/photos';
 const RUNS = 'POST /api/flows/runs';
@@ -23,6 +25,10 @@ function deferred() {
 async function openStart({ features = ['flow_photos'], ...options }: any = {}) {
   const page = await openRoutines({ language: 'ko', features, replies: { '/api/flows/meta': () => ({ body: structuredClone(META) }) }, ...options });
   await page.click('#newButton');
+  return withPhotos(page);
+}
+
+function withPhotos(page: Awaited<ReturnType<typeof openRoutines>>) {
   const uploads: { file: any; type: string; method: string }[] = [];
   const revoked: string[] = [];
   const revoke = page.window.URL.revokeObjectURL;
@@ -56,28 +62,53 @@ async function openStart({ features = ['flow_photos'], ...options }: any = {}) {
     await settle();
     return prevented;
   };
-  const pick = async (files: any[]) => {
+  const pick = async (files: any[], root = '#startPhotos') => {
     const input = page.$('#photoInput');
     let opened = 0;
     input.click = () => { opened += 1; };
-    await page.click('#startPhotos [data-photos="add"]');
+    await page.click(`${root} [data-photos="add"]`);
     assert.equal(opened, 1, 'the file picker is opened');
     Object.defineProperty(input, 'files', { value: files, configurable: true });
     input.dispatchEvent(new page.window.Event('change', { bubbles: true }));
     await settle();
   };
-  const items = () => [...page.document.querySelectorAll('#startPhotos [data-photo]')] as any[];
-  const names = () => items().map((item) => item.querySelector('.ph-name').textContent);
-  const notes = () => [...page.document.querySelectorAll('#startPhotos [data-photos="notes"] p')].map((p: any) => p.textContent);
+  const items = (root = '#startPhotos') => [...page.document.querySelectorAll(`${root} [data-photo]`)] as any[];
+  const names = (root?: string) => items(root).map((item) => item.querySelector('.ph-name').textContent);
+  const notes = (root = '#startPhotos') => [...page.document.querySelectorAll(`${root} [data-photos="notes"] p`)].map((p: any) => p.textContent);
   return {
     ...page, hub, uploads, revoked, file, transfer, paste, drop, pick, items, names, notes, settle,
-    count: () => page.text('#startPhotos [data-photos="count"]'),
+    count: (root = '#startPhotos') => page.text(`${root} [data-photos="count"]`),
     canStart: () => !page.$('#startGo').disabled,
     starts: () => page.calls.filter(({ method, url }) => method === 'POST' && url === '/api/flows/runs').map(({ body }) => body),
-    remove: (at: number) => page.click(items()[at].querySelector('[data-photo-remove]')),
-    retry: (at: number) => page.click(items()[at].querySelector('[data-photo-retry]')),
+    remove: (at: number, root?: string) => page.click(items(root)[at].querySelector('[data-photo-remove]')),
+    retry: (at: number, root?: string) => page.click(items(root)[at].querySelector('[data-photo-retry]')),
   };
 }
+
+const CHAT = '/api/flows/runs/r1/chat';
+// Clicks on an answer are not taken right after the buttons have changed.
+const REST = 400;
+
+async function openRuns(t: TestContext, runs: FlowRun[], { features = ['flow_photos'], replies = {} }: any = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = withPhotos(await openRoutines({ language: 'ko', features, runs, replies }));
+  const press = (target: any) => { t.mock.timers.tick(REST); return page.click(target); };
+  const open = (id: string) => press(`[data-id="run:${id}"]`);
+  await open(runs[0].id);
+  return {
+    ...page, press, open,
+    later: (ms = REST) => t.mock.timers.tick(ms),
+    chats: () => page.calls.filter(({ method, url }) => method === 'POST' && url === CHAT).map(({ body }) => body),
+    decisions: () => page.sent.filter(({ type }: any) => type === 'flow_decision') as any[],
+    decided: (ok: boolean) => page.receive({ type: 'flow_decision_result', runId: 'r1', nodeId: 'approve', ok, ...(ok ? {} : { error: 'no' }) }),
+    off: (selector: string): boolean => page.$(selector).disabled,
+  };
+}
+
+const talks = () => [talkingRun('What for?'), talkingRun('And here?', { id: 'r2' })];
+const approvals = () => [sddRun(), sddRun({ id: 'r2' })];
+const openFix = (page: any) => page.press('#runCards [data-act="fix"]');
+const idsIn = (photos: any[] = []) => photos.map(({ id }) => id);
 
 test('pasted, dropped and picked photos are numbered, counted and uploaded as they are', async () => {
   const page = await openStart();
@@ -290,6 +321,204 @@ test('a photo that cannot be shown says so', async () => {
   await page.paste([page.file('a.png')]);
   page.items()[0].querySelector('img').dispatchEvent(new page.window.Event('error'));
   assert.equal(page.text('#startPhotos [data-photo-open]'), '사진을 찾지 못함');
+});
+
+test('the button of the talk and of the changes stands first in its row', async (t) => {
+  for (const [runs, box, guide] of [[talks(), '#sayBox', 'sayNext'], [approvals(), '#fixBox', 'fixAgain']] as const) {
+    const page = await openRuns(t, [...runs]);
+    if (box === '#fixBox') await openFix(page);
+    const row = [...page.$(`${box} .acts`).children] as any[];
+    assert.equal(row[0].dataset.photos, 'add');
+    assert.equal(row[0].hidden, false);
+    assert.equal(page.text(`${box} [data-photos="add"]`), '사진 붙이기');
+    assert.equal(row[1].dataset.photos, 'count');
+    assert.ok(row.findIndex(({ id }) => id === guide) > 1);
+    t.mock.timers.reset();
+  }
+});
+
+test('photos alone are sent from the talk, with the button and with Enter', async (t) => {
+  for (const way of ['button', 'Enter']) {
+    const page = await openRuns(t, talks(), { replies: { [CHAT]: () => ({ status: 202, body: { ok: true } }) } });
+    await page.pick([page.file('a.png')], '#sayBox');
+    await page.paste([page.file('b.png')]);
+    assert.deepEqual([page.names('#sayBox'), page.count('#sayBox')], [['사진 1', '사진 2'], '2 / 10장']);
+    assert.equal(page.off('#saySend'), false);
+    page.later();
+    if (way === 'button') await page.press('#saySend');
+    else {
+      page.$('#sayInput').focus();
+      await page.key('Enter');
+    }
+    assert.deepEqual(page.chats(), [{ nodeId: 'chat', visit: 1, text: '', photos: ['p1', 'p2'] }], way);
+    assert.deepEqual([page.names('#sayBox'), page.count('#sayBox'), page.revoked.length, page.state.drafts], [[], '', 2, {}]);
+    t.mock.timers.reset();
+  }
+});
+
+test('an answer of the talk waits for every photo, and a refused one keeps the text and the photos', async (t) => {
+  const page = await openRuns(t, talks(), { replies: { [CHAT]: () => ({ status: 400, body: { error: 'no' } }) } });
+  page.type('#sayInput', '이렇게');
+  const held = deferred();
+  page.hub.upload = () => held.answer;
+  await page.paste([page.file('a.png')]);
+  assert.equal(page.off('#saySend'), true);
+  page.later();
+  await page.key('Enter');
+  assert.equal(page.chats().length, 0);
+  held.resolve({ status: 500, body: { error: '저장하지 못함' } });
+  await page.settle();
+  assert.deepEqual([page.off('#saySend'), page.text('#sayBox .ph-state')], [true, '저장하지 못함']);
+  page.hub.upload = () => ({ status: 201, body: { id: 'again' } });
+  await page.retry(0, '#sayBox');
+  assert.equal(page.off('#saySend'), false);
+  await page.press('#saySend');
+  assert.deepEqual(page.chats(), [{ nodeId: 'chat', visit: 1, text: '이렇게', photos: ['again'] }]);
+  assert.deepEqual([page.$('#sayInput').value, page.names('#sayBox'), page.revoked], ['이렇게', ['사진 1'], []]);
+});
+
+test('a taken answer keeps what was written and attached meanwhile', async (t) => {
+  const page = await openRuns(t, talks());
+  page.type('#sayInput', '이렇게');
+  await page.paste([page.file('a.png'), page.file('doc.pdf', 'application/pdf')]);
+  assert.equal(page.notes('#sayBox').length, 1);
+  const held = deferred();
+  page.reply(CHAT, () => held.answer);
+  await page.press('#saySend');
+  page.type('#sayInput', '이렇게 그리고');
+  await page.paste([page.file('b.png')]);
+  held.resolve({ status: 202, body: { ok: true } });
+  await page.settle();
+  assert.deepEqual([page.$('#sayInput').value, idsIn(page.state.drafts['run:r1'].photos), page.notes('#sayBox')], [' 그리고', ['p2'], []]);
+});
+
+test('a talk is not confirmed over a photo that was not sent', async (t) => {
+  const page = await openRuns(t, talks());
+  const confirm = () => [page.off('#sayConfirm'), page.text('#sayNext')];
+  const free = confirm();
+  assert.equal(free[0], false);
+  await page.paste([page.file('a.png')]);
+  assert.deepEqual(confirm(), [true, '보내지 않은 사진이 있습니다. 보내거나 뺀 뒤 확정하세요']);
+  page.type('#sayInput', '이것도');
+  assert.deepEqual(confirm(), [true, '보내지 않은 글이 있습니다. 보내거나 지운 뒤 확정하세요']);
+  page.type('#sayInput', '');
+  assert.deepEqual([page.names('#sayBox'), confirm()[0]], [['사진 1'], true], 'the photo stays without the text');
+  await page.remove(0, '#sayBox');
+  assert.deepEqual(confirm(), free);
+});
+
+test('a photo can be attached while the AI is answering, and is not sent then', async (t) => {
+  const [run] = talks();
+  delete run.steps.chat.pause;
+  run.steps.chat.status = 'running';
+  run.status = 'running';
+  const page = await openRuns(t, [run]);
+  await page.paste([page.file('a.png')]);
+  assert.deepEqual([page.names('#sayBox'), page.off('#saySend')], [['사진 1'], true]);
+  await page.drop([page.file('b.png')]);
+  assert.deepEqual(page.names('#sayBox'), ['사진 1', '사진 2']);
+});
+
+test('the answer of an upload reaches the run it was attached to, and no other', async (t) => {
+  for (const [runs, box] of [[talks(), '#sayBox'], [approvals(), '#fixBox']] as const) {
+    const page = await openRuns(t, [...runs]);
+    if (box === '#fixBox') await openFix(page);
+    const answers = [deferred(), deferred(), deferred()];
+    page.hub.upload = () => answers[page.uploads.length - 1].answer;
+    await page.paste([page.file('a.png'), page.file('taken-off.png'), page.file('refused.png')]);
+    await page.remove(1, box);
+    await page.open('r2');
+    if (box === '#fixBox') await openFix(page);
+    assert.deepEqual(page.names(box), []);
+    answers[0].resolve({ status: 201, body: { id: 'first' } });
+    answers[1].resolve({ status: 201, body: { id: 'late' } });
+    answers[2].resolve({ status: 400, body: { error: 'no' } });
+    await page.settle();
+    assert.deepEqual([page.names(box), page.notes(box), page.count(box)], [[], [], ''], box);
+    await page.open('r1');
+    assert.deepEqual([page.names(box), page.text(`${box} .ph-state`)], [['사진 1'], ''], box);
+    assert.deepEqual(page.notes(box), ['PNG, JPEG, GIF, WebP만 붙일 수 있습니다. refused.png은 빠졌습니다'], box);
+    const kept = box === '#sayBox' ? page.state.drafts['run:r1'] : page.state.fixes.r1;
+    assert.deepEqual(idsIn(kept.photos), ['first']);
+    t.mock.timers.reset();
+  }
+});
+
+test('changes need a text, and are sent back with the photos', async (t) => {
+  const page = await openRuns(t, approvals());
+  await openFix(page);
+  await page.paste([page.file('a.png')]);
+  assert.equal(page.off('#fixSend'), true, 'photos alone');
+  page.type('#fixInput', 'split T2');
+  assert.equal(page.off('#fixSend'), false);
+  const held = deferred();
+  page.hub.upload = () => held.answer;
+  await page.pick([page.file('b.png')], '#fixBox');
+  assert.equal(page.off('#fixSend'), true, 'one is being uploaded');
+  held.resolve({ status: 201, body: { id: 'p2' } });
+  await page.settle();
+
+  await page.press('#fixBox [data-act="closeFix"]');
+  await openFix(page);
+  assert.deepEqual([page.names('#fixBox'), page.$('#fixInput').value], [['사진 1', '사진 2'], 'split T2']);
+
+  await page.press('#fixSend');
+  assert.deepEqual(page.decisions().at(-1).photos, ['p1', 'p2']);
+  await page.decided(false);
+  assert.deepEqual([page.names('#fixBox'), page.$('#fixInput').value, page.revoked], [['사진 1', '사진 2'], 'split T2', []]);
+
+  await page.press('#fixSend');
+  page.hub.upload = () => ({ status: 201, body: { id: 'p3' } });
+  await page.paste([page.file('c.png')]);
+  await page.decided(true);
+  assert.deepEqual([idsIn(page.state.fixes.r1.photos), page.state.fixes.r1.text, page.revoked.length], [['p3'], '', 2]);
+});
+
+test('changes without a photo are sent as before, and nothing is left of them', async (t) => {
+  const page = await openRuns(t, approvals());
+  await openFix(page);
+  page.type('#fixInput', 'split T2');
+  await page.press('#fixSend');
+  assert.equal('photos' in page.decisions()[0], false);
+  await page.decided(true);
+  assert.equal(page.state.fixes.r1, undefined);
+});
+
+test('the field for changes takes photos also in the reader', async (t) => {
+  const page = await openRuns(t, approvals(), { replies: { '/api/flows/artifacts/r1/plan-v1': () => ({ text: '# Plan' }) } });
+  await page.press('#runCards [data-doc]');
+  assert.equal(await page.paste([page.file('a.png')]), false, 'the field is closed');
+  await page.press('#readerFixOpen');
+  assert.ok(page.$('#readerFoot').contains(page.$('#fixBox')));
+  assert.equal(await page.paste([page.file('a.png')], { target: page.$('#fixInput') }), true);
+  assert.equal(await page.drop([page.file('b.png')]), true);
+  await page.pick([page.file('c.png')], '#fixBox');
+  assert.deepEqual([page.names('#fixBox'), idsIn(page.state.fixes.r1.photos)], [['사진 1', '사진 2', '사진 3'], ['p1', 'p2', 'p3']]);
+  await page.remove(0, '#fixBox');
+  assert.equal(page.document.activeElement, page.items('#fixBox')[0].querySelector('[data-photo-remove]'));
+  await page.key('Escape');
+  assert.ok(page.$('#runDock').contains(page.$('#fixBox')));
+  assert.deepEqual(page.names('#fixBox'), ['사진 1', '사진 2']);
+});
+
+test('nothing behind the reader takes a photo', async (t) => {
+  const page = await openRuns(t, talks());
+  openReader({ kind: 'run', runId: 'r1' });
+  await page.settle();
+  assert.equal(await page.paste([page.file('a.png')]), false);
+  assert.equal(await page.drop([page.file('a.png')]), true);
+  assert.deepEqual([page.uploads, page.state.drafts], [[], {}]);
+});
+
+test('a hub without photos has no button in the talk and in the changes', async (t) => {
+  for (const [runs, box] of [[talks(), '#sayBox'], [approvals(), '#fixBox']] as const) {
+    const page = await openRuns(t, [...runs], { features: [] });
+    if (box === '#fixBox') await openFix(page);
+    assert.equal(page.$(`${box} [data-photos="add"]`).hidden, true);
+    assert.equal(await page.paste([page.file('a.png')]), false);
+    assert.deepEqual(page.uploads, []);
+    t.mock.timers.reset();
+  }
 });
 
 test('the buttons of a photo are big enough for a finger on a narrow screen', () => {

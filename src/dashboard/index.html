@@ -139,12 +139,16 @@ claude-alarm hub start -d</pre>
           <div id="runFix">
             <div class="dock-body answerbox" id="fixBox" hidden>
               <textarea class="field" id="fixInput" rows="2" data-t-label="fix.open" data-t-placeholder="fix.placeholder"></textarea>
-              <div class="acts"><label><span data-t="fix.to"></span><select id="fixTo"></select></label><span class="muted next" id="fixAgain"></span><button class="btn bare" type="button" data-act="closeFix" data-t="common.close"></button><button class="btn go" id="fixSend" type="button" data-act="sendFix" data-t="fix.send"></button></div>
+              <ul class="ph-list" data-photos="list"></ul>
+              <div class="ph-notes" data-photos="notes" role="status"></div>
+              <div class="acts"><button class="btn" type="button" data-photos="add" hidden><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 7.5 8 12.4a3 3 0 0 1-4.3-4.3l5.2-5.1a2 2 0 0 1 2.9 2.8L6.7 10.9a1 1 0 0 1-1.4-1.4L9.9 5"/></svg><span data-t="photo.add"></span></button><span class="muted" data-photos="count"></span><label><span data-t="fix.to"></span><select id="fixTo"></select></label><span class="muted next" id="fixAgain"></span><button class="btn bare" type="button" data-act="closeFix" data-t="common.close"></button><button class="btn go" id="fixSend" type="button" data-act="sendFix" data-t="fix.send"></button></div>
             </div>
           </div>
           <div class="dock-body answerbox" id="sayBox" hidden>
             <textarea class="field" id="sayInput" rows="2" data-t-label="dock.placeholder" data-t-placeholder="dock.placeholder"></textarea>
-            <div class="acts"><span class="muted next" id="sayNext" role="status"></span><button class="btn" id="sayConfirm" type="button" data-act="confirm" data-t="act.confirm"></button><button class="btn go" id="saySend" type="button" data-act="say" data-t="box.send"></button></div>
+            <ul class="ph-list" data-photos="list"></ul>
+            <div class="ph-notes" data-photos="notes" role="status"></div>
+            <div class="acts"><button class="btn" type="button" data-photos="add" hidden><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 7.5 8 12.4a3 3 0 0 1-4.3-4.3l5.2-5.1a2 2 0 0 1 2.9 2.8L6.7 10.9a1 1 0 0 1-1.4-1.4L9.9 5"/></svg><span data-t="photo.add"></span></button><span class="muted" data-photos="count"></span><span class="muted next" id="sayNext" role="status"></span><button class="btn" id="sayConfirm" type="button" data-act="confirm" data-t="act.confirm"></button><button class="btn go" id="saySend" type="button" data-act="say" data-t="box.send"></button></div>
           </div>
           <div class="dock-body answerbox" id="askBox" hidden>
             <textarea class="field" id="askInput" rows="2" data-t-label="ask.field" data-t-placeholder="ask.placeholder"></textarea>

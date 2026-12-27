@@ -91,7 +91,8 @@ export function chooseLimit(runId, nodeId, visit, choice, taskId) {
   return post(runId, isOver, 'limit', { nodeId, visit, taskId, ...choice });
 }
 
-export const say = (runId, nodeId, visit, text) => post(runId, stopIsOver(nodeId, visit), 'chat', { nodeId, visit, text });
+export const say = (runId, nodeId, visit, text, photos = []) =>
+  post(runId, stopIsOver(nodeId, visit), 'chat', { nodeId, visit, text, ...(photos.length && { photos }) });
 export const confirmTalk = (runId, nodeId, visit) => post(runId, stopIsOver(nodeId, visit), 'chat/confirm', { nodeId, visit });
 export const cancelRun = (runId) => post(runId, runHasEnded, 'cancel');
 export const stopQuestion = (runId, questionId) =>
