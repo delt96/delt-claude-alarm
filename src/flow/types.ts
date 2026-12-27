@@ -340,6 +340,9 @@ export type RunRepo = {
   confirmedHead?: string;
 };
 
+export type PhotoType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+export type Photo = { id: string; mimeType: PhotoType; size: number };
+
 // finishedAt marks a run the user can no longer resume (done, cancelled, user-aborted); a run aborted by
 // restart recovery has no finishedAt and waits for the user. The in-flight "busy" flag lives in engine
 // memory only: persisted, it would survive a hub crash and turn every later request into a 409.
@@ -350,6 +353,7 @@ export type FlowRun = {
   defName: string;
   definition: FlowDefinition;
   instruction: string;
+  instructionPhotos?: Photo[];
   repoId: string;
   repoKey: string;
   repoPath?: string;
@@ -370,7 +374,7 @@ export type FlowRun = {
   current: string | null;
   steps: Record<string, StepState>;
   artifacts: ArtifactRecord[];
-  chat: Array<{ nodeId: string; role: 'user' | 'ai'; text: string; at: number; attemptId: string }>;
+  chat: Array<{ nodeId: string; role: 'user' | 'ai'; text: string; at: number; attemptId: string; photos?: Photo[] }>;
   decisions: Array<{
     nodeId: string;
     visit: number;
@@ -384,6 +388,8 @@ export type FlowRun = {
     at: number;
     by?: 'conductor' | 'auto';
     rulings?: Record<string, 'fix' | 'keep'>;
+    photos?: Photo[];
+    artifactId?: string; // On a rejection: the document it is about. Absent in runs saved before it was recorded.
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };
   questions?: RunQuestion[];

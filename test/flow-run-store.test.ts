@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RunStore } from '../src/flow/run-store.js';
-import type { FlowRun, RunRepo, StepState } from '../src/flow/types.js';
+import type { FlowRun, Photo, RunRepo, StepState } from '../src/flow/types.js';
 
 function runsDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-runs-'));
@@ -329,4 +329,43 @@ test('a run with damaged repositories or folder ids is reported and not loaded',
   const store = new RunStore(dir);
   assert.deepEqual(store.list().map((r) => r.id), ['good']);
   assert.deepEqual(store.problems().sort(), Object.keys(files).filter((id) => id !== 'good').map((id) => `실행 파일을 읽지 못함: ${id}.json`).sort());
+});
+
+test('a run with photos loads as it is, and so does one from before them', (t) => {
+  const dir = runsDir(t);
+  const photo: Photo = { id: 'p1', mimeType: 'image/png', size: 11 };
+  const said = { nodeId: 'design', role: 'user' as const, text: '', at: 1, attemptId: 'a1' };
+  const rejected = { nodeId: 'design', visit: 1, action: 'reject', active: true, at: 2 };
+  const runs = [
+    makeRun('photos', { instructionPhotos: [photo], chat: [{ ...said, photos: [photo] }], decisions: [{ ...rejected, photos: [photo], artifactId: 'doc' }] }),
+    makeRun('before', { chat: [said], decisions: [rejected] }),
+  ];
+  for (const run of runs) fs.writeFileSync(path.join(dir, run.id + '.json'), JSON.stringify(run));
+  const store = new RunStore(dir);
+  assert.deepEqual(store.problems(), []);
+  for (const run of runs) assert.deepEqual(store.get(run.id), run);
+});
+
+test('a run with damaged photos or a damaged artifact id is reported and not loaded', (t) => {
+  const dir = runsDir(t);
+  const photo = { id: 'p1', mimeType: 'image/png', size: 11 };
+  const damaged: Record<string, unknown> = {
+    id: [photo, { ...photo, id: '../x' }], type: [{ ...photo, mimeType: 'image/svg+xml' }], inherited: [{ ...photo, mimeType: 'constructor' }],
+    size: [{ ...photo, size: '11' }], object: { 0: photo }, entry: ['p1'], none: null,
+  };
+  const places: Record<string, (photos: unknown) => object> = {
+    request: (photos) => ({ instructionPhotos: photos }),
+    chat: (photos) => ({ chat: [{ nodeId: 'design', role: 'user', text: 'hi', at: 1, attemptId: 'a1', photos }] }),
+    decision: (photos) => ({ decisions: [{ nodeId: 'design', visit: 1, action: 'reject', active: true, at: 1, photos }] }),
+  };
+  const files: Record<string, object> = {
+    artifact: { decisions: [{ nodeId: 'design', visit: 1, action: 'reject', active: true, at: 1, artifactId: 3 }] },
+  };
+  for (const [place, extra] of Object.entries(places)) {
+    for (const [name, photos] of Object.entries(damaged)) files[`${place}-${name}`] = extra(photos);
+  }
+  for (const [id, extra] of Object.entries(files)) fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify({ ...makeRun(id), ...extra }));
+  const store = new RunStore(dir);
+  assert.deepEqual(store.list().map((r) => r.id), []);
+  assert.deepEqual(store.problems().sort(), Object.keys(files).map((id) => `실행 파일을 읽지 못함: ${id}.json`).sort());
 });
