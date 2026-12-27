@@ -18,7 +18,7 @@ import { checkLimit, limitReached, type LimitCheck, type LimitReader } from './l
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
-import type { PhotoStore } from './photos.js';
+import { photosOf, type PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
@@ -37,7 +37,7 @@ import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
   AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
-  Pause, PauseAt, PlanTask, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
+  Pause, PauseAt, Photo, PlanTask, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
@@ -82,6 +82,7 @@ export type StartInput = {
   docDirId: string;
   startKind?: 'chat' | 'write' | 'implement';
   priorArtifact?: string;
+  photos?: string[];
 };
 
 export type DecisionInput = {
@@ -93,6 +94,7 @@ export type DecisionInput = {
   reworkTo?: string;
   taskId?: string;
   rulings?: Record<string, 'fix' | 'keep'>;
+  photos?: string[];
 };
 
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
@@ -106,7 +108,7 @@ type TaskChange = (s: StepState, t: TaskState, r: FlowRun) => void;
 type MultiRun = FlowRun & { repos: RunRepo[] };
 type Source = { repoId: string; repoPath: string };
 // How a run begins once its worktrees are there.
-type Opening = { startId: string; skipped: string[]; docDirPath: string; priorArtifact?: string };
+type Opening = { startId: string; skipped: string[]; docDirPath: string; priorArtifact?: string; photos: Photo[] };
 
 type Signal = { promise: Promise<void>; resolve: () => void };
 
@@ -433,7 +435,10 @@ export class FlowEngine extends EventEmitter {
   async start(input: StartInput): Promise<FlowRun> {
     if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
     const policy = this.deps.policy();
-    const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact } = isRecord(input) ? input : ({} as Partial<StartInput>);
+    const {
+      defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact, photos: photoIds,
+    } = isRecord(input) ? input : ({} as Partial<StartInput>);
+    const photos = this.deps.photos.pending(photoIds);
     if (!isSafeId(defId)) throw bad('작업 루틴 id가 올바르지 않음');
     if (repoId !== undefined && repoIds !== undefined) throw bad('repoId와 repoIds는 함께 쓸 수 없음');
     const ids: unknown = repoIds ?? [repoId];
@@ -477,7 +482,8 @@ export class FlowEngine extends EventEmitter {
     const runId = this.newId();
     const now = this.deps.now();
     const run: FlowRun = {
-      id: runId, rev: 0, defId, defName: def.name, definition: def, instruction, repoId: firstId, repoKey, repoPath, docDirId, docDirPath,
+      id: runId, rev: 0, defId, defName: def.name, definition: def, instruction, ...(photos.length > 0 && { instructionPhotos: photos }),
+      repoId: firstId, repoKey, repoPath, docDirId, docDirPath,
       status: 'running', current: startId, steps: Object.fromEntries(def.nodes.map((n) => [n.id, emptyStep(n.id)])),
       artifacts: [], chat: [], decisions: [], card: 'open', pauseSeq: 0, createdAt: now, updatedAt: now,
     };
@@ -493,13 +499,13 @@ export class FlowEngine extends EventEmitter {
     }
     this.creating.add(runId);
     try {
-      this.afterWrite(this.deps.store.create(run));
+      this.withCopies(runId, photos, () => this.afterWrite(this.deps.store.create(run)));
     } catch (err) {
       this.creating.delete(runId);
       throw err;
     }
 
-    if (isMultiRepo(run)) return this.whileMaking(runId, () => this.makeRepos(run, { startId, skipped, docDirPath, priorArtifact }));
+    if (isMultiRepo(run)) return this.whileMaking(runId, () => this.makeRepos(run, { startId, skipped, docDirPath, priorArtifact, photos }));
 
     let made: Awaited<ReturnType<WorktreeOps['createRunWorktree']>>;
     try {
@@ -532,8 +538,29 @@ export class FlowEngine extends EventEmitter {
       for (const id of skipped) r.steps[id].status = 'skipped';
       if (prior) r.artifacts.push(prior);
     });
+    this.deps.photos.dropPending(photos);
     this.wake(runId);
     return started;
+  }
+
+  // Copies are made just before the record names them, and go again when it could not be written.
+  private withCopies<T>(runId: string, photos: Photo[], write: () => T): T {
+    if (photos.length === 0) return write();
+    this.deps.photos.copy(runId, photos);
+    try {
+      return write();
+    } catch (err) {
+      this.deps.photos.dropCopies(runId, photos);
+      throw err;
+    }
+  }
+
+  // A pending file can outlast its message. Sent again, its copy would take the place of the first one.
+  private unsentPhotos(run: FlowRun, ids: string[] | undefined): Photo[] {
+    const photos = this.deps.photos.pending(ids);
+    const sent = new Set(photosOf(run).map(({ id }) => id));
+    if (photos.some(({ id }) => sent.has(id))) throw bad('이미 보낸 사진이 들어 있음. 빼거나 다시 붙여야 함');
+    return photos;
   }
 
   private sourceKey({ repoId, repoPath }: Source): string {
@@ -613,6 +640,7 @@ export class FlowEngine extends EventEmitter {
       await this.undoStart(runId);
       return this.mustGet(runId);
     }
+    this.deps.photos.dropPending(opening.photos);
     this.wake(runId);
     return started;
   }
@@ -767,22 +795,26 @@ export class FlowEngine extends EventEmitter {
     return [this.creating, this.busy, this.loops, this.conductorQueue, this.judgments, this.calls].some((work) => work.size > 0);
   }
 
-  async chatSend(runId: string, nodeId: string, text: string, visit?: number): Promise<void> {
+  async chatSend(runId: string, nodeId: string, text: string, visit?: number, photoIds?: string[]): Promise<void> {
     const release = this.acquire(runId);
     try {
       const run = this.openRun(runId);
+      const photos = this.unsentPhotos(run, photoIds);
       const step = this.chatStepOf(run, nodeId, visit);
-      if (typeof text !== 'string' || isBlank(text)) throw bad('메시지가 비어 있음');
+      if (typeof text !== 'string' || (isBlank(text) && photos.length === 0)) throw bad('메시지가 비어 있음');
       if (step.status === 'running') throw conflict('AI 답을 기다리는 중');
       if (run.current !== nodeId || step.pause?.kind !== 'chat') throw conflict('대화를 기다리는 중이 아님');
       const problems = this.nodeProblems(run, nodeId);
-      this.write(runId, (r) => {
+      this.withCopies(runId, photos, () => this.write(runId, (r) => {
         const s = r.steps[nodeId];
-        r.chat.push({ nodeId, role: 'user', text, at: this.deps.now(), attemptId: '' });
+        r.chat.push({
+          nodeId, role: 'user', text: isBlank(text) ? '' : text, at: this.deps.now(), attemptId: '', ...(photos.length > 0 && { photos }),
+        });
         delete s.pause;
         s.status = 'running';
         r.status = 'running';
-      });
+      }));
+      this.deps.photos.dropPending(photos);
       if (problems.length > 0) this.pauseStep(runId, nodeId, { kind: 'failure', error: problems.join('\n'), permission: true });
       else this.wake(runId);
     } finally {
@@ -1127,6 +1159,7 @@ export class FlowEngine extends EventEmitter {
   private decideNow(runId: string, d: DecisionInput, by?: 'conductor'): void {
     const run = this.getRun(runId);
     if (!isRecord(d) || !isSafeId(d.nodeId) || !Number.isInteger(d.visit)) throw bad('결정 형식이 올바르지 않음');
+    if (d.photos !== undefined && (d.action !== 'reject' || d.taskId !== undefined)) throw bad('사진은 고칠 점에만 붙일 수 있음');
     if (d.taskId !== undefined) {
       this.decideTask(runId, run, d, by);
       return;
@@ -1176,6 +1209,7 @@ export class FlowEngine extends EventEmitter {
         break;
       }
       case 'reject': {
+        const photos = this.unsentPhotos(run, d.photos);
         if (pause.kind !== 'approve') throw bad('승인을 기다리는 단계가 아님');
         if (d.artifactVersion !== undefined && d.artifactVersion !== pause.artifactVersion) throw conflict('반려하려는 산출물 버전이 다름');
         if (typeof d.comment !== 'string' || isBlank(d.comment)) throw bad('반려 사유가 비어 있음');
@@ -1183,7 +1217,9 @@ export class FlowEngine extends EventEmitter {
         const problem = this.reworkTargetProblem(run, d.nodeId, target, ['chat', 'write', 'implement']);
         if (problem) throw bad(problem);
         if (resumeBlocked()) return;
-        this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target!, { ...record, reworkTo: target }));
+        const rejection = { ...record, reworkTo: target, artifactId: pause.artifactId, ...(photos.length > 0 && { photos }) };
+        this.withCopies(runId, photos, () => this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target!, rejection)));
+        this.deps.photos.dropPending(photos);
         break;
       }
       case 'proceed': {

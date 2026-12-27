@@ -36,6 +36,8 @@ export const PLAN_TEXT = [
   '완료 조건: 둘째 작업이 끝남',
 ].join('\n');
 
+const PNG_HEAD = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
 export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review' | 'conductor' | 'helper' | 'judge' | 'loop' | 'question';
 
 // Each key is read once the task that adds it to BRIEF_HEAD lands; until then the lookup finds nothing.
@@ -414,6 +416,11 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     });
   }
 
+  const photoFiles = (folder: string): string[] => {
+    const dir = path.join(photosDir, folder);
+    return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+  };
+
   const fx = {
     root, repo, docs, defsFile, runsDir, runDir, photosDir, photos, clock, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
     confirmCalls, endCalls, policyBox, config,
@@ -423,6 +430,12 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     start(over: Partial<Parameters<FlowEngine['start']>[0]> = {}) {
       return engine.start({ defId: 'design-then-implement', instruction: '할 일', repoId: 'repo', docDirId: 'docs', ...over });
     },
+    /** Uploads a PNG as the dashboard does and gives its id; it waits in pending. */
+    attach(body = 'photo'): string {
+      return photos.save(Buffer.concat([Buffer.from(PNG_HEAD), Buffer.from(body)])).id;
+    },
+    /** The names of the files in a folder of photos: pending, or that of a run. */
+    photoFiles,
     get(runId: string): FlowRun {
       const run = store.get(runId);
       if (!run) throw new Error(`run ${runId} missing`);

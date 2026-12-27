@@ -725,7 +725,7 @@ test('a chat answer passes on the stop it names', async (t) => {
   assert.equal((await post(url, { nodeId: 'chat', text: '말', visit: 2 })).status, 202);
   assert.equal((await post(`${url}/confirm`, { nodeId: 'chat', visit: 3 })).status, 200);
   assert.equal((await post(`${url}/confirm`, { nodeId: 'chat' })).status, 200);
-  assert.deepEqual(sent, [['run1', 'chat', '말', 2], ['run1', 'chat', 3], ['run1', 'chat', undefined]]);
+  assert.deepEqual(sent, [['run1', 'chat', '말', 2, undefined], ['run1', 'chat', 3], ['run1', 'chat', undefined]]);
 });
 
 test('flow_decision carries taskId and resolve needs visit with taskId', async (t) => {
@@ -1750,4 +1750,69 @@ test('pending photos older than a day go when the hub starts and when a photo ar
   const id = await uploaded(PNG);
   assert.deepEqual(pendingPhotos(fx.dir), [`${id}.png`, 'fresh.png'].sort());
   assert.ok(fs.existsSync(path.join(fx.dir, 'photos', 'kept', 'sent.png')), 'a sent photo stays');
+});
+
+const NOT_IDS = ['photo', [3], [null], ['../photo'], { 0: 'photo' }, null];
+
+test('photos go with a start, a chat answer and a rejection', async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start();
+  const sock = await socket(t);
+  const [asked, said, fixed] = [await uploaded(PNG), await uploaded(JPEG), await uploaded(WEBP)];
+  const { id } = await startRun({ ...INPUT, photos: [asked] });
+  const url = `${RUNS}/${id}/chat`;
+  await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat');
+  for (const photos of [undefined, []]) assert.equal((await post(url, { nodeId: 'chat', text: '', photos })).status, 400);
+  assert.equal((await post(url, { nodeId: 'chat', photos: [said] })).status, 400, 'the text is still a string');
+  assert.equal((await post(url, { nodeId: 'chat', text: ' ', photos: [said] })).status, 202);
+  const answered = await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat' && r.chat.some((m) => m.photos));
+  assert.equal((await post(url, { nodeId: 'chat', text: '또', photos: [said] })).status, 400);
+  assert.deepEqual((await detail(id)).chat, answered.chat);
+
+  assert.equal((await post(`${url}/confirm`, { nodeId: 'chat' })).status, 200);
+  const { steps } = await until(() => detail(id), (r) => r.steps.approve.pause?.kind === 'approve');
+  const pause = steps.approve.pause!;
+  assert.ok(pause.kind === 'approve');
+  const decision = { runId: id, nodeId: 'approve', visit: pause.visit, artifactVersion: pause.artifactVersion };
+  const refused = await decide(sock, { ...decision, action: 'approve', photos: [fixed] });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /사진은 고칠 점에만/);
+  assert.deepEqual((await detail(id)).steps.approve.pause, pause);
+  const result = await decide(sock, { ...decision, action: 'reject', comment: '이렇게', photos: [fixed] });
+  assert.equal(result.ok, true, result.error);
+
+  const run = await detail(id);
+  assert.deepEqual(run.instructionPhotos, [{ id: asked, mimeType: 'image/png', size: PNG.length }]);
+  const message = run.chat.find((m) => m.photos)!;
+  assert.deepEqual([message.text, message.photos], ['', [{ id: said, mimeType: 'image/jpeg', size: JPEG.length }]]);
+  const rejection = run.decisions.find((d) => d.action === 'reject')!;
+  assert.deepEqual([rejection.photos, rejection.artifactId], [[{ id: fixed, mimeType: 'image/webp', size: WEBP.length }], pause.artifactId]);
+  assert.deepEqual(pendingPhotos(fx.dir), []);
+  for (const photo of [asked, said, fixed]) assert.equal((await send('GET', `${PHOTOS}/${id}/${photo}`)).status, 200);
+});
+
+test('photos that are not a list of ids never reach the engine, and requests without them are passed on as before', async (t) => {
+  const calls: unknown[][] = [];
+  for (const name of ['start', 'chatSend', 'decide'] as const) {
+    t.mock.method(FlowEngine.prototype, name, async (...args: unknown[]) => { calls.push([name, ...args]); });
+  }
+  await fixture(t).start();
+  const sock = await socket(t);
+  const decision = { runId: 'run1', nodeId: 'approve', visit: 3, action: 'reject', comment: '다시' };
+  for (const photos of NOT_IDS) {
+    for (const [url, body] of [[RUNS, INPUT], [`${RUNS}/run1/chat`, { nodeId: 'chat', text: '말' }]] as const) {
+      const res = await post(url, { ...body, photos });
+      assert.equal(res.status, 400, JSON.stringify(photos));
+      assert.match((await res.json()).error, /photos/);
+    }
+    const result = await decide(sock, { ...decision, photos });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /photos/);
+  }
+  assert.deepEqual(calls, []);
+
+  assert.equal((await decide(sock, decision)).ok, true);
+  assert.equal('photos' in (calls[0][2] as object), false);
+  assert.equal((await decide(sock, { ...decision, photos: ['photo'] })).ok, true);
+  assert.deepEqual((calls[1][2] as { photos: string[] }).photos, ['photo']);
 });

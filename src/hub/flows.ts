@@ -106,6 +106,8 @@ function ids(value: unknown, field: string): string[] {
   return value.map((entry) => id(entry, field));
 }
 
+const photoIds = (value: unknown) => (value === undefined ? undefined : ids(value, 'photos'));
+
 function nonblank(value: unknown, field: string): string {
   if (typeof value !== 'string' || isBlank(value)) throw bad(`${field} 값이 비어 있거나 문자열이 아님`);
   return value;
@@ -341,8 +343,8 @@ export class FlowManager {
         return;
       }
       if (pathname === '/api/flows/runs') {
-        const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact } = await readFlowBody(req,
-          ['defId', 'instruction', 'repoId', 'repoIds', 'repoGroupName', 'docDirId', 'startKind', 'priorArtifact']);
+        const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact, photos } = await readFlowBody(req,
+          ['defId', 'instruction', 'repoId', 'repoIds', 'repoGroupName', 'docDirId', 'startKind', 'priorArtifact', 'photos']);
         this.requireWritable();
         const run = await this.engine.start({
           defId: id(defId, 'defId'), instruction: nonblank(instruction, 'instruction'),
@@ -352,6 +354,7 @@ export class FlowManager {
           docDirId: id(docDirId, 'docDirId'),
           startKind: startKind === undefined ? undefined : oneOf(startKind, START_KINDS, 'startKind'),
           priorArtifact: priorArtifact === undefined ? undefined : nonblank(priorArtifact, 'priorArtifact'),
+          photos: photoIds(photos),
         });
         json(res, 201, { run });
         return;
@@ -360,7 +363,7 @@ export class FlowManager {
       if (!match) throw notFound();
       const runId = id(match[1], 'runId');
       const action = match[2];
-      const fields = action === 'chat' ? ['nodeId', 'text', 'visit']
+      const fields = action === 'chat' ? ['nodeId', 'text', 'visit', 'photos']
         : action === 'chat/confirm' ? ['nodeId', 'visit'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
           : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on']
             : action === 'question' ? ['text', 'ai', 'model', 'effort'] : action === 'question/stop' ? ['questionId']
@@ -369,9 +372,12 @@ export class FlowManager {
       this.requireWritable();
       const chatVisit = () => (body.visit === undefined ? undefined : integer(body.visit, 'visit', 0));
       switch (action) {
-        case 'chat':
-          await this.engine.chatSend(runId, id(body.nodeId, 'nodeId'), nonblank(body.text, 'text'), chatVisit());
+        case 'chat': {
+          const photos = photoIds(body.photos);
+          const said = photos?.length ? text(body.text, 'text') : nonblank(body.text, 'text');
+          await this.engine.chatSend(runId, id(body.nodeId, 'nodeId'), said, chatVisit(), photos);
           break;
+        }
         case 'chat/confirm':
           await this.engine.chatConfirm(runId, id(body.nodeId, 'nodeId'), chatVisit());
           break;
@@ -416,8 +422,8 @@ export class FlowManager {
     const result = decisionResult(value);
     try {
       this.requireWritable();
-      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings']);
-      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings } = value;
+      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings', 'photos']);
+      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings, photos } = value;
       if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
       if (rulings !== undefined && !isRulings(rulings)) throw bad('rulings 값이 올바르지 않음');
       await this.engine.decide(id(runId, 'runId'), {
@@ -428,6 +434,7 @@ export class FlowManager {
         reworkTo: reworkTo === undefined ? undefined : id(reworkTo, 'reworkTo'),
         ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }),
         ...(rulings !== undefined && { rulings }),
+        ...(photos !== undefined && { photos: photoIds(photos) }),
       });
       return { ...result, ok: true };
     } catch (err) {

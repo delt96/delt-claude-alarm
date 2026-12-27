@@ -15,8 +15,9 @@ import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, EXECUTORS, commitBase, reworkNotes } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import { markFormatLine } from '../src/flow/tiers.js';
-import type { ConductorSetup, FlowRun, HelperRule, ImplementSetup, Pause, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
+import type { ConductorSetup, FlowRun, HelperRule, ImplementSetup, Pause, Photo, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
+import { writeJsonAtomic } from '../src/shared/json-file.js';
 import {
   ALL_CAPS, COMBOS, PLAN_TEXT, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup, ticketOf,
   type Script, type SetupOptions,
@@ -4801,4 +4802,210 @@ test('an answer to a stop that has gone is refused', async (t) => {
   await fx.until(id, (r) => (r.steps.chat.pause?.visit ?? 0) > visit);
   await assert.rejects(fx.engine.chatSend(id, 'chat', '늦은 말', visit), /정지가 바뀌었음/);
   await assert.rejects(fx.engine.chatConfirm(id, 'chat', visit), /정지가 바뀌었음/);
+});
+
+const png = (id: string) => `${id}.png`;
+const idsOf = (photos?: Photo[]) => photos?.map(({ id }) => id);
+
+// The run file cannot be written while `failing` is on.
+function failingStore() {
+  const disk = { failing: false };
+  const storeWrite: typeof writeJsonAtomic = (...args) => {
+    if (disk.failing) throw new Error('disk full');
+    return writeJsonAtomic(...args);
+  };
+  return { disk, storeWrite };
+}
+
+async function atApproval(fx: ReturnType<typeof setup>) {
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'approve');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'approve');
+  return { id, pause, decision: { nodeId: 'approve', visit: pause.visit, artifactVersion: pause.artifactVersion } };
+}
+
+test('a start keeps its photos in the order they were sent and empties pending', async (t) => {
+  const fx = setup(t);
+  const sent = [fx.attach('first'), fx.attach('second')].sort().reverse();
+  const waiting = fx.attach('not sent');
+  const run = await fx.start({ photos: sent });
+  assert.deepEqual(idsOf(run.instructionPhotos), sent);
+  assert.deepEqual(run.instructionPhotos!.map(({ mimeType }) => mimeType), ['image/png', 'image/png']);
+  assert.deepEqual(fx.get(run.id).instructionPhotos, run.instructionPhotos);
+  assert.deepEqual(fx.photoFiles(run.id), sent.map(png).sort());
+  assert.deepEqual(fx.photoFiles('pending'), [png(waiting)]);
+
+  for (const photos of [undefined, []]) {
+    const plain = await fx.start({ photos });
+    assert.equal('instructionPhotos' in plain, false);
+    assert.equal(fs.existsSync(path.join(fx.photosDir, plain.id)), false);
+  }
+});
+
+test('a start that fails keeps its photos in pending, so the same ids start again', async (t) => {
+  const fx = setup(t);
+  const photos = [fx.attach()];
+  fx.wt.createError = new Error('disk full');
+  await assert.rejects(fx.start({ photos }), /disk full/);
+  const [closed] = fx.store.list();
+  assert.equal(closed.status, 'aborted');
+  assert.deepEqual(idsOf(closed.instructionPhotos), photos);
+  assert.deepEqual(fx.photoFiles(closed.id), photos.map(png));
+  assert.deepEqual(fx.photoFiles('pending'), photos.map(png));
+
+  fx.wt.createError = null;
+  const run = await fx.start({ photos });
+  assert.deepEqual(fx.photoFiles(run.id), photos.map(png));
+  assert.deepEqual(fx.photoFiles('pending'), []);
+});
+
+test('a start cancelled or stopped on the way keeps its photos in pending', async (t) => {
+  for (const end of ['cancel', 'stop'] as const) {
+    const fx = setup(t);
+    const gate = deferred();
+    fx.wt.createGate = gate.promise;
+    const photos = [fx.attach()];
+    const starting = fx.start({ photos });
+    const [{ id }] = fx.store.list();
+    const ending = end === 'cancel' ? fx.engine.cancel(id) : fx.engine.stop();
+    gate.resolve();
+    assert.equal((await starting).status, end === 'cancel' ? 'cancelled' : 'aborted');
+    await ending;
+    assert.deepEqual(fx.photoFiles('pending'), photos.map(png), end);
+    assert.deepEqual(fx.photoFiles(id), photos.map(png), end);
+  }
+});
+
+test('a start that is refused or whose record cannot be written leaves no copy', async (t) => {
+  const { disk, storeWrite } = failingStore();
+  const fx = setup(t, { storeWrite });
+  const photos = [fx.attach()];
+  await rejectsWith(fx.start({ photos, instruction: ' ' }), 'bad_request', /작업 지시가 비어/);
+  await rejectsWith(fx.start({ photos: [...photos, 'gone'] }), 'bad_request', /사진을 다시 붙여야 함/);
+  disk.failing = true;
+  await assert.rejects(fx.start({ photos }), /disk full/);
+  assert.equal(fx.engine.hasLiveWork(), false);
+  assert.deepEqual(fx.store.list(), []);
+  assert.deepEqual(fs.readdirSync(fx.photosDir), ['pending']);
+  assert.deepEqual(fx.photoFiles('pending'), photos.map(png));
+  disk.failing = false;
+  assert.deepEqual(idsOf((await fx.start({ photos })).instructionPhotos), photos);
+});
+
+test('a chat answer takes photos, alone or with a text', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start();
+  const said = async (text: string, photos?: string[]) => {
+    await fx.pauseOf(id, 'chat');
+    await fx.engine.chatSend(id, 'chat', text, fx.pause(id).visit, photos);
+    return fx.get(id).chat.findLast(({ role }) => role === 'user')!;
+  };
+  for (const text of ['', ' \u00a0\u3000']) {
+    for (const photos of [undefined, []]) await rejectsWith(said(text, photos), 'bad_request', /메시지가 비어/);
+    const photo = fx.attach();
+    const message = await said(text, [photo]);
+    assert.equal(message.text, '');
+    assert.deepEqual(idsOf(message.photos), [photo]);
+    assert.ok(fx.photoFiles(id).includes(png(photo)));
+    assert.deepEqual(fx.photoFiles('pending'), []);
+  }
+  const photo = fx.attach();
+  const both = await said(' 이 화면 ', [photo]);
+  assert.deepEqual([both.text, idsOf(both.photos)], [' 이 화면 ', [photo]]);
+  assert.equal('photos' in await said('글만'), false);
+  await fx.pauseOf(id, 'chat');
+  await rejectsWith(fx.engine.chatSend(id, 'chat', 3 as unknown as string, undefined, [fx.attach()]), 'bad_request', /메시지가 비어/);
+});
+
+test('a chat answer that cannot be saved keeps its photo in pending and leaves no copy', async (t) => {
+  const { disk, storeWrite } = failingStore();
+  const fx = setup(t, { storeWrite });
+  const first = fx.attach();
+  const { id } = await fx.start({ photos: [first] });
+  await fx.pauseOf(id, 'chat');
+  const { visit } = fx.pause(id);
+  const photo = fx.attach();
+  disk.failing = true;
+  await assert.rejects(fx.engine.chatSend(id, 'chat', '', visit, [photo]), /disk full/);
+  disk.failing = false;
+  assert.deepEqual(fx.photoFiles('pending'), [png(photo)]);
+  assert.deepEqual(fx.photoFiles(id), [png(first)], 'the photos of an earlier message stay');
+  await rejectsWith(fx.engine.chatSend(id, 'chat', '', visit + 1, [photo]), 'conflict', /정지가 바뀌었음/);
+  assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [[png(photo)], [png(first)]]);
+  await fx.engine.chatSend(id, 'chat', '', visit, [photo]);
+  assert.deepEqual(fx.photoFiles(id), [first, photo].map(png).sort());
+});
+
+test('a photo already sent in the run is refused, also while its pending file is still there', async (t) => {
+  const fx = setup(t);
+  const { id, decision } = await atApproval(fx);
+  const [photo] = [fx.attach('original')];
+  await fx.engine.decide(id, { ...decision, action: 'reject', comment: '다시', reworkTo: 'chat', photos: [photo] });
+  await fx.pauseOf(id, 'chat');
+  const { chat, decisions } = fx.get(id);
+  const copy = path.join(fx.photosDir, id, png(photo));
+  const kept = fs.readFileSync(copy);
+  const again = () => fx.engine.chatSend(id, 'chat', '또', fx.pause(id).visit, [photo]);
+  await rejectsWith(again(), 'bad_request', /사진을 다시 붙여야 함/);
+
+  const left = path.join(fx.photosDir, 'pending', png(photo));
+  fs.writeFileSync(left, Buffer.concat([kept, Buffer.from('changed')]));
+  await rejectsWith(again(), 'bad_request', /이미 보낸 사진/);
+  assert.deepEqual(fx.get(id).chat, chat);
+
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'approve');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'approve');
+  await rejectsWith(fx.engine.decide(id, {
+    nodeId: 'approve', visit: pause.visit, action: 'reject', comment: '다시', photos: [photo],
+  }), 'bad_request', /이미 보낸 사진/);
+  assert.deepEqual(fx.pause(id), pause);
+  assert.equal(fx.get(id).decisions.filter(({ action }) => action === 'reject').length, decisions.filter(({ action }) => action === 'reject').length);
+  assert.deepEqual(fs.readFileSync(copy), kept);
+});
+
+test('a rejection keeps its photos and the document it is about', async (t) => {
+  const { disk, storeWrite } = failingStore();
+  const fx = setup(t, { storeWrite });
+  const { id, pause, decision } = await atApproval(fx);
+  const photo = fx.attach();
+  const reject = { ...decision, action: 'reject' as const, comment: '이렇게', photos: [photo] };
+  await rejectsWith(fx.engine.decide(id, { ...reject, comment: ' ' }), 'bad_request', /사유/);
+  disk.failing = true;
+  await assert.rejects(fx.engine.decide(id, reject), /disk full/);
+  disk.failing = false;
+  assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [[png(photo)], []]);
+  await fx.engine.decide(id, reject);
+  const saved = fx.get(id).decisions.at(-1)!;
+  assert.deepEqual([saved.action, idsOf(saved.photos), saved.artifactId], ['reject', [photo], pause.artifactId]);
+  assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [[], [png(photo)]]);
+
+  await fx.until(id, (r) => r.steps.approve.pause?.kind === 'approve' && r.steps.approve.pause.visit > pause.visit);
+  const next = fx.pause(id);
+  assert.ok(next.kind === 'approve');
+  await fx.engine.decide(id, { nodeId: 'approve', visit: next.visit, action: 'reject', comment: '글만' });
+  const plain = fx.get(id).decisions.at(-1)!;
+  assert.deepEqual([plain.artifactId, 'photos' in plain], [next.artifactId, false]);
+  assert.notEqual(plain.artifactId, saved.artifactId);
+});
+
+test('photos on any decision but a rejection of a step are refused and change nothing', async (t) => {
+  const fx = setup(t);
+  const { id, pause, decision } = await atApproval(fx);
+  const photos = [fx.attach()];
+  const refused = async (d: object) => {
+    const before = fx.get(id);
+    await rejectsWith(fx.engine.decide(id, { ...decision, photos, ...d } as Parameters<typeof fx.engine.decide>[1]), 'bad_request', /사진은 고칠 점에만/);
+    assert.deepEqual(fx.get(id), before);
+  };
+  for (const action of ['approve', 'proceed', 'continue', 'release', 'loop_more']) await refused({ action });
+  await refused({ action: 'rework_task', taskId: 'T1' });
+  await refused({ action: 'reject', comment: '다시', taskId: 'T1' });
+  assert.deepEqual(fx.pause(id), pause);
+  await fx.engine.cancel(id);
+  await refused({ action: 'release', visit: fx.get(id).pauseSeq });
+  assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [photos.map(png), []]);
 });
