@@ -117,7 +117,8 @@ function repoTable(run: FlowRun, node: StepNode, repos: JobBrief['repos']): stri
 }
 
 function resumeSection({ job, attempts }: StepState, push: RepoPush[]): string {
-  const { resume, fix } = job!;
+  const { resume, fix, fixing } = job!;
+  const findings = fix ?? fixing;
   const last = attempts.filter(({ side, role }) => !side && role !== 'review').at(-1);
   // Nothing was left undone when a review sends back a finished answer.
   if (fix && !resume && last?.outcome === 'completed') return fixSection(fix);
@@ -128,15 +129,24 @@ function resumeSection({ job, attempts }: StepState, push: RepoPush[]): string {
     `## 멈춘 이유\n${reason}`,
     comment === undefined ? '' : `## 사용자의 답\n${comment}`,
     `## 허브가 확인한 푸시 상태\n${push.map(pushLine).join('\n')}`,
-    fix ? fixSection(fix) : '',
+    findings ? fixSection(findings) : '',
   ]);
+}
+
+function formerAnswer(answer: JobAnswer): string {
+  return [
+    '# 앞 호출의 답',
+    '이 단계를 맡았던 다른 대화가 마지막으로 남긴 답이다. 새 답이 이 답을 대신하므로, 여기 있는 테스트 결과와 사람이 확인할 항목, 문서를 빠뜨리지 않는다. 다시 확인해 달라진 것은 고쳐 적는다.',
+    JSON.stringify(answer, null, 2),
+  ].join('\n');
 }
 
 export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: JobBrief): string {
   const run = ctx.run();
   const { node } = ctx;
+  const { job } = run.steps[node.id];
   // A conversation that is taken up in a later pass has not heard of the new work, nor has one that a failed call did not reach.
-  const told = resumed && run.steps[node.id].job?.told === true;
+  const told = resumed && job?.told === true;
   return join([
     BRIEF_HEAD.job,
     told || guides.length === 0 ? '' : `# 먼저 읽을 파일\n원래 폴더와 그 위 폴더에 있는 프로젝트 규칙이다. 작업하기 전에 모두 읽고 따른다. 고치지는 않는다.\n${guides.map((file) => `- ${file}`).join('\n')}`,
@@ -144,6 +154,7 @@ export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: Job
     repoTable(run, node, repos),
     told ? '' : inputText(ctx, run, false, { instruction: false }),
     ownInstruction(node),
+    told || !job?.answer ? '' : formerAnswer(job.answer),
     push ? resumeSection(run.steps[node.id], push) : '',
     JOB_FORMAT,
     isPush(node) ? '' : '이 단계에서는 푸시하지 않는다.',
@@ -243,9 +254,9 @@ async function callJob(
   const { attemptId, result } = c;
   const answer = result.status === 'completed' ? parseJob(result.structured ?? (result.text ? jsonFromText(result.text) : null)) : null;
   if (!ctx.progress((s) => {
-    const { fix: _fixed, resume: _resumed, merges: _merges, review: _review, ...job } = s.job!;
+    const { fix, resume: _resumed, merges: _merges, review: _review, ...job } = s.job!;
     if (answer) {
-      s.job = { ...job, told: true, answer, attemptId };
+      s.job = { ...job, ...(fix && { fixing: fix }), told: true, answer, attemptId };
       // Also when HEAD is still the same: the reviewers are to say whether a finding stands that was not fixed.
       delete s.reviewRounds;
     } else if (result.threadRef) s.job!.told = true;
@@ -468,6 +479,7 @@ async function recordWork(ctx: StepContext, repos: RepoCheck[]): Promise<StepOut
     return checkFailed(`AI 작업의 커밋을 읽지 못함: ${messageOf(err)}`);
   }
   return ctx.progress((s, r) => {
+    delete s.job!.fixing;
     const attempt = s.attempts.find(({ id }) => id === attemptId)!;
     for (const { repoId, repo, head } of repos) {
       const known = recordedIn(r, repoId);

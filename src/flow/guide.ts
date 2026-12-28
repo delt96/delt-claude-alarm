@@ -25,6 +25,11 @@ export function findingsText(findings: ReviewFinding[]): string {
   }).join('\n');
 }
 
+/** How many problems the items are about: a duplicate is none of its own, nor is another report of one let be before. */
+export function countProblems(items: RuledItem[]): number {
+  return new Set(items.flatMap(({ finding, dupOf, sameAs }) => (dupOf === undefined ? [sameAs ?? finding.id] : []))).size;
+}
+
 export type Picks = Record<string, 'fix' | 'keep'>;
 
 export function settleRulings(findings: ReviewFinding[], rulings: Ruling[], picks?: Picks): { items: RuledItem[]; fix: ReviewFinding[]; repeats: number } {

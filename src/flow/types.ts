@@ -289,6 +289,7 @@ export type JobState = {
   sourceAccepted?: true; // A person chose to go on at repo_changed.
   review?: MergeReview; // Once it is here the answer is not reviewed any more.
   fix?: ReviewFinding[]; // For the next call; the answer before it is still here until then.
+  fixing?: ReviewFinding[]; // What the answer was to fix, until the folders are found finished.
   resume?: { reason: string; comment?: string };
   mcpProblems?: string[];
 };

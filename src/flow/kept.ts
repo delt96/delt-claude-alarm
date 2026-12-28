@@ -111,8 +111,9 @@ export function saveRulings(step: StepState, { items, by, round, taskId }: Rulin
 export function roundOf(run: FlowRun, nodeId: string, taskId?: string): number {
   if (taskId !== undefined) return (run.steps[nodeId]?.taskRework[taskId]?.count ?? 0) + 1;
   const step = run.steps[nodeId];
-  // An AI task is reviewed before its document is written, so the rounds go on from those of its earlier passes.
-  if (step?.job) return step.reworkCount + run.artifacts.filter((a) => a.nodeId === nodeId && a.job !== undefined).length + 1;
+  // An AI task is reviewed before its document is written, so the rounds go on from those of its earlier passes. One that was
+  // skipped after a review has left the answers of the reviewers as its document.
+  if (step?.job) return step.reworkCount + run.artifacts.filter((a) => a.nodeId === nodeId && (a.job ?? a.review) !== undefined).length + 1;
   return run.artifacts.filter((a) => a.active && a.kind !== 'prior' && a.nodeId === nodeId).at(-1)?.version ?? 1;
 }
 

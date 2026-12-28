@@ -134,11 +134,11 @@ export async function reviewMerges(ctx: StepContext, repos: RepoAt[]): Promise<S
   const ruled = await ruleReview(ctx, found, where);
   if (!ruled) return STALE;
   if ('stop' in ruled) return ruled.stop;
-  const { fix, save } = ruled;
+  const { fix, problems, save } = ruled;
   if (fix === null) {
     return ctx.progress((s) => {
       save(s);
-      s.job!.review = { verdict: found.verdict === 'pass' ? 'pass' : 'left', findings: found.findings.length };
+      s.job!.review = { verdict: found.verdict === 'pass' ? 'pass' : 'left', findings: problems };
     }) ? null : STALE;
   }
   const { reworkCount, reworkExtra } = ctx.run().steps[node.id];

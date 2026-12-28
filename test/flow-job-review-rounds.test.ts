@@ -3,13 +3,20 @@ import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { GUIDE_MARK, GUIDE_RULE } from '../src/flow/guide.js';
-import type { FlowDefinition, FlowRun, Pause } from '../src/flow/types.js';
-import { FAILED, REVIEWED, approvalOf, docOf, failureOf, playMergeReviews, setupJob, solve, type JobAct, type JobFixture } from './helpers/flow-job-fixture.js';
+import type { FlowDefinition, FlowRun, Pause, StepNode } from '../src/flow/types.js';
+import { COMBOS } from './helpers/flow-engine-fixture.js';
+import {
+  CLAUDE_M, FAILED, REVIEWED, approvalOf, docOf, failureOf, playMergeReviews, put, setupJob, solve, type JobAct, type JobFixture,
+} from './helpers/flow-job-fixture.js';
 import { found } from './helpers/repeat-findings.js';
 
 const CONDUCTED: FlowDefinition = { ...REVIEWED, conductor: { roles: [{ ai: 'claude' }] } };
 const LOST = found('원격의 수정이 빠짐', 'important');
 const NAME = found('이름이 어색함');
+
+const SECOND = { ai: 'claude', model: 'claude-x', effort: 'low' } as const;
+const changeNode = (id: string, over: Partial<StepNode>): FlowDefinition =>
+  ({ ...REVIEWED, nodes: REVIEWED.nodes.map((node) => (node.id === id ? { ...node, ...over } : node)) });
 
 const threadOf = (fx: JobFixture, nth: number) => `thread-${fx.agent.calls.indexOf(fx.jobCalls()[nth])}`;
 /** Solves the conflict in the first call and commits something in every later one. */
@@ -43,7 +50,7 @@ describe('the findings on a merge are settled inside the step', { concurrency: 4
     assert.deepEqual([first.threadRef, second.threadRef?.id], [undefined, threadOf(fx, 0)]);
     assert.match(second.brief, /- \[important\] 원격의 수정이 빠짐: 원격의 수정이 빠짐 내용/);
     assert.match(second.brief, /테스트를 다시 돌린다/);
-    assert.doesNotMatch(second.brief, /# 이어서 하기/);
+    assert.doesNotMatch(second.brief, /# 이어서 하기|# 앞 호출의 답/);
 
     assert.equal(reviews.length, 2);
     assert.match(reviews[1].brief, /## 고치기로 한 지적\n[^\n]*\n- \[important\] 원격의 수정이 빠짐/);
@@ -52,6 +59,40 @@ describe('the findings on a merge are settled inside the step', { concurrency: 4
     assert.deepEqual([answer.summary, answer.tests.map(({ name }) => name)], ['답 1', ['테스트 1']]);
     assert.deepEqual([review, merges[0].conflicts, run.steps.test.job!.fix], [{ verdict: 'pass', findings: 0 }, 1, undefined]);
     assert.equal(run.steps.implement.attempts.length, 1);
+  });
+
+  for (const failing of [false, true]) test(`another model that takes over ${failing ? 'after a failed fix' : 'a fix'} gets the answer it is to replace`, async (t) => {
+    let busy = false;
+    const fx = setupRounds(t, {
+      defs: [changeNode('test', { roles: [{ ...CLAUDE_M }, { ...SECOND }] })], combos: [...COMBOS, SECOND],
+      limitsFor: (_ai, model) => (busy && model === 'claude-m' ? { fiveHour: { usedPercent: 99, resetsAt: null }, updatedAt: 0 } : null),
+    });
+    playMergeReviews(fx, [{ findings: [LOST], rulings: [] }]);
+    const answer = {
+      summary: '합치고 충돌을 풂', tests: [{ repoId: 'be', name: '로그인 테스트', result: 'fail' as const, note: '시간 초과' }],
+      unchecked: [{ repoId: 'be', item: '결제 화면', how: '직접 눌러 본다' }], documents: [{ title: '확인 목록', path: 'C:/notes/확인 목록.md' }],
+    };
+    let run = await fx.runTo('test', { job: (_req, nth) => {
+      if (nth === 0) {
+        solve(fx, 'be');
+        busy = !failing;
+        return answer;
+      }
+      if (failing && nth === 1) return FAILED;
+      fx.commit('be', 'be.txt', 'fixed\n');
+      return { summary: '고침' };
+    } });
+    if (failing) {
+      failureOf(run, 'test');
+      busy = true;
+      run = await fx.retry('test');
+    }
+    approvalOf(run);
+    const { model, threadRef, brief } = fx.jobCalls().at(-1)!;
+    assert.deepEqual([model, threadRef], ['claude-x', undefined]);
+    const parts = ['# 앞 호출의 답', answer.summary, '로그인 테스트', '"fail"', '시간 초과', '결제 화면', '직접 눌러 본다', 'C:/notes/확인 목록.md', LOST.title];
+    for (const part of parts) assert.ok(brief.includes(part), part);
+    assert.equal(brief.includes('연결이 끊김'), failing);
   });
 
   test('after two rounds it stops', async (t) => {
@@ -126,6 +167,36 @@ describe('the findings on a merge are settled inside the step', { concurrency: 4
     assert.match(again, /## 멈춘 이유\n.*연결이 끊김/);
     assert.match(again, /- \[important\] 원격의 수정이 빠짐/);
     assert.equal(done.steps.test.reworkCount, 1);
+  });
+
+  test('a fix that leaves the folder unfinished is asked for again with the findings', async (t) => {
+    const fx = setupRounds(t);
+    playMergeReviews(fx, [{ findings: [LOST], rulings: [] }]);
+    const fix = fixing(fx);
+    const run = await fx.runTo('test', { job: (req, nth) => {
+      if (nth !== 1) return fix(req, nth);
+      put(fx.wt('be'), 'left.txt');
+      return undefined;
+    } });
+    assert.match(failureOf(run, 'test').error, /커밋하지 않은 변경이 있음: left\.txt/);
+    const done = await fx.retry('test');
+    approvalOf(done);
+    const { brief } = fx.jobCalls()[2];
+    assert.match(brief, /## 멈춘 이유\n[^#]*left\.txt/);
+    assert.match(brief, /- \[important\] 원격의 수정이 빠짐/);
+    assert.deepEqual([fx.jobCalls().length, done.steps.test.reworkCount, done.steps.test.job!.fixing], [3, 1, undefined]);
+  });
+
+  test('what two reviewers found alike is left as one finding', async (t) => {
+    const twice = changeNode('review', { review: { more: [[{ ...CLAUDE_M }]] } });
+    const fx = setupRounds(t, { defs: [{ ...twice, conductor: CONDUCTED.conductor }] });
+    playMergeReviews(fx, [
+      { findings: [NAME], rulings: [] },
+      { findings: [found('이름을 바꿔야 함')], rulings: [{ id: 'F1', action: 'keep' }, { id: 'F2', action: 'keep', dupOf: 'F1' }] },
+    ]);
+    const run = await fx.runTo('test', { job: fixing(fx) });
+    approvalOf(run);
+    assert.deepEqual(docOf(run, 'test').job!.review, { verdict: 'left', findings: 1 });
   });
 
   test('the conductor rules on the findings', async (t) => {

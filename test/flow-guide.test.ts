@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { findingsText, GUIDE_MARK, GUIDE_RULE, settleRulings } from '../src/flow/guide.js';
+import { countProblems, findingsText, GUIDE_MARK, GUIDE_RULE, settleRulings } from '../src/flow/guide.js';
 import { findingsText as fromSteps } from '../src/flow/steps.js';
 import type { ReviewFinding, Ruling } from '../src/flow/types.js';
 
@@ -30,6 +30,14 @@ test('a finding the person let be is named at the end of what stays, and a dupli
   assert.ok(text.endsWith(' / 같은 문제를 적은 다른 지적: F2 [minor] F2 제목: F2 내용'));
   assert.equal(all[0].hasOwnProperty('guide'), false);
   assert.equal(all[0].hasOwnProperty('same'), false);
+});
+
+test('reports of one problem count once, by a duplicate or by the same one let be before', () => {
+  const all = [found('F1'), found('F2'), found('F3'), found('F4'), found('F5')];
+  const { items } = settleRulings(all, [
+    ruled('F1', 'keep'), ruled('F2', 'keep', '', { dupOf: 'F1' }), ruled('F3', 'keep', '', { sameAs: 'K1' }), ruled('F4', 'keep', '', { sameAs: 'K1' }), ruled('F5', 'keep'),
+  ]);
+  assert.deepEqual([countProblems(items), countProblems([])], [3, 0]);
 });
 
 test('a person who agrees keeps the reason of the conductor', () => {

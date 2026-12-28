@@ -2,7 +2,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError, type AgentRequest, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
-import { GUIDE_MARK, GUIDE_RULE, findingsText, settleRulings } from './guide.js';
+import { GUIDE_MARK, GUIDE_RULE, countProblems, findingsText, settleRulings } from './guide.js';
 import { jobStep } from './job.js';
 import { earlierSection, judgeSection, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
 import { mergeWaits } from './limit-wait.js';
@@ -365,16 +365,18 @@ export async function judgeFindings(ctx: StepContext, findings: ReviewFinding[],
   return { ask, rulings, summary, fix: settleRulings(findings, rulings).fix, repeats, failed };
 }
 
-// What a review's verdict leaves to fix and what saves its rulings, or the question that stops it for the person.
+// What a review's verdict leaves to fix, how many problems it found and what saves its rulings, or the question that stops it for the person.
 // null: the step is no longer live.
 export async function ruleReview(
   ctx: StepContext, { verdict, findings }: ReturnType<typeof mergeVerdicts>, where: string, taskId?: string, lane?: string,
-): Promise<{ stop: StepOutcome } | { fix: ReviewFinding[] | null; save: SaveRulings } | null> {
+): Promise<{ stop: StepOutcome } | { fix: ReviewFinding[] | null; problems: number; save: SaveRulings } | null> {
   const round = roundOf(ctx.run(), ctx.node.id, taskId);
   const saving = (items: RuledItem[], by: RuledFinding['by']): SaveRulings => (step) => saveRulings(step, { items, by, round, taskId });
   const fix = verdict === 'pass' ? null : findings;
-  if (!ctx.run().definition.conductor) return { fix, save: saving((fix ?? []).map((finding) => ({ finding, action: 'fix' })), '검토자') };
-  if (findings.length === 0) return { fix, save: saving([], '지휘자') };
+  if (!ctx.run().definition.conductor) {
+    return { fix, problems: findings.length, save: saving((fix ?? []).map((finding) => ({ finding, action: 'fix' })), '검토자') };
+  }
+  if (findings.length === 0) return { fix, problems: 0, save: saving([], '지휘자') };
   const judged = await judgeFindings(ctx, findings, where, taskId, lane);
   if (!judged) return null;
   if (judged.ask) {
@@ -383,7 +385,8 @@ export async function ruleReview(
     };
     return { stop: { type: 'pause', pause, save: (step) => { numberRuled(step, taskId); } } };
   }
-  return { fix: judged.fix.length > 0 ? judged.fix : null, save: saving(settleRulings(findings, judged.rulings).items, '지휘자') };
+  const { items } = settleRulings(findings, judged.rulings);
+  return { fix: judged.fix.length > 0 ? judged.fix : null, problems: countProblems(items), save: saving(items, '지휘자') };
 }
 
 const positionIn = (order: string[], a: ArtifactRecord) => (a.kind === 'prior' ? -1 : order.indexOf(a.nodeId));

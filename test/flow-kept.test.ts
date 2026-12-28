@@ -242,6 +242,16 @@ test('the round is that of the review document or of the rework of the task', ()
   assert.equal(roundOf(run, 'impl', 'T1'), 1);
 });
 
+test('the rounds of an AI task go on over its passes, also over one that was skipped', () => {
+  const step = emptyStep('impl', { reworkCount: 2, job: { startHeads: {} } });
+  const doc = (over: object) => ({ nodeId: 'impl', active: false, kind: 'doc', ...over });
+  const artifacts = [
+    doc({ version: 1, job: {} }), doc({ version: 2, review: { verdict: 'skipped', findings: 1, by: [] } }), doc({ version: 3, copyOf: 'C:/notes/a.md' }),
+  ] as unknown as FlowRun['artifacts'];
+  assert.equal(roundOf(runWith([step]), 'impl'), 3);
+  assert.equal(roundOf(runWith([step], { artifacts }), 'impl'), 5);
+});
+
 test('rounds in a row are written as a span', () => {
   assert.equal(formatRounds([1, 2, 3, 4]), '1~4');
   assert.equal(formatRounds([1, 3]), '1, 3');
