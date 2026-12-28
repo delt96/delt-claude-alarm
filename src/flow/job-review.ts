@@ -1,7 +1,7 @@
 import { GUIDE_RULE, findingsText } from './guide.js';
 import { MAX_REWORK } from './job-decisions.js';
-import { isPush, mergeReviewerBefore } from './job-rules.js';
-import { seenAtApproval, type RepoAt } from './job.js';
+import { isPush, mergeReviewerBefore, seenAtApproval } from './job-rules.js';
+import type { RepoAt } from './job.js';
 import { earlierSection } from './kept.js';
 import type { MergeEdit } from './remote.js';
 import { writeReviewTexts, type ReviewFiles } from './review-files.js';

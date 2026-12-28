@@ -1,6 +1,7 @@
 import { FlowError } from './errors.js';
 import { isPush } from './job-rules.js';
-import type { JobState, MergeReview, Pause, PushStatus, RepoPush, ReviewFinding, StepNode, StepState } from './types.js';
+import { runRepos, setRepoGit } from './run-repos.js';
+import type { FlowRun, JobState, MergeReview, Pause, PushStatus, RepoPush, ReviewFinding, StepNode, StepState } from './types.js';
 
 type JobPause = Extract<Pause, { kind: 'job' }>;
 type Choice = 'job_answer' | 'job_retest' | 'continue' | 'recheck' | 'retry' | 'skip' | 'abort';
@@ -49,6 +50,21 @@ export function fixFindings(step: StepState, findings: ReviewFinding[]): void {
   if (step.reworkCount >= MAX_REWORK + step.reworkExtra) step.reworkExtra += 1;
   step.reworkCount += 1;
   step.job!.fix = findings;
+}
+
+/**
+ * Keeps what is known of the commits of others in the repositories, for a step that ends before its work is recorded. After a call
+ * that nobody has looked at, there may be some.
+ */
+export function settleMerged(run: FlowRun, nodeId: string): void {
+  const job = run.steps[nodeId]?.job;
+  if (!job) return;
+  for (const { repoId } of runRepos(run)) {
+    const found = job.merged?.[repoId];
+    if (found) setRepoGit(run, repoId, { mergedUpstream: found.mergedUpstream, mergedPastPush: found.mergedPastPush, mergedUnread: found.mergedUnread });
+    else if (!job.push) setRepoGit(run, repoId, { mergedUnread: true });
+  }
+  delete job.merged;
 }
 
 export function skipReason({ why, reason = '' }: JobPause): string {

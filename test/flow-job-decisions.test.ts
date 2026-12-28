@@ -155,6 +155,8 @@ describe('a stopped AI task goes on as the person chose', { concurrency: 4 }, ()
     assert.equal(whyOf(fx, 'push'), 'not_pushed');
     await fx.waitFor(() => !fx.engine.hasLiveWork());
     assert.deepEqual([asked(), fx.run().steps.push.pause!.opinion], [0, undefined]);
+    // Nor can the AI ask the conductor by itself: its questions are for the person.
+    for (const { brief } of fx.jobCalls()) assert.doesNotMatch(brief, /# 다른 모델에게 묻기|flow ask/);
   });
 
   test('a hub that died in the call reads the remote before the next one', async (t) => {

@@ -13,7 +13,7 @@ import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseAskAnswer, parseNex
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { countProblems, settleRulings } from './guide.js';
-import { acceptEarlyPush, answerJob, fixFindings, leaveFindings, requireChoice, retryJob, skipDetail, skipReason } from './job-decisions.js';
+import { acceptEarlyPush, answerJob, fixFindings, leaveFindings, requireChoice, retryJob, settleMerged, skipDetail, skipReason } from './job-decisions.js';
 import { canReworkTo, isPush, mergeReviewerBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { clearMcpFiles } from './job-tools.js';
 import { roundOf, saveRulings } from './kept.js';
@@ -1009,6 +1009,7 @@ export class FlowEngine extends EventEmitter {
       const now = this.deps.now();
       const nodeId = r.current ?? mainPath(r.definition).at(-1)!;
       r.decisions.push({ nodeId, visit: r.steps[nodeId]?.pause?.visit ?? r.pauseSeq, action: 'cancel', active: true, at: now });
+      settleMerged(r, nodeId);
       r.status = 'cancelled';
       r.finishedAt = now;
       for (const s of Object.values(r.steps)) {
@@ -1584,6 +1585,7 @@ export class FlowEngine extends EventEmitter {
           consume(r);
           for (const s of Object.values(r.steps)) delete s.currentAttemptIds;
           r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
+          settleMerged(r, d.nodeId);
           r.status = 'aborted';
           r.finishedAt = this.deps.now();
         });
@@ -1730,6 +1732,7 @@ export class FlowEngine extends EventEmitter {
         // A verdict written before the skip would read as the result of the step.
         if (node.kind === 'review') for (const a of r.artifacts) if (a.kind !== 'prior' && a.nodeId === nodeId) a.active = false;
         if (doc) r.artifacts.push(doc);
+        settleMerged(r, nodeId);
         delete s.pause;
         delete s.currentAttemptIds;
         delete s.limitAuto;
@@ -2049,6 +2052,7 @@ export class FlowEngine extends EventEmitter {
       closeTasks(s);
       if (s.status !== 'failed') s.status = 'aborted';
       s.endedAt ??= now;
+      settleMerged(r, decision.nodeId);
       r.status = 'aborted';
       r.finishedAt = now;
       r.decisions.push({ ...decision, active: true, at: now });

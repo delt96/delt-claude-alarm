@@ -1,5 +1,5 @@
 import { mainPath, reviewTargetOf, type DefinitionError } from './definition.js';
-import type { FlowDefinition, StepNode } from './types.js';
+import type { FlowDefinition, FlowRun, StepNode } from './types.js';
 
 export const isPush = (node: StepNode): boolean => node.kind === 'job' && node.job?.push === true;
 // What an approval no longer covers once it comes after it.
@@ -22,6 +22,12 @@ export function pushJobAfter(def: FlowDefinition, nodeId: string): string | null
   if (path[at]?.kind !== 'approve') return null;
   const next = path.slice(at + 1).find(changesWork);
   return next && isPush(next) ? next.id : null;
+}
+
+/** What the person saw of each repository when approving the push of this step */
+export function seenAtApproval(run: FlowRun, node: StepNode): FlowRun['decisions'][number]['seen'] {
+  if (!isPush(node)) return undefined;
+  return run.decisions.filter((d) => d.active && d.action === 'approve' && pushJobAfter(run.definition, d.nodeId) === node.id).at(-1)?.seen;
 }
 
 /** The nearest earlier job that does not push, or null when an implementation or a push comes after it. */

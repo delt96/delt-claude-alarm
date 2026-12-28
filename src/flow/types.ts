@@ -272,6 +272,8 @@ export type RepoTarget = { remote: string; branch: string };
 // mergedUnread: commits of others came in, and no read of the remote has told yet up to which one.
 export type RepoGit = { target?: RepoTarget; mergedUpstream?: string; pushed?: string; mergedPastPush?: true; mergedUnread?: true };
 
+export type MergedState = Pick<RepoGit, 'mergedUpstream' | 'mergedPastPush' | 'mergedUnread'>;
+
 export type PushStatus = 'none' | 'unread' | 'pushed' | 'not_pushed';
 export type RepoPush = { repoId: string; status: PushStatus; head: string; remote: string | null; error?: string };
 
@@ -299,6 +301,7 @@ export type JobState = {
   answer?: JobAnswer; // Once it is here the AI is not called again: the step goes on with the checks.
   attemptId?: string;
   push?: RepoPush[]; // Absent from the start of a call until its checks.
+  merged?: Record<string, MergedState>; // As the last check found it, until it is saved in the run with the work.
   merges?: RepoMerge[];
   sourceAccepted?: true; // A person chose to go on at repo_changed. Gone once the source folders are taken as they are then.
   earlyAccepted?: Record<string, string>; // The remote commit of each repository where a person went on from an early push.

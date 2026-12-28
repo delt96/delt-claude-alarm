@@ -3,17 +3,16 @@ import './isolate-home.js';
 import { describe, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import type { FlowDefinition, FlowRun, Pause } from '../src/flow/types.js';
-import { rejectsWith, ticketOf } from './helpers/flow-engine-fixture.js';
+import { rejectsWith } from './helpers/flow-engine-fixture.js';
 import {
-  FINISH, REVIEWED, approvalOf, docOf, jobPause, playMergeReviews, setupJob, solve, type JobAct, type JobFixture, type JobOptions,
+  REVIEWED, approvalOf, docOf, jobPause, playMergeReviews, setupJob, solve, type JobAct, type JobFixture, type JobOptions,
 } from './helpers/flow-job-fixture.js';
 import { found, type Round } from './helpers/repeat-findings.js';
 
 const LOST = found('원격의 수정이 빠짐', 'important');
 const NAME = found('이름이 어색함');
-const CONDUCTOR = { roles: [{ ai: 'claude' as const }] };
-const CONDUCTED: FlowDefinition = { ...REVIEWED, conductor: { ...CONDUCTOR } };
-const ADVISED: FlowDefinition = { ...REVIEWED, conductor: { ...CONDUCTOR, autoProceed: false } };
+const CONDUCTED: FlowDefinition = { ...REVIEWED, conductor: { roles: [{ ai: 'claude' }] } };
+const ADVISED: FlowDefinition = { ...REVIEWED, conductor: { roles: [{ ai: 'claude' }], autoProceed: false } };
 
 const threadOf = (fx: JobFixture, nth: number) => `thread-${fx.agent.calls.indexOf(fx.jobCalls()[nth])}`;
 const fixing = (fx: JobFixture): JobAct => (_req, nth) => {
@@ -141,47 +140,4 @@ describe('findings on an AI task are settled inside the step', { concurrency: 4 
     approvalOf(run);
     assert.deepEqual(docOf(run, 'test').job!.review, { verdict: 'left', findings: 1 });
   });
-});
-
-describe('an AI task that asked for what only the person has', { concurrency: 4 }, () => {
-  const NEED = '테스트 DB 계정이 없음';
-  const DEF: FlowDefinition = { ...FINISH, conductor: { ...CONDUCTOR } };
-
-  async function needing(t: TestContext) {
-    const fx = setupJob(t, { defs: [DEF] });
-    const jobs = fx.agent.script;
-    fx.agent.script = (req, role, index) => {
-      if (role !== 'conductor' || !req.brief.includes('의 질문')) return jobs(req, role, index);
-      const value = { answer: '계정이 필요하다', needs: NEED, without: 'DB 테스트를 돌리지 못함' };
-      return { text: JSON.stringify(value), structured: value };
-    };
-    await fx.runTo('test', { job: async (req, nth) => {
-      if (nth > 0) return { summary: '이어서 끝냄' };
-      const reply = await fx.engine.ask({ ticket: ticketOf(req)!, helper: 'conductor', brief: '계정이 없음' }, new AbortController().signal);
-      assert.ok(reply.ok, JSON.stringify(reply));
-      return { status: 'stopped', reason: '계정을 기다림' };
-    } });
-    const { pause } = fx.run().steps.test;
-    assert.ok(pause?.kind === 'needs_person', JSON.stringify(pause));
-    assert.equal(pause.need, NEED);
-    return fx;
-  }
-
-  for (const [action, comment, told] of [['tell', '.env를 읽어라', /준비했으니 다시 확인한다\. 사용자의 말: \.env를 읽어라/], ['go_without', undefined, /이것 없이 진행하기로 함/]] as const) {
-    test(`it goes on in the same session after ${action}, and is checked before that`, async (t) => {
-      const fx = await needing(t);
-      fx.push('be');
-      await fx.decide('test', action, { comment });
-      isEarly(await fx.goOn('test'));
-      assert.equal(fx.jobCalls().length, 1);
-      await fx.decide('test', 'continue');
-      const run = await fx.goOn('test');
-      approvalOf(run);
-      const [, second] = fx.jobCalls();
-      assert.deepEqual([fx.jobCalls().length, second.threadRef?.id], [2, threadOf(fx, 0)]);
-      assert.match(second.brief, told);
-      assert.match(second.brief, new RegExp(`## 멈춘 이유\\n[^\\n]*${NEED}`));
-      assert.equal(docOf(run, 'test').job!.answer.summary, '이어서 끝냄');
-    });
-  }
 });
