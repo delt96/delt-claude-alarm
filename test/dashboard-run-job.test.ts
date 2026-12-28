@@ -178,6 +178,15 @@ test('a conflict solved by the step that pushes says that nobody reviewed it', a
   assert.match(entry.textContent, /fe no conflicts(?!, not reviewed)/);
 });
 
+test('the commits that were not seen at the approval are counted by the hub', async () => {
+  const took = { count: 45, unseen: 23, commits: [{ hash: 'c1', subject: 'x', unseen: true }] };
+  const merges = [{ repoId: 'be', conflicts: 0, merged: true, took }, { repoId: 'fe', conflicts: 0, merged: true, took: { ...took, unseen: 0 } }];
+  const page = await openRun(stoppedAt('push', NOT_PUSHED, { answer: answerOf(), merges }));
+  const text = page.$('#runEntries').lastElementChild.textContent;
+  assert.match(text, /be no conflicts · with 23 commits you had not seen/);
+  assert.doesNotMatch(text, /fe no conflicts ·/);
+});
+
 test('a push without a merge step before it says so', async () => {
   const page = await openRun(jobRun({ nodes: NODES.filter(({ id }) => id !== 'test') }), { preview: previewOf({ retest: null }) });
   assert.equal(row(page, 'Latest main'), 'not merged or tested');
@@ -209,6 +218,56 @@ test('commits from before the run and new ones on main have their own lines', as
   assert.match(row(unread, 'main since then'), /fe Not known \(timed out\).*counted from the remote as it was last read/);
   await press(unread, act('approve'));
   assert.deepEqual(answers(unread)[0].seen.fe, { head: 'fe-head', remote: null }, 'it can be approved as not known');
+});
+
+test('what is left uncommitted is told, and locks the approval until it is gone', async () => {
+  const unfinished = { merging: true, files: ['a.txt', '<b data-evil>'], fileCount: 5 };
+  const left = (over: object = {}) => previewOf({ repos: [repoOf('be', { status: 'none', commits: [], unfinished }), repoOf('fe')], ...over });
+  const page = await openRun(jobRun(), { preview: left() });
+  const text = row(page, 'Left uncommitted');
+  assert.match(text, /^be C:\/wt\/be a merge that is not finished a\.txt <b data-evil> 3 more/);
+  assert.match(text, /cannot be approved.*Merge the latest main and test again/);
+  assert.doesNotMatch(text, /request changes/i, 'the implementation would not start with a merge half done');
+  assert.equal(page.$('[data-evil]'), null);
+  assert.deepEqual([page.$(act('approve')).disabled, page.$(act('job_retest')).disabled, page.$(act('fix')).disabled], [true, false, false]);
+  page.reply(PREVIEW, () => ({ body: { preview: previewOf() } }));
+  await press(page, act('readPush'));
+  assert.deepEqual([row(page, 'Left uncommitted'), page.$(act('approve')).disabled], ['', false]);
+
+  const both = await openRun(jobRun(), { preview: left({ repos: [repoOf('be', { unfinished: { merging: false, files: ['a.txt'], fileCount: 1 } }), repoOf('fe')] }) });
+  assert.match(row(both, 'Left uncommitted'), /Merge the latest main and test again, or request changes/);
+  const alone = await openRun(jobRun(), { preview: left({ retest: null }) });
+  assert.match(row(alone, 'Left uncommitted'), /finish the merge or call it off in that folder/);
+  assert.doesNotMatch(row(alone, 'Left uncommitted'), /test again/);
+  const files = { merging: false, files: ['a.txt'], fileCount: 1 };
+  const changed = await openRun(jobRun(), { preview: left({ retest: null, repos: [repoOf('be', { unfinished: files }), repoOf('fe')] }) });
+  assert.match(row(changed, 'Left uncommitted'), /^be C:\/wt\/be a\.txt It cannot be approved.*Request changes/);
+  assert.doesNotMatch(row(changed, 'Left uncommitted'), /merge/);
+
+  const leaving = await openRun(stoppedAt('push', NOT_PUSHED, {}), { preview: left() });
+  await press(leaving, act('askLeave'));
+  assert.match(row(leaving, 'Left uncommitted'), /a\.txt/);
+  assert.equal(leaving.$(act('skip')).disabled, false);
+});
+
+test('an approval that the hub took back says so in the conversation and on the card', async () => {
+  const run = jobRun();
+  const lapsed = { nodeId: 'ok', visit: 2, action: 'approval_lapsed', by: 'auto', active: true, detail: 'be: HEAD <b data-evil> · fe: 커밋하지 않은 변경이 있음: a.txt' };
+  run.decisions = [
+    { nodeId: 'ok', visit: 2, action: 'approve', active: false, at: run.createdAt + 25 },
+    { ...lapsed, at: run.createdAt + 26 },
+  ];
+  const page = await openRun(run);
+  const told = [...page.document.querySelectorAll('#runEntries .log-line')].slice(-1).map((entry: any) => entry.textContent)[0];
+  assert.match(told, /^Approve the push Hub: approval taken back, a repository changed after it · be: HEAD <b data-evil> · fe: 커밋하지 않은 변경이 있음: a\.txt$/);
+  assert.equal(row(page, 'Approval taken back'), 'be: HEAD <b data-evil> fe: 커밋하지 않은 변경이 있음: a.txt');
+  assert.equal(page.$('[data-evil]'), null);
+
+  run.decisions.push({ nodeId: 'ok', visit: 3, action: 'job_retest', reworkTo: 'test', active: true, at: run.createdAt + 27 });
+  assert.equal(row(await openRun(run), 'Approval taken back'), '', 'something has been decided since');
+  run.decisions.pop();
+  run.decisions[1].active = false;
+  assert.equal(row(await openRun(run), 'Approval taken back'), '');
 });
 
 test('approve sends what was shown', async () => {
@@ -301,6 +360,27 @@ test('a question of the AI comes with the remotes that could not be read', async
   const unread = await card([pushOf('be', 'not_pushed'), pushOf('fe', 'unread', { remote: null, error: 'timed out' })]);
   assert.deepEqual([row(unread, 'Not known'), row(unread, 'Not there yet')], ['fe (timed out)', 'be']);
   assert.deepEqual(names(await card([pushOf('be', 'not_pushed'), pushOf('fe', 'none')])), ['Reason']);
+});
+
+test('a changed source folder comes with what is on the remotes', async () => {
+  const changed = { kind: 'repo_changed', before: 'a', after: 'b', repos: [{ repoId: 'be', repoPath: 'C:/src/be' }] };
+  const early = await openRun(stoppedAt('test', { ...changed, pushedEarly: [pushOf('fe', 'pushed')] }, { push: [pushOf('fe', 'pushed')] }));
+  assert.equal(row(early, 'There before you approved'), 'fe origin/main feremote Going on asks about these commits once more');
+  assert.match(early.text('#runCards'), /C:\/src\/be/);
+  assert.doesNotMatch(early.text('#runCards'), /AI pushed/);
+  const unread = await openRun(stoppedAt('test', changed, { push: [pushOf('fe', 'unread', { remote: null, error: 'x' })] }));
+  assert.equal(row(unread, 'There before you approved'), '');
+  assert.match(unread.text('#runCards'), /Remote not read: fe/);
+  assert.match((await openRun(stoppedAt('test', changed, {}))).text('#runCards'), /Not known whether anything was pushed/);
+  const plain = await openRun(stoppedAt('impl', changed, undefined));
+  assert.deepEqual(names(plain), ['Repository']);
+});
+
+test('going on with findings left says how many that will be', async () => {
+  const finding = { severity: 'minor', title: 'x', detail: '' };
+  const card = async (over: object) => (await openRun(stoppedAt('test', { kind: 'review_exhausted', findings: [finding], reworkCount: 2, maxRework: 2, ...over }, {}))).text('#runCards');
+  assert.match(await card({ problems: 3 }), /The conductor let 2 more findings be\. Going on leaves 3 in all/);
+  for (const over of [{ problems: 1 }, {}]) assert.doesNotMatch(await card(over), /in all/);
 });
 
 test('an unsent answer stays in the box', async () => {
@@ -432,6 +512,52 @@ test('a skipped push that nobody has looked at is told as not known', async () =
     assert.match((await openRun(stoppedAt('push', pause, {}))).text('#runCards'), told, pause.kind);
     assert.doesNotMatch((await openRun(stoppedAt('push', pause, undefined))).text('#runCards'), told, `${pause.kind} before the first call`);
   }
+});
+
+test('what the hub recorded with the end of an AI task stands where the person looks for it', async () => {
+  const at = (action: string, detail: string | undefined, nodeId = 'push') => ({ nodeId, visit: 5, action, active: true, ...(detail && { detail }) });
+  const told = async (decision: any) => {
+    const run = stoppedAt('push', NOT_PUSHED, {});
+    run.decisions = [{ ...decision, at: run.createdAt + 60 }];
+    const page = await openRun(run);
+    return [...page.document.querySelectorAll('#runEntries .log-line')].at(-1).textContent;
+  };
+  for (const [action, did] of [['skip', 'You skipped it'], ['abort', 'You stopped the run'], ['cancel', 'You cancelled the run'], ['release', 'You released the calls that were left'], ['continue', 'You checked it and went on']]) {
+    assert.equal(await told(at(action, 'be <i data-evil>')), `Push ${did} · be <i data-evil>`);
+  }
+  assert.equal(await told(at('skip', 'why', 'final')), 'Final review You skipped it', 'as in a routine without an AI task');
+
+  const ended = async (status: string, job: object | undefined, nodeId = 'push') => {
+    const run = stoppedAt(nodeId, NOT_PUSHED, job);
+    delete run.steps[nodeId].pause;
+    run.steps[nodeId].status = status;
+    Object.assign(run, { status, current: null, finishedAt: run.updatedAt + 5 });
+    const page = await openRun(run);
+    return [page.text('#runCards .ended'), page.text(`#stepsList li[data-node="${nodeId}"]`)];
+  };
+  for (const status of ['cancelled', 'aborted']) {
+    for (const text of [...await ended(status, {}), ...await ended(status, {}, 'test')]) assert.match(text, /Not known whether anything was pushed/, status);
+    for (const text of await ended(status, { push: [pushOf('be', 'not_pushed'), pushOf('fe', 'unread', { remote: null })] })) assert.match(text, /Not pushed: be.*Remote not read: fe/);
+    for (const text of await ended(status, undefined)) assert.doesNotMatch(text, /Not known/);
+  }
+});
+
+test('a skip says once that the push state is not known', async () => {
+  const times = (text: string) => text.split('Not known whether anything was pushed').length - 1;
+  const gone = { replies: { [PREVIEW]: () => ({ status: 409, body: { error: 'gone' } }) } };
+  const page = await openRun(stoppedAt('push', { kind: 'failure', error: 'x' }, {}), gone);
+  await press(page, act('askLeave'));
+  assert.equal(times(page.text('#runCards')), 1);
+  const run = jobRun();
+  Object.assign(run.steps.ok, { status: 'done', pause: undefined });
+  Object.assign(run, { status: 'done', current: null, finishedAt: run.updatedAt + 5 });
+  Object.assign(run.steps.push, { status: 'skipped', job: { startHeads: {} } });
+  run.decisions = [{ nodeId: 'push', visit: 5, action: 'skip', active: true, at: run.createdAt + 60, detail: '실패해 건너뜀(x) · 푸시 상태를 확인하지 못함' }];
+  const line = (shown: any) => [...shown.document.querySelectorAll('#runEntries .log-line')].at(-1).textContent;
+  assert.equal(line(await openRun(run)), 'Push You skipped it · 실패해 건너뜀(x) · 푸시 상태를 확인하지 못함');
+  delete run.steps.push.job;
+  run.decisions[0].detail = '실패해 건너뜀(x)';
+  assert.equal(line(await openRun(run)), 'Push You skipped it · 실패해 건너뜀(x) · Not known whether anything was pushed');
 });
 
 test('a finished run says which source folders need git pull', async () => {

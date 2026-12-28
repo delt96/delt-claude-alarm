@@ -92,7 +92,7 @@ function personHtml(run, entry) {
   // Any other action carries the findings here, which are in the document of the review.
   const said = ['reject', 'job_answer'].includes(entry.action) && entry.comment ? `<p class="said">${esc(entry.comment)}</p>` : '';
   return logHtml(entry, subjectOf(run, entry), [
-    esc(didText(run, entry)), ...(entry.left ? undoneHtml(run, entry.nodeId) : []), entry.via === 'telegram' && esc(t('talk.fromTelegram')),
+    esc(didText(run, entry)), entry.noted && toneHtml('note', entry.noted), ...(entry.left ? undoneHtml(run, entry.nodeId) : []), entry.via === 'telegram' && esc(t('talk.fromTelegram')),
   ], said + photosHtml(run.id, entry.photos));
 }
 
@@ -110,6 +110,9 @@ function conductorHtml(run, entry) {
 }
 
 function autoHtml(run, entry) {
+  if (entry.action === 'approval_lapsed') {
+    return logHtml(entry, subjectOf(run, entry), [toneHtml('note', t('talk.lapsed')), entry.detail && esc(entry.detail)]);
+  }
   const told = entry.action === 'skip' && entry.detail ? toneHtml('note', entry.detail) : esc(actionName(entry.action));
   return logHtml(entry, subjectOf(run, entry), [told]);
 }

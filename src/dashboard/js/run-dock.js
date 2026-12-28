@@ -14,7 +14,7 @@ import { draftOf, drawDraft, fixPlace, initDraft, sendDraft, talkKey, talkPlace,
 import { fillPicks, findingHtml, limitHtml, limitOf, picksOf, waitKey } from './run-limits.js';
 import {
   askLeave, endedPushHtml, initPush, isLeaving, isPushApproval, jobStopHtml, leaveActions, leaveHtml, pushActions, pushRows, pushSum, readPushAgain,
-  togglePushPart, undoneHtml, watchPush,
+  remoteRows, togglePushPart, undoneHtml, watchPush,
 } from './run-job.js';
 import { fillRulings, keptGroupsOf, rulingsHtml, splitRulings } from './run-rulings.js';
 import { reviewHistory, timeline } from './run-timeline.js';
@@ -158,9 +158,17 @@ function strayHtml(run, { pause: { repos, foundBy, running } }) {
 }
 
 // repos is only in runs over several repositories: those whose source changed.
-function sourceHtml(run, { pause: { repos } }) {
+function sourceHtml(run, stop) {
+  const { repos } = stop.pause;
   const rows = repos ? repos.map(({ repoId, repoPath }) => `<b>${esc(repoId)}</b><br><code>${esc(repoPath)}</code>`) : [`<code>${esc(run.repoPath ?? run.repoId)}</code>`];
-  return `<p>${esc(t('dock.repoNote'))}</p>${factsHtml(rows.map((row) => factHtml(t('dock.repo'), row)))}`;
+  return `<p>${esc(t('dock.repoNote'))}</p>${factsHtml([...rows.map((row) => factHtml(t('dock.repo'), row)), ...remoteRows(run, stop)])}`;
+}
+
+// problems counts all of the round, of an AI task only: the result will name that number.
+function exhaustedHtml(run, { pause: { findings, problems = 0 } }) {
+  const kept = problems - findings.length;
+  return leftHtml(findings.map((finding) => `<li>${findingHtml(finding)}</li>`))
+    + (kept > 0 ? `<p class="muted">${esc(t('dock.leavesAll', { kept, n: problems }))}</p>` : '');
 }
 
 function needHtml(run, { pause: { need, without } }) {
@@ -190,7 +198,7 @@ const STOPS = {
   repo_changed: sourceHtml,
   stray_changes: strayHtml,
   needs_person: needHtml,
-  review_exhausted: (run, { pause }) => leftHtml(pause.findings.map((finding) => `<li>${findingHtml(finding)}</li>`)),
+  review_exhausted: exhaustedHtml,
   loop_max: (run, { pause }) => leftHtml(pause.remaining.map((text) => `<li class="lines">${esc(text)}</li>`)),
   limit_wait: (run, stop) => limitHtml(limitOf(run, stop), (action, look) => buttonHtml(action, look, stop)),
   conductor_ask: rulingsHtml,

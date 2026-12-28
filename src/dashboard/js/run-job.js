@@ -37,7 +37,8 @@ function mergeHtml(run, { merges, review }, isPushing) {
   const told = reviewText(review) || (isPushing ? t('push.review.none') : '');
   const rows = reposOf(run).map((repoId) => {
     const { merged = false, conflicts = 0, took } = merges.find((one) => one.repoId === repoId) ?? {};
-    const unseen = took?.commits.filter((commit) => commit.unseen).length ?? 0;
+    // took.commits has only the first of them.
+    const unseen = took?.unseen ?? 0;
     const solved = conflicts > 0 ? note([t('push.solved', { n: conflicts }), told].filter(Boolean).join(', '))
       : muted(t(merged ? 'push.noConflict' : 'push.nothingMerged'));
     return `${esc(repoId)} ${solved}${unseen > 0 ? ` · ${note(t('push.unseen', { n: unseen }))}` : ''}`;
@@ -103,14 +104,15 @@ export function jobResultHtml(run, entry, documents) {
   return (rows.length ? factsHtml(rows) : '') + (isPushing && push.length ? pushTableHtml(push, answer) : '');
 }
 
-// What stayed undone, or was not seen, in an AI task that was skipped or has failed: [tone, text]
+// What stayed undone, or was not seen, in an AI task that has stopped or ended before it was done: [tone, text]
 export function undoneNotes(run, nodeId) {
   const step = run.steps[nodeId];
   const isPushing = isPush(nodeOf(run.definition, nodeId));
   const isSkipped = step?.status === 'skipped';
+  const isOver = isSkipped || ['cancelled', 'aborted'].includes(step?.status) || ['failure', 'recovery', 'repo_changed'].includes(step?.pause?.kind);
   // Before its first call a task has no state, and from the start of each call until the checks after it no push state.
   if (!step?.job?.push) {
-    const isUnknown = step?.job ? isSkipped || ['failure', 'recovery'].includes(step.pause?.kind) : isSkipped && isPushing;
+    const isUnknown = step?.job ? isOver : isSkipped && isPushing;
     return isUnknown ? [['note', t('push.unchecked')]] : [];
   }
   const { push } = step.job;
@@ -153,7 +155,30 @@ function unreadPreviewHtml(preview) {
     : factHtml(t('push.commits'), muted(t('push.reading')));
 }
 
-function previewRows({ repos }, open = {}) {
+function unfinishedHtml(run, { repoId, unfinished: { merging, files, fileCount } }) {
+  const { worktree } = run.repos?.find((repo) => repo.repoId === repoId) ?? run;
+  const more = fileCount - files.length;
+  return lines([
+    `<b>${esc(repoId)}</b> <code>${esc(worktree ?? '')}</code>`,
+    merging && toneHtml('bad', t('push.merging')),
+    ...files.map((file) => `<code>${esc(file)}</code>`),
+    more > 0 && esc(t('dock.strayMore', { n: more })),
+  ]);
+}
+
+const isLeft = ({ unfinished }) => unfinished !== undefined;
+const unfinishedRow = (run, repos, wayOut = '', button = '') => repos.some(isLeft)
+  && factHtml(t('push.unfinished'), lines([...repos.filter(isLeft).map((repo) => unfinishedHtml(run, repo)), wayOut]), button);
+
+// Going back to the implementation does not end a merge: it would stop before its first call.
+function wayOutHtml({ retest, repos }) {
+  const isMerging = repos.some(({ unfinished }) => unfinished?.merging);
+  if (retest !== null) return note(t(isMerging ? 'push.unfinishedRetest' : 'push.unfinishedEither'));
+  return note(t(isMerging ? 'push.unfinishedMerge' : 'push.unfinishedFix'));
+}
+
+function previewRows(run, preview, open = {}) {
+  const { repos } = preview;
   const up = repos.filter(goesUp);
   const moved = up.filter(({ newUpstream }) => newUpstream.length > 0);
   const unread = up.filter(({ remote }) => remote === null);
@@ -163,6 +188,7 @@ function previewRows({ repos }, open = {}) {
     unread.length ? `<div>${muted(t('push.unreadNote'))}</div>` : '',
   ].join('');
   return [
+    unfinishedRow(run, repos, wayOutHtml(preview), againHtml()),
     factHtml(t('push.commits'), repos.map((repo) => toUpHtml(repo, open.commits)).join(''), up.some((repo) => sizeOf(repo) > 0) ? showHtml('commits', open.commits === true) : ''),
     movedHtml && factHtml(t('push.moved'), movedHtml, moved.length ? showHtml('moved', open.moved === true) : ''),
   ].filter(Boolean);
@@ -180,17 +206,19 @@ export function pushRows(run, stop) {
   const testedIn = retestJobBefore(run.definition, stop.nodeId);
   const result = run.artifacts.findLast(({ active, nodeId, job }) => active && job && nodeId === testedIn);
   const preview = previewOf(key);
+  const last = run.decisions.findLast(({ nodeId, active }) => active && nodeId === stop.nodeId);
   return [
+    last?.action === 'approval_lapsed' && factHtml(t('push.lapsed'), lines((last.detail ?? '').split(' · ').map(note))),
     ...(result ? resultRows(run, result.job, documentsOf(run, result, result.job.answer), { readId: result.id }) : [factHtml(t('push.main'), note(t('push.noTest')))]),
-    ...(preview?.value ? previewRows(preview.value, state.pushOpen[key]) : [unreadPreviewHtml(preview)]),
-  ];
+    ...(preview?.value ? previewRows(run, preview.value, state.pushOpen[key]) : [unreadPreviewHtml(preview)]),
+  ].filter(Boolean);
 }
 
-/** The buttons of an approval before a push. It is locked until the person has seen what it is about. */
+/** The buttons of an approval before a push. It is locked until the person has seen what it is about, and while the hub would refuse it. */
 export function pushActions(run, stop) {
   const preview = previewOf(waitKey(run.id, stop));
   const value = preview?.reading ? null : preview?.value;
-  const seen = value && Object.fromEntries(value.repos.map(({ repoId, head, remote }) => [repoId, { head, remote }]));
+  const seen = value && !value.repos.some(isLeft) && Object.fromEntries(value.repos.map(({ repoId, head, remote }) => [repoId, { head, remote }]));
   return [
     { id: 'approve', label: t('act.approve'), ...(seen ? { seen } : { locked: true }) },
     ...((preview?.value?.retest ?? null) === null ? [] : [{ id: 'job_retest', label: t('act.job_retest'), via: 'decision' }]),
@@ -203,16 +231,26 @@ const statusRow = (push, status) => {
   return own.length > 0 && factHtml(t(`push.status.${status}`), lines(own.map(({ repoId, error }) => esc(withNote(repoId, status === 'unread' && error)))));
 };
 
+function earlyHtml(run, { repoId, remote }) {
+  const target = run.repos ? run.repos.find((repo) => repo.repoId === repoId)?.target : run.repoGit?.target;
+  const at = [target && esc(`${target.remote}/${target.branch}`), remote && shortHtml(remote)].filter(Boolean).join(' ');
+  return `<b>${esc(repoId)}</b> ${at}`;
+}
+
+/** What the remotes have when an AI task stops because a source folder has changed */
+export function remoteRows(run, { nodeId, pause: { pushedEarly = [] } }) {
+  if (nodeOf(run.definition, nodeId)?.kind !== 'job') return [];
+  const undone = undoneHtml(run, nodeId);
+  return [
+    pushedEarly.length > 0 && factHtml(t('push.early'), lines([...pushedEarly.map((push) => earlyHtml(run, push)), muted(t('push.earlyLater'))])),
+    undone.length > 0 && factHtml(t('push.target'), lines(undone)),
+  ].filter(Boolean);
+}
+
 /** What each stop of an AI task shows above its buttons */
 export function jobStopHtml(run, { step, pause: { why, reason, push = [] } }) {
   if (why === 'pushed_early') {
-    const targets = new Map((run.repos ?? [{ repoId: run.repoId, target: run.repoGit?.target }]).map(({ repoId, target }) => [repoId, target]));
-    const rows = push.map(({ repoId, remote }) => {
-      const target = targets.get(repoId);
-      const at = [target && esc(`${target.remote}/${target.branch}`), remote && shortHtml(remote)].filter(Boolean).join(' ');
-      return factHtml(t('dock.repo'), `<b>${esc(repoId)}</b> ${at}`);
-    });
-    return `${factsHtml(rows)}<p class="muted">${esc(t('push.earlyNote'))}</p>`;
+    return `${factsHtml(push.map((one) => factHtml(t('dock.repo'), earlyHtml(run, one))))}<p class="muted">${esc(t('push.earlyNote'))}</p>`;
   }
   const states = why === 'stopped' ? (step.job?.push ?? []) : push;
   // Where every remote was read and nothing is up, the states say nothing about a question of the AI.
@@ -227,11 +265,13 @@ export function jobStopHtml(run, { step, pause: { why, reason, push = [] } }) {
 export function leaveHtml(run, stop) {
   const preview = previewOf(waitKey(run.id, stop));
   const left = preview?.value?.repos.filter((repo) => goesUp(repo) && repo.status !== 'pushed');
-  if (left?.length === 0) return `<p>${esc(t('push.nothingLeft'))}</p>`;
-  const known = preview?.error ? undoneHtml(run, stop.nodeId).map((text) => `<p>${text}</p>`).join('') : '';
+  const uncommitted = preview?.value && unfinishedRow(run, preview.value.repos);
+  if (left?.length === 0) return `<p>${esc(t('push.nothingLeft'))}</p>${uncommitted ? factsHtml([uncommitted]) : ''}`;
+  // The card of a failure has told it above.
+  const known = preview?.error && stop.pause.kind === 'job' ? undoneHtml(run, stop.nodeId).map((text) => `<p>${text}</p>`).join('') : '';
   const rows = !left ? [unreadPreviewHtml(preview)]
     : left.map((repo) => factHtml(repo.remote === null ? withNote(t('push.status.unread'), repo.error) : t('push.status.not_pushed'), toUpHtml(repo, true)));
-  return `<p>${esc(t('push.leave'))}</p>${factsHtml(rows)}${known}`;
+  return `<p>${esc(t('push.leave'))}</p>${factsHtml([...rows, uncommitted].filter(Boolean))}${known}`;
 }
 
 export function leaveActions(run, stop) {
@@ -249,9 +289,10 @@ export function askLeave(key) {
   refresh('runDock');
 }
 
-/** Of a run that has ended: what a skipped push has left, and where its work has yet to be fetched. */
+/** Of a run that has ended: what a skipped push, or the AI task it ended at, has left, and where its work has yet to be fetched. */
 export function endedPushHtml(run) {
-  const left = run.definition.nodes.filter((node) => isPush(node) && run.steps[node.id]?.status === 'skipped').flatMap(({ id }) => undoneHtml(run, id));
+  const isCut = (node) => node.kind === 'job' && ['cancelled', 'aborted'].includes(run.steps[node.id]?.status);
+  const left = run.definition.nodes.filter((node) => isCut(node) || (isPush(node) && run.steps[node.id]?.status === 'skipped')).flatMap(({ id }) => undoneHtml(run, id));
   const folders = run.repos ? run.repos.filter(({ pushed }) => pushed !== undefined).map(({ repoPath }) => repoPath)
     : run.repoGit?.pushed === undefined ? [] : [run.repoPath ?? run.repoId];
   return (left.length ? `<p class="ended-push">${dotted(left)}</p>` : '')

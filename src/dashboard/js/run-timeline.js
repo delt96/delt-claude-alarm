@@ -92,13 +92,17 @@ function countRulings(rulings) {
   return { fix: count('fix'), keep: count('keep') };
 }
 
+// What the hub notes with these at an AI task: what was left behind, and what it could not look at.
+const NOTED = ['skip', 'abort', 'cancel', 'release', 'continue'];
+
 // What was not up yet, or could not be read, when a person skipped an AI task. The step only knows its last pass.
+// The note of the hub says it too, except that nothing was looked at where no call was made.
 function leftBy(run, decision) {
-  const { nodeId, action } = decision;
+  const { nodeId, action, detail } = decision;
+  if (nodeOf(run.definition, nodeId)?.kind !== 'job' || !NOTED.includes(action)) return {};
   const step = run.steps[nodeId];
-  const isLast = action === 'skip' && step?.status === 'skipped' && nodeOf(run.definition, nodeId)?.kind === 'job'
-    && run.decisions.findLast((d) => d.nodeId === nodeId && d.action === 'skip') === decision;
-  return isLast && { left: step.job?.push ?? 'unchecked' };
+  const isLast = action === 'skip' && step?.status === 'skipped' && run.decisions.findLast((d) => d.nodeId === nodeId && d.action === 'skip') === decision;
+  return { ...(detail && { noted: detail }), ...(isLast && (!detail || !step.job) && { left: step.job?.push ?? 'unchecked' }) };
 }
 
 function decisionsOf(run) {

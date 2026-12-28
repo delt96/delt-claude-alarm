@@ -51,7 +51,7 @@ const SHARED = 'shared/types.ts';
 const pauses = ['limit_wait', ...quotedIn(FLOW, /type (?:Task)?Pause = [^]+?\n\);/)];
 const jobStops = quotedIn(FLOW, /kind: 'job'; why: [^;]+/);
 // A decision is saved as any text, so these are all the words of the engine.
-const decided = [...quotedIn('flow/engine.ts', /'[a-z_]+'/), 'job_answer', 'job_retest'];
+const decided = quotedIn('flow/engine.ts', /'[a-z_]+'/);
 
 // These are put together from the name of the group and one of its values: t(`wait.${kind}`), nameIn('kind', …).
 const JOINED: Record<string, string[]> = {
