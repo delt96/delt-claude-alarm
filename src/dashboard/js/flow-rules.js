@@ -89,6 +89,7 @@ function jobActions(run, step, act) {
   const { why } = step.pause;
   if (why === 'pushed_early') return [act('continue', t('act.goOnPushed'), 'decision'), abort];
   const blocked = retryBlock(run, step.nodeId);
+  if (why === 'rewritten') return [act('recheck', t('act.checkRemote'), 'resolve', blocked), act('continue', t('act.goOnPushed'), 'decision'), abort];
   const skip = act('skip', t('act.skip'), 'resolve', blocked || skipRefusal(run, step));
   if (why === 'not_pushed') return [act('recheck', t('act.checkRemote'), 'resolve', blocked), act('retry', t('act.retry'), 'resolve', blocked), skip, abort];
   const retest = retestJobBefore(run.definition, step.nodeId) === null ? [] : [act('job_retest', t('act.job_retest'), 'decision')];

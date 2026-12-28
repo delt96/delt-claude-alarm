@@ -14,6 +14,7 @@ test('the page approves a real push with the preview of the engine', async (t) =
   const fx = setupJob(t, { changed: ['be', 'fe'] });
   await fx.runTo('test', { job: () => { fx.teammate('be'); fx.merge('be'); } });
   const mate = fx.teammate('fe');
+  fx.commit('fe', 'by-hand.txt');
   put(fx.wt('be'), 'left.txt');
   const shown = structuredClone(fx.run());
   // Read ahead: while a page is open its fake window stands in for the globals that the engine could use.
@@ -33,7 +34,7 @@ test('the page approves a real push with the preview of the engine', async (t) =
   preview = clean;
   await rested();
   await page.click('#runCards [data-act="readPush"]');
-  assert.match(card(), /2 repositories · 3 commits.*Latest main\s*be no conflicts/);
+  assert.match(card(), /2 repositories · 4 commits.*Latest main\s*HEAD has changed since this result: fe\..*be no conflicts/);
   assert.match(card(), /1 new commit on fe/);
   assert.equal(page.$('#runCards [data-act="job_retest"]') !== null, true);
   for (const part of ['commits', 'moved']) {
