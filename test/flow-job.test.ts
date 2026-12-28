@@ -34,6 +34,7 @@ describe('what an AI task did is checked after its call', { concurrency: 4 }, ()
     const pause = jobPause(run, 'test');
     assert.equal(pause.why, 'pushed_early');
     assert.deepEqual(pause.push!.map(({ repoId }) => repoId), ['be']);
+    assert.equal(pause.reason, '승인하기 전인데 작업 브랜치의 커밋이 반영 대상 브랜치에 있음\nbe: origin main');
     assert.deepEqual([findRepo(run, 'be')!.pushed, findRepo(run, 'be')!.mergedUpstream], [undefined, undefined]);
   });
 
@@ -58,6 +59,19 @@ describe('what an AI task did is checked after its call', { concurrency: 4 }, ()
     const pause = jobPause(early, 'test');
     assert.equal(pause.why, 'pushed_early');
     assert.deepEqual(pause.push!.map(({ repoId, status }) => [repoId, status]), [['be', 'pushed'], ['fe', 'not_pushed']]);
+  });
+
+  // From the commits alone this cannot be told from a push, so the reason says only what was seen.
+  test('an untouched repository moved forward to the main branch stops the step, without a word of who pushed', async (t) => {
+    const fx = setupJob(t);
+    const theirs = fx.teammate('fe');
+    const run = await fx.runTo('test', { job: () => {
+      git(fx.wt('fe'), 'fetch', '-q', 'origin');
+      git(fx.wt('fe'), 'merge', '-q', '--ff-only', 'origin/main');
+    } });
+    const { why, reason, push } = jobPause(run, 'test');
+    assert.deepEqual([why, push!.map(({ repoId, head }) => [repoId, head])], ['pushed_early', [['fe', theirs]]]);
+    assert.equal(reason, '승인하기 전인데 작업 브랜치의 커밋이 반영 대상 브랜치에 있음\nfe: origin main');
   });
 
   test('a source folder that changed is told before anything else', async (t) => {

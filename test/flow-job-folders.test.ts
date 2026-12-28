@@ -5,10 +5,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { findRepo } from '../src/flow/run-repos.js';
-import { approvalOf, elsewhere, failureOf, put, setupJob, startMerge } from './helpers/flow-job-fixture.js';
+import { approvalOf, elsewhere, failureOf, jobPause, put, setupJob, startMerge, type JobFixture } from './helpers/flow-job-fixture.js';
 import { git } from './helpers/flow-multi-fixture.js';
 
-describe('the folders an AI task leaves', { concurrency: 2 }, () => {
+function rebase(fx: JobFixture, repoId: string): void {
+  git(fx.wt(repoId), 'fetch', '-q', 'origin');
+  git(fx.wt(repoId), 'rebase', '-q', 'origin/main');
+}
+
+describe('the folders an AI task leaves', { concurrency: 4 }, () => {
   for (const repoIds of [['be', 'fe'], ['be']]) {
     const where = repoIds.length > 1 ? '' : ' in one repository';
     test(`done with uncommitted files, a half merge, another branch or a lost start commit${where} fails and says which`, async (t) => {
@@ -48,4 +53,28 @@ describe('the folders an AI task leaves', { concurrency: 2 }, () => {
       assert.deepEqual([fx.jobCalls().length, run.steps.test.job!.resume], [5, undefined]);
     });
   }
+
+  test('a rebase that was not pushed fails over the lost start commit, and so does a HEAD on an older commit', async (t) => {
+    const fx = setupJob(t);
+    fx.teammate('be');
+    const run = await fx.runTo('test', { job: (_req, nth) => {
+      if (nth === 0) rebase(fx, 'be');
+      else git(fx.wt('be'), 'checkout', '-q', '--detach', findRepo(fx.run(), 'be')!.baseCommit!);
+    } });
+    const lost = /저장소 be: 단계를 시작할 때의 커밋\([0-9a-f]{12}\)이 지금 HEAD에 없음/;
+    assert.match(failureOf(run, 'test').error, lost);
+    assert.equal(findRepo(run, 'be')!.mergedUpstream, undefined);
+    assert.match(failureOf(await fx.retry('test'), 'test').error, lost);
+  });
+
+  test('a rebase that was pushed is told as work on the remote', async (t) => {
+    const fx = setupJob(t);
+    fx.teammate('be');
+    const run = await fx.runTo('test', { job: () => {
+      rebase(fx, 'be');
+      fx.push('be');
+    } });
+    const { why, push } = jobPause(run, 'test');
+    assert.deepEqual([why, push!.map(({ repoId, status }) => [repoId, status])], ['pushed_early', [['be', 'pushed']]]);
+  });
 });

@@ -227,11 +227,16 @@ async function branchState(ctx: StepContext, run: FlowRun, { worktree, repoKey, 
   return current === `refs/heads/${branch}` ? 'ok' : 'other_branch';
 }
 
-/** Whether something the run made is on the remote although no approval has let it go there */
+/**
+ * Whether commits of the working branch are on the remote although no approval has let them go there. Moving the branch forward
+ * to commits of others looks the same as a push of its own, and stopping is the safe side.
+ */
 async function isPushedEarly(ctx: StepContext, repo: RunRepo, startHead: string, head: string, remote: string): Promise<boolean> {
   const worktree = repo.worktree!;
-  // What came in with a merge is on its second parent, so along the first one there is only what was committed here.
-  const since = (await ctx.wt.branchCommits(worktree, startHead, head)).filter(({ parents }) => parents.length === 1);
+  const line = await ctx.wt.branchCommits(worktree, startHead, head);
+  // What came in with a merge is on its second parent, so along the first one there is only what was committed here. After a
+  // rebase the commits of others are on that line too, and only its end tells whether it was pushed.
+  const since = await ctx.wt.isAncestor(worktree, startHead, head) ? line.filter(({ parents }) => parents.length === 1) : line.slice(-1);
   for (const [tip, commits] of [[startHead, await ctx.remote.runCommits(worktree, repo, startHead)], [head, since]] as const) {
     if (commits.length === 0) continue;
     const beyond = async (known: string) => new Set((await ctx.remote.aheadOf(worktree, tip, [known])).map(({ hash }) => hash));
@@ -288,8 +293,11 @@ async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { s
     s.job!.push = repos.map(({ push }) => push);
     if (isPush(ctx.node)) for (const { repoId, head, onRemote } of repos) if (onRemote) setRepoGit(r, repoId, { pushed: head });
   })) return { stop: STALE };
-  const early = repos.filter((repo) => repo.early).map(({ push }) => push);
-  return early.length > 0 ? { stop: jobStop({ why: 'pushed_early', push: early }) } : { repos };
+  const early = repos.filter((repo) => repo.early);
+  if (early.length === 0) return { repos };
+  const places = early.map(({ repoId, repo: { target } }) => `${repoId}: ${target!.remote} ${target!.branch}`);
+  const reason = `승인하기 전인데 작업 브랜치의 커밋이 반영 대상 브랜치에 있음\n${places.join('\n')}`;
+  return { stop: jobStop({ why: 'pushed_early', reason, push: early.map(({ push }) => push) }) };
 }
 
 const jobStop = (stop: Pick<Extract<Pause, { kind: 'job' }>, 'why' | 'reason' | 'push'>): StepOutcome => ({ type: 'pause', pause: { kind: 'job', ...stop } });
