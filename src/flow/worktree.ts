@@ -286,6 +286,10 @@ export async function headOf(worktree: string): Promise<string> {
   return (await git(worktree, 'rev-parse', 'HEAD')).trim();
 }
 
+export async function inHead(worktree: string, file: string): Promise<boolean> {
+  return (await git(worktree, '--literal-pathspecs', 'ls-tree', '-z', '--name-only', 'HEAD', '--', file)) !== '';
+}
+
 export async function commitAll(worktree: string, message: string): Promise<string | null> {
   await git(worktree, 'add', '-A');
   if (!(await git(worktree, 'diff', '--cached', '--name-only', '-z'))) return null;
@@ -844,6 +848,7 @@ export type WorktreeOps = {
   createRunWorktree: typeof createRunWorktree;
   snapshotRepo: typeof snapshotRepo;
   headOf: typeof headOf;
+  inHead: typeof inHead;
   commitAll: typeof commitAll;
   diffRange: typeof diffRange;
   diffSince: typeof diffSince;

@@ -15,6 +15,7 @@ import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
 import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, type HeadRead } from './run-repos.js';
 import { parsePlanTasks, planTaskFormat, wholeAsOneTask } from './tasks.js';
+import { setFilesAside } from './temp-files.js';
 import { isBlank } from './text.js';
 import { higherTier, markFormatLine, markWords, matches, taskFacts, tierFor } from './tiers.js';
 import type {
@@ -321,6 +322,7 @@ export async function judgeFindings(ctx: StepContext, findings: ReviewFinding[],
     where,
     `# 지적\n${findingsText(findings)}`,
     section,
+    '판정하기 전에 지적이 가리키는 코드를 읽고 맞는지 확인한다. 읽지 못한 것이 있으면 무엇을 읽지 못했는지 summary에 적는다.',
     '같은 문제를 다른 검토자가 적었으면 하나를 대표로 판정하고 나머지는 dupOf에 대표 id를 적고 keep으로 둔다.',
   ]);
   const answer = await ctx.consult('findings', question, CONDUCTOR_SCHEMAS.findings, lane);
@@ -822,6 +824,16 @@ async function commitEveryRepo(ctx: StepContext, attemptId: string, message: str
 }
 
 export async function commitAttempt(ctx: StepContext, attemptId: string, message: string, place: Place = placeOf(ctx)): Promise<StepOutcome | null> {
+  const left = ctx.run().steps[ctx.node.id].attempts.find((a) => a.id === attemptId)?.leftFiles ?? [];
+  if (left.length > 0 && ctx.alive()) {
+    const moved = await setFilesAside(ctx.wt, left, {
+      cwd: place.worktree, worktrees: place.everyRepo ? ctx.repos.map(({ worktree }) => worktree) : [place.worktree], folder: ctx.runFile(`aside.${attemptId}`),
+    });
+    if (moved.length > 0 && !ctx.progress((s) => {
+      const attempt = s.attempts.find((a) => a.id === attemptId)!;
+      attempt.setAside = [...(attempt.setAside ?? []), ...moved];
+    }, attemptId)) return STALE;
+  }
   if (place.everyRepo) return commitEveryRepo(ctx, attemptId, message);
   if (place.repoId !== undefined) {
     return place.lane === undefined ? commitInRepo(ctx, attemptId, message, place.worktree, place.repoId)
@@ -895,9 +907,11 @@ const REPORT_NAME = { implement: '구현', fix: '수정' };
 function reportSection(step: StepState, taskId: string): string {
   const reports = workerReports(step, taskId);
   if (reports.length === 0) return '';
+  const aside = step.attempts.filter((a) => a.taskId === taskId).flatMap((a) => a.setAside ?? []);
   return join([
     '# 작업자 보고\n작업자가 쓴 글이다. 그대로 믿지 말고 변경과 맞는지 확인한다.',
     ...reports.map((r) => `## ${REPORT_NAME[r.role]} (${r.by})\n${r.text}`),
+    aside.length > 0 ? `## 허브가 커밋에서 뺀 임시 파일\n${aside.map((file) => `- ${file}`).join('\n')}\n이 작업에 필요한 파일이 섞여 있으면 지적한다.` : '',
   ]);
 }
 

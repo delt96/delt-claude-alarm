@@ -80,7 +80,7 @@ export type LimitWait = {
 };
 // Kept on the step or task that waits. checks: times in a row the timer went on without a completed call. off outlasts the wait.
 export type LimitAuto = { checks: number; lastAt?: number; off?: true };
-// A person's choice for one role list of a step, kept until the run ends.
+// A person's choice for one role list of a step, kept until the run ends. use stands in only while the list itself is over its limit.
 export type RoleOverride = { roles: RoleList; use?: Assignee; ignoreLimit?: true; by: 'person'; at: number };
 
 export type AttemptRole = 'implement' | 'review' | 'fix' | 'conductor' | 'helper' | 'judge';
@@ -116,6 +116,9 @@ export type Attempt = {
   error?: string;
   // What a writing call answered at its end, cut to REPORT_MAX.
   report?: string;
+  // Temporary files the worker said it could not delete, and those of them the hub took out before the commit.
+  leftFiles?: string[];
+  setAside?: string[];
   denied?: Array<{ tool: string | null; detail: string }>;
   handles: AgentHandle[];
   // task id of a parallel implementation; absent elsewhere

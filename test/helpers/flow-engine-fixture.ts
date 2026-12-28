@@ -144,6 +144,7 @@ export class FakeWorktree {
   headWaiting = false;
   commitWaiting = new Set<string>();
   abortedMerges = 0;
+  tracked = new Set<string>();
   taskCreated: Array<{ taskId: string; worktree: string; from: string }> = [];
   merged: Array<{ taskId: string; branch: string; message: string; tip: string; commit: string }> = [];
   removedTasks: string[] = [];
@@ -288,6 +289,7 @@ export class FakeWorktree {
         if (was) this.abortedMerges += 1;
         return was;
       },
+      inHead: async (_wt, file) => this.tracked.has(file),
       // As in git, a task branch that made no commit is an ancestor too: its tip is still a commit of the run branch.
       isAncestor: async (_wt, commit) => commit === 'base0' || this.commits.some((c) => c.hash === commit) || this.merged.some((m) => m.tip === commit),
       mergeCommitOf: async (_wt, tip) => this.merged.find((m) => m.tip === tip)?.commit ?? null,

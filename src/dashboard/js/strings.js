@@ -558,7 +558,7 @@ export const STRINGS = {
   'limit.autoOff': ['3번 다시 확인했지만 계속 막혀 자동으로 잇기를 껐습니다', 'Turned off: it was still blocked after 3 checks'],
   'limit.now': ['기다리지 않고 진행', 'Go on without waiting'],
   'limit.other': ['다른 모델로', 'With another model'],
-  'limit.otherNote': ['막힌 담당만 이 실행이 끝날 때까지 바꿉니다', 'Replaces only what is blocked, until this run ends'],
+  'limit.otherNote': ['막힌 담당만 바꾸고, 한도가 풀리면 원래 모델로 돌아옵니다', 'Replaces only what is blocked, until its limit is free again'],
   'limit.pick': ['모델 고르기', 'Pick a model'],
   'limit.past': ['한도 무시하고', 'Past the limit'],
   'limit.skip': ['이번 검토 건너뛰기', 'Without this review'],
