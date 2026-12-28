@@ -13,7 +13,7 @@ export const SESSION_CONTROL_FEATURE = 'session_control';
 const ANSWER_WAIT_MS = COMMAND_TTL_MS + 2 * POLL_MS;
 const SWEEP_AGE_MS = 24 * 60 * 60 * 1000;
 
-// Mirrors claude-jev-advisor's config-shape.ts (0.5.0): its default redRemainingPct, the config version it writes,
+// Mirrors jev-advisor's config-shape.ts (0.5.0): its default redRemainingPct, the config version it writes,
 // and the 0.1.x default minTokens it reads as unset in a config without that version.
 const ADVISOR_RED_REMAINING_PCT = 20;
 const ADVISOR_CONFIG_VERSION = 2;
@@ -21,8 +21,7 @@ const ADVISOR_LEGACY_MIN_TOKENS = 100_000;
 
 interface AdvisorLevels { minTokens?: number; redRemainingPct: number }
 
-function advisorLevels(file: string | undefined): AdvisorLevels {
-  const raw = file ? readRecord(file) : undefined;
+function advisorLevels(raw: unknown): AdvisorLevels {
   const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
   const context = isObject(raw) && isObject(raw.context) ? raw.context : {};
   const legacy = !isObject(raw) || raw.version !== ADVISOR_CONFIG_VERSION;
@@ -44,6 +43,8 @@ export interface SessionControlOptions {
   controlDir: string;
   adviceDir: string;
   advisorConfigFile?: string;
+  /** Data folder of claude-jev-advisor, jev-advisor's name up to 0.8; read when the new folder has no such file. */
+  legacyAdvisorDir?: string;
   claudeSessionId: () => string | undefined;
   now?: () => number;
 }
@@ -163,9 +164,12 @@ export class SessionControl {
   private stateOf(sid: string, now: number): SessionControlState | null {
     const alive = this.aliveOf(sid, now);
     if (!alive) return null;
-    const advice = parseAdvice(readRecord(path.join(this.opts.adviceDir, `${sid}.json`)));
+    const { adviceDir, advisorConfigFile, legacyAdvisorDir } = this.opts;
+    const readAdvisor = (file: string | undefined, legacy: string) =>
+      (file ? readRecord(file) : undefined) ?? (legacyAdvisorDir ? readRecord(path.join(legacyAdvisorDir, legacy)) : undefined);
+    const advice = parseAdvice(readAdvisor(path.join(adviceDir, `${sid}.json`), `advice/${sid}.json`));
     const state: SessionControlState = advice?.kind ? { busy: alive.busy, advice: advice.kind } : { busy: alive.busy };
-    const levels = advisorLevels(this.opts.advisorConfigFile);
+    const levels = advisorLevels(readAdvisor(advisorConfigFile, 'config.json'));
     if (levels.minTokens !== undefined) state.greenFrom = levels.minTokens;
     if (alive.compactAt !== undefined) {
       state.compactAt = Math.round(alive.compactAt);

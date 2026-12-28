@@ -5,7 +5,7 @@ import { MOD_PLUGIN_NAME } from '../shared/control-protocol.js';
 
 export const PLUGIN_DIRS_ENV = 'CLAUDE_CODE_PLUGIN_DIRS';
 
-// Other packages (claude-jev-advisor) keep their own entries in the same variable; only ours may be touched.
+// Other packages (jev-advisor) keep their own entries in the same variable; only ours may be touched.
 // The path pattern covers an npm copy that has since moved away; the manifest covers a checkout under any folder name.
 const OURS = /(^|\/)claude-alarm\/mod\/?$/;
 

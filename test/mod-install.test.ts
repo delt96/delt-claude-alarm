@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { installMod, uninstallMod } from '../src/mod/install.js';
 
-const ADVISOR = 'C:/Users/u/AppData/Roaming/npm/node_modules/@delt/claude-jev-advisor/mod';
+const ADVISOR = 'C:/Users/u/AppData/Roaming/npm/node_modules/@delt/jev-advisor/mod';
 const MOD = 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@delt\\claude-alarm\\mod';
 const OURS = 'C:/Users/u/AppData/Roaming/npm/node_modules/@delt/claude-alarm/mod';
 const CONTROL = 'C:\\Users\\u\\.claude-alarm\\control';

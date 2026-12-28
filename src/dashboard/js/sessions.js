@@ -14,7 +14,7 @@ import { isPhone, showConversation } from './views.js';
 const FORGET_MS = 60_000;
 const CLOSE_MS = 3000;
 const DOUBLE_TAP_MS = 400;
-// claude-jev-advisor's default minTokens, for sessions whose channel server sends no advisor levels.
+// jev-advisor's default minTokens, for sessions whose channel server sends no advisor levels.
 const ADVISOR_MIN_TOKENS = 250_000;
 
 export const CROSS = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>';
