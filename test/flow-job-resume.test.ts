@@ -74,6 +74,17 @@ describe('an AI task is taken up again where it stopped', { concurrency: 4 }, ()
     approvalOf(await fx.goOn('test'));
   });
 
+  test('a source folder that changes while the remotes are read before the call is not held against it', async (t) => {
+    let reads = 0;
+    const fx = setupJob(t, { remote: { readRemote: (...args) => {
+      reads += 1;
+      if (reads === 1) put(fx.paths.be, 'README.md', 'mine\n');
+      return remoteOps.readRemote(...args);
+    } } });
+    approvalOf(await fx.runTo('test'));
+    assert.equal(reads, 4);
+  });
+
   test('the MCP file is gone after done, failed and aborted calls', async (t) => {
     const fx = setupJob(t);
     const servers = { helper: { command: 'helper', env: { TOKEN: 'secret' } } };

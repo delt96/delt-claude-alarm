@@ -2,6 +2,7 @@
 import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { remoteOps } from '../src/flow/remote.js';
 import { linearDef } from './helpers/flow-engine-fixture.js';
 import { FAILED, approvalOf, failureOf, implementNode, jobNode, jobPause, put, setupJob } from './helpers/flow-job-fixture.js';
 
@@ -85,5 +86,19 @@ describe('a call that ended without an answer is looked at before anything else'
     const { error } = failureOf(run, 'test');
     assert.match(error, /종료를 확인하지 못함\n[^]*be: origin main$/);
     assert.ok(run.steps.test.retryBlockedReason);
+  });
+
+  test('a remote that could not be read after it is told below the failure', async (t) => {
+    let down = false;
+    const fx = setupJob(t, { remote: { readRemote: async (...args) => (down ? { ok: false, error: 'offline' } : remoteOps.readRemote(...args)) } });
+    const run = await fx.runTo('test', { job: () => {
+      down = true;
+      return FAILED;
+    } });
+    assert.deepEqual(failureOf(run, 'test').error.split('\n'), [
+      'AI 호출 실패: 연결이 끊김', '원격을 읽지 못해, 승인 없이 올라간 커밋이 있는지 확인하지 못했다.', '- be: offline',
+    ]);
+    down = false;
+    assert.equal(failureOf(await fx.retry('test'), 'test').error.split('\n').length, 3);
   });
 });

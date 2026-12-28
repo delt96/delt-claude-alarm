@@ -2,7 +2,6 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError } from './agents.js';
 import { isPush, pushJobAfter } from './job-rules.js';
 import { folderTools, writeMcpFile, type FolderTools } from './job-tools.js';
-import type { RemoteRead } from './remote.js';
 import { nodeRoles } from './roles.js';
 import { commitsIn, findRepo, isMultiRepo, runRepos, setRepoGit } from './run-repos.js';
 import {
@@ -159,6 +158,17 @@ async function countWork(ctx: StepContext, { repo, head, remote }: RepoAt): Prom
   return { own: commits.length, left: commits.filter(({ hash }) => unsent.has(hash)).length };
 }
 
+const unreadLines = (push: RepoPush[]) => push.filter(({ status }) => status === 'unread')
+  .map(({ repoId, error = '' }) => `- ${repoId}: ${error.replace(/\s+/g, ' ')}`);
+const UNREAD_NOTE = '원격을 읽지 못해, 승인 없이 올라간 커밋이 있는지 확인하지 못했다.';
+
+// Below the error: its first line is what stays of a failure that was skipped.
+function addToFailure(ended: StepOutcome, text: string): StepOutcome {
+  if (ended.type === 'fail') return fail(`${ended.error}\n${text}`);
+  if (ended.type !== 'pause' || ended.pause.kind !== 'failure') return ended;
+  return { type: 'pause', pause: { ...ended.pause, error: `${ended.pause.error}\n${text}` } };
+}
+
 const stopText = (pause: PauseBody) => (pause.kind === 'failure' ? pause.error : pause.kind === 'job' ? pause.reason ?? '' : '원래 폴더가 단계를 시작할 때와 다름');
 
 /**
@@ -167,12 +177,15 @@ const stopText = (pause: PauseBody) => (pause.kind === 'failure' ? pause.error :
  */
 async function afterFailure(ctx: StepContext, ended: StepOutcome): Promise<StepOutcome> {
   const checked = await checkOutside(ctx);
-  if (!('stop' in checked)) return ended;
+  if (!('stop' in checked)) {
+    const unread = unreadLines(checked.repos.map(({ push }) => push));
+    return unread.length === 0 ? ended : addToFailure(ended, [UNREAD_NOTE, ...unread].join('\n'));
+  }
   const { stop } = checked;
   const confirmed = ctx.run().steps[ctx.node.id].attempts.at(-1)?.termination === 'confirmed';
   if (confirmed || stop.type !== 'pause' || ended.type !== 'pause' || ended.pause.kind !== 'failure') return stop;
   // Nothing may go on before a person has cleared a call whose end is not confirmed.
-  return { type: 'pause', pause: { ...ended.pause, error: `${ended.pause.error}\n${stopText(stop.pause)}` } };
+  return addToFailure(ended, stopText(stop.pause));
 }
 
 // begun: what the first call of a pass starts from. push: what was checked before a later one.
@@ -244,9 +257,10 @@ async function firstCall(ctx: StepContext): Promise<StepOutcome | null> {
   let found: Awaited<ReturnType<typeof headsAt>>;
   let startRemotes: JobState['startRemotes'];
   try {
+    // First, since it can take more than a minute: what the user does in the source folders meanwhile is not the call's doing.
+    if (!isPush(ctx.node)) startRemotes = await readStartRemotes(ctx);
     sources = await readSources(ctx);
     found = await headsAt(ctx, placeOf(ctx));
-    if (found.ok && !isPush(ctx.node)) startRemotes = await readStartRemotes(ctx);
   } catch (err) {
     return fail(`저장소 상태를 읽지 못함: ${messageOf(err)}`);
   }
@@ -319,21 +333,23 @@ async function isPushedEarly(ctx: StepContext, repo: RunRepo, head: string, remo
   return false;
 }
 
-/** The newest commit of HEAD that is on the remote with an approval, or that came from there on top of such a one */
-async function approvedIn(ctx: StepContext, repo: RunRepo, head: string, remote: string, status: PushStatus): Promise<string | undefined> {
+/** The newest commit of HEAD that is on the remote with an approval, or that was there on top of such a one before the call */
+async function approvedIn(ctx: StepContext, repo: RunRepo, head: string, { status, remote }: RepoPush): Promise<string | undefined> {
   const worktree = repo.worktree!;
   const { pushed } = repo;
-  if (isPush(ctx.node)) return status === 'pushed' && await ctx.wt.isAncestor(worktree, head, remote) ? head : pushed;
-  if (pushed === undefined) return undefined;
+  if (isPush(ctx.node)) return status === 'pushed' && remote !== null && await ctx.wt.isAncestor(worktree, head, remote) ? head : pushed;
+  // Never the remote as it is now: work that a call pushed below a commit of its own can be there without having been told yet.
+  const before = jobOf(ctx).startRemotes?.[repo.repoId];
+  if (pushed === undefined || before === undefined) return pushed;
   // Commits of others that a fast-forward has put on the working branch would look like an early push to a later pass.
-  const shared = await ctx.remote.nextUpstream(worktree, { baseCommit: pushed }, head, remote);
+  const shared = await ctx.remote.nextUpstream(worktree, { baseCommit: pushed }, head, before);
   return shared !== undefined && await ctx.wt.isAncestor(worktree, pushed, shared) ? shared : pushed;
 }
 
-/** The newest commit of the remote branch that HEAD has taken over */
-async function upstreamIn(ctx: StepContext, repo: RunRepo, head: string, remote: RemoteRead): Promise<string | undefined> {
+/** The newest commit of the remote branch that HEAD has taken over. known: the remote, as far as it could be read. */
+async function upstreamIn(ctx: StepContext, repo: RunRepo, head: string, known: string | undefined): Promise<string | undefined> {
   const worktree = repo.worktree!;
-  if (!isPush(ctx.node)) return remote.ok ? ctx.remote.nextUpstream(worktree, repo, head, remote.commit) : repo.mergedUpstream;
+  if (!isPush(ctx.node)) return known === undefined ? repo.mergedUpstream : ctx.remote.nextUpstream(worktree, repo, head, known);
   // After the push the remote holds the work of the run itself, so only what was there at the approval counts.
   const seen = seenAtApproval(ctx.run(), ctx.node)?.[repo.repoId]?.remote;
   return seen && await ctx.wt.isAncestor(worktree, seen, head) ? ctx.remote.nextUpstream(worktree, repo, head, seen) : repo.mergedUpstream;
@@ -344,12 +360,13 @@ async function checkRepo(ctx: StepContext, repo: RunRepo, branch: Ownership): Pr
   const worktree = repo.worktree!;
   if (!target) throw new Error('반영 대상이 기록되어 있지 않음');
   const [head, remote] = await Promise.all([ctx.wt.headOf(worktree), ctx.remote.readRemote(worktree, target)]);
-  // Before anything is taken for a merged upstream, which would count the pushed work itself as the remote's.
-  const early = !isPush(ctx.node) && remote.ok && await isPushedEarly(ctx, repo, head, remote.commit);
-  const at = early ? repo : { ...repo, mergedUpstream: await upstreamIn(ctx, repo, head, remote) };
+  const known = remote.ok ? remote.commit : jobOf(ctx).startRemotes?.[repoId];
+  // Before anything is taken for a merged upstream or an approved push, which would count work pushed too early as such.
+  const early = !isPush(ctx.node) && known !== undefined && await isPushedEarly(ctx, repo, head, known);
+  const at = early ? repo : { ...repo, mergedUpstream: await upstreamIn(ctx, repo, head, known) };
   const push = await ctx.remote.pushOf(worktree, at, head, remote);
-  if (early || !remote.ok) return { repoId, repo: at, head, branch, push, early };
-  return { repoId, repo: { ...at, pushed: await approvedIn(ctx, repo, head, remote.commit, push.status) }, head, remote: remote.commit, branch, push, early };
+  const checked = early ? repo : { ...at, pushed: await approvedIn(ctx, repo, head, push) };
+  return { repoId, repo: checked, head, ...(remote.ok && { remote: remote.commit }), branch, push, early };
 }
 
 const LOST: ReadonlySet<Ownership> = new Set<Ownership>(['other_folder', 'disconnected', 'other_repo']);
@@ -461,11 +478,11 @@ async function recordWork(ctx: StepContext, repos: RepoCheck[]): Promise<StepOut
 const NO_REVIEW: MergeReview = { verdict: 'none', findings: 0 };
 
 function jobDocument(node: StepNode, { summary }: JobAnswer, push: RepoPush[], mcpProblems: string[] = []): string {
-  const unread = push.filter(({ status }) => status === 'unread');
+  const unread = unreadLines(push);
   return join([
     `# AI 작업 결과: ${node.label}`,
     summary,
-    unread.length === 0 ? '' : `## 확인하지 못한 원격\n원격을 읽지 못해, 승인 없이 올라간 커밋이 있는지 확인하지 못했다.\n${unread.map(({ repoId, error = '' }) => `- ${repoId}: ${error.replace(/\s+/g, ' ')}`).join('\n')}`,
+    unread.length === 0 ? '' : `## 확인하지 못한 원격\n${[UNREAD_NOTE, ...unread].join('\n')}`,
     mcpProblems.length === 0 ? '' : `## 읽지 못한 설정 파일\n이 파일에 있는 MCP 서버나 규칙은 쓰지 못했을 수 있다.\n${mcpProblems.map((file) => `- ${file}`).join('\n')}`,
   ]);
 }
