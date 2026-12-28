@@ -38,6 +38,7 @@ import {
   BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, isWorkDoc, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
   type AgentCall, type CallResult, type NewArtifact, type PauseBody, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
+import { TEMP_FILES_RULE, leftFilesOf } from './temp-files.js';
 import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
@@ -126,9 +127,10 @@ type NextPause = Extract<Pause | TaskPause, { kind: 'failure' | 'review_exhauste
 type NextSpot = { nodeId: string; taskId?: string; kind: NextPause['kind'] };
 // What a call may do: only read, or write as an implementation or as an AI task, each with its own switch.
 type Access = 'read' | 'implement' | 'job';
-type LimitCall = Pick<AgentCall, 'roles' | 'limitKind' | 'writes' | 'side'>;
+type LimitCall = Pick<AgentCall, 'roles' | 'limitKind' | 'writes' | 'side' | 'job'>;
 type BlockedRole = { role: Assignee; check: Extract<LimitCheck, { ok: false }> };
-type RolePick = { override?: RoleOverride } & (
+// swapped: the model a person picked stands in, since the list itself is over its limit.
+type RolePick = { override?: RoleOverride; swapped?: true } & (
   // ignored: the person's choice that let the call past a check that stopped it; a call the check let through has none, whatever was chosen.
   | { ok: true; used: Assignee; index: number; before: LimitSnapshot; fellBack: NonNullable<Attempt['fellBack']>; ignored?: RoleOverride }
   | { ok: false; pause: PauseBody }
@@ -197,6 +199,7 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   createRunWorktree: worktreeOps.createRunWorktree,
   snapshotRepo: worktreeOps.snapshotRepo,
   headOf: worktreeOps.headOf,
+  inHead: worktreeOps.inHead,
   commitAll: worktreeOps.commitAll,
   diffRange: worktreeOps.diffRange,
   diffSince: worktreeOps.diffSince,
@@ -2579,7 +2582,7 @@ export class FlowEngine extends EventEmitter {
       },
       checkLimit: async (roles, kind) => {
         if (roles.length === 0) return null;
-        const pick = await this.pickRole(runId, nodeId, { roles, limitKind: kind, writes: kind === 'implement' || kind === 'job' });
+        const pick = await this.pickRole(runId, nodeId, { roles, limitKind: kind, writes: kind === 'implement' || kind === 'job', ...(kind === 'job' && { job: {} }) });
         return pick.ok ? null : pick.pause;
       },
     };
@@ -2600,13 +2603,19 @@ export class FlowEngine extends EventEmitter {
       const ref = run.conductor?.threadRef;
       // Judging a pause can outlive the step context, and the conductor queue serializes this registry's use.
       const registry = req.registry ?? { controllers: new Map(), inflight: new Map() };
+      // The conversation goes on in the folder of the run, where the changes of a parallel task are not until they are merged.
+      const folder = req.lane === undefined || req.kind === 'brief' ? undefined : run.steps[nodeId].tasks?.[req.lane]?.worktree;
+      const taskFolder = folder !== undefined && fs.existsSync(folder) ? folder : undefined;
+      const question = taskFolder === undefined ? req.question
+        : `${req.question}\n\n# 바뀐 코드가 있는 폴더\n작업 ${req.lane}의 변경은 아직 합쳐지지 않아 지금 폴더에 없다. 바뀐 코드는 다음 폴더에서 읽는다.\n${taskFolder}`;
       if (!req.registry) this.sideCalls.set(runId, registry);
       const c = await this.startCall(runId, nodeId, {
         roles: setup.roles, limitKind: 'review', role: 'conductor', writes: false, keepThread: true, side: { parent: req.parent },
         brief: ({ resumed }) => {
           const latest = this.mustGet(runId);
-          return conductorBrief(latest, req.kind, req.question, { fresh: !resumed, photos: this.photosText(latest) });
+          return conductorBrief(latest, req.kind, question, { fresh: !resumed, photos: this.photosText(latest) });
         },
+        ...(taskFolder !== undefined && { readDirs: [taskFolder] }),
         threadRef: ref?.model !== undefined && ref.effort !== undefined ? ref : undefined,
         lane: req.lane, taskId: req.taskId, outputSchema: req.schema, timeoutMs: req.timeoutMs, signal: req.signal, onLaunch: req.onLaunch,
       }, { step: live, attempt: live }, registry).finally(() => {
@@ -2765,25 +2774,51 @@ export class FlowEngine extends EventEmitter {
   private async pickRole(runId: string, nodeId: string, call: LimitCall): Promise<RolePick> {
     for (;;) {
       const override = this.savedOverride(runId, nodeId, call);
-      const pick = await this.pickServing(call, override);
+      const pick = await this.pickServing(nodeId, call, override);
       // A person may have chosen for this list while the limits were read.
       if (sameOverride(this.savedOverride(runId, nodeId, call), override)) return pick;
     }
   }
 
-  private async pickServing(call: LimitCall, override: RoleOverride | undefined): Promise<RolePick> {
+  private async pickServing(nodeId: string, call: LimitCall, override: RoleOverride | undefined): Promise<RolePick> {
     const roles = servingRoles(call.roles, override);
+    const swapped = override?.use !== undefined;
+    const resets: Array<number | null> = [];
+    if (swapped) {
+      const own = await this.pickFree(nodeId, call);
+      if ('used' in own) return { ok: true, ...own, override };
+      resets.push(...own.resets);
+    }
     const blocked: BlockedRole[] = [];
     for (const [index, role] of roles.entries()) {
       const before = await this.readLimit(role.ai, role.model!);
       const check = checkLimit(before, call.limitKind, this.deps.now(), this.deps.policy().pauseAt());
       if (check.ok || override?.ignoreLimit) {
         const fellBack = blocked.map(({ role: r, check: c }) => ({ ai: r.ai, model: r.model!, effort: r.effort!, reason: c.reason }));
-        return { ok: true, used: role, index, before, fellBack, override, ...(!check.ok && { ignored: override }) };
+        return { ok: true, used: role, index, before, fellBack, override, ...(swapped && { swapped }), ...(!check.ok && { ignored: override }) };
       }
       blocked.push({ role, check });
     }
-    return { ok: false, override, pause: this.limitPause(call, blocked) };
+    return { ok: false, override, pause: this.limitPause(call, blocked, earliest([...resets, ...blocked.map(({ check }) => check.resetsAt)])) };
+  }
+
+  // The first model of the list itself that may be called again. One whose limit cannot be read does not count: it was over it.
+  private async pickFree(nodeId: string, call: LimitCall): Promise<
+    { used: Assignee; index: number; before: LimitSnapshot; fellBack: NonNullable<Attempt['fellBack']> } | { resets: Array<number | null> }
+  > {
+    const policy = this.deps.policy();
+    const fellBack: NonNullable<Attempt['fellBack']> = [];
+    const resets: Array<number | null> = [];
+    for (const [index, role] of call.roles.entries()) {
+      if (this.callProblems(nodeId, role, accessOf(call), policy, false).length > 0) continue;
+      const before = await this.readLimit(role.ai, role.model!);
+      if (!before.limits) continue;
+      const check = checkLimit(before, call.limitKind, this.deps.now(), policy.pauseAt());
+      if (check.ok) return { used: role, index, before, fellBack };
+      resets.push(check.resetsAt);
+      fellBack.push({ ai: role.ai, model: role.model!, effort: role.effort!, reason: check.reason });
+    }
+    return { resets };
   }
 
   private limitPause(call: LimitCall, blocked: BlockedRole[], resetsAt = earliest(blocked.map(({ check }) => check.resetsAt))): PauseBody {
@@ -2823,7 +2858,7 @@ export class FlowEngine extends EventEmitter {
     let policy = this.deps.policy();
     const label = `단계 "${stepName(nodeOf(run.definition, nodeId)!)}"`;
     const access = accessOf(call);
-    const serving = servingRoles(call.roles, pick?.override);
+    const serving = pick?.ok && pick.override?.use && !pick.swapped ? [pick.used] : servingRoles(call.roles, pick?.override);
     const roleProblems = () => serving.flatMap((role) => this.callProblems(label, role, access, policy, false));
     const paths = this.runPaths(run, policy);
     const problems = [...paths.problems, ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : roleProblems())];
@@ -2885,7 +2920,7 @@ export class FlowEngine extends EventEmitter {
         startedAt: this.deps.now(), handles: [], termination: 'running', checkpoint: { commits: [], artifactIds: [] }, limitBefore: before,
       };
       if (fellBack.length > 0) attempt.fellBack = fellBack;
-      if (override?.use) attempt.insteadOf = call.roles[0];
+      if (pick.swapped) attempt.insteadOf = call.roles[0];
       if (ignored) attempt.ignoredLimit = true;
       if (call.taskId !== undefined) attempt.taskId = call.taskId;
       if (call.repoId !== undefined) attempt.repoId = call.repoId;
@@ -2922,6 +2957,7 @@ export class FlowEngine extends EventEmitter {
     if (!created) return STALE;
     call.onLaunch?.();
     const ticket = call.withAsk ? this.openTicket(run, nodeId, call, attemptId, cwd, guard, registry) : null;
+    if (call.commitMessage) brief = join([brief, TEMP_FILES_RULE]);
     if (ticket) brief = join([brief, ticket.section]);
     const controller = new AbortController();
     const cut = () => controller.abort();
@@ -2996,7 +3032,11 @@ export class FlowEngine extends EventEmitter {
         a.outcome = 'stale';
         return;
       }
-      if (call.writes && result.status === 'completed' && result.text && !isBlank(result.text)) a.report = clipReport(result.text.trim());
+      if (call.writes && result.status === 'completed' && result.text && !isBlank(result.text)) {
+        a.report = clipReport(result.text.trim());
+        const left = leftFilesOf(result.text);
+        if (left.length > 0) a.leftFiles = left;
+      }
       if (call.commitMessage && result.status === 'completed' && !call.side) a.pendingCommit = call.commitMessage;
       else {
         a.outcome = result.status;

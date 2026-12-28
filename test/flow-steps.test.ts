@@ -10,6 +10,7 @@ import type { AgentRequest, AgentResult } from '../src/flow/agents.js';
 import { saveRulings, type RuledItem } from '../src/flow/kept.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
 import { RunStore } from '../src/flow/run-store.js';
+import { TEMP_FILES_RULE } from '../src/flow/temp-files.js';
 import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import type { FlowDefinition, FlowRun, ImplementSetup } from '../src/flow/types.js';
@@ -2318,7 +2319,12 @@ function digests(root: string, runId: string, calls: AgentRequest[]): string[] {
     .sort(([a], [b]) => b.length - a.length);
   const plain = (text: string) => names.reduce((out, [found, name]) => out.replaceAll(found, name), forward(text))
     .replaceAll(runId, '<run>').replace(/m[0-9a-f]{8}-\d+/g, '<id>').replace(/\b[0-9a-f]{7,64}\b/g, '<hash>').replace(/answer \d+/g, 'answer');
-  return calls.map((req) => createHash('sha256').update(JSON.stringify([plain(req.brief), req.readDirs.map(plain)])).digest('hex').slice(0, 12));
+  // Added since cd5ba74 for every run alike.
+  const TASK_FOLDER = /\n\n# 바뀐 코드가 있는 폴더\n.*\n(.*)/;
+  const asBefore = (brief: string) => brief.replace(`\n\n${TEMP_FILES_RULE}`, '').replace(TASK_FOLDER, '')
+    .replace('판정하기 전에 지적이 가리키는 코드를 읽고 맞는지 확인한다. 읽지 못한 것이 있으면 무엇을 읽지 못했는지 summary에 적는다.\n\n', '');
+  const dirsBefore = ({ brief, readDirs }: AgentRequest) => readDirs.filter((dir) => dir !== TASK_FOLDER.exec(brief)?.[1]);
+  return calls.map((req) => createHash('sha256').update(JSON.stringify([plain(asBefore(req.brief)), dirsBefore(req).map(plain)])).digest('hex').slice(0, 12));
 }
 
 // Taken from code that tells no AI about photos (cd5ba74): a run without one must not differ by a character.
