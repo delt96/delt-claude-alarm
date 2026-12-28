@@ -8,6 +8,7 @@ import { FlowEngine, type DocsWriter } from '../../src/flow/engine.js';
 import { writeContainedDoc } from '../../src/flow/paths.js';
 import { PhotoStore } from '../../src/flow/photos.js';
 import { FlowPolicy } from '../../src/flow/policy.js';
+import { remoteOps, type RemoteOps } from '../../src/flow/remote.js';
 import { RunStore } from '../../src/flow/run-store.js';
 import { BRIEF_HEAD } from '../../src/flow/steps.js';
 import type { Ai, FlowDefinition, FlowRun, LimitSnapshot, Pause } from '../../src/flow/types.js';
@@ -310,6 +311,7 @@ export type SetupOptions = {
   extraRepos?: Array<{ id: string; path: string }>;
   // Takes the place of the fake worktree and of the default repository.
   worktree?: Partial<WorktreeOps>;
+  remote?: Partial<RemoteOps>;
   repos?: Array<{ id: string; path: string }>;
   repoGroups?: Array<{ id: string; name: string; repoIds: string[] }>;
   storeWrite?: typeof writeJsonAtomic;
@@ -392,6 +394,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     },
     caps: opts.caps ?? ALL_CAPS,
     worktree: ops,
+    remote: { ...remoteOps, ...opts.remote },
     docsWriter: opts.docsWriter ?? writeContainedDoc,
     photos,
     now,

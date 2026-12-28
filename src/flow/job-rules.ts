@@ -1,7 +1,7 @@
 import { mainPath, reviewTargetOf, type DefinitionError } from './definition.js';
 import type { FlowDefinition, StepNode } from './types.js';
 
-const isPush = (node: StepNode): boolean => node.kind === 'job' && node.job?.push === true;
+export const isPush = (node: StepNode): boolean => node.kind === 'job' && node.job?.push === true;
 // What an approval no longer covers once it comes after it.
 const changesWork = ({ kind }: StepNode): boolean => kind === 'implement' || kind === 'job';
 

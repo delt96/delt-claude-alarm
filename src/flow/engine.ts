@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { FLOW_DIR } from '../shared/constants.js';
 import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import { isRecord } from '../shared/usage-limits.js';
@@ -12,6 +13,8 @@ import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, 
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { settleRulings } from './guide.js';
+import { isPush } from './job-rules.js';
+import { clearMcpFiles } from './job-tools.js';
 import { roundOf, saveRulings } from './kept.js';
 import {
   dropIgnore, dueWaits, isCopiedWait, isSideList, openWait, outOfChecks, overrideFor, putOverride, sameRoles, servingEach, servingRoles, sinceOf, waitLists, type DueWait,
@@ -22,11 +25,12 @@ import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import { photosOf, photosSection, type PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
+import { remoteOps, type RemoteOps } from './remote.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
 import {
   awaitsCommitIn, findRepo, folderNameProblems, hasLeftovers, isBuildCall, isMultiRepo, isStartUnfinished, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, runRepos,
-  usesRepo,
+  setRepoGit, usesRepo,
 } from './run-repos.js';
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
@@ -38,7 +42,7 @@ import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
   AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
-  Pause, PauseAt, Photo, PlanTask, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
+  Pause, PauseAt, Photo, PlanTask, RepoTarget, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
@@ -56,6 +60,7 @@ export interface FlowEngineDeps {
   /** Whether the AI's CLI is on this PC; without it every AI counts as installed. */
   aiInstalled?: (ai: SwitchableAi) => boolean;
   worktree?: Partial<WorktreeOps>;
+  remote?: RemoteOps;
   docsWriter: DocsWriter;
   photos: PhotoStore;
   now: () => number;
@@ -119,6 +124,8 @@ type CallGuard = { step: (r: FlowRun) => boolean; attempt: (r: FlowRun, attemptI
 type CallRegistry = { controllers: Map<string, AbortController>; inflight: Map<string, Promise<unknown>> };
 type NextPause = Extract<Pause | TaskPause, { kind: 'failure' | 'review_exhausted' | 'merge_conflict' | 'loop_max' }>;
 type NextSpot = { nodeId: string; taskId?: string; kind: NextPause['kind'] };
+// What a call may do: only read, or write as an implementation or as an AI task, each with its own switch.
+type Access = 'read' | 'implement' | 'job';
 type LimitCall = Pick<AgentCall, 'roles' | 'limitKind' | 'writes' | 'side'>;
 type BlockedRole = { role: Assignee; check: Extract<LimitCheck, { ok: false }> };
 type RolePick = { override?: RoleOverride } & (
@@ -164,6 +171,7 @@ const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
   job: 120 * 60_000,
 };
+const MCP_DIR = path.join(FLOW_DIR, 'job-mcp');
 const STALE: CallResult = { type: 'stale' };
 const ASK_DRAIN_MS = 5_000;
 // Ends before the 600000 ms command limit the brief asks the AI to set, so the answer or refusal still reaches the command output.
@@ -218,6 +226,7 @@ const messageOf = (err: unknown) => (err instanceof Error ? err.message : String
 const bad = (message: string) => new FlowError('bad_request', message);
 const conflict = (message: string) => new FlowError('conflict', message);
 const nodeOf = (def: FlowDefinition, id: string) => def.nodes.find((n) => n.id === id);
+const accessOf = ({ writes, job }: { writes: boolean; job?: unknown }): Access => (!writes ? 'read' : job ? 'job' : 'implement');
 const attemptsOf = (run: FlowRun) => Object.values(run.steps).flatMap((s) => s.attempts);
 const isOpen = (a: Attempt) => a.termination === 'running' || a.termination === 'unconfirmed';
 const pauseAt = (s: StepState, lane?: string) => lane === undefined ? s.pause : s.tasks?.[lane]?.pause;
@@ -410,6 +419,7 @@ function withoutUndefined<T extends object>(value: T): T {
 export class FlowEngine extends EventEmitter {
   private readonly caps: typeof AGENT_CAPS;
   private readonly wt: WorktreeOps;
+  private readonly remote: RemoteOps;
   private readonly newId: () => string;
   private readonly busy = new Set<string>();
   private readonly active = new Map<string, LiveContext>();
@@ -437,6 +447,7 @@ export class FlowEngine extends EventEmitter {
     super();
     this.caps = deps.caps ?? AGENT_CAPS;
     this.wt = { ...DEFAULT_WORKTREE, ...deps.worktree };
+    this.remote = deps.remote ?? remoteOps;
     this.newId = deps.newId ?? defaultId;
     this.timer = deps.timer ?? defaultTimer;
     this.questions = new RunQuestions({
@@ -449,7 +460,7 @@ export class FlowEngine extends EventEmitter {
       readArtifact: (runId, artifactId) => this.readArtifact(runId, artifactId),
       modelProblems: (role) => {
         const policy = this.deps.policy();
-        return this.assigneeProblems('질문', role, false, policy, true, this.missingAis(policy));
+        return this.assigneeProblems('질문', role, 'read', policy, true, this.missingAis(policy));
       },
       limitProblem: async ({ ai, model }) => {
         const check = checkLimit(await this.readLimit(ai, model), 'review', this.deps.now(), this.deps.policy().pauseAt());
@@ -514,8 +525,9 @@ export class FlowEngine extends EventEmitter {
     if (!docDirPath) throw bad(`문서 폴더 경로 없음: ${docDirId}`);
     const [{ repoId: firstId, repoPath }] = sources;
     const read = multi ? await this.readSources(sources) : undefined;
-    if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
     const repoKey = read ? read[0].repoKey : this.sourceKey(sources[0]);
+    const targets = def.nodes.some(({ kind }) => kind === 'job') ? await this.readTargets(sources) : undefined;
+    if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
     const runId = this.newId();
     const now = this.deps.now();
     const run: FlowRun = {
@@ -530,6 +542,9 @@ export class FlowEngine extends EventEmitter {
       run.branch = this.wt.runLocation(runId).branch;
       if (policy.repoGroups().some((group) => group.name === repoGroupName && group.repoIds.length === ids.length
         && group.repoIds.every((id) => ids.includes(id)))) run.repoGroupName = repoGroupName;
+    }
+    for (const { repoId: id, target } of targets ?? []) setRepoGit(run, id, { target });
+    if (read || targets) {
       // The settings may have changed while the repositories were read.
       const changed = this.runPaths(run, this.deps.policy()).problems;
       if (changed.length > 0) throw bad(changed.join('\n'));
@@ -635,6 +650,29 @@ export class FlowEngine extends EventEmitter {
       if (same) throw bad(`같은 git 저장소라 함께 쓸 수 없음: ${same.repoId}, ${repoId}`);
     }
     return read;
+  }
+
+  // Where the AI tasks of the run push to: what the branch each repository is on follows.
+  private async readTargets(sources: Source[]): Promise<Array<{ repoId: string; target: RepoTarget }>> {
+    const problems: string[] = [];
+    const targets: Array<{ repoId: string; target: RepoTarget }> = [];
+    const found = await Promise.all(sources.map(async ({ repoId, repoPath }) => {
+      try {
+        return { repoId, target: await this.remote.readTarget(repoPath) };
+      } catch (err) {
+        return { repoId, target: null, error: messageOf(err) };
+      }
+    }));
+    for (const { repoId, target, error } of found) {
+      if (target) targets.push({ repoId, target });
+      else if (error !== undefined) problems.push(`저장소 ${repoId}: 현재 브랜치의 upstream을 읽지 못함: ${error}`);
+      else {
+        problems.push(`저장소 ${repoId}: 현재 브랜치가 원격 브랜치를 upstream으로 두고 있지 않아 AI 작업이 합치고 푸시할 곳을 알 수 없음`
+          + '(upstream이 없거나, 로컬 브랜치이거나, 브랜치가 아닌 커밋이 체크아웃되어 있음)');
+      }
+    }
+    if (problems.length > 0) throw bad(problems.join('\n'));
+    return targets;
   }
 
   // Beyond what a run in one repository needs. The start step does not matter for the loop: a rejection can lead back to a step before it.
@@ -1032,6 +1070,7 @@ export class FlowEngine extends EventEmitter {
 
   async recover(): Promise<void> {
     this.recovering = true;
+    clearMcpFiles(MCP_DIR);
     try {
       await this.recoverRuns();
     } finally {
@@ -1666,15 +1705,17 @@ export class FlowEngine extends EventEmitter {
     }
     const policy = this.deps.policy();
     const missing = this.missingAis(policy);
-    const label = `단계 "${stepName(nodeOf(run.definition, nodeId)!)}"`;
+    const node = nodeOf(run.definition, nodeId)!;
+    const job = node.kind === 'job';
+    const label = `단계 "${stepName(node)}"`;
     const writing = roleLists(run.definition).filter((list) => list.nodeId === nodeId && list.writes);
     const problems: string[] = [];
     const picked = picks.map(({ list, role: { ai, model, effort } }) => {
       const { roles, writes } = lists[list];
       const use = { ai, model, effort };
-      // The override also answers the writing calls of the same list; a fix or a loop names just the rest of a list.
-      const writesToo = writes || writing.some((own) => sameRoles(own.roles.slice(-roles.length), roles));
-      problems.push(...this.assigneeProblems(label, use, writesToo, policy, true, missing));
+      // The override also answers the writing calls of the same list; a fix or a loop names just the rest of a list, an AI task never does.
+      const writesToo = writes || writing.some((own) => sameRoles(job ? own.roles : own.roles.slice(-roles.length), roles));
+      problems.push(...this.assigneeProblems(label, use, accessOf({ writes: writesToo, job }), policy, true, missing));
       return { roles, use };
     });
     if (problems.length > 0) throw bad(problems.join('\n'));
@@ -2064,7 +2105,7 @@ export class FlowEngine extends EventEmitter {
     const node = nodeOf(run.definition, nodeId)!;
     let paths = this.runPaths(run, this.deps.policy());
     if (isMultiRepo(run) && paths.problems.length === 0) {
-      const found = await this.repoProblems(run, node.kind === 'implement');
+      const found = await this.repoProblems(run, node.kind === 'implement' || node.kind === 'job');
       run = this.mustGet(runId);
       if (this.stopped || run.status !== 'running') return { outcome: { type: 'stale' } };
       paths = this.runPaths(run, this.deps.policy());
@@ -2172,7 +2213,8 @@ export class FlowEngine extends EventEmitter {
       const s = r.steps[nodeId];
       save?.(s);
       r.pauseSeq += 1;
-      s.pause = { ...(body.kind === 'limit_wait' ? openWait(s, body) : body), visit: r.pauseSeq, since: sinceOf(s, body.kind, this.deps.now()) } as Pause;
+      const personOnly = body.kind === 'failure' && !body.permission && isPush(nodeOf(r.definition, nodeId)!);
+      s.pause = { ...(body.kind === 'limit_wait' ? openWait(s, body) : body), ...(personOnly && { person: true }), visit: r.pauseSeq, since: sinceOf(s, body.kind, this.deps.now()) } as Pause;
       s.status = body.kind === 'failure' ? 'failed' : body.kind === 'limit_wait' ? 'limit_wait' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
       r.status = body.kind === 'failure' ? 'failed' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
       delete s.currentAttemptIds;
@@ -2445,6 +2487,8 @@ export class FlowEngine extends EventEmitter {
         return run.baseCommit;
       },
       wt: this.wt,
+      remote: this.remote,
+      mcpDir: MCP_DIR,
       now: () => this.deps.now(),
       run: () => this.mustGet(runId),
       callAgent: (call) => this.startCall(runId, nodeId, call, { step: liveStep, attempt: liveAttempt }, ctx, docDir),
@@ -2530,7 +2574,7 @@ export class FlowEngine extends EventEmitter {
       },
       checkLimit: async (roles, kind) => {
         if (roles.length === 0) return null;
-        const pick = await this.pickRole(runId, nodeId, { roles, limitKind: kind, writes: kind === 'implement' });
+        const pick = await this.pickRole(runId, nodeId, { roles, limitKind: kind, writes: kind === 'implement' || kind === 'job' });
         return pick.ok ? null : pick.pause;
       },
     };
@@ -2773,8 +2817,9 @@ export class FlowEngine extends EventEmitter {
     if (!live(run)) return STALE;
     let policy = this.deps.policy();
     const label = `단계 "${stepName(nodeOf(run.definition, nodeId)!)}"`;
+    const access = accessOf(call);
     const serving = servingRoles(call.roles, pick?.override);
-    const roleProblems = () => serving.flatMap((role) => this.callProblems(label, role, call.writes, policy, false));
+    const roleProblems = () => serving.flatMap((role) => this.callProblems(label, role, access, policy, false));
     const paths = this.runPaths(run, policy);
     const problems = [...paths.problems, ...(call.roles.length === 0 ? [`${label}: 담당 목록이 비어 있음`] : roleProblems())];
     if (problems.length || !pick) return { type: 'pause', pause: this.permissionPause(problems) };
@@ -2881,7 +2926,7 @@ export class FlowEngine extends EventEmitter {
     const current = (r: FlowRun) => (call.side ? guard.step(r) : guard.attempt(r, attemptId));
     const work = this.runAttempt(runId, nodeId, call,
       { attemptId, used, index, ignored, brief, cwd, docDir: docDir ?? paths.docDir!, threadRef: resumed ? ref : undefined },
-      controller.signal, current, policy.allowFullAccess());
+      controller.signal, current, access === 'job' ? policy.allowAiWork() : policy.allowFullAccess());
     registry.inflight.set(attemptId, work);
     this.calls.add(work);
     try {
@@ -2911,7 +2956,7 @@ export class FlowEngine extends EventEmitter {
       result = await this.deps.agent({
         ai: used.ai, model: used.model!, effort: used.effort!, brief: sent.brief, cwd: sent.cwd,
         readDirs: [sent.docDir, ...(call.readDirs ?? []), ...(photoDir === undefined ? [] : [photoDir])],
-        writes: call.writes, fullAccess: call.writes && allowFullAccess, threadRef: sent.threadRef,
+        writes: call.writes, fullAccess: call.writes && allowFullAccess, ...(accessOf(call) === 'job' && { job: call.job }), threadRef: sent.threadRef,
         outputSchema: call.outputSchema, timeoutMs: call.timeoutMs ?? TIMEOUT_MS[call.limitKind], signal,
         onProgress: () => {},
         onHandle: (h) => this.recordHandle(runId, nodeId, attemptId, h),
@@ -3178,13 +3223,14 @@ export class FlowEngine extends EventEmitter {
       return kind !== 'approve' && kind !== 'report';
     }));
     const problems: string[] = [];
-    for (const { nodeId, path, roles, writes } of roleLists(def)) {
+    for (const { nodeId, path, roles, writes, job } of roleLists(def)) {
       if (nodeId !== undefined && !on.has(nodeId)) continue;
       const head = nodeId === undefined ? '지휘자' : `단계 "${stepName(nodeOf(def, nodeId)!)}" ${path}`;
       if (roles.length === 0) problems.push(`${head}: 담당 목록이 비어 있음`);
       const step = nodeId === undefined || isSideList(path) ? undefined : steps?.[nodeId];
-      const serving = writes ? servingEach(roles, step) : servingRoles(roles, overrideFor(step, roles));
-      for (const role of serving) problems.push(...this.assigneeProblems(head, role, writes, policy, starting, missing));
+      const access = accessOf({ writes, job });
+      const serving = access === 'implement' ? servingEach(roles, step) : servingRoles(roles, overrideFor(step, roles));
+      for (const role of serving) problems.push(...this.assigneeProblems(head, role, access, policy, starting, missing));
     }
     for (const id of on) {
       const node = nodeOf(def, id)!;
@@ -3197,18 +3243,20 @@ export class FlowEngine extends EventEmitter {
     return problems;
   }
 
-  private assigneeProblems(label: string, role: Assignee, writes: boolean, policy: FlowPolicy, starting: boolean, missing: SwitchableAi[]): string[] {
+  private assigneeProblems(label: string, role: Assignee, access: Access, policy: FlowPolicy, starting: boolean, missing: SwitchableAi[]): string[] {
     const absent = missing.find((ai) => ai === role.ai);
-    return absent ? [`${label}(${absent}): ${aiMissingReason(absent)}`] : this.callProblems(label, role, writes, policy, starting);
+    return absent ? [`${label}(${absent}): ${aiMissingReason(absent)}`] : this.callProblems(label, role, access, policy, starting);
   }
 
-  private callProblems(label: string, c: { ai?: Ai; model?: string; effort?: string }, writes: boolean, policy: FlowPolicy, starting: boolean): string[] {
+  private callProblems(label: string, c: { ai?: Ai; model?: string; effort?: string }, access: Access, policy: FlowPolicy, starting: boolean): string[] {
+    if (access === 'job' && c.ai && c.ai !== 'claude') return [`${label}(${c.ai}): AI 작업은 Claude만 맡을 수 있음`];
     if (c.ai && !policy.aiOn(c.ai)) return [`${label}(${c.ai}): ${aiOffReason(c.ai)}`];
     if (!c.ai || !c.model || !c.effort) return [`${label}: 담당 AI·모델·effort가 없음`];
     const where = `${label}(${c.ai})`;
     const unlisted = starting ? policy.comboProblem(c.ai, c.model, c.effort) : null;
     if (unlisted) return [`${where}: ${unlisted}`];
-    if (!writes) return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
+    if (access === 'read') return this.caps[c.ai].readOnly ? [] : [`${where}: ${c.ai}의 읽기 전용 호출을 보장할 수 없음`];
+    if (access === 'job') return policy.allowAiWork() ? [] : [`${where}: AI 작업이 꺼져 있음(설정 > 작업 루틴의 "AI 작업 허용"에서 켬)`];
     if (!policy.allowFullAccess()) return [`${where}: 구현 단계 전체 권한이 꺼져 있음(설정 > 작업 루틴의 "구현 허용"에서 켬)`];
     if (c.ai === 'gemini' && !this.caps.gemini.fullWrite) return [`${where}: gemini 구현 쓰기를 실측으로 확인하지 못함`];
     return [];

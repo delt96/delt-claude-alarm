@@ -1,5 +1,5 @@
 import { isRecord } from '../shared/usage-limits.js';
-import { jsonFromText, refusedError, type AgentResult } from './agents.js';
+import { jsonFromText, refusedError, type AgentRequest, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
 import { GUIDE_MARK, GUIDE_RULE, findingsText, settleRulings } from './guide.js';
@@ -12,6 +12,7 @@ import { openAnswers } from './schedule.js';
 import { findStrays, settleAnswers, strayPause } from './stray.js';
 import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
+import type { RemoteOps } from './remote.js';
 import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-files.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
 import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, type HeadRead } from './run-repos.js';
@@ -49,6 +50,8 @@ export type AgentCall = {
   limitKind: StepKind;
   brief: string | ((pick: BriefPick) => string);
   writes: boolean;
+  // The AI task of a job step itself. A call that only reads must not have it, also inside such a step.
+  job?: AgentRequest['job'];
   taskId?: string;
   // Runs over several repositories only: the one whose worktree is cwd. A writing call must have it or everyRepo.
   repoId?: string;
@@ -99,6 +102,9 @@ export interface StepContext {
   readonly repoPath: string; // The first repository.
   readonly baseCommit: string; // Throws with several repositories: each has its own in repos.
   readonly wt: WorktreeOps;
+  readonly remote: RemoteOps;
+  // The folder of the MCP files made for single calls.
+  readonly mcpDir: string;
   // Runs over several repositories only: the identity of a folder the hub made, or that the folder is gone. Saved even after
   // the context died, since the cleanup removes no folder without a record.
   saveFolder(folder: string, folderId: string | undefined): void;
