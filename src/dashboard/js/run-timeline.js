@@ -96,8 +96,9 @@ function countRulings(rulings) {
 function leftBy(run, decision) {
   const { nodeId, action } = decision;
   const step = run.steps[nodeId];
-  const isLast = action === 'skip' && step?.status === 'skipped' && run.decisions.findLast((d) => d.nodeId === nodeId && d.action === 'skip') === decision;
-  return isLast && step.job?.push && { push: step.job.push };
+  const isLast = action === 'skip' && step?.status === 'skipped' && nodeOf(run.definition, nodeId)?.kind === 'job'
+    && run.decisions.findLast((d) => d.nodeId === nodeId && d.action === 'skip') === decision;
+  return isLast && { left: step.job?.push ?? 'unchecked' };
 }
 
 function decisionsOf(run) {

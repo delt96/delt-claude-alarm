@@ -92,7 +92,7 @@ function personHtml(run, entry) {
   // Any other action carries the findings here, which are in the document of the review.
   const said = ['reject', 'job_answer'].includes(entry.action) && entry.comment ? `<p class="said">${esc(entry.comment)}</p>` : '';
   return logHtml(entry, subjectOf(run, entry), [
-    esc(didText(run, entry)), ...(entry.push ? undoneHtml(run, entry.nodeId, entry.push) : []), entry.via === 'telegram' && esc(t('talk.fromTelegram')),
+    esc(didText(run, entry)), ...(entry.left ? undoneHtml(run, entry.nodeId) : []), entry.via === 'telegram' && esc(t('talk.fromTelegram')),
   ], said + photosHtml(run.id, entry.photos));
 }
 

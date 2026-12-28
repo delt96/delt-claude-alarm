@@ -32,8 +32,9 @@ function reviewText({ verdict, findings, noReviewer }) {
   return verdict === 'left' ? t('push.review.left', { n: findings }) : t(findings > 0 ? 'push.review.passWith' : 'push.review.pass', { n: findings });
 }
 
-function mergeHtml(run, { merges, review }) {
-  const told = reviewText(review);
+function mergeHtml(run, { merges, review }, isPushing) {
+  // Nobody reviews what the step that pushes has merged, and its result says no more than that there was no review.
+  const told = reviewText(review) || (isPushing ? t('push.review.none') : '');
   const rows = reposOf(run).map((repoId) => {
     const { merged = false, conflicts = 0, took } = merges.find((one) => one.repoId === repoId) ?? {};
     const unseen = took?.commits.filter((commit) => commit.unseen).length ?? 0;
@@ -42,7 +43,7 @@ function mergeHtml(run, { merges, review }) {
     return `${esc(repoId)} ${solved}${unseen > 0 ? ` · ${note(t('push.unseen', { n: unseen }))}` : ''}`;
   });
   const isTold = merges.some(({ conflicts }) => conflicts > 0);
-  return lines([...rows, told && !isTold && note(t('push.moreChanged', { review: told }))]);
+  return lines([...rows, told && !isTold && !isPushing && note(t('push.moreChanged', { review: told }))]);
 }
 
 // Whatever was not run stands with what the AI could not check, so that nothing of it reads as passed.
@@ -51,15 +52,15 @@ function testsHtml(run, { tests, unchecked }) {
   const of = (result) => tests.filter((test) => test.result === result);
   const [failed, passed] = [of('fail'), of('pass')];
   const unknown = [
-    ...of('not_run').map((test) => withNote(nameOf(test), test.note)),
-    ...unchecked.map(({ repoId, item }) => nameOf({ repoId, name: item })),
+    ...of('not_run').map((test) => esc(withNote(nameOf(test), test.note))),
+    ...unchecked.map(({ repoId, item, how }) => esc(nameOf({ repoId, name: item })) + (how.trim() ? ` ${muted(t('push.how', { how }))}` : '')),
   ];
   return lines([
     failed.length > 0 && toneHtml('bad', t('push.failed', { n: failed.length })),
     ...failed.map((test) => esc(withNote(nameOf(test), test.note))),
     passed.length > 0 && `${esc(t('push.passed', { n: passed.length }))} ${muted(passed.map(nameOf).join(', '))}`,
     unknown.length > 0 && note(t('push.unknown', { n: unknown.length })),
-    ...unknown.map(esc),
+    ...unknown,
   ]) || note(t('push.noTests'));
 }
 
@@ -78,7 +79,7 @@ function resultRows(run, result, documents, { isPushing = false, readId } = {}) 
   const hasTests = answer.tests.length + answer.unchecked.length > 0;
   const isTestDoc = !isPushing && documents.length === 1 && documents[0].copyId !== undefined;
   return [
-    merges && (!isPushing || merges.some(({ merged }) => merged)) && factHtml(t('push.main'), mergeHtml(run, { merges, review }), readId === undefined ? '' : readableHtml(readId, t('dock.read'))),
+    merges && (!isPushing || merges.some(({ merged }) => merged)) && factHtml(t('push.main'), mergeHtml(run, { merges, review }, isPushing), readId === undefined ? '' : readableHtml(readId, t('dock.read'))),
     (hasTests || (merges && !isPushing)) && factHtml(t('push.tests'), testsHtml(run, answer), isTestDoc ? readableHtml(documents[0].copyId, t('push.testDoc')) : ''),
     documents.length > 0 && !isTestDoc && factHtml(t('push.docs'), documentsHtml(documents)),
   ].filter(Boolean);
@@ -103,8 +104,17 @@ export function jobResultHtml(run, entry, documents) {
 }
 
 // What stayed undone, or was not seen, in an AI task that was skipped or has failed: [tone, text]
-export function undoneNotes(run, nodeId, push = run.steps[nodeId]?.job?.push ?? []) {
-  const missing = isPush(nodeOf(run.definition, nodeId)) && namesOf(push, 'not_pushed');
+export function undoneNotes(run, nodeId) {
+  const step = run.steps[nodeId];
+  const isPushing = isPush(nodeOf(run.definition, nodeId));
+  const isSkipped = step?.status === 'skipped';
+  // Before its first call a task has no state, and from the start of each call until the checks after it no push state.
+  if (!step?.job?.push) {
+    const isUnknown = step?.job ? isSkipped || ['failure', 'recovery'].includes(step.pause?.kind) : isSkipped && isPushing;
+    return isUnknown ? [['note', t('push.unchecked')]] : [];
+  }
+  const { push } = step.job;
+  const missing = isPushing && namesOf(push, 'not_pushed');
   const unread = namesOf(push, 'unread');
   return [
     ...(missing ? [['bad', t('push.leftOut', { repos: missing })]] : []),
@@ -112,7 +122,7 @@ export function undoneNotes(run, nodeId, push = run.steps[nodeId]?.job?.push ?? 
   ];
 }
 
-export const undoneHtml = (run, nodeId, push) => undoneNotes(run, nodeId, push).map(([tone, text]) => toneHtml(tone, text));
+export const undoneHtml = (run, nodeId) => undoneNotes(run, nodeId).map(([tone, text]) => toneHtml(tone, text));
 
 const sizeOf = ({ commits, before }) => commits.length + before.length;
 const goesUp = ({ status }) => status !== 'none';
@@ -205,8 +215,8 @@ export function jobStopHtml(run, { step, pause: { why, reason, push = [] } }) {
     return `${factsHtml(rows)}<p class="muted">${esc(t('push.earlyNote'))}</p>`;
   }
   const states = why === 'stopped' ? (step.job?.push ?? []) : push;
-  // Before anything went up, the state of every repository says nothing about a question of the AI.
-  const isTold = why === 'not_pushed' || states.some(({ status }) => status === 'pushed');
+  // Where every remote was read and nothing is up, the states say nothing about a question of the AI.
+  const isTold = why === 'not_pushed' || states.some(({ status }) => status === 'pushed' || status === 'unread');
   return factsHtml([
     why === 'stopped' && factHtml(t('dock.reason'), `<span class="lines">${esc(reason ?? '')}</span>`),
     ...(isTold ? ['not_pushed', 'unread', 'pushed', 'none'].map((status) => statusRow(states, status)) : []),

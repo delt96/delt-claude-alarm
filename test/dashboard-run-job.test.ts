@@ -152,7 +152,9 @@ test('a failed test comes first and unchecked is never shown as passed', async (
   const [failed, passed, unknown] = ['1 failed', '1 passed', '2 not checked'].map((part) => text.indexOf(part));
   assert.ok(failed === 0 && failed < passed && passed < unknown, text);
   assert.doesNotMatch(text.slice(passed, unknown), /e2e|badge/);
-  assert.match(text.slice(unknown), /fe: e2e \(no browser\).*fe: badge in the list/);
+  assert.match(text.slice(unknown), /fe: e2e \(no browser\).*fe: badge in the list How to check: open it/);
+  const plain = resultOf({ answer: { unchecked: [{ repoId: 'fe', item: 'badge', how: ' ' }] } });
+  assert.match(row(await openRun(jobRun({ result: plain })), 'Tests'), /fe: badge$/);
   assert.equal(row(await openRun(jobRun()), 'Tests'), 'no test results');
 });
 
@@ -163,9 +165,17 @@ test('solved conflicts say passed, left with N findings or not reviewed', async 
   assert.match(await told({ verdict: 'pass', findings: 0 }), /conflicts in 1 file, review passed/);
   assert.match(await told({ verdict: 'left', findings: 3 }), /conflicts in 1 file, went on with 3 findings left/);
   assert.match(await told({ verdict: 'none', findings: 0, noReviewer: true }), /conflicts in 1 file, not reviewed/);
-  assert.match(await told({ verdict: 'none', findings: 0, noReviewer: true }, 0), /be no conflicts.*fe nothing new to merge.*not reviewed/);
+  assert.match(await told({ verdict: 'none', findings: 0, noReviewer: true }, 0), /be no conflicts.*fe nothing newly merged.*not reviewed/);
   const nothing = await told({ verdict: 'none', findings: 0 }, 0);
   assert.doesNotMatch(nothing, /review/);
+});
+
+test('a conflict solved by the step that pushes says that nobody reviewed it', async () => {
+  const merges = [{ repoId: 'be', conflicts: 2, merged: true }, { repoId: 'fe', conflicts: 0, merged: true }];
+  const page = await openRun(stoppedAt('push', NOT_PUSHED, { answer: answerOf(), merges, review: { verdict: 'none', findings: 0 } }));
+  const entry = page.$('#runEntries').lastElementChild;
+  assert.match(entry.textContent, /be the AI solved conflicts in 2 files, not reviewed/);
+  assert.match(entry.textContent, /fe no conflicts(?!, not reviewed)/);
 });
 
 test('a push without a merge step before it says so', async () => {
@@ -286,6 +296,13 @@ test('each stop says what was seen, and never who pushed', async () => {
   assert.deepEqual([row(left, 'Not there yet'), row(left, 'On the target branch'), row(left, 'Not known')], ['fe', 'be', 'db (no answer)']);
 });
 
+test('a question of the AI comes with the remotes that could not be read', async () => {
+  const card = async (push: RepoPush[]) => openRun(stoppedAt('push', STOPPED, { push }));
+  const unread = await card([pushOf('be', 'not_pushed'), pushOf('fe', 'unread', { remote: null, error: 'timed out' })]);
+  assert.deepEqual([row(unread, 'Not known'), row(unread, 'Not there yet')], ['fe (timed out)', 'be']);
+  assert.deepEqual(names(await card([pushOf('be', 'not_pushed'), pushOf('fe', 'none')])), ['Reason']);
+});
+
 test('an unsent answer stays in the box', async () => {
   const run = stoppedAt('push', STOPPED, { answer: answerOf({ status: 'stopped' }) });
   const page = await openRun(run);
@@ -389,6 +406,31 @@ test('a remote that could not be read is told where the step was skipped or fail
   const page = await openRun(run);
   for (const place of ['#runEntries', '#runCards .ended', '#stepsList li[data-node="push"]']) {
     assert.match(page.text(place), /Not pushed: be.*Remote not read: fe/, place);
+  }
+});
+
+test('a skipped push that nobody has looked at is told as not known', async () => {
+  const ended = (nodeId: string, job: object | undefined) => {
+    const run = jobRun();
+    Object.assign(run.steps.ok, { status: 'done', pause: undefined });
+    Object.assign(run.steps[nodeId], { status: 'skipped', ...(job && { job }) });
+    run.decisions = [{ nodeId, visit: 5, action: 'skip', active: true, at: run.createdAt + 60 }];
+    return Object.assign(run, { status: 'done', current: null, finishedAt: run.updatedAt + 5 });
+  };
+  const told = /Not known whether anything was pushed/;
+  for (const job of [undefined, { startHeads: {} }]) {
+    const page = await openRun(ended('push', job));
+    for (const place of ['#runEntries', '#runCards .ended', '#stepsList li[data-node="push"]']) assert.match(page.text(place), told, `${place} ${JSON.stringify(job)}`);
+  }
+  const early = await openRun(ended('test', { startHeads: {} }));
+  assert.match(early.text('#stepsList li[data-node="test"]'), told, 'a call was made that could have pushed');
+  assert.doesNotMatch((await openRun(ended('test', undefined))).text('#app'), told, 'no call was made');
+  const checked = await openRun(ended('push', { startHeads: {}, push: [pushOf('be', 'pushed')] }));
+  assert.doesNotMatch(checked.text('#app'), told);
+
+  for (const pause of [{ kind: 'failure', error: 'broke' }, { kind: 'recovery', reason: 'restarted' }]) {
+    assert.match((await openRun(stoppedAt('push', pause, {}))).text('#runCards'), told, pause.kind);
+    assert.doesNotMatch((await openRun(stoppedAt('push', pause, undefined))).text('#runCards'), told, `${pause.kind} before the first call`);
   }
 });
 
