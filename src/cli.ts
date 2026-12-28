@@ -32,6 +32,41 @@ import { RunStore } from './flow/run-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+const VERSION_USAGE = 'Usage: claude-alarm [--version | -v | version]';
+
+export function readPackageVersion(pkgPath: string = path.join(__dirname, '..', 'package.json')): string {
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version?: unknown } | null;
+  const version = pkg?.version;
+  if (typeof version !== 'string' || !SEMVER_RE.test(version)) {
+    throw new Error(`${pkgPath} has no valid version: ${JSON.stringify(version)}`);
+  }
+  return version;
+}
+
+type VersionCommandDeps = {
+  pkgPath?: string;
+  readVersion?: () => string;
+  out?: (message: string) => void;
+  err?: (message: string) => void;
+};
+
+export function versionCommand(args: string[], {
+  pkgPath, readVersion = () => readPackageVersion(pkgPath), out = console.log, err = console.error,
+}: VersionCommandDeps = {}): number {
+  if (args.length > 0) {
+    err(VERSION_USAGE);
+    return 1;
+  }
+  try {
+    out(readVersion());
+    return 0;
+  } catch (e) {
+    err(`Unable to read the version: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+}
+
 function authHeaders(token?: string): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
@@ -83,6 +118,7 @@ Usage:
   claude-alarm agy uninstall    Remove claude-alarm from agy's settings
   claude-alarm workflows [--json]   List running and recently finished Claude Code workflows of connected sessions
 ${FLOW_USAGE}
+  claude-alarm --version        Show version (-v, version)
   claude-alarm help             Show this help
 
 Quick start:
@@ -92,9 +128,7 @@ Quick start:
 
 async function checkForUpdates() {
   try {
-    const pkgPath = path.join(__dirname, '..', 'package.json');
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-    const currentVersion = pkg.version;
+    const currentVersion = readPackageVersion();
 
     const res = await fetch('https://registry.npmjs.org/@delt/claude-alarm/latest', {
       signal: AbortSignal.timeout(3000),
@@ -690,6 +724,11 @@ async function main() {
 
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
     printUsage();
+    return;
+  }
+
+  if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
+    process.exitCode = versionCommand(args.slice(1));
     return;
   }
 
