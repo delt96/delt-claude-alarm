@@ -62,7 +62,7 @@ export function rulingEnd(run: FlowRun | null, spot: RulingSpot): RulingEnd | nu
   const pause = pauseAt(run, spot);
   if (pause?.kind === 'conductor_ask' && pause.visit === spot.visit) return null;
   if (run.finishedAt !== undefined || !pause) return { state: 'ended' };
-  return { state: 'refused', reason: 'error' in pause ? pause.error : 'reason' in pause ? pause.reason : '' };
+  return { state: 'refused', reason: 'error' in pause ? pause.error : 'reason' in pause ? pause.reason ?? '' : '' };
 }
 
 // The picks to send, or null when the press only moved to another screen.
