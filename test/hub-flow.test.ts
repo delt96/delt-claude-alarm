@@ -1636,7 +1636,7 @@ const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from('jpeg body')]);
 const WEBP = Buffer.from('RIFF0000WEBPwebp body', 'latin1');
 
-type Sent = { status: number; headers: http.IncomingHttpHeaders; body: Buffer; reused: boolean };
+type Sent = { status: number; headers: http.IncomingHttpHeaders; body: Buffer; localPort?: number };
 
 // fetch adds headers of its own and hides which connection it used.
 function send(method: string, url: string,
@@ -1647,8 +1647,9 @@ function send(method: string, url: string,
     if (opts.chunked) headers['Transfer-Encoding'] = 'chunked';
     const req = http.request({ host: '::1', port: PORT, path: url, method, headers, agent: opts.agent ?? false }, (res) => {
       const chunks: Buffer[] = [];
+      const { localPort } = res.socket;
       res.on('data', (chunk) => chunks.push(chunk));
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks), reused: req.reusedSocket }));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks), localPort }));
     });
     req.on('error', reject);
     req.end(opts.body);
@@ -1744,7 +1745,9 @@ test('a photo over 10MB leaves no file and the connection takes the next request
       assert.match(JSON.parse(refused.body.toString()).error, /10MB/);
       const next = await send('GET', META, { agent });
       assert.equal(next.status, 200, label);
-      assert.equal(next.reused, true, label);
+      // Not req.reusedSocket: it stays false for a request that waited for the socket of the one before.
+      assert.ok(next.localPort, label);
+      assert.equal(next.localPort, refused.localPort, label);
     }
   }
   assert.deepEqual(pendingPhotos(fx.dir), []);

@@ -11,6 +11,7 @@ import type { FlowRun } from '../src/flow/types.js';
 import { repositoryRoot } from '../src/flow/worktree.js';
 import type { FeatureOptions } from '../src/hub/features.js';
 import { findRepositories } from '../src/hub/repo-search.js';
+import { CONFIG_FILE } from '../src/shared/constants.js';
 import { isSafeId } from '../src/shared/control-protocol.js';
 import { deferred, emptyStep, linearDef, seedRun } from './helpers/flow-engine-fixture.js';
 import { AUTH, FEATURES, REMOTE, TOKEN, featureHub, gitRepo, until } from './helpers/hub-features-fixture.js';
@@ -774,6 +775,19 @@ test('saving a group leaves the ones the policy refuses', async (t) => {
 
   fx.write({ hub: { token: TOKEN }, flow: { ...fx.flowConfig, repoGroups: {} } });
   await refused(fx, GROUPS, { name: 'New', repoIds: ['repo'] }, 409, 'flow.repoGroups in config.json must be an array');
+});
+
+test('a config.json written again within the same file time is read again', async (t) => {
+  const { fx } = await startHub(t);
+  const at = new Date('2026-01-01T00:00:00Z');
+  const write = (...ids: string[]) => {
+    fx.write({ hub: { token: TOKEN }, flow: { ...fx.flowConfig, repos: reposAt(fx, ...ids) } });
+    fs.utimesSync(CONFIG_FILE, at, at);
+  };
+  write('be');
+  assert.deepEqual((await fx.get(META)).json.repos, ['be']);
+  write('be', 'fe');
+  assert.deepEqual((await fx.get(META)).json.repos, ['be', 'fe']);
 });
 
 test('removing a repository changes its groups in the same save', async (t) => {

@@ -100,9 +100,13 @@ test('an answer to a question goes to no desktop, webhook or Telegram', async (t
   const def = linearDef('drafting', [{ id: 'draft', kind: 'write', roles: [{ ai: 'codex', model: 'codex-m', effort: 'high' }] }]);
   fs.writeFileSync(path.join(fx.dir, 'definitions.json'), JSON.stringify([def]));
   let questions = 0;
-  fx.agent.script = (_req, role) => (role === 'question' && ++questions === 2 ? { status: 'failed', text: null, error: '답 실패' } : undefined);
   await fx.start({ config: { flow: fx.flowConfig, telegram: { enabled: true, botToken: '1:test', chatId: '1' } } });
   const dash = await fx.socket();
+  fx.agent.script = async (_req, role) => {
+    // The end of a run is told only when the hub has sent the run before it ended.
+    if (role === 'write') await until(() => dash.inbox.some((m) => m.type === 'flow_run'));
+    return role === 'question' && ++questions === 2 ? { status: 'failed', text: null, error: '답 실패' } : undefined;
+  };
 
   const { id } = await fx.startRun(def.id);
   await until(() => notify.mock.callCount());
