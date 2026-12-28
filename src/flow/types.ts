@@ -304,7 +304,7 @@ export type JobState = {
   told?: true; // The conversation has heard of the work of this pass.
   answer?: JobAnswer; // Once it is here the AI is not called again: the step goes on with the checks.
   attemptId?: string;
-  push?: RepoPush[]; // Absent from the start of a call until its checks.
+  push?: RepoPush[]; // Absent from the start of a call until its checks, and again when a later check could read nothing.
   // Of a step that pushes: how its last call left each repository, with a mark of what is not committed. Empty when that could not be
   // read, absent from the start of a call until its end, and so after a hub that died in it.
   leftAt?: Record<string, { head: string; mark: string }>;
@@ -353,6 +353,8 @@ export type StepState = {
   limitSince?: number; // When the limit wait began that no completed call has ended yet.
   loop?: LoopState;
   job?: JobState;
+  // What an AI task asked and the person answered, for as long as no call has had it: the approval of its push was taken back first.
+  unheard?: NonNullable<JobState['resume']>;
   // taskId: the task that waited for the answer; without one the step did.
   strayAnswers?: StrayAnswer[];
   needAnswers?: NeedAnswer[];

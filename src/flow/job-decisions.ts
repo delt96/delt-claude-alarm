@@ -1,7 +1,7 @@
 import { FlowError } from './errors.js';
 import { isPush } from './job-rules.js';
-import { findRepo, runRepos, setRepoGit } from './run-repos.js';
-import type { FlowRun, JobState, MergeReview, Pause, PushStatus, ReviewFinding, StepNode, StepState } from './types.js';
+import { findRepo, recordedCommits, runRepos, setRepoGit } from './run-repos.js';
+import type { Attempt, FlowRun, JobState, MergeReview, Pause, PushStatus, ReviewFinding, StepNode, StepState } from './types.js';
 
 type JobPause = Extract<Pause, { kind: 'job' }>;
 type Choice = 'job_answer' | 'job_retest' | 'continue' | 'recheck' | 'retry' | 'skip' | 'abort';
@@ -77,13 +77,38 @@ export function settleMerged(run: FlowRun, nodeId: string): void {
   delete job.merged;
 }
 
+/** head: where the commits of a call have left a repository. */
+export type MadeWork = { head: string; commits: string[] };
+
+export function recordMade(run: FlowRun, call: Attempt, repoId: string, { head, commits }: MadeWork): void {
+  const known = recordedCommits(run, repoId);
+  const made = commits.filter((hash) => !known.has(hash));
+  const work = call.repoWork?.[repoId];
+  if (!work) {
+    call.checkpoint.commits.push(...made);
+    return;
+  }
+  work.commits.push(...made);
+  work.status = work.commits.length > 0 ? 'committed' : 'unchanged';
+  findRepo(run, repoId)!.confirmedHead = head;
+}
+
+/** Keeps what would go with the state of a step whose approval is taken back: what its calls have done, and an answer none has had. */
+export function keepPass(run: FlowRun, nodeId: string, made: Record<string, MadeWork> = {}): void {
+  const step = run.steps[nodeId];
+  settleMerged(run, nodeId);
+  const call = step.attempts.filter(({ side, role }) => !side && role !== 'review').at(-1);
+  if (call) for (const [repoId, work] of Object.entries(made)) recordMade(run, call, repoId, work);
+  if (step.job?.resume?.comment !== undefined) step.unheard = step.job.resume;
+}
+
 export function skipReason({ why, reason = '' }: JobPause): string {
   return why === 'stopped' ? `AI 작업이 멈춘 뒤 건너뜀(${reason.split('\n')[0]})` : '푸시가 끝나지 않은 채 건너뜀';
 }
 
 export const UNCHECKED_PUSH = '푸시 상태를 확인하지 못함';
 
-/** Whether a call of the step went out that nobody has looked at since: it can have pushed. */
+/** Whether a call of the step went out that could have pushed, and nobody knows whether it did */
 const isUnchecked = (job: JobState | undefined): boolean => job !== undefined && job.push === undefined;
 
 const named = (job: JobState | undefined, status: PushStatus) =>

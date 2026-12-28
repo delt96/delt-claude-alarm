@@ -14,7 +14,7 @@ import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { countProblems, settleRulings } from './guide.js';
 import {
-  acceptEarlyPush, acceptedDetail, answerJob, endDetail, fixFindings, leaveFindings, requireChoice, retryJob, settleMerged, skipNote, skipReason,
+  acceptEarlyPush, acceptedDetail, answerJob, endDetail, fixFindings, keepPass, leaveFindings, requireChoice, retryJob, settleMerged, skipNote, skipReason,
 } from './job-decisions.js';
 import { approvalBefore, approvalOf, canReworkTo, isPush, mergeReviewerBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { clearMcpFiles } from './job-tools.js';
@@ -2374,8 +2374,7 @@ export class FlowEngine extends EventEmitter {
         }
         // The approval step comes to its stop again, so only a person can let the push go on from here.
         this.write(runId, (r) => {
-          // A call may have merged what others made, and what the step knows of it goes with the step.
-          settleMerged(r, nodeId);
+          keepPass(r, nodeId, outcome.made);
           this.reworkInPlace(r, nodeId, approval, {
             nodeId: approval, visit: approvalOf(run, node)?.visit ?? 0, action: 'approval_lapsed', by: 'auto', detail: outcome.detail,
           });

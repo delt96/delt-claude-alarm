@@ -44,11 +44,11 @@ type FolderOps = Pick<WorktreeOps, 'isMerging' | 'readChanges'>;
 /** What stands in a worktree beside its HEAD. mark: another one for any other content, also of the same files. */
 export async function readFolder(wt: FolderOps, worktree: string, head: string): Promise<{ unfinished: Unfinished | null; mark: string }> {
   const merging = await wt.isMerging(worktree);
-  const { tree, files: changed, stagedOnly } = await wt.readChanges(worktree, head) ?? { tree: null, files: [], stagedOnly: [] };
+  const { tree, files: changed, stagedOnly, stagedBlobs } = await wt.readChanges(worktree, head) ?? { tree: null, files: [], stagedOnly: [], stagedBlobs: [] };
   const files = [...new Set([...changed.map((file) => file.path), ...stagedOnly])];
   return {
     unfinished: merging || files.length > 0 ? { merging, files: files.slice(0, FILES_SENT), fileCount: files.length } : null,
-    mark: JSON.stringify([merging, tree, stagedOnly]),
+    mark: JSON.stringify([merging, tree, stagedOnly, stagedBlobs]),
   };
 }
 

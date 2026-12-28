@@ -15,6 +15,13 @@ import { git, restartMulti } from './helpers/flow-multi-fixture.js';
 const lapses = (run: FlowRun) => run.decisions.filter((d) => d.action === 'approval_lapsed');
 const pushCalls = (fx: JobFixture) => fx.jobCalls().filter(({ brief }) => brief.includes('push 단계에서 할 일')).length;
 
+/** Stages the text for a file whose working content is another one, always the same. */
+function stage(fx: JobFixture, text: string): void {
+  put(fx.wt('be'), 'be.txt', text);
+  git(fx.wt('be'), 'add', 'be.txt');
+  put(fx.wt('be'), 'be.txt', 'working\n');
+}
+
 function assertLapsed(fx: JobFixture, run: FlowRun, detail: RegExp): void {
   approvalOf(run);
   assert.deepEqual([lapses(run).length, pushCalls(fx), run.steps.push.status, run.steps.push.job], [1, 1, 'pending', undefined]);
@@ -75,9 +82,14 @@ describe('what changes between two calls of a push is approved anew', { concurre
       fx.teammate('be', 'be.txt', 'theirs\n');
       startMerge(fx, 'be');
     }, /^be: 앞 호출이 끝난 뒤 작업 폴더가 바뀜\(끝나지 않은 병합이 있음\)$/],
+    // The call has left the same files changed, with other content staged.
+    ['a staged content', (fx: JobFixture) => stage(fx, 'by hand\n'), /^be: 앞 호출이 끝난 뒤 작업 폴더가 바뀜\(커밋하지 않은 변경이 있음: be\.txt\)$/],
   ] as const) test(`${name} that is not committed`, async (t) => {
     const fx = setupJob(t);
-    await fx.runTo('push', { job: () => FAILED });
+    await fx.runTo('push', { job: () => {
+      if (name === 'a staged content') stage(fx, 'by the call\n');
+      return FAILED;
+    } });
     act(fx);
     await fx.resolve('push', 'retry');
     assertLapsed(fx, await fx.stopped(), detail);

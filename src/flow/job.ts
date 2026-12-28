@@ -1,6 +1,6 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError } from './agents.js';
-import { UNCHECKED_PUSH, skipNote } from './job-decisions.js';
+import { UNCHECKED_PUSH, recordMade, skipNote, type MadeWork } from './job-decisions.js';
 import { isPush, seenAtApproval } from './job-rules.js';
 import { PUSH_NAME, copyDocuments, jobDocument, pushLine, unreadLines, unreadNote } from './job-result.js';
 import { NO_REVIEW, fixSection, reviewMerges, takenOver } from './job-review.js';
@@ -107,6 +107,14 @@ function repoTable(run: FlowRun, node: StepNode, repos: JobBrief['repos']): stri
   ].join('\n');
 }
 
+const askedAndAnswered = ({ reason, comment }: NonNullable<JobState['resume']>) =>
+  join([`## 멈춘 이유\n${reason}`, comment === undefined ? '' : `## 사용자의 답\n${comment}`]);
+
+const unheardSection = (unheard: NonNullable<JobState['resume']>) => join([
+  '# 앞 호출의 물음과 사용자의 답\n이 단계의 앞 호출이 멈춰 물었고 사용자가 답했다. 그 뒤 저장소가 바뀌어 사용자가 반영을 다시 승인했다. 승인한 뒤에도 이 답을 따른다.',
+  askedAndAnswered(unheard),
+]);
+
 function resumeSection({ job, attempts }: StepState, push: RepoPush[], photosAt: (at: number) => string): string {
   const { resume, fix, fixing } = job!;
   const findings = fix ?? fixing;
@@ -114,11 +122,9 @@ function resumeSection({ job, attempts }: StepState, push: RepoPush[], photosAt:
   // Nothing was left undone when a review sends back a finished answer.
   if (fix && !resume && last?.outcome === 'completed') return fixSection(fix);
   const reason = resume?.reason ?? last?.error ?? '앞의 호출이 답을 남기지 못하고 끝남';
-  const comment = resume?.comment;
   return join([
     '# 이어서 하기\n이 단계의 앞 호출이 일을 끝내지 못했다. 작업 폴더의 지금 상태를 확인하고, 이미 된 것은 다시 하지 않고 남은 것만 한다.',
-    `## 멈춘 이유\n${reason}`,
-    comment === undefined ? '' : `## 사용자의 답\n${comment}`,
+    askedAndAnswered({ ...resume, reason }),
     resume?.at === undefined ? '' : photosAt(resume.at),
     `## 허브가 확인한 푸시 상태\n${push.map(pushLine).join('\n')}`,
     findings ? fixSection(findings) : '',
@@ -136,7 +142,7 @@ function formerAnswer(answer: JobAnswer): string {
 export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: JobBrief): string {
   const run = ctx.run();
   const { node } = ctx;
-  const { job } = run.steps[node.id];
+  const { job, unheard } = run.steps[node.id];
   // A conversation that is taken up in a later pass has not heard of the new work, nor has one that a failed call did not reach.
   const told = resumed && job?.told === true;
   return join([
@@ -148,7 +154,7 @@ export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: Job
     ownInstruction(node),
     told || !job?.answer ? '' : formerAnswer(job.answer),
     // Told anew, the work comes with the photos of every answer.
-    push ? resumeSection(run.steps[node.id], push, (at) => (told ? ctx.photos(at) : '')) : '',
+    push ? resumeSection(run.steps[node.id], push, (at) => (told ? ctx.photos(at) : '')) : unheard ? unheardSection(unheard) : '',
     JOB_FORMAT,
     isPush(node) ? '' : '이 단계에서는 푸시하지 않는다.',
   ]);
@@ -239,7 +245,9 @@ async function callJob(
           if (begun) {
             const { startHeads, startRemotes, ...sources } = begun;
             Object.assign(s, sources);
-            s.job = { startHeads, ...(startRemotes && { startRemotes }) };
+            // Told again until a call has answered, like any other answer.
+            s.job = { startHeads, ...(startRemotes && { startRemotes }), ...(s.unheard && { resume: s.unheard }) };
+            delete s.unheard;
             // The count goes on over the passes, and each pass may fix as often as the first.
             s.reworkExtra = s.reworkCount;
           }
@@ -281,7 +289,7 @@ async function readStartRemotes(ctx: StepContext): Promise<Record<string, string
 }
 
 const changeLines = (found: Record<string, string[]>) => Object.entries(found).flatMap(([repoId, changes]) => changes.map((change) => `${repoId}: ${change}`));
-const lapsed = (changes: string[]): StepOutcome => ({ type: 'lapsed', detail: changes.join(' · ') });
+const lapsed = (changes: string[], made?: Record<string, MadeWork>): StepOutcome => ({ type: 'lapsed', detail: changes.join(' · '), ...(made && { made }) });
 
 /**
  * What in the repositories is not as the push was approved. The remotes are left out: the step itself merges what has come to them
@@ -329,6 +337,18 @@ async function sinceLastCall(ctx: StepContext): Promise<string[]> {
     ];
   });
   return changeLines(found);
+}
+
+/** What the calls of this pass have committed, in the repositories where all of it still stands */
+async function madeByCalls(ctx: StepContext): Promise<Record<string, MadeWork>> {
+  const { startHeads, leftAt = {} } = jobOf(ctx);
+  const found = await inEveryRepo(runRepos(ctx.run()), async ({ repoId, worktree }) => {
+    const head = leftAt[repoId]?.head;
+    const start = startHeads[repoId];
+    if (head === undefined || !(await ctx.wt.isAncestor(worktree!, start, head)) || !(await ctx.wt.isAncestor(worktree!, head, 'HEAD'))) return undefined;
+    return { head, commits: (await ctx.wt.branchCommits(worktree!, start, head)).map(({ hash }) => hash) };
+  });
+  return Object.fromEntries(Object.entries(found).flatMap(([repoId, work]) => (work ? [[repoId, work]] : [])));
 }
 
 async function firstCall(ctx: StepContext): Promise<StepOutcome | null> {
@@ -508,6 +528,8 @@ const LOST: ReadonlySet<Ownership> = new Set<Ownership>(['other_folder', 'discon
 
 /** Reads every remote and records what is there. An unread one is no stop by itself. */
 async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { stop: StepOutcome }> {
+  // What an earlier check has found must not read as the present state.
+  const unread = (stop: StepOutcome) => ({ stop: ctx.progress((s) => { delete s.job!.push; }) ? stop : STALE });
   const run = ctx.run();
   const all = runRepos(run);
   let repos: RepoCheck[];
@@ -518,11 +540,11 @@ async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { s
       const state = branches[repoId];
       return state !== 'ok' && LOST.has(state) ? [`${nameIn(run, repoId)}${OWNERSHIP_PROBLEM[state]}: ${worktree}`] : [];
     });
-    if (lost.length > 0) return { stop: repoStop(`AI 작업의 결과를 확인할 수 없음: ${lost.join('\n')}`) };
+    if (lost.length > 0) return unread(repoStop(`AI 작업의 결과를 확인할 수 없음: ${lost.join('\n')}`));
     const found = await inEveryRepo(all, (repo) => checkRepo(ctx, repo, branches[repo.repoId]));
     repos = all.map(({ repoId }) => found[repoId]);
   } catch (err) {
-    return { stop: checkFailed(`푸시 상태를 확인하지 못함: ${messageOf(err)}`) };
+    return unread(checkFailed(`푸시 상태를 확인하지 못함: ${messageOf(err)}`));
   }
   if (!ctx.progress((s, r) => {
     const { earlyAccepted } = s.job!;
@@ -553,8 +575,8 @@ async function tellPush(ctx: StepContext, stop: StepOutcome): Promise<StepOutcom
   const told = 'stop' in checked ? checked.stop : undefined;
   if (told?.type === 'stale') return STALE;
   const early = told?.type === 'pause' && told.pause.kind === 'job' ? told.pause.push : undefined;
-  // Any other stop means that nothing was read, and what is saved is from before.
-  const unread = told && !early ? [] : jobOf(ctx).push!.filter(({ repoId, status }) => status === 'unread' && !early?.some((push) => push.repoId === repoId));
+  // No push state is there after any other stop: nothing could be read.
+  const unread = (jobOf(ctx).push ?? []).filter(({ repoId, status }) => status === 'unread' && !early?.some((push) => push.repoId === repoId));
   return { type: 'pause', pause: { ...stop.pause, ...(early && { pushedEarly: early }), ...(unread.length > 0 && { unread }) } };
 }
 
@@ -568,13 +590,12 @@ async function nextCall(ctx: StepContext): Promise<StepOutcome | null> {
   const checked = await checkOutside(ctx);
   if ('stop' in checked) return checked.stop;
   if (isPush(ctx.node)) {
-    let changed: string[];
     try {
-      changed = await sinceLastCall(ctx);
+      const changed = await sinceLastCall(ctx);
+      if (changed.length > 0) return lapsed(changed, await madeByCalls(ctx));
     } catch (err) {
       return checkFailed(`작업 폴더를 확인하지 못함: ${messageOf(err)}`);
     }
-    if (changed.length > 0) return lapsed(changed);
   }
   return callJob(ctx, checked.repos, { push: checked.repos.map(({ push }) => push) });
 }
@@ -620,19 +641,9 @@ async function recordWork(ctx: StepContext, repos: RepoCheck[]): Promise<StepOut
     delete s.job!.fixing;
     delete s.job!.merged;
     const attempt = s.attempts.find(({ id }) => id === attemptId)!;
-    for (const { repoId, repo, head } of repos) {
-      const known = recordedCommits(r, repoId);
-      const commits = made[repoId].filter((hash) => !known.has(hash));
-      const { mergedUpstream, mergedUnread } = repo;
+    for (const { repoId, repo: { mergedUpstream, mergedUnread }, head } of repos) {
       setRepoGit(r, repoId, { mergedUpstream, mergedUnread });
-      const work = attempt.repoWork?.[repoId];
-      if (!work) {
-        attempt.checkpoint.commits.push(...commits);
-        continue;
-      }
-      work.commits.push(...commits);
-      work.status = work.commits.length > 0 ? 'committed' : 'unchanged';
-      findRepo(r, repoId)!.confirmedHead = head;
+      recordMade(r, attempt, repoId, { head, commits: made[repoId] });
     }
   }) ? null : STALE;
 }

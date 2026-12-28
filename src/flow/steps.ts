@@ -4,6 +4,7 @@ import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult }
 import { mainPath, reviewTargetOf } from './definition.js';
 import { GUIDE_MARK, GUIDE_RULE, countProblems, findingsText, settleRulings } from './guide.js';
 import { jobStep } from './job.js';
+import type { MadeWork } from './job-decisions.js';
 import { pushReport } from './job-result.js';
 import { earlierSection, judgeSection, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
 import { mergeWaits } from './limit-wait.js';
@@ -43,7 +44,8 @@ export type StepOutcome =
   | { type: 'fail'; error: string }
   | { type: 'rework'; to: string; findings: ReviewFinding[]; save?: SaveRulings }
   | { type: 'skip'; visit: number; detail: string } // As a person chose at the stop of that visit.
-  | { type: 'lapsed'; detail: string } // The push was approved for something else than what is there now.
+  // The push was approved for something else than what is there now. made: by repository, what its calls had committed until then.
+  | { type: 'lapsed'; detail: string; made?: Record<string, MadeWork> }
   | { type: 'stale' }
   | { type: 'idle' };
 

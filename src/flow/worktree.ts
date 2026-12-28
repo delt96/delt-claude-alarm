@@ -823,21 +823,21 @@ async function workingTree(worktree: string): Promise<string> {
   }
 }
 
-// The paths whose staged content is in none of these trees or commits: a new index would lose it for good.
-async function stagedOutside(worktree: string, trees: string[]): Promise<string[]> {
-  let left: Set<string> | undefined;
+// The paths whose staged content is in none of these trees or commits, with its blob: a new index would lose it for good.
+async function stagedOutside(worktree: string, trees: string[]): Promise<Map<string, string>> {
+  let left: Map<string, string> | undefined;
   for (const tree of trees) {
     const fields = (await git(worktree, 'diff-index', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z', tree, '--')).split('\0');
-    const differs = new Set<string>();
+    const differs = new Map<string, string>();
     for (let index = 0; index + 1 < fields.length; index += 2) {
       const [, , from, to] = fields[index].split(' ');
       // All zeros: taken out of the index, or in conflict there.
-      if (from !== to && !/^0+$/.test(to)) differs.add(fields[index + 1]);
+      if (from !== to && !/^0+$/.test(to)) differs.set(fields[index + 1], to);
     }
-    left = left ? new Set([...left].filter((name) => differs.has(name))) : differs;
-    if (left.size === 0) return [];
+    left = left ? new Map([...left].filter(([name]) => differs.has(name))) : differs;
+    if (left.size === 0) break;
   }
-  return [...left ?? []];
+  return left ?? new Map();
 }
 
 const STAGED_LISTED_MAX = 10;
@@ -849,18 +849,21 @@ export function stagedProblem(files: string[]): string {
 
 const CHANGE: Record<string, StrayFile['change']> = { A: 'added', D: 'deleted' };
 
-/** The working files as a tree when they differ from head, and what differs. stagedOnly: files staged with content that is in neither. */
+/**
+ * The working files as a tree when they differ from head, and what differs. stagedOnly: files staged with content that is in neither,
+ * and stagedBlobs that content.
+ */
 export async function readChanges(
   worktree: string, head: string,
-): Promise<{ tree: string; files: StrayFile[]; stagedOnly: string[] } | null> {
+): Promise<{ tree: string; files: StrayFile[]; stagedOnly: string[]; stagedBlobs: string[] } | null> {
   // Without the option, status writes the shared index anew.
   if (!(await git(worktree, '--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all'))) return null;
   const tree = await workingTree(worktree);
   const fields = (await git(worktree, 'diff-tree', '-r', '--no-renames', '--name-status', '-z', head, tree, '--')).split('\0');
   const files: StrayFile[] = [];
   for (let index = 0; index + 1 < fields.length; index += 2) files.push({ change: CHANGE[fields[index]] ?? 'changed', path: fields[index + 1] });
-  const stagedOnly = await stagedOutside(worktree, [head, tree]);
-  return files.length > 0 || stagedOnly.length > 0 ? { tree, files, stagedOnly } : null;
+  const staged = await stagedOutside(worktree, [head, tree]);
+  return files.length > 0 || staged.size > 0 ? { tree, files, stagedOnly: [...staged.keys()], stagedBlobs: [...staged.values()] } : null;
 }
 
 export async function commitParts(worktree: string, commit: string): Promise<{ tree: string; parents: string[] }> {
@@ -906,7 +909,7 @@ export async function commitTree(
 export async function matchIndex(worktree: string, commit: string, from?: string): Promise<void> {
   if (from !== undefined) {
     const lost = await stagedOutside(worktree, [from, commit]);
-    const files = lost.length > 0 ? await stagedOutside(worktree, [from, commit, await workingTree(worktree)]) : [];
+    const files = lost.size > 0 ? [...(await stagedOutside(worktree, [from, commit, await workingTree(worktree)])).keys()] : [];
     if (files.length > 0) throw new FlowError('conflict', stagedProblem(files));
   }
   await git(worktree, 'read-tree', '--reset', commit);

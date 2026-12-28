@@ -82,6 +82,19 @@ describe('a source folder that changed hides no push', { concurrency: 4 }, () =>
     assert.deepEqual([changeOf(other).kind, changeOf(other).pushedEarly, other.steps.test.job!.push!.length], ['repo_changed', undefined, 2]);
   });
 
+  test('what was read before is not shown as the present state when nothing can be read now', async (t) => {
+    const fx = setupJob(t);
+    await fx.runTo('test', { job: () => ({ status: 'stopped', reason: '?' }) });
+    assert.equal(fx.run().steps.test.job!.push!.length, 2);
+    put(fx.paths.fe, 'README.md', 'changed\n');
+    fx.at('before', 'headOf', () => { throw new Error('locked'); });
+    await fx.decide('test', 'job_answer', { comment: '계속' });
+    const run = await fx.stopped();
+    assert.deepEqual([changeOf(run).kind, changeOf(run).unread, changeOf(run).pushedEarly, run.steps.test.job!.push], ['repo_changed', undefined, undefined, undefined]);
+    await fx.resolve('test', 'abort');
+    assert.equal(last(fx.run(), 'abort').detail, UNCHECKED);
+  });
+
   test('a remote that could not be read is told in the stop, and by what ends the run there', async (t) => {
     let down = false;
     const fx = setupJob(t, { remote: { readRemote: async (...args) => (down ? { ok: false, error: 'offline' } : remoteOps.readRemote(...args)) } });
