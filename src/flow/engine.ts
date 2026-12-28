@@ -2373,9 +2373,13 @@ export class FlowEngine extends EventEmitter {
           return false;
         }
         // The approval step comes to its stop again, so only a person can let the push go on from here.
-        this.write(runId, (r) => this.reworkInPlace(r, nodeId, approval, {
-          nodeId: approval, visit: approvalOf(run, node)?.visit ?? 0, action: 'approval_lapsed', by: 'auto', detail: outcome.detail,
-        }));
+        this.write(runId, (r) => {
+          // A call may have merged what others made, and what the step knows of it goes with the step.
+          settleMerged(r, nodeId);
+          this.reworkInPlace(r, nodeId, approval, {
+            nodeId: approval, visit: approvalOf(run, node)?.visit ?? 0, action: 'approval_lapsed', by: 'auto', detail: outcome.detail,
+          });
+        });
         return true;
       }
       case 'skip': {

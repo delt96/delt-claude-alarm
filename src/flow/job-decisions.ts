@@ -86,15 +86,23 @@ export const UNCHECKED_PUSH = '푸시 상태를 확인하지 못함';
 /** Whether a call of the step went out that nobody has looked at since: it can have pushed. */
 const isUnchecked = (job: JobState | undefined): boolean => job !== undefined && job.push === undefined;
 
+const named = (job: JobState | undefined, status: PushStatus) =>
+  (job?.push ?? []).filter((entry) => entry.status === status).map(({ repoId }) => repoId).join(', ');
+
+/** What the hub could not look at after the last call of the step */
+function unseenNotes(job: JobState | undefined): string[] {
+  const unread = named(job, 'unread');
+  return [...(unread ? [`원격을 확인하지 못함: ${unread}`] : []), ...(isUnchecked(job) ? [UNCHECKED_PUSH] : [])];
+}
+
 /** For the record of what ends a run at this step */
-export const endDetail = (step: StepState | undefined): { detail?: string } => (isUnchecked(step?.job) ? { detail: UNCHECKED_PUSH } : {});
+export function endDetail(step: StepState | undefined): { detail?: string } {
+  const notes = unseenNotes(step?.job);
+  return notes.length > 0 ? { detail: notes.join(' · ') } : {};
+}
 
 /** The reason of a skip, with what stays undone and what the hub could not look at */
 export function skipNote(node: StepNode, reason: string, job: JobState | undefined): string {
-  const named = (status: PushStatus) => (job?.push ?? []).filter((entry) => entry.status === status).map(({ repoId }) => repoId).join(', ');
-  const left = isPush(node) ? named('not_pushed') : '';
-  const unread = named('unread');
-  return [
-    reason, ...(left ? [`올라가지 않음: ${left}`] : []), ...(unread ? [`원격을 확인하지 못함: ${unread}`] : []), ...(isUnchecked(job) ? [UNCHECKED_PUSH] : []),
-  ].join(' · ');
+  const left = isPush(node) ? named(job, 'not_pushed') : '';
+  return [reason, ...(left ? [`올라가지 않음: ${left}`] : []), ...unseenNotes(job)].join(' · ');
 }

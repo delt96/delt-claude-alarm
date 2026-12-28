@@ -2,6 +2,7 @@
 import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { remoteOps } from '../src/flow/remote.js';
 import type { FlowRun, Pause } from '../src/flow/types.js';
 import { FakeAgent, deferred, linearDef } from './helpers/flow-engine-fixture.js';
 import { FAILED, approvalOf, dieIn, implementNode, jobNode, jobPause, put, setupJob, startMerge } from './helpers/flow-job-fixture.js';
@@ -79,6 +80,33 @@ describe('a source folder that changed hides no push', { concurrency: 4 }, () =>
 
     const other = await fx.runTo('test', { job: () => put(fx.paths.fe, 'README.md', 'again\n') });
     assert.deepEqual([changeOf(other).kind, changeOf(other).pushedEarly, other.steps.test.job!.push!.length], ['repo_changed', undefined, 2]);
+  });
+
+  test('a remote that could not be read is told in the stop, and by what ends the run there', async (t) => {
+    let down = false;
+    const fx = setupJob(t, { remote: { readRemote: async (...args) => (down ? { ok: false, error: 'offline' } : remoteOps.readRemote(...args)) } });
+    const act = (change: boolean) => () => {
+      if (change) put(fx.paths.fe, 'README.md', `changed ${fx.run().id}\n`);
+      down = true;
+      return { status: 'stopped' as const, reason: '?' };
+    };
+    for (const [change, end] of [[true, 'abort'], [false, 'cancel']] as const) {
+      down = false;
+      const run = await fx.runTo('test', { job: act(change) });
+      if (change) assert.deepEqual([changeOf(run).pushedEarly, changeOf(run).unread!.map(({ repoId, error }) => [repoId, error])], [undefined, [['be', 'offline']]]);
+      if (end === 'abort') await fx.resolve('test', 'abort');
+      else await fx.engine.cancel(run.id);
+      assert.equal(last(fx.run(), end).detail, '원격을 확인하지 못함: be');
+    }
+
+    down = false;
+    const failed = await fx.runTo('test', { job: () => {
+      act(true)();
+      return { result: { ...FAILED.result, terminationConfirmed: false } };
+    } });
+    const { pause } = failed.steps.test;
+    assert.ok(pause?.kind === 'failure');
+    assert.match(pause.error, /원래 폴더가 단계를 시작할 때와 다름\n원격을 읽지 못해, 승인 없이 올라간 커밋이 있는지 확인하지 못했다\.\n- be: offline$/);
   });
 
   test('a call that failed as well tells all of it, also when its end is not confirmed', async (t) => {
