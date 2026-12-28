@@ -262,6 +262,9 @@ test('an approval that the hub took back says so in the conversation and on the 
   assert.match(told, /^Approve the push Hub: approval taken back, a repository changed after it · be: HEAD <b data-evil> · fe: 커밋하지 않은 변경이 있음: a\.txt$/);
   assert.equal(row(page, 'Approval taken back'), 'be: HEAD <b data-evil> fe: 커밋하지 않은 변경이 있음: a.txt');
   assert.equal(page.$('[data-evil]'), null);
+  run.decisions[1].detail = 'be: a · b.txt · fe: c.txt';
+  const reasons = (await openRun(run)).$('#runCards .facts').innerHTML;
+  assert.match(reasons, />be: a · b\.txt<.*<br>.*>fe: c\.txt</, 'a file name is not a reason of its own');
 
   run.decisions.push({ nodeId: 'ok', visit: 3, action: 'job_retest', reworkTo: 'test', active: true, at: run.createdAt + 27 });
   assert.equal(row(await openRun(run), 'Approval taken back'), '', 'something has been decided since');
@@ -368,9 +371,13 @@ test('a changed source folder comes with what is on the remotes', async () => {
   assert.equal(row(early, 'There before you approved'), 'fe origin/main feremote Going on asks about these commits once more');
   assert.match(early.text('#runCards'), /C:\/src\/be/);
   assert.doesNotMatch(early.text('#runCards'), /AI pushed/);
-  const unread = await openRun(stoppedAt('test', changed, { push: [pushOf('fe', 'unread', { remote: null, error: 'x' })] }));
+  const lost = [pushOf('fe', 'unread', { remote: null, error: 'timed out <b data-evil>' })];
+  const unread = await openRun(stoppedAt('test', { ...changed, unread: lost }, { push: [pushOf('be', 'none'), ...lost] }));
   assert.equal(row(unread, 'There before you approved'), '');
-  assert.match(unread.text('#runCards'), /Remote not read: fe/);
+  assert.equal(row(unread, 'Target branch'), 'Remote not read: fe (timed out <b data-evil>)');
+  assert.equal(unread.$('[data-evil]'), null);
+  const old = await openRun(stoppedAt('push', changed, { push: [pushOf('be', 'not_pushed'), ...lost] }));
+  assert.equal(row(old, 'Target branch'), 'Not known whether anything was pushed', 'nothing was read this time, and what is saved is from before');
   assert.match((await openRun(stoppedAt('test', changed, {}))).text('#runCards'), /Not known whether anything was pushed/);
   const plain = await openRun(stoppedAt('impl', changed, undefined));
   assert.deepEqual(names(plain), ['Repository']);
@@ -527,19 +534,38 @@ test('what the hub recorded with the end of an AI task stands where the person l
   }
   assert.equal(await told(at('skip', 'why', 'final')), 'Final review You skipped it', 'as in a routine without an AI task');
 
-  const ended = async (status: string, job: object | undefined, nodeId = 'push') => {
+  const ended = async (stepStatus: string, job: object | undefined, nodeId = 'push', action = stepStatus === 'cancelled' ? 'cancel' : 'abort') => {
     const run = stoppedAt(nodeId, NOT_PUSHED, job);
     delete run.steps[nodeId].pause;
-    run.steps[nodeId].status = status;
-    Object.assign(run, { status, current: null, finishedAt: run.updatedAt + 5 });
+    run.steps[nodeId].status = stepStatus;
+    run.decisions = [{ ...at(action, undefined, nodeId), at: run.createdAt + 60 }];
+    Object.assign(run, { status: action === 'cancel' ? 'cancelled' : 'aborted', current: null, finishedAt: run.updatedAt + 5 });
     const page = await openRun(run);
     return [page.text('#runCards .ended'), page.text(`#stepsList li[data-node="${nodeId}"]`)];
   };
-  for (const status of ['cancelled', 'aborted']) {
-    for (const text of [...await ended(status, {}), ...await ended(status, {}, 'test')]) assert.match(text, /Not known whether anything was pushed/, status);
-    for (const text of await ended(status, { push: [pushOf('be', 'not_pushed'), pushOf('fe', 'unread', { remote: null })] })) assert.match(text, /Not pushed: be.*Remote not read: fe/);
-    for (const text of await ended(status, undefined)) assert.doesNotMatch(text, /Not known/);
+  // The engine leaves a step that has failed as it is when the run is ended there.
+  for (const [status, action] of [['cancelled', 'cancel'], ['aborted', 'abort'], ['failed', 'abort'], ['failed', 'cancel'], ['failed', 'release']]) {
+    const why = `${status} ${action}`;
+    const push = [pushOf('be', 'not_pushed'), pushOf('fe', 'unread', { remote: null })];
+    for (const text of [...await ended(status, {}, 'push', action), ...await ended(status, {}, 'test', action)]) assert.match(text, /Not known whether anything was pushed/, why);
+    for (const text of await ended(status, { push }, 'push', action)) assert.match(text, /Not pushed: be.*Remote not read: fe/, why);
+    for (const text of await ended(status, undefined, 'push', action)) assert.doesNotMatch(text, /Not known/, why);
   }
+});
+
+test('a stop of the push says that the approval can be asked again', async () => {
+  const again = /If a repository has changed meanwhile, trying again asks for your approval first/;
+  const failure = { kind: 'failure', error: 'x' };
+  const card = async (nodeId: string, pause: object, job: object | undefined) => (await openRun(stoppedAt(nodeId, pause, job))).text('#runCards');
+  for (const pause of [NOT_PUSHED, failure, { kind: 'recovery', reason: 'x' }]) assert.match(await card('push', pause, { leftAt: {} }), again);
+  assert.match(await card('push', failure, undefined), again, 'before the first call it is compared with the approval');
+  assert.doesNotMatch(await card('push', failure, {}), again, 'the hub died in the call, so there is nothing to compare with');
+  assert.doesNotMatch(await card('test', failure, { leftAt: {} }), again);
+  assert.doesNotMatch(await card('push', STOPPED, { leftAt: {} }), again, 'there is nothing to try again');
+
+  const note = async (nodeId: string) => (await openRun(stoppedAt(nodeId, STOPPED, { leftAt: {} }))).text('#sayNext');
+  assert.equal(await note('push'), 'The AI goes on with your answer. If a repository has changed meanwhile, your approval is asked for first, and the AI gets the answer after it');
+  assert.equal(await note('test'), 'The AI goes on in the same session with your answer');
 });
 
 test('a skip says once that the push state is not known', async () => {
