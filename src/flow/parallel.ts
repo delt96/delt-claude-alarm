@@ -61,6 +61,8 @@ function asTaskPause(body: PauseBody): { status: TaskState['status']; pause: Tas
       return { status: 'awaiting', pause: { kind: 'conductor_ask', findings: body.findings, rulings: body.rulings, summary: body.summary } };
     case 'stray_changes':
       return { status: 'awaiting', pause: body };
+    case 'needs_person':
+      return { status: 'awaiting', pause: { kind: 'needs_person', need: body.need, without: body.without } };
     case 'failure':
       return { status: 'failed', pause: body };
     default:

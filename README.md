@@ -115,6 +115,7 @@ A routine takes one request through several steps (design, plan, implement, revi
 - **An approval**: what there is to approve, with the rounds of its review. **Approve** it, or press **Request changes**, say what has to change and pick the step to go back to.
 - **A usage limit**: wait and let it continue by itself after the reset, or go on at once with another model, past the limit or, for a review step, without that review.
 - **Findings left for you**: choose **Fix** or **Keep** for each new one and send the rulings. The ones kept before are folded under **findings already kept** (see [below](#findings-kept-before)).
+- **Something only you have**, such as an account or a permission: a worker that lacks it stops its task and the card says what is needed and what can't be done without it. **Tell it and go on** lets the worker go on where it was, with what you wrote; **Go on without it** tells every later AI, and the report lists what was not checked. Don't write passwords there: the text stays in the run history. This needs a routine with a conductor.
 - **Changes outside the task**, in a run over several repositories: what changed where, to take in or to undo (see [below](#several-repositories-in-one-run)).
 - **A failure, a merge conflict, a restart of the hub, a changed source repository, or no reworks or rounds left**: the reason, and what can be done about it. A button that can't be used says why.
 

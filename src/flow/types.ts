@@ -119,6 +119,8 @@ export type Attempt = {
   // Temporary files the worker said it could not delete, and those of them the hub took out before the commit.
   leftFiles?: string[];
   setAside?: string[];
+  // What the conductor found, during this call, that only the person can give.
+  needs?: { need: string; without: string };
   denied?: Array<{ tool: string | null; detail: string }>;
   handles: AgentHandle[];
   // task id of a parallel implementation; absent elsewhere
@@ -172,6 +174,11 @@ export type StrayPause = { kind: 'stray_changes' } & StrayChanges;
 // What a person answered, one per repository, until the step has carried it out. Without approved it is only looked at again.
 export type StrayAnswer = { repoId: string; taskId?: string; approved?: { head: string; tree: string } } & Omit<StrayChanges, 'repos'>;
 
+// need: what only the person can give, such as an account. without: what cannot be done until then.
+export type NeedsPause = { kind: 'needs_person'; need: string; without: string };
+// goWithout: the person chose to go on without it.
+export type NeedAnswer = { taskId?: string; need: string; without: string; text?: string; goWithout?: true; at: number };
+
 // person on a failure: only a person goes on from it, so the conductor is not asked.
 // since: when the wait began. Absent in runs saved before it was recorded.
 export type Pause = { visit: number; since?: number; judging?: true; opinion?: Opinion } & (
@@ -186,6 +193,7 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
   | { kind: 'loop_max'; rounds: number; remaining: string[] }
   | { kind: 'stray_changes' } & StrayChanges
+  | { kind: 'needs_person'; need: string; without: string; taskId?: string }
 );
 
 export type ArtifactRecord = {
@@ -210,6 +218,7 @@ export type TaskPause = { visit: number; since?: number; judging?: true; opinion
   | LimitWait
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string }
   | { kind: 'stray_changes' } & StrayChanges
+  | NeedsPause
 );
 
 export type TaskState = {
@@ -286,6 +295,7 @@ export type StepState = {
   loop?: LoopState;
   // taskId: the task that waited for the answer; without one the step did.
   strayAnswers?: StrayAnswer[];
+  needAnswers?: NeedAnswer[];
   tasksDone: string[];
   threadRef?: ThreadRef;
   pause?: Pause;

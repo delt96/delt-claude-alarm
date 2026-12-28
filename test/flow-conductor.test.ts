@@ -102,7 +102,7 @@ test('the schemas follow the strict structured output rules', () => {
       check(schema.items);
     }
   }
-  assert.deepEqual(Object.keys(CONDUCTOR_SCHEMAS).sort(), ['brief', 'findings', 'next']);
+  assert.deepEqual(Object.keys(CONDUCTOR_SCHEMAS).sort(), ['ask', 'brief', 'findings', 'next']);
   assert.deepEqual(CONDUCTOR_SCHEMAS.findings.properties.rulings.items.properties.action.enum, ['fix', 'keep', 'ask']);
   assert.deepEqual(CONDUCTOR_SCHEMAS.findings.properties.rulings.items.required, ['id', 'action', 'reason', 'dupOf', 'sameAs', 'changed']);
   Object.values(CONDUCTOR_SCHEMAS).forEach(check);

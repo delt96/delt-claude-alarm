@@ -913,6 +913,20 @@ function taskFixAssignee(ctx: StepContext, review: TaskReview, task: PlanTask, r
 
 const REPORT_NAME = { implement: '구현', fix: '수정' };
 
+// Told to every call that comes after an answer, so that none asks for the same again.
+export function needAnswersSection(run: FlowRun): string {
+  const answers = Object.values(run.steps).flatMap((step) => step.needAnswers ?? []);
+  if (answers.length === 0) return '';
+  return [
+    '# 필요한 것에 대한 사용자의 답',
+    ...answers.map(({ taskId, need, without, text, goWithout }) => [
+      `- ${taskId === undefined ? '' : `${taskId}: `}${need}`,
+      goWithout ? `  이것 없이 진행하기로 함.${without === '' ? '' : ` 확인하지 못하는 것: ${without}`}` : `  준비했으니 다시 확인한다.${text === undefined ? '' : ` 사용자의 말: ${text}`}`,
+    ].join('\n')),
+    '없이 진행하기로 한 것은 다시 묻거나 지적하지 않는다. 확인하지 못한 것을 확인했다고 적지 않는다.',
+  ].join('\n');
+}
+
 function reportSection(step: StepState, taskId: string): string {
   const reports = workerReports(step, taskId);
   if (reports.length === 0) return '';
@@ -1240,6 +1254,8 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
       brief: join([workHead('implement', place), context, left, placeSection(ctx.run(), place, true), taskSection(task), note, help]), writes: true,
       taskId: task.id, repoId, everyRepo: place.everyRepo, cwd: place.worktree,
       ...(typeof headBefore === 'string' && { headBefore }), keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
+      // Stopped for something the person had to give, it goes on where it was.
+      ...(attempts.at(-1)?.needs && { threads: ctx.run().steps[node.id].taskThreads?.[task.id] }),
     });
     const bad = notCompleted(c);
     if (bad || c.type !== 'ok') return bad ?? STALE;
@@ -1716,6 +1732,13 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>, p
       out.push(`| ${cell(taskId)} | ${several ? `${cell(repoOf.get(taskId))} | ` : ''}${state} | ${t.mergeCommit ? short(t.mergeCommit) : '-'} | ${cell(t.keptBranches.join(', ') || '-')} |`);
     }
     out.push('');
+  }
+  const needs = order.flatMap((id) => run.steps[id]?.needAnswers ?? []);
+  if (needs.length > 0) {
+    out.push('## 사용자에게 물은 것', '', ...needs.flatMap(({ taskId, need, without, text, goWithout }) => [
+      `- ${taskId === undefined ? '' : `${taskId}: `}${need}`,
+      goWithout ? `  - 없이 진행함${without === '' ? '' : `. 확인하지 못한 것: ${without}`}` : `  - 답함${text === undefined ? '' : `: ${text.replace(/\s*\n\s*/g, ' ')}`}`,
+    ]), '');
   }
   out.push(
     ...keptLines(run),

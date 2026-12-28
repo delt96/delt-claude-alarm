@@ -155,6 +155,18 @@ function sourceHtml(run, { pause: { repos } }) {
   return `<p>${esc(t('dock.repoNote'))}</p>${factsHtml(rows.map((row) => factHtml(t('dock.repo'), row)))}`;
 }
 
+function needHtml(run, { pause: { need, without } }) {
+  const field = `<textarea class="field" rows="2" data-need aria-label="${esc(t('dock.needField'))}" placeholder="${esc(t('dock.needPlaceholder'))}"></textarea>`;
+  return factsHtml([factHtml(t('dock.need'), asIs(need)), ...(without ? [factHtml(t('dock.without'), asIs(without))] : [])])
+    + `${field}<p class="muted">${esc(t('dock.needNote'))}</p>`;
+}
+
+// Writing it anew would break off text that is being composed.
+function fillNeed(card, text = '') {
+  const field = card.querySelector('[data-need]');
+  if (field.value !== text) field.value = text;
+}
+
 // What each kind of stop shows above its buttons
 const STOPS = {
   approve: approveHtml,
@@ -162,6 +174,7 @@ const STOPS = {
   recovery: (run, { pause }) => factsHtml([factHtml(t('dock.reason'), asIs(pause.reason))]),
   repo_changed: sourceHtml,
   stray_changes: strayHtml,
+  needs_person: needHtml,
   review_exhausted: (run, { pause }) => leftHtml(pause.findings.map((finding) => `<li>${findingHtml(finding)}</li>`)),
   loop_max: (run, { pause }) => leftHtml(pause.remaining.map((text) => `<li class="lines">${esc(text)}</li>`)),
   limit_wait: (run, stop) => limitHtml(limitOf(run, stop), (action, look) => buttonHtml(action, look, stop)),
@@ -285,8 +298,8 @@ function countSeconds(on) {
   state.askTimer = on ? setInterval(() => refreshTimes($('#runBusySince'), Date.now()), 1000) : null;
 }
 
-// Drawn anew, the open list of a select would close. What has changed comes once the focus leaves the card: see initPicks().
-const isPicking = (card) => document.activeElement?.matches('select') === true && card.contains(document.activeElement);
+// Drawn anew, the open list of a select would close and text would be broken off. What has changed comes once the focus leaves the card: see initPicks().
+const isPicking = (card) => document.activeElement?.matches('select, textarea') === true && card.contains(document.activeElement);
 
 function drawCards(run, stops) {
   const isMixed = new Set(stops.map(({ pause }) => pause.judging === true)).size > 1;
@@ -298,6 +311,7 @@ function drawCards(run, stops) {
     // It changes with the other tasks. Made anew for it, all the cards would go and with them the place that was scrolled to.
     if (stop.taskId !== undefined) setText(card.querySelector('.next'), taskNote(stop));
     if (stop.pause.kind === 'limit_wait') fillPicks(card, limitOf(run, stop));
+    if (stop.pause.kind === 'needs_person') fillNeed(card, state.needTexts[card.dataset.stop]);
     if (stop.pause.kind === 'conductor_ask') fillRulings(card, stop.pause, state.rulingPicks[card.dataset.stop], state.repeatsOpen[card.dataset.stop]);
   }
 }
@@ -515,9 +529,15 @@ export async function pressAnswer(target, runId) {
   else if (act === 'abort' && !isConfirmed(abortKey(runId, visit))) return;
   else if (act === 'use') void chooseLimit(...at, { action: act, picks: picksOf(card) }, task);
   else if (act === 'ignore') void chooseLimit(...at, { action: act }, task);
+  else if (act === 'tell') void tell(at, task, card.dataset.stop);
   else if (act === 'rule_findings') void decide(...at, act, { taskId: task, rulings: rulingsOf(runId, card) });
   else if (via === 'decision') void decide(...at, act, { taskId: task });
   else if (via === 'resolve') void resolvePause(...at, act, task);
+}
+
+async function tell(at, taskId, stop) {
+  const comment = (state.needTexts[stop] ?? '').trim();
+  if (await decide(...at, 'tell', { taskId, ...(comment && { comment }) })) delete state.needTexts[stop];
 }
 
 function pickRuling(card, button) {
@@ -557,7 +577,11 @@ function switchAuto(box) {
 function initPicks() {
   const cards = $('#runCards');
   cards.addEventListener('click', toggleRepeats);
+  cards.addEventListener('input', ({ target }) => {
+    if (target.matches('[data-need]')) state.needTexts[target.closest('.ask').dataset.stop] = target.value;
+  });
   cards.addEventListener('change', ({ target }) => {
+    if (target.matches('[data-need]')) return;
     if (target.dataset.act === 'auto') return switchAuto(target);
     const { stop } = target.closest('.ask').dataset;
     state.limitPicks[stop] = { ...state.limitPicks[stop], [target.dataset.roles]: target.value };
