@@ -27,11 +27,13 @@ export function findRepo(run: FlowRun, repoId: string): RunRepo | undefined {
   return runRepos(run).find((repo) => repo.repoId === repoId);
 }
 
+/** A key that is there but undefined is taken out. */
 export function setRepoGit(run: FlowRun, repoId: string, patch: Partial<RepoGit>): void {
   const repo = findRepo(run, repoId);
   if (!repo) throw new Error(`Repository ${repoId} is not in run ${run.id}.`);
-  if (isMultiRepo(run)) Object.assign(repo, patch);
-  else run.repoGit = { ...run.repoGit, ...patch };
+  const git: RepoGit = isMultiRepo(run) ? repo : (run.repoGit ??= {});
+  Object.assign(git, patch);
+  for (const key of Object.keys(patch) as Array<keyof RepoGit>) if (git[key] === undefined) delete git[key];
 }
 
 export function usesRepo(run: FlowRun, repoId: string): boolean {
@@ -60,6 +62,10 @@ export function commitsIn(run: FlowRun, attempt: Attempt, repoId: string): strin
   if (attempt.repoWork) return Object.hasOwn(attempt.repoWork, repoId) ? attempt.repoWork[repoId].commits : [];
   const owner = attempt.repoId ?? (isMultiRepo(run) ? undefined : run.repoId);
   return owner === repoId ? attempt.checkpoint.commits : [];
+}
+
+export function recordedCommits(run: FlowRun, repoId: string): ReadonlySet<string> {
+  return new Set(Object.values(run.steps).flatMap(({ attempts }) => attempts.flatMap((attempt) => commitsIn(run, attempt, repoId))));
 }
 
 // A call that built a task, not one that fixed it. What a call over every repository began at is in repoWork, so its role tells.

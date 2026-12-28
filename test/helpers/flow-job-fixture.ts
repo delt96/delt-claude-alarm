@@ -9,6 +9,7 @@ import { mainPath } from '../../src/flow/definition.js';
 import type { StartInput } from '../../src/flow/engine.js';
 import { findRepo } from '../../src/flow/run-repos.js';
 import type { FlowDefinition, FlowRun, JobAnswer, Pause, StepNode } from '../../src/flow/types.js';
+import { FLOW_DIR } from '../../src/shared/constants.js';
 import { JOB_DONE, linearDef, roleOf } from './flow-engine-fixture.js';
 import { commitFile, git, setupMulti, type MultiFixture, type MultiOptions } from './flow-multi-fixture.js';
 import { rulingsText, type Round } from './repeat-findings.js';
@@ -201,6 +202,9 @@ export const put = (folder: string, file: string, text = 'left\n') => fs.writeFi
 export const docOf = (run: FlowRun, nodeId: string) => run.artifacts.findLast((a) => a.nodeId === nodeId)!;
 export const pushed = (run: FlowRun, nodeId: string) => run.steps[nodeId].job!.push!.map(({ repoId, status }) => [repoId, status]);
 
+/** The text of the last document of an AI task itself, not of a copy beside it */
+export const jobDocOf = (fx: JobFixture, run: FlowRun, nodeId = 'test') => fx.readDoc(run.artifacts.findLast((a) => a.nodeId === nodeId && a.job)!.file);
+
 /** Goes back from a stopped push to the step before the approval, which starts over. */
 export function backToTest(fx: JobFixture): Promise<FlowRun> {
   fx.store.update(fx.run().id, (r) => {
@@ -234,6 +238,38 @@ export async function asked(fx: JobFixture): Promise<string> {
   const run = await fx.until(id, (r) => r.questions?.at(-1)?.status !== 'running');
   assert.equal(run.questions!.at(-1)!.status, 'done');
   return fx.agent.calls.at(-1)!.brief;
+}
+
+/** What the last final review was given to look at */
+export function reviewed(fx: JobFixture): string {
+  return fx.agent.calls.findLast((_req, i) => fx.agent.roles()[i] === 'review')!.brief;
+}
+
+const PLAIN = linearDef('plain', [
+  implementNode(), { id: 'review', kind: 'review', roles: [{ ...CODEX_M }] }, { ...approve }, { ...report },
+], [['approve', 'implement']]);
+
+/** The briefs and the report of a run without an AI task that was sent back once, with what differs from run to run named */
+export async function plainTexts(t: TestContext, repoIds: string[]): Promise<Record<'fix' | 'review' | 'report' | 'question', string>> {
+  const fx = setupJob(t, { repoIds, defs: [PLAIN] });
+  await fx.runTo('review');
+  await sendBack(fx);
+  const run = await fx.goOn('report');
+  assert.equal(run.status, 'done');
+  const fix = fx.agent.calls.findLast((_req, i) => fx.agent.roles()[i] === 'fix')!.brief;
+  // Without the first paragraph, which tells the kind of call and is the same for every run.
+  const body = (brief: string) => brief.slice(brief.indexOf('\n\n') + 2);
+  const texts = { fix: body(fix), review: body(reviewed(fx)), report: reportOf(fx, run), question: body(await asked(fx)) };
+  const hashes = new Map<string, string>();
+  const nameOf = (hash: string) => {
+    const key = hash.slice(0, 12);
+    if (!hashes.has(key)) hashes.set(key, `<commit ${hashes.size + 1}>`);
+    return hashes.get(key)!;
+  };
+  const plain = (text: string) => [fs.realpathSync.native(fx.root), fx.root, FLOW_DIR].reduce((now, folder) => now.replaceAll(folder, '<root>'), text)
+    .replaceAll(run.id, '<run>').replace(/<root>\S*/g, (file) => file.replaceAll('\\', '/'))
+    .replace(/\b(?:[0-9a-f]{40}|[0-9a-f]{12})\b/g, nameOf).replace(/\d{4}-\d\d-\d\d \d\d:\d\d/g, '<time>');
+  return Object.fromEntries(Object.entries(texts).map(([name, text]) => [name, plain(text)])) as typeof texts;
 }
 
 /** The text names the file of the run, and neither that of the teammate nor that from before the run. */

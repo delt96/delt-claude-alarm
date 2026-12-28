@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { logger } from '../shared/logger.js';
 import { isPush } from './job-rules.js';
-import { runRepos } from './run-repos.js';
+import { recordedCommits, runRepos } from './run-repos.js';
 import { commitLines, join, messageOf, short, type StepContext } from './steps.js';
 import type { ArtifactRecord, FlowRun, JobAnswer, MergeReview, PushStatus, RepoMerge, RepoPush, StepNode } from './types.js';
 import type { CommitLine } from './worktree.js';
@@ -32,8 +32,14 @@ function mergeLines(run: FlowRun, merges: RepoMerge[]): string[] {
   return runRepos(run).flatMap(({ repoId, target }) => {
     const merge = merges.find((entry) => entry.repoId === repoId);
     if (!merge?.merged) return [];
-    const conflicts = merge.conflicts === 0 ? '충돌 없음' : `충돌한 파일 ${merge.conflicts}개를 AI가 해결함`;
-    return [`- ${repoId}: ${target ? `${target.remote} ${target.branch}` : '반영 대상'}의 커밋을 합침, ${conflicts}`];
+    const { conflicts, took } = merge;
+    const solved = conflicts === 0 ? '충돌 없음' : `충돌한 파일 ${conflicts}개를 AI가 해결함`;
+    const more = took ? took.count - took.commits.length : 0;
+    return [
+      `- ${repoId}: ${target ? `${target.remote} ${target.branch}` : '반영 대상'}의 커밋${took ? ` ${took.count}개를` : '을'} 합침, ${solved}`,
+      ...(took?.commits ?? []).map(({ hash, subject, unseen }) => `  - ${short(hash)} ${subject}${unseen ? ' (승인할 때 보지 못한 커밋)' : ''}`),
+      ...(more > 0 ? [`  - 외 ${more}개`] : []),
+    ];
   });
 }
 
@@ -54,7 +60,7 @@ export function jobDocument(run: FlowRun, node: StepNode): string {
     list('사람이 확인할 것', unchecked.map(({ repoId, item, how }) => `- ${oneLine(repoId)}: ${oneLine(item)}${oneLine(how) ? `\n  - 확인 방법: ${oneLine(how)}` : ''}`)),
     list('실행하지 못한 테스트', testLines(answer!, 'not_run')),
     list('통과한 테스트', testLines(answer!, 'pass')),
-    list('문서', documents.map(({ title, path: file }) => `- ${oneLine(title)}: ${oneLine(file)}`)),
+    list('문서', documents.map(({ title, path: file }) => `- ${oneLine(title)}: ${file.replace(/[\r\n]+/g, ' ')}`)),
     isPush(node) ? list('허브가 확인한 푸시 상태', push.map(pushLine)) : '',
     list('합친 것', mergeLines(run, merges)),
     list('충돌 검토', [review ? reviewText(review) : ''].filter(Boolean)),
@@ -107,26 +113,39 @@ export function copyDocuments(ctx: StepContext, { documents }: JobAnswer): Artif
   return copies;
 }
 
-/** What went where, for the report. sent: by repository, the commits of the run that are on the remote. Empty for a run that pushed nothing. */
+const MAY_BE_MIXED = '다른 사람의 커밋이 섞여 있을 수 있음';
+
+/** What went where, for the report. sent: by repository, the commits beyond its base that are on the remote. Empty for a run that pushed nothing. */
 export function pushReport(run: FlowRun, sent: Record<string, CommitLine[]>): string[] {
   const checked = run.definition.nodes.filter(isPush).flatMap(({ id }) => run.steps[id]?.job?.push ?? []);
   const repos = runRepos(run);
   if (checked.length === 0 && repos.every(({ pushed }) => pushed === undefined)) return [];
+  const own = new Map(repos.map(({ repoId, mergedPastPush, mergedUnread }) => {
+    const all = sent[repoId] ?? [];
+    const mixed = mergedPastPush === true || mergedUnread === true;
+    const recorded = recordedCommits(run, repoId);
+    const commits = mixed ? all.filter(({ hash }) => recorded.has(hash)) : all;
+    return [repoId, { commits, mixed: mixed && all.length > 0, left: all.length - commits.length }];
+  }));
   const rows = repos.map(({ repoId, target, pushed }) => {
+    const { commits, mixed } = own.get(repoId)!;
     const found = checked.find((push) => push.repoId === repoId);
     const status = found ? PUSH_NAME[found.status] : pushed === undefined ? '확인 안 함' : PUSH_NAME.pushed;
     // An approved commit can be behind HEAD, and it can be one of someone else that the run took over.
     const seen = pushed === undefined ? '-' : `${short(pushed)}${found && found.head !== pushed ? ` (확인할 때의 HEAD는 ${short(found.head)})` : ''}`;
-    return [repoId, target ? `${target.remote} ${target.branch}` : '-', status, `${sent[repoId]?.length ?? 0}개`, seen];
+    return [repoId, target ? `${target.remote} ${target.branch}` : '-', status, `${commits.length}개${mixed ? ` (${MAY_BE_MIXED})` : ''}`, seen];
   });
-  const head = ['저장소', '반영 대상', '푸시 상태', '올라간 이 실행의 커밋', '원격에서 확인한 HEAD'];
+  const head = ['저장소', '반영 대상', '푸시 상태', '올라간 이 실행의 커밋', '원격에서 확인한 커밋'];
   return [
     '## 푸시', '',
     ...[head, head.map(() => '---'), ...rows].map((cells) => `| ${cells.join(' | ')} |`), '',
-    ...repos.flatMap(({ repoId, mergedPastPush }) => {
-      const commits = sent[repoId] ?? [];
-      if (commits.length === 0) return [];
-      return [`### ${repoId}에서 올라간 커밋`, '', ...(mergedPastPush ? ['푸시한 뒤 합친 다른 사람의 커밋이 섞여 있을 수 있음', ''] : []), commitLines(commits), ''];
+    ...repos.flatMap(({ repoId }) => {
+      const { commits, mixed, left } = own.get(repoId)!;
+      if (commits.length === 0 && left === 0) return [];
+      return [
+        `### ${repoId}에서 올라간 커밋`, '', ...(mixed ? [MAY_BE_MIXED, ''] : []), commitLines(commits), '',
+        ...(left > 0 ? [`이 실행이 기록하지 않은 커밋 ${left}개는 뺐다. 합친 다른 사람의 커밋일 수 있다.`, ''] : []),
+      ];
     }),
   ];
 }

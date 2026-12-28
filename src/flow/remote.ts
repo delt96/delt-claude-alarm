@@ -149,13 +149,14 @@ export type ChangeRange = { from: string; exclude: string[]; notes: string[] };
 
 /** changeBase with what a reader has to be told of the changes it shows */
 export async function changeRange(
-  ops: { changeBase: typeof changeBase }, worktree: string, repo: Merged & Pick<RunRepo, 'mergedPastPush'>,
+  ops: { changeBase: typeof changeBase }, worktree: string, repo: Merged & Pick<RunRepo, 'mergedPastPush' | 'mergedUnread'>,
 ): Promise<ChangeRange> {
   const { from, exclude, mixed } = await ops.changeBase(worktree, repo);
   const notes = [
     ...exclude.map((commit) => `이 실행이 합친 다른 사람의 변경은 ${commit.slice(0, 12)}까지 뺐다.`),
     ...(mixed ? ['시작 전 커밋이 섞여 있음: 실행을 시작하기 전부터 있던, 푸시하지 않은 커밋의 변경을 떼어 내지 못했다.'] : []),
     ...(repo.mergedPastPush ? ['푸시한 뒤 합친 다른 사람의 변경이 섞여 있을 수 있음'] : []),
+    ...(repo.mergedUnread ? ['합친 다른 사람의 변경이 섞여 있을 수 있음: 어느 커밋까지 합쳤는지 원격에서 확인하지 못했다.'] : []),
   ];
   return { from, exclude, notes };
 }

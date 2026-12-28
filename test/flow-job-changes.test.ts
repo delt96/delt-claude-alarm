@@ -2,19 +2,18 @@
 import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { remoteOps, type RemoteOps } from '../src/flow/remote.js';
+import { findRepo } from '../src/flow/run-repos.js';
 import { linearDef } from './helpers/flow-engine-fixture.js';
 import {
-  CLAUDE_M, REVIEWED, approvalOf, asked, implementNode, jobNode, put, reportOf, sendBack, setupJob, showsOwn, startMerge, type JobFixture,
+  CLAUDE_M, REVIEWED, approvalOf, asked, implementNode, jobNode, put, reportOf, reviewed, sendBack, setupJob, showsOwn, startMerge,
 } from './helpers/flow-job-fixture.js';
 import { commitFile, git } from './helpers/flow-multi-fixture.js';
 
 const MIXED = /시작 전 커밋이 섞여 있음/;
 
-/** What the last final review was given to look at */
-function reviewed(fx: JobFixture): string {
-  const { brief } = fx.agent.calls.findLast((_req, i) => fx.agent.roles()[i] === 'review')!;
-  return brief;
-}
+const UNREAD = /합친 다른 사람의 변경이 섞여 있을 수 있음: 어느 커밋까지 합쳤는지 원격에서 확인하지 못했다/;
+const unread: Pick<RemoteOps, 'readRemote'> = { readRemote: async () => ({ ok: false, error: 'offline' }) };
 
 describe('the changes of a run apart from the main it merged', { concurrency: 4 }, () => {
   for (const repoIds of [['be', 'fe'], ['be']]) {
@@ -59,6 +58,52 @@ describe('the changes of a run apart from the main it merged', { concurrency: 4 
     const run = await fx.goOn('push');
     assert.match(reportOf(fx, run), MIXED);
     assert.match(await asked(fx), MIXED);
+  });
+
+  test('what was merged while the remote could not be read is said to be in there, until a later read tells it apart', async (t) => {
+    let down = true;
+    const fx = setupJob(t, { defs: [REVIEWED], remote: { readRemote: (...args) => (down ? unread.readRemote(...args) : remoteOps.readRemote(...args)) } });
+    const theirs = fx.teammate('be');
+    fx.acts.test = (_req, nth) => {
+      if (nth === 0) fx.merge('be');
+      // The remote answers again after the review of this pass was asked for.
+      else down = false;
+    };
+    approvalOf(await fx.runTo('test'));
+    approvalOf(await sendBack(fx));
+    const [, be, fe] = reviewed(fx).split('## 저장소: ');
+    assert.match(be, /team\.txt/);
+    assert.match(be, UNREAD);
+    assert.doesNotMatch(fe, UNREAD);
+    assert.equal(findRepo(fx.run(), 'be')!.mergedUpstream, theirs);
+    assert.equal('mergedUnread' in findRepo(fx.run(), 'be')!, false);
+
+    approvalOf(await sendBack(fx));
+    showsOwn(reviewed(fx), 'read again');
+    assert.doesNotMatch(reviewed(fx), UNREAD);
+  });
+
+  test('a fast-forward made while the remote could not be read is said as well, work of the run alone is not', async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED], remote: unread });
+    fx.teammate('fe');
+    approvalOf(await fx.runTo('test', { job: (_req, nth) => {
+      if (nth > 0) return;
+      git(fx.wt('fe'), 'fetch', '-q', 'origin');
+      git(fx.wt('fe'), 'merge', '-q', '--ff-only', 'origin/main');
+    } }));
+    assert.deepEqual(['be', 'fe'].map((id) => findRepo(fx.run(), id)!.mergedUnread), [undefined, true]);
+    approvalOf(await sendBack(fx));
+    assert.match(reviewed(fx).split('## 저장소: ')[2], UNREAD);
+  });
+
+  test('a commit the run made is its own when only the last read failed', async (t) => {
+    let down = false;
+    const fx = setupJob(t, { remote: { readRemote: (...args) => (down ? unread.readRemote(...args) : remoteOps.readRemote(...args)) } });
+    approvalOf(await fx.runTo('test', { job: () => {
+      fx.commit('be', 'own.txt');
+      down = true;
+    } }));
+    assert.equal(findRepo(fx.run(), 'be')!.mergedUnread, undefined);
   });
 
   test('the judge of a loop is told of the changes of the run only', async (t) => {

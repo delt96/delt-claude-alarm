@@ -218,8 +218,13 @@ const SEEN: Record<'whole' | 'cut' | 'none', string> = {
 // For a worktree that could not be confirmed.
 const RECORDED = { ...SEEN, whole: '코드 변경은 허브가 마지막으로 기록한 커밋까지만 있다.', none: '허브가 마지막으로 기록한 커밋까지는 코드 변경이 없다.' };
 
+function lastOf({ lastCommit, confirmedHead }: RunRepo, changes: RunChanges): string | undefined {
+  return lastCommit ?? (changes.kind === 'found' ? changes.last : undefined) ?? confirmedHead;
+}
+
 function repoLines(run: FlowRun, { read, folder, changes }: RepoMaterial): string {
-  const { state, lastCommit, confirmedHead } = findRepo(run, read.repoId)!;
+  const repo = findRepo(run, read.repoId)!;
+  const { state, lastCommit } = repo;
   const why = read.why && WHY[read.why];
   return [
     `- ${read.repoId}`,
@@ -228,7 +233,7 @@ function repoLines(run: FlowRun, { read, folder, changes }: RepoMaterial): strin
     ...(read.code === 'gone' ? [`코드를 읽을 수 없다: ${why}`] : []),
     read.changes === 'lost' ? `코드 변경을 되살리지 못했다: ${why}` : (read.why === 'worktree' ? RECORDED : SEEN)[read.changes],
     ...(read.why === 'worktree' ? ['이 실행의 작업 폴더를 확인하지 못해, 그 커밋 뒤에 바뀐 것은 빠져 있을 수 있다.'] : []),
-    ...(state === 'cleaned' ? [branchGone(changes, lastCommit ?? (changes.kind === 'found' ? changes.last : undefined) ?? confirmedHead)] : []),
+    ...(state === 'cleaned' ? [branchGone(changes, lastOf(repo, changes))] : []),
     ...(state !== 'cleaned' && lastCommit !== undefined ? ['정리하다 만 저장소라 이 실행의 작업 폴더는 읽지 않는다.'] : []),
     ...(state !== 'cleaned' && lastCommit === undefined && !isStarted(run) ? ['시작을 마치지 못한 실행이라 이 실행의 작업 폴더는 읽지 않는다.'] : []),
   ].join('\n  - ');
@@ -248,10 +253,10 @@ function readableRepos(run: FlowRun, read: QuestionRead, repos: RepoMaterial[], 
 function repoFacts(run: FlowRun, repos: RepoMaterial[]): string[] {
   return [
     `저장소: ${repos.length}개${run.repoGroupName ? ` (${run.repoGroupName})` : ''}`,
-    ...repos.map(({ read: { repoId }, source }) => {
-      const { baseCommit, lastCommit, confirmedHead } = findRepo(run, repoId)!;
-      const last = lastCommit ?? confirmedHead;
-      const facts = [source && `원본 ${source}`, baseCommit && `기준 커밋 ${baseCommit}`, last && `마지막 커밋 ${last}`];
+    ...repos.map(({ read: { repoId }, source, changes }) => {
+      const repo = findRepo(run, repoId)!;
+      const last = lastOf(repo, changes);
+      const facts = [source && `원본 ${source}`, repo.baseCommit && `기준 커밋 ${repo.baseCommit}`, last && `마지막 커밋 ${last}`];
       return `- ${repoId}: ${facts.filter(Boolean).join(' · ')}`;
     }),
   ];

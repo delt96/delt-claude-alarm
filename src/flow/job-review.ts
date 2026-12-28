@@ -1,6 +1,6 @@
 import { GUIDE_RULE, findingsText } from './guide.js';
 import { isPush, mergeReviewerBefore } from './job-rules.js';
-import type { RepoAt } from './job.js';
+import { seenAtApproval, type RepoAt } from './job.js';
 import { earlierSection } from './kept.js';
 import type { MergeEdit } from './remote.js';
 import { writeReviewTexts, type ReviewFiles } from './review-files.js';
@@ -9,7 +9,7 @@ import {
   BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, checkFailed, clipReport, formatFor, inEveryRepo, inputText, join, messageOf, placeOf, reposSection, reviewFolder,
   reviewRound, roundVerdict, ruleReview, shareLimit, short, type StepContext, type StepOutcome,
 } from './steps.js';
-import type { JobState, MergeReview, ReviewFinding } from './types.js';
+import type { JobState, MergeReview, RepoMerge, ReviewFinding } from './types.js';
 
 const MAX_REWORK = 2;
 
@@ -91,13 +91,40 @@ async function reviewInput(ctx: StepContext, changed: RepoEdits[]): Promise<{ he
   return { head: changed.map(({ repoId, from, head }) => `${repoId}:${from}..${head}`).join(' '), brief, where, files };
 }
 
+const TOOK_MAX = 20;
+
+/** What a step that pushes has merged: nobody reviews it, but it is on the remote now. */
+async function mergedForPush(ctx: StepContext, { repoId, repo, head }: RepoAt): Promise<RepoMerge> {
+  const worktree = repo.worktree!;
+  const from = jobOf(ctx).startHeads[repoId];
+  const seen = seenAtApproval(ctx.run(), ctx.node)?.[repoId]?.remote;
+  const approved = seen && await ctx.wt.isAncestor(worktree, seen, head) ? seen : undefined;
+  // What others have made is in the approved commit, or came in beside the line of the working branch.
+  const line = new Set((await ctx.wt.branchCommits(worktree, from, head)).map(({ hash }) => hash));
+  const before = approved ? await ctx.remote.aheadOf(worktree, approved, [from]) : [];
+  const later = (await ctx.remote.aheadOf(worktree, head, [from, ...(approved ? [approved] : [])])).filter(({ hash }) => !line.has(hash));
+  const took = [...before, ...later.map((commit) => ({ ...commit, ...(seen && { unseen: true as const }) }))];
+  const { conflicts } = await ctx.remote.mergeWork(worktree, from, head, approved);
+  return { repoId, conflicts, merged: took.length > 0, ...(took.length > 0 && { took: { count: took.length, commits: took.slice(0, TOOK_MAX) } }) };
+}
+
 /**
  * Has the conflicts that the step solved and the commits it made reviewed. null: the step goes on, first with another call when
  * findings to fix are left in the job state.
  */
 export async function reviewMerges(ctx: StepContext, repos: RepoAt[]): Promise<StepOutcome | null> {
   const { node } = ctx;
-  if (isPush(node) || jobOf(ctx).review) return null;
+  if (isPush(node)) {
+    let merges: RepoMerge[];
+    try {
+      const found = await inEveryRepo(repos, (at) => mergedForPush(ctx, at));
+      merges = repos.map(({ repoId }) => found[repoId]);
+    } catch (err) {
+      return checkFailed(`AI 작업이 합친 내용을 읽지 못함: ${messageOf(err)}`);
+    }
+    return ctx.progress((s) => { s.job!.merges = merges; }) ? null : STALE;
+  }
+  if (jobOf(ctx).review) return null;
   const { startHeads } = jobOf(ctx);
   let work: Record<string, Awaited<ReturnType<StepContext['remote']['mergeWork']>>>;
   try {

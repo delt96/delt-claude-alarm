@@ -269,7 +269,8 @@ export type LoopState = { roleIndex: number; budget: number; remaining: string[]
 
 export type RepoTarget = { remote: string; branch: string };
 // mergedPastPush: commits of others came in after the run had pushed. No single commit to compare with keeps those apart.
-export type RepoGit = { target?: RepoTarget; mergedUpstream?: string; pushed?: string; mergedPastPush?: true };
+// mergedUnread: commits of others came in, and no read of the remote has told yet up to which one.
+export type RepoGit = { target?: RepoTarget; mergedUpstream?: string; pushed?: string; mergedPastPush?: true; mergedUnread?: true };
 
 export type PushStatus = 'none' | 'unread' | 'pushed' | 'not_pushed';
 export type RepoPush = { repoId: string; status: PushStatus; head: string; remote: string | null; error?: string };
@@ -284,7 +285,10 @@ export type JobAnswer = {
 };
 // left: findings of a rejecting review were let be. none: there was nothing to review, or with noReviewer nobody to review it.
 export type MergeReview = { verdict: 'pass' | 'left' | 'none'; findings: number; noReviewer?: true };
-export type RepoMerge = { repoId: string; conflicts: number; merged: boolean };
+// took: the commits of others, of a step that pushes only. count: all of them. unseen: not there yet at the approval.
+export type RepoMerge = {
+  repoId: string; conflicts: number; merged: boolean; took?: { count: number; commits: Array<{ hash: string; subject: string; unseen?: true }> };
+};
 
 // Dropped when the step starts afresh.
 export type JobState = {

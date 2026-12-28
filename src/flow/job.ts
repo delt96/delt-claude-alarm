@@ -5,7 +5,7 @@ import { PUSH_NAME, copyDocuments, jobDocument, pushLine, unreadLines, unreadNot
 import { NO_REVIEW, fixSection, reviewMerges } from './job-review.js';
 import { folderTools, writeMcpFile, type FolderTools } from './job-tools.js';
 import { nodeRoles } from './roles.js';
-import { commitsIn, findRepo, isMultiRepo, runRepos, setRepoGit } from './run-repos.js';
+import { findRepo, isMultiRepo, recordedCommits, runRepos, setRepoGit } from './run-repos.js';
 import {
   BRIEF_HEAD, DONE, STALE, checkFailed, fail, failAttempt, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources,
   repoStop, reposSection, sameThread, save, short, sourceChange, type CallResult, type PauseBody, type SourceStates, type StepContext, type StepOutcome,
@@ -74,7 +74,7 @@ const jobOf = (ctx: StepContext): JobState => ctx.run().steps[ctx.node.id].job!;
 const nameIn = (run: FlowRun, repoId: string) => (isMultiRepo(run) ? `저장소 ${repoId}: ` : '');
 
 /** What the person saw of each repository when approving the push of this step */
-function seenAtApproval(run: FlowRun, node: StepNode): FlowRun['decisions'][number]['seen'] {
+export function seenAtApproval(run: FlowRun, node: StepNode): FlowRun['decisions'][number]['seen'] {
   if (!isPush(node)) return undefined;
   return run.decisions.filter((d) => d.active && d.action === 'approve' && pushJobAfter(run.definition, d.nodeId) === node.id).at(-1)?.seen;
 }
@@ -299,16 +299,12 @@ async function branchState(ctx: StepContext, run: FlowRun, { worktree, repoKey, 
   return current === `refs/heads/${branch}` ? 'ok' : 'other_branch';
 }
 
-function recordedIn(run: FlowRun, repoId: string): ReadonlySet<string> {
-  return new Set(Object.values(run.steps).flatMap(({ attempts }) => attempts.flatMap((attempt) => commitsIn(run, attempt, repoId))));
-}
-
 /** The commits the run had made before this step. A merge made while the remote could not be read leaves those of others in runCommits. */
 async function madeBefore(ctx: StepContext, repo: RunRepo, startHead: string): Promise<string[]> {
   const worktree = repo.worktree!;
   const commits = await ctx.remote.runCommits(worktree, repo, startHead);
   if (commits.length === 0) return [];
-  const recorded = recordedIn(ctx.run(), repo.repoId);
+  const recorded = recordedCommits(ctx.run(), repo.repoId);
   const line = new Set((await ctx.wt.branchCommits(worktree, repo.baseCommit!, startHead)).map(({ hash }) => hash));
   return commits.map(({ hash }) => hash).filter((hash) => recorded.has(hash) || line.has(hash));
 }
@@ -365,15 +361,29 @@ async function upstreamIn(ctx: StepContext, repo: RunRepo, head: string, known: 
   return seen && await ctx.wt.isAncestor(worktree, seen, head) ? ctx.remote.nextUpstream(worktree, repo, head, seen) : repo.mergedUpstream;
 }
 
-/** Whether commits came in after the run had pushed that it has not made itself, as far as that can be told */
-async function hasMergedPastPush(ctx: StepContext, repo: RunRepo, head: string): Promise<boolean> {
-  const { pushed, mergedUpstream } = repo;
-  if (pushed === undefined) return false;
-  const later = await ctx.remote.runCommits(repo.worktree!, { baseCommit: pushed, mergedUpstream }, head);
+/**
+ * Whether HEAD has commits beyond the known ones that the run has not made itself. forwarded: it can have been moved forward to
+ * commits of others, which then stand where its own do, so only those recorded before are taken for its own.
+ */
+async function hasOthers(ctx: StepContext, repo: RunRepo, head: string, known: Pick<RunRepo, 'baseCommit' | 'mergedUpstream'>, forwarded: boolean): Promise<boolean> {
+  const later = await ctx.remote.runCommits(repo.worktree!, known, head);
   if (later.length === 0) return false;
-  // A step that pushes does not know where the remote was before, so what it has fast-forwarded to would look like its own.
-  const own = new Set([...recordedIn(ctx.run(), repo.repoId), ...(isPush(ctx.node) ? [] : await madeSince(ctx, repo, head))]);
+  const own = new Set([...recordedCommits(ctx.run(), repo.repoId), ...(forwarded ? [] : await madeSince(ctx, repo, head))]);
   return later.some(({ hash }) => !own.has(hash));
+}
+
+/** What keeps the commits of others in HEAD from being told apart. at: repo with mergedUpstream as HEAD is now. */
+async function mixIn(ctx: StepContext, repo: RunRepo, at: RunRepo, head: string, isRead: boolean): Promise<Pick<RunRepo, 'mergedPastPush' | 'mergedUnread'>> {
+  const { pushed, mergedUpstream } = repo;
+  const noStart = jobOf(ctx).startRemotes?.[repo.repoId] === undefined;
+  if (pushed !== undefined) {
+    const past = repo.mergedPastPush || await hasOthers(ctx, repo, head, { baseCommit: pushed, mergedUpstream }, noStart);
+    return { mergedPastPush: past || undefined, mergedUnread: repo.mergedUnread };
+  }
+  if (isRead && !isPush(ctx.node)) return { mergedUnread: undefined };
+  // A step that pushes goes by the approval: what was merged before it was on the remote by then.
+  const left = repo.mergedUnread && at.mergedUpstream === mergedUpstream;
+  return { mergedUnread: left || await hasOthers(ctx, repo, head, at, noStart && !isPush(ctx.node)) || undefined };
 }
 
 async function checkRepo(ctx: StepContext, repo: RunRepo, branch: Ownership): Promise<RepoCheck> {
@@ -386,9 +396,7 @@ async function checkRepo(ctx: StepContext, repo: RunRepo, branch: Ownership): Pr
   const early = !isPush(ctx.node) && known !== undefined && await isPushedEarly(ctx, repo, head, known);
   const at = early ? repo : { ...repo, mergedUpstream: await upstreamIn(ctx, repo, head, known) };
   const push = await ctx.remote.pushOf(worktree, at, head, remote);
-  const checked = early ? repo : {
-    ...at, pushed: await approvedIn(ctx, repo, head, push), ...(await hasMergedPastPush(ctx, repo, head) && { mergedPastPush: true as const }),
-  };
+  const checked = early ? repo : { ...at, pushed: await approvedIn(ctx, repo, head, push), ...await mixIn(ctx, repo, at, head, remote.ok) };
   return { repoId, repo: checked, head, ...(remote.ok && { remote: remote.commit }), branch, push, early };
 }
 
@@ -414,12 +422,11 @@ async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { s
   }
   if (!ctx.progress((s, r) => {
     s.job!.push = repos.map(({ push }) => push);
-    for (const { repoId, head, repo: { pushed, mergedUpstream, mergedPastPush } } of repos) {
-      if (pushed === undefined) continue;
+    for (const { repoId, head, repo: { pushed, mergedUpstream, mergedPastPush, mergedUnread } } of repos) {
       setRepoGit(r, repoId, {
-        pushed, ...(mergedPastPush && { mergedPastPush }),
+        ...(pushed !== undefined && { pushed }), ...(mergedPastPush && { mergedPastPush }), ...(mergedUnread && { mergedUnread }),
         // Once this HEAD is known as pushed, what it had merged before cannot be found any more, and the step may stop here.
-        ...(isPush(ctx.node) && pushed === head && mergedUpstream !== undefined && { mergedUpstream }),
+        ...(isPush(ctx.node) && pushed === head && { mergedUpstream, mergedUnread }),
       });
     }
   })) return { stop: STALE };
@@ -491,9 +498,10 @@ async function recordWork(ctx: StepContext, repos: RepoCheck[]): Promise<StepOut
     delete s.job!.fixing;
     const attempt = s.attempts.find(({ id }) => id === attemptId)!;
     for (const { repoId, repo, head } of repos) {
-      const known = recordedIn(r, repoId);
+      const known = recordedCommits(r, repoId);
       const commits = made[repoId].filter((hash) => !known.has(hash));
-      if (repo.mergedUpstream !== undefined) setRepoGit(r, repoId, { mergedUpstream: repo.mergedUpstream });
+      const { mergedUpstream, mergedUnread } = repo;
+      setRepoGit(r, repoId, { mergedUpstream, mergedUnread });
       const work = attempt.repoWork?.[repoId];
       if (!work) {
         attempt.checkpoint.commits.push(...commits);
