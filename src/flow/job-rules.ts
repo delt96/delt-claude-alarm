@@ -1,5 +1,5 @@
 import { mainPath, reviewTargetOf, type DefinitionError } from './definition.js';
-import type { FlowDefinition, StepNode } from './types.js';
+import type { FlowDefinition, FlowRun, StepNode } from './types.js';
 
 export const isPush = (node: StepNode): boolean => node.kind === 'job' && node.job?.push === true;
 // What an approval no longer covers once it comes after it.
@@ -23,6 +23,21 @@ export function pushJobAfter(def: FlowDefinition, nodeId: string): string | null
   const next = path.slice(at + 1).find(changesWork);
   return next && isPush(next) ? next.id : null;
 }
+
+/** The nearest approval that leads to the push. */
+export function approvalBefore(def: FlowDefinition, pushId: string): string | null {
+  return nodesBefore(def, pushId).reverse().find(({ id }) => pushJobAfter(def, id) === pushId)?.id ?? null;
+}
+
+/** The decision that lets this step push, for as long as it holds */
+export function approvalOf(run: FlowRun, node: StepNode): FlowRun['decisions'][number] | undefined {
+  if (!isPush(node)) return undefined;
+  const approval = approvalBefore(run.definition, node.id);
+  return run.decisions.filter((d) => d.active && d.action === 'approve' && d.nodeId === approval).at(-1);
+}
+
+/** What the person saw of each repository when approving the push of this step */
+export const seenAtApproval = (run: FlowRun, node: StepNode) => approvalOf(run, node)?.seen;
 
 /** The nearest earlier job that does not push, or null when an implementation or a push comes after it. */
 export function retestJobBefore(def: FlowDefinition, nodeId: string): string | null {

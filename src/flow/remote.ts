@@ -119,6 +119,11 @@ export async function readRemote(
   return { ok: false, error };
 }
 
+/** Where the user's own fetches have last seen the remote branch */
+export function trackedCommit(worktree: string, { remote, branch }: RepoTarget): Promise<string | null> {
+  return orNull(git(worktree, 'rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${branch}^{commit}`));
+}
+
 async function hasCommit(worktree: string, commit: string): Promise<boolean> {
   try {
     // A partial clone would otherwise go to the remote here, without the time limit.
@@ -248,6 +253,7 @@ export type RemoteOps = {
   pushOf: typeof pushOf;
   mergeWork: typeof mergeWork;
   aheadOf: typeof aheadOf;
+  trackedCommit: typeof trackedCommit;
 };
 
-export const remoteOps: RemoteOps = { readTarget, readRemote, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf };
+export const remoteOps: RemoteOps = { readTarget, readRemote, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf, trackedCommit };

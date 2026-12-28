@@ -187,8 +187,10 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[]; skipped?: Array<{ nodeId: string; detail: string }> }
   | LimitWait
   // repos: runs over several repositories only, those whose source changed. before and after then cover all of the run.
-  | { kind: 'repo_changed'; before: string; after: string; repos?: Array<{ repoId: string; repoPath: string }> }
-  | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string }
+  // pushedEarly: of an AI task only, the repositories with commits on the remote that nobody approved. Going on does not accept them.
+  | { kind: 'repo_changed'; before: string; after: string; repos?: Array<{ repoId: string; repoPath: string }>; pushedEarly?: RepoPush[] }
+  // problems: of an AI task only, how many the round found, with those that the conductor let be.
+  | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string; problems?: number }
   | { kind: 'failure'; error: string; permission?: boolean; person?: true }
   | { kind: 'recovery'; reason: string }
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
@@ -272,6 +274,8 @@ export type RepoTarget = { remote: string; branch: string };
 // mergedUnread: commits of others came in, and no read of the remote has told yet up to which one.
 export type RepoGit = { target?: RepoTarget; mergedUpstream?: string; pushed?: string; mergedPastPush?: true; mergedUnread?: true };
 
+export type MergedState = Pick<RepoGit, 'mergedUpstream' | 'mergedPastPush' | 'mergedUnread'>;
+
 export type PushStatus = 'none' | 'unread' | 'pushed' | 'not_pushed';
 export type RepoPush = { repoId: string; status: PushStatus; head: string; remote: string | null; error?: string };
 
@@ -285,9 +289,10 @@ export type JobAnswer = {
 };
 // left: findings of a rejecting review were let be. none: there was nothing to review, or with noReviewer nobody to review it.
 export type MergeReview = { verdict: 'pass' | 'left' | 'none'; findings: number; noReviewer?: true };
-// took: the commits of others, of a step that pushes only. count: all of them. unseen: not there yet at the approval.
+// took: the commits of others, of a step that pushes only. unseen: not there yet at the approval. count and unseen are of all of them,
+// commits has the first, those unseen before the others.
 export type RepoMerge = {
-  repoId: string; conflicts: number; merged: boolean; took?: { count: number; commits: Array<{ hash: string; subject: string; unseen?: true }> };
+  repoId: string; conflicts: number; merged: boolean; took?: { count: number; unseen: number; commits: Array<{ hash: string; subject: string; unseen?: true }> };
 };
 
 // Dropped when the step starts afresh.
@@ -299,12 +304,16 @@ export type JobState = {
   answer?: JobAnswer; // Once it is here the AI is not called again: the step goes on with the checks.
   attemptId?: string;
   push?: RepoPush[]; // Absent from the start of a call until its checks.
+  merged?: Record<string, MergedState>; // As the last check found it, until it is saved in the run with the work.
   merges?: RepoMerge[];
-  sourceAccepted?: true; // A person chose to go on at repo_changed.
+  sourceAccepted?: true; // A person chose to go on at repo_changed. Gone once the source folders are taken as they are then.
+  earlyAccepted?: Record<string, string>; // The remote commit of each repository where a person went on from an early push.
   review?: MergeReview; // Once it is here the answer is not reviewed any more.
   fix?: ReviewFinding[]; // For the next call; the answer before it is still here until then.
   fixing?: ReviewFinding[]; // What the answer was to fix, until the folders are found finished.
-  resume?: { reason: string; comment?: string };
+  // at: the time of the decision that has the comment, and maybe photos.
+  resume?: { reason: string; comment?: string; at?: number };
+  skip?: { visit: number; detail: string }; // The step is to be left out once its remotes have been looked at.
   mcpProblems?: string[];
 };
 

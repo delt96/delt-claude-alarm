@@ -2,8 +2,10 @@
 import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import type { JobAnswer } from '../src/flow/types.js';
 import { approvalOf, jobDocOf, setupJob } from './helpers/flow-job-fixture.js';
+import { git } from './helpers/flow-multi-fixture.js';
 
 const SAYS: Pick<JobAnswer, 'tests' | 'unchecked'> = {
   tests: [
@@ -64,7 +66,29 @@ describe('the document of an AI task', { concurrency: 4 }, () => {
     assert.equal(run.status, 'done', JSON.stringify(run.steps.push.pause));
     assert.equal(fx.agent.roles().includes('review'), false);
     const doc = jobDocOf(fx, run, 'push');
-    assert.match(doc, /## 합친 것\n- be: origin main의 커밋 2개를 합침, 충돌 없음\n {2}- [0-9a-f]{12} team: seen\.txt\n {2}- [0-9a-f]{12} team: later\.txt \(승인할 때 보지 못한 커밋\)$/);
+    assert.match(doc, /## 합친 것\n- be: origin main의 커밋 2개\(승인할 때 보지 못한 커밋 1개\)를 합침, 충돌 없음\n {2}- [0-9a-f]{12} team: later\.txt \(승인할 때 보지 못한 커밋\)\n {2}- [0-9a-f]{12} team: seen\.txt$/);
+  });
+
+  test('the commits that were not there at the approval come first and are counted, however many there are', async (t) => {
+    const fx = setupJob(t, { repoIds: ['be'] });
+    await fx.runTo('test');
+    const many = (from: number, to: number) => {
+      fx.teammate('be', `first ${from}.txt`);
+      const mate = path.join(fx.root, 'mates', 'be');
+      for (let i = from + 1; i <= to; i++) git(mate, 'commit', '-q', '--allow-empty', '-m', `team ${i}`);
+      git(mate, 'push', '-q', 'origin', 'main');
+    };
+    many(1, 21);
+    fx.acts.push = () => {
+      many(22, 23);
+      fx.merge('be');
+      fx.pushAll();
+    };
+    const run = await fx.goOn('push');
+    assert.equal(run.status, 'done', JSON.stringify(run.steps.push.pause));
+    const { took } = run.steps.push.job!.merges![0];
+    assert.deepEqual([took!.count, took!.unseen, took!.commits.length], [23, 2, 20]);
+    assert.deepEqual(took!.commits.map(({ unseen }) => unseen ?? false), [true, true, ...Array.from({ length: 18 }, () => false)]);
   });
 
   test('a push step that merged nothing says nothing of it', async (t) => {

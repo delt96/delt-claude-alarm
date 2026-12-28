@@ -12,8 +12,11 @@ import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseAskAnswer, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
-import { settleRulings } from './guide.js';
-import { isPush, mergeReviewerBefore } from './job-rules.js';
+import { countProblems, settleRulings } from './guide.js';
+import {
+  acceptEarlyPush, acceptedDetail, answerJob, endDetail, fixFindings, leaveFindings, requireChoice, retryJob, settleMerged, skipNote, skipReason,
+} from './job-decisions.js';
+import { approvalBefore, approvalOf, canReworkTo, isPush, mergeReviewerBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { clearMcpFiles } from './job-tools.js';
 import { roundOf, saveRulings } from './kept.js';
 import {
@@ -25,6 +28,7 @@ import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import { photosOf, photosSection, type PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
+import { confirmSeen, pushPreview, type PushPreview, type Seen } from './push-preview.js';
 import { remoteOps, type RemoteOps } from './remote.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
@@ -95,13 +99,16 @@ export type StartInput = {
 export type DecisionInput = {
   nodeId: string;
   visit: number;
-  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model' | 'commit_changes' | 'tell' | 'go_without';
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model' | 'commit_changes' | 'tell' | 'go_without'
+    | 'job_answer' | 'job_retest';
   artifactVersion?: number;
   comment?: string;
   reworkTo?: string;
   taskId?: string;
   rulings?: Record<string, 'fix' | 'keep'>;
   photos?: string[];
+  // Of an approval before a push: what the screen showed of each repository.
+  seen?: Seen;
   // Set by the hub for a ruling that came over Telegram; the dashboard cannot send it.
   via?: 'telegram';
 };
@@ -173,6 +180,7 @@ const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
   job: 120 * 60_000,
 };
+const REWORK_KINDS: ReadonlySet<StepKind> = new Set<StepKind>(['chat', 'write', 'implement', 'job']);
 const MCP_DIR = path.join(FLOW_DIR, 'job-mcp');
 const STALE: CallResult = { type: 'stale' };
 const ASK_DRAIN_MS = 5_000;
@@ -307,6 +315,8 @@ function logPersonRuling(r: FlowRun, nodeId: string, taskId: string | undefined,
   });
 }
 
+const isRejected = (s: StepState) => s.reviewRounds?.['']?.results.some((result) => result?.verdict === 'reject') === true;
+
 // Going on with what is left lets every finding of the stop be; only a conductor that chose it has a reason.
 function letRestBe(
   s: StepState, pause: { findings: ReviewFinding[]; opinion?: Opinion }, by: 'conductor' | undefined, round: number, taskId: string | undefined,
@@ -334,7 +344,8 @@ function canonicalPath(target: string | undefined | null): string | undefined {
 const stemOf = (kind: ArtifactRecord['kind'], nodeId: string) => (kind === 'report' ? 'report' : kind === 'prior' ? 'prior' : nodeId);
 const describeHandle = (h: AgentHandle) => (h.kind === 'process' ? `프로세스 ${h.pid}` : `Codex 턴 ${h.turnId}`);
 const firstLine = (text: string) => text.split('\n')[0];
-const skipDetailOf = (pause: Extract<Pause, { kind: 'limit_wait' | 'failure' | 'recovery' }>) => (pause.kind === 'limit_wait' ? `한도로 건너뜀(${pause.reason})`
+const skipDetailOf = (pause: Extract<Pause, { kind: 'limit_wait' | 'failure' | 'recovery' | 'job' }>) => (pause.kind === 'limit_wait' ? `한도로 건너뜀(${pause.reason})`
+  : pause.kind === 'job' ? skipReason(pause)
   : pause.kind === 'failure' ? `실패해 건너뜀(${firstLine(pause.error)})` : `중단된 뒤 건너뜀(${firstLine(pause.reason)})`);
 
 function newSignal(): Signal {
@@ -948,10 +959,30 @@ export class FlowEngine extends EventEmitter {
   async decide(runId: string, d: DecisionInput): Promise<void> {
     const release = this.acquire(runId);
     try {
-      this.decideNow(runId, d);
+      const run = this.getRun(runId);
+      if (!this.approvesPush(run, d)) {
+        this.decideNow(runId, d);
+        return;
+      }
+      // The run stays held until the approval is saved, so that of two at once the other is refused.
+      const seen = await confirmSeen({ wt: this.wt, remote: this.remote }, run, d.seen);
+      if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
+      this.decideNow(runId, { ...d, seen });
     } finally {
       release();
     }
+  }
+
+  // Only at the stop that is there now: decideNow refuses any other, and that needs no look at the remotes.
+  private approvesPush(run: FlowRun, d: DecisionInput): boolean {
+    if (!isRecord(d) || d.action !== 'approve' || d.taskId !== undefined || !isSafeId(d.nodeId)) return false;
+    const pause = run.steps[d.nodeId]?.pause;
+    return pause?.kind === 'approve' && pause.visit === d.visit && pushJobAfter(run.definition, d.nodeId) !== null;
+  }
+
+  /** nodeId: the approval before a push, or the step that pushes itself, while it waits for the person */
+  async pushPreview(runId: string, nodeId: string): Promise<PushPreview> {
+    return pushPreview({ wt: this.wt, remote: this.remote }, this.openRun(runId), nodeId);
   }
 
   async resolve(runId: string, nodeId: string, action: ResolveAction, opts?: ResolveOptions): Promise<void> {
@@ -979,7 +1010,9 @@ export class FlowEngine extends EventEmitter {
     this.write(runId, (r) => {
       const now = this.deps.now();
       const nodeId = r.current ?? mainPath(r.definition).at(-1)!;
-      r.decisions.push({ nodeId, visit: r.steps[nodeId]?.pause?.visit ?? r.pauseSeq, action: 'cancel', active: true, at: now });
+      const visit = r.steps[nodeId]?.pause?.visit ?? r.pauseSeq;
+      r.decisions.push({ nodeId, visit, action: 'cancel', ...endDetail(r.steps[nodeId]), active: true, at: now });
+      settleMerged(r, nodeId);
       r.status = 'cancelled';
       r.finishedAt = now;
       for (const s of Object.values(r.steps)) {
@@ -1260,7 +1293,7 @@ export class FlowEngine extends EventEmitter {
   private decideNow(runId: string, d: DecisionInput, by?: 'conductor'): void {
     const run = this.getRun(runId);
     if (!isRecord(d) || !isSafeId(d.nodeId) || !Number.isInteger(d.visit)) throw bad('결정 형식이 올바르지 않음');
-    if (d.photos !== undefined && (d.action !== 'reject' || d.taskId !== undefined)) throw bad('사진은 고칠 점에만 붙일 수 있음');
+    if (d.photos !== undefined && ((d.action !== 'reject' && d.action !== 'job_answer') || d.taskId !== undefined)) throw bad('사진은 고칠 점이나 AI 작업의 물음에 대한 답에만 붙일 수 있음');
     if (d.taskId !== undefined) {
       this.decideTask(runId, run, d, by);
       return;
@@ -1291,6 +1324,15 @@ export class FlowEngine extends EventEmitter {
       if (isBlocked && !by) throw conflict(NOT_APPLIED);
       return isBlocked;
     };
+    const inJob = node.kind === 'job';
+    // An AI task is not done with an answer to its stop: the checks that were left are still to come.
+    const goOn = (change: (s: StepState, r: FlowRun) => void, extra?: Partial<FlowRun['decisions'][number]>) => this.write(runId, (r) => {
+      consume(r, extra);
+      const s = r.steps[d.nodeId];
+      change(s, r);
+      s.status = 'running';
+      r.status = 'running';
+    });
 
     switch (d.action) {
       case 'approve': {
@@ -1300,8 +1342,9 @@ export class FlowEngine extends EventEmitter {
           throw conflict('승인하려는 산출물 버전이 지금 보여 주는 것과 다름');
         }
         if (resumeBlocked()) return;
+        const seen = pushJobAfter(run.definition, d.nodeId) === null ? undefined : d.seen;
         this.write(runId, (r) => {
-          consume(r);
+          consume(r, seen && { seen });
           const s = r.steps[d.nodeId];
           s.status = 'done';
           s.endedAt = this.deps.now();
@@ -1315,7 +1358,7 @@ export class FlowEngine extends EventEmitter {
         if (d.artifactVersion !== undefined && d.artifactVersion !== pause.artifactVersion) throw conflict('반려하려는 산출물 버전이 다름');
         if (typeof d.comment !== 'string' || isBlank(d.comment)) throw bad('반려 사유가 비어 있음');
         const target = d.reworkTo ?? node.approve?.reworkTo;
-        const problem = this.reworkTargetProblem(run, d.nodeId, target, ['chat', 'write', 'implement']);
+        const problem = this.reworkTargetProblem(run, d.nodeId, target);
         if (problem) throw bad(problem);
         if (resumeBlocked()) return;
         const rejection = { ...record, reworkTo: target, artifactId: pause.artifactId, ...(photos.length > 0 && { photos }) };
@@ -1327,6 +1370,13 @@ export class FlowEngine extends EventEmitter {
         if (pause.kind !== 'review_exhausted') throw bad('리뷰 재작업 소진 정지가 아님');
         if (resumeBlocked()) return;
         const round = roundOf(run, d.nodeId, pause.taskId);
+        if (inJob) {
+          goOn((s) => {
+            letRestBe(s, pause, by, round, undefined);
+            leaveFindings(s.job!, pause.problems ?? pause.findings.length);
+          });
+          break;
+        }
         this.write(runId, (r) => {
           consume(r);
           const s = r.steps[d.nodeId];
@@ -1347,7 +1397,11 @@ export class FlowEngine extends EventEmitter {
       case 'extra_rework': {
         if (pause.kind !== 'review_exhausted') throw bad('리뷰 재작업 소진 정지가 아님');
         const comment = findingsText(pause.findings);
-        if (pause.taskId !== undefined) {
+        if (inJob) {
+          if (d.reworkTo !== undefined && d.reworkTo !== d.nodeId) throw bad('AI 작업의 한 번 더는 이 단계 안에서만 함');
+          if (resumeBlocked()) return;
+          goOn((s) => fixFindings(s, pause.findings), { comment });
+        } else if (pause.taskId !== undefined) {
           if (d.reworkTo !== undefined && d.reworkTo !== d.nodeId) throw bad('작업별 리뷰의 한 번 더는 이 구현 단계에서만 함');
           if (resumeBlocked()) return;
           const taskId = pause.taskId;
@@ -1363,7 +1417,7 @@ export class FlowEngine extends EventEmitter {
           });
         } else {
           const target = d.reworkTo ?? node.review?.reworkTo;
-          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['chat', 'write', 'implement']);
+          const problem = this.reworkTargetProblem(run, d.nodeId, target);
           if (problem) throw bad(problem);
           if (resumeBlocked()) return;
           this.write(runId, (r) => {
@@ -1385,7 +1439,15 @@ export class FlowEngine extends EventEmitter {
         const round = roundOf(run, d.nodeId, pause.taskId);
         const keepRuling = (r: FlowRun) => saveRulings(r.steps[d.nodeId], { items, by: '사람', round, taskId: pause.taskId });
         const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, repeats, this.deps.now());
-        if (pause.taskId !== undefined) {
+        if (inJob) {
+          if (fixes.length > 0 && resumeBlocked()) return;
+          goOn((s, r) => {
+            keepRuling(r);
+            if (fixes.length > 0) fixFindings(s, fixes);
+            else leaveFindings(s.job!, countProblems(items), isRejected(s) ? 'left' : 'pass');
+            logPerson(r);
+          }, answer);
+        } else if (pause.taskId !== undefined) {
           if (fixes.length > 0 && resumeBlocked()) return;
           const taskId = pause.taskId;
           const max = taskReviewOf(node.implement)?.maxRework ?? 2;
@@ -1406,7 +1468,7 @@ export class FlowEngine extends EventEmitter {
           });
         } else if (fixes.length > 0) {
           const target = node.review?.reworkTo;
-          const problem = this.reworkTargetProblem(run, d.nodeId, target, ['chat', 'write', 'implement']);
+          const problem = this.reworkTargetProblem(run, d.nodeId, target);
           if (problem) throw bad(problem);
           if (resumeBlocked()) return;
           const exhausted = step.reworkCount >= (node.review?.maxRework ?? 2) + step.reworkExtra;
@@ -1450,8 +1512,18 @@ export class FlowEngine extends EventEmitter {
         break;
       }
       case 'continue': {
+        if (pause.kind === 'job') {
+          requireChoice(pause, 'continue');
+          if (resumeBlocked()) return;
+          goOn((s) => acceptEarlyPush(s.job!, pause), { detail: acceptedDetail(run, step.job!, pause) });
+          break;
+        }
         if (pause.kind !== 'repo_changed') throw bad('원본 변경 정지가 아님');
         if (resumeBlocked()) return;
+        if (inJob) {
+          goOn((s) => { s.job!.sourceAccepted = true; });
+          break;
+        }
         this.write(runId, (r) => {
           consume(r);
           const s = r.steps[d.nodeId];
@@ -1474,6 +1546,28 @@ export class FlowEngine extends EventEmitter {
         });
         break;
       }
+      case 'job_answer': {
+        const photos = this.unsentPhotos(run, d.photos);
+        if (pause.kind !== 'job') throw bad('AI 작업이 답을 기다리는 정지가 아님');
+        requireChoice(pause, 'job_answer');
+        const { comment } = d;
+        if (typeof comment !== 'string' || isBlank(comment)) throw bad('답이 비어 있음');
+        if (resumeBlocked()) return;
+        this.withCopies(runId, photos, () => goOn(
+          (s, r) => answerJob(s.job!, pause, comment, r.decisions.at(-1)!.at), { comment, ...(photos.length > 0 && { photos }) },
+        ));
+        this.deps.photos.dropPending(photos);
+        break;
+      }
+      case 'job_retest': {
+        if (pause.kind === 'job') requireChoice(pause, 'job_retest');
+        else if (pause.kind !== 'approve' || pushJobAfter(run.definition, d.nodeId) === null) throw bad('다시 테스트를 고를 수 있는 정지가 아님');
+        const target = retestJobBefore(run.definition, d.nodeId);
+        if (target === null) throw bad('이 앞에 합치고 테스트하는 AI 작업 단계가 없음');
+        if (resumeBlocked()) return;
+        this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target, { ...record, reworkTo: target }));
+        break;
+      }
       case 'commit_changes': {
         if (pause.kind !== 'stray_changes') throw bad('확인할 변경이 있는 정지가 아님');
         requireApprovable(pause);
@@ -1491,9 +1585,10 @@ export class FlowEngine extends EventEmitter {
         if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
         this.write(runId, (r) => {
           this.abandonCalls(r);
-          consume(r);
+          consume(r, endDetail(r.steps[d.nodeId]));
           for (const s of Object.values(r.steps)) delete s.currentAttemptIds;
           r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
+          settleMerged(r, d.nodeId);
           r.status = 'aborted';
           r.finishedAt = this.deps.now();
         });
@@ -1554,7 +1649,7 @@ export class FlowEngine extends EventEmitter {
       this.wake(runId);
       return;
     }
-    if (action === 'recheck' && pause?.kind !== 'limit_wait') {
+    if (action === 'recheck' && pause?.kind !== 'limit_wait' && pause?.kind !== 'job') {
       if (run.finishedAt === undefined && !pause) throw conflict('기다리는 정지가 없음');
       const liveSide = this.liveSideIds(runId);
       if (pause?.kind !== 'recovery' && !attemptsOf(run).some((a) => a.pendingCommit || (isOpen(a) && !liveSide.has(a.id)))) {
@@ -1583,22 +1678,32 @@ export class FlowEngine extends EventEmitter {
       this.endWait(runId, run, nodeId, pause);
       return;
     }
+    if (pause.kind === 'job') requireChoice(pause, action);
     const skipsWait = pause.kind === 'limit_wait' && action === 'skip';
-    if (pause.kind !== 'failure' && pause.kind !== 'recovery' && !skipsWait) throw bad('실패·복구 정지에서만 할 수 있음');
+    if (pause.kind !== 'failure' && pause.kind !== 'recovery' && pause.kind !== 'job' && !skipsWait) throw bad('실패·복구 정지에서만 할 수 있음');
     if (action === 'retry' && pause.kind === 'recovery' && !run.worktree) throw bad('worktree가 없어 다시 시도할 수 없음(중단·정리만 가능)');
     const blocked = this.retryBlock(run, nodeId);
     if (blocked) throw conflict(blocked);
 
-    if (action === 'retry') {
+    if (action === 'retry' || action === 'recheck') {
       if (!by) this.keepAnswer(runId, { nodeId, visit: pause.visit, action });
       if (this.blockResume(runId, run, nodeId)) return;
-      this.resumeStep(runId, nodeId, by ? undefined : pause);
+      this.resumeStep(runId, nodeId, by ? undefined : pause, action === 'retry' ? (s) => retryJob(s.job, pause) : undefined);
       return;
     }
     const refusal = this.skipRefusal(run, nodeId, pause);
     if (refusal) throw bad(refusal);
     if (this.blockPaths(runId, run, nodeId)) throw conflict(NOT_APPLIED);
-    const unsaved = this.skipStep(runId, nodeId, { visit: pause.visit, detail: skipDetailOf(pause) }, pause);
+    const skip = { visit: pause.visit, detail: skipDetailOf(pause) };
+    if (step.job) {
+      // The step itself does it, once it has seen whether a call of it pushed what nobody approved.
+      this.resumeStep(runId, nodeId, undefined, (s, r) => {
+        this.logPersonNext(r, nodeId, pause, 'skip');
+        s.job!.skip = skip;
+      });
+      return;
+    }
+    const unsaved = this.skipStep(runId, nodeId, skip, pause);
     if (unsaved !== null) throw conflict(unsaved);
     this.wake(runId);
   }
@@ -1630,6 +1735,7 @@ export class FlowEngine extends EventEmitter {
         // A verdict written before the skip would read as the result of the step.
         if (node.kind === 'review') for (const a of r.artifacts) if (a.kind !== 'prior' && a.nodeId === nodeId) a.active = false;
         if (doc) r.artifacts.push(doc);
+        settleMerged(r, nodeId);
         delete s.pause;
         delete s.currentAttemptIds;
         delete s.limitAuto;
@@ -1949,9 +2055,10 @@ export class FlowEngine extends EventEmitter {
       closeTasks(s);
       if (s.status !== 'failed') s.status = 'aborted';
       s.endedAt ??= now;
+      settleMerged(r, decision.nodeId);
       r.status = 'aborted';
       r.finishedAt = now;
-      r.decisions.push({ ...decision, active: true, at: now });
+      r.decisions.push({ ...decision, ...endDetail(s), active: true, at: now });
     });
   }
 
@@ -1964,12 +2071,13 @@ export class FlowEngine extends EventEmitter {
     for (const controller of this.sideCalls.get(runId)?.controllers.values() ?? []) controller.abort();
   }
 
-  private resumeStep(runId: string, nodeId: string, personRetry?: Pause): void {
+  private resumeStep(runId: string, nodeId: string, personRetry?: Pause, change?: (s: StepState, r: FlowRun) => void): void {
     const liveSide = this.liveSideIds(runId);
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
       const copied = isCopiedWait(s);
       if (personRetry) this.logPersonNext(r, nodeId, personRetry, 'retry');
+      change?.(s, r);
       delete s.pause;
       delete s.endedAt;
       endTaskWaits(r, s, liveSide, this.deps.now(), (wait) => copied || wait.autoResume === true);
@@ -2030,13 +2138,14 @@ export class FlowEngine extends EventEmitter {
     return null;
   }
 
-  private reworkTargetProblem(run: FlowRun, decisionNode: string, target: string | undefined, kinds: StepKind[]): string | null {
+  private reworkTargetProblem(run: FlowRun, decisionNode: string, target: string | undefined): string | null {
     if (typeof target !== 'string' || !isSafeId(target)) return '되돌릴 단계가 올바르지 않음';
     const order = mainPath(run.definition);
     const at = order.indexOf(target);
     if (at < 0 || at >= order.indexOf(decisionNode)) return `되돌릴 단계는 ${decisionNode}보다 앞이어야 함: ${target}`;
-    const kind = nodeOf(run.definition, target)!.kind;
-    return kinds.includes(kind) ? null : `${kind} 단계로는 되돌릴 수 없음: ${target}`;
+    const { kind } = nodeOf(run.definition, target)!;
+    if (!REWORK_KINDS.has(kind)) return `${kind} 단계로는 되돌릴 수 없음: ${target}`;
+    return canReworkTo(run.definition, decisionNode, target) ? null : `푸시하는 단계를 지나 되돌릴 수 없음: ${target}`;
   }
 
   // Steps in the range keep their attempts and rework counters: a fresh StepState would reset the count and never reach maxRework.
@@ -2246,11 +2355,36 @@ export class FlowEngine extends EventEmitter {
         }
         let { error } = outcome;
         if (onFail.mode === 'skip' && !blocked && !this.skipRefusal(run, nodeId, undefined)) {
-          const unsaved = this.skipStep(runId, nodeId, { visit: 0, detail: `실패해 자동으로 건너뜀(${firstLine(error)})`, by: 'auto' });
+          const detail = skipNote(nodeOf(run.definition, nodeId)!, `실패해 자동으로 건너뜀(${firstLine(error)})`, run.steps[nodeId].job);
+          const unsaved = this.skipStep(runId, nodeId, { visit: 0, detail, by: 'auto' });
           if (unsaved === null) return true;
           error = `${error}\n${unsaved}`;
         }
         this.pauseStep(runId, nodeId, { kind: 'failure', error });
+        return false;
+      }
+      case 'lapsed': {
+        const run = this.deps.store.get(runId);
+        if (!run || !live(run)) return false;
+        const node = nodeOf(run.definition, nodeId)!;
+        const approval = approvalBefore(run.definition, nodeId);
+        if (approval === null) {
+          this.pauseStep(runId, nodeId, { kind: 'failure', error: `반영을 승인하는 단계가 없음\n${outcome.detail}` });
+          return false;
+        }
+        // The approval step comes to its stop again, so only a person can let the push go on from here.
+        this.write(runId, (r) => this.reworkInPlace(r, nodeId, approval, {
+          nodeId: approval, visit: approvalOf(run, node)?.visit ?? 0, action: 'approval_lapsed', by: 'auto', detail: outcome.detail,
+        }));
+        return true;
+      }
+      case 'skip': {
+        const run = this.deps.store.get(runId);
+        if (!run || !live(run)) return false;
+        const { visit, detail } = outcome;
+        const unsaved = this.skipStep(runId, nodeId, { visit, detail });
+        if (unsaved === null) return true;
+        this.pauseStep(runId, nodeId, { kind: 'failure', error: unsaved, person: true });
         return false;
       }
     }
@@ -2453,7 +2587,7 @@ export class FlowEngine extends EventEmitter {
       if (lane !== undefined) {
         const task = step.tasks?.[lane];
         applied = !task?.pause && (task?.status === 'queued' || task?.status === 'merge_wait');
-      } else if (retry || taskId !== undefined || decision === 'loop_more' || decision === 'loop_next_model') {
+      } else if (retry || taskId !== undefined || nodeOf(run.definition, nodeId)?.kind === 'job' || decision === 'loop_more' || decision === 'loop_next_model') {
         applied = step.status === 'running' && !step.pause;
       } else if (decision === 'proceed') {
         applied = step.status === 'done';

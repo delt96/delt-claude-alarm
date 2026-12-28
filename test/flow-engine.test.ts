@@ -5036,7 +5036,7 @@ test('photos on any decision but a rejection of a step are refused and change no
   const photos = [fx.attach()];
   const refused = async (d: object) => {
     const before = fx.get(id);
-    await rejectsWith(fx.engine.decide(id, { ...decision, photos, ...d } as Parameters<typeof fx.engine.decide>[1]), 'bad_request', /사진은 고칠 점에만/);
+    await rejectsWith(fx.engine.decide(id, { ...decision, photos, ...d } as Parameters<typeof fx.engine.decide>[1]), 'bad_request', /사진은 고칠 점이나 AI 작업의 물음에 대한 답에만/);
     assert.deepEqual(fx.get(id), before);
   };
   for (const action of ['approve', 'proceed', 'continue', 'release', 'loop_more']) await refused({ action });

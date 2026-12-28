@@ -281,6 +281,11 @@ test('the result says where it was ruled and what comes next', () => {
   assert.match(sent, /고칠 지적 1건을 작업 T11에 보냈습니다\.$/);
   assert.match(end({ state: 'ruled', via: 'telegram', rulings: rulings([]) }, task), /작업 T11의 리뷰를 끝냅니다\.$/);
 
+  const job = structuredClone(run);
+  Object.assign(job.definition.nodes.find(({ id }) => id === 'review')!, { kind: 'job', label: '합치기·테스트', review: undefined });
+  assert.match(drawEnd(job, SAVED, { state: 'ruled', via: 'telegram', rulings: rulings(['F5']) }, 'ko'), /고칠 지적 1건을 합치기·테스트 단계로 보냈습니다\.$/);
+  assert.match(drawEnd(job, SAVED, { state: 'ruled', via: 'telegram', rulings: rulings([]) }, 'ko'), /AI 작업의 남은 확인을 이어서 합니다\.$/);
+
   assert.equal(end({ state: 'ended' }), '<b>[내 작업 방식]</b>\nsample-repo · 최종 검토 · 4회차\n\n실행이 중단되어 판정하지 않았습니다.');
   assert.match(end({ state: 'refused', reason: '구현 허용이 <꺼짐>' }), /\n\n판정하지 못했습니다: 구현 허용이 &lt;꺼짐&gt;$/);
   assert.equal(drawEnd(null, SAVED, { state: 'ended' }, 'ko'), '실행이 중단되어 판정하지 않았습니다.');

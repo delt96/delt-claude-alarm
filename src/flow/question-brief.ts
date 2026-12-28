@@ -167,6 +167,7 @@ const ACTION: Record<string, string> = {
   commit_changes: '커밋하고 계속',
   tell: '필요한 것을 알리고 이어서 진행',
   go_without: '필요한 것 없이 진행',
+  job_answer: 'AI 작업의 물음에 답함', job_retest: '최신 main을 받아 다시 테스트', approval_lapsed: '승인한 뒤 저장소가 바뀌어 승인을 거둠',
 };
 const actionName = (action: string) => (Object.hasOwn(ACTION, action) ? ACTION[action] : action.replace(/^tier_up:/, '등급 올려 다시: '));
 
