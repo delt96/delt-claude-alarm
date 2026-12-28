@@ -68,10 +68,11 @@ function readAtText(ais) {
   return t('pick.readAt', { times: times.join(' · ') || t('pick.neverRead') });
 }
 
-function modelListHtml(list, writes) {
+function modelListHtml({ list, writes, only }) {
   const { defs, off, modelsRead } = state.editor;
   const { value: meta } = state.routineMeta;
-  const rows = modelRows(meta, { writes, allowFullAccess: defs?.allowFullAccess, geminiWrite: meta?.geminiWrite });
+  const rows = modelRows(meta, { writes, allowFullAccess: defs?.allowFullAccess, geminiWrite: meta?.geminiWrite })
+    .filter(({ ai }) => !only || only.includes(ai));
   const ais = [...new Set(rows.map(({ ai }) => ai))];
   const busy = modelsRead?.busy === true;
   return `<div class="model-list">${list.length >= MAX_ROLES ? `<p>${esc(t('pick.full'))}</p>` : ''}${
@@ -80,12 +81,13 @@ function modelListHtml(list, writes) {
     modelsRead?.error ? errorHtml('pick.refreshFailed', wordsOf(modelsRead.error)) : ''}<p class="muted">${esc(readAtText(ais))}</p></div></div>`;
 }
 
-function insideHtml(list, field, writes) {
+function insideHtml(field, found) {
+  const { list } = found;
   const isOpen = state.editor.picking.has(field);
   const unlisted = list.filter(isUnlisted);
   return `<ol class="chips">${list.map(chipHtml).join('')}<li><button class="btn" type="button" data-role-open aria-expanded="${isOpen}">${PLUS}${esc(t('pick.add'))}</button></li></ol>${
     unlisted.length ? `<p class="unread">${esc(`${unlisted.map(roleText).join(', ')}: ${t('pick.unlisted')}`)}</p>` : ''}${
-    list.length > 1 ? `<p class="muted">${esc(t('pick.order'))}<span class="by-mouse">. ${esc(t('pick.drag'))}</span></p>` : ''}${isOpen ? modelListHtml(list, writes) : ''}`;
+    list.length > 1 ? `<p class="muted">${esc(t('pick.order'))}<span class="by-mouse">. ${esc(t('pick.drag'))}</span></p>` : ''}${isOpen ? modelListHtml(found) : ''}`;
 }
 
 const boxesOf = (root) => [...root.querySelectorAll('[data-role-field]')];
@@ -102,7 +104,7 @@ export function refreshRoles(root) {
   for (const box of boxesOf(root)) {
     const found = wired.get(root)(box.dataset.roleField);
     if (!found) continue;
-    const markup = insideHtml(found.list, box.dataset.roleField, found.writes);
+    const markup = insideHtml(box.dataset.roleField, found);
     if (drawn.get(box) === markup) continue;
     const held = box.contains(document.activeElement) ? document.activeElement : null;
     box.innerHTML = markup;
@@ -182,7 +184,7 @@ function initDragging(root, { listOf, update }) {
   addEventListener('blur', () => end());
 }
 
-// listOf(field) -> { list, writes }, or undefined when the field is gone. update(field, list) takes the new list.
+// listOf(field) -> { list, writes, only }, or undefined when the field is gone. only: the AIs to pick from, when not all of them. update(field, list) takes the new list.
 export function wireRoles(root, { listOf, update }) {
   wired.set(root, listOf);
   root.addEventListener('click', ({ target }) => {

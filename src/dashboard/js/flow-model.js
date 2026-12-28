@@ -187,6 +187,9 @@ export function isWork(node) {
   return ['chat', 'write', 'implement'].includes(node.kind);
 }
 
+// Same rule as isPush in src/flow/job-rules.ts.
+export const isPush = (node) => node.kind === 'job' && node.job?.push === true;
+
 export function stepsBefore(def, node) {
   const nodes = orderedNodes(def);
   return nodes.slice(0, Math.max(nodes.findIndex((n) => n.id === node.id), 0));

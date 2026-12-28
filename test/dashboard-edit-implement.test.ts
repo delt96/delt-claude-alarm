@@ -174,12 +174,15 @@ test('the rules are read as text, and their conditions are set in two lines', as
   const page = await openImplement(undefined, { language: 'ko' });
   await press(page, 'tiers');
   const whens = () => all(page, '[data-when]').map((el) => el.getAttribute('aria-label'));
-  assert.deepEqual(whens(), ['파일 수 ≥ 5 또는 의존하는 작업 수 ≥ 3', '파일 수 = 1 그리고 의존하는 작업 수 = 0']);
+  assert.deepEqual(whens(), ['표시 어려움', '표시 단순']);
   assert.deepEqual([control(page, 'ruleTier.0').value, control(page, 'rest').value], ['상', '중']);
+  await set(page, 'condition.tiers.0.0.0.kind', 'files');
+  await press(page, 'condition.tiers.0.0.0.group');
+  await set(page, 'condition.tiers.0.1.0.kind', 'deps');
   const box = control(page, 'condition.tiers.0.0.0.value');
   page.type(box, '7');
   assert.ok(control(page, 'condition.tiers.0.0.0.value') === box && focused(page) === box);
-  assert.equal(whens()[0], '파일 수 ≥ 7 또는 의존하는 작업 수 ≥ 3');
+  assert.equal(whens()[0], '파일 수 ≥ 7 또는 의존하는 작업 수 ≥ 1');
   await set(page, 'condition.tiers.0.0.0.value', '5000');
   assert.equal(box.value, '999');
   await set(page, 'condition.tiers.0.0.0.op', 'lte');
@@ -207,6 +210,7 @@ test('the focus goes on from a button that is gone or has moved', async () => {
   assert.equal(await now('ruleUp.1'), 'ruleDown.0', 'the button up is off at the top');
   assert.equal(await now('ruleDown.0'), 'ruleDown.1');
   assert.equal(await now('ruleRemove.2'), 'ruleRemove.1');
+  await press(page, 'condition.tiers.0.0.0.group');
   assert.equal(await now('condition.tiers.0.1.0.remove'), 'condition.tiers.0.0.0.group');
   assert.equal(await now('condition.tiers.0.0.0.remove'), 'condition.tiers.0.0.0.remove', 'the rule went with its last condition');
   assert.equal(await now('ruleRemove.0'), 'ruleAdd');
@@ -529,8 +533,17 @@ test('the whole working style can be built by clicking', async () => {
   await setField(page, 'implement.mode', 'parallel');
   await setField(page, 'implement.maxParallel', '3');
   await set(page, 'tiers', true);
+  await set(page, 'condition.tiers.0.0.0.kind', 'files');
   await set(page, 'condition.tiers.0.0.0.value', '3');
+  await press(page, 'condition.tiers.0.0.0.group');
+  await set(page, 'condition.tiers.0.1.0.kind', 'deps');
   await set(page, 'condition.tiers.0.1.0.value', '2');
+  await set(page, 'condition.tiers.1.0.0.kind', 'files');
+  await set(page, 'condition.tiers.1.0.0.op', 'eq');
+  await press(page, 'condition.tiers.1.0.0.add');
+  await set(page, 'condition.tiers.1.0.1.kind', 'deps');
+  await set(page, 'condition.tiers.1.0.1.op', 'eq');
+  await set(page, 'condition.tiers.1.0.1.value', '0');
   const tierRoles = {
     하: 'Haiku medium → Helium medium → Terra medium',
     중: 'Sonnet high → Opus medium → Sol medium → Helium high',

@@ -5,15 +5,16 @@ import { checkHtml, labeled, numberHtml, selectHtml } from './edit-fields.js';
 import {
   applyMaxFixes, drawPanel, fillImplement, implementList, implementRows, implementValue, MAX_FIXES, shownCommand, wireImplement,
 } from './edit-implement.js';
+import { fillJob, jobInstructionHtml, jobPushHtml } from './edit-job.js';
 import { refreshRoles, rolesHtml, wireRoles } from './edit-roles.js';
 import {
   addReviewer, applyFormValue, applyRetryCount, applyRoles, formFieldsFor, formNumberValue, MAX_REVIEWERS, onFailModes, removeReviewer,
 } from './edit-setup.js';
 import { applyLaneName, removeChosen } from './edit-steps.js';
-import { nodeOf, orderedNodes, reviewersOf, reviewTargetOf, rolesOfNode, stepsBefore } from './flow-model.js';
+import { isPush, nodeOf, orderedNodes, reviewersOf, reviewTargetOf, rolesOfNode, stepsBefore } from './flow-model.js';
 import { kindName, reviewTargetText } from './flow-text.js';
 import { t } from './i18n.js';
-import { lock } from './presses.js';
+import { lock, onceEnterIsUp } from './presses.js';
 import { register } from './render.js';
 import { CROSS } from './sessions.js';
 import { state } from './state.js';
@@ -45,7 +46,10 @@ function reviewerRows(edit, node) {
   ];
 }
 
-const whoHtml = () => `<div class="f"><span>${esc(t('form.who'))}</span>${rolesHtml('roles', t('form.who'))}</div>`;
+const whoHtml = (note) => `<div class="f"><span>${esc(t('form.who'))}</span>${rolesHtml('roles', t('form.who'))}${note ? `<p class="muted">${esc(t(note))}</p>` : ''}</div>`;
+
+// The state of a switch in Settings, only to be read. access: its name in the answer of the hub.
+const accessHtml = (access, name, note) => `<div class="f"><span>${esc(t(name))}</span><b data-access="${access}"></b><p class="muted">${esc(t(note))}</p></div>`;
 
 function targetHtml(edit, node) {
   return selectHtml('review.target', t('form.reads'), [
@@ -76,7 +80,8 @@ function rowsOf(edit, node) {
   const fields = formFieldsFor(node.kind, node);
   const has = (field) => fields.includes(field);
   const isReview = node.kind === 'review';
-  const instruction = has('instruction') ? [['instruction', labeled(t('form.instruction'),
+  const isJob = node.kind === 'job';
+  const instruction = isJob ? [['instruction', jobInstructionHtml()]] : has('instruction') ? [['instruction', labeled(t('form.instruction'),
     `<textarea class="field" rows="3" data-field="instruction" placeholder="${esc(t('form.instructionHint'))}"></textarea>`)]] : [];
   const failure = [
     ['onFail', selectHtml('onFail.mode', t('form.onFail'), onFailModes(node.kind, node).map((mode) => ({ value: mode, text: t(FAIL_NAMES[mode]) })))],
@@ -85,8 +90,8 @@ function rowsOf(edit, node) {
   return [
     ['label', labeled(t('form.name'), '<input class="field" type="text" data-field="label" autocomplete="off" spellcheck="false">')],
     ...(isReview ? reviewerRows(edit, node) : [
-      ...(has('roles') && node.kind !== 'implement' ? [['who', whoHtml()]] : []),
-      ...instruction, ...failure,
+      ...(has('roles') && node.kind !== 'implement' ? [['who', whoHtml(isJob && 'issue.job_not_claude')]] : []),
+      ...instruction, ...(has('job.push') ? [['push', jobPushHtml()]] : []), ...failure,
     ]),
     ...(has('chat.aiStarts') ? [['aiStarts', `<div>${checkHtml('chat.aiStarts', t('form.aiStarts'))}${node.chat?.aiStarts === undefined ? `<p class="muted">${esc(t('form.aiStartsUnset'))}</p>` : ''}</div>`]] : []),
     ...(has('write.plan') ? [['plan', checkHtml('write.plan', t('form.plan'))]] : []),
@@ -95,7 +100,8 @@ function rowsOf(edit, node) {
     ...(has('reworkTo') ? [['back', reworkHtml(edit, node)]] : []),
     ...(has('review.maxRework') ? [['maxBack', numberHtml('review.maxRework', t('form.maxBack'), t('form.usual', { n: 2 }))]] : []),
     ...(isReview ? [...instruction, ...failure] : []),
-    ...(has('fullAccess') ? [['access', `<div class="f"><span>${esc(t('form.fullAccess'))}</span><b data-access></b><p class="muted">${esc(t('form.fullAccessNote'))}</p></div>`]] : []),
+    ...(has('fullAccess') ? [['access', accessHtml('allowFullAccess', 'form.fullAccess', 'form.fullAccessNote')]] : []),
+    ...(has('aiWork') ? [['access', accessHtml('allowAiWork', 'routine.aiWork', 'job.allowNote')]] : []),
     ['tools', `<div class="step-tools">${toolHtml('earlier', 'form.moveEarlier')}${toolHtml('later', 'form.moveLater')}${toolHtml('split', 'form.split')}${toolHtml('delete', 'form.deleteStep', ' bad')}</div>`],
   ].map(([key, html]) => ({ key: `${key} ${node.id}`, html }));
 }
@@ -109,6 +115,7 @@ function valueOf(edit, node, field) {
     case 'onFail.mode': return node.onFail?.mode ?? 'ask';
     case 'chat.aiStarts': return aiStarts(edit, node);
     case 'write.plan': return node.write?.plan === true;
+    case 'job.push': return isPush(node);
     case 'review.target': return reviewTargetOf(edit, node);
     case 'reworkTo': return reworkOf(node);
     case 'implement.mode': return node.implement?.mode ?? 'sequential';
@@ -138,7 +145,7 @@ function drawIssues(edit, id) {
 
 function drawAccess(box) {
   const el = box.querySelector('[data-access]');
-  const allowed = state.editor.defs?.allowFullAccess;
+  const allowed = el && state.editor.defs?.[el.dataset.access];
   if (el) setText(el, t(allowed === true ? 'info.on' : allowed === false ? 'info.off' : 'form.unknown'));
 }
 
@@ -236,7 +243,7 @@ function initPressing(box) {
 function listOf(field) {
   const node = chosenNode();
   if (!node) return undefined;
-  if (field === 'roles') return { list: rolesOfNode(node), writes: node.kind === 'implement' };
+  if (field === 'roles') return { list: rolesOfNode(node), writes: node.kind === 'implement', ...(node.kind === 'job' && { only: ['claude'] }) };
   if (field.startsWith('implement.')) return implementList(node, field);
   const more = /^review\.more\[(\d+)\]$/.exec(field);
   const list = more && node.review?.more?.[more[1]];
@@ -300,9 +307,23 @@ function pressTool(tool) {
   buttons.find((button) => !button.disabled)?.focus({ preventScroll: true });
 }
 
+function fillInstruction(which) {
+  const { node: id } = state.editor;
+  onceEnterIsUp(() => {
+    const node = chosenNode();
+    if (node?.id !== id || node.kind !== 'job') return;
+    if (node.instruction?.trim() && !window.confirm(t('job.askReplace'))) return;
+    changeNode(id, (now) => fillJob(now, which));
+    // The redraw leaves the field alone that has the focus, and not every browser takes it away for a press.
+    $(`#stepForm [data-job-text="${which}"]`).focus({ preventScroll: true });
+    redrawForm();
+  });
+}
+
 function press({ target }) {
-  const { tool, reviewer } = target.closest('button')?.dataset ?? {};
+  const { tool, reviewer, jobText } = target.closest('button')?.dataset ?? {};
   if (tool) pressTool(tool);
+  else if (jobText) fillInstruction(jobText);
   else if (reviewer) changeReviewers(reviewer);
 }
 

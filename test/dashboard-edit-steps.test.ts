@@ -282,7 +282,7 @@ test('the kinds of a + close with Escape and give the focus back', async () => {
   for (const opener of [end(1), '#addPhase']) {
     await page.click(opener);
     const kinds = [...page.document.querySelectorAll('[data-kind]')];
-    assert.deepEqual(kinds.map((el: any) => el.textContent), ['대화', '작성', '구현', '검토', '사람 확인', '보고']);
+    assert.deepEqual(kinds.map((el: any) => el.textContent), ['대화', '작성', '구현', '검토', '사람 확인', '보고', 'AI 작업']);
     assert.equal(page.$(opener).getAttribute('aria-expanded'), 'true');
     assert.ok(focused(page) === kinds[0]);
     assert.equal(await page.key('Escape'), true);
@@ -317,7 +317,7 @@ test('the kinds close with a press outside, with the same + and when the focus g
   await page.click(end(0));
   down(end(1));
   await page.click(end(1));
-  assert.equal(page.document.querySelectorAll('[data-kind]').length, 6);
+  assert.equal(page.document.querySelectorAll('[data-kind]').length, 7);
   assert.ok(page.$('[data-lane="1"] [data-kind]'));
 });
 

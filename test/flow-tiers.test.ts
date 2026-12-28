@@ -75,7 +75,18 @@ test('markWords collects tier and helper words once', () => {
   assert.deepEqual(markWords(undefined), []);
 });
 
-test('markFormatLine text', () => {
+const HARD = '여러 부분의 동작이 얽히거나 상태 변화·동시 실행·데이터 손실을 다루는 작업은';
+const SIMPLE = '문구나 설정처럼 정해진 대로 고치면 되는 작업은';
+
+test('marks 어려움 and 단순 bring their rule into the plan brief', () => {
+  const rule = (...words: string[]) => markFormatLine(words).split('이 줄을 넣지 않는다.')[1];
+  assert.equal(rule('어려움', '단순'), ` ${HARD} 어려움, ${SIMPLE} 단순으로 적는다. 나머지는 적지 않는다.`);
+  assert.equal(rule('화면', '단순', '어려움'), rule('어려움', '단순'));
+  assert.equal(rule('Hard', 'simple'), ` ${HARD} Hard, ${SIMPLE} simple로 적는다. 나머지는 적지 않는다.`);
+  assert.equal(rule('어려움'), ` ${HARD} 어려움으로 적는다. 나머지는 적지 않는다.`, 'nothing about a word the rules do not use');
+});
+
+test('other words keep the line as it was', () => {
   assert.equal(
     markFormatLine(['화면', '보안']),
     '각 작업에 해당하면 `표시:` 줄을 넣는다. 다음 낱말 중 이 작업에 맞는 것을 쉼표로 적는다(`표시: 화면`): 화면, 보안. 맞는 낱말이 없으면 이 줄을 넣지 않는다.',

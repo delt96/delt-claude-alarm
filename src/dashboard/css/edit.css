@@ -55,6 +55,8 @@
 .block span { font-size: 12px; opacity: .82; }
 .block.review { background: repeating-linear-gradient(135deg, var(--todo) 0 6px, color-mix(in srgb, var(--todo) 55%, var(--done)) 6px 12px); color: var(--text); }
 .block.approve { background: var(--text); color: var(--surface); }
+.block.job { background: color-mix(in srgb, var(--run) 24%, var(--done)); }
+.block.job span { opacity: 1; }
 .block[aria-pressed="true"] { outline: 2px solid var(--focus); outline-offset: 2px; }
 .block:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .block[aria-pressed="true"]:focus-visible { outline: 3px solid var(--focus); }
@@ -119,6 +121,8 @@
 .named { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
 .adding { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .adding > p { flex-basis: 100%; }
+.fill { margin-top: 8px; }
+.push { cursor: pointer; }
 .adding .txt:disabled { opacity: .45; cursor: not-allowed; }
 .step-tools { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px solid var(--rule); }
 

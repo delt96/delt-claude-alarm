@@ -90,11 +90,11 @@ label.lb[for="startRequest"] { margin-top: 0; }
 .set-error:empty { display: none; }
 #settingsBody > .set-error { margin-bottom: 14px; }
 /* The box of the button is what a finger can press; the track is drawn inside it. */
-.switch { position: relative; flex: none; width: 40px; height: 22px; border: 0; border-radius: 11px; background: none; }
+.switch { position: relative; flex: none; width: 40px; height: 22px; border: 0; border-radius: 11px; background: none; appearance: none; }
 .switch::before { content: ""; position: absolute; inset: 0; box-sizing: border-box; height: 22px; margin-block: auto; border: 1px solid var(--control); border-radius: 11px; background: var(--todo); }
 .switch::after { content: ""; position: absolute; inset: 0 auto 0 4px; width: 14px; height: 14px; margin-block: auto; border-radius: 50%; background: var(--muted); }
-.switch[aria-checked="true"]::before { border-color: var(--primary); background: var(--primary); }
-.switch[aria-checked="true"]::after { left: 22px; background: var(--primary-ink); }
+.switch:is([aria-checked="true"], :checked)::before { border-color: var(--primary); background: var(--primary); }
+.switch:is([aria-checked="true"], :checked)::after { left: 22px; background: var(--primary-ink); }
 .switch:disabled { opacity: .45; cursor: not-allowed; }
 /* The inputs go below the text where both do not fit beside each other. */
 .set:has(> .set-inputs) { display: flex; flex-wrap: wrap; gap: 8px 20px; }

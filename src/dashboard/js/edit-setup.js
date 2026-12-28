@@ -1,5 +1,5 @@
 import { NO_AI_KINDS } from './edit-model.js';
-import { isParallel, reviewersOf, sameRole } from './flow-model.js';
+import { isParallel, isPush, reviewersOf, sameRole } from './flow-model.js';
 import { t } from './i18n.js';
 
 export const MAX_ROLES = 5;
@@ -92,10 +92,12 @@ export function formFieldsFor(kind, node) {
   if (kind === 'review') fields.push('review.target');
   if (kind === 'review' && node?.review?.reworkTo) fields.push('review.maxRework');
   if (kind === 'review' || kind === 'approve') fields.push('reworkTo');
+  if (kind === 'job') fields.push('job.push', 'aiWork');
   return fields;
 }
 
 export function onFailModes(kind, node) {
+  if (node && isPush(node)) return ['ask'];
   return kind === 'approve' || isParallel(node) ? ['ask', 'retry'] : ['ask', 'retry', 'skip'];
 }
 
@@ -123,8 +125,8 @@ export function defaultTiers() {
   return {
     order: [low, middle, high],
     rules: [
-      { tier: high, when: [[{ kind: 'files', op: 'gte', value: 5 }], [{ kind: 'deps', op: 'gte', value: 3 }]] },
-      { tier: low, when: [[{ kind: 'files', op: 'eq', value: 1 }, { kind: 'deps', op: 'eq', value: 0 }]] },
+      { tier: high, when: [[{ kind: 'mark', word: t('impl.markHard') }]] },
+      { tier: low, when: [[{ kind: 'mark', word: t('impl.markSimple') }]] },
     ],
     rest: middle,
     roles: {},
@@ -392,7 +394,7 @@ export function applyFormValue(node, field, value) {
       return n;
     case 'onFail.mode':
       if (value === 'ask' || value === '') delete n.onFail;
-      else if (value === 'retry') n.onFail = { mode: 'retry', times: n.onFail && n.onFail.mode === 'retry' ? n.onFail.times : 1 };
+      else if (value === 'retry' && onFailModes(n.kind, n).includes('retry')) n.onFail = { mode: 'retry', times: n.onFail && n.onFail.mode === 'retry' ? n.onFail.times : 1 };
       else if (value === 'skip' && onFailModes(n.kind, n).includes('skip')) n.onFail = { mode: 'skip' };
       else return node;
       return n;
@@ -404,6 +406,11 @@ export function applyFormValue(node, field, value) {
       else n.onFail.times = times;
       return n;
     }
+    case 'job.push':
+      if (n.kind !== 'job' || typeof value !== 'boolean') return node;
+      n.job = { push: value };
+      if (value) delete n.onFail;
+      return n;
     case 'write.plan':
       if (n.kind !== 'write' || typeof value !== 'boolean') return node;
       if (value) n.write = { ...(n.write || {}), plan: true };

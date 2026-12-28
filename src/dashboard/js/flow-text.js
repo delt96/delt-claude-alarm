@@ -1,5 +1,5 @@
 import {
-  artifactName, isOpenAttempt, isWork, nodeOf, planTasksOf, reviewersOf, reviewTargetOf,
+  artifactName, isOpenAttempt, isPush, isWork, nodeOf, planTasksOf, reviewersOf, reviewTargetOf,
   roleListText, roleModelText, rolesOfNode, roleText, runsSideBySide, stepsBefore, taskList, taskReviewOf, writerOf,
 } from './flow-model.js';
 import { t } from './i18n.js';
@@ -84,6 +84,7 @@ export function settingsRows(def, n, run) {
     const starts = n.chat?.aiStarts;
     rows.push([t('info.aiStarts'), t(starts === undefined ? 'info.startsWithWork' : starts ? 'info.on' : 'info.off')]);
   }
+  if (n.kind === 'job') rows.push([t('job.push'), t(isPush(n) ? 'info.on' : 'info.off')]);
   if (n.kind !== 'approve' && n.kind !== 'report') rows.push([t('info.onFail'), onFailText(n.onFail)]);
   for (const o of run?.steps?.[n.id]?.overrides || []) {
     if (o.use) rows.push([t('info.swapped'), t('info.swappedText', { from: roleText(o.roles[0]), to: roleText(o.use) })]);

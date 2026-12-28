@@ -133,6 +133,7 @@ test('the node form shows the rows each kind takes', () => {
     ['label', 'roles', 'instruction', 'onFail', 'review.target', 'review.maxRework', 'reworkTo'], 'a count only when work goes back');
   assert.deepEqual(fields('approve'), ['label', 'onFail', 'reworkTo'], 'no AI row on a person step');
   assert.deepEqual(fields('report'), ['label', 'onFail'], 'the hub writes the report');
+  assert.deepEqual(fields('job'), ['label', 'roles', 'instruction', 'onFail', 'job.push', 'aiWork']);
   assert.deepEqual(plain(onFailModes('approve')), ['ask', 'retry'], 'approval cannot be skipped');
   assert.deepEqual(plain(onFailModes('implement')), ['ask', 'retry', 'skip']);
 });
@@ -294,8 +295,8 @@ test('switching to loop drops task settings, keeps askable and askLimit, and bac
 test('tier rule edits', () => {
   const tiers = defaultTiers();
   assert.deepEqual(plain(tiers), { order: ['하', '중', '상'], rules: [
-    { tier: '상', when: [[{ kind: 'files', op: 'gte', value: 5 }], [{ kind: 'deps', op: 'gte', value: 3 }]] },
-    { tier: '하', when: [[{ kind: 'files', op: 'eq', value: 1 }, { kind: 'deps', op: 'eq', value: 0 }]] },
+    { tier: '상', when: [[{ kind: 'mark', word: '어려움' }]] },
+    { tier: '하', when: [[{ kind: 'mark', word: '단순' }]] },
   ], rest: '중', roles: {} });
   const moved = moveTierRule(setRuleTier(addTierRule(tiers), 2, '중'), 2, -1);
   assert.deepEqual(plain(moved.rules.map((rule: { tier: string }) => rule.tier)), ['상', '중', '하']);
@@ -435,10 +436,10 @@ test('every tab setting survives a save and reopen', () => {
   assert.deepEqual(plain(reopened.nodes), plain([tasks, { ...loop, x: 240 }]));
 });
 
-test('tier names of a new setup follow the language', () => {
+test('tier names and marks of a new setup follow the language', () => {
   setLanguageSetting('en');
   const tiers = defaultTiers();
   assert.deepEqual(tiers.order, ['Low', 'Middle', 'High']);
-  assert.deepEqual(tiers.rules.map((rule: any) => rule.tier), ['High', 'Low']);
+  assert.deepEqual(plain(tiers.rules), [{ tier: 'High', when: [[{ kind: 'mark', word: 'hard' }]] }, { tier: 'Low', when: [[{ kind: 'mark', word: 'simple' }]] }]);
   assert.equal(tiers.rest, 'Middle');
 });

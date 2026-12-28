@@ -4,6 +4,7 @@ import {
   insertStep, issueRows, KINDS, lanesOf, moveStep, newNode, nodeErrorMap, removeStep, renameLane, reservedNodes, reworkNote, reworkProblem,
   shiftStep,
 } from './edit-model.js';
+import { isPush } from './flow-model.js';
 import { implementText, kindName, stepRoleText } from './flow-text.js';
 import { t } from './i18n.js';
 import { refresh } from './render.js';
@@ -33,7 +34,8 @@ const titleHtml = (isOpen) => (isOpen
 const kindsHtml = () => `<div class="kinds" role="group" aria-label="${esc(t('lane.pickKind'))}">${KINDS.map((kind) => `<button class="btn" type="button" data-kind="${kind}">${esc(kindName(kind))}</button>`).join('')}</div>`;
 
 function stepHtml({ edit, node, level, reason }) {
-  const what = [kindName(node.kind), node.kind === 'implement' ? implementText(node) : reworkNote(edit, node)].filter(Boolean).join(' · ');
+  const how = isPush(node) ? t('how.push') : node.kind === 'implement' ? implementText(node) : reworkNote(edit, node);
+  const what = [kindName(node.kind), how].filter(Boolean).join(' · ');
   const who = node.kind === 'approve' ? '' : stepRoleText(node);
   const flaw = level && [t(`lane.${level}`), reason].filter(Boolean).join(' · ');
   return `<li><button class="block ${esc(node.kind)}" type="button" draggable="true" data-step="${esc(node.id)}" aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight Delete"><b>${esc(node.label || node.id)}</b><span>${esc(what)}</span>${who ? `<span>${esc(who)}</span>` : ''}${flaw ? `<span class="flaw ${level}">${esc(flaw)}</span>` : ''}</button></li>`;

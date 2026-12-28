@@ -1,10 +1,10 @@
-import { AI_NAMES, isWork, nodeOf, orderedNodes, rolesOfNode, stepsBefore, taskReviewOf } from './flow-model.js';
+import { AI_NAMES, isPush, isWork, nodeOf, orderedNodes, rolesOfNode, stepsBefore, taskReviewOf } from './flow-model.js';
 import { kindName } from './flow-text.js';
 import { t } from './i18n.js';
 import { isBlank } from './markdown.js';
 import { STRINGS } from './strings.js';
 
-export const KINDS = ['chat', 'write', 'implement', 'review', 'approve', 'report'];
+export const KINDS = ['chat', 'write', 'implement', 'review', 'approve', 'report', 'job'];
 export const NO_AI_KINDS = ['approve', 'report'];
 
 function isAiName(value) {
@@ -30,7 +30,10 @@ export function nextNodeId(kind, nodes) {
 
 export function newNode(kind, nodes, combos, x) {
   const node = { id: nextNodeId(kind, nodes), kind, label: kindName(kind), x: Number.isFinite(x) ? x : 0, y: 0 };
-  if (!NO_AI_KINDS.includes(kind)) {
+  if (kind === 'job') {
+    node.roles = [{ ai: 'claude' }];
+    node.job = { push: false };
+  } else if (!NO_AI_KINDS.includes(kind)) {
     const ai = Object.keys(combos || {}).find((ai) => isAiName(ai) && Array.isArray(combos[ai]) && combos[ai].length > 0) || 'claude';
     node.roles = [{ ai }];
   }
@@ -83,7 +86,7 @@ export function insertStep(edit, node, afterId) {
   if (node.kind === 'review') {
     const work = nodes.slice(0, after + 1).findLast(isWork);
     nodes[after + 1] = { ...nodes[after + 1], review: { ...node.review, target: work?.kind === 'implement' ? 'diff' : 'artifact' } };
-    if (work && work.kind !== 'chat') edges.push({ from: node.id, to: work.id, kind: 'reject' });
+    if (work && work.kind !== 'chat' && reworkTargets({ nodes, edges }, node).some(({ id }) => id === work.id)) edges.push({ from: node.id, to: work.id, kind: 'reject' });
   }
   return { nodes, edges };
 }
@@ -158,9 +161,11 @@ export function withLineRework(node, edges) {
   return copy;
 }
 
+// Same rule as canReworkTo in src/flow/job-rules.ts: going back never passes or repeats a push.
 export function reworkTargets(def, node) {
   if (node.kind !== 'review' && node.kind !== 'approve') return [];
-  return stepsBefore(def, node).filter(isWork).map(({ id, label }) => ({ id, label }));
+  const before = stepsBefore(def, node);
+  return before.slice(before.findLastIndex(isPush) + 1).filter((n) => isWork(n) || n.kind === 'job').map(({ id, label }) => ({ id, label }));
 }
 
 // What aiStarts in src/flow/steps.ts decides when no step is skipped and the run starts without an earlier result.
@@ -185,13 +190,20 @@ export function reworkProblem(def, node) {
   if (node.kind !== 'review' && node.kind !== 'approve') return '';
   const current = withLineRework(node, def.edges);
   const id = current.review?.reworkTo || current.approve?.reworkTo;
-  if (!id) return node.kind === 'review' || hasWorkBefore(def, node) ? '' : t('lane.pickBack');
+  const targets = reworkTargets(def, node);
+  const before = stepsBefore(def, node);
+  if (!id) {
+    if (node.kind === 'review' || hasWorkBefore(def, node)) return '';
+    return t(!targets.length && before.some(isPush) ? 'lane.backPastPush' : 'lane.pickBack');
+  }
   const nodes = orderedNodes(def);
   if (nodes.findIndex((n) => n.id === id) > nodes.findIndex((n) => n.id === node.id)) {
     return t('lane.backIsLater');
   }
-  return reworkTargets(def, node).some((n) => n.id === id) ? ''
-    : node.kind === 'review' ? t('lane.pickBack') : '';
+  if (targets.some((n) => n.id === id)) return '';
+  const at = before.findIndex((n) => n.id === id);
+  if (at >= 0 && before.slice(at).some(isPush)) return t('lane.backPastPush');
+  return node.kind === 'review' ? t('lane.pickBack') : '';
 }
 
 export function reworkNote(def, node) {
