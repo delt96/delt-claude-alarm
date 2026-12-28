@@ -72,7 +72,8 @@
 .lane-add:is(:hover, [aria-expanded="true"]) { border-color: var(--text); color: var(--text); }
 .lane-add.drop { border: 2px solid var(--focus); }
 #editSteps > .adds { width: fit-content; margin: 14px 0 0 62px; }
-.kinds { position: absolute; top: 50%; right: calc(100% + 6px); z-index: 2; display: grid; grid-template-columns: repeat(3, minmax(92px, auto)); gap: 4px; padding: 8px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); translate: 0 -50%; scroll-margin: 80px 0 12px; }
+/* Downwards from the row of its phase: upwards the bar that stays on top would cover it. */
+.kinds { position: absolute; top: 0; right: calc(100% + 6px); z-index: 2; display: grid; grid-template-columns: repeat(3, minmax(92px, auto)); gap: 4px; padding: 8px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); scroll-margin: 80px 0 12px; }
 #editSteps > .adds .kinds { right: auto; left: calc(100% + 6px); }
 
 #conductor { margin-top: 22px; border-top: 1px solid var(--rule); }
@@ -116,7 +117,7 @@
 .line > .after { flex: none; }
 :where(#stepRows) .rule > .line:first-child > select { font-weight: 600; }
 .line .icon, .named .icon { flex: none; width: 24px; height: 28px; color: var(--muted); }
-.line .icon:hover:not(:disabled), .named .icon:hover { color: var(--text); }
+.line .icon:hover:not(:disabled), .named .icon:hover:not(:disabled) { color: var(--text); }
 .named .icon { margin-bottom: 3px; }
 .named { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
 .adding { display: flex; flex-wrap: wrap; gap: 4px 14px; }
@@ -132,7 +133,7 @@
 .chip { display: flex; align-items: center; gap: 2px; min-height: 28px; padding: 0 4px 0 9px; border: 1px solid var(--control); border-radius: var(--r-ctl); cursor: grab; }
 .chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip .icon { flex: none; width: 20px; height: 20px; color: var(--muted); }
-.chip .icon:hover { color: var(--text); }
+.chip .icon:hover:not(:disabled) { color: var(--text); }
 .chip.unlisted { border-color: var(--note); color: var(--note); }
 .chip.dragging { opacity: .5; }
 .chip.drop { position: relative; }
@@ -174,7 +175,7 @@
   .naming { row-gap: 6px; }
   .lane-form .field { flex: 1 1 120px; }
   #editSteps > .adds { margin-left: -12px; }
-  .kinds { top: 0; grid-template-columns: repeat(2, minmax(100px, auto)); translate: none; }
+  .kinds { grid-template-columns: repeat(2, minmax(100px, auto)); }
   .issues li > * { grid-template-columns: minmax(0, 1fr); align-content: center; min-height: 44px; }
 }
 @media (pointer: coarse) {

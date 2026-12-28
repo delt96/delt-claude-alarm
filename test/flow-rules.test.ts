@@ -434,17 +434,20 @@ test('the text of an implementation says how its tasks are done', () => {
 });
 
 test('a stop of an AI task says on the page why it waits', () => {
-  const card = { path: [{ id: 'finish', label: '마무리' }] };
+  const card = { path: [{ id: 'finish', label: '마무리', kind: 'job' }, { id: 'build', label: '구현', kind: 'implement' }] };
   const words = {
-    stopped: ['마무리, 멈추고 답을 기다림', '마무리: the AI task needs your answer'],
-    not_pushed: ['마무리, 푸시가 확인되지 않음', '마무리: the push is not confirmed'],
-    pushed_early: ['마무리, 승인하지 않은 커밋이 반영 대상에 있음', '마무리: commits that nobody approved are on the target branch'],
-    rewritten: ['마무리, 원격에서 사라진 커밋이 있음', '마무리: commits are gone from the remote'],
+    stopped: ['마무리, 답을 기다림', '마무리: your answer'],
+    not_pushed: ['마무리, 푸시 확인 안 됨', '마무리: push not confirmed'],
+    pushed_early: ['마무리, 승인 안 한 커밋', '마무리: unapproved commits'],
+    rewritten: ['마무리, 커밋이 사라짐', '마무리: commits are gone'],
   };
   for (const [why, texts] of Object.entries(words)) {
     const told = ['ko', 'en'].map((language) => { setLanguageSetting(language); return reasonOf(card, { kind: 'job', nodeId: 'finish', why }); });
     assert.deepEqual(told, texts);
   }
+  setLanguageSetting('ko');
+  const changed = (nodeId: string) => reasonOf(card, { kind: 'repo_changed', nodeId });
+  assert.deepEqual([changed('finish'), changed('build')], ['마무리, 원본이 바뀜', '구현, 원본 저장소가 바뀜']);
   const step = { status: 'awaiting', pause: { visit: 1, kind: 'job', why: 'stopped' } };
   assert.deepEqual(['ko', 'en'].map((language) => { setLanguageSetting(language); return stepStatusText(step); }), ['AI 작업 확인', 'AI task stopped']);
 });

@@ -30,6 +30,7 @@ export function reasonOf({ path }, { kind, nodeId, taskId, permission, why, auto
   // A task that is done in order is named only by the ruling.
   const step = ruling?.taskId ?? taskId ?? path.find(({ id }) => id === nodeId)?.label ?? nodeId;
   if (ruling) return t(ruling.unjudged ? 'wait.findings' : 'wait.newFindings', { step, n: ruling.fresh });
+  if (kind === 'repo_changed' && path.find(({ id }) => id === nodeId)?.kind === 'job') return t('wait.jobRepoChanged', { step });
   if (kind === 'job') return t(`wait.job.${why}`, { step });
   return t(`wait.${autoOff ? 'auto_off' : permission ? 'permission' : kind}`, { step });
 }

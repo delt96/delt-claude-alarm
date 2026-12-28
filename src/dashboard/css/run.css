@@ -171,6 +171,8 @@
 @media (max-height: 600px) { #runDock:has(#fixBox:not([hidden])) { max-height: 60vh; max-height: 60dvh; } }
 
 @media (max-width: 720px) {
+  /* Half of a phone would hide the question of an AI, and what speaks against a push, behind the buttons. */
+  #runDock:has(.tall) { max-height: 75vh; max-height: 75dvh; }
   .facts { grid-template-columns: minmax(0, 1fr) auto; }
   .facts > dt { grid-column: 1 / -1; max-width: none; }
   .facts > dt:empty { display: none; }

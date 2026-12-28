@@ -1,5 +1,6 @@
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { canReworkTo, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
 import type { PushStatus, RepoPush } from '../src/flow/types.js';
 import { callOf, openRoutines, sddRun } from './helpers/routines.js';
@@ -244,7 +245,10 @@ test('what the AI had said when it stopped stays readable', async () => {
   assert.equal(page.$('[data-evil]'), null);
 
   run.decisions = [{ ...lapsed, asked: { reason: null, tests: asked.tests } }];
-  assert.match(texts(await openRun(run))[0], /Hub: approval taken back.*When the AI stopped.*3 of 40/);
+  const finished = await openRun(run);
+  assert.match(row(finished, 'Result of the call before'), /3 of 40/, 'it had not stopped');
+  assert.match(finished.text('#runEntries'), /Hub: approval taken back.*Result of the call before.*3 of 40/);
+  assert.deepEqual([row(finished, 'When the AI stopped'), texts(finished)], ['', []]);
   run.decisions = [{ nodeId: 'push', visit: 2, action: 'job_retest', reworkTo: 'test', active: true, asked: { reason: 'only this', tests: [] }, at: run.createdAt + 27 }];
   assert.match(texts(await openRun(run))[0], /tested again.*When the AI stoppedonly this/);
   run.decisions[0].asked = { reason: null, tests: [] };
@@ -256,6 +260,61 @@ test('why the approval is locked, or asked again, stands first', async () => {
   run.decisions = [{ nodeId: 'ok', visit: 2, action: 'approval_lapsed', by: 'auto', active: true, detail: 'be: HEAD', asked: { reason: 'x', tests: [] }, at: run.createdAt + 28 }];
   const page = await openRun(run, { preview: previewOf({ repos: [repoOf('be', { unfinished: { merging: false, files: ['a.txt'], fileCount: 1 } }), repoOf('fe')] }) });
   assert.deepEqual(names(page).slice(0, 4), ['Left uncommitted', 'Approval taken back', 'When the AI stopped', 'To approve']);
+});
+
+test('what speaks against approving stands before what is approved', async () => {
+  const against = (page: any) => names(page).slice(0, names(page).indexOf('To approve'));
+  const failed = resultOf({ answer: { tests: [{ repoId: 'be', name: 'unit', result: 'fail', note: '' }] } });
+  const revived = [line('d1', 'gone <b data-evil>')];
+  const repos = [repoOf('be', { revived, newUpstream: [line('c1', 'team')] }), repoOf('fe', { status: 'unread', remote: null, error: 'x' })];
+  const all = await openRun(jobRun({ result: failed }), { preview: previewOf({ repos }) });
+  assert.deepEqual(against(all), ['Comes back to the remote', 'main since then', 'Target branch', 'Tests']);
+  assert.equal(names(all).filter((name) => name === 'Tests').length, 1, 'nothing is told twice');
+  assert.deepEqual(against(await openRun(jobRun())), []);
+
+  const older = resultOf({ push: [pushOf('be', 'not_pushed', { head: 'other' })] });
+  assert.deepEqual(against(await openRun(jobRun({ result: older }))), ['Tests']);
+  for (const review of [{ verdict: 'left', findings: 2 }, { verdict: 'none', findings: 0, noReviewer: true }]) {
+    assert.deepEqual(against(await openRun(jobRun({ result: resultOf({ review }) }))), ['Latest main']);
+  }
+  const cut = jobRun({ result: null });
+  Object.assign(cut.steps.test, { status: 'skipped', job: { startHeads: {} } });
+  assert.deepEqual(against(await openRun(cut)), ['Latest main']);
+  const broken = await openRun(jobRun(), { replies: { [PREVIEW]: () => ({ status: 409, body: { error: 'gone' } }) } });
+  assert.deepEqual(against(broken), ['Commits to push'], 'it is why the approval is locked');
+});
+
+test('commits that would come back to the remote have a row of their own', async () => {
+  const revived = [line('d1', 'gone <b data-evil>'), line('d2', 'gone two')];
+  const page = await openRun(jobRun(), { preview: previewOf({ repos: [repoOf('be', { revived }), repoOf('fe')] }) });
+  assert.equal(row(page, 'Comes back to the remote'), '2 commits that were gone from be go up again with this push');
+  assert.match(row(page, 'Commits to push'), /^be 3 commits · 2 of them were gone from the remote ?fe 1 commit$/);
+  assert.match(row(page, 'To approve'), /2 repositories · 4 commits/);
+  await press(page, '#runCards [data-show="revived"]');
+  assert.match(row(page, 'Comes back to the remote'), /d1000000 gone <b data-evil> ?d2000000 gone two$/);
+  await press(page, '#runCards [data-show="commits"]');
+  assert.match(row(page, 'Commits to push'), /a1000000 be one.*Were gone from the remote ?d1000000 gone/);
+  assert.equal(page.$('[data-evil]'), null);
+});
+
+test('an answer that the AI has not had yet stands on the approval', async () => {
+  const run = jobRun();
+  run.steps.push.unheard = { reason: 'Which side?', comment: 'the <b data-evil>left</b>', at: run.createdAt + 27 };
+  const page = await openRun(run);
+  assert.equal(row(page, 'Your answer'), 'the <b data-evil>left</b> The AI gets it once you approve');
+  assert.equal(page.$('[data-evil]'), null);
+  assert.equal(names(page)[0], 'Your answer');
+  assert.equal(row(await openRun(jobRun()), 'Your answer'), '');
+});
+
+test('the cards of AI tasks may take more of a phone, and the others stay as they are', async () => {
+  const isTall = (page: any) => page.$('#runCards .ask').classList.contains('tall');
+  assert.equal(isTall(await openRun(jobRun())), true);
+  assert.equal(isTall(await openRun(stoppedAt('push', STOPPED, {}))), true);
+  assert.equal(isTall(await openRun(stoppedAt('impl', { kind: 'failure', error: 'x' }, undefined))), false);
+  assert.equal(isTall(await openRun(jobRun({ nodes: NODES.filter(({ id }) => id !== 'push') }))), false);
+  const css = fs.readFileSync(new URL('../src/dashboard/css/run.css', import.meta.url), 'utf8');
+  assert.match(css, /@media \(max-width: 720px\) \{\s+(?:\/\*[^*]+\*\/\s+)?#runDock:has\(\.tall\) \{ max-height: 75vh; max-height: 75dvh; \}/);
 });
 
 test('a push without a merge step before it says so', async () => {
@@ -286,7 +345,11 @@ test('commits from before the run and new ones on main have their own lines', as
   assert.ok(!names(await openRun(jobRun())).includes('main since then'));
 
   const unread = await openRun(jobRun(), { preview: previewOf({ repos: [repoOf('be'), repoOf('fe', { status: 'unread', remote: null, error: 'timed out' })] }) });
-  assert.match(row(unread, 'main since then'), /fe Not known \(timed out\).*counted from the remote as it was last read/);
+  assert.equal(row(unread, 'main since then'), '');
+  assert.match(row(unread, 'Target branch'), /^fe Not known \(timed out\).*counted from the remote as it was last read/);
+  const reread = reads(unread).length;
+  await press(unread, act('readPush'));
+  assert.equal(reads(unread).length, reread + 1, 'it can be read again there');
   await press(unread, act('approve'));
   assert.deepEqual(answers(unread)[0].seen.fe, { head: 'fe-head', remote: null }, 'it can be approved as not known');
 });
@@ -429,7 +492,7 @@ test('commits that are gone from the remote are listed', async () => {
   const page = await openRun(stoppedAt('push', REWRITTEN, { push: [pushOf('be', 'unread', { remote: null, error: 'timed out' }), pushOf('fe', 'pushed')] }));
   assert.equal(page.text('#runWaitTitle'), 'Push: commits are gone from the remote');
   assert.match(row(page, 'Gone from the remote'), /^fe origin\/main feremote · 23 commits ?d1000000 team <b data-evil> ?22 more/);
-  assert.match(page.text('#runCards'), /were there before this step.*It is not known who removed them/);
+  assert.match(page.text('#runCards'), /were there before this step.*It is not known who removed them.*a later push brings them back where the run branch has them/);
   assert.match(row(page, 'Target branch'), /Remote not read: be \(timed out\)/);
   assert.equal(page.$('[data-evil]'), null);
   assert.equal(page.text(act('recheck')), 'Only check the remotes again');
@@ -482,6 +545,16 @@ test('a changed source folder comes with what is on the remotes', async () => {
   assert.match((await openRun(stoppedAt('test', changed, {}))).text('#runCards'), /Not known whether anything was pushed/);
   const plain = await openRun(stoppedAt('impl', changed, undefined));
   assert.deepEqual(names(plain), ['Repository']);
+});
+
+test('commits gone from a remote are told also where a source folder has changed', async () => {
+  const lost = [{ repoId: 'fe', commits: [line('d1', 'team <b data-evil>')], count: 3 }];
+  const page = await openRun(stoppedAt('test', { kind: 'repo_changed', before: 'a', after: 'b', lost }, { push: [] }));
+  assert.match(row(page, 'Gone from the remote'), /^fe origin\/main · 3 commits ?d1000000 team <b data-evil> ?2 more$/);
+  assert.equal(page.$('[data-evil]'), null);
+  assert.match(page.text('#runCards'), /^How the files changed is not kept\. Check the folder yourself/);
+  const plain = await openRun(stoppedAt('impl', { kind: 'repo_changed', before: 'a', after: 'b' }, undefined));
+  assert.match(plain.text('#runCards'), /^What changed is not kept/);
 });
 
 test('a source folder that is on another branch names both', async () => {
