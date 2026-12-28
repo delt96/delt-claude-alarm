@@ -49,7 +49,7 @@ function quotedIn(path: string, part: RegExp): string[] {
 const FLOW = 'flow/types.ts';
 const SHARED = 'shared/types.ts';
 const pauses = ['limit_wait', ...quotedIn(FLOW, /type (?:Task)?Pause = [^]+?\n\);/)];
-const jobStops = [...quotedIn(FLOW, /kind: 'job'; why: [^;]+/), 'rewritten'];
+const jobStops = quotedIn(FLOW, /kind: 'job'; why: [^;]+/);
 // A decision is saved as any text, so these are all the words of the engine.
 const decided = quotedIn('flow/engine.ts', /'[a-z_]+'/);
 
