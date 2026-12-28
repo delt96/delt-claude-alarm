@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { processTreeKiller } from './agents.js';
 import type { RepoPush, RepoTarget, RunRepo } from './types.js';
-import { git, gitOnce, isAncestor, listCommits, retryHalfWritten, type CommitLine } from './worktree.js';
+import { branchCommits, git, gitOnce, isAncestor, listCommits, retryHalfWritten, type CommitLine } from './worktree.js';
 
 const READ_TIMEOUT_MS = 30_000;
 const READ_TRIES = 3;
@@ -13,6 +13,8 @@ export type MergeEdit = { hash: string; subject: string; merge: boolean; parents
 type Merged = Pick<RunRepo, 'baseCommit' | 'mergedUpstream'>;
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+// Git takes only the password out of the URLs it names, and a token often stands in the place of the user.
+const withoutLogins = (text: string) => text.replace(/:\/\/[^\s/]*@/g, '://');
 
 // Exit 1 is how these commands say "there is none"; anything else is a failure.
 async function orNull(run: Promise<string>): Promise<string | null> {
@@ -35,6 +37,11 @@ export async function readTarget(repoPath: string): Promise<RepoTarget | null> {
   const remote = await orNull(git(repoPath, 'config', '--get', `branch.${branch}.remote`));
   const merge = await orNull(git(repoPath, 'config', '--get', `branch.${branch}.merge`));
   if (!remote || remote === '.' || !merge?.startsWith(BRANCH_REF)) return null;
+  // git push -u with a URL leaves the URL here, and a target is shown and saved in many places.
+  if (!(await git(repoPath, 'remote')).split('\n').includes(remote)) {
+    throw new Error(`브랜치 ${branch}가 따르는 원격이 git remote 목록에 없음(주소를 바로 적어 푸시하면 이렇게 됨). `
+      + 'git remote add로 원격을 등록하고 git branch --set-upstream-to로 그 원격의 브랜치를 따르게 해야 함');
+  }
   return { remote, branch: merge.slice(BRANCH_REF.length) };
 }
 
@@ -104,7 +111,7 @@ export async function readRemote(
       const listed = await run('ls-remote', '--', target.remote, ref);
       // ls-remote also lists refs that only end with the name.
       const commit = listed.split('\n').map((line) => line.trimEnd().split('\t')).find(([, name]) => name === ref)?.[0];
-      if (!commit) return { ok: false, error: `원격 ${target.remote}에 브랜치 ${target.branch}가 없음` };
+      if (!commit) return { ok: false, error: withoutLogins(`원격 ${target.remote}에 브랜치 ${target.branch}가 없음`) };
       if (!(await hasCommit(worktree, commit))) {
         // An empty refmap keeps the tracking refs as they are: two runs that fetch at once would fail on the lock of the same ref.
         await run('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--no-auto-gc', '--refmap=',
@@ -116,7 +123,7 @@ export async function readRemote(
       error = messageOf(err);
     }
   }
-  return { ok: false, error };
+  return { ok: false, error: withoutLogins(error) };
 }
 
 /** Where the user's own fetches have last seen the remote branch */
@@ -219,6 +226,8 @@ export async function pushOf(
   return { ...result, status: onlyMerged ? 'pushed' : 'not_pushed' };
 }
 
+const diffFiles = (diff: string) => diff.split('\n').filter((line) => line.startsWith('diff --git '));
+
 function conflictFiles(diff: string): string[] {
   const files = new Set<string>();
   let file = '';
@@ -240,6 +249,54 @@ export async function mergeWork(
   return { conflicts, merged, edits };
 }
 
+// start: HEAD as the step began, which in a step that pushes is the approved one, and approval says so. head: HEAD now.
+// before: the remote before the step. held: what the remote was last read to have. now: the remote now. Each is absent where unknown.
+// approved: what may be on the remote, with all that is below it. own: further commits that may not, those of the run or the step.
+export type StepRemote = {
+  start: string; head: string; approval?: boolean; before?: string; held?: string; now?: string; approved: string[]; own: CommitLine[];
+};
+export type Made = { commits: CommitLine[]; conflicts: number; edited: boolean };
+export type RemoteChanges = { unapproved: CommitLine[]; lost: CommitLine[]; made?: Made };
+
+/**
+ * What has become of the remote since before a step, beside what was approved. unapproved: commits of HEAD that nobody has let go
+ * there. lost: commits it had and has no more. made: after an approval, what the step has written itself. Who did it cannot be told.
+ */
+export async function remoteChanges(worktree: string, at: StepRemote): Promise<RemoteChanges> {
+  const { start, head, approval, before, held, now } = at;
+  const lost = held && now ? await listCommits(worktree, held, [now]) : [];
+  return { unapproved: now ? await wentUp(worktree, at, now) : [], lost, ...(approval && { made: await madeAfter(worktree, start, head, before) }) };
+}
+
+async function wentUp(worktree: string, { start, head, before, approved, own }: StepRemote, now: string): Promise<CommitLine[]> {
+  // Without the remote before the step nobody knows which of the commits from before the run were there already.
+  const all = [...(before ? await listCommits(worktree, start, [before]) : []), ...own];
+  if (all.length === 0) return [];
+  const mine = [...new Map(all.map((commit) => [commit.hash, commit])).values()];
+  const beyond = async (than: string[]) => {
+    const lists = await Promise.all([...new Set([start, head])].map((tip) => listCommits(worktree, tip, than)));
+    return new Set(lists.flat().map(({ hash }) => hash));
+  };
+  const unsent = await beyond([now]);
+  const there = mine.filter(({ hash }) => !unsent.has(hash));
+  if (there.length === 0 || approved.length === 0) return there;
+  const open = await beyond(approved);
+  return there.filter(({ hash }) => open.has(hash));
+}
+
+async function madeAfter(worktree: string, start: string, head: string, upstream: string | undefined): Promise<Made> {
+  const taken = upstream && await isAncestor(worktree, upstream, head) ? [upstream] : [];
+  // What a merge brought in is beside the line of the working branch.
+  const line = new Set((await branchCommits(worktree, start, head)).map(({ hash }) => hash));
+  const edits = (await editsIn(worktree, head, [start, ...taken])).edits.filter(({ hash }) => line.has(hash));
+  const merges = edits.filter(({ merge }) => merge).map(({ diff }) => ({ all: diffFiles(diff), solved: conflictFiles(diff) }));
+  return {
+    commits: edits.map(({ hash, subject }) => ({ hash, subject })),
+    conflicts: new Set(merges.flatMap(({ solved }) => solved)).size,
+    edited: merges.some(({ all, solved }) => all.length > solved.length),
+  };
+}
+
 export function aheadOf(worktree: string, commit: string, than: string[]): Promise<CommitLine[]> {
   return listCommits(worktree, commit, than);
 }
@@ -254,6 +311,7 @@ export type RemoteOps = {
   mergeWork: typeof mergeWork;
   aheadOf: typeof aheadOf;
   trackedCommit: typeof trackedCommit;
+  remoteChanges: typeof remoteChanges;
 };
 
-export const remoteOps: RemoteOps = { readTarget, readRemote, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf, trackedCommit };
+export const remoteOps: RemoteOps = { readTarget, readRemote, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf, trackedCommit, remoteChanges };

@@ -14,7 +14,7 @@ import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { countProblems, settleRulings } from './guide.js';
 import {
-  acceptEarlyPush, acceptedDetail, answerJob, endDetail, fixFindings, keepPass, leaveFindings, requireChoice, retryJob, settleMerged, skipNote, skipReason,
+  answerJob, askedOf, endDetail, fixFindings, keepPass, leaveFindings, letBe, letBeDetail, requireChoice, retryJob, settleMerged, skipNote, skipReason,
 } from './job-decisions.js';
 import { approvalBefore, approvalOf, canReworkTo, isPush, mergeReviewerBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { clearMcpFiles } from './job-tools.js';
@@ -228,6 +228,7 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   mergeCommitOf: worktreeOps.mergeCommitOf,
   findMerge: worktreeOps.findMerge,
   readChanges: worktreeOps.readChanges,
+  readStatus: worktreeOps.readStatus,
   commitParts: worktreeOps.commitParts,
   branchCommits: worktreeOps.branchCommits,
   commitTree: worktreeOps.commitTree,
@@ -1011,7 +1012,7 @@ export class FlowEngine extends EventEmitter {
       const now = this.deps.now();
       const nodeId = r.current ?? mainPath(r.definition).at(-1)!;
       const visit = r.steps[nodeId]?.pause?.visit ?? r.pauseSeq;
-      r.decisions.push({ nodeId, visit, action: 'cancel', ...endDetail(r.steps[nodeId]), active: true, at: now });
+      r.decisions.push({ nodeId, visit, action: 'cancel', ...endDetail(r, nodeId), active: true, at: now });
       settleMerged(r, nodeId);
       r.status = 'cancelled';
       r.finishedAt = now;
@@ -1515,7 +1516,7 @@ export class FlowEngine extends EventEmitter {
         if (pause.kind === 'job') {
           requireChoice(pause, 'continue');
           if (resumeBlocked()) return;
-          goOn((s) => acceptEarlyPush(s.job!, pause), { detail: acceptedDetail(run, step.job!, pause) });
+          goOn((s) => letBe(s.job!, pause), { detail: letBeDetail(run, step.job!, pause) });
           break;
         }
         if (pause.kind !== 'repo_changed') throw bad('원본 변경 정지가 아님');
@@ -1554,7 +1555,7 @@ export class FlowEngine extends EventEmitter {
         if (typeof comment !== 'string' || isBlank(comment)) throw bad('답이 비어 있음');
         if (resumeBlocked()) return;
         this.withCopies(runId, photos, () => goOn(
-          (s, r) => answerJob(s.job!, pause, comment, r.decisions.at(-1)!.at), { comment, ...(photos.length > 0 && { photos }) },
+          (s, r) => answerJob(s.job!, pause, comment, r.decisions.at(-1)!.at), { comment, ...(photos.length > 0 && { photos }), ...askedOf(step.job) },
         ));
         this.deps.photos.dropPending(photos);
         break;
@@ -1565,7 +1566,7 @@ export class FlowEngine extends EventEmitter {
         const target = retestJobBefore(run.definition, d.nodeId);
         if (target === null) throw bad('이 앞에 합치고 테스트하는 AI 작업 단계가 없음');
         if (resumeBlocked()) return;
-        this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target, { ...record, reworkTo: target }));
+        this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target, { ...record, reworkTo: target, ...askedOf(step.job) }));
         break;
       }
       case 'commit_changes': {
@@ -1585,7 +1586,7 @@ export class FlowEngine extends EventEmitter {
         if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
         this.write(runId, (r) => {
           this.abandonCalls(r);
-          consume(r, endDetail(r.steps[d.nodeId]));
+          consume(r, endDetail(r, d.nodeId));
           for (const s of Object.values(r.steps)) delete s.currentAttemptIds;
           r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
           settleMerged(r, d.nodeId);
@@ -2050,6 +2051,7 @@ export class FlowEngine extends EventEmitter {
     this.write(runId, (r) => {
       const s = r.steps[decision.nodeId];
       const now = this.deps.now();
+      const ended = endDetail(r, decision.nodeId);
       delete s.pause;
       delete s.currentAttemptIds;
       closeTasks(s);
@@ -2058,7 +2060,7 @@ export class FlowEngine extends EventEmitter {
       settleMerged(r, decision.nodeId);
       r.status = 'aborted';
       r.finishedAt = now;
-      r.decisions.push({ ...decision, ...endDetail(s), active: true, at: now });
+      r.decisions.push({ ...decision, ...ended, active: true, at: now });
     });
   }
 
@@ -2377,6 +2379,7 @@ export class FlowEngine extends EventEmitter {
           keepPass(r, nodeId, outcome.made);
           this.reworkInPlace(r, nodeId, approval, {
             nodeId: approval, visit: approvalOf(run, node)?.visit ?? 0, action: 'approval_lapsed', by: 'auto', detail: outcome.detail,
+            ...askedOf(run.steps[nodeId].job),
           });
         });
         return true;

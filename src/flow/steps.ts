@@ -1492,12 +1492,15 @@ export async function readSources(ctx: StepContext): Promise<SourceStates> {
   return { repoSnapshots: await inEveryRepo(ctx.repos, ({ repoPath }) => ctx.wt.snapshotRepo(repoPath)) };
 }
 
-export function sourceChange(ctx: StepContext, before: SourceStates, after: SourceStates): PauseBody | null {
+/** moved: repositories that count as changed whatever their states say */
+export function sourceChange(
+  ctx: StepContext, before: SourceStates, after: SourceStates, moved: string[] = [],
+): Extract<PauseBody, { kind: 'repo_changed' }> | null {
   if (!before.repoSnapshots || !after.repoSnapshots) {
-    return before.repoSnapshot === after.repoSnapshot ? null : { kind: 'repo_changed', before: before.repoSnapshot!, after: after.repoSnapshot! };
+    return before.repoSnapshot === after.repoSnapshot && moved.length === 0 ? null : { kind: 'repo_changed', before: before.repoSnapshot!, after: after.repoSnapshot! };
   }
   const [was, is] = [before.repoSnapshots, after.repoSnapshots];
-  const repos = ctx.repos.filter(({ repoId }) => was[repoId] !== is[repoId]).map(({ repoId, repoPath }) => ({ repoId, repoPath }));
+  const repos = ctx.repos.filter(({ repoId }) => was[repoId] !== is[repoId] || moved.includes(repoId)).map(({ repoId, repoPath }) => ({ repoId, repoPath }));
   return repos.length === 0 ? null : { kind: 'repo_changed', before: joinStates(ctx, was), after: joinStates(ctx, is), repos };
 }
 

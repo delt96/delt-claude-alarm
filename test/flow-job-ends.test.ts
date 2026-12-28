@@ -131,7 +131,7 @@ describe('a source folder that changed hides no push', { concurrency: 4 }, () =>
     } });
     const { pause } = run.steps.test;
     assert.ok(pause?.kind === 'failure');
-    assert.match(pause.error, /원래 폴더가 단계를 시작할 때와 다름\n.*반영 대상 브랜치에 있음\nbe: origin main$/);
+    assert.match(pause.error, /원래 폴더가 단계를 시작할 때와 다름\n.*반영 대상 브랜치에 있음\nbe: origin main \(커밋 1개\)$/);
   });
 
   test('a step skipped after the hub died tells of the folder that its call changed', async (t) => {

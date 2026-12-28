@@ -112,7 +112,14 @@ async function checkForUpdates() {
   }
 }
 
+// An AI task of a routine marks its environment so that the sessions in it stay off the dashboard. A hub or an adapter that it starts
+// outlives it, and would hand the mark on to every session of its own.
+function leaveFlowJob(): void {
+  delete process.env.CLAUDE_ALARM_FLOW_JOB;
+}
+
 async function hubStart(daemon: boolean) {
+  leaveFlowJob();
   const config = loadConfigOrThrow();
   const host = config.hub.host ?? DEFAULT_HUB_HOST;
   const port = config.hub.port ?? DEFAULT_HUB_PORT;
@@ -605,6 +612,7 @@ function codexEnable(enabled: boolean) {
 }
 
 async function codexStart() {
+  leaveFlowJob();
   // Before spawning: on a fresh PC this creates and saves the token, so the adapter reads the same one.
   const config = loadConfig();
   ensureConfigDir();

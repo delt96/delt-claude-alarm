@@ -847,6 +847,13 @@ export function stagedProblem(files: string[]): string {
   return `스테이징한 내용이 지금 파일과 달라, 계속하면 스테이징한 내용이 사라짐: ${files.slice(0, STAGED_LISTED_MAX).join(', ')}${more}. worktree에서 스테이징한 내용을 커밋하거나, 필요 없으면 git add -A로 지금 파일에 맞춘 뒤 다시 확인하거나 다시 시도`;
 }
 
+/** Every path that differs from HEAD in the index or the folder, with how. Unlike readChanges it also has what is only taken out of the index. */
+export async function readStatus(worktree: string): Promise<Array<{ state: string; path: string }>> {
+  // A submodule with changes inside it has nothing to commit here.
+  const status = await git(worktree, '--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all', '--no-renames', '--ignore-submodules=dirty');
+  return status.split('\0').filter(Boolean).map((entry) => ({ state: entry.slice(0, 2), path: entry.slice(3) }));
+}
+
 const CHANGE: Record<string, StrayFile['change']> = { A: 'added', D: 'deleted' };
 
 /**
@@ -947,6 +954,7 @@ export type WorktreeOps = {
   mergeCommitOf: typeof mergeCommitOf;
   findMerge: typeof findMerge;
   readChanges: typeof readChanges;
+  readStatus: typeof readStatus;
   commitParts: typeof commitParts;
   branchCommits: typeof branchCommits;
   commitTree: typeof commitTree;

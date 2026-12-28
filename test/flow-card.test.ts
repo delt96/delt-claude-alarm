@@ -91,7 +91,7 @@ test('a stop of an AI task says why, and nothing the AI wrote', () => {
     return flowCard(run).waits[0];
   };
   const push = [{ repoId: 'be', status: 'not_pushed' as const, head: 'h', remote: null }];
-  for (const why of ['stopped', 'not_pushed', 'pushed_early'] as const) {
+  for (const why of ['stopped', 'not_pushed', 'pushed_early', 'rewritten'] as const) {
     assert.deepEqual(waitOf({ visit: 7, since: 30, kind: 'job', why, reason: '비밀', push }), { key: '7', kind: 'job', nodeId: 'finish', since: 30, why });
   }
   assert.equal('why' in waitOf({ visit: 8, kind: 'failure', error: 'x' }), false);

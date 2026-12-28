@@ -1,7 +1,8 @@
 import { FlowError } from './errors.js';
 import { isPush } from './job-rules.js';
 import { findRepo, recordedCommits, runRepos, setRepoGit } from './run-repos.js';
-import type { Attempt, FlowRun, JobState, MergeReview, Pause, PushStatus, ReviewFinding, StepNode, StepState } from './types.js';
+import { isBlank } from './text.js';
+import type { Attempt, FlowRun, JobAnswer, JobState, LostCommits, MergeReview, Pause, PushStatus, ReviewFinding, StepNode, StepState } from './types.js';
 
 type JobPause = Extract<Pause, { kind: 'job' }>;
 type Choice = 'job_answer' | 'job_retest' | 'continue' | 'recheck' | 'retry' | 'skip' | 'abort';
@@ -13,6 +14,7 @@ const CHOICES: Record<JobPause['why'], readonly Choice[]> = {
   stopped: ['job_answer', 'job_retest', 'skip', 'abort'],
   not_pushed: ['recheck', 'retry', 'skip', 'abort'],
   pushed_early: ['continue', 'abort'],
+  rewritten: ['recheck', 'continue', 'abort'],
 };
 
 export function requireChoice({ why }: JobPause, choice: Choice): void {
@@ -38,17 +40,50 @@ const earlyCommits = (job: JobState, { push = [] }: JobPause): Array<[repoId: st
   return commit === undefined ? [] : [[repoId, commit]];
 });
 
-export function acceptEarlyPush(job: JobState, pause: JobPause): void {
+/** Goes on over what is on the remotes, or gone from them, as it is at this stop: the same is not asked again. */
+export function letBe(job: JobState, pause: JobPause): void {
+  const { why, push = [], lost = [] } = pause;
+  if (why === 'rewritten') {
+    job.remotes = { ...job.remotes, ...Object.fromEntries(push.flatMap(({ repoId, remote }) => (remote === null ? [] : [[repoId, remote]]))) };
+    job.lost = [...(job.lost ?? []), ...lost];
+    return;
+  }
   job.earlyAccepted = { ...job.earlyAccepted, ...Object.fromEntries(earlyCommits(job, pause)) };
+  for (const { repoId, unapproved = [] } of push) job.unapproved = { ...job.unapproved, [repoId]: [...(job.unapproved?.[repoId] ?? []), ...unapproved] };
 }
 
-/** What a person let be when going on from an early push: the stop that named it is gone afterwards. */
-export function acceptedDetail(run: FlowRun, job: JobState, pause: JobPause): string {
-  const named = earlyCommits(job, pause).map(([repoId, commit]) => {
-    const target = findRepo(run, repoId)?.target;
-    return `${repoId}(${[...(target ? [target.remote, target.branch] : []), commit.slice(0, 12)].join(' ')})`;
-  });
+const targetOf = (run: FlowRun, repoId: string): string => {
+  const target = findRepo(run, repoId)?.target;
+  return target ? `${target.remote} ${target.branch}` : '반영 대상';
+};
+
+const NAMED_MAX = 5;
+
+/** Which commits are gone, for a record that has to be enough to bring them back */
+function lostNames(run: FlowRun, lost: LostCommits[]): string {
+  return lost.map(({ repoId, commits, count }) => {
+    const more = count > NAMED_MAX ? ` 외 ${count - NAMED_MAX}개` : '';
+    return `${repoId}(${targetOf(run, repoId)}, 커밋 ${count}개: ${commits.slice(-NAMED_MAX).map(({ hash }) => hash.slice(0, 12)).join(' ')}${more})`;
+  }).join(', ');
+}
+
+/** What a person let be: the stop that named it is gone afterwards. */
+export function letBeDetail(run: FlowRun, job: JobState, pause: JobPause): string {
+  if (pause.why === 'rewritten') return `원격에서 사라진 커밋을 두고 진행: ${lostNames(run, pause.lost ?? [])}`;
+  const named = earlyCommits(job, pause).map(([repoId, commit]) => `${repoId}(${targetOf(run, repoId)} ${commit.slice(0, 12)})`);
   return `승인 없이 올라간 커밋을 두고 진행: ${named.join(', ')}`;
+}
+
+/** Why an AI has stopped, in its own words, or null when it has not */
+export const stopReason = ({ status, reason, summary }: JobAnswer): string | null =>
+  (reason !== null && !isBlank(reason) ? reason : status === 'stopped' ? summary : null);
+
+/** What the AI had said last, for a decision after which the step does not have it any more */
+export function askedOf(job: JobState | undefined): Pick<FlowRun['decisions'][number], 'asked'> {
+  if (!job?.answer) return {};
+  const reason = stopReason(job.answer);
+  const { tests } = job.answer;
+  return reason === null && tests.length === 0 ? {} : { asked: { reason, tests } };
 }
 
 export function leaveFindings(job: JobState, findings: number, verdict: MergeReview['verdict'] = 'left'): void {
@@ -120,9 +155,11 @@ function unseenNotes(job: JobState | undefined): string[] {
   return [...(unread ? [`원격을 확인하지 못함: ${unread}`] : []), ...(isUnchecked(job) ? [UNCHECKED_PUSH] : [])];
 }
 
-/** For the record of what ends a run at this step */
-export function endDetail(step: StepState | undefined): { detail?: string } {
-  const notes = unseenNotes(step?.job);
+/** For the record of what ends a run at this step, taken before its stop is */
+export function endDetail(run: FlowRun, nodeId: string): { detail?: string } {
+  const { job, pause }: Partial<StepState> = run.steps[nodeId] ?? {};
+  const lost = pause?.kind === 'job' || pause?.kind === 'repo_changed' ? pause.lost ?? [] : [];
+  const notes = [...(lost.length > 0 ? [`원격에서 사라진 커밋: ${lostNames(run, lost)}`] : []), ...unseenNotes(job)];
   return notes.length > 0 ? { detail: notes.join(' · ') } : {};
 }
 

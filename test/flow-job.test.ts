@@ -31,7 +31,7 @@ describe('what an AI task did is checked after its call', { concurrency: 4 }, ()
     const pause = jobPause(run, 'test');
     assert.equal(pause.why, 'pushed_early');
     assert.deepEqual(pause.push!.map(({ repoId }) => repoId), ['be']);
-    assert.equal(pause.reason, '승인하기 전인데 작업 브랜치의 커밋이 반영 대상 브랜치에 있음\nbe: origin main');
+    assert.equal(pause.reason, '승인하지 않은 커밋이 반영 대상 브랜치에 있음\nbe: origin main (커밋 1개)');
     assert.deepEqual([findRepo(run, 'be')!.pushed, findRepo(run, 'be')!.mergedUpstream], [undefined, undefined]);
   });
 
@@ -69,7 +69,7 @@ describe('what an AI task did is checked after its call', { concurrency: 4 }, ()
     } });
     const { why, reason, push } = jobPause(run, 'test');
     assert.deepEqual([why, push!.map(({ repoId, head }) => [repoId, head])], ['pushed_early', [['fe', theirs]]]);
-    assert.equal(reason, '승인하기 전인데 작업 브랜치의 커밋이 반영 대상 브랜치에 있음\nfe: origin main');
+    assert.equal(reason, '승인하지 않은 커밋이 반영 대상 브랜치에 있음\nfe: origin main (커밋 1개)');
   });
 
   test('a source folder that changed is told before anything else', async (t) => {

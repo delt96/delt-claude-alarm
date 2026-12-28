@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { FlowError } from './errors.js';
 import { isPush, pushJobAfter, retestJobBefore } from './job-rules.js';
 import type { RemoteOps, RemoteRead } from './remote.js';
@@ -21,7 +22,8 @@ export type PushPreview = {
 export type Unfinished = { merging: boolean; files: string[]; fileCount: number };
 
 export type Seen = NonNullable<FlowRun['decisions'][number]['seen']>;
-type Ops = { wt: Pick<WorktreeOps, 'checkOwnership' | 'currentBranch' | 'headOf' | 'isMerging' | 'readChanges'>; remote: RemoteOps };
+type FolderOps = Pick<WorktreeOps, 'isMerging' | 'readChanges' | 'readStatus'>;
+type Ops = { wt: FolderOps & Pick<WorktreeOps, 'checkOwnership' | 'currentBranch' | 'headOf'>; remote: RemoteOps };
 type RepoNow = { repo: RunRepo; target: RepoTarget; worktree: string; head: string; read: RemoteRead; unfinished: Unfinished | null };
 
 const FILES_SENT = 20;
@@ -39,16 +41,15 @@ export async function branchState(wt: Ops['wt'], run: FlowRun, { worktree, repoK
   return current === `refs/heads/${branch}` ? 'ok' : 'other_branch';
 }
 
-type FolderOps = Pick<WorktreeOps, 'isMerging' | 'readChanges'>;
-
 /** What stands in a worktree beside its HEAD. mark: another one for any other content, also of the same files. */
 export async function readFolder(wt: FolderOps, worktree: string, head: string): Promise<{ unfinished: Unfinished | null; mark: string }> {
   const merging = await wt.isMerging(worktree);
-  const { tree, files: changed, stagedOnly, stagedBlobs } = await wt.readChanges(worktree, head) ?? { tree: null, files: [], stagedOnly: [], stagedBlobs: [] };
-  const files = [...new Set([...changed.map((file) => file.path), ...stagedOnly])];
+  const status = await wt.readStatus(worktree);
+  const content = status.length > 0 ? await wt.readChanges(worktree, head) : null;
+  const files = [...new Set(status.map((entry) => entry.path))];
   return {
     unfinished: merging || files.length > 0 ? { merging, files: files.slice(0, FILES_SENT), fileCount: files.length } : null,
-    mark: JSON.stringify([merging, tree, stagedOnly, stagedBlobs]),
+    mark: createHash('sha256').update(JSON.stringify([merging, status, content?.tree, content?.stagedBlobs])).digest('hex'),
   };
 }
 

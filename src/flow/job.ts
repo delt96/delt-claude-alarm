@@ -1,20 +1,20 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError } from './agents.js';
-import { UNCHECKED_PUSH, recordMade, skipNote, type MadeWork } from './job-decisions.js';
+import { UNCHECKED_PUSH, recordMade, skipNote, stopReason, type MadeWork } from './job-decisions.js';
 import { isPush, seenAtApproval } from './job-rules.js';
-import { PUSH_NAME, copyDocuments, jobDocument, pushLine, unreadLines, unreadNote } from './job-result.js';
+import { COMMITS_LISTED, PUSH_NAME, copyDocuments, jobDocument, pushLine, unreadLines, unreadNote } from './job-result.js';
 import { NO_REVIEW, fixSection, reviewMerges, takenOver } from './job-review.js';
 import { folderTools, writeMcpFile, type FolderTools } from './job-tools.js';
 import { branchState, readFolder, readUnfinished, unfinishedText } from './push-preview.js';
+import type { Made, RemoteChanges, RemoteRead } from './remote.js';
 import { nodeRoles } from './roles.js';
 import { findRepo, isMultiRepo, recordedCommits, runRepos, setRepoGit } from './run-repos.js';
 import {
   BRIEF_HEAD, DONE, STALE, checkFailed, fail, failAttempt, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources,
   repoStop, reposSection, sameThread, save, short, sourceChange, type CallResult, type PauseBody, type SourceStates, type StepContext, type StepOutcome,
 } from './steps.js';
-import { isBlank } from './text.js';
-import type { FlowRun, JobAnswer, JobState, MergedState, Pause, RepoPush, RunRepo, StepNode, StepState } from './types.js';
-import { OWNERSHIP_PROBLEM, type Ownership } from './worktree.js';
+import type { FlowRun, JobAnswer, JobState, LostCommits, MergedState, Pause, RepoPush, RunRepo, StepNode, StepState } from './types.js';
+import { OWNERSHIP_PROBLEM, type CommitLine, type Ownership } from './worktree.js';
 
 const STRING = { type: 'string' };
 const listOf = (properties: Record<string, object>) => ({
@@ -69,9 +69,11 @@ export function parseJob(value: unknown): JobAnswer | null {
 }
 
 // repo: with mergedUpstream as its HEAD is now, which is saved in the run only once the step ends or this HEAD is pushed. remote: where it could be read.
-export type RepoAt = { repoId: string; repo: RunRepo; head: string; remote?: string };
-// merged: what HEAD has of the commits of others, also where repo leaves it out because of an early push.
-type RepoCheck = RepoAt & { branch: Ownership; push: RepoPush; early: boolean; merged: MergedState };
+// made: what a step that pushes has written itself after the approval.
+export type RepoAt = { repoId: string; repo: RunRepo; head: string; remote?: string; made?: Made };
+// merged: what HEAD has of the commits of others, also where repo leaves it out because of an early push. early: commits on the remote that
+// nobody has let go there, and lost: those gone from it, both without what a person has gone on over.
+type RepoCheck = RepoAt & { branch: Ownership; push: RepoPush; early: CommitLine[]; lost: CommitLine[]; merged: MergedState };
 
 const jobOf = (ctx: StepContext): JobState => ctx.run().steps[ctx.node.id].job!;
 const nameIn = (run: FlowRun, repoId: string) => (isMultiRepo(run) ? `저장소 ${repoId}: ` : '');
@@ -98,6 +100,7 @@ function repoTable(run: FlowRun, node: StepNode, repos: JobBrief['repos']): stri
     ...[head, head.map(() => '---'), ...rows].map((cells) => `| ${cells.join(' | ')} |`),
     '',
     '- 반영 대상은 원격 이름과 그 원격의 브랜치 이름이다.',
+    '- 강제 푸시는 하지 않는다. 원격에 있는 커밋을 지우거나 바꾸지 않는다.',
     `- 푸시할 것이 "${PUSH_NAME.none}"인 저장소는 이 실행에서 고치지 않았다. 합치지도 푸시하지도 않는다.`,
     ...(repos.some(({ own, left }) => own > 0 && left === 0) ? [`- 푸시할 것이 "${PUSH_NAME.pushed}"인 저장소는 이 실행의 커밋이 모두 이미 반영 대상에 있다.`] : []),
     ...(seen ? [
@@ -179,20 +182,26 @@ function addToFailure(ended: StepOutcome, text: string): StepOutcome {
   return { type: 'pause', pause: { ...ended.pause, error: `${ended.pause.error}\n${text}` } };
 }
 
-function earlyText(run: FlowRun, push: RepoPush[]): string {
-  const places = push.map(({ repoId }) => {
+function countsText(run: FlowRun, title: string, counts: Array<{ repoId: string; count: number }>): string {
+  const places = counts.map(({ repoId, count }) => {
     const { remote, branch } = findRepo(run, repoId)!.target!;
-    return `${repoId}: ${remote} ${branch}`;
+    return `${repoId}: ${remote} ${branch} (커밋 ${count}개)`;
   });
-  return `승인하기 전인데 작업 브랜치의 커밋이 반영 대상 브랜치에 있음\n${places.join('\n')}`;
+  return [title, ...places].join('\n');
 }
+
+// Who did either cannot be told: the user can have pushed meanwhile.
+const earlyText = (run: FlowRun, push: RepoPush[]) =>
+  countsText(run, '승인하지 않은 커밋이 반영 대상 브랜치에 있음', push.map(({ repoId, unapproved = [] }) => ({ repoId, count: unapproved.length })));
+const lostText = (run: FlowRun, lost: LostCommits[]) => countsText(run, '원격에서 사라진 커밋이 있음', lost);
 
 function stopText(run: FlowRun, node: StepNode, pause: PauseBody): string {
   if (pause.kind === 'failure') return pause.error;
   if (pause.kind === 'job') return pause.reason ?? '';
-  const { pushedEarly, unread } = pause.kind === 'repo_changed' ? pause : {};
+  const { branches = [], pushedEarly, lost, unread }: Partial<Extract<PauseBody, { kind: 'repo_changed' }>> = pause.kind === 'repo_changed' ? pause : {};
   return [
-    '원래 폴더가 단계를 시작할 때와 다름', ...(pushedEarly ? [earlyText(run, pushedEarly)] : []), ...(unread ? [unreadNote(node), ...unreadLines(unread)] : []),
+    '원래 폴더가 단계를 시작할 때와 다름', ...branches.map(({ repoId, from, to }) => `${repoId}: 브랜치 ${from ?? '없음'} -> ${to ?? '없음'}`),
+    ...(lost ? [lostText(run, lost)] : []), ...(pushedEarly ? [earlyText(run, pushedEarly)] : []), ...(unread ? [unreadNote(node), ...unreadLines(unread)] : []),
   ].join('\n');
 }
 
@@ -216,7 +225,7 @@ async function afterFailure(ctx: StepContext, ended: StepOutcome): Promise<StepO
 // begun: what the first call of a pass starts from. push: what was checked before a later one.
 async function callJob(
   ctx: StepContext, at: RepoAt[],
-  { begun, push }: { begun?: SourceStates & Pick<JobState, 'startHeads' | 'startRemotes'>; push?: RepoPush[] },
+  { begun, push }: { begun?: SourceStates & Pick<JobState, 'startHeads' | 'startRemotes' | 'sourceBranches'>; push?: RepoPush[] },
 ): Promise<StepOutcome | null> {
   const { node } = ctx;
   let work: Record<string, { own: number; left: number }>;
@@ -243,10 +252,10 @@ async function callJob(
         launched = true;
         ctx.progress((s) => {
           if (begun) {
-            const { startHeads, startRemotes, ...sources } = begun;
+            const { startHeads, startRemotes, sourceBranches, ...sources } = begun;
             Object.assign(s, sources);
             // Told again until a call has answered, like any other answer.
-            s.job = { startHeads, ...(startRemotes && { startRemotes }), ...(s.unheard && { resume: s.unheard }) };
+            s.job = { startHeads, sourceBranches, ...(startRemotes && { startRemotes }), ...(s.unheard && { resume: s.unheard }) };
             delete s.unheard;
             // The count goes on over the passes, and each pass may fix as often as the first.
             s.reworkExtra = s.reworkCount;
@@ -286,6 +295,11 @@ async function readStartRemotes(ctx: StepContext): Promise<Record<string, string
     return read?.ok ? read.commit : undefined;
   });
   return Object.fromEntries(Object.entries(found).flatMap(([repoId, commit]) => (commit === undefined ? [] : [[repoId, commit]])));
+}
+
+/** The branch checked out in each source folder, null for none. Kept apart from their states, which say nothing of it. */
+async function readBranches(ctx: StepContext): Promise<Record<string, string | null>> {
+  return inEveryRepo(ctx.repos, async ({ repoPath }) => (await ctx.wt.currentBranch(repoPath))?.replace(/^refs\/heads\//, '') ?? null);
 }
 
 const changeLines = (found: Record<string, string[]>) => Object.entries(found).flatMap(([repoId, changes]) => changes.map((change) => `${repoId}: ${change}`));
@@ -353,6 +367,7 @@ async function madeByCalls(ctx: StepContext): Promise<Record<string, MadeWork>> 
 
 async function firstCall(ctx: StepContext): Promise<StepOutcome | null> {
   let sources: SourceStates;
+  let sourceBranches: JobState['sourceBranches'];
   let found: Awaited<ReturnType<typeof headsAt>>;
   let startRemotes: JobState['startRemotes'];
   let changed: string[];
@@ -360,6 +375,7 @@ async function firstCall(ctx: StepContext): Promise<StepOutcome | null> {
     // First, since it can take more than a minute: what the user does in the source folders meanwhile is not the call's doing.
     if (!isPush(ctx.node)) startRemotes = await readStartRemotes(ctx);
     sources = await readSources(ctx);
+    sourceBranches = await readBranches(ctx);
     found = await headsAt(ctx, placeOf(ctx));
     if (!found.ok) return repoStop(`AI 작업을 시작할 수 없음: ${found.problems.join('\n')}`);
     changed = isPush(ctx.node) ? await sinceApproval(ctx, found.heads) : [];
@@ -369,66 +385,78 @@ async function firstCall(ctx: StepContext): Promise<StepOutcome | null> {
   if (changed.length > 0) return lapsed(changed);
   const { heads } = found;
   const at = runRepos(ctx.run()).map((repo) => ({ repoId: repo.repoId, repo, head: heads[repo.repoId], remote: startRemotes?.[repo.repoId] }));
-  return callJob(ctx, at, { begun: { ...sources, startHeads: heads, startRemotes } });
+  return callJob(ctx, at, { begun: { ...sources, sourceBranches, startHeads: heads, startRemotes } });
 }
 
 async function checkSources(ctx: StepContext): Promise<StepOutcome | null> {
   let now: SourceStates;
+  let branches: Record<string, string | null>;
   try {
     now = await readSources(ctx);
+    branches = await readBranches(ctx);
   } catch (err) {
     return checkFailed(`원본 저장소 상태를 읽지 못함: ${messageOf(err)}`);
   }
-  if (jobOf(ctx).sourceAccepted) {
+  const { sourceAccepted, sourceBranches = {} } = jobOf(ctx);
+  if (sourceAccepted) {
     // Taken as they are now, so that a later call which changes them is still told.
     return ctx.progress((s) => {
       Object.assign(s, now);
+      s.job!.sourceBranches = branches;
       delete s.job!.sourceAccepted;
     }) ? null : STALE;
   }
-  const pause = sourceChange(ctx, ctx.run().steps[ctx.node.id], now);
-  return pause && { type: 'pause', pause };
+  const moved = Object.entries(sourceBranches).flatMap(([repoId, from]) => (from === branches[repoId] ? [] : [{ repoId, from, to: branches[repoId] }]));
+  const pause = sourceChange(ctx, ctx.run().steps[ctx.node.id], now, moved.map(({ repoId }) => repoId));
+  return pause && { type: 'pause', pause: { ...pause, ...(moved.length > 0 && { branches: moved }) } };
 }
 
 /** The commits the run had made before this step. A merge made while the remote could not be read leaves those of others in runCommits. */
-async function madeBefore(ctx: StepContext, repo: RunRepo, startHead: string): Promise<string[]> {
+async function madeBefore(ctx: StepContext, repo: RunRepo, startHead: string): Promise<CommitLine[]> {
   const worktree = repo.worktree!;
   const commits = await ctx.remote.runCommits(worktree, repo, startHead);
   if (commits.length === 0) return [];
   const recorded = recordedCommits(ctx.run(), repo.repoId);
   const line = new Set((await ctx.wt.branchCommits(worktree, repo.baseCommit!, startHead)).map(({ hash }) => hash));
-  return commits.map(({ hash }) => hash).filter((hash) => recorded.has(hash) || line.has(hash));
+  return commits.filter(({ hash }) => recorded.has(hash) || line.has(hash));
 }
 
-/** The commits this step has put on the working branch, as far as they can be told from those of others */
-async function madeSince(ctx: StepContext, repo: RunRepo, head: string): Promise<string[]> {
+/** The commits this step has put on the working branch, as far as they can be told from those of others. Merges only when asked for. */
+async function madeSince(ctx: StepContext, repo: RunRepo, head: string, withMerges = false): Promise<CommitLine[]> {
   const worktree = repo.worktree!;
   const { startHeads: { [repo.repoId]: startHead }, startRemotes } = jobOf(ctx);
   const line = await ctx.wt.branchCommits(worktree, startHead, head);
   // What came in with a merge is on its second parent, so along the first one there is only what was committed here. After a
   // rebase the commits of others are on that line too, and only its end tells whether it was pushed.
-  const since = await ctx.wt.isAncestor(worktree, startHead, head) ? line.filter(({ parents }) => parents.length === 1) : line.slice(-1);
+  const since = await ctx.wt.isAncestor(worktree, startHead, head) ? line.filter(({ parents }) => withMerges || parents.length === 1) : line.slice(-1);
   const before = startRemotes?.[repo.repoId];
-  if (since.length === 0 || before === undefined) return since.map(({ hash }) => hash);
+  if (since.length === 0 || before === undefined) return since;
   // A fast-forward puts commits of others on the line as well, but those that were on the remote before the call are known.
   const later = await beyond(ctx, worktree, head, [before]);
-  return since.map(({ hash }) => hash).filter((hash) => later.has(hash));
+  return since.filter(({ hash }) => later.has(hash));
 }
 
 /**
- * Whether commits of the working branch are on the remote although no approval has let them go there. A fast-forward to commits
- * that others pushed during the call looks the same as a push of its own, and stopping is the safe side.
+ * What the remote has, or has no more, beside what was approved, without what a person has gone on over. A fast-forward to commits that
+ * others pushed during the call looks the same as a push of its own, and stopping is the safe side.
  */
-async function isPushedEarly(ctx: StepContext, repo: RunRepo, head: string, remote: string): Promise<boolean> {
-  const { startHeads: { [repo.repoId]: startHead }, earlyAccepted } = jobOf(ctx);
-  const approved = [repo.pushed, earlyAccepted?.[repo.repoId]].filter((commit) => commit !== undefined);
-  for (const [tip, commits] of [[startHead, await madeBefore(ctx, repo, startHead)], [head, await madeSince(ctx, repo, head)]] as const) {
-    if (commits.length === 0) continue;
-    const unsent = await beyond(ctx, repo.worktree!, tip, [remote]);
-    const unapproved = approved.length === 0 ? undefined : await beyond(ctx, repo.worktree!, tip, approved);
-    if (commits.some((hash) => !unsent.has(hash) && (unapproved === undefined || unapproved.has(hash)))) return true;
-  }
-  return false;
+async function remoteSince(ctx: StepContext, repo: RunRepo, head: string, read: RemoteRead): Promise<RemoteChanges> {
+  const { repoId, pushed } = repo;
+  const worktree = repo.worktree!;
+  const { startHeads: { [repoId]: start }, startRemotes, earlyAccepted, remotes } = jobOf(ctx);
+  const pushing = isPush(ctx.node);
+  const before = (pushing ? seenAtApproval(ctx.run(), ctx.node)?.[repoId]?.remote : startRemotes?.[repoId]) ?? undefined;
+  // Of a repository without work of the run the approval said that nothing goes up, whatever else the user has there.
+  const approved = !pushing ? pushed : (await ctx.remote.runCommits(worktree, repo, start)).length > 0 ? start : undefined;
+  return ctx.remote.remoteChanges(worktree, {
+    start, head, before, approval: pushing,
+    // Unread now, the remote had at least what was there before the step.
+    now: read.ok ? read.commit : before,
+    held: read.ok ? remotes?.[repoId] ?? before : undefined,
+    approved: [approved, earlyAccepted?.[repoId]].filter((commit) => commit !== undefined),
+    // What a step that pushes adds itself goes up with it, and is told as made by it.
+    own: pushing ? [] : [...await madeBefore(ctx, repo, start), ...await madeSince(ctx, repo, head, true)],
+  });
 }
 
 /**
@@ -440,8 +468,9 @@ async function withEarlyPush(ctx: StepContext, repo: RunRepo, head: string, acce
   const worktree = repo.worktree!;
   const { startHeads: { [repoId]: startHead }, startRemotes } = jobOf(ctx);
   const recorded = recordedCommits(ctx.run(), repoId);
-  const before = await madeBefore(ctx, repo, startHead);
-  const since = await madeSince(ctx, repo, head);
+  const hashes = (commits: CommitLine[]) => commits.map(({ hash }) => hash);
+  const before = hashes(await madeBefore(ctx, repo, startHead));
+  const since = hashes(await madeSince(ctx, repo, head));
   if (before.length === 0 && !since.some((hash) => recorded.has(hash))) {
     return { ...repo, mergedUpstream: await ctx.remote.nextUpstream(worktree, repo, head, accepted) };
   }
@@ -487,7 +516,7 @@ async function upstreamIn(ctx: StepContext, repo: RunRepo, head: string, known: 
 async function hasOthers(ctx: StepContext, repo: RunRepo, head: string, known: Pick<RunRepo, 'baseCommit' | 'mergedUpstream'>, forwarded: boolean): Promise<boolean> {
   const later = await ctx.remote.runCommits(repo.worktree!, known, head);
   if (later.length === 0) return false;
-  const own = new Set([...recordedCommits(ctx.run(), repo.repoId), ...(forwarded ? [] : await madeSince(ctx, repo, head))]);
+  const own = new Set([...recordedCommits(ctx.run(), repo.repoId), ...(forwarded ? [] : (await madeSince(ctx, repo, head)).map(({ hash }) => hash))]);
   return later.some(({ hash }) => !own.has(hash));
 }
 
@@ -510,24 +539,27 @@ async function checkRepo(ctx: StepContext, saved: RunRepo, branch: Ownership): P
   const worktree = saved.worktree!;
   if (!target) throw new Error('반영 대상이 기록되어 있지 않음');
   const [head, remote] = await Promise.all([ctx.wt.headOf(worktree), ctx.remote.readRemote(worktree, target)]);
-  const { startRemotes, earlyAccepted } = jobOf(ctx);
+  const { startRemotes, earlyAccepted, unapproved: letBe } = jobOf(ctx);
   const accepted = earlyAccepted?.[repoId];
-  const repo = accepted === undefined ? saved : await withEarlyPush(ctx, saved, head, accepted);
+  // Of a step that pushes, only commits from before the run can be accepted so.
+  const repo = accepted === undefined || isPush(ctx.node) ? saved : await withEarlyPush(ctx, saved, head, accepted);
   const known = remote.ok ? remote.commit : startRemotes?.[repoId];
   // Before anything is taken for a merged upstream or an approved push, which would count work pushed too early as such.
-  const early = !isPush(ctx.node) && known !== undefined && await isPushedEarly(ctx, repo, head, known);
-  const at = early ? repo : { ...repo, mergedUpstream: await upstreamIn(ctx, repo, head, known) };
-  const push = await ctx.remote.pushOf(worktree, at, head, remote);
-  const checked = early ? repo : { ...at, pushed: await approvedIn(ctx, repo, head, push), ...await mixIn(ctx, repo, at, head, remote.ok) };
-  const { mergedUpstream, mergedPastPush, mergedUnread } = early ? await withEarlyPush(ctx, repo, head, known) : checked;
+  const { unapproved: early, lost, made } = await remoteSince(ctx, repo, head, remote);
+  const isEarly = !isPush(ctx.node) && known !== undefined && early.length > 0;
+  const at = isEarly ? repo : { ...repo, mergedUpstream: await upstreamIn(ctx, repo, head, known) };
+  const unapproved = [...(letBe?.[repoId] ?? []), ...early];
+  const push = { ...await ctx.remote.pushOf(worktree, at, head, remote), ...(unapproved.length > 0 && { unapproved }) };
+  const checked = isEarly ? repo : { ...at, pushed: await approvedIn(ctx, repo, head, push), ...await mixIn(ctx, repo, at, head, remote.ok) };
+  const { mergedUpstream, mergedPastPush, mergedUnread } = isEarly ? await withEarlyPush(ctx, repo, head, known) : checked;
   const merged = { mergedUpstream, mergedPastPush, mergedUnread };
-  return { repoId, repo: checked, head, ...(remote.ok && { remote: remote.commit }), branch, push, early, merged };
+  return { repoId, repo: checked, head, ...(remote.ok && { remote: remote.commit }), made, branch, push, early, lost, merged };
 }
 
 const LOST: ReadonlySet<Ownership> = new Set<Ownership>(['other_folder', 'disconnected', 'other_repo']);
 
-/** Reads every remote and records what is there. An unread one is no stop by itself. */
-async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { stop: StepOutcome }> {
+/** Reads every remote and records what is there. An unread one is no stop by itself. repos beside a stop: it is over what was read. */
+async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { stop: StepOutcome; repos?: RepoCheck[] }> {
   // What an earlier check has found must not read as the present state.
   const unread = (stop: StepOutcome) => ({ stop: ctx.progress((s) => { delete s.job!.push; }) ? stop : STALE });
   const run = ctx.run();
@@ -549,6 +581,9 @@ async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { s
   if (!ctx.progress((s, r) => {
     const { earlyAccepted } = s.job!;
     s.job!.push = repos.map(({ push }) => push);
+    // Where commits are gone, the remote is measured by what it had until they are back or a person goes on.
+    const held = repos.flatMap(({ repoId, remote, lost }) => (remote === undefined || lost.length > 0 ? [] : [[repoId, remote]]));
+    if (held.length > 0) s.job!.remotes = { ...s.job!.remotes, ...Object.fromEntries(held) };
     s.job!.merged = Object.fromEntries(repos.map(({ repoId, merged }) => [repoId, merged]));
     for (const { repoId, head, repo: { pushed, mergedUpstream, mergedPastPush, mergedUnread } } of repos) {
       setRepoGit(r, repoId, {
@@ -558,13 +593,22 @@ async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { s
       });
     }
   })) return { stop: STALE };
-  const early = repos.filter((repo) => repo.early);
-  if (early.length === 0) return { repos };
-  const push = early.map((repo) => repo.push);
-  return { stop: jobStop({ why: 'pushed_early', reason: earlyText(run, push), push }) };
+  const early = earlyIn(repos);
+  const lost = lostIn(repos);
+  // First, since those who miss the commits can best bring them back while they still have them.
+  if (lost.length > 0) {
+    const push = repos.filter((repo) => repo.lost.length > 0).map((repo) => repo.push);
+    return { repos, stop: jobStop({ why: 'rewritten', reason: [lostText(run, lost), ...(early.length > 0 ? [earlyText(run, early)] : [])].join('\n'), push, lost }) };
+  }
+  return early.length > 0 ? { repos, stop: jobStop({ why: 'pushed_early', reason: earlyText(run, early), push: early }) } : { repos };
 }
 
-const jobStop = (stop: Pick<Extract<Pause, { kind: 'job' }>, 'why' | 'reason' | 'push'>): StepOutcome => ({ type: 'pause', pause: { kind: 'job', ...stop } });
+/** The pushes that have commits nobody has let go there, with only those */
+const earlyIn = (repos: RepoCheck[]): RepoPush[] => repos.filter(({ early }) => early.length > 0).map(({ push, early }) => ({ ...push, unapproved: early }));
+const lostIn = (repos: RepoCheck[]): LostCommits[] => repos.filter(({ lost }) => lost.length > 0)
+  .map(({ repoId, lost }) => ({ repoId, commits: lost.slice(-COMMITS_LISTED), count: lost.length }));
+
+const jobStop = (stop: Pick<Extract<Pause, { kind: 'job' }>, 'why' | 'reason' | 'push' | 'lost'>): StepOutcome => ({ type: 'pause', pause: { kind: 'job', ...stop } });
 
 const isSourceChange = (stop: StepOutcome) => stop.type === 'pause' && stop.pause.kind === 'repo_changed';
 
@@ -572,12 +616,12 @@ const isSourceChange = (stop: StepOutcome) => stop.type === 'pause' && stop.paus
 async function tellPush(ctx: StepContext, stop: StepOutcome): Promise<StepOutcome> {
   if (stop.type !== 'pause' || stop.pause.kind !== 'repo_changed') return stop;
   const checked = await checkPush(ctx);
-  const told = 'stop' in checked ? checked.stop : undefined;
-  if (told?.type === 'stale') return STALE;
-  const early = told?.type === 'pause' && told.pause.kind === 'job' ? told.pause.push : undefined;
+  if ('stop' in checked && checked.stop.type === 'stale') return STALE;
+  const early = earlyIn(checked.repos ?? []);
+  const lost = lostIn(checked.repos ?? []);
   // No push state is there after any other stop: nothing could be read.
-  const unread = (jobOf(ctx).push ?? []).filter(({ repoId, status }) => status === 'unread' && !early?.some((push) => push.repoId === repoId));
-  return { type: 'pause', pause: { ...stop.pause, ...(early && { pushedEarly: early }), ...(unread.length > 0 && { unread }) } };
+  const unread = (jobOf(ctx).push ?? []).filter(({ repoId, status }) => status === 'unread' && !early.some((push) => push.repoId === repoId));
+  return { type: 'pause', pause: { ...stop.pause, ...(early.length > 0 && { pushedEarly: early }), ...(lost.length > 0 && { lost }), ...(unread.length > 0 && { unread }) } };
 }
 
 // The two checks that come before everything else, also before a call is made again.
@@ -657,7 +701,7 @@ async function checkWork(ctx: StepContext): Promise<StepOutcome | null> {
   const push = repos.map((repo) => repo.push);
   const answer = jobOf(ctx).answer!;
   if (answer.status === 'stopped') {
-    return jobStop({ why: 'stopped', reason: answer.reason === null || isBlank(answer.reason) ? answer.summary : answer.reason, push });
+    return jobStop({ why: 'stopped', reason: stopReason(answer)!, push });
   }
   const stop = await checkFolders(ctx, repos) ?? await recordWork(ctx, repos) ?? await reviewMerges(ctx, repos);
   if (stop) return stop;
@@ -672,18 +716,34 @@ async function checkWork(ctx: StepContext): Promise<StepOutcome | null> {
 }
 
 /**
- * Leaves the step out, unless a call of it has changed the source folders or pushed what nobody approved: nobody would look for that
- * any more. What cannot be read does not hold it back.
+ * Leaves the step out, unless a call of it has changed the source folders, or the remotes beside what was approved: nobody would look for
+ * that any more. What cannot be read does not hold it back.
  */
 async function leaveOut(ctx: StepContext, { visit, detail }: NonNullable<JobState['skip']>): Promise<StepOutcome> {
   const sources = await checkSources(ctx);
   if (sources && (sources.type === 'stale' || isSourceChange(sources))) return tellPush(ctx, sources);
   const reason = sources ? `${detail} · 원래 폴더를 확인하지 못함` : detail;
   const checked = await checkPush(ctx);
-  if ('repos' in checked) return { type: 'skip', visit, detail: skipNote(ctx.node, reason, jobOf(ctx)) };
-  const { stop } = checked;
-  if (stop.type === 'stale' || (stop.type === 'pause' && stop.pause.kind === 'job')) return stop;
-  return { type: 'skip', visit, detail: `${reason} · ${UNCHECKED_PUSH}` };
+  if ('stop' in checked) {
+    const { stop } = checked;
+    if (stop.type === 'stale' || (stop.type === 'pause' && stop.pause.kind === 'job')) return stop;
+    return { type: 'skip', visit, detail: `${reason} · ${UNCHECKED_PUSH}` };
+  }
+  // What a push has put on top of the approval is in the report also when the step itself is left out.
+  if (isPush(ctx.node) && (await reviewMerges(ctx, checked.repos))?.type === 'stale') return STALE;
+  return { type: 'skip', visit, detail: [skipNote(ctx.node, reason, jobOf(ctx)), ...await thrownAway(ctx, checked.repos)].join(' · ') };
+}
+
+/** Work of the run that a call has taken off the working branch: only its hash leads back to it then. */
+async function thrownAway(ctx: StepContext, repos: RepoCheck[]): Promise<string[]> {
+  const { startHeads } = jobOf(ctx);
+  try {
+    const kept = await inEveryRepo(repos, ({ repoId, repo, head }) => ctx.wt.isAncestor(repo.worktree!, startHeads[repoId], head));
+    const gone = repos.filter(({ repoId }) => !kept[repoId]).map(({ repoId }) => `${repoId}(${short(startHeads[repoId])})`);
+    return gone.length > 0 ? [`단계를 시작할 때의 커밋이 지금 HEAD에 없음: ${gone.join(', ')}`] : [];
+  } catch {
+    return ['단계를 시작할 때의 커밋이 HEAD에 있는지 확인하지 못함'];
+  }
 }
 
 /** Claude does the work with Git, and the hub looks at the repositories and their remotes after every call. */

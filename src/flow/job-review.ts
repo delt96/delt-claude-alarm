@@ -2,6 +2,7 @@ import { GUIDE_RULE, findingsText } from './guide.js';
 import { MAX_REWORK } from './job-decisions.js';
 import { isPush, mergeReviewerBefore, seenAtApproval } from './job-rules.js';
 import type { RepoAt } from './job.js';
+import { COMMITS_LISTED } from './job-result.js';
 import { earlierSection } from './kept.js';
 import type { MergeEdit } from './remote.js';
 import { writeReviewTexts, type ReviewFiles } from './review-files.js';
@@ -91,10 +92,8 @@ async function reviewInput(ctx: StepContext, changed: RepoEdits[]): Promise<{ he
   return { head: changed.map(({ repoId, from, head }) => `${repoId}:${from}..${head}`).join(' '), brief, where, files };
 }
 
-const TOOK_MAX = 20;
-
 /** What a step that pushes has merged: nobody reviews it, but it is on the remote now. */
-async function mergedForPush(ctx: StepContext, { repoId, repo, head }: RepoAt): Promise<RepoMerge> {
+async function mergedForPush(ctx: StepContext, { repoId, repo, head, made }: RepoAt): Promise<RepoMerge> {
   const worktree = repo.worktree!;
   const from = jobOf(ctx).startHeads[repoId];
   const seen = seenAtApproval(ctx.run(), ctx.node)?.[repoId]?.remote;
@@ -105,8 +104,12 @@ async function mergedForPush(ctx: StepContext, { repoId, repo, head }: RepoAt): 
   const later = (await ctx.remote.aheadOf(worktree, head, [from, ...(approved ? [approved] : [])])).filter(({ hash }) => !line.has(hash));
   // Those that the person has not seen first: the list is cut.
   const took = [...later.map((commit) => ({ ...commit, ...(seen && { unseen: true as const }) })), ...before];
-  const { conflicts } = await ctx.remote.mergeWork(worktree, from, head, approved);
-  return { repoId, conflicts, merged: took.length > 0, ...(took.length > 0 && { took: { count: took.length, unseen: seen ? later.length : 0, commits: took.slice(0, TOOK_MAX) } }) };
+  const { commits, conflicts, edited } = made!;
+  return {
+    repoId, conflicts, merged: took.length > 0,
+    ...(took.length > 0 && { took: { count: took.length, unseen: seen ? later.length : 0, commits: took.slice(0, COMMITS_LISTED) } }),
+    ...(commits.length > 0 && { made: { commits: commits.slice(0, COMMITS_LISTED), count: commits.length, edited } }),
+  };
 }
 
 /**

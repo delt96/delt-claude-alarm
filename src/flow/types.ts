@@ -1,4 +1,5 @@
 import type { AgentLimits } from '../shared/types.js';
+import type { CommitLine } from './worktree.js';
 
 export type StepKind = 'chat' | 'write' | 'implement' | 'review' | 'approve' | 'report' | 'job';
 export type Ai = 'claude' | 'codex' | 'gemini';
@@ -188,8 +189,12 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | LimitWait
   // repos: runs over several repositories only, those whose source changed. before and after then cover all of the run.
   // Of an AI task only. pushedEarly: the repositories with commits on the remote that nobody approved, which going on does not accept.
-  // unread: those whose remote could not be read, so that nobody knows.
-  | { kind: 'repo_changed'; before: string; after: string; repos?: Array<{ repoId: string; repoPath: string }>; pushedEarly?: RepoPush[]; unread?: RepoPush[] }
+  // lost: commits gone from the remotes, neither. unread: those whose remote could not be read, so that nobody knows. branches: the
+  // source folders on another branch than before, null for none; before and after can be the same then.
+  | {
+    kind: 'repo_changed'; before: string; after: string; repos?: Array<{ repoId: string; repoPath: string }>;
+    pushedEarly?: RepoPush[]; lost?: LostCommits[]; unread?: RepoPush[]; branches?: Array<{ repoId: string; from: string | null; to: string | null }>;
+  }
   // problems: of an AI task only, how many the round found, with those that the conductor let be.
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string; problems?: number }
   | { kind: 'failure'; error: string; permission?: boolean; person?: true }
@@ -197,8 +202,8 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
   | { kind: 'loop_max'; rounds: number; remaining: string[] }
   | { kind: 'stray_changes' } & StrayChanges
-  // push: with pushed_early only the repositories it is about, otherwise all of them.
-  | { kind: 'job'; why: 'stopped' | 'not_pushed' | 'pushed_early'; reason?: string; push?: RepoPush[] }
+  // push: with pushed_early and rewritten only the repositories it is about, otherwise all of them. lost: with rewritten only.
+  | { kind: 'job'; why: 'stopped' | 'not_pushed' | 'pushed_early' | 'rewritten'; reason?: string; push?: RepoPush[]; lost?: LostCommits[] }
   | { kind: 'needs_person'; need: string; without: string; taskId?: string }
 );
 
@@ -278,7 +283,10 @@ export type RepoGit = { target?: RepoTarget; mergedUpstream?: string; pushed?: s
 export type MergedState = Pick<RepoGit, 'mergedUpstream' | 'mergedPastPush' | 'mergedUnread'>;
 
 export type PushStatus = 'none' | 'unread' | 'pushed' | 'not_pushed';
-export type RepoPush = { repoId: string; status: PushStatus; head: string; remote: string | null; error?: string };
+// unapproved: commits on the remote that no approval has let go there, also with the status none. They stay listed when a person goes on.
+export type RepoPush = { repoId: string; status: PushStatus; head: string; remote: string | null; error?: string; unapproved?: CommitLine[] };
+// Commits that the remote branch had and has no more. commits has the newest of them, count is of all.
+export type LostCommits = { repoId: string; commits: CommitLine[]; count: number };
 
 export type JobAnswer = {
   status: 'done' | 'stopped';
@@ -292,8 +300,11 @@ export type JobAnswer = {
 export type MergeReview = { verdict: 'pass' | 'left' | 'none'; findings: number; noReviewer?: true };
 // took: the commits of others, of a step that pushes only. unseen: not there yet at the approval. count and unseen are of all of them,
 // commits has the first, those unseen before the others.
+// made: of a step that pushes only, what it wrote itself after the approval: its commits and the merges that are not as Git makes them.
+// commits has the first, count is of all. edited: a merge has changed files that had no conflict.
 export type RepoMerge = {
   repoId: string; conflicts: number; merged: boolean; took?: { count: number; unseen: number; commits: Array<{ hash: string; subject: string; unseen?: true }> };
+  made?: { commits: CommitLine[]; count: number; edited: boolean };
 };
 
 // Dropped when the step starts afresh.
@@ -301,6 +312,9 @@ export type JobState = {
   startHeads: Record<string, string>;
   // The remote commits before the first call, of the remotes that could be read then. Only steps that do not push have it.
   startRemotes?: Record<string, string>;
+  // The branches of the source folders, null for none, before the first call and again when a person took them as they were.
+  sourceBranches?: Record<string, string | null>;
+  remotes?: Record<string, string>; // What each remote was last read to hold, which it has to hold from then on.
   told?: true; // The conversation has heard of the work of this pass.
   answer?: JobAnswer; // Once it is here the AI is not called again: the step goes on with the checks.
   attemptId?: string;
@@ -312,6 +326,9 @@ export type JobState = {
   merges?: RepoMerge[];
   sourceAccepted?: true; // A person chose to go on at repo_changed. Gone once the source folders are taken as they are then.
   earlyAccepted?: Record<string, string>; // The remote commit of each repository where a person went on from an early push.
+  // What a person went on over: the commits of those early pushes, and those that were gone from a remote.
+  unapproved?: Record<string, CommitLine[]>;
+  lost?: LostCommits[];
   review?: MergeReview; // Once it is here the answer is not reviewed any more.
   fix?: ReviewFinding[]; // For the next call; the answer before it is still here until then.
   fixing?: ReviewFinding[]; // What the answer was to fix, until the folders are found finished.
@@ -484,6 +501,8 @@ export type FlowRun = {
     artifactId?: string; // On a rejection: the document it is about. Absent in runs saved before it was recorded.
     repeats?: number;
     via?: 'telegram';
+    // On job_answer, job_retest and approval_lapsed: what the AI had said last, which the step has no more after them.
+    asked?: { reason: string | null; tests: JobAnswer['tests'] };
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };
   questions?: RunQuestion[];

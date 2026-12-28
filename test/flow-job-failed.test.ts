@@ -53,7 +53,7 @@ describe('a call that ended without an answer is looked at before anything else'
     assert.equal(fx.jobCalls().length, 1);
 
     const other = await fx.runTo('test', { job: () => {
-      fx.at('before', 'readChanges', () => { throw new Error('unreadable'); });
+      fx.at('before', 'readStatus', () => { throw new Error('unreadable'); });
     } });
     assert.match(failureOf(other, 'test').error, /unreadable/);
   });
@@ -84,7 +84,7 @@ describe('a call that ended without an answer is looked at before anything else'
       return { result: { ...FAILED.result, terminationConfirmed: false } };
     } });
     const { error } = failureOf(run, 'test');
-    assert.match(error, /종료를 확인하지 못함\n[^]*be: origin main$/);
+    assert.match(error, /종료를 확인하지 못함\n[^]*be: origin main \(커밋 1개\)$/);
     assert.ok(run.steps.test.retryBlockedReason);
   });
 

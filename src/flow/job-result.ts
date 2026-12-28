@@ -4,14 +4,21 @@ import { logger } from '../shared/logger.js';
 import { isPush } from './job-rules.js';
 import { recordedCommits, runRepos } from './run-repos.js';
 import { commitLines, join, messageOf, short, type StepContext } from './steps.js';
-import type { ArtifactRecord, FlowRun, JobAnswer, MergeReview, PushStatus, RepoMerge, RepoPush, StepNode } from './types.js';
+import type { ArtifactRecord, FlowRun, JobAnswer, JobState, MergeReview, PushStatus, RepoMerge, RepoPush, RunRepo, StepNode } from './types.js';
 import type { CommitLine } from './worktree.js';
 
 export const PUSH_NAME: Record<PushStatus, string> = { none: '푸시 안 함', unread: '확인 못 함', pushed: '올라감', not_pushed: '올라가지 않음' };
 
-export function pushLine({ repoId, status, head, remote, error }: RepoPush): string {
+/** The state of a push in words. That the run itself has nothing to push there must not hide what is there without an approval. */
+function pushState(status: PushStatus, unapproved: number): string {
+  if (unapproved === 0) return PUSH_NAME[status];
+  const there = `승인하지 않은 커밋 ${unapproved}개가 올라가 있음`;
+  return status === 'none' ? there : `${PUSH_NAME[status]}, ${there}`;
+}
+
+export function pushLine({ repoId, status, head, remote, error, unapproved = [] }: RepoPush): string {
   const facts = [`HEAD ${short(head)}`, ...(remote === null ? [] : [`원격 ${short(remote)}`]), ...(error === undefined ? [] : [error])];
-  return `- ${repoId}: ${PUSH_NAME[status]} (${facts.join(', ')})`;
+  return `- ${repoId}: ${pushState(status, unapproved.length)} (${facts.join(', ')})`;
 }
 
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
@@ -28,17 +35,54 @@ function testLines({ tests }: JobAnswer, result: JobAnswer['tests'][number]['res
     .map(({ repoId, name, note }) => `- ${oneLine(repoId)}: ${oneLine(name)}${oneLine(note) ? ` (${oneLine(note)})` : ''}`);
 }
 
+export const COMMITS_LISTED = 20;
+
+const targetText = ({ target }: Pick<RunRepo, 'target'>) => (target ? `${target.remote} ${target.branch}` : '반영 대상');
+
+/** The commits below a line that says how many there are of them all */
+function subLines(commits: Array<CommitLine & { unseen?: true }>, count: number): string[] {
+  const more = count - commits.length;
+  return [
+    ...commits.map(({ hash, subject, unseen }) => `  - ${short(hash)} ${subject}${unseen ? ' (승인할 때 보지 못한 커밋)' : ''}`),
+    ...(more > 0 ? [`  - 외 ${more}개`] : []),
+  ];
+}
+
+type Told = { title: string; note: string; lines: string[] };
+
+/** What happened in these steps beside what was approved: by the kind of it, those of all repositories */
+function besideApproval(run: FlowRun, jobs: JobState[], step: '이' | '푸시'): Told[] {
+  const inOrder = <T extends { repoId: string }>(found: T[], lines: (one: T, target: string) => string[]) => runRepos(run)
+    .flatMap((repo) => found.filter(({ repoId }) => repoId === repo.repoId).flatMap((one) => lines(one, targetText(repo))));
+  const all: Told[] = [
+    {
+      title: '승인하지 않고 올라간 커밋', note: '누가 올렸는지는 알 수 없고, 사용자가 그대로 두고 진행했다.',
+      lines: inOrder(jobs.flatMap(({ unapproved = {} }) => Object.entries(unapproved).map(([repoId, commits]) => ({ repoId, commits }))),
+        ({ repoId, commits }, target) => [`- ${repoId}: ${target}에 ${commits.length}개`, ...subLines(commits.slice(0, COMMITS_LISTED), commits.length)]),
+    },
+    {
+      title: '원격에서 사라진 커밋', note: '이 단계 전이나 도중에 원격에 있었는데 지금은 없는 커밋이다. 누가 지웠는지는 알 수 없고, 사용자가 그대로 두고 진행했다.',
+      lines: inOrder(jobs.flatMap(({ lost = [] }) => lost), ({ repoId, commits, count }, target) => [`- ${repoId}: ${target}에서 ${count}개`, ...subLines(commits, count)]),
+    },
+    {
+      title: `승인한 뒤 ${step} 단계에서 만들거나 고친 커밋`, note: '승인할 때 없던 변경이고, 검토하지 않았다.',
+      lines: inOrder(jobs.flatMap(({ merges = [] }) => merges), ({ repoId, made }) => (made
+        ? [`- ${repoId}: ${made.count}개${made.edited ? ', 병합하면서 충돌이 없던 파일도 고침' : ''}`, ...subLines(made.commits, made.count)] : [])),
+    },
+  ];
+  return all.filter(({ lines }) => lines.length > 0);
+}
+
 function mergeLines(run: FlowRun, merges: RepoMerge[]): string[] {
-  return runRepos(run).flatMap(({ repoId, target }) => {
+  return runRepos(run).flatMap((repo) => {
+    const { repoId } = repo;
     const merge = merges.find((entry) => entry.repoId === repoId);
     if (!merge?.merged) return [];
     const { conflicts, took } = merge;
     const solved = conflicts === 0 ? '충돌 없음' : `충돌한 파일 ${conflicts}개를 AI가 해결함`;
-    const more = took ? took.count - took.commits.length : 0;
     return [
-      `- ${repoId}: ${target ? `${target.remote} ${target.branch}` : '반영 대상'}의 커밋${took ? ` ${took.count}개${took.unseen > 0 ? `(승인할 때 보지 못한 커밋 ${took.unseen}개)` : ''}를` : '을'} 합침, ${solved}`,
-      ...(took?.commits ?? []).map(({ hash, subject, unseen }) => `  - ${short(hash)} ${subject}${unseen ? ' (승인할 때 보지 못한 커밋)' : ''}`),
-      ...(more > 0 ? [`  - 외 ${more}개`] : []),
+      `- ${repoId}: ${targetText(repo)}의 커밋${took ? ` ${took.count}개${took.unseen > 0 ? `(승인할 때 보지 못한 커밋 ${took.unseen}개)` : ''}를` : '을'} 합침, ${solved}`,
+      ...(took ? subLines(took.commits, took.count) : []),
     ];
   });
 }
@@ -51,7 +95,8 @@ function reviewText({ verdict, findings, noReviewer }: MergeReview): string {
 
 /** What an AI task came to: the answer of the AI beside what the hub has found by itself */
 export function jobDocument(run: FlowRun, node: StepNode): string {
-  const { answer, push = [], merges = [], review, mcpProblems = [] } = run.steps[node.id].job!;
+  const job = run.steps[node.id].job!;
+  const { answer, push = [], merges = [], review, mcpProblems = [] } = job;
   const { summary, unchecked, documents } = answer!;
   return join([
     `# AI 작업 결과: ${node.label}`,
@@ -62,6 +107,7 @@ export function jobDocument(run: FlowRun, node: StepNode): string {
     list('통과한 테스트', testLines(answer!, 'pass')),
     list('문서', documents.map(({ title, path: file }) => `- ${oneLine(title)}: ${file.replace(/[\r\n]+/g, ' ')}`)),
     isPush(node) ? list('허브가 확인한 푸시 상태', push.map(pushLine)) : '',
+    ...besideApproval(run, [job], '이').map(({ title, note, lines }) => list(title, lines, note)),
     list('합친 것', mergeLines(run, merges)),
     list('충돌 검토', [review ? reviewText(review) : ''].filter(Boolean)),
     list('확인하지 못한 원격', unreadLines(push), unreadNote(node)),
@@ -117,9 +163,15 @@ const MAY_BE_MIXED = '다른 사람의 커밋이 섞여 있을 수 있음';
 
 /** What went where, for the report. sent: by repository, the commits beyond its base that are on the remote. Empty for a run that pushed nothing. */
 export function pushReport(run: FlowRun, sent: Record<string, CommitLine[]>): string[] {
-  const checked = run.definition.nodes.filter(isPush).flatMap(({ id }) => run.steps[id]?.job?.push ?? []);
+  const jobsOf = (nodes: StepNode[]) => nodes.flatMap(({ id }) => run.steps[id]?.job ?? []);
+  const pushes = jobsOf(run.definition.nodes.filter(isPush));
+  const all = jobsOf(run.definition.nodes);
+  const checked = pushes.flatMap(({ push = [] }) => push);
+  // A call went out that could have pushed, and what an earlier check had found says nothing of it.
+  const isUnchecked = pushes.some(({ push }) => push === undefined);
   const repos = runRepos(run);
-  if (checked.length === 0 && repos.every(({ pushed }) => pushed === undefined)) return [];
+  const told = besideApproval(run, all, '푸시').flatMap(({ title, note, lines }) => [`### ${title}`, '', note, '', ...lines, '']);
+  if (pushes.length === 0 && repos.every(({ pushed }) => pushed === undefined)) return told.length > 0 ? ['## 푸시', '', ...told] : [];
   const own = new Map(repos.map(({ repoId, mergedPastPush, mergedUnread }) => {
     const all = sent[repoId] ?? [];
     const mixed = mergedPastPush === true || mergedUnread === true;
@@ -130,7 +182,8 @@ export function pushReport(run: FlowRun, sent: Record<string, CommitLine[]>): st
   const rows = repos.map(({ repoId, target, pushed }) => {
     const { commits, mixed } = own.get(repoId)!;
     const found = checked.find((push) => push.repoId === repoId);
-    const status = found ? PUSH_NAME[found.status] : pushed === undefined ? '확인 안 함' : PUSH_NAME.pushed;
+    const unapproved = all.flatMap((job) => job.unapproved?.[repoId] ?? []).length;
+    const status = found ? pushState(found.status, unapproved) : isUnchecked || pushed === undefined ? '확인 안 함' : pushState('pushed', unapproved);
     // An approved commit can be behind HEAD, and it can be one of someone else that the run took over.
     const seen = pushed === undefined ? '-' : `${short(pushed)}${found && found.head !== pushed ? ` (확인할 때의 HEAD는 ${short(found.head)})` : ''}`;
     return [repoId, target ? `${target.remote} ${target.branch}` : '-', status, `${commits.length}개${mixed ? ` (${MAY_BE_MIXED})` : ''}`, seen];
@@ -138,7 +191,7 @@ export function pushReport(run: FlowRun, sent: Record<string, CommitLine[]>): st
   const head = ['저장소', '반영 대상', '푸시 상태', '올라간 이 실행의 커밋', '원격에서 확인한 커밋'];
   return [
     '## 푸시', '',
-    ...[head, head.map(() => '---'), ...rows].map((cells) => `| ${cells.join(' | ')} |`), '',
+    ...[head, head.map(() => '---'), ...rows].map((cells) => `| ${cells.join(' | ')} |`), '', ...told,
     ...repos.flatMap(({ repoId }) => {
       const { commits, mixed, left } = own.get(repoId)!;
       if (commits.length === 0 && left === 0) return [];

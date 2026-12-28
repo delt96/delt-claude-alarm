@@ -120,17 +120,18 @@ test('a notice names the situation, the routine, the repository and the step', (
 test('a stop of an AI task is told with its reason', (t) => {
   const words = {
     stopped: ['AI 작업이 멈추고 답을 기다립니다', 'Paused: the AI task needs your answer'],
-    not_pushed: ['아직 올라가지 않은 저장소가 있습니다', 'Paused: not every repository was pushed'],
-    pushed_early: ['승인하기 전인데 반영 대상에 올라간 커밋이 있습니다', 'Paused: commits are on the target branch before you approved'],
+    not_pushed: ['푸시가 확인되지 않았습니다', 'Paused: the push is not confirmed'],
+    pushed_early: ['승인하지 않은 커밋이 반영 대상에 있습니다', 'Paused: commits that nobody approved are on the target branch'],
+    rewritten: ['원격에서 사라진 커밋이 있습니다', 'Paused: commits are gone from the remote'],
   } as const;
   const { notices, sent } = open(tempFile(t));
   notices.start([]);
   for (const [i, why] of (Object.keys(words) as Array<keyof typeof words>).entries()) {
-    notices.observe(card({ waits: [wait(String(i), 'job', { why })] }));
+    notices.observe(card({ waits: [wait(String(i), 'job', { why: why as FlowNotice['why'] })] }));
     assert.deepEqual((['ko', 'en'] as const).map((language) => noticeText(sent[i], language)),
       words[why].map((text) => ({ title: `[내 방식] ${text}`, message: 'repo · 계획', level: 'warning' })));
   }
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 4);
 });
 
 test('a wait for a ruling is told with the round and how many are new', () => {

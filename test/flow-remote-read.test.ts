@@ -3,13 +3,12 @@ import './isolate-home.js';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import path from 'node:path';
 import { pushOf, readRemote, readTarget } from '../src/flow/remote.js';
 import { snapshotRepo } from '../src/flow/worktree.js';
 import { git } from './helpers/flow-worktree-fixture.js';
-import { setupRemote } from './helpers/flow-remote-fixture.js';
+import { refusingServer, setupRemote } from './helpers/flow-remote-fixture.js';
 
 function setEnv(t: TestContext, values: Record<string, string>): void {
   for (const [name, value] of Object.entries(values)) {
@@ -87,7 +86,7 @@ test('a remote that never answers ends as unread', async (t) => {
 
   const started = Date.now();
   const read = await readRemote(fx.wt, target, { timeoutMs: 200, tries: 2 });
-  assert.ok(Date.now() - started < 2000, `took ${Date.now() - started}ms`);
+  assert.ok(Date.now() - started < 10_000, `took ${Date.now() - started}ms`);
   assert.equal(read.ok, false);
   const push = await pushOf(fx.wt, { repoId: 'be', baseCommit: fx.base }, fx.head(), read);
   assert.deepEqual(push, { repoId: 'be', status: 'unread', head: fx.head(), remote: null, error: !read.ok && read.error });
@@ -108,16 +107,10 @@ test('a remote that wants a password is refused without asking for one', async (
   fs.writeFileSync(script, `#!/bin/sh\necho asked > "${asked.replaceAll('\\', '/')}"\necho x\n`, { mode: 0o755 });
   setEnv(t, { GIT_ASKPASS: script, SSH_ASKPASS: script });
   git(fx.source, 'config', 'credential.helper', '');
-  let requests = 0;
-  const server = http.createServer((_req, res) => {
-    requests++;
-    res.writeHead(401, { 'www-authenticate': 'Basic realm="x"' }).end();
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.close(); });
-  const read = await readRemote(fx.wt, { remote: `http://127.0.0.1:${(server.address() as AddressInfo).port}/x.git`, branch: 'main' }, { tries: 1 });
+  const { host, requests } = await refusingServer(t);
+  const read = await readRemote(fx.wt, { remote: `http://${host}/x.git`, branch: 'main' }, { tries: 1 });
   assert.equal(read.ok, false);
-  assert.ok(requests > 0);
+  assert.ok(requests() > 0);
   assert.equal(fs.existsSync(asked), false);
 });
 

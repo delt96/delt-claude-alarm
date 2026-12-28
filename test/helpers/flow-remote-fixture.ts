@@ -1,6 +1,8 @@
 // Must stay the first import: it redirects the home directory before any src module reads it.
 import '../isolate-home.js';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { TestContext } from 'node:test';
@@ -13,6 +15,18 @@ function configure(repo: string): void {
   git(repo, 'config', 'user.email', 'flow-test@example.invalid');
   git(repo, 'config', 'commit.gpgsign', 'false');
   git(repo, 'config', 'core.autocrlf', 'false');
+}
+
+/** A Git server that lets nobody in */
+export async function refusingServer(t: TestContext): Promise<{ host: string; requests: () => number }> {
+  let requests = 0;
+  const server = http.createServer((_req, res) => {
+    requests++;
+    res.writeHead(401, { 'www-authenticate': 'Basic realm="x"' }).end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.close(); });
+  return { host: `127.0.0.1:${(server.address() as AddressInfo).port}`, requests: () => requests };
 }
 
 /**
