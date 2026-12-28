@@ -11,7 +11,6 @@ const all = (page: EditorPage, selector: string) => [...page.document.querySelec
 const setup = (field: string) => `[data-implement-edit="${field}"]`;
 const control = (page: EditorPage, field: string) => form(page, setup(field));
 const set = (page: EditorPage, field: string, value: string | boolean) => change(page, setup(field), value);
-const press = (page: EditorPage, field: string) => page.click(control(page, field));
 const field = (page: EditorPage, name: string) => form(page, `[data-field="${name}"]`);
 const setField = (page: EditorPage, name: string, value: string | boolean) => change(page, `[data-field="${name}"]`, value);
 const showTab = (page: EditorPage, name: string) => page.click(form(page, `[data-implement-tab="${name}"]`));
@@ -21,6 +20,8 @@ const nodeNow = (page: EditorPage, id = page.state.editor.node) => page.state.ed
 const settingsNow = (page: EditorPage) => nodeNow(page).implement;
 const focused = (page: EditorPage) => page.document.activeElement as any;
 const afterTimers = async () => { await new Promise((done) => setTimeout(done, 5)); };
+// The rows are drawn anew in a timer when the press takes the focus out of a field.
+const press = async (page: EditorPage, field: string) => { await page.click(control(page, field)); await afterTimers(); };
 const leave = async (page: EditorPage) => { focused(page).blur(); await afterTimers(); };
 const options = (el: any) => [...el.options].map((option: any) => [option.value, option.textContent]);
 const pointer = (page: EditorPage, target: any, type: string) => target.dispatchEvent(new page.window.PointerEvent(type, { bubbles: true, button: 0 }));
