@@ -104,12 +104,15 @@ export function jobResultHtml(run, entry, documents) {
   return (rows.length ? factsHtml(rows) : '') + (isPushing && push.length ? pushTableHtml(push, answer) : '');
 }
 
+// The step statuses of a run that was ended there. A step that has failed stays failed.
+const CUT = ['cancelled', 'aborted', 'failed'];
+
 // What stayed undone, or was not seen, in an AI task that has stopped or ended before it was done: [tone, text]
-export function undoneNotes(run, nodeId) {
+export function undoneNotes(run, nodeId, { withWhy = false } = {}) {
   const step = run.steps[nodeId];
   const isPushing = isPush(nodeOf(run.definition, nodeId));
   const isSkipped = step?.status === 'skipped';
-  const isOver = isSkipped || ['cancelled', 'aborted'].includes(step?.status) || ['failure', 'recovery', 'repo_changed'].includes(step?.pause?.kind);
+  const isOver = isSkipped || CUT.includes(step?.status) || ['failure', 'recovery', 'repo_changed'].includes(step?.pause?.kind);
   // Before its first call a task has no state, and from the start of each call until the checks after it no push state.
   if (!step?.job?.push) {
     const isUnknown = step?.job ? isOver : isSkipped && isPushing;
@@ -117,14 +120,14 @@ export function undoneNotes(run, nodeId) {
   }
   const { push } = step.job;
   const missing = isPushing && namesOf(push, 'not_pushed');
-  const unread = namesOf(push, 'unread');
+  const unread = push.filter(({ status }) => status === 'unread').map(({ repoId, error }) => withNote(repoId, withWhy && error)).join(', ');
   return [
     ...(missing ? [['bad', t('push.leftOut', { repos: missing })]] : []),
     ...(unread ? [['note', t('push.remoteUnread', { repos: unread })]] : []),
   ];
 }
 
-export const undoneHtml = (run, nodeId) => undoneNotes(run, nodeId).map(([tone, text]) => toneHtml(tone, text));
+export const undoneHtml = (run, nodeId, how) => undoneNotes(run, nodeId, how).map(([tone, text]) => toneHtml(tone, text));
 
 const sizeOf = ({ commits, before }) => commits.length + before.length;
 const goesUp = ({ status }) => status !== 'none';
@@ -208,7 +211,7 @@ export function pushRows(run, stop) {
   const preview = previewOf(key);
   const last = run.decisions.findLast(({ nodeId, active }) => active && nodeId === stop.nodeId);
   return [
-    last?.action === 'approval_lapsed' && factHtml(t('push.lapsed'), lines((last.detail ?? '').split(' · ').map(note))),
+    last?.action === 'approval_lapsed' && factHtml(t('push.lapsed'), lines((last.detail ?? '').split(/ · (?=\S+: )/).map(note))),
     ...(result ? resultRows(run, result.job, documentsOf(run, result, result.job.answer), { readId: result.id }) : [factHtml(t('push.main'), note(t('push.noTest')))]),
     ...(preview?.value ? previewRows(run, preview.value, state.pushOpen[key]) : [unreadPreviewHtml(preview)]),
   ].filter(Boolean);
@@ -238,9 +241,12 @@ function earlyHtml(run, { repoId, remote }) {
 }
 
 /** What the remotes have when an AI task stops because a source folder has changed */
-export function remoteRows(run, { nodeId, pause: { pushedEarly = [] } }) {
+export function remoteRows(run, { nodeId, step, pause: { pushedEarly = [], unread = [] } }) {
   if (nodeOf(run.definition, nodeId)?.kind !== 'job') return [];
-  const undone = undoneHtml(run, nodeId);
+  const told = [...pushedEarly, ...unread].map(({ repoId }) => repoId);
+  // The stop names every remote that was unread, so another one is from an earlier check: this time nothing could be read.
+  const isOld = step.job?.push?.some(({ repoId, status }) => status === 'unread' && !told.includes(repoId));
+  const undone = isOld ? [note(t('push.unchecked'))] : undoneHtml(run, nodeId, { withWhy: true });
   return [
     pushedEarly.length > 0 && factHtml(t('push.early'), lines([...pushedEarly.map((push) => earlyHtml(run, push)), muted(t('push.earlyLater'))])),
     undone.length > 0 && factHtml(t('push.target'), lines(undone)),
@@ -260,6 +266,12 @@ export function jobStopHtml(run, { step, pause: { why, reason, push = [] } }) {
     ...(isTold ? ['not_pushed', 'unread', 'pushed', 'none'].map((status) => statusRow(states, status)) : []),
   ].filter(Boolean));
 }
+
+/**
+ * Whether the hub compares the repositories before the next call of the push, and asks for the approval again when they have changed.
+ * After a call that the hub died in, it has nothing to compare them with.
+ */
+export const mayAskAgain = (run, { nodeId, step: { job } }) => isPush(nodeOf(run.definition, nodeId)) && (job === undefined || job.leftAt !== undefined);
 
 /** What stays where it is when the step that pushes is left out */
 export function leaveHtml(run, stop) {
@@ -291,7 +303,7 @@ export function askLeave(key) {
 
 /** Of a run that has ended: what a skipped push, or the AI task it ended at, has left, and where its work has yet to be fetched. */
 export function endedPushHtml(run) {
-  const isCut = (node) => node.kind === 'job' && ['cancelled', 'aborted'].includes(run.steps[node.id]?.status);
+  const isCut = (node) => node.kind === 'job' && CUT.includes(run.steps[node.id]?.status);
   const left = run.definition.nodes.filter((node) => isCut(node) || (isPush(node) && run.steps[node.id]?.status === 'skipped')).flatMap(({ id }) => undoneHtml(run, id));
   const folders = run.repos ? run.repos.filter(({ pushed }) => pushed !== undefined).map(({ repoPath }) => repoPath)
     : run.repoGit?.pushed === undefined ? [] : [run.repoPath ?? run.repoId];

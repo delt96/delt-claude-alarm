@@ -13,7 +13,7 @@ import { drawAsk, initAsk, pressAsk, questionBeingAnswered } from './run-ask.js'
 import { draftOf, drawDraft, fixPlace, initDraft, sendDraft, talkKey, talkPlace, unsent } from './run-drafts.js';
 import { fillPicks, findingHtml, limitHtml, limitOf, picksOf, waitKey } from './run-limits.js';
 import {
-  askLeave, endedPushHtml, initPush, isLeaving, isPushApproval, jobStopHtml, leaveActions, leaveHtml, pushActions, pushRows, pushSum, readPushAgain,
+  askLeave, endedPushHtml, initPush, isLeaving, isPushApproval, jobStopHtml, leaveActions, leaveHtml, mayAskAgain, pushActions, pushRows, pushSum, readPushAgain,
   remoteRows, togglePushPart, undoneHtml, watchPush,
 } from './run-job.js';
 import { fillRulings, keptGroupsOf, rulingsHtml, splitRulings } from './run-rulings.js';
@@ -255,9 +255,10 @@ function stopHtml(run, stop, isMixed) {
   const release = all.find(({ id }) => id === 'release');
   const actions = actionsOf(run, stop, all);
   const opinion = pause.opinion ? `<p class="lines">${esc(t('dock.opinion', { ...pause.opinion, decision: actionName(pause.opinion.decision) }))}</p>` : '';
+  const again = actions.some(({ id, blocked }) => id === 'retry' && !blocked) && mayAskAgain(run, stop) ? `<p class="muted">${esc(t('push.retryAsks'))}</p>` : '';
   const next = isApproval || isTask ? `<span class="muted next">${isApproval ? esc(nextText(run, nodeId, 'dock.approveNext')) : ''}</span>` : '';
   const acts = isApproval && isFixing(run.id, pause.visit) ? '' : `<div class="acts">${actions.map((action, at) => buttonHtml(action, lookOf(action, at, pause), stop)).join('')}${release ? detailsHtml('dock.toRelease', release) : ''}${next}</div>`;
-  return `<div class="ask" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${ownerHtml(run, stop, isMixed)}${STOPS[pause.kind](run, stop)}${!isTask && isLeaving(run, stop) ? leaveHtml(run, stop) : ''}${opinion}${blockedHtml(actions)}${acts}</div>`;
+  return `<div class="ask" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${ownerHtml(run, stop, isMixed)}${STOPS[pause.kind](run, stop)}${!isTask && isLeaving(run, stop) ? leaveHtml(run, stop) : ''}${opinion}${again}${blockedHtml(actions)}${acts}</div>`;
 }
 
 function endedHtml(run) {
@@ -275,7 +276,7 @@ function endedHtml(run) {
 // The chat step that is current: visit is there while it waits for the person, who names the AI that is answering.
 // The AI of an AI task asks only by stopping, and is answered in the same box.
 function talkOf(run, stop) {
-  if (stop?.pause.kind === 'job' && stop.pause.why === 'stopped') return { nodeId: stop.nodeId, visit: stop.pause.visit, isJob: true };
+  if (stop?.pause.kind === 'job' && stop.pause.why === 'stopped') return { nodeId: stop.nodeId, visit: stop.pause.visit, isJob: true, asksAgain: mayAskAgain(run, stop) };
   if (stop) return stop.pause.kind === 'chat' ? { nodeId: stop.nodeId, visit: stop.pause.visit } : null;
   const node = nodeOf(run.definition, run.current);
   const step = run.steps[run.current];
@@ -375,14 +376,14 @@ function drawButtons(run) {
 function drawSay(run, talk) {
   $('#sayBox').hidden = !talk;
   if (!talk) return;
-  const { nodeId, visit, isJob = false } = talk;
+  const { nodeId, visit, isJob = false, asksAgain } = talk;
   const key = talkKey(run.id);
   drawDraft($('#sayInput'), key);
   const { photos = [], photoNotices } = state.drafts[key] ?? {};
   drawPhotos($('#sayBox'), photos, { notices: photoNotices });
   const text = draftOf(key).trim();
   const isUnsent = text !== '' || photos.length > 0;
-  const next = isJob ? t('dock.jobAnswerNote') : isUnsent ? unsentNote(text) : nextText(run, nodeId, 'dock.confirmNext');
+  const next = isJob ? t(asksAgain ? 'dock.jobAnswerAsks' : 'dock.jobAnswerNote') : isUnsent ? unsentNote(text) : nextText(run, nodeId, 'dock.confirmNext');
   setText($('#sayNext'), visit === undefined ? t('dock.answering', talk) : next);
   $('#sayConfirm').hidden = isJob;
   setText($('#saySend'), t(isJob ? 'act.job_answer' : 'box.send'));
