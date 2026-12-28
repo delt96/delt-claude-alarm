@@ -2,6 +2,7 @@
 import './isolate-home.js';
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { runCodexTask, parseRunArgs, runFromCli, TurnStartUnconfirmed, type CodexRunOptions } from '../src/codex/run.js';
 import { FakeDaemon, until } from './helpers/fake-codex-daemon.js';
 
@@ -483,6 +484,8 @@ test('run arguments are parsed with minutes turned into milliseconds', () => {
   assert.deepEqual(parseRunArgs(['--brief', 'b.md', '--model', 'gpt-6.2-astra']), { brief: 'b.md', model: 'gpt-6.2-astra' });
 });
 
+const CLI_CWD = path.resolve('w', 'proj');
+
 function cliIo(d: FakeDaemon | undefined, files: Record<string, string>, stdin = '') {
   const out: string[] = [];
   const err: string[] = [];
@@ -497,7 +500,7 @@ function cliIo(d: FakeDaemon | undefined, files: Record<string, string>, stdin =
       readStdin: async () => stdin,
       out: (t: string) => out.push(t),
       err: (t: string) => err.push(t),
-      cwd: 'C:\\w\\proj',
+      cwd: CLI_CWD,
       spawnFn: d?.spawnFn,
     },
   };
@@ -510,7 +513,7 @@ test('the CLI reads the brief and schema files, prints the result as JSON and ex
   assert.equal(code, 0);
   assert.equal(d.calls('turn/start')[0].params.effort, 'medium');
   assert.equal(d.calls('turn/start')[0].params.model, 'gpt-6.2-astra');
-  assert.equal(d.calls('thread/start')[0].params.cwd, 'C:\\w\\proj\\sub');
+  assert.equal(d.calls('thread/start')[0].params.cwd, path.join(CLI_CWD, 'sub'));
   assert.equal(d.calls('thread/start')[0].params.sandbox, 'danger-full-access');
   assert.equal('config' in d.calls('thread/start')[0].params, false);
   assert.equal(d.calls('turn/start')[0].params.input[0].text, 'Implement it');

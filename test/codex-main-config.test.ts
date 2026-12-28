@@ -69,6 +69,8 @@ async function refusingHub(t: TestContext) {
   const server = http.createServer((_req, res) => { res.writeHead(401).end(); });
   server.on('upgrade', (req, socket) => {
     tokens.push(new URL(req.url!, 'http://hub').searchParams.get('token'));
+    // The other side may reset the connection, and an upgraded socket has no error listener of its own.
+    socket.on('error', () => {});
     socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

@@ -291,6 +291,7 @@ test('reads the working files as a tree without a change to the shared index', a
   fs.writeFileSync(index, before[0]);
   const old = new Date(Date.now() - 60_000);
   fs.utimesSync(index, old, old);
+  const { mtimeMs } = fs.statSync(index);
   const temporary = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('claude-alarm-index-'));
   const left = temporary();
 
@@ -301,7 +302,7 @@ test('reads the working files as a tree without a change to the shared index', a
   ]);
   assert.deepEqual(found.stagedOnly, ['tracked.txt']);
   assert.equal(git(repo, 'show', `${found.tree}:tracked.txt`), 'in the worktree\n');
-  assert.equal(fs.statSync(index).mtimeMs, old.getTime(), 'the index was not written');
+  assert.equal(fs.statSync(index).mtimeMs, mtimeMs, 'the index was not written');
   assert.deepEqual([fs.readFileSync(index), git(repo, 'status', '--porcelain', '-uall')], before);
   assert.deepEqual(temporary(), left);
 
