@@ -1,6 +1,6 @@
 import { readingHtml } from './conversation.js';
 import { $, keyed, setText } from './dom.js';
-import { artifactName, roleText, stepLabel } from './flow-model.js';
+import { artifactName, pushJobAfter, roleText, stepLabel } from './flow-model.js';
 import { dateText, formatClock, messageTime } from './format.js';
 import { t } from './i18n.js';
 import { unwrapPlanFence } from './markdown.js';
@@ -39,10 +39,10 @@ export function readDoc(runId, artifactId) {
 const topPage = () => state.reader.pages.at(-1);
 const runOf = ({ runId }) => state.fullRuns[runId]?.run ?? null;
 
-// A report is counted by itself, though it names the step that was the last one.
+// A report is counted by itself, though it names the step that was the last one. So is the copy of each document that an AI task wrote.
 function versionsOf(run, doc) {
   const isReport = ({ kind }) => kind === 'report';
-  return run.artifacts.filter((other) => other.kind !== 'prior' && other.nodeId === doc.nodeId && isReport(other) === isReport(doc));
+  return run.artifacts.filter((other) => other.kind !== 'prior' && other.nodeId === doc.nodeId && isReport(other) === isReport(doc) && other.copyOf === doc.copyOf);
 }
 
 function drawKept(body, { runId }) {
@@ -187,7 +187,10 @@ function drawFoot({ title }) {
   $('#readerFoot').hidden = !approval && !isGone && !error;
   $('#readerError').hidden = !error;
   setText($('#readerError'), error);
-  if (approval) setText($('#readerQuestion'), t('dock.approve', { name: title, n: approval.artifactVersion }));
+  // The commits that would go up are not shown here, so they are not approved here either.
+  const isPush = approval !== null && pushJobAfter(runOf(topPage()).definition, approval.nodeId) !== null;
+  $('#readerAsk [data-act="approve"]').hidden = isPush;
+  if (approval) setText($('#readerQuestion'), isPush ? t('push.readerNote') : t('dock.approve', { name: title, n: approval.artifactVersion }));
   for (const button of $('#readerAsk').querySelectorAll('button')) {
     if (approval) Object.assign(button.dataset, { node: approval.nodeId, visit: approval.visit, version: approval.artifactVersion });
     lock(button, !approval || !state.connected || isAnswering(runId));

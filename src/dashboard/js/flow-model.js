@@ -200,7 +200,48 @@ export function reviewTargetOf(def, node) {
   return node.review?.target ?? (stepsBefore(def, node).some((n) => n.kind === 'implement') ? 'diff' : 'artifact');
 }
 
+const pathNodes = (def) => mainPathOf(def).map((id) => nodeOf(def, id));
+const changesWork = ({ kind }) => kind === 'implement' || kind === 'job';
+
+function nodesBefore(def, nodeId) {
+  const path = pathNodes(def);
+  return path.slice(0, Math.max(path.findIndex(({ id }) => id === nodeId), 0));
+}
+
+// These three have the rules of the functions with the same names in src/flow/job-rules.ts.
+export function pushJobAfter(def, nodeId) {
+  const path = pathNodes(def);
+  const at = path.findIndex(({ id }) => id === nodeId);
+  if (path[at]?.kind !== 'approve') return null;
+  const next = path.slice(at + 1).find(changesWork);
+  return next && isPush(next) ? next.id : null;
+}
+
+export function canReworkTo(def, from, target) {
+  const before = nodesBefore(def, from);
+  const at = before.findIndex(({ id }) => id === target);
+  return at >= 0 && !before.slice(at).some(isPush);
+}
+
+export function retestJobBefore(def, nodeId) {
+  const nearest = nodesBefore(def, nodeId).findLast((node) => changesWork(node) && !isPush(node));
+  return nearest?.kind === 'job' && canReworkTo(def, nodeId, nearest.id) ? nearest.id : null;
+}
+
+// The result of an AI task that a copied document was written with: the copies come right after it.
+function resultOfCopy(run, { nodeId, version }) {
+  return run.artifacts.filter((a) => a.job && a.nodeId === nodeId && a.version < version).reduce((last, a) => (last?.version > a.version ? last : a), undefined);
+}
+
+export const copyOf = (run, result, path) => run.artifacts.find((a) => a.copyOf === path && a.nodeId === result.nodeId && resultOfCopy(run, a) === result);
+
+function copyName(run, copy) {
+  const title = resultOfCopy(run, copy)?.job.answer.documents.find(({ path }) => path === copy.copyOf)?.title.trim();
+  return title || copy.copyOf.split(/[\\/]/).at(-1);
+}
+
 export function artifactName(run, artifact) {
+  if (artifact.copyOf !== undefined) return copyName(run, artifact);
   return artifact.kind === 'prior' ? t('reads.prior') : (nodeOf(run.definition, artifact.nodeId) || {}).label || artifact.nodeId;
 }
 

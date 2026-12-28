@@ -862,6 +862,31 @@ test('the page refuses a skip for the same reason as the hub', () => {
   both(runOf([...artifactReview, ['ok', 'approve', '승인']]), 'check', '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐', { kind: 'limit_wait' });
 });
 
+test('the result of an AI task is nothing to approve or to review, for the page as for the hub', () => {
+  const engineRefusal = (FlowEngine.prototype as any).skipRefusal;
+  const run = runOf([['tidy', 'job', '정리', { job: { push: false } }], ['draft', 'write', '작성'], ['ok', 'approve', '승인']], [['tidy', 1]]);
+  const step = paused(run, 'draft', { kind: 'failure', error: 'x' });
+  const expected = '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
+  assert.deepEqual([engineRefusal.call(null, run, 'draft', step.pause), skipRefusal(run, step)], [expected, expected]);
+});
+
+test('pause actions: each stop of an AI task offers what the hub takes', () => {
+  const steps: ShapedStep[] = [
+    ['build', 'implement', '구현'], ['test', 'job', '합치기·테스트', { job: { push: false } }], ['ok', 'approve', '반영 승인'], ['push', 'job', '반영', { job: { push: true } }],
+  ];
+  const offered = (why: string, shaped = steps, extra: Partial<StepState> = {}) => {
+    const run = runOf(shaped);
+    return pauseActions(paused(run, 'push', { kind: 'job', why }, extra), run).map(({ id, via, blocked }: any) => [id, via, blocked !== null]);
+  };
+  const [skip, abort] = [['skip', 'resolve', false], ['abort', 'resolve', false]];
+  assert.deepEqual(offered('stopped'), [['job_answer', 'decision', false], ['job_retest', 'decision', false], skip, abort]);
+  assert.deepEqual(offered('stopped', steps.filter(([id]) => id !== 'test')), [['job_answer', 'decision', false], skip, abort]);
+  assert.deepEqual(offered('not_pushed'), [['recheck', 'resolve', false], ['retry', 'resolve', false], skip, abort]);
+  assert.deepEqual(offered('pushed_early'), [['continue', 'decision', false], abort]);
+  assert.deepEqual(offered('not_pushed', steps, { attempts: [attempt('unconfirmed')] }).map(([id, , blocked]: any) => [id, blocked]),
+    [['recheck', true], ['retry', true], ['skip', true], ['abort', false]]);
+});
+
 test('step settings list each reviewer, what they read and where the work goes back', () => {
   const run = runOf([
     ['design', 'chat', '설계'],
@@ -935,6 +960,8 @@ test('the page reads the waiting lists the way the hub does', () => {
     { reviewEach: NEON }, { loop: { goal: { from: 'artifact' }, judge: [NEON] } },
   ]) both(implement({ mode: 'sequential', ...more }), 'build', old, null);
   both(implement({ mode: 'parallel', helpers: [{ when: [], roles: [NEON], task: '조사' }], askable: [{ name: 'a', roles: [NEON], about: '조사' }] }), 'build', old, only);
+
+  both(runOf([['push', 'job', '반영', { roles: [OPUS], job: { push: true } }]]), 'push', old, [{ roles: [OPUS], writes: true }]);
 
   const { step } = parallelLimitRun({ T1: {} });
   for (const [pause, copied] of [[old, true], [limitWait(), false], [{ kind: 'failure', error: 'x' }, false], [undefined, false]] as const) {
@@ -1089,6 +1116,20 @@ test('a model that may not write cannot be picked and says why', () => {
   assert.deepEqual(usable(build(true), { writesAllowed: false }), { ais: [], whys: ['구현 전체 권한이 꺼져 있음'] });
   const picked = (role: object) => viewOf(build(true), 'build', { picks: [JSON.stringify(role)] }).lists[0].value;
   assert.deepEqual([picked(NEON), picked(OPUS)], ['', JSON.stringify(OPUS)], 'a pick that is no longer allowed is dropped');
+});
+
+test('only Claude can take over an AI task, and any model the review inside it', () => {
+  const usable = (roles: RoleList, writes: boolean, over: object = { allowAiWork: true }) => {
+    const run = runOf([['push', 'job', '반영', { roles: [OPUS, { ...OPUS, effort: 'high' }], job: { push: false } }]]);
+    paused(run, 'push', limitWait({ blocked: [{ roles, writes }] }), { status: 'limit_wait' });
+    const [list] = viewOf(run, 'push', { meta: meta(over), writesAllowed: false }).lists;
+    return { ais: list.groups.filter((g: any) => g.options.some((o: any) => !o.disabled)).map((g: any) => g.ai), whys: list.whys };
+  };
+  const own = [OPUS, { ...OPUS, effort: 'high' }];
+  assert.deepEqual(usable(own, true), { ais: ['claude'], whys: ['AI 작업은 Claude만 맡을 수 있습니다'] });
+  assert.deepEqual(usable(own, true, {}), { ais: [], whys: ['AI 작업 허용이 꺼져 있음'] });
+  assert.deepEqual(usable([SOL], false), { ais: ['claude', 'codex', 'gemini'], whys: [] });
+  assert.deepEqual(usable(own.slice(1), false).ais, ['claude', 'codex', 'gemini'], 'the rest of its list is only the one of a review');
 });
 
 test('changes outside the tasks offer a commit, another look and a stop, and no commit where the repository is not right', () => {

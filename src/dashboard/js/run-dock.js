@@ -1,5 +1,5 @@
 import { $, keyed, refreshTimes, setText } from './dom.js';
-import { artifactName, hasLeftovers, mainPathOf, nodeOf, planTasksOf, reworkRange, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
+import { artifactName, canReworkTo, hasLeftovers, isPush, mainPathOf, nodeOf, planTasksOf, reworkRange, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
 import { isCopiedWait, pauseActions, rulingsReady, rulingValue, runActions, taskPauseActions } from './flow-rules.js';
 import { actionName } from './flow-text.js';
 import { formatDuration } from './format.js';
@@ -12,9 +12,13 @@ import { cancelRun, chooseLimit, confirmTalk, decide, isAnswering, isSendingQues
 import { drawAsk, initAsk, pressAsk, questionBeingAnswered } from './run-ask.js';
 import { draftOf, drawDraft, fixPlace, initDraft, sendDraft, talkKey, talkPlace, unsent } from './run-drafts.js';
 import { fillPicks, findingHtml, limitHtml, limitOf, picksOf, waitKey } from './run-limits.js';
+import {
+  askLeave, endedPushHtml, initPush, isLeaving, isPushApproval, jobStopHtml, leaveActions, leaveHtml, pushActions, pushRows, pushSum, readPushAgain,
+  togglePushPart, undoneHtml, watchPush,
+} from './run-job.js';
 import { fillRulings, keptGroupsOf, rulingsHtml, splitRulings } from './run-rulings.js';
 import { reviewHistory, timeline } from './run-timeline.js';
-import { dotted, modelsText, toneHtml, withRepeats } from './run-view.js';
+import { dotted, factHtml, factsHtml, modelsText, toneHtml, withRepeats } from './run-view.js';
 import { chosenRun, closeCard, closeErrorOf } from './runs.js';
 import { closeStep } from './sessions.js';
 import { on } from './socket.js';
@@ -23,9 +27,9 @@ import { esc } from './text.js';
 import { onView } from './views.js';
 
 const ARMED_MS = 3000;
-const REWORKABLE = ['chat', 'write', 'implement'];
-// These are done where the calls and the folder of the run are shown.
-const IN_DETAILS = ['cleanup', 'release'];
+const REWORKABLE = ['chat', 'write', 'implement', 'job'];
+// The first two are done where the calls and the folder of the run are shown, the third in the box below the cards.
+const ELSEWHERE = ['cleanup', 'release', 'job_answer'];
 const AT_WORK = ['running', 'reviewing', 'merge_wait'];
 
 const isOff = (runId) => !state.connected || isAnswering(runId);
@@ -69,8 +73,11 @@ function nameOfDoc(run, pause) {
 
 function titleOf(run, { nodeId, taskId, pause }) {
   const name = taskId ?? dotted([stepLabel(run, nodeId), pause.taskId]);
+  if (isPushApproval(run, { nodeId, pause })) return t('dock.approvePush');
   if (pause.kind === 'approve') return t('dock.approve', { name: nameOfDoc(run, pause), n: pause.artifactVersion });
   if (pause.kind === 'failure' && pause.permission) return t('dock.permission', { step: name });
+  if (pause.kind === 'job') return t(`dock.job.${pause.why}`, { step: name });
+  if (pause.kind === 'repo_changed' && nodeOf(run.definition, nodeId)?.kind === 'job') return t('dock.jobRepoChanged', { step: name });
   if (pause.kind === 'conductor_ask') {
     const { fresh, unjudged } = splitRulings(pause);
     if (!unjudged) return t('dock.newFindings', { step: name, n: fresh.length });
@@ -85,8 +92,6 @@ function nextText(run, nodeId, key) {
 }
 
 const readHtml = (artifactId, style = 'txt') => (artifactId === undefined ? '' : `<button class="${style}" type="button" data-doc="${esc(artifactId)}">${esc(t('dock.read'))}</button>`);
-const factHtml = (name, body, button = '') => `<dt>${esc(name)}</dt><dd>${body}</dd><dd>${button}</dd>`;
-const factsHtml = (rows) => `<dl class="facts">${rows.join('')}</dl>`;
 const asIs = (text) => `<span class="lines">${esc(text)}</span>`;
 
 function roundHtml({ round, verdict, findings, ruled, after = [] }) {
@@ -115,7 +120,9 @@ function historyRows(run, nodeId) {
   });
 }
 
-function approveHtml(run, { nodeId, pause }) {
+function approveHtml(run, stop) {
+  const { nodeId, pause } = stop;
+  const pushes = isPushApproval(run, stop);
   const doc = docOf(run, pause);
   if (!doc) return '';
   const roles = timeline(run).find(({ artifactId }) => artifactId === doc.id)?.roles ?? [];
@@ -123,8 +130,9 @@ function approveHtml(run, { nodeId, pause }) {
     `<b>${esc(`${artifactName(run, doc)} v${doc.version}`)}</b>`,
     doc.tasks?.length > 0 && esc(t('dock.tasks', { n: doc.tasks.length })),
     esc(modelsText(roles)),
+    ...(pushes ? pushSum(run, stop).map(esc) : []),
   ]);
-  return factsHtml([factHtml(t('dock.toApprove'), about, readHtml(doc.id, 'btn')), ...historyRows(run, nodeId)]);
+  return factsHtml([factHtml(t('dock.toApprove'), about, readHtml(doc.id, 'btn')), ...historyRows(run, nodeId), ...(pushes ? pushRows(run, stop) : [])]);
 }
 
 const leftHtml = (items) => factsHtml([factHtml(t('dock.left'), `<ul class="left">${items.join('')}</ul>`)]);
@@ -167,11 +175,18 @@ function fillNeed(card, text = '') {
   if (field.value !== text) field.value = text;
 }
 
+// Why a step stopped, and what the hub could not see of the remotes of an AI task by then
+const whyHtml = (name, text) => (run, { nodeId, pause }) => {
+  const undone = nodeOf(run.definition, nodeId)?.kind === 'job' ? undoneHtml(run, nodeId) : [];
+  return factsHtml([factHtml(t(name), asIs(pause[text])), ...(undone.length ? [factHtml(t('push.target'), undone.join('<br>'))] : [])]);
+};
+
 // What each kind of stop shows above its buttons
 const STOPS = {
   approve: approveHtml,
-  failure: (run, { pause }) => factsHtml([factHtml(t('dock.error'), asIs(pause.error))]),
-  recovery: (run, { pause }) => factsHtml([factHtml(t('dock.reason'), asIs(pause.reason))]),
+  failure: whyHtml('dock.error', 'error'),
+  recovery: whyHtml('dock.reason', 'reason'),
+  job: jobStopHtml,
   repo_changed: sourceHtml,
   stray_changes: strayHtml,
   needs_person: needHtml,
@@ -182,8 +197,9 @@ const STOPS = {
   merge_conflict: (run, { pause }) => factsHtml([factHtml(t('dock.files'), pause.files?.length ? pause.files.map((file) => `<code>${esc(file)}</code>`).join('<br>') : esc(t('dock.filesUnknown')))]),
 };
 
-function buttonHtml({ id, label, name, via = '', blocked }, look, { nodeId, taskId, pause }) {
-  return `<button class="btn ${look}" type="button" data-act="${id}" data-via="${via}" data-node="${esc(nodeId)}"${taskId === undefined ? '' : ` data-task="${esc(taskId)}"`} data-visit="${pause.visit}" data-version="${pause.artifactVersion ?? ''}"${name ? ` aria-label="${esc(name)}"` : ''}${blocked ? ' data-blocked' : ''}>${esc(label)}</button>`;
+// seen: what the person is shown of the repositories, which goes along with the approval
+function buttonHtml({ id, label, name, via = '', blocked, locked, seen }, look, { nodeId, taskId, pause }) {
+  return `<button class="btn ${look}" type="button" data-act="${id}" data-via="${via}" data-node="${esc(nodeId)}"${taskId === undefined ? '' : ` data-task="${esc(taskId)}"`} data-visit="${pause.visit}" data-version="${pause.artifactVersion ?? ''}"${name ? ` aria-label="${esc(name)}"` : ''}${blocked || locked ? ' data-blocked' : ''}${seen ? ` data-seen="${esc(JSON.stringify(seen))}"` : ''}>${esc(label)}</button>`;
 }
 
 function blockedHtml(actions) {
@@ -194,8 +210,8 @@ function blockedHtml(actions) {
   }).join('');
 }
 
-// The ways to go on from a limit stand above, each with a button of its own.
-const lookOf = ({ id }, at, { kind }) => [kind === 'limit_wait' ? 'bare' : at === 0 && id !== 'abort' && 'go', id === 'abort' && 'bad'].filter(Boolean).join(' ');
+// The ways to go on from a limit stand above, each with a button of its own. The first way on from a question of an AI is the box below.
+const lookOf = ({ id }, at, { kind, why }) => [kind === 'limit_wait' ? 'bare' : at === 0 && id !== 'abort' && why !== 'stopped' && 'go', id === 'abort' && 'bad'].filter(Boolean).join(' ');
 
 // Whose stop it is, where the line above the cards does not tell
 function ownerHtml(run, stop, isMixed) {
@@ -213,18 +229,27 @@ function taskNote({ step }) {
 
 const detailsHtml = (key, { nodeId = '' } = {}) => `<button class="txt" type="button" data-details="${esc(nodeId)}">${esc(t(key))}</button>`;
 
+// Skipping the step that pushes first shows what would stay where it is.
+const asksFirst = (run, nodeId, action) => (action.id === 'skip' && !action.blocked && isPush(nodeOf(run.definition, nodeId)) ? { ...action, id: 'askLeave' } : action);
+
+function actionsOf(run, stop, all) {
+  if (stop.taskId === undefined && isLeaving(run, stop)) return leaveActions(run, stop);
+  if (isPushApproval(run, stop)) return pushActions(run, stop);
+  if (stop.pause.kind === 'approve') return [{ id: 'approve', label: t('act.approve') }, { id: 'fix', label: t('fix.open') }];
+  return all.filter(({ id }) => !ELSEWHERE.includes(id)).map((action) => asksFirst(run, stop.nodeId, action));
+}
+
 function stopHtml(run, stop, isMixed) {
   const { nodeId, taskId, pause, step } = stop;
   const isTask = taskId !== undefined;
   const isApproval = pause.kind === 'approve';
   const all = isTask ? taskPauseActions(run, step, taskId) : pauseActions(step, run);
   const release = all.find(({ id }) => id === 'release');
-  const actions = isApproval ? [{ id: 'approve', label: t('act.approve') }, { id: 'fix', label: t('fix.open') }]
-    : all.filter(({ id }) => !IN_DETAILS.includes(id));
+  const actions = actionsOf(run, stop, all);
   const opinion = pause.opinion ? `<p class="lines">${esc(t('dock.opinion', { ...pause.opinion, decision: actionName(pause.opinion.decision) }))}</p>` : '';
   const next = isApproval || isTask ? `<span class="muted next">${isApproval ? esc(nextText(run, nodeId, 'dock.approveNext')) : ''}</span>` : '';
   const acts = isApproval && isFixing(run.id, pause.visit) ? '' : `<div class="acts">${actions.map((action, at) => buttonHtml(action, lookOf(action, at, pause), stop)).join('')}${release ? detailsHtml('dock.toRelease', release) : ''}${next}</div>`;
-  return `<div class="ask" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${ownerHtml(run, stop, isMixed)}${STOPS[pause.kind](run, stop)}${opinion}${blockedHtml(actions)}${acts}</div>`;
+  return `<div class="ask" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${ownerHtml(run, stop, isMixed)}${STOPS[pause.kind](run, stop)}${!isTask && isLeaving(run, stop) ? leaveHtml(run, stop) : ''}${opinion}${blockedHtml(actions)}${acts}</div>`;
 }
 
 function endedHtml(run) {
@@ -236,11 +261,13 @@ function endedHtml(run) {
     + `<span class="ended-acts">${report ? `<button class="txt" type="button" data-doc="${esc(report.id)}">${esc(t('dock.readReport'))}</button>` : ''}`
     + `${letBe ? `<button class="txt" type="button" data-kept>${esc(t('dock.kept', { n: letBe }))}</button>` : ''}`
     + `${state.runs[run.id]?.shown ? `<button class="txt" type="button" data-act="close">${esc(t('dock.closeCard'))}</button>` : ''}`
-    + `${hasLeftovers(run) ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span></div>`;
+    + `${hasLeftovers(run) ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span>${endedPushHtml(run)}</div>`;
 }
 
 // The chat step that is current: visit is there while it waits for the person, who names the AI that is answering.
+// The AI of an AI task asks only by stopping, and is answered in the same box.
 function talkOf(run, stop) {
+  if (stop?.pause.kind === 'job' && stop.pause.why === 'stopped') return { nodeId: stop.nodeId, visit: stop.pause.visit, isJob: true };
   if (stop) return stop.pause.kind === 'chat' ? { nodeId: stop.nodeId, visit: stop.pause.visit } : null;
   const node = nodeOf(run.definition, run.current);
   const step = run.steps[run.current];
@@ -340,18 +367,22 @@ function drawButtons(run) {
 function drawSay(run, talk) {
   $('#sayBox').hidden = !talk;
   if (!talk) return;
-  const { nodeId, visit } = talk;
+  const { nodeId, visit, isJob = false } = talk;
   const key = talkKey(run.id);
   drawDraft($('#sayInput'), key);
   const { photos = [], photoNotices } = state.drafts[key] ?? {};
   drawPhotos($('#sayBox'), photos, { notices: photoNotices });
   const text = draftOf(key).trim();
   const isUnsent = text !== '' || photos.length > 0;
-  const next = isUnsent ? unsentNote(text) : nextText(run, nodeId, 'dock.confirmNext');
+  const next = isJob ? t('dock.jobAnswerNote') : isUnsent ? unsentNote(text) : nextText(run, nodeId, 'dock.confirmNext');
   setText($('#sayNext'), visit === undefined ? t('dock.answering', talk) : next);
+  $('#sayConfirm').hidden = isJob;
+  setText($('#saySend'), t(isJob ? 'act.job_answer' : 'box.send'));
+  $('#saySend').dataset.via = isJob ? 'job' : '';
   for (const button of [$('#sayConfirm'), $('#saySend')]) {
     Object.assign(button.dataset, { node: nodeId, visit: visit ?? '' });
-    lock(button, visit === undefined || isOff(run.id) || (button.id === 'sayConfirm' ? isUnsent : !photosReady(photos)));
+    // The hub takes photos alone as a message of a talk, but not as an answer to an AI task.
+    lock(button, visit === undefined || isOff(run.id) || (button.id === 'sayConfirm' ? isUnsent : !photosReady(photos) || (isJob && !text)));
   }
 }
 
@@ -370,7 +401,7 @@ function approvalOfRun(run) {
 
 function reworkSteps(run, nodeId) {
   const path = mainPathOf(run.definition);
-  return path.slice(0, path.indexOf(nodeId)).filter((id) => REWORKABLE.includes(nodeOf(run.definition, id).kind));
+  return path.slice(0, path.indexOf(nodeId)).filter((id) => REWORKABLE.includes(nodeOf(run.definition, id).kind) && canReworkTo(run.definition, nodeId, id));
 }
 
 // There is one field: what is written in the dock is there in the reader too, and the other way round.
@@ -391,7 +422,9 @@ export function drawFix() {
 
   const { nodeId, visit, artifactVersion } = approval;
   const steps = reworkSteps(run, nodeId);
-  const reworkTo = [fix?.reworkTo, nodeOf(run.definition, nodeId).approve?.reworkTo].find((id) => steps.includes(id)) ?? steps.at(-1);
+  const reworkTo = [fix?.reworkTo, nodeOf(run.definition, nodeId).approve?.reworkTo].find((id) => steps.includes(id))
+    // An AI task is gone back to only where somebody chose it.
+    ?? steps.findLast((id) => nodeOf(run.definition, id).kind !== 'job') ?? steps.at(-1);
   const select = $('#fixTo');
   keyed(select, steps, { key: (id) => id, html: (id) => `<option value="${esc(id)}">${esc(stepLabel(run, id))}</option>` });
   if (reworkTo !== undefined && select.value !== reworkTo) select.value = reworkTo;
@@ -405,7 +438,8 @@ export function drawFix() {
 
 // A card that is drawn anew for the same wait, as one of a limit is when the usage changes, has the same buttons.
 function sameButton({ dataset }, card) {
-  return card && dataset.act && cardOf(card.dataset.stop)?.querySelector(`[data-act="${dataset.act}"]`);
+  const about = dataset.act ? `[data-act="${dataset.act}"]` : dataset.show && `[data-show="${dataset.show}"]`;
+  return card && about && cardOf(card.dataset.stop)?.querySelector(about);
 }
 
 function drawDock() {
@@ -418,6 +452,7 @@ function drawDock() {
   const stops = run ? stopsOf(run) : [];
   const stop = stops.find(({ taskId }) => taskId === undefined) ?? null;
   const talk = run && talkOf(run, stop);
+  watchPush(run, stop);
   drawError(run?.id);
   drawWait(run, stops, talk);
   drawCards(run, stops);
@@ -483,16 +518,25 @@ function closeFix(runId) {
   $(state.reader ? '#readerFixOpen' : '#runCards [data-act="fix"]')?.focus({ preventScroll: true });
 }
 
-function sendText({ node, visit }) {
+function sendText({ node, visit, via }) {
   const runId = state.selectedRun;
-  return sendDraft(talkKey(runId), (text, photos) => say(runId, node, Number(visit), text, photos));
+  const at = [runId, node, Number(visit)];
+  return sendDraft(talkKey(runId), (text, photos) => (via === 'job'
+    ? decide(...at, 'job_answer', { comment: text, ...(photos.length && { photos }) }) : say(...at, text, photos)));
+}
+
+// Refused, it is because something there has changed, or may have.
+async function approve(at, approved, seen) {
+  const taken = await decide(...at, 'approve', { ...approved, ...(seen !== undefined && { seen: JSON.parse(seen) }) });
+  if (!taken && seen !== undefined) readPushAgain();
+  return taken;
 }
 
 // The visit and the version are those that the button was drawn with, and not what the run has come to since.
 export async function pressAnswer(target, runId) {
   const button = target.closest('button');
   if (!button) return;
-  const { act, via, doc, details, kept, node, task, visit, version, rule } = button.dataset;
+  const { act, via, doc, details, kept, node, task, visit, version, rule, show, seen } = button.dataset;
   const card = button.closest('.ask');
   const page = shownPage();
   const at = [runId, node, Number(visit)];
@@ -503,9 +547,13 @@ export async function pressAnswer(target, runId) {
   else if (details !== undefined) openReader({ kind: 'run', runId, nodeId: details || undefined, part: '#detailFolder' });
   else if (kept !== undefined) openReader({ kind: 'kept', runId });
   else if (rule !== undefined) pickRuling(card, button);
+  else if (show !== undefined) togglePushPart(card.dataset.stop, show);
+  else if (act === 'readPush') readPushAgain();
+  else if (act === 'askLeave') askLeave(card.dataset.stop);
+  else if (act === 'keepPush') askLeave(null);
   else if (act === 'fix') openFix(runId);
   else if (act === 'closeFix') closeFix(runId);
-  else if (act === 'approve') leavePage(await decide(...at, 'approve', approved));
+  else if (act === 'approve') leavePage(await approve(at, approved, seen));
   else if (act === 'sendFix') {
     const { text: comment, photos = [], photoNotices = [] } = state.fixes[runId];
     const ids = idsOf(photos);
@@ -628,6 +676,7 @@ export function initRunDock() {
     const runId = state.selectedRun;
     if (isConfirmed(cancelKey(runId))) void cancelRun(runId);
   });
+  initPush();
   initFix();
   initSay();
   initAsk();

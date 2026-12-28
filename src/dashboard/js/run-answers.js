@@ -76,8 +76,10 @@ function ask(message) {
 const post = (runId, isOver, path, body = {}, how = {}) =>
   answer(runId, isOver, () => request(`/api/flows/runs/${encodeURIComponent(runId)}/${path}`, body), how);
 
+// Before it takes the approval of a push, the hub reads the remotes: that one is slow.
 export function decide(runId, nodeId, visit, action, extra = {}) {
-  return answer(runId, stopIsOver(nodeId, visit, extra.taskId), () => ask({ type: 'flow_decision', runId, nodeId, visit, action, ...extra }));
+  return answer(runId, stopIsOver(nodeId, visit, extra.taskId), () => ask({ type: 'flow_decision', runId, nodeId, visit, action, ...extra }),
+    { isSlow: extra.seen !== undefined });
 }
 
 export function resolvePause(runId, nodeId, visit, action, taskId) {

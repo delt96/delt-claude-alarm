@@ -73,6 +73,9 @@ function fresh() {
     limitPicks: {},  // run id and the key of a limit wait -> { the blocked list of models, as JSON: the one that was picked, as JSON }
     askTimer: null,  // runs only while a question of the chosen run is answered
     askOffered: {},  // run id -> the model that its question box showed last
+    pushPreview: null,  // what the push that is asked about would do: { key, runId, nodeId, value, error, reading, readAt }, see watchPush()
+    pushOpen: {},  // run id and the key of the wait -> { commits, moved }: which lists of commits are unfolded
+    leavingPush: null,  // the key of the stop whose push is about to be left out
     needTexts: {},  // run id and the key of the wait -> what is written for the worker
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }
     repeatsOpen: {},  // run id and the key of the wait -> true while the findings let be before are unfolded

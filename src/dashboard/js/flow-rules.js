@@ -1,6 +1,6 @@
 import {
-  attemptsOfRun, describeHandle, hasLeftovers, isOpenAttempt, mainPathOf, nodeOf, reviewTargetOf, rolesOfNode, sameRoles, taskList,
-  taskReviewOf,
+  attemptsOfRun, describeHandle, hasLeftovers, isOpenAttempt, mainPathOf, nodeOf, retestJobBefore, reviewTargetOf, rolesOfNode, sameRoles,
+  taskList, taskReviewOf,
 } from './flow-model.js';
 import { t } from './i18n.js';
 
@@ -30,7 +30,7 @@ export function skipRefusal(run, step) {
   const next = nodeOf(def, order[at + 1]);
   const hasOtherWork = (before) => (run.artifacts || []).some((a) => a.active && (a.kind === 'prior'
     || (a.nodeId !== step.nodeId && order.indexOf(a.nodeId) >= 0 && order.indexOf(a.nodeId) < order.indexOf(before)
-      && (nodeOf(def, a.nodeId) || {}).kind !== 'review')));
+      && !['review', 'job'].includes((nodeOf(def, a.nodeId) || {}).kind))));
   if (next && next.kind === 'approve' && !hasOtherWork(next.id)) return t('block.nothingToApprove');
   if (!next || next.kind !== 'review') return null;
   if (reviewTargetOf(def, next) === 'artifact') return hasOtherWork(next.id) ? null : t('block.nothingToReview');
@@ -83,6 +83,18 @@ function strayActions(pause, act) {
   ];
 }
 
+// Same table as CHOICES in src/flow/job-decisions.ts.
+function jobActions(run, step, act) {
+  const abort = act('abort', t('act.abort'), 'resolve');
+  const { why } = step.pause;
+  if (why === 'pushed_early') return [act('continue', t('act.goOnPushed'), 'decision'), abort];
+  const blocked = retryBlock(run, step.nodeId);
+  const skip = act('skip', t('act.skip'), 'resolve', blocked || skipRefusal(run, step));
+  if (why === 'not_pushed') return [act('recheck', t('act.checkRemote'), 'resolve', blocked), act('retry', t('act.retry'), 'resolve', blocked), skip, abort];
+  const retest = retestJobBefore(run.definition, step.nodeId) === null ? [] : [act('job_retest', t('act.job_retest'), 'decision')];
+  return [act('job_answer', t('act.job_answer'), 'decision'), ...retest, skip, abort];
+}
+
 export function pauseActions(step, run) {
   const pause = step && step.pause;
   if (!pause || !run) return [];
@@ -96,6 +108,8 @@ export function pauseActions(step, run) {
       return strayActions(pause, act);
     case 'needs_person':
       return [act('tell', t('act.tell'), 'decision'), act('go_without', t('act.go_without'), 'decision'), act('abort', t('act.abort'), 'resolve')];
+    case 'job':
+      return jobActions(run, step, act);
     case 'review_exhausted':
       return [act('proceed', t('act.proceed'), 'decision'), act('extra_rework', t('act.extra_rework'), 'decision'), act('abort', t('act.abort'), 'resolve')];
     case 'conductor_ask':
@@ -219,7 +233,7 @@ export function waitLists(run, nodeId, pause) {
 
 // Same lists as roleLists in src/flow/roles.ts without the helpers, which a person's choice never changes.
 export function stepRoleLists(node) {
-  const works = node.kind === 'implement';
+  const works = node.kind === 'implement' || node.kind === 'job';
   const { implement } = node;
   const review = taskReviewOf(implement);
   const lists = [];

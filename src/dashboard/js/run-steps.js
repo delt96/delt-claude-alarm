@@ -5,6 +5,7 @@ import { formatDuration } from './format.js';
 import { t } from './i18n.js';
 import { openReader } from './reader.js';
 import { register } from './render.js';
+import { undoneNotes } from './run-job.js';
 import { modelsText } from './run-view.js';
 import { state } from './state.js';
 import { isCurrent } from './strip.js';
@@ -27,7 +28,8 @@ function tasksByModel(calls, tasks) {
 
 function whoOf(run, node) {
   const step = run.steps[node.id];
-  const done = callsOf(step).filter((a) => a.outcome !== undefined);
+  // The reviewers of what an AI task merged did not do the task.
+  const done = callsOf(step).filter((a) => a.outcome !== undefined && !(node.kind === 'job' && a.role === 'review'));
   if (done.length) {
     const tasks = node.kind === 'implement' ? tasksByModel(done, planTasksOf(run, node.id)) : [];
     if (tasks.length > 1) return { text: tasks.map(([model, n]) => t('rail.modelTasks', { model, n })).join(' · ') };
@@ -47,14 +49,22 @@ function notesOf(run, nodeId) {
     replaced.length > 0 && t('rail.swapped', { from: modelsText(replaced) }),
     calls.some((a) => a.ignoredLimit) && t('rail.ignored'),
     step?.status === 'skipped' && t('rail.skipped'),
+    ...(!['pending', 'running'].includes(step?.status) && nodeOf(run.definition, nodeId).kind === 'job' ? undoneNotes(run, nodeId).map(([, text]) => text) : []),
     back > 0 && t('rail.back', { n: back }),
   ].filter(Boolean);
 }
 
-// The newest one with the name of the step, the earlier ones only with their version.
+// The newest one with the name of the step, the earlier ones only with their version. What an AI task came to is in the one with
+// job, whatever else it has left, and the documents it wrote come last, by their own names.
 function docsOf(run, nodeId) {
-  return run.artifacts.filter((doc) => doc.nodeId === nodeId && doc.kind !== 'prior').sort((a, b) => b.version - a.version)
-    .map((doc, at) => `<button class="txt" type="button" data-doc="${esc(doc.id)}">${esc(`${at ? '' : artifactName(run, doc) + ' '}v${doc.version}`)}</button>`);
+  const docs = run.artifacts.filter((doc) => doc.nodeId === nodeId && doc.kind !== 'prior');
+  const own = docs.filter(({ copyOf }) => copyOf === undefined).sort((a, b) => Number(b.job !== undefined) - Number(a.job !== undefined) || b.version - a.version);
+  const copies = docs.filter(({ copyOf, active }) => copyOf !== undefined && active);
+  const buttonHtml = (doc, name) => `<button class="txt" type="button" data-doc="${esc(doc.id)}">${esc(name)}</button>`;
+  return [
+    ...own.map((doc, at) => buttonHtml(doc, `${at ? '' : artifactName(run, doc) + ' '}v${doc.version}`)),
+    ...copies.map((doc) => buttonHtml(doc, artifactName(run, doc))),
+  ];
 }
 
 function stateOf(run, { id, fill }) {

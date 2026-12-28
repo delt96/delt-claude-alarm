@@ -33,9 +33,30 @@ function reviewOf(run, { nodeId, version, createdAt, review }, until) {
   return { review: { verdict: review.verdict, findings: review.findings, round: version }, ...(back && { back }) };
 }
 
+const jobEntry = ({ answer, push, merges, review }) => ({ type: 'job', answer, push, merges, review });
+
+// The AI task as it was called last by then. Its document is written by the hub, so no call has it.
+function jobRoles({ attempts }, at) {
+  const call = attempts.findLast(({ ai, side, role, startedAt }) => ai && !side && role !== 'review' && startedAt <= at);
+  return call ? [roleOf(call)] : [];
+}
+
+// What an AI task has answered but the hub has not made a document of: it goes on with its checks, or has stopped at one.
+function answersOf(run) {
+  return Object.values(run.steps).flatMap(({ nodeId, job, attempts }) => {
+    if (!job?.answer) return [];
+    const call = attempts.find(({ id }) => id === job.attemptId);
+    const at = call?.endedAt ?? call?.startedAt ?? run.updatedAt;
+    if (run.artifacts.some((doc) => doc.job && doc.nodeId === nodeId && doc.createdAt >= at)) return [];
+    return [{ key: `job:${nodeId}:${job.attemptId}`, at, nodeId, roles: call?.ai ? [roleOf(call)] : [], active: true, ...jobEntry(job) }];
+  });
+}
+
 function documentsOf(run) {
-  return run.artifacts.filter(({ kind }) => kind !== 'prior').map((doc) => {
+  // A copy of a document that an AI task wrote is named in the result of that task.
+  return run.artifacts.filter(({ kind, copyOf }) => kind !== 'prior' && copyOf === undefined).map((doc) => {
     const { id, nodeId, version, createdAt: at } = doc;
+    if (doc.job) return { key: `doc:${id}`, at, nodeId, artifactId: id, version, roles: jobRoles(run.steps[nodeId], at), active: doc.active, ...jobEntry(doc.job) };
     if (doc.kind === 'report') return { key: `doc:${id}`, at, type: 'report', artifactId: id };
     const step = run.steps[nodeId];
     const times = run.artifacts.filter((other) => other.nodeId === nodeId && other.kind !== 'prior').map(({ createdAt }) => createdAt);
@@ -71,13 +92,21 @@ function countRulings(rulings) {
   return { fix: count('fix'), keep: count('keep') };
 }
 
+// What was not up yet, or could not be read, when a person skipped an AI task. The step only knows its last pass.
+function leftBy(run, decision) {
+  const { nodeId, action } = decision;
+  const step = run.steps[nodeId];
+  const isLast = action === 'skip' && step?.status === 'skipped' && run.decisions.findLast((d) => d.nodeId === nodeId && d.action === 'skip') === decision;
+  return isLast && step.job?.push && { push: step.job.push };
+}
+
 function decisionsOf(run) {
   return run.decisions.flatMap((decision, no) => {
     const { at, nodeId, taskId, action, reworkTo, comment, photos, detail, rulings, by, via } = decision;
     const line = { key: `decision:${no}`, at, nodeId, taskId, action, detail };
     if (by === 'auto') return { ...line, type: 'auto' };
     if (by || action === 'review_reject' || action === 'confirm') return [];
-    return { ...line, type: 'person', reworkTo, comment, ...photosIn(photos), ...(rulings && { counts: countRulings(rulings) }), ...repeatsOf(decision), ...(via && { via }) };
+    return { ...line, type: 'person', reworkTo, comment, ...photosIn(photos), ...(rulings && { counts: countRulings(rulings) }), ...repeatsOf(decision), ...(via && { via }), ...leftBy(run, decision) };
   });
 }
 
@@ -114,6 +143,7 @@ export function timeline(run) {
     ...talkOf(run),
     ...Object.values(run.steps).flatMap(swapsOf),
     ...documentsOf(run),
+    ...answersOf(run),
     ...conductorOf(run),
     ...decisionsOf(run),
     ...tasksOf(run),

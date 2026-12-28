@@ -80,10 +80,10 @@ const SIMPLE = '문구나 설정처럼 정해진 대로 고치면 되는 작업�
 
 test('marks 어려움 and 단순 bring their rule into the plan brief', () => {
   const rule = (...words: string[]) => markFormatLine(words).split('이 줄을 넣지 않는다.')[1];
-  assert.equal(rule('어려움', '단순'), ` ${HARD} 어려움, ${SIMPLE} 단순으로 적는다. 나머지는 적지 않는다.`);
+  assert.equal(rule('어려움', '단순'), ` ${HARD} 어려움, ${SIMPLE} 단순으로 적는다. 나머지 작업에는 이 낱말들을 적지 않는다.`);
   assert.equal(rule('화면', '단순', '어려움'), rule('어려움', '단순'));
-  assert.equal(rule('Hard', 'simple'), ` ${HARD} Hard, ${SIMPLE} simple로 적는다. 나머지는 적지 않는다.`);
-  assert.equal(rule('어려움'), ` ${HARD} 어려움으로 적는다. 나머지는 적지 않는다.`, 'nothing about a word the rules do not use');
+  assert.equal(rule('Hard', 'simple'), ` ${HARD} Hard, ${SIMPLE} simple로 적는다. 나머지 작업에는 이 낱말들을 적지 않는다.`);
+  assert.equal(rule('어려움'), ` ${HARD} 어려움으로 적는다. 나머지 작업에는 이 낱말을 적지 않는다.`, 'nothing about a word the rules do not use');
 });
 
 test('other words keep the line as it was', () => {

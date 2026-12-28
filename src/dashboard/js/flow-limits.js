@@ -39,7 +39,8 @@ export function modelRows(meta, opts) {
     const book = meta?.models?.[ai];
     const rows = new Map();
     let why = '';
-    if (opts.writes && !opts.allowFullAccess) why = t('limit.noFullAccess');
+    if (opts.writes && opts.job) why = !opts.allowAiWork ? t('limit.noAiWork') : ai === 'claude' ? '' : t('issue.job_not_claude');
+    else if (opts.writes && !opts.allowFullAccess) why = t('limit.noFullAccess');
     else if (opts.writes && ai === 'gemini' && !opts.geminiWrite) why = t('limit.geminiWrite');
     const row = (name) => ({ ai, name, ...(book?.error && { error: book.error }), options: [] });
     const offer = (key, name, { model, effort }) => {
@@ -106,11 +107,13 @@ export function limitWaitView(run, step, pause, { taskId, meta, limits, writesAl
   const node = nodeOf(run.definition, step.nodeId);
   const limitOf = (ai) => limitView(ai, limits?.[ai], node.kind, now, meta?.pauseAt);
   const blocked = waitLists(run, step.nodeId, pause);
+  const job = node.kind === 'job';
   // As in FlowEngine.pickedModels: a fix or a loop waits with just the rest of a writing list, and the pick answers its writing calls too.
+  // An AI task never calls just the rest of one.
   const writing = stepRoleLists(node).filter(({ writes }) => writes);
   const lists = blocked && blocked.map(({ roles, writes }, i) => {
-    const writesToo = writes || writing.some((own) => sameRoles(own.roles.slice(-roles.length), roles));
-    const groups = modelChoices(modelRows(meta, { writes: writesToo, allowFullAccess: writesAllowed, geminiWrite: meta?.geminiWrite }), limitOf);
+    const writesToo = writes || writing.some((own) => sameRoles(job ? own.roles : own.roles.slice(-roles.length), roles));
+    const groups = modelChoices(modelRows(meta, { writes: writesToo, allowFullAccess: writesAllowed, geminiWrite: meta?.geminiWrite, job, allowAiWork: meta?.allowAiWork }), limitOf);
     const options = groups.flatMap((g) => g.options);
     const use = pickedFor(step, roles);
     return {

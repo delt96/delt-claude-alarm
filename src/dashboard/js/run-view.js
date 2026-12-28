@@ -7,6 +7,7 @@ import { t } from './i18n.js';
 import { openReader, readDoc } from './reader.js';
 import { refresh, register } from './render.js';
 import { wordsOf } from './request.js';
+import { documentsOf, jobResultHtml, undoneHtml } from './run-job.js';
 import { timeline } from './run-timeline.js';
 import { readRunAgain, routineName } from './runs.js';
 import { on } from './socket.js';
@@ -46,6 +47,8 @@ const clipped = (body) => `<div class="clip">${body}</div>`;
 const openHtml = (what) => `<button class="txt" type="button" ${what}>${esc(t('talk.open'))}</button>`;
 const whoHtml = (name, about, button = '') => `<div class="who"><b>${esc(name)}</b><span>${esc(about)}</span>${button}</div>`;
 export const toneHtml = (tone, text) => `<span class="${tone}">${esc(text)}</span>`;
+export const factHtml = (name, body, button = '') => `<dt>${esc(name)}</dt><dd>${body}</dd><dd>${button}</dd>`;
+export const factsHtml = (rows) => `<dl class="facts">${rows.join('')}</dl>`;
 
 function docHtml(run, artifactId) {
   const doc = run.artifacts.find(({ id }) => id === artifactId);
@@ -77,7 +80,9 @@ function stepHtml(run, entry) {
 
 const subjectOf = (run, { nodeId, taskId }) => dotted([stepLabel(run, nodeId), taskId]);
 
-function didText(run, { action, reworkTo, detail, counts, repeats }) {
+function didText(run, { nodeId, action, reworkTo, detail, counts, repeats }) {
+  // An AI task has two stops with this answer, and what is saved does not tell which one it was.
+  if (action === 'continue' && nodeOf(run.definition, nodeId)?.kind === 'job') return t('did.goOnJob');
   const key = `did.${action}`;
   if (!Object.hasOwn(STRINGS, key) || (action === 'rule_findings' && !counts)) return t('log.person', { text: actionName(action) });
   return withRepeats(t(key, { ...counts, detail, ...(reworkTo && { step: stepLabel(run, reworkTo) }) }), repeats);
@@ -85,8 +90,10 @@ function didText(run, { action, reworkTo, detail, counts, repeats }) {
 
 function personHtml(run, entry) {
   // Any other action carries the findings here, which are in the document of the review.
-  const said = entry.action === 'reject' && entry.comment ? `<p class="said">${esc(entry.comment)}</p>` : '';
-  return logHtml(entry, subjectOf(run, entry), [esc(didText(run, entry)), entry.via === 'telegram' && esc(t('talk.fromTelegram'))], said + photosHtml(run.id, entry.photos));
+  const said = ['reject', 'job_answer'].includes(entry.action) && entry.comment ? `<p class="said">${esc(entry.comment)}</p>` : '';
+  return logHtml(entry, subjectOf(run, entry), [
+    esc(didText(run, entry)), ...(entry.push ? undoneHtml(run, entry.nodeId, entry.push) : []), entry.via === 'telegram' && esc(t('talk.fromTelegram')),
+  ], said + photosHtml(run.id, entry.photos));
 }
 
 function ruledText({ decision, counts, repeats, nothingNew, failed, opinion }) {
@@ -121,6 +128,13 @@ function answerHtml(run, entry) {
   const { at, nodeId, role, text, live } = entry;
   const said = readingHtml(text);
   return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), role ? roleText(role) : '', openHtml(`data-answer="${esc(at)}"`))}${live ? said : clipped(said)}</div>`);
+}
+
+function jobHtml(run, entry, documents) {
+  const { nodeId, artifactId, roles, answer, active } = entry;
+  const said = readingHtml(answer.summary);
+  const open = artifactId === undefined ? '' : openHtml(`data-doc="${esc(artifactId)}"`);
+  return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), modelsText(roles), open)}${active ? said : clipped(said)}${jobResultHtml(run, entry, documents)}</div>`);
 }
 
 const REPO_CHANGES = { whole: 'ask.repoWhole', none: 'ask.repoNone', cut: 'ask.changes.cut', lost: 'ask.changes.lost' };
@@ -238,10 +252,13 @@ const saidHtml = (run, entry) => entryHtml(entry, mineHtml(esc(entry.text), phot
 
 const LINES = {
   request: requestHtml, me: saidHtml, answer: answerHtml, report: reportHtml, asked: saidHtml, reply: replyHtml,
-  step: stepHtml, person: personHtml, conductor: conductorHtml, auto: autoHtml, swap: swapHtml, tasks: tasksHtml,
+  step: stepHtml, person: personHtml, conductor: conductorHtml, auto: autoHtml, swap: swapHtml, tasks: tasksHtml, job: jobHtml,
 };
 // What a line shows that is not in its entry.
-const MORE = { tasks: tableOf, report: (run, { artifactId }) => readDoc(run.id, artifactId) };
+const MORE = {
+  tasks: tableOf, report: (run, { artifactId }) => readDoc(run.id, artifactId),
+  job: (run, { artifactId, answer }) => documentsOf(run, run.artifacts.find(({ id }) => id === artifactId), answer),
+};
 
 // Updates come many times a second, and one answer can be 20,000 characters of Markdown.
 function lineHtml(run, entry) {

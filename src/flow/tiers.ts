@@ -66,7 +66,7 @@ function markRule(words: string[]): string {
     return written === undefined ? [] : [{ written, particle, tasks }];
   });
   if (known.length === 0) return '';
-  return ` ${known.map(({ written, tasks }) => `${tasks}은 ${written}`).join(', ')}${known.at(-1)!.particle} 적는다. 나머지는 적지 않는다.`;
+  return ` ${known.map(({ written, tasks }) => `${tasks}은 ${written}`).join(', ')}${known.at(-1)!.particle} 적는다. 나머지 작업에는 ${known.length > 1 ? '이 낱말들을' : '이 낱말을'} 적지 않는다.`;
 }
 
 export function markFormatLine(words: string[]): string {

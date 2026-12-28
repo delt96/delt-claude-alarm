@@ -232,7 +232,7 @@ export function runHistory(run) {
   for (const a of run.artifacts || []) {
     rows.push({
       kind: 'artifact', at: a.createdAt, nodeId: a.nodeId, active: a.active, artifactId: a.id,
-      text: activeText((a.kind === 'prior' ? t('reads.prior') : t('log.result', { step: label(a.nodeId) })) + ' v' + a.version, a.active),
+      text: activeText((a.kind === 'prior' ? t('reads.prior') : a.copyOf !== undefined ? artifactName(run, a) : t('log.result', { step: label(a.nodeId) })) + ' v' + a.version, a.active),
     });
   }
   for (const d of run.decisions || []) {

@@ -1,0 +1,453 @@
+import { mock, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { canReworkTo, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
+import type { PushStatus, RepoPush } from '../src/flow/types.js';
+import { callOf, openRoutines, sddRun } from './helpers/routines.js';
+import { emptyStep } from './helpers/flow-engine-fixture.js';
+// @ts-expect-error plain browser module without types
+import * as model from '../src/dashboard/js/flow-model.js';
+
+const REST = 400;
+mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: new Date(2026, 11, 28, 13, 0).getTime() });
+const press = (page: any, target: any) => { mock.timers.tick(REST); return page.click(target); };
+const later = (run: any) => Object.assign(run, { rev: run.rev + 1, updatedAt: run.updatedAt + 1 });
+const answers = (page: any): any[] => page.sent.filter(({ type }: any) => type === 'flow_decision');
+const posts = (page: any): any[] => page.calls.filter(({ method }: any) => method === 'POST').map(({ url, body }: any) => [url, body]);
+const reads = (page: any): string[] => page.calls.map(({ url }: any) => url).filter((url: string) => url.includes('/push-preview'));
+const act = (id: string) => `#runCards [data-act="${id}"]`;
+const acts = (page: any): string[] => [...page.document.querySelectorAll('#runCards .acts [data-act]')].map((button: any) => button.dataset.act);
+const row = (page: any, name: string, root = '#runCards'): string => {
+  const dt = [...page.document.querySelectorAll(`${root} dt`)].find((el: any) => el.textContent === name) as any;
+  if (!dt) return '';
+  const body = dt.nextElementSibling.cloneNode(true);
+  for (const br of body.querySelectorAll('br')) br.replaceWith(' ');
+  return body.textContent.replace(/\s+/g, ' ').trim();
+};
+const names = (page: any) => [...page.document.querySelectorAll('#runCards dt')].map((el: any) => el.textContent);
+
+const CLAUDE = [{ ai: 'claude', model: 'opus', effort: 'high' }];
+const NODES: any[] = [
+  { id: 'impl', kind: 'implement', label: 'Implement', roles: CLAUDE, implement: { mode: 'sequential' } },
+  { id: 'final', kind: 'review', label: 'Final review', roles: CLAUDE, review: { reworkTo: 'impl' } },
+  { id: 'test', kind: 'job', label: 'Merge and test', roles: CLAUDE, instruction: 'x', job: { push: false } },
+  { id: 'ok', kind: 'approve', label: 'Approve the push', approve: { reworkTo: 'impl' } },
+  { id: 'push', kind: 'job', label: 'Push', roles: CLAUDE, instruction: 'x', job: { push: true } },
+  { id: 'report', kind: 'report', label: 'Report' },
+];
+const defOf = (nodes: any[]): any => ({
+  id: 'mine', name: 'Mine', preset: false, nodes: nodes.map((node, i) => ({ x: i, y: 0, ...structuredClone(node) })),
+  edges: nodes.slice(1).map(({ id }, i) => ({ from: nodes[i].id, to: id, kind: 'next' })),
+});
+
+const answerOf = (over: object = {}): any => ({ status: 'done', summary: 'Merged **both**.', reason: null, tests: [], unchecked: [], documents: [], ...over });
+const resultOf = (over: any = {}): any => ({
+  push: [], merges: [{ repoId: 'be', conflicts: 0, merged: true }, { repoId: 'fe', conflicts: 1, merged: true }], review: { verdict: 'pass', findings: 0 },
+  ...over, answer: answerOf(over.answer),
+});
+const pushOf = (repoId: string, status: PushStatus, over: Partial<RepoPush> = {}): RepoPush => ({ repoId, status, head: `${repoId}head01234`, remote: `${repoId}remote012`, ...over });
+
+/** Waits at the approval before the push. result: null when nothing was merged and tested */
+function jobRun({ nodes = NODES, result = resultOf() as any, over = {} as any } = {}): any {
+  const run: any = sddRun({ definition: defOf(nodes), current: 'ok', defId: 'mine', defName: 'Mine', repoId: 'be', repoPath: 'C:/src/be', ...over });
+  const at = run.createdAt;
+  run.repos = ['be', 'fe'].map((repoId) => ({
+    repoId, repoKey: repoId, repoPath: `C:/src/${repoId}`, state: 'ready', worktree: `C:/wt/${repoId}`, branch: 'flow/r1', baseCommit: 'b',
+    target: { remote: 'origin', branch: 'main' },
+  }));
+  run.steps = Object.fromEntries(nodes.map(({ id }) => [id, emptyStep(id)]));
+  for (const id of ['impl', 'final', 'test']) if (run.steps[id]) Object.assign(run.steps[id], { status: 'done', startedAt: at, endedAt: at + 1 });
+  run.artifacts = [{ id: 'impl-v1', nodeId: 'impl', version: 1, kind: 'doc', file: 'impl-v1.md', active: true, createdAt: at + 10 }];
+  if (run.steps.test && result) {
+    run.steps.test.attempts = [callOf('t1', { startedAt: at + 11, endedAt: at + 19 })];
+    run.artifacts.push({ id: 'test-v1', nodeId: 'test', version: 1, kind: 'doc', file: 'test-v1.md', active: true, createdAt: at + 20, job: result });
+  }
+  Object.assign(run.steps.ok ?? {}, { status: 'awaiting', startedAt: at + 30, pause: { kind: 'approve', visit: 3, since: at + 30, artifactId: 'impl-v1', artifactVersion: 1 } });
+  return run;
+}
+
+/** The step that pushes, or another one, has stopped. */
+function stoppedAt(nodeId: string, pause: object, job: object | undefined, run = jobRun()): any {
+  Object.assign(run.steps.ok, { status: 'done', pause: undefined });
+  Object.assign(run.steps[nodeId], {
+    status: 'awaiting', startedAt: run.createdAt + 40, attempts: [callOf('p1', { startedAt: run.createdAt + 41, endedAt: run.createdAt + 50 })],
+    pause: { visit: 5, since: run.updatedAt, ...pause }, ...(job && { job: { startHeads: {}, attemptId: 'p1', ...job } }),
+  });
+  run.current = nodeId;
+  return run;
+}
+
+const line = (hash: string, subject: string) => ({ hash: hash.padEnd(40, '0'), subject });
+const repoOf = (repoId: string, over: object = {}): any => ({
+  repoId, target: { remote: 'origin', branch: 'main' }, head: `${repoId}-head`, remote: `${repoId}-remote`, status: 'not_pushed',
+  commits: [line('a1', `${repoId} one`)], before: [], newUpstream: [], ...over,
+});
+const previewOf = (over: object = {}): any => ({ pushStep: 'push', retest: 'test', result: null, repos: [repoOf('be'), repoOf('fe')], ...over });
+const PREVIEW = 'GET /api/flows/runs/r1/push-preview';
+
+async function openRun(run: any, { preview = previewOf() as any, ...options }: any = {}) {
+  const page: any = await openRoutines({ language: 'en', runs: [run], replies: { [PREVIEW]: () => ({ body: { preview } }) }, ...options });
+  await page.click('[data-id="run:r1"]');
+  return page;
+}
+const refused = (error: string) => ({ type: 'flow_decision_result', runId: 'r1', nodeId: 'ok', ok: false, error });
+
+test('the page knows the places of AI tasks the way the hub does', () => {
+  const kinds = [NODES, NODES.filter(({ id }) => id !== 'test'), [...NODES.slice(0, 5), { ...NODES[2], id: 'after', label: 'After' }, { ...NODES[3], id: 'ok2' }],
+    [NODES[2], NODES[0], NODES[3], NODES[4]], NODES.slice(0, 4)];
+  for (const nodes of kinds) {
+    const def = defOf(nodes);
+    for (const { id } of nodes) {
+      assert.equal(model.pushJobAfter(def, id), pushJobAfter(def, id), `push after ${id}`);
+      assert.equal(model.retestJobBefore(def, id), retestJobBefore(def, id), `retest before ${id}`);
+      for (const { id: to } of nodes) assert.equal(model.canReworkTo(def, id, to), canReworkTo(def, id, to), `${id} to ${to}`);
+    }
+  }
+});
+
+test('an approval before a push asks 반영할까요?', async () => {
+  const page = await openRun(jobRun(), { language: 'ko' });
+  assert.equal(page.text('#runWaitTitle'), '반영할까요?');
+  assert.deepEqual(reads(page), ['/api/flows/runs/r1/push-preview?node=ok']);
+  assert.deepEqual(acts(page), ['approve', 'job_retest', 'fix']);
+  assert.match(row(page, '승인할 것'), /Implement v1 .*저장소 2개 · 커밋 2개/);
+
+  const plain = await openRun(jobRun({ nodes: NODES.filter(({ id }) => id !== 'push') }), { language: 'ko' });
+  assert.equal(plain.text('#runWaitTitle'), '승인할까요? Implement v1');
+  assert.deepEqual([reads(plain), acts(plain), names(plain)], [[], ['approve', 'fix'], ['승인할 것']]);
+  assert.equal(plain.$(act('approve')).disabled, false);
+});
+
+test('the rest is drawn while the remote is read', async () => {
+  let answer: (value: any) => void = () => {};
+  const page = await openRun(jobRun({ result: resultOf({ answer: { tests: [{ repoId: 'be', name: 'build', result: 'pass', note: '' }] } }) }), {
+    replies: { [PREVIEW]: () => new Promise((resolve) => { answer = resolve; }) },
+  });
+  assert.match(row(page, 'Latest main'), /be no conflicts.*fe the AI solved conflicts in 1 file, review passed/);
+  assert.match(row(page, 'Tests'), /1 passed/);
+  assert.equal(row(page, 'Commits to push'), 'Reading the remotes…');
+  assert.deepEqual([page.$(act('approve')).disabled, page.$(act('job_retest')), page.$(act('fix')).disabled], [true, null, false]);
+  answer({ body: { preview: previewOf() } });
+  await page.click('#runTitle');
+  assert.match(row(page, 'Commits to push'), /be 1 commit.*fe 1 commit/);
+  assert.equal(page.$(act('approve')).disabled, false);
+});
+
+test('a preview that cannot be read says why and can be read again', async () => {
+  const page = await openRun(jobRun(), { replies: { [PREVIEW]: () => ({ status: 409, body: { error: '작업 폴더가 없음' } }) } });
+  assert.match(row(page, 'Commits to push'), /작업 폴더가 없음/);
+  assert.equal(page.$(act('approve')).disabled, true);
+  page.reply(PREVIEW, () => ({ body: { preview: previewOf() } }));
+  await press(page, act('readPush'));
+  assert.equal(page.$(act('approve')).disabled, false);
+});
+
+test('a failed test comes first and unchecked is never shown as passed', async () => {
+  const tests = [
+    { repoId: 'be', name: 'build', result: 'pass', note: '' }, { repoId: 'fe', name: 'unit', result: 'fail', note: '2 of 40' },
+    { repoId: 'fe', name: 'e2e', result: 'not_run', note: 'no browser' },
+  ];
+  const page = await openRun(jobRun({ result: resultOf({ answer: { tests, unchecked: [{ repoId: 'fe', item: 'badge in the list', how: 'open it' }] } }) }));
+  const text = row(page, 'Tests');
+  assert.match(text, /^1 failed fe: unit \(2 of 40\)/);
+  const [failed, passed, unknown] = ['1 failed', '1 passed', '2 not checked'].map((part) => text.indexOf(part));
+  assert.ok(failed === 0 && failed < passed && passed < unknown, text);
+  assert.doesNotMatch(text.slice(passed, unknown), /e2e|badge/);
+  assert.match(text.slice(unknown), /fe: e2e \(no browser\).*fe: badge in the list/);
+  assert.equal(row(await openRun(jobRun()), 'Tests'), 'no test results');
+});
+
+test('solved conflicts say passed, left with N findings or not reviewed', async () => {
+  const told = async (review: object, conflicts = 1) => row(await openRun(jobRun({
+    result: resultOf({ review, merges: [{ repoId: 'be', conflicts, merged: true }, { repoId: 'fe', conflicts: 0, merged: false }] }),
+  })), 'Latest main');
+  assert.match(await told({ verdict: 'pass', findings: 0 }), /conflicts in 1 file, review passed/);
+  assert.match(await told({ verdict: 'left', findings: 3 }), /conflicts in 1 file, went on with 3 findings left/);
+  assert.match(await told({ verdict: 'none', findings: 0, noReviewer: true }), /conflicts in 1 file, not reviewed/);
+  assert.match(await told({ verdict: 'none', findings: 0, noReviewer: true }, 0), /be no conflicts.*fe nothing new to merge.*not reviewed/);
+  const nothing = await told({ verdict: 'none', findings: 0 }, 0);
+  assert.doesNotMatch(nothing, /review/);
+});
+
+test('a push without a merge step before it says so', async () => {
+  const page = await openRun(jobRun({ nodes: NODES.filter(({ id }) => id !== 'test') }), { preview: previewOf({ retest: null }) });
+  assert.equal(row(page, 'Latest main'), 'not merged or tested');
+  assert.deepEqual(acts(page), ['approve', 'fix']);
+  const skipped = jobRun({ result: null });
+  skipped.steps.test.status = 'skipped';
+  assert.equal(row(await openRun(skipped), 'Latest main'), 'not merged or tested');
+});
+
+test('commits from before the run and new ones on main have their own lines', async () => {
+  const preview = previewOf({ repos: [
+    repoOf('be', { status: 'none', commits: [], newUpstream: [line('c9', 'not for this run')] }),
+    repoOf('fe', { before: [line('b1', 'old <b data-evil>')], newUpstream: [line('c1', 'team one'), line('c2', 'team two')] }),
+  ] });
+  const page = await openRun(jobRun(), { preview });
+  assert.match(row(page, 'Commits to push'), /^be Nothing to push\s*fe 2 commits · 1 of them not pushed since before the run$/);
+  assert.equal(row(page, 'main since then'), '2 new commits on fe');
+  assert.match(row(page, 'To approve'), /1 repository · 2 commits/);
+  await press(page, '#runCards [data-show="commits"]');
+  assert.match(row(page, 'Commits to push'), /a1000000 fe one.*Not pushed since before the run.*b1000000 old <b data-evil>/);
+  assert.equal(page.$('[data-evil]'), null);
+  await press(page, '#runCards [data-show="moved"]');
+  assert.match(row(page, 'main since then'), /c1000000 team one.*c2000000 team two/);
+  await press(page, '#runCards [data-show="commits"]');
+  assert.doesNotMatch(row(page, 'Commits to push'), /fe one/);
+  assert.ok(!names(await openRun(jobRun())).includes('main since then'));
+
+  const unread = await openRun(jobRun(), { preview: previewOf({ repos: [repoOf('be'), repoOf('fe', { status: 'unread', remote: null, error: 'timed out' })] }) });
+  assert.match(row(unread, 'main since then'), /fe Not known \(timed out\).*counted from the remote as it was last read/);
+  await press(unread, act('approve'));
+  assert.deepEqual(answers(unread)[0].seen.fe, { head: 'fe-head', remote: null }, 'it can be approved as not known');
+});
+
+test('approve sends what was shown', async () => {
+  const page = await openRun(jobRun());
+  await press(page, act('approve'));
+  assert.deepEqual(answers(page), [{
+    type: 'flow_decision', runId: 'r1', nodeId: 'ok', visit: 3, action: 'approve', artifactVersion: 1,
+    seen: { be: { head: 'be-head', remote: 'be-remote' }, fe: { head: 'fe-head', remote: 'fe-remote' } },
+  }]);
+  mock.timers.tick(20_000);
+  assert.equal(page.$(act('approve')).disabled, true, 'the hub reads the remotes before it answers');
+});
+
+test('a refusal because main moved draws the new contents', async () => {
+  const page = await openRun(jobRun());
+  page.reply(PREVIEW, () => ({ body: { preview: previewOf({ repos: [repoOf('be'), repoOf('fe', { remote: 'fe-new', newUpstream: [line('c1', 'team one')] })] }) } }));
+  await press(page, act('approve'));
+  await page.receive(refused('화면을 연 뒤 저장소가 바뀌어 승인하지 않음: fe'));
+  assert.equal(page.text('#runError'), '화면을 연 뒤 저장소가 바뀌어 승인하지 않음: fe');
+  assert.equal(row(page, 'main since then'), '1 new commit on fe');
+  await page.click(act('approve'));
+  assert.equal(answers(page).length, 1, 'what is there now has only just come');
+  await press(page, act('approve'));
+  assert.equal(answers(page)[1].seen.fe.remote, 'fe-new');
+});
+
+test('what is to be pushed is read anew when the run is opened again', async () => {
+  const run = jobRun();
+  const page: any = await openRoutines({ language: 'en', runs: [run, sddRun({ id: 'r2' })], replies: { [PREVIEW]: () => ({ body: { preview: previewOf() } }) } });
+  for (const id of ['r1', 'r2', 'r1']) await page.click(`[data-id="run:${id}"]`);
+  assert.equal(reads(page).length, 2);
+  await page.push(later(run));
+  assert.equal(reads(page).length, 2, 'an update of the run is no reason');
+});
+
+test('retest is offered only when the hub names a step', async () => {
+  const page = await openRun(jobRun());
+  await press(page, act('job_retest'));
+  assert.deepEqual(answers(page), [{ type: 'flow_decision', runId: 'r1', nodeId: 'ok', visit: 3, action: 'job_retest' }]);
+  assert.equal((await openRun(jobRun(), { preview: previewOf({ retest: null }) })).$(act('job_retest')), null);
+});
+
+test('work can go back to an AI task, but not by default and never past a push', async () => {
+  const run = jobRun();
+  delete run.definition.nodes.find(({ id }: any) => id === 'ok').approve;
+  const page = await openRun(run);
+  await press(page, act('fix'));
+  assert.deepEqual([...page.$('#fixTo').options].map((o: any) => o.value), ['impl', 'test']);
+  assert.equal(page.$('#fixTo').value, 'impl');
+});
+
+const STOPPED = { kind: 'job', why: 'stopped', reason: 'Which side is <b data-evil>right</b>?' };
+const NOT_PUSHED = { kind: 'job', why: 'not_pushed', push: [pushOf('be', 'pushed'), pushOf('fe', 'not_pushed')] };
+const EARLY = { kind: 'job', why: 'pushed_early', reason: 'x', push: [pushOf('fe', 'pushed')] };
+
+test('each stop has the buttons of the design', async () => {
+  const resolve = (action: string) => ['/api/flows/runs/r1/resolve', { nodeId: 'push', action, visit: 5 }];
+  const decision = (action: string) => ({ type: 'flow_decision', runId: 'r1', nodeId: 'push', visit: 5, action });
+  const table: [object, string[], Record<string, unknown>][] = [
+    [STOPPED, ['job_retest', 'askLeave', 'abort'], { job_retest: decision('job_retest') }],
+    [NOT_PUSHED, ['recheck', 'retry', 'askLeave', 'abort'], { recheck: resolve('recheck'), retry: resolve('retry') }],
+    [EARLY, ['continue', 'abort'], { continue: decision('continue') }],
+  ];
+  for (const [pause, buttons, sends] of table) {
+    for (const [id, sent] of Object.entries(sends)) {
+      const page = await openRun(stoppedAt('push', pause, { answer: answerOf() }));
+      assert.deepEqual(acts(page), buttons);
+      assert.equal(page.$('#sayBox').hidden, pause !== STOPPED);
+      await press(page, act(id));
+      assert.deepEqual(posts(page).at(-1) ?? answers(page).at(-1), sent);
+    }
+  }
+  const alone = jobRun({ nodes: NODES.filter(({ id }) => id !== 'test') });
+  assert.deepEqual(acts(await openRun(stoppedAt('push', STOPPED, {}, alone))), ['askLeave', 'abort']);
+  const testing = stoppedAt('test', STOPPED, {});
+  assert.deepEqual(acts(await openRun(testing)), ['skip', 'abort'], 'nothing is pushed there');
+});
+
+test('each stop says what was seen, and never who pushed', async () => {
+  const early = await openRun(stoppedAt('test', EARLY, { answer: answerOf() }));
+  assert.equal(early.text('#runWaitTitle'), 'Merge and test: commits are on the target branch before you approved');
+  assert.match(early.text('#runCards'), /fe.*origin\/main.*It is not known who pushed them/);
+  const left = await openRun(stoppedAt('push', { ...NOT_PUSHED, push: [...NOT_PUSHED.push, pushOf('db', 'unread', { remote: null, error: 'no answer' })] }, {}));
+  assert.equal(left.text('#runWaitTitle'), 'Push: the push is not confirmed');
+  assert.deepEqual([row(left, 'Not there yet'), row(left, 'On the target branch'), row(left, 'Not known')], ['fe', 'be', 'db (no answer)']);
+});
+
+test('an unsent answer stays in the box', async () => {
+  const run = stoppedAt('push', STOPPED, { answer: answerOf({ status: 'stopped' }) });
+  const page = await openRun(run);
+  assert.match(row(page, 'Reason'), /Which side is <b data-evil>right<\/b>\?/);
+  assert.equal(page.$('[data-evil]'), null);
+  assert.deepEqual([page.$('#sayConfirm').hidden, page.text('#saySend'), page.$('#saySend').disabled], [true, 'Send and go on', true]);
+  page.type('#sayInput', 'the left one');
+  await page.push(later(run));
+  assert.equal(page.$('#sayInput').value, 'the left one');
+  await press(page, '#saySend');
+  assert.deepEqual(answers(page), [{ type: 'flow_decision', runId: 'r1', nodeId: 'push', visit: 5, action: 'job_answer', comment: 'the left one' }]);
+  await page.receive({ ...refused('안 됨'), nodeId: 'push' });
+  assert.equal(page.$('#sayInput').value, 'the left one');
+  mock.timers.tick(REST);
+  page.$('#sayInput').focus();
+  await page.key('Enter');
+  await page.receive({ ...refused(''), nodeId: 'push', ok: true });
+  assert.deepEqual([answers(page).length, page.$('#sayInput').value], [2, '']);
+});
+
+test('leaving a push out lists what is not up yet', async () => {
+  const preview = previewOf({ repos: [repoOf('be', { status: 'pushed', commits: [] }), repoOf('fe', { before: [line('b1', 'old')] })] });
+  for (const pause of [NOT_PUSHED, STOPPED, { kind: 'failure', error: 'x' }]) {
+    const page = await openRun(stoppedAt('push', pause, {}), { preview });
+    assert.deepEqual(reads(page), []);
+    await press(page, act('askLeave'));
+    assert.equal(posts(page).length, 0);
+    assert.deepEqual(reads(page), ['/api/flows/runs/r1/push-preview?node=push']);
+    assert.match(page.text('#runCards'), /the commits below stay unpushed.*fe 2 commits.*fe one.*old/);
+    assert.deepEqual(acts(page), ['skip', 'keepPush']);
+    await press(page, act('keepPush'));
+    assert.ok(acts(page).includes('askLeave'));
+    await press(page, act('askLeave'));
+    await press(page, act('skip'));
+    assert.deepEqual(posts(page), [['/api/flows/runs/r1/resolve', { nodeId: 'push', action: 'skip', visit: 5 }]]);
+  }
+  const broken = await openRun(stoppedAt('push', NOT_PUSHED, { push: NOT_PUSHED.push }), { replies: { [PREVIEW]: () => ({ status: 409, body: { error: 'gone' } }) } });
+  await press(broken, act('askLeave'));
+  assert.match(broken.text('#runCards'), /gone.*Not pushed: fe/);
+  assert.equal(broken.$(act('skip')).disabled, false);
+});
+
+const DOCS = [{ title: 'Checks <i data-evil>', path: 'C:/vault/checks.md' }, { title: 'Plan', path: 'C:/vault/plan.md' }];
+function withDocuments(documents: object[]): any {
+  const run = jobRun({ result: resultOf({ answer: { documents } }) });
+  run.artifacts.push({ id: 'test-v2', nodeId: 'test', version: 2, kind: 'doc', file: 'test-v2.md', active: true, createdAt: run.createdAt + 21, copyOf: 'C:/vault/checks.md' });
+  return run;
+}
+
+test('documents open from their copies, the others show the path', async () => {
+  const page = await openRun(withDocuments(DOCS), { language: 'en' });
+  const documents = row(page, 'Documents');
+  assert.match(documents, /Checks <i data-evil>.*Plan C:\/vault\/plan\.md/);
+  assert.doesNotMatch(documents, /checks\.md/);
+  assert.equal(page.$('[data-evil]'), null);
+  assert.match(page.text('#stepsList li[data-node="test"]'), /Merge and test v1, Checks <i data-evil>/);
+  assert.equal(page.document.querySelectorAll('#runEntries .log [data-doc="test-v2"]').length, 0, 'a copy is no result of the step');
+  page.reply('/api/flows/artifacts/r1/test-v2', () => ({ text: '# Checks' }));
+  await press(page, '#runCards [data-doc="test-v2"]');
+  assert.equal(page.text('#readerTitle'), 'Checks <i data-evil>');
+  assert.equal(page.$('#readerVersion').hidden, true, 'nor a version of it');
+
+  const one = await openRun(withDocuments(DOCS.slice(0, 1)));
+  assert.equal(row(one, 'Documents'), '');
+  assert.equal(one.text('#runCards [data-doc="test-v2"]'), 'Test document');
+});
+
+test('the conversation shows the answer of the AI beside what the hub found', async () => {
+  const push = [pushOf('be', 'pushed'), pushOf('fe', 'not_pushed')];
+  const run = stoppedAt('push', { ...NOT_PUSHED, push }, { answer: answerOf({ summary: 'Pushed both <b data-evil>.' }), push });
+  const page = await openRun(run);
+  const last = page.$('#runEntries').lastElementChild;
+  assert.match(last.textContent, /PushOpus high.*Pushed both <b data-evil>\./s);
+  assert.deepEqual([...last.querySelectorAll('tbody tr')].map((tr: any) => [...tr.cells].map((td: any) => td.textContent)), [
+    ['be', 'On the target branch', 'behead01'], ['fe', 'Not there yet', 'fehead01'],
+  ]);
+  assert.match(last.textContent, /This differs from what the AI said\. Check fe/);
+  const entry = page.$('#runEntries [data-doc="test-v1"]').closest('.ent');
+  assert.match(entry.textContent, /Merge and test.*Merged both\./s);
+  assert.equal(entry.querySelector('table'), null, 'nothing is pushed there');
+});
+
+test('an answer that was reviewed before the step was skipped is no result', async () => {
+  const run = jobRun({ result: null });
+  run.steps.test.status = 'skipped';
+  run.artifacts.push({ id: 'test-v1', nodeId: 'test', version: 1, kind: 'doc', file: 'x', active: true, createdAt: run.createdAt + 20, review: { verdict: 'skipped', findings: 1, by: ['opus high'] } });
+  const page = await openRun(run);
+  assert.match(page.text('#runEntries'), /round 1 skipped, partly reviewed/);
+  assert.equal(row(page, 'Latest main'), 'not merged or tested');
+});
+
+test('a remote that could not be read is told where the step was skipped or failed', async () => {
+  const push = [pushOf('be', 'pushed'), pushOf('fe', 'unread', { remote: null, error: 'timed out' })];
+  const failed = await openRun(stoppedAt('push', { kind: 'failure', error: 'broke' }, { push }));
+  assert.match(failed.text('#runCards'), /broke.*Remote not read: fe/);
+  const run = jobRun();
+  Object.assign(run.steps.ok, { status: 'done', pause: undefined });
+  Object.assign(run.steps.push, { status: 'skipped', job: { startHeads: {}, push: [pushOf('be', 'not_pushed'), push[1]] } });
+  run.decisions = [{ nodeId: 'push', visit: 5, action: 'skip', active: true, at: run.createdAt + 60 }];
+  Object.assign(run, { status: 'done', current: null, finishedAt: run.updatedAt + 5 });
+  const page = await openRun(run);
+  for (const place of ['#runEntries', '#runCards .ended', '#stepsList li[data-node="push"]']) {
+    assert.match(page.text(place), /Not pushed: be.*Remote not read: fe/, place);
+  }
+});
+
+test('a finished run says which source folders need git pull', async () => {
+  const run = jobRun();
+  Object.assign(run.steps.ok, { status: 'done', pause: undefined });
+  Object.assign(run, { status: 'done', current: null, finishedAt: run.updatedAt + 5 });
+  run.repos[1].pushed = 'abc';
+  const page = await openRun(run);
+  assert.match(page.text('#runCards .ended'), /git pull.*C:\/src\/fe/);
+  assert.doesNotMatch(page.text('#runCards .ended'), /C:\/src\/be/);
+  const single = structuredClone(run);
+  delete single.repos;
+  single.repoGit = { pushed: 'abc' };
+  assert.match((await openRun(single)).text('#runCards .ended'), /git pull.*C:\/src\/be/);
+  delete single.repoGit;
+  assert.doesNotMatch((await openRun(single)).text('#runCards .ended'), /git pull/);
+});
+
+test('the reader does not approve a push, whose commits it does not show', async () => {
+  const page = await openRun(jobRun(), { replies: { [PREVIEW]: () => ({ body: { preview: previewOf() } }), '/api/flows/artifacts/r1/impl-v1': () => ({ text: '# Done' }) } });
+  await press(page, '#runCards [data-doc="impl-v1"]');
+  assert.equal(page.$('#readerAsk [data-act="approve"]').hidden, true);
+  assert.equal(page.$('#readerFixOpen').hidden, false);
+  assert.match(page.text('#readerQuestion'), /below the conversation/);
+});
+
+test('the conversation tells what the person answered an AI task', async () => {
+  const run = stoppedAt('push', NOT_PUSHED, {});
+  const own = { nodeId: 'push', visit: 4, active: true };
+  run.decisions = [
+    { ...own, action: 'job_answer', comment: 'the <b data-evil>left</b> one', at: run.createdAt + 51 },
+    { ...own, action: 'job_retest', reworkTo: 'test', at: run.createdAt + 52 }, { ...own, action: 'continue', at: run.createdAt + 53 },
+  ];
+  const page = await openRun(run);
+  const told = [...page.document.querySelectorAll('#runEntries .log')].slice(-3).map((entry: any) => entry.querySelector('.log-line').textContent);
+  assert.deepEqual(told, [
+    'Push You answered the AI and it went onthe <b data-evil>left</b> one',
+    'Push You had the latest main merged and tested again, back to Merge and test', 'Push You checked it and went on',
+  ]);
+  assert.equal(page.$('[data-evil]'), null);
+});
+
+test('text from the AI is escaped', async () => {
+  const EVIL = '<b data-evil>"\' data-evil="x">';
+  const answer = {
+    summary: EVIL, tests: ['pass', 'fail', 'not_run'].map((result) => ({ repoId: EVIL, name: EVIL, result, note: EVIL })),
+    unchecked: [{ repoId: EVIL, item: EVIL, how: EVIL }], documents: [{ title: EVIL, path: EVIL }, { title: '', path: EVIL }],
+  };
+  const push = [pushOf(EVIL, 'unread', { head: EVIL, error: EVIL }), pushOf('fe', 'not_pushed')];
+  const run = jobRun({ result: resultOf({ answer, push }) });
+  run.artifacts.push({ id: 'test-v2', nodeId: 'test', version: 2, kind: 'doc', file: 'x', active: true, createdAt: run.createdAt + 21, copyOf: EVIL });
+  const repos = [repoOf('be', { commits: [line(EVIL, EVIL)], before: [line('b', EVIL)], newUpstream: [line('c', EVIL)] }), repoOf('fe', { status: 'unread', remote: null, error: EVIL })];
+  const approving = await openRun(run, { preview: previewOf({ repos }) });
+  for (const name of ['commits', 'moved']) await press(approving, `#runCards [data-show="${name}"]`);
+  assert.equal(approving.document.querySelectorAll('[data-evil]').length, 0);
+  for (const why of ['stopped', 'not_pushed', 'pushed_early']) {
+    const page = await openRun(stoppedAt('push', { kind: 'job', why, reason: EVIL, push }, { answer: answerOf(answer), push }), { preview: previewOf({ repos }) });
+    if (page.$(act('askLeave'))) await press(page, act('askLeave'));
+    assert.equal(page.document.querySelectorAll('[data-evil]').length, 0, why);
+  }
+});
