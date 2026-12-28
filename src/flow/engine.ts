@@ -31,7 +31,7 @@ import {
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, needAnswersSection, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, needAnswersSection, neededSection, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
   type AgentCall, type CallResult, type PauseBody, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
 import { TEMP_FILES_RULE, leftFilesOf } from './temp-files.js';
@@ -2833,6 +2833,10 @@ export class FlowEngine extends EventEmitter {
       times.push(check.ok ? this.deps.now() : check.resetsAt);
       if (!check.ok && !same) blocked.push({ role, check });
     }
+    if (this.savedOverride(runId, nodeId, call)?.use) {
+      const own = await this.pickFree(nodeId, call);
+      times.push(...('used' in own ? [this.deps.now()] : own.resets));
+    }
     return this.limitPause(call, blocked, earliest(times));
   }
 
@@ -2949,7 +2953,7 @@ export class FlowEngine extends EventEmitter {
     if (!created) return STALE;
     call.onLaunch?.();
     const ticket = call.withAsk ? this.openTicket(run, nodeId, call, attemptId, cwd, guard, registry) : null;
-    brief = join([brief, needAnswersSection(run)]);
+    brief = join([brief, call.commitMessage && !resumed ? neededSection(run.steps[nodeId], call.taskId, call.lane) : '', needAnswersSection(run)]);
     if (call.commitMessage) brief = join([brief, TEMP_FILES_RULE]);
     if (ticket) brief = join([brief, ticket.section]);
     const controller = new AbortController();

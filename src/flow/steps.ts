@@ -833,7 +833,12 @@ async function commitEveryRepo(ctx: StepContext, attemptId: string, message: str
 }
 
 export async function commitAttempt(ctx: StepContext, attemptId: string, message: string, place: Place = placeOf(ctx)): Promise<StepOutcome | null> {
-  const left = ctx.run().steps[ctx.node.id].attempts.find((a) => a.id === attemptId)?.leftFiles ?? [];
+  const own = ctx.run().steps[ctx.node.id];
+  const committing = own.attempts.find((a) => a.id === attemptId);
+  const before = own.attempts.slice(0, committing ? own.attempts.indexOf(committing) : 0);
+  // Nothing of a call that stopped for the person was committed, so the files it named are still there.
+  const left = [...neededCalls({ ...own, attempts: before }, committing?.taskId, committing?.lane), ...(committing ? [committing] : [])]
+    .flatMap((a) => a.leftFiles ?? []);
   if (left.length > 0 && ctx.alive()) {
     const moved = await setFilesAside(ctx.wt, left, {
       cwd: place.worktree, worktrees: place.everyRepo ? ctx.repos.map(({ worktree }) => worktree) : [place.worktree], folder: ctx.runFile(`aside.${attemptId}`),
@@ -912,6 +917,21 @@ function taskFixAssignee(ctx: StepContext, review: TaskReview, task: PlanTask, r
 }
 
 const REPORT_NAME = { implement: '구현', fix: '수정' };
+
+// The calls that stopped for the person since the last one of this task that ended by itself. What they left is not committed yet.
+export function neededCalls(step: StepState, taskId: string | undefined, lane: string | undefined): Attempt[] {
+  const own = step.attempts.filter((a) => !a.side && a.taskId === taskId && a.lane === lane && (a.role === 'implement' || a.role === 'fix')
+    && a.startedAt >= (step.startedAt ?? 0));
+  const done = own.map((a) => a.outcome === 'completed' || a.pendingCommit !== undefined).lastIndexOf(true);
+  return own.slice(done + 1).filter((a) => a.needs);
+}
+
+// For a call that goes on after an answer in a new conversation. Empty when nothing stopped before it.
+export function neededSection(step: StepState, taskId: string | undefined, lane: string | undefined): string {
+  const last = neededCalls(step, taskId, lane).at(-1);
+  if (!last) return '';
+  return `# 앞선 호출이 남긴 것\n이 작업의 앞선 호출이 사용자의 답을 기다리며 멈췄다. 그 호출이 만든 변경은 커밋되지 않은 채 지금 폴더에 있다. 확인하고 이어서 작업한다.${last.report === undefined ? '' : `\n\n## 그 호출의 보고\n${last.report}`}`;
+}
 
 // Told to every call that comes after an answer, so that none asks for the same again.
 export function needAnswersSection(run: FlowRun): string {

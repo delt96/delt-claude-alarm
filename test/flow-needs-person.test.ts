@@ -1,7 +1,9 @@
 import './isolate-home.js';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { linearDef, roleOf, setup, ticketOf, type Fixture } from './helpers/flow-engine-fixture.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { FakeAgent, linearDef, roleOf, setup, ticketOf, type Fixture } from './helpers/flow-engine-fixture.js';
 
 const NEED = '테스트 DB 계정(TEST_DB_USER)이 없음';
 const WITHOUT = 'DB 테스트를 돌리지 못함';
@@ -89,4 +91,42 @@ test('a question the conductor can answer stops nothing, also as plain text', as
     await fx.until(id, (r) => r.status === 'done');
     assert.deepEqual(replies, [{ ok: true, answer: '파란색' }, { ok: true, answer: '파란색' }]);
   }
+});
+
+test('a restart during the call after the answer keeps what the stopped call left', async (t) => {
+  const { fx, id, run, spot } = await blockedRun(t, 'parallel');
+  const { worktree } = run.steps.implement.tasks!.T1;
+  await fx.until(id, (r) => r.steps.implement.tasks!.T2.status === 'merged');
+  fs.writeFileSync(path.join(worktree!, 'made.txt'), 'made');
+  fx.agent.script = (req, role) => (role === 'implement' ? FakeAgent.untilAborted(req) : undefined);
+  await fx.engine.decide(id, { ...spot, action: 'tell' });
+  await fx.until(id, () => built(fx).length === 2);
+  await fx.engine.stop();
+
+  const next = fx.restart();
+  next.wt.seedTask(id, 'T1', run.steps.implement.tasks!.T1.headBefore!);
+  await next.engine.recover();
+  next.agent.script = (_req, role) => (role === 'implement' ? { text: fs.readdirSync(worktree!).join() } : undefined);
+  await next.engine.resolve(id, 'implement', 'retry');
+  const done = await next.until(id, (r) => r.status === 'done');
+  assert.deepEqual(next.wt.taskCreated, [], 'the worktree is not made again');
+  assert.match(done.steps.implement.attempts.filter((a) => a.lane === 'T1' && a.role === 'implement').at(-1)!.report!, /made\.txt/);
+});
+
+test('a new conversation after the answer is told of the changes, and the files the stopped call named stay out', async (t) => {
+  const { fx, id, run, spot } = await blockedRun(t, 'sequential');
+  fs.writeFileSync(path.join(run.worktree!, 'Tmp.java'), 'x');
+  fx.store.update(id, (r) => {
+    const s = r.steps.implement;
+    Object.assign(s.attempts.find((a) => a.needs)!, { leftFiles: ['Tmp.java'], report: '절반을 만들었다' });
+    delete s.taskThreads;
+  });
+  await fx.engine.decide(id, { ...spot, action: 'go_without' });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  const second = built(fx)[1];
+  assert.equal(second.threadRef, undefined);
+  assert.match(second.brief, /# 앞선 호출이 남긴 것[\s\S]*절반을 만들었다/);
+  assert.equal(fs.existsSync(path.join(run.worktree!, 'Tmp.java')), false);
+  assert.deepEqual(done.steps.implement.attempts.flatMap((a) => a.setAside ?? []), ['Tmp.java']);
+  assert.doesNotMatch(fx.agent.calls.filter((c) => roleOf(c) === 'implement').at(-1)!.brief, /# 앞선 호출이 남긴 것/, 'the next task is not told');
 });
