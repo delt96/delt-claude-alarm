@@ -14,10 +14,11 @@ export function countsOf(decision) {
 const repeatsOf = ({ repeats, findingIds }) => (repeats > 0 ? { repeats, ...(repeats === findingIds?.length && { nothingNew: true }) } : {});
 
 const roleOf = ({ ai, model, effort }) => ({ ai, ...(model && { model }), ...(effort && { effort }) });
+const photosIn = (photos) => photos && { photos };
 
 function talkOf(run) {
-  return run.chat.map(({ nodeId, role, text, at, attemptId }, no) => {
-    if (role === 'user') return { key: `say:${no}`, at, type: 'me', text };
+  return run.chat.map(({ nodeId, role, text, photos, at, attemptId }, no) => {
+    if (role === 'user') return { key: `say:${no}`, at, type: 'me', text, ...photosIn(photos) };
     const step = run.steps[nodeId];
     const call = step?.attempts.find(({ id }) => id === attemptId);
     return {
@@ -72,11 +73,11 @@ function countRulings(rulings) {
 
 function decisionsOf(run) {
   return run.decisions.flatMap((decision, no) => {
-    const { at, nodeId, taskId, action, reworkTo, comment, detail, rulings, by, via } = decision;
+    const { at, nodeId, taskId, action, reworkTo, comment, photos, detail, rulings, by, via } = decision;
     const line = { key: `decision:${no}`, at, nodeId, taskId, action, detail };
     if (by === 'auto') return { ...line, type: 'auto' };
     if (by || action === 'review_reject' || action === 'confirm') return [];
-    return { ...line, type: 'person', reworkTo, comment, ...(rulings && { counts: countRulings(rulings) }), ...repeatsOf(decision), ...(via && { via }) };
+    return { ...line, type: 'person', reworkTo, comment, ...photosIn(photos), ...(rulings && { counts: countRulings(rulings) }), ...repeatsOf(decision), ...(via && { via }) };
   });
 }
 
@@ -109,7 +110,7 @@ function questionsOf(run) {
 
 export function timeline(run) {
   return [
-    { key: 'request', at: run.createdAt, type: 'request', text: run.instruction },
+    { key: 'request', at: run.createdAt, type: 'request', text: run.instruction, ...photosIn(run.instructionPhotos) },
     ...talkOf(run),
     ...Object.values(run.steps).flatMap(swapsOf),
     ...documentsOf(run),

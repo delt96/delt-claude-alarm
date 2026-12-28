@@ -11,6 +11,7 @@ import { FlowEngine, type FlowEngineDeps, type LimitChoice } from '../flow/engin
 import { FlowError } from '../flow/errors.js';
 import { defaultModelSources, emptyModels, ModelBook, type AiModels, type ModelSources } from '../flow/models.js';
 import { writeContainedDoc } from '../flow/paths.js';
+import { PHOTO_BYTES_MAX, PhotoStore, photosOf } from '../flow/photos.js';
 import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
 import { isAsking } from '../flow/run-questions.js';
@@ -24,6 +25,7 @@ import { isSafeId } from '../shared/control-protocol.js';
 import { logger } from '../shared/logger.js';
 import type { ChannelMessage, FlowConfigInput } from '../shared/types.js';
 import { isRecord } from '../shared/usage-limits.js';
+import { isPhotoUpload } from './auth.js';
 import { FlowNotices, type FlowNotice } from './flow-notices.js';
 import type { RulingPicks, RulingSpot } from './ruling-message.js';
 import type { RulingFlow } from './telegram-rulings.js';
@@ -68,21 +70,29 @@ function checkFields(body: Body, fields: readonly string[]): void {
   }
 }
 
-export async function readFlowBody(req: IncomingMessage, fields: readonly string[]): Promise<Body> {
+// The rest of a refused body is read and dropped, so the connection can carry the next request.
+async function readBytes(req: IncomingMessage, max: number, tooLarge: string): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) {
-      req.resume();
-      throw bad('요청 본문이 너무 큼');
-    }
+    if (size > max) break;
     chunks.push(chunk);
   }
-  if (size === 0) return {};
+  if (size > max) {
+    // Only after the loop: while the iterator still listens for 'readable', resume() does nothing.
+    req.resume();
+    throw bad(tooLarge);
+  }
+  return Buffer.concat(chunks);
+}
+
+export async function readFlowBody(req: IncomingMessage, fields: readonly string[]): Promise<Body> {
+  const bytes = await readBytes(req, MAX_BODY_BYTES, '요청 본문이 너무 큼');
+  if (bytes.length === 0) return {};
   let value: unknown;
   try {
-    value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    value = JSON.parse(bytes.toString('utf8'));
   } catch {
     throw bad('요청 본문의 JSON이 올바르지 않음');
   }
@@ -100,6 +110,8 @@ function ids(value: unknown, field: string): string[] {
   if (!Array.isArray(value)) throw bad(`${field} 값이 배열이 아님`);
   return value.map((entry) => id(entry, field));
 }
+
+const photoIds = (value: unknown) => (value === undefined ? undefined : ids(value, 'photos'));
 
 function nonblank(value: unknown, field: string): string {
   if (typeof value !== 'string' || isBlank(value)) throw bad(`${field} 값이 비어 있거나 문자열이 아님`);
@@ -185,6 +197,7 @@ export class FlowManager implements RulingFlow {
   private readonly onRun: (run: FlowRun) => void;
   private readonly onRecovered: () => void;
   private readonly store: RunStore;
+  private readonly photos: PhotoStore;
   private readonly catalog: FlowCatalog;
   private readonly engine: FlowEngine;
   private readonly caps: typeof AGENT_CAPS;
@@ -221,6 +234,7 @@ export class FlowManager implements RulingFlow {
     });
     this.policy = new FlowPolicy(config, { models: this.models });
     this.store = new RunStore(path.join(dir, 'runs'));
+    this.photos = new PhotoStore(path.join(dir, 'photos'));
     const policy = () => this.readPolicy();
     this.defFile = path.join(dir, 'definitions.json');
     this.catalog = new FlowCatalog({ file: this.defFile, policy });
@@ -228,7 +242,7 @@ export class FlowManager implements RulingFlow {
     this.caps = options.caps ?? AGENT_CAPS;
     const script = resolveCliScript(path.dirname(fileURLToPath(import.meta.url)));
     this.engine = new FlowEngine({
-      store: this.store, policy, catalog: this.catalog,
+      store: this.store, policy, catalog: this.catalog, photos: this.photos,
       agent: options.agent ?? makeAgentRunner(),
       caps: this.caps,
       aiInstalled: installed,
@@ -245,6 +259,7 @@ export class FlowManager implements RulingFlow {
 
   recover(): void {
     this.recoveryStarted = true;
+    this.photos.sweep();
     void this.engine.recover().catch((err) => {
       this.recoveryProblem = `작업 루틴 복구 실패: ${err instanceof Error ? err.message : String(err)}`;
       logger.error('Flow recovery failed:', err);
@@ -339,13 +354,17 @@ export class FlowManager implements RulingFlow {
         return;
       }
       this.requireWritable();
+      if (isPhotoUpload(req, pathname)) {
+        await this.handleUpload(req, res);
+        return;
+      }
       if (pathname === '/api/flows/ask') {
         await this.handleAsk(req, res);
         return;
       }
       if (pathname === '/api/flows/runs') {
-        const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact } = await readFlowBody(req,
-          ['defId', 'instruction', 'repoId', 'repoIds', 'repoGroupName', 'docDirId', 'startKind', 'priorArtifact']);
+        const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact, photos } = await readFlowBody(req,
+          ['defId', 'instruction', 'repoId', 'repoIds', 'repoGroupName', 'docDirId', 'startKind', 'priorArtifact', 'photos']);
         this.requireWritable();
         const run = await this.engine.start({
           defId: id(defId, 'defId'), instruction: nonblank(instruction, 'instruction'),
@@ -355,6 +374,7 @@ export class FlowManager implements RulingFlow {
           docDirId: id(docDirId, 'docDirId'),
           startKind: startKind === undefined ? undefined : oneOf(startKind, START_KINDS, 'startKind'),
           priorArtifact: priorArtifact === undefined ? undefined : nonblank(priorArtifact, 'priorArtifact'),
+          photos: photoIds(photos),
         });
         json(res, 201, { run });
         return;
@@ -363,7 +383,7 @@ export class FlowManager implements RulingFlow {
       if (!match) throw notFound();
       const runId = id(match[1], 'runId');
       const action = match[2];
-      const fields = action === 'chat' ? ['nodeId', 'text', 'visit']
+      const fields = action === 'chat' ? ['nodeId', 'text', 'visit', 'photos']
         : action === 'chat/confirm' ? ['nodeId', 'visit'] : action === 'resolve' ? ['nodeId', 'action', 'taskId', 'visit']
           : action === 'limit' ? ['nodeId', 'visit', 'taskId', 'action', 'picks', 'on']
             : action === 'question' ? ['text', 'ai', 'model', 'effort'] : action === 'question/stop' ? ['questionId']
@@ -372,9 +392,12 @@ export class FlowManager implements RulingFlow {
       this.requireWritable();
       const chatVisit = () => (body.visit === undefined ? undefined : integer(body.visit, 'visit', 0));
       switch (action) {
-        case 'chat':
-          await this.engine.chatSend(runId, id(body.nodeId, 'nodeId'), nonblank(body.text, 'text'), chatVisit());
+        case 'chat': {
+          const photos = photoIds(body.photos);
+          const said = photos?.length ? text(body.text, 'text') : nonblank(body.text, 'text');
+          await this.engine.chatSend(runId, id(body.nodeId, 'nodeId'), said, chatVisit(), photos);
           break;
+        }
         case 'chat/confirm':
           await this.engine.chatConfirm(runId, id(body.nodeId, 'nodeId'), chatVisit());
           break;
@@ -437,8 +460,8 @@ export class FlowManager implements RulingFlow {
     const result = decisionResult(value);
     try {
       this.requireWritable();
-      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings']);
-      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings } = value;
+      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings', 'photos']);
+      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings, photos } = value;
       if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
       if (rulings !== undefined && !isRulings(rulings)) throw bad('rulings 값이 올바르지 않음');
       await this.engine.decide(id(runId, 'runId'), {
@@ -449,11 +472,34 @@ export class FlowManager implements RulingFlow {
         reworkTo: reworkTo === undefined ? undefined : id(reworkTo, 'reworkTo'),
         ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }),
         ...(rulings !== undefined && { rulings }),
+        ...(photos !== undefined && { photos: photoIds(photos) }),
       });
       return { ...result, ok: true };
     } catch (err) {
       return { ...result, error: publicError(err).error };
     }
+  }
+
+  private async handleUpload(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const bytes = await readBytes(req, PHOTO_BYTES_MAX, '사진은 한 장에 10MB까지 붙일 수 있음');
+    this.requireWritable();
+    this.photos.sweep();
+    json(res, 201, { id: this.photos.save(bytes).id });
+  }
+
+  private sendPhoto(res: ServerResponse, runId: string, photoId: string): void {
+    const run = this.store.get(runId);
+    const photo = run && photosOf(run).find((entry) => entry.id === photoId);
+    if (!run || !photo) throw notFound();
+    let bytes: Buffer;
+    try {
+      bytes = fs.readFileSync(this.photos.file(run.id, photo));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      throw notFound();
+    }
+    res.writeHead(200, { 'Content-Type': photo.mimeType, 'X-Content-Type-Options': 'nosniff' });
+    res.end(bytes);
   }
 
   private async handleAsk(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -547,6 +593,11 @@ export class FlowManager implements RulingFlow {
       const run = this.store.get(runMatch[1]);
       if (!run) throw notFound();
       json(res, 200, { run });
+      return;
+    }
+    const photoMatch = /^\/api\/flows\/photos\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (photoMatch) {
+      this.sendPhoto(res, photoMatch[1], photoMatch[2]);
       return;
     }
     const artifactMatch = /^\/api\/flows\/artifacts\/([^/]+)\/([^/]+)$/.exec(pathname);

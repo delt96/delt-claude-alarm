@@ -1,0 +1,48 @@
+.photos { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+#startPhotos { margin-top: 10px; }
+.ph-list { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; min-width: 0; list-style: none; }
+.ph-list:empty { display: none; }
+#fixBox .ph-list:has(> :nth-child(3)) {
+  max-height: 30vh;
+  max-height: 30dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--control) transparent;
+  margin: -8px -12px -4px -4px;
+  padding: 8px 12px 4px 4px;
+}
+#fixBox .ph-list:has(> :nth-child(3)) .ph-x:focus-visible { outline-offset: -2px; }
+.ph { position: relative; display: flex; flex-direction: column; align-items: flex-start; width: 112px; font-size: var(--fs-s); }
+.ph-pic { width: 112px; height: 70px; padding: 0; overflow: hidden; border: 1px solid var(--border); background: var(--raised); }
+.ph-pic img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.ph-gone { display: block; padding: 4px; color: var(--muted); }
+.ph[data-status="sending"] .ph-pic { opacity: .6; }
+.ph[data-status="failed"] .ph-pic { border-color: var(--bad-text); }
+.ph-name, .ph-state { color: var(--muted); }
+.ph-state:empty { display: none; }
+.ph[data-status="failed"] .ph-state { color: var(--bad-text); }
+/* The button is what a finger can press; the circle is drawn inside it, on the corner of the picture. */
+.ph-x { position: absolute; top: -8px; right: -8px; display: grid; place-items: start end; width: 22px; height: 22px; padding: 0; border: 0; background: none; }
+.ph-x > span { display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--control); border-radius: 50%; background: var(--surface); }
+.ph-x:hover > span { background: var(--raised); }
+.ph-notes { flex-basis: 100%; color: var(--bad-text); }
+.ph-notes:empty { display: none; }
+
+/* Below a message in the history of a run: on its side of the conversation, and on the left in a line of the log. */
+.ent > .sent-photos { grid-column: 2; justify-self: end; justify-content: flex-end; max-width: min(82%, 700px); }
+.ent > .me + .sent-photos { margin-top: 8px; }
+.log-line .sent-photos { margin: 6px 0; }
+
+#photoView { min-width: min(240px, 100vw - 32px); max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: 1px solid var(--control); border-radius: var(--r-card); background: var(--surface); color: var(--text); overflow: hidden; }
+#photoView::backdrop { background: var(--scrim); }
+.photo-view-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 4px 4px 16px; border-bottom: 1px solid var(--rule); }
+#photoViewName { font-size: inherit; font-weight: 650; }
+/* The screen less the margin, the border and the line with the close button. */
+#photoViewImg { display: block; max-width: calc(100vw - 34px); max-height: calc(100vh - 90px); max-height: calc(100dvh - 90px); margin: 0 auto; }
+
+@media (max-width: 720px) {
+  .ph-x { width: 44px; height: 44px; }
+  .ph [data-photo-retry] { min-height: 44px; }
+  .ent > .sent-photos { grid-column: 1; max-width: 92%; }
+}

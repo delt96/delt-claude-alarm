@@ -45,8 +45,8 @@ test('conductorBrief carries the log only on a fresh thread', () => {
   const run = runWith(Array.from({ length: 21 }, (_, i) => entry(i + 1)));
   const start = '지휘 단계다. 이 흐름 실행의 판단을 맡는다. 파일을 만들거나 고치지 않는다. 묻는 것에 정해진 형식으로만 답한다.';
   const question = '# 물음: 다음 수';
-  const fresh = conductorBrief(run, 'failure', question, { fresh: true });
-  const resumed = conductorBrief(run, 'failure', question, { fresh: false });
+  const fresh = conductorBrief(run, 'failure', question, { fresh: true, photos: '' });
+  const resumed = conductorBrief(run, 'failure', question, { fresh: false, photos: '' });
   for (const brief of [fresh, resumed]) {
     assert.ok(brief.startsWith(start));
     assert.match(brief, /# 물음: 다음 수[\s\S]+# 답 형식[\s\S]+decision[\s\S]+reason/);
@@ -56,6 +56,15 @@ test('conductorBrief carries the log only on a fresh thread', () => {
   assert.match(fresh, /- \[failure\] 결정 21 — 이유 21/);
   assert.doesNotMatch(fresh, /결정 1 — 이유 1\n/);
   assert.doesNotMatch(resumed, /# 흐름 실행|# 지금까지의 판단|이유 21/);
+});
+
+test('conductorBrief puts the photos after the run, before the repositories, and after its role on a thread that goes on', () => {
+  const photos = '# 붙인 사진\n- 사진 1: /p/a.png';
+  const run = { ...runWith([]), repos: [{ repoId: 'a' }, { repoId: 'b' }] } as unknown as FlowRun;
+  const fresh = conductorBrief(run, 'failure', '# 물음: 다음 수', { fresh: true, photos });
+  const resumed = conductorBrief(run, 'failure', '# 물음: 다음 수', { fresh: false, photos });
+  assert.ok(fresh.includes(`지금 노드: implement\n\n${photos}\n\n# 참여 저장소\n`), fresh);
+  assert.ok(resumed.includes(`정해진 형식으로만 답한다.\n\n${photos}\n\n# 물음: 다음 수`), resumed);
 });
 
 test('streakCount counts auto decisions at the same spot since the run started or the last person decision', () => {

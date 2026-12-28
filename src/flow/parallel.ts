@@ -220,9 +220,13 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
   if (state.stage !== 'review') {
     const message = `flow: ${task.id} ${task.title}`;
     const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
+    const gone = ctx.photosMissing();
+    if (gone) return gone;
     const note = await taskBriefNote(ctx, tasks, task, task.id);
+    if (typeof note !== 'string') return note;
     const help = await taskHelperNotes(ctx, tasks, task, place);
     if (help === null) return STALE;
+    if (typeof help !== 'string') return help;
     const c = await ctx.callAgent({
       roles, limitKind: 'implement', tier: tier ?? undefined,
       brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskRepoSection(ctx.run(), task.repoId, task.id), taskSection(task), rework, note, help]), writes: true,

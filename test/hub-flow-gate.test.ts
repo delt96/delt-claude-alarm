@@ -94,7 +94,7 @@ test('the old Flow page is gone, and the API stays', async () => {
 });
 
 test('on a flow-enabled hub only the local dashboard socket gets the flow feature; channel sockets keep the old list', async () => {
-  assert.deepEqual(await dashboardFeatures(ON), [...HUB_FEATURES, 'flow', 'flow_cards', 'flow_questions']);
+  assert.deepEqual(await dashboardFeatures(ON), [...HUB_FEATURES, 'flow', 'flow_cards', 'flow_questions', 'flow_photos']);
 
   const ch = await openSocket(ON, '/ws/channel');
   ch.ws.send(JSON.stringify({ type: 'register', session: { id: 'flow-gate-ch', name: 'ch', status: 'idle', connectedAt: 0, lastActivity: 0, cwd: '/w', channelEnabled: true } }));
@@ -184,4 +184,25 @@ test('the definition editor API needs a token and a local request on a flow-enab
     for (const p of writes) assert.equal((await post(port, p)).status, 404, `${port} ${p}`);
   }
   assert.equal((await get(ON, '/api/flows/definitions')).status, 200);
+});
+
+function upload(port: number, headers: Record<string, string> = AUTH): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/api/flows/photos', method: 'POST', agent: false,
+      headers: { ...headers, 'Content-Type': 'application/octet-stream' } }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode ?? 0));
+    });
+    req.on('error', reject);
+    req.end(Buffer.from('GIF89a'));
+  });
+}
+
+test('a photo upload passes the same checks as the rest of the flow API', async () => {
+  for (const port of [OFF, ON, REMOTE]) {
+    assert.equal(await upload(port, {}), 401, `${port} without a token`);
+    assert.equal(await upload(port, { ...COOKIE, Origin: 'http://example.test' }), 403, `${port} from another origin`);
+  }
+  for (const port of [OFF, REMOTE]) assert.equal(await upload(port), 404, `${port}`);
+  assert.equal(await upload(ON, { ...COOKIE, Origin: `http://127.0.0.1:${ON}` }), 201);
 });

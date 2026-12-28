@@ -15,8 +15,9 @@ import { RunStore } from '../src/flow/run-store.js';
 import { BRIEF_HEAD, EXECUTORS, commitBase, reworkNotes } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
 import { markFormatLine } from '../src/flow/tiers.js';
-import type { ConductorSetup, FlowRun, HelperRule, ImplementSetup, Pause, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
+import type { ConductorSetup, FlowDefinition, FlowRun, HelperRule, ImplementSetup, Pause, Photo, RoleList, StepNode, TaskReview, TierSetup } from '../src/flow/types.js';
 import type { ProcessIdentity } from '../src/codex/transport.js';
+import { writeJsonAtomic } from '../src/shared/json-file.js';
 import {
   ALL_CAPS, COMBOS, PLAN_TEXT, FakeAgent, deferred, emptyStep, linearDef, rejectsWith, roleOf, seedRun, settle, setup, ticketOf,
   type Script, type SetupOptions,
@@ -4801,4 +4802,414 @@ test('an answer to a stop that has gone is refused', async (t) => {
   await fx.until(id, (r) => (r.steps.chat.pause?.visit ?? 0) > visit);
   await assert.rejects(fx.engine.chatSend(id, 'chat', '늦은 말', visit), /정지가 바뀌었음/);
   await assert.rejects(fx.engine.chatConfirm(id, 'chat', visit), /정지가 바뀌었음/);
+});
+
+const png = (id: string) => `${id}.png`;
+const idsOf = (photos?: Photo[]) => photos?.map(({ id }) => id);
+
+// The run file cannot be written while `failing` is on.
+function failingStore() {
+  const disk = { failing: false };
+  const storeWrite: typeof writeJsonAtomic = (...args) => {
+    if (disk.failing) throw new Error('disk full');
+    return writeJsonAtomic(...args);
+  };
+  return { disk, storeWrite };
+}
+
+async function atApproval(fx: ReturnType<typeof setup>) {
+  const { id } = await fx.start({ defId: 'sdd' });
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'approve');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'approve');
+  return { id, pause, decision: { nodeId: 'approve', visit: pause.visit, artifactVersion: pause.artifactVersion } };
+}
+
+test('a start keeps its photos in the order they were sent and empties pending', async (t) => {
+  const fx = setup(t);
+  const sent = [fx.attach('first'), fx.attach('second')].sort().reverse();
+  const waiting = fx.attach('not sent');
+  const run = await fx.start({ photos: sent });
+  assert.deepEqual(idsOf(run.instructionPhotos), sent);
+  assert.deepEqual(run.instructionPhotos!.map(({ mimeType }) => mimeType), ['image/png', 'image/png']);
+  assert.deepEqual(fx.get(run.id).instructionPhotos, run.instructionPhotos);
+  assert.deepEqual(fx.photoFiles(run.id), sent.map(png).sort());
+  assert.deepEqual(fx.photoFiles('pending'), [png(waiting)]);
+
+  for (const photos of [undefined, []]) {
+    const plain = await fx.start({ photos });
+    assert.equal('instructionPhotos' in plain, false);
+    assert.equal(fs.existsSync(path.join(fx.photosDir, plain.id)), false);
+  }
+});
+
+test('overlapping single-repository starts cannot use the same pending photo', async (t) => {
+  const fx = setup(t);
+  const photo = fx.attach();
+  const gate = deferred();
+  fx.wt.createGate = gate.promise;
+  const first = fx.start({ photos: [photo] });
+  const second = rejectsWith(fx.start({ photos: [photo] }), 'conflict', /다른 실행에서 사용 중인 사진/);
+  gate.resolve();
+  const [run] = await Promise.all([first, second]);
+  assert.deepEqual(fx.store.list().map(({ id }) => id), [run.id]);
+  assert.deepEqual(fs.readdirSync(fx.photosDir).filter((name) => name !== 'pending'), [run.id]);
+  assert.deepEqual([fx.photoFiles(run.id), fx.photoFiles('pending')], [[png(photo)], []]);
+});
+
+test('a chat or rejection cannot use a pending photo claimed by a start', async (t) => {
+  const fx = setup(t);
+  const { id: chatId } = await fx.start();
+  await fx.pauseOf(chatId, 'chat');
+  const { id: approvalId, decision } = await atApproval(fx);
+  const chat = fx.get(chatId).chat;
+  const decisions = fx.get(approvalId).decisions;
+  const photo = fx.attach();
+  const gate = deferred();
+  fx.wt.createGate = gate.promise;
+  const starting = fx.start({ photos: [photo] });
+
+  try {
+    await rejectsWith(fx.engine.chatSend(chatId, 'chat', '이렇게', fx.pause(chatId).visit, [photo]), 'conflict', /다른 실행에서 사용 중인 사진/);
+    await rejectsWith(fx.engine.decide(approvalId, { ...decision, action: 'reject', comment: '다시', photos: [photo] }), 'conflict', /다른 실행에서 사용 중인 사진/);
+    assert.deepEqual(fx.get(chatId).chat, chat);
+    assert.deepEqual(fx.get(approvalId).decisions, decisions);
+    assert.deepEqual([fx.photoFiles(chatId), fx.photoFiles(approvalId), fx.photoFiles('pending')], [[], [], [png(photo)]]);
+  } finally {
+    gate.resolve();
+    await starting;
+  }
+});
+
+test('a start that fails keeps its photos in pending, so the same ids start again', async (t) => {
+  const fx = setup(t);
+  const photos = [fx.attach()];
+  fx.wt.createError = new Error('disk full');
+  await assert.rejects(fx.start({ photos }), /disk full/);
+  const [closed] = fx.store.list();
+  assert.equal(closed.status, 'aborted');
+  assert.deepEqual(idsOf(closed.instructionPhotos), photos);
+  assert.deepEqual(fx.photoFiles(closed.id), photos.map(png));
+  assert.deepEqual(fx.photoFiles('pending'), photos.map(png));
+
+  fx.wt.createError = null;
+  const run = await fx.start({ photos });
+  assert.deepEqual(fx.photoFiles(run.id), photos.map(png));
+  assert.deepEqual(fx.photoFiles('pending'), []);
+});
+
+test('a start cancelled or stopped on the way keeps its photos in pending', async (t) => {
+  for (const end of ['cancel', 'stop'] as const) {
+    const fx = setup(t);
+    const gate = deferred();
+    fx.wt.createGate = gate.promise;
+    const photos = [fx.attach()];
+    const starting = fx.start({ photos });
+    const [{ id }] = fx.store.list();
+    const ending = end === 'cancel' ? fx.engine.cancel(id) : fx.engine.stop();
+    gate.resolve();
+    assert.equal((await starting).status, end === 'cancel' ? 'cancelled' : 'aborted');
+    await ending;
+    assert.deepEqual(fx.photoFiles('pending'), photos.map(png), end);
+    assert.deepEqual(fx.photoFiles(id), photos.map(png), end);
+  }
+});
+
+test('a start that is refused or whose record cannot be written leaves no copy', async (t) => {
+  const { disk, storeWrite } = failingStore();
+  const fx = setup(t, { storeWrite });
+  const photos = [fx.attach()];
+  await rejectsWith(fx.start({ photos, instruction: ' ' }), 'bad_request', /작업 지시가 비어/);
+  await rejectsWith(fx.start({ photos: [...photos, 'gone'] }), 'bad_request', /사진을 다시 붙여야 함/);
+  disk.failing = true;
+  await assert.rejects(fx.start({ photos }), /disk full/);
+  assert.equal(fx.engine.hasLiveWork(), false);
+  assert.deepEqual(fx.store.list(), []);
+  assert.deepEqual(fs.readdirSync(fx.photosDir), ['pending']);
+  assert.deepEqual(fx.photoFiles('pending'), photos.map(png));
+  disk.failing = false;
+  assert.deepEqual(idsOf((await fx.start({ photos })).instructionPhotos), photos);
+});
+
+test('a chat answer takes photos, alone or with a text', async (t) => {
+  const fx = setup(t);
+  const { id } = await fx.start();
+  const said = async (text: string, photos?: string[]) => {
+    await fx.pauseOf(id, 'chat');
+    await fx.engine.chatSend(id, 'chat', text, fx.pause(id).visit, photos);
+    return fx.get(id).chat.findLast(({ role }) => role === 'user')!;
+  };
+  for (const text of ['', ' \u00a0\u3000']) {
+    for (const photos of [undefined, []]) await rejectsWith(said(text, photos), 'bad_request', /메시지가 비어/);
+    const photo = fx.attach();
+    const message = await said(text, [photo]);
+    assert.equal(message.text, '');
+    assert.deepEqual(idsOf(message.photos), [photo]);
+    assert.ok(fx.photoFiles(id).includes(png(photo)));
+    assert.deepEqual(fx.photoFiles('pending'), []);
+  }
+  const photo = fx.attach();
+  const both = await said(' 이 화면 ', [photo]);
+  assert.deepEqual([both.text, idsOf(both.photos)], [' 이 화면 ', [photo]]);
+  assert.equal('photos' in await said('글만'), false);
+  await fx.pauseOf(id, 'chat');
+  await rejectsWith(fx.engine.chatSend(id, 'chat', 3 as unknown as string, undefined, [fx.attach()]), 'bad_request', /메시지가 비어/);
+});
+
+test('a chat answer that cannot be saved keeps its photo in pending and leaves no copy', async (t) => {
+  const { disk, storeWrite } = failingStore();
+  const fx = setup(t, { storeWrite });
+  const first = fx.attach();
+  const { id } = await fx.start({ photos: [first] });
+  await fx.pauseOf(id, 'chat');
+  const { visit } = fx.pause(id);
+  const photo = fx.attach();
+  disk.failing = true;
+  await assert.rejects(fx.engine.chatSend(id, 'chat', '', visit, [photo]), /disk full/);
+  disk.failing = false;
+  assert.deepEqual(fx.photoFiles('pending'), [png(photo)]);
+  assert.deepEqual(fx.photoFiles(id), [png(first)], 'the photos of an earlier message stay');
+  await rejectsWith(fx.engine.chatSend(id, 'chat', '', visit + 1, [photo]), 'conflict', /정지가 바뀌었음/);
+  assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [[png(photo)], [png(first)]]);
+  await fx.engine.chatSend(id, 'chat', '', visit, [photo]);
+  assert.deepEqual(fx.photoFiles(id), [first, photo].map(png).sort());
+});
+
+test('a photo already sent in the run is refused, also while its pending file is still there', async (t) => {
+  const fx = setup(t);
+  const { id, decision } = await atApproval(fx);
+  const photo = fx.attach('original');
+  await fx.engine.decide(id, { ...decision, action: 'reject', comment: '다시', reworkTo: 'chat', photos: [photo] });
+  await fx.pauseOf(id, 'chat');
+  const { chat, decisions } = fx.get(id);
+  const copy = path.join(fx.photosDir, id, png(photo));
+  const kept = fs.readFileSync(copy);
+  const again = () => fx.engine.chatSend(id, 'chat', '또', fx.pause(id).visit, [photo]);
+  await rejectsWith(again(), 'bad_request', /사진을 다시 붙여야 함/);
+
+  const left = path.join(fx.photosDir, 'pending', png(photo));
+  fs.writeFileSync(left, Buffer.concat([kept, Buffer.from('changed')]));
+  await rejectsWith(again(), 'bad_request', /이미 보낸 사진/);
+  assert.deepEqual(fx.get(id).chat, chat);
+
+  await fx.confirmChat(id);
+  await fx.pauseOf(id, 'approve');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'approve');
+  await rejectsWith(fx.engine.decide(id, {
+    nodeId: 'approve', visit: pause.visit, action: 'reject', comment: '다시', photos: [photo],
+  }), 'bad_request', /이미 보낸 사진/);
+  assert.deepEqual(fx.pause(id), pause);
+  assert.equal(fx.get(id).decisions.filter(({ action }) => action === 'reject').length, decisions.filter(({ action }) => action === 'reject').length);
+  assert.deepEqual(fs.readFileSync(copy), kept);
+});
+
+test('a rejection keeps its photos and the document it is about', async (t) => {
+  const { disk, storeWrite } = failingStore();
+  const fx = setup(t, { storeWrite });
+  const { id, pause, decision } = await atApproval(fx);
+  const photo = fx.attach();
+  const reject = { ...decision, action: 'reject' as const, comment: '이렇게', photos: [photo] };
+  await rejectsWith(fx.engine.decide(id, { ...reject, comment: ' ' }), 'bad_request', /사유/);
+  disk.failing = true;
+  await assert.rejects(fx.engine.decide(id, reject), /disk full/);
+  disk.failing = false;
+  assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [[png(photo)], []]);
+  await fx.engine.decide(id, reject);
+  const saved = fx.get(id).decisions.at(-1)!;
+  assert.deepEqual([saved.action, idsOf(saved.photos), saved.artifactId], ['reject', [photo], pause.artifactId]);
+  assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [[], [png(photo)]]);
+
+  await fx.until(id, (r) => r.steps.approve.pause?.kind === 'approve' && r.steps.approve.pause.visit > pause.visit);
+  const next = fx.pause(id);
+  assert.ok(next.kind === 'approve');
+  await fx.engine.decide(id, { nodeId: 'approve', visit: next.visit, action: 'reject', comment: '글만' });
+  const plain = fx.get(id).decisions.at(-1)!;
+  assert.deepEqual([plain.artifactId, 'photos' in plain], [next.artifactId, false]);
+  assert.notEqual(plain.artifactId, saved.artifactId);
+});
+
+test('photos on any decision but a rejection of a step are refused and change nothing', async (t) => {
+  const fx = setup(t);
+  const { id, pause, decision } = await atApproval(fx);
+  const photos = [fx.attach()];
+  const refused = async (d: object) => {
+    const before = fx.get(id);
+    await rejectsWith(fx.engine.decide(id, { ...decision, photos, ...d } as Parameters<typeof fx.engine.decide>[1]), 'bad_request', /사진은 고칠 점에만/);
+    assert.deepEqual(fx.get(id), before);
+  };
+  for (const action of ['approve', 'proceed', 'continue', 'release', 'loop_more']) await refused({ action });
+  await refused({ action: 'rework_task', taskId: 'T1' });
+  await refused({ action: 'reject', comment: '다시', taskId: 'T1' });
+  assert.deepEqual(fx.pause(id), pause);
+  await fx.engine.cancel(id);
+  await refused({ action: 'release', visit: fx.get(id).pauseSeq });
+  assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(id)], [photos.map(png), []]);
+});
+
+const PHOTO_SECTION = '# 붙인 사진\n';
+const GONE = /^붙인 사진 파일이 없음/;
+
+// Takes a copy of a run away and gives it back.
+function hidden(fx: ReturnType<typeof setup>, runId: string, photo: string) {
+  const file = path.join(fx.photosDir, runId, png(photo));
+  return { file, hide: () => fs.renameSync(file, `${file}.away`), back: () => fs.renameSync(`${file}.away`, file) };
+}
+
+test('photos: a conversation that goes on is given those of the new message only, and a new one all of them', async (t) => {
+  const fx = setup(t);
+  const [first, second] = [fx.attach('first'), fx.attach('second')];
+  const { id } = await fx.start({ photos: [first] });
+  const say = async (text: string, photos?: string[]) => {
+    await fx.pauseOf(id, 'chat');
+    const { visit } = fx.pause(id);
+    await fx.engine.chatSend(id, 'chat', text, visit, photos);
+    await fx.until(id, (r) => (r.steps.chat.pause?.visit ?? 0) > visit);
+    return fx.agent.calls.at(-1)!;
+  };
+  const opening = await say('첫 말');
+  assert.match(opening.brief, /## 요청: 할 일\n- 사진 1: /);
+  const only = await say('', [second]);
+  const { nodes } = fx.get(id).definition;
+  const { label } = nodes.find((node) => node.id === 'chat')!;
+  const file = path.join(fx.photosDir, id, png(second));
+  assert.match(only.brief, /^\(사진만 보냄\)\n\n# 붙인 사진\n/);
+  assert.ok(only.brief.endsWith(`\n\n## ${label}의 대화: (사진만 보냄)\n- 사진 1: ${file}`), only.brief);
+  assert.doesNotMatch(only.brief, /## 요청:/);
+  assert.ok(only.readDirs.includes(path.join(fx.photosDir, id)), JSON.stringify(only.readDirs));
+  assert.equal(fx.get(id).chat.at(-2)!.text, '');
+  assert.equal((await say('글만')).brief, '글만');
+
+  // No thread to go on with: the next call is told everything again.
+  await fx.pauseOf(id, 'chat');
+  fx.store.update(id, (r) => { delete r.steps.chat.threadRef; });
+  const fresh = await say('', [fx.attach('third')]);
+  assert.match(fresh.brief, /# 지금까지의 대화\n[\s\S]*## 사용자\n\(사진만 보냄\)\n/);
+  assert.match(fresh.brief, /## 요청: 할 일\n- 사진 1: [\s\S]*의 대화: \(사진만 보냄\)\n- 사진 1: /);
+  assert.ok(fresh.brief.endsWith('# 사용자 메시지\n(사진만 보냄)'), fresh.brief);
+});
+
+test('photos: a file that is gone stops the step before any AI is called, and it goes on once the file is back', async (t) => {
+  const fx = setup(t);
+  const photo = fx.attach();
+  const { id } = await fx.start({ photos: [photo] });
+  await fx.pauseOf(id, 'chat');
+  const copy = hidden(fx, id, photo);
+  copy.hide();
+  const before = fx.agent.calls.length;
+  await fx.engine.chatSend(id, 'chat', '봐 줘');
+  await fx.pauseOf(id, 'failure');
+  const pause = fx.pause(id);
+  assert.ok(pause.kind === 'failure');
+  assert.match(pause.error, GONE);
+  assert.ok(pause.error.includes(copy.file), pause.error);
+  assert.equal(fx.agent.calls.length, before);
+  assert.equal(fx.get(id).steps.chat.attempts.length, before);
+
+  copy.back();
+  await fx.engine.resolve(id, 'chat', 'retry');
+  await fx.pauseOf(id, 'chat');
+  assert.equal(fx.agent.calls.length, before + 1);
+});
+
+const PHOTO_HELP: HelperRule = { when: [[{ kind: 'deps', op: 'gte', value: 0 }]], roles: [{ ...CODEX_M }], task: '조사' };
+
+function preparedDef(mode: 'sequential' | 'parallel'): FlowDefinition {
+  return {
+    ...linearDef('prepared', [
+      { id: 'plan', kind: 'write', roles: [{ ...CODEX_M }], write: { plan: true } },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode, helpers: [PHOTO_HELP] } },
+    ], [['approve', 'plan']]),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+}
+
+const isNote = (req: AgentRequest) => req.brief.includes('# 물음: 작업 브리프 보강');
+
+// when: the files go before the step, while the conductor writes the note, or while the helper answers.
+for (const mode of ['sequential', 'parallel'] as const) {
+  for (const when of ['before', 'note', 'helper'] as const) {
+    test(`photos: a ${mode} task stores nothing asked for while its files are gone (${when})`, async (t) => {
+      const def = preparedDef(mode);
+      const fx = setup(t, { defs: [def] });
+      const photo = fx.attach();
+      let copy: ReturnType<typeof hidden>;
+      let armed = when !== 'before';
+      fx.agent.script = (req, role) => {
+        if (armed && (when === 'note' ? isNote(req) : role === 'helper')) {
+          armed = false;
+          copy.hide();
+        }
+        if (role === 'conductor') return { text: JSON.stringify(isNote(req) ? { addition: '메모' } : { decision: 'person', reason: '' }) };
+        return undefined;
+      };
+      const { id } = await fx.start({ defId: def.id, photos: [photo] });
+      copy = hidden(fx, id, photo);
+      await fx.pauseOf(id, 'approve');
+      if (when === 'before') copy.hide();
+      const planned = fx.agent.calls.length;
+      await fx.approve(id);
+      const taskPause = () => {
+        const step = fx.get(id).steps.implement;
+        return mode === 'parallel' ? step.tasks?.T1?.pause : step.pause;
+      };
+      // The conductor is asked about the failure too; with the files gone it is not called, and its opinion says why.
+      await fx.until(id, () => taskPause()?.opinion !== undefined);
+      const pause = taskPause()!;
+      assert.ok(pause.kind === 'failure', JSON.stringify(pause));
+      assert.match(pause.error, GONE);
+      assert.ok(pause.error.includes(copy.file), pause.error);
+      const asked = fx.agent.calls.slice(planned).map((req) => (isNote(req) ? 'note' : roleOf(req)));
+      assert.deepEqual(asked, { before: [], note: ['note'], helper: ['note', 'helper'] }[when]);
+      const step = fx.get(id).steps.implement;
+      assert.deepEqual([step.briefNotes, step.helperNotes], [when === 'helper' ? { T1: '메모' } : undefined, undefined]);
+
+      copy.back();
+      const before = fx.agent.calls.length;
+      await fx.engine.resolve(id, 'implement', 'retry', mode === 'parallel' ? { taskId: 'T1', visit: pause.visit } : undefined);
+      await fx.until(id, (r) => r.status === 'done');
+      const later = fx.agent.calls.slice(before);
+      assert.equal(later.filter(isNote).length, when === 'helper' ? 1 : 2);
+      assert.equal(later.filter((req) => roleOf(req) === 'helper').length, 2);
+      for (const req of later.filter((call) => roleOf(call) === 'implement')) assert.doesNotMatch(req.brief, /도움 호출 실패/);
+    });
+  }
+}
+
+test('photos: a model asked in the middle of a task is told of them, and of a file that is gone', async (t) => {
+  const def = askDef('asked-photos', { askLimit: 5 }, { roles: [{ ...CLAUDE_M }] });
+  const fx = setup(t, { defs: [def] });
+  const release = deferred<Partial<AgentResult>>();
+  let building: AgentRequest | undefined;
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    building = req;
+    return release.promise;
+  };
+  const photo = fx.attach();
+  const { id } = await fx.start({ defId: def.id, photos: [photo] });
+  await fx.waitFor(() => building !== undefined);
+  const ask = (helper: string) => fx.engine.ask({ ticket: ticketOf(building!)!, helper, brief: '버튼 색은?' }, anySignal());
+
+  assert.equal((await ask('design')).ok, true);
+  const helper = fx.agent.calls.at(-1)!;
+  assert.ok(helper.brief.startsWith(`${BRIEF_HEAD.helper}\n\n${PHOTO_SECTION}`), helper.brief);
+  assert.ok(helper.brief.endsWith('# 질문\n버튼 색은?'), helper.brief);
+  assert.ok(helper.readDirs.includes(path.join(fx.photosDir, id)), JSON.stringify(helper.readDirs));
+  await ask('conductor');
+  assert.ok(fx.agent.calls.at(-1)!.brief.includes(PHOTO_SECTION));
+
+  const copy = hidden(fx, id, photo);
+  copy.hide();
+  const before = fx.agent.calls.length;
+  for (const name of ['design', 'conductor']) {
+    const reply = await ask(name);
+    assert.ok(!reply.ok && reply.error.includes(copy.file) && !reply.error.includes('권한'), JSON.stringify(reply));
+  }
+  assert.equal(fx.agent.calls.length, before);
+  copy.back();
+  release.resolve({});
+  await fx.until(id, (r) => r.status === 'done');
 });

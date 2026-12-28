@@ -3,6 +3,7 @@ import { mainPathOf, nodeOf, rolesOfNode } from './flow-model.js';
 import { runBlockedReasons } from './flow-rules.js';
 import { stepRoleText } from './flow-text.js';
 import { t } from './i18n.js';
+import { drawPhotos, idsOf, photosReady, startPlace, takePhotoClick, withoutSent } from './photos.js';
 import { lock } from './presses.js';
 import { refresh } from './render.js';
 import { drawRepoAdd, dropRepoAdd, initRepoAdd } from './repo-add.js';
@@ -95,16 +96,17 @@ function repoProblems(meta) {
 
 // What Start would send, or null while it cannot start
 function startBody() {
-  const { newRun: { defId, docDirId, starting, recheck }, routineMeta: { value: meta, reading } } = state;
+  const { newRun: { defId, docDirId, starting, recheck, photos }, routineMeta: { value: meta, reading } } = state;
   const instruction = $('#startRequest').value;
-  if (starting || (recheck && reading) || !meta || !instruction.trim() || !startableIds(meta).includes(defId)) return null;
+  if (starting || (recheck && reading) || !meta || !instruction.trim() || !startableIds(meta).includes(defId) || !photosReady(photos)) return null;
+  const attached = photos.length ? { photos: idsOf(photos) } : {};
   const repoIds = inListOrder(meta, checkedRepos());
   // One that was just added is not in the list yet.
   if (!repoIds.length || repoIds.length < checkedRepos().length || repoProblems(meta).length) return null;
   if (!meta.docDirs.includes(docDirId)) return null;
-  if (repoIds.length === 1) return { defId, instruction, repoId: repoIds[0], docDirId };
+  if (repoIds.length === 1) return { defId, instruction, repoId: repoIds[0], docDirId, ...attached };
   const group = chosenGroup(meta);
-  return { defId, instruction, repoIds, ...(group && { repoGroupName: group.name }), docDirId };
+  return { defId, instruction, repoIds, ...(group && { repoGroupName: group.name }), docDirId, ...attached };
 }
 
 function drawNotes({ value: meta, error }) {
@@ -209,6 +211,13 @@ function drawBusy() {
   });
 }
 
+function drawAttached() {
+  const { photos, photoNotices } = state.newRun;
+  const root = $('#startPhotos');
+  drawPhotos(root, photos, { notices: photoNotices });
+  root.hidden = !state.canAttachPhotos && !photos.length && !photoNotices.length;
+}
+
 function drawStart() {
   const { starting, error } = state.newRun;
   lock($('#startGo'), startBody() === null);
@@ -231,6 +240,7 @@ export function drawNewRoutine() {
   drawRepos(meta);
   drawNaming(meta);
   drawBusy();
+  drawAttached();
   const { docDirId, docsShown } = state.newRun;
   drawSelect($('#startDoc'), meta?.docDirs ?? [], docDirId);
   $('#startDocs').hidden = !(meta?.docDirs.length > (docsShown ? 0 : 1));
@@ -298,6 +308,7 @@ async function start() {
   const { newRun } = state;
   const body = startBody();
   if (!body) return;
+  const { photoNotices } = newRun;
   const last = { defId: body.defId, repoIds: body.repoIds ?? [body.repoId], groupId: newRun.groupId, docDirId: body.docDirId };
   Object.assign(newRun, { starting: true, error: null });
   refresh('new');
@@ -308,6 +319,8 @@ async function start() {
     saveLast(last);
     newRun.docsShown = false;
     if (box.value === body.instruction) box.value = '';
+    newRun.photos = withoutSent(newRun.photos, body.photos ?? []);
+    newRun.photoNotices = newRun.photoNotices.filter((notice) => !photoNotices.includes(notice));
   }
   refresh('new');
   const isHere = state.view === 'new' && !$('#newRoutine').hidden && !state.reader;
@@ -362,6 +375,7 @@ export function initNewRoutine() {
   });
   initRepoAdd('new', { root: $('#startRepoAdd'), saved: () => [], add: addRepo });
   $('#startRequest').addEventListener('input', drawStart);
+  $('#startPhotos').addEventListener('click', (event) => takePhotoClick(event, startPlace()));
   $('#startRoutines').addEventListener('click', ({ target }) => {
     if (target.closest('[data-settings]')) return void openSettings('routine');
     const radio = target.closest('[role="radio"]:not([aria-disabled])');
