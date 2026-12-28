@@ -88,25 +88,26 @@ function documentsHtml(documents) {
     ? `${title.trim() ? `${esc(title)} ` : ''}<code>${esc(path)}</code>` : readableHtml(copyId, title.trim() || path))));
 }
 
-/** What the AI had said in a call that stopped: the hub keeps it with what was decided then. */
+/** What the AI had said last, which the hub keeps with what was decided then. */
 export function askedHtml(run, { reason, tests = [] } = {}) {
   const said = [tests.length > 0 && testsHtml(run, { tests, unchecked: [] }), reason?.trim() && `<span class="lines">${esc(reason)}</span>`].filter(Boolean);
-  return said.length ? factHtml(t('push.asked'), lines(said)) : '';
+  // The hub keeps a reason only of an answer that had stopped.
+  return said.length ? factHtml(t(reason === null ? 'push.askedDone' : 'push.asked'), lines(said)) : '';
 }
 
 // older: a note that stands above what the result says, or nothing
-function resultRows(run, result, documents, { isPushing = false, readId, older } = {}) {
+function resultParts(run, result, documents, { isPushing = false, readId, older } = {}) {
   // Without merges the hub has not looked at the work yet.
   const { answer, merges, review = { verdict: 'none', findings: 0 } } = result;
   const hasTests = answer.tests.length + answer.unchecked.length > 0;
   const made = merges?.filter((one) => one.made && (one.made.count > 0 || one.made.edited)) ?? [];
   const isTestDoc = !isPushing && documents.length === 1 && documents[0].copyId !== undefined;
-  return [
-    merges && (!isPushing || merges.some(({ merged }) => merged)) && factHtml(t('push.main'), lines([older, mergeHtml(run, { merges, review }, isPushing)]), readId === undefined ? '' : readableHtml(readId, t('dock.read'))),
-    made.length > 0 && factHtml(t('push.made'), made.map(madeHtml).join('')),
-    (hasTests || (merges && !isPushing)) && factHtml(t('push.tests'), lines([older, testsHtml(run, answer)]), isTestDoc ? readableHtml(documents[0].copyId, t('push.testDoc')) : ''),
-    documents.length > 0 && !isTestDoc && factHtml(t('push.docs'), documentsHtml(documents)),
-  ].filter(Boolean);
+  return {
+    main: merges && (!isPushing || merges.some(({ merged }) => merged)) && factHtml(t('push.main'), lines([older, mergeHtml(run, { merges, review }, isPushing)]), readId === undefined ? '' : readableHtml(readId, t('dock.read'))),
+    made: made.length > 0 && factHtml(t('push.made'), made.map(madeHtml).join('')),
+    tests: (hasTests || (merges && !isPushing)) && factHtml(t('push.tests'), lines([older, testsHtml(run, answer)]), isTestDoc ? readableHtml(documents[0].copyId, t('push.testDoc')) : ''),
+    docs: documents.length > 0 && !isTestDoc && factHtml(t('push.docs'), documentsHtml(documents)),
+  };
 }
 
 function pushTableHtml(push, answer) {
@@ -124,7 +125,7 @@ export function jobResultHtml(run, entry, documents) {
   const isPushing = isPush(nodeOf(run.definition, nodeId));
   const unread = !isPushing && namesOf(push, 'unread');
   const early = isPushing ? [] : push.filter(({ unapproved = [] }) => unapproved.length > 0);
-  const rows = [...resultRows(run, entry, documents, { isPushing }), early.length > 0 && factHtml(t('push.early'), lines(early.map((one) => earlyHtml(run, one)))), unread && factHtml(t('push.target'), note(t('push.remoteUnread', { repos: unread })))].filter(Boolean);
+  const rows = [...Object.values(resultParts(run, entry, documents, { isPushing })), early.length > 0 && factHtml(t('push.early'), lines(early.map((one) => earlyHtml(run, one)))), unread && factHtml(t('push.target'), note(t('push.remoteUnread', { repos: unread })))].filter(Boolean);
   return (rows.length ? factsHtml(rows) : '') + (isPushing && push.length ? pushTableHtml(push, answer) : '');
 }
 
@@ -153,17 +154,18 @@ export function undoneNotes(run, nodeId, { withWhy = false } = {}) {
 
 export const undoneHtml = (run, nodeId, how) => undoneNotes(run, nodeId, how).map(([tone, text]) => toneHtml(tone, text));
 
-const sizeOf = ({ commits, before }) => commits.length + before.length;
+const sizeOf = ({ commits, before, revived = [] }) => commits.length + before.length + revived.length;
 const goesUp = ({ status }) => status !== 'none';
 
-const beforeHtml = ({ before }) => (before.length ? `<div>${note(t('push.beforeTitle'))}</div>${commitsHtml(before)}` : '');
+const partHtml = (title, commits) => (commits.length ? `<div>${note(t(title))}</div>${commitsHtml(commits)}` : '');
 
 function toUpHtml(repo, isOpen) {
-  const { repoId, status, before } = repo;
+  const { repoId, status, commits, before, revived = [] } = repo;
   const n = sizeOf(repo);
   if (!goesUp(repo) || (status === 'pushed' && n === 0)) return `<div>${esc(repoId)} ${muted(t(`push.status.${status}`))}</div>`;
-  const told = dotted([`${esc(repoId)} ${esc(t('detail.repoCommits', { n }))}`, before.length > 0 && note(t('push.before', { n: before.length }))]);
-  return `<div>${told}</div>${isOpen ? commitsHtml(repo.commits) + beforeHtml(repo) : ''}`;
+  const told = dotted([`${esc(repoId)} ${esc(t('detail.repoCommits', { n }))}`, before.length > 0 && note(t('push.before', { n: before.length })),
+    revived.length > 0 && note(t('push.revivedIn', { n: revived.length }))]);
+  return `<div>${told}</div>${isOpen ? commitsHtml(commits) + partHtml('push.beforeTitle', before) + partHtml('push.revivedTitle', revived) : ''}`;
 }
 
 const showHtml = (part, isOpen) => `<button class="txt" type="button" data-show="${part}" aria-expanded="${isOpen}">${esc(t(isOpen ? 'push.hide' : 'push.show'))}</button>`;
@@ -198,21 +200,26 @@ function wayOutHtml({ retest, repos }) {
   return note(t(isMerging ? 'push.unfinishedMerge' : 'push.unfinishedFix'));
 }
 
-function previewRows(run, preview, open = {}) {
-  const { repos } = preview;
+// What the remotes have done since, or did not tell: each speaks against approving at once.
+function remoteNews({ repos }, open = {}) {
+  const listed = (name, part, count, commitsOf, of) => {
+    const own = of.filter((repo) => commitsOf(repo).length > 0);
+    const html = own.map((repo) => `<div>${note(t(count, { repo: repo.repoId, n: commitsOf(repo).length }))}</div>${open[part] ? commitsHtml(commitsOf(repo)) : ''}`);
+    return own.length > 0 && factHtml(t(name), html.join(''), showHtml(part, open[part] === true));
+  };
   const up = repos.filter(goesUp);
-  const moved = up.filter(({ newUpstream }) => newUpstream.length > 0);
-  const unread = up.filter(({ remote }) => remote === null);
-  const movedHtml = [
-    ...moved.map(({ repoId, newUpstream }) => `<div>${note(t('push.newCommits', { repo: repoId, n: newUpstream.length }))}</div>${open.moved ? commitsHtml(newUpstream) : ''}`),
-    ...unread.map(({ repoId, error }) => `<div>${esc(repoId)} ${note(withNote(t('push.status.unread'), error))}</div>`),
-    unread.length ? `<div>${muted(t('push.unreadNote'))}</div>` : '',
-  ].join('');
+  const unread = up.filter(({ remote }) => remote === null).map(({ repoId, error }) => `<div>${esc(repoId)} ${note(withNote(t('push.status.unread'), error))}</div>`);
   return [
-    factHtml(t('push.commits'), repos.map((repo) => toUpHtml(repo, open.commits)).join(''), up.some((repo) => sizeOf(repo) > 0) ? showHtml('commits', open.commits === true) : ''),
-    movedHtml && factHtml(t('push.moved'), movedHtml, moved.length ? showHtml('moved', open.moved === true) : ''),
-  ].filter(Boolean);
+    listed('push.revived', 'revived', 'push.revivedCount', ({ revived = [] }) => revived, repos),
+    listed('push.moved', 'moved', 'push.newCommits', ({ newUpstream }) => newUpstream, up),
+    unread.length > 0 && factHtml(t('push.target'), `${unread.join('')}<div>${muted(t('push.unreadNote'))}</div>`, againHtml()),
+  ];
 }
+
+const upRow = ({ repos }, open = {}) => factHtml(
+  t('push.commits'), repos.map((repo) => toUpHtml(repo, open.commits)).join(''),
+  repos.some((repo) => goesUp(repo) && sizeOf(repo) > 0) ? showHtml('commits', open.commits === true) : '',
+);
 
 /** What stands beside the document that is approved, once it is counted */
 export function pushSum(run, stop) {
@@ -220,15 +227,15 @@ export function pushSum(run, stop) {
   return repos.length ? [t('push.repos', { n: repos.length }), t('detail.repoCommits', { n: repos.reduce((sum, repo) => sum + sizeOf(repo), 0) })] : [];
 }
 
-/** What stands above everything else in an approval before a push: why it is locked, and why it is asked again. */
-export function pushFirstRows(run, stop) {
-  const value = previewOf(waitKey(run.id, stop))?.value;
-  const last = run.decisions.findLast(({ nodeId, active }) => active && nodeId === stop.nodeId);
+// Why it is asked again, and what the AI has not had yet of the person
+function againRows(run, { nodeId }) {
+  const last = run.decisions.findLast((decision) => decision.active && decision.nodeId === nodeId);
+  const answer = run.steps[pushJobAfter(run.definition, nodeId)]?.unheard?.comment;
   return [
-    value && unfinishedRow(run, value.repos, wayOutHtml(value), againHtml()),
     ...(last?.action === 'approval_lapsed'
       ? [factHtml(t('push.lapsed'), lines((last.detail ?? '').split(/ · (?=\S+: )/).map(note))), askedHtml(run, last.asked)] : []),
-  ].filter(Boolean);
+    answer && factHtml(t('push.answered'), lines([`<span class="lines">${esc(answer)}</span>`, muted(t('push.answeredNote'))])),
+  ];
 }
 
 // A step that was skipped after a call can have merged all the same.
@@ -247,16 +254,39 @@ function olderNote({ push = [] }, preview) {
   return changed.length > 0 && note(t('push.older', { repos: changed.map(({ repoId }) => repoId).join(', ') }));
 }
 
-/** The rows of an approval before a push. What was merged and tested is in the run, so it is there before the remotes are read. */
+function testedParts(run, result, preview) {
+  const { job } = result;
+  const older = olderNote(job, preview);
+  const { main, tests, docs } = resultParts(run, job, documentsOf(run, result, job.answer), { readId: result.id, older });
+  const { verdict, noReviewer } = job.review;
+  const mainFirst = verdict === 'left' || noReviewer === true;
+  const testsFirst = Boolean(older) || job.answer.tests.some((test) => test.result === 'fail');
+  return { against: [testsFirst && tests, mainFirst && main], others: [!mainFirst && main, !testsFirst && tests, docs] };
+}
+
+/**
+ * The rows of an approval before a push. against: what speaks against approving, or keeps it locked, which stands above what is
+ * approved. What was merged and tested is in the run, so it is there before the remotes are read.
+ */
 export function pushRows(run, stop) {
   const key = waitKey(run.id, stop);
   const testedIn = retestJobBefore(run.definition, stop.nodeId);
   const result = run.artifacts.findLast(({ active, nodeId, job }) => active && job && nodeId === testedIn);
   const preview = previewOf(key);
-  return [
-    ...(result ? resultRows(run, result.job, documentsOf(run, result, result.job.answer), { readId: result.id, older: olderNote(result.job, preview) }) : [untestedRow(run.steps[testedIn])]),
-    ...(preview?.value ? previewRows(run, preview.value, state.pushOpen[key]) : [unreadPreviewHtml(preview)]),
-  ].filter(Boolean);
+  const value = preview?.value;
+  const open = state.pushOpen[key];
+  const step = run.steps[testedIn];
+  const untested = untestedRow(step);
+  const tested = result ? testedParts(run, result, preview) : step?.job ? { against: [untested], others: [] } : { against: [], others: [untested] };
+  const counted = value ? upRow(value, open) : unreadPreviewHtml(preview);
+  const isBroken = !value && Boolean(preview?.error);
+  return {
+    against: [
+      value && unfinishedRow(run, value.repos, wayOutHtml(value), againHtml()), isBroken && counted, ...againRows(run, stop),
+      ...(value ? remoteNews(value, open) : []), ...tested.against,
+    ].filter(Boolean),
+    others: [...tested.others, !isBroken && counted].filter(Boolean),
+  };
 }
 
 /** The buttons of an approval before a push. It is locked until the person has seen what it is about, and while the hub would refuse it. */
@@ -285,10 +315,11 @@ function placeHtml(run, { repoId, remote }) {
 const earlyHtml = (run, push) => placeHtml(run, push) + unapprovedHtml(push);
 
 /** What the remotes have when an AI task stops because a source folder has changed */
-export function remoteRows(run, { nodeId, pause: { pushedEarly = [] } }) {
+export function remoteRows(run, { nodeId, pause: { pushedEarly = [], lost = [] } }) {
   if (nodeOf(run.definition, nodeId)?.kind !== 'job') return [];
   const undone = undoneHtml(run, nodeId, { withWhy: true });
   return [
+    lost.length > 0 && factHtml(t('push.lost'), lost.map((one) => lostHtml(run, [], one)).join('')),
     pushedEarly.length > 0 && factHtml(t('push.early'), lines([...pushedEarly.map((push) => earlyHtml(run, push)), muted(t('push.earlyLater'))])),
     undone.length > 0 && factHtml(t('push.target'), lines(undone)),
   ].filter(Boolean);

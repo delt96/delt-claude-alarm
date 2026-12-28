@@ -13,20 +13,21 @@ button { cursor: pointer; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; padding: 0 12px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: transparent; font-weight: 500; white-space: nowrap; transition: background-color .15s, border-color .15s; }
-.btn:hover { background: var(--raised); }
-.btn:active { transform: translateY(1px); }
+/* :where() keeps the weight of these rules, which the kinds of buttons below depend on. */
+.btn:where(:not(:disabled, [aria-disabled="true"] *)):hover { background: var(--raised); }
+.btn:where(:not(:disabled, [aria-disabled="true"] *)):active { transform: translateY(1px); }
 .btn.go { border-color: var(--primary); background: var(--primary); color: var(--primary-ink); font-weight: 600; }
-.btn.go:hover { opacity: .88; }
+.btn.go:where(:not(:disabled, [aria-disabled="true"] *)):hover { opacity: .88; }
 .btn.bare { border-color: transparent; color: var(--muted); }
-.btn.bare:hover { color: var(--text); }
+.btn.bare:where(:not(:disabled, [aria-disabled="true"] *)):hover { color: var(--text); }
 .btn.bad { color: var(--bad-text); }
 :is(.btn, .icon):disabled { opacity: .45; cursor: not-allowed; }
 
 .txt { border: 0; background: none; font-weight: 550; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
-.txt:hover { text-decoration-color: currentColor; }
+.txt:where(:not(:disabled, [aria-disabled="true"] *)):hover { text-decoration-color: currentColor; }
 
 .icon { display: inline-grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: var(--r-ctl); background: none; }
-.icon:hover { background: var(--raised); }
+.icon:where(:not(:disabled, [aria-disabled="true"] *)):hover { background: var(--raised); }
 
 .field { width: 100%; padding: 9px 12px; border: 1px solid var(--control); border-radius: var(--r-ctl); background: var(--surface); resize: none; }
 .field::placeholder { color: var(--muted); opacity: 1; }

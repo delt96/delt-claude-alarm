@@ -14,7 +14,7 @@ import { draftOf, drawDraft, fixPlace, initDraft, sendDraft, talkKey, talkPlace,
 import { fillPicks, findingHtml, limitHtml, limitOf, picksOf, waitKey } from './run-limits.js';
 import {
   askLeave, branchRow, endedPushHtml, initPush, isLeaving, isPushApproval, jobStopHtml, leaveActions, leaveHtml, mayAskAgain, pushActions,
-  pushFirstRows, pushRows, pushSum, readPushAgain, remoteRows, togglePushPart, undoneHtml, watchPush,
+  pushRows, pushSum, readPushAgain, remoteRows, togglePushPart, undoneHtml, watchPush,
 } from './run-job.js';
 import { fillRulings, keptGroupsOf, rulingsHtml, splitRulings } from './run-rulings.js';
 import { reviewHistory, timeline } from './run-timeline.js';
@@ -133,7 +133,9 @@ function approveHtml(run, stop) {
     ...(pushes ? pushSum(run, stop).map(esc) : []),
   ]);
   const rows = [factHtml(t('dock.toApprove'), about, readHtml(doc.id, 'btn')), ...historyRows(run, nodeId)];
-  return factsHtml(pushes ? [...pushFirstRows(run, stop), ...rows, ...pushRows(run, stop)] : rows);
+  if (!pushes) return factsHtml(rows);
+  const { against, others } = pushRows(run, stop);
+  return factsHtml([...against, ...rows, ...others]);
 }
 
 const leftHtml = (items) => factsHtml([factHtml(t('dock.left'), `<ul class="left">${items.join('')}</ul>`)]);
@@ -162,7 +164,8 @@ function strayHtml(run, { pause: { repos, foundBy, running } }) {
 function sourceHtml(run, stop) {
   const { repos } = stop.pause;
   const rows = repos ? repos.map(({ repoId, repoPath }) => `<b>${esc(repoId)}</b><br><code>${esc(repoPath)}</code>`) : [`<code>${esc(run.repoPath ?? run.repoId)}</code>`];
-  return `<p>${esc(t('dock.repoNote'))}</p>${factsHtml([...rows.map((row) => factHtml(t('dock.repo'), row)), branchRow(stop), ...remoteRows(run, stop)].filter(Boolean))}`;
+  const isJob = nodeOf(run.definition, stop.nodeId)?.kind === 'job';
+  return `<p>${esc(t(isJob ? 'dock.jobRepoNote' : 'dock.repoNote'))}</p>${factsHtml([...rows.map((row) => factHtml(t('dock.repo'), row)), branchRow(stop), ...remoteRows(run, stop)].filter(Boolean))}`;
 }
 
 // problems counts all of the round, of an AI task only: the result will name that number.
@@ -259,7 +262,9 @@ function stopHtml(run, stop, isMixed) {
   const again = actions.some(({ id, blocked }) => id === 'retry' && !blocked) && mayAskAgain(run, stop) ? `<p class="muted">${esc(t('push.retryAsks'))}</p>` : '';
   const next = isApproval || isTask ? `<span class="muted next">${isApproval ? esc(nextText(run, nodeId, 'dock.approveNext')) : ''}</span>` : '';
   const acts = isApproval && isFixing(run.id, pause.visit) ? '' : `<div class="acts">${actions.map((action, at) => buttonHtml(action, lookOf(action, at, pause), stop)).join('')}${release ? detailsHtml('dock.toRelease', release) : ''}${next}</div>`;
-  return `<div class="ask" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${ownerHtml(run, stop, isMixed)}${STOPS[pause.kind](run, stop)}${!isTask && isLeaving(run, stop) ? leaveHtml(run, stop) : ''}${opinion}${again}${blockedHtml(actions)}${acts}</div>`;
+  // On a phone these may take more of the screen: see css/run.css.
+  const isTall = isPushApproval(run, stop) || (!isApproval && nodeOf(run.definition, nodeId)?.kind === 'job');
+  return `<div class="ask${isTall ? ' tall' : ''}" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${ownerHtml(run, stop, isMixed)}${STOPS[pause.kind](run, stop)}${!isTask && isLeaving(run, stop) ? leaveHtml(run, stop) : ''}${opinion}${again}${blockedHtml(actions)}${acts}</div>`;
 }
 
 function endedHtml(run) {

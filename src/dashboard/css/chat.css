@@ -95,7 +95,7 @@
 .choices { border: 1px solid var(--control); border-radius: var(--r-ctl); }
 .choice { position: relative; display: block; width: 100%; padding: 8px 12px; border: 0; background: none; text-align: left; }
 .choice + .choice { border-top: 1px solid var(--rule); }
-.choice:hover { background: var(--raised); }
+.choice:where(:not(:disabled, [aria-disabled="true"] *)):hover { background: var(--raised); }
 .choice[aria-pressed="true"] { background: var(--active); }
 .choice[aria-pressed="true"]::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 2px; background: var(--focus); }
 .choice b { font-weight: 550; }

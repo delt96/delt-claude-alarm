@@ -21,6 +21,22 @@ const VIEWS = ['chat', 'new', 'routines', 'settings'];
 const shown = (page: any) => VIEWS.filter((name) => !page.$(`#${name}View`).hidden);
 const resize = (page: any, width: number) => page.window.happyDOM.setViewport({ width });
 
+test('a button that cannot be pressed does not answer to the mouse', () => {
+  const sheets = fs.readdirSync(new URL('css/', DASHBOARD)).map((name) => read(`css/${name}`));
+  const guard = ':where(:not(:disabled, [aria-disabled="true"] *))';
+  const pressable = sheets.flatMap((css) => css.split('\n')).filter((row) => row.includes('{'))
+    .flatMap((row) => row.slice(0, row.indexOf('{')).replaceAll(guard, ':not(:disabled)').split(','))
+    .filter((selector) => /\.(btn|icon|txt|choice)\b\S*:(hover|active)/.test(selector));
+  assert.ok(pressable.length >= 9, `the rules are found: ${pressable}`);
+  for (const selector of pressable) assert.ok(selector.includes(':not(:disabled)'), selector);
+});
+
+test('the kinds of a new step open downwards, clear of the bar that stays on top', () => {
+  const kinds = read('css/edit.css').split('\n').filter((row) => row.trim().startsWith('.kinds {'));
+  assert.match(kinds[0], /position: absolute; top: 0;/);
+  assert.ok(kinds.every((row) => !/translate: 0 -/.test(row)));
+});
+
 const box: any = new Window().document.createElement('div');
 
 test('the logo is the connection light', async () => {
