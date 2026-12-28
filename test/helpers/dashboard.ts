@@ -1,4 +1,4 @@
-import { after } from 'node:test';
+import { after, afterEach } from 'node:test';
 import fs from 'node:fs';
 import { Window } from 'happy-dom';
 // @ts-expect-error plain browser module without types
@@ -66,6 +66,13 @@ function closePage() {
 }
 after(closePage);
 
+// happy-dom holds on to every window until it is closed. Closing one empties its document, and the page may still draw
+// after its test has ended, so the windows of a test are closed only once the next page has taken their place.
+let windows: any[] = [];
+let ended: any[] = [];
+afterEach(() => { ended.push(...windows.splice(0)); });
+const closeEnded = () => Promise.all(ended.splice(0).map((window) => window.happyDOM.close()));
+
 export function session(over: object = {}): object {
   const at = Date.now();
   return {
@@ -83,6 +90,7 @@ export async function openDashboard(options: Options = {}) {
   const { language, browser = 'en-US', width = 1440, features = [], sessions = [], storage = {}, greet = () => [] } = options;
   trackTimers();
   const window: any = new Window({ url: 'http://hub.test/', width, height: 900 });
+  windows.push(window);
   const { document } = window;
   document.documentElement.setAttribute('data-theme', 'dark');
   document.body.innerHTML = BODY;
@@ -161,6 +169,7 @@ export async function openDashboard(options: Options = {}) {
   setGlobal('ResizeObserver', FakeResizeObserver);
   setGlobal('WebSocket', FakeSocket);
   setGlobal('fetch', fakeFetch);
+  await closeEnded();
 
   const $ = (selector: string) => document.querySelector(selector);
   const find = (target: any) => {
