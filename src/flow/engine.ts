@@ -206,6 +206,7 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   removeTaskWorktree: worktreeOps.removeTaskWorktree,
   keepTaskBranch: worktreeOps.keepTaskBranch,
   abortLeftoverMerge: worktreeOps.abortLeftoverMerge,
+  mergeOfOthers: worktreeOps.mergeOfOthers,
   isAncestor: worktreeOps.isAncestor,
   mergeCommitOf: worktreeOps.mergeCommitOf,
   findMerge: worktreeOps.findMerge,

@@ -173,6 +173,53 @@ describe('changes outside the tasks of a parallel implementation', { concurrency
     await done(fx, id);
   });
 
+  for (const reverted of [false, true]) {
+    test(`staged content that is in no file is not lost by an approval${reverted ? ', even with the file as it was' : ''}`, async (t) => {
+      const fx = setupMulti(t, { defs: [defOf('parallel')] });
+      fx.agent.script = script([['backend']], {
+        T1: () => {
+          const frontend = wtOf(fx, 'frontend');
+          put(frontend, 'README.md', 'staged\n');
+          git(frontend, 'add', 'README.md');
+          put(frontend, 'README.md', reverted ? 'base\n' : 'newer\n');
+        },
+      });
+      const { id } = await fx.start({ defId: 'parallel' });
+      const first = await strayOf(fx, id, 'T1');
+      const frontend = wtOf(fx, 'frontend');
+      assert.match(first.repos[0].blocked!, /저장소 frontend: 스테이징한 내용이 .*README\.md/);
+      assert.equal(first.repos[0].fileCount, reverted ? 0 : 1);
+      await assert.rejects(accept(fx, id, first.visit, 'T1'), /커밋하고 계속할 수 없음/);
+      assert.equal(git(frontend, 'show', ':README.md'), 'staged');
+
+      git(frontend, 'add', 'README.md');
+      await recheck(fx, id, first.visit, 'T1');
+      if (!reverted) await accept(fx, id, (await strayOf(fx, id, 'T1', first.visit)).visit, 'T1');
+      await done(fx, id);
+      assert.equal(git(frontend, 'show', 'HEAD:README.md'), reverted ? 'base' : 'newer');
+    });
+  }
+
+  test('content staged and changed again after the commit stays staged, and the approval ends once it is dealt with', async (t) => {
+    const fx = setupMulti(t, { defs: [defOf('parallel')] });
+    fx.agent.script = script([['backend']], { T1: () => put(wtOf(fx, 'frontend'), 'shown.txt', 'shown\n') });
+    fx.at('after', 'commitTree', () => {
+      put(wtOf(fx, 'frontend'), 'README.md', 'staged\n');
+      git(wtOf(fx, 'frontend'), 'add', 'README.md');
+      put(wtOf(fx, 'frontend'), 'README.md', 'base\n');
+    });
+    const { id } = await fx.start({ defId: 'parallel' });
+    await accept(fx, id, (await strayOf(fx, id, 'T1')).visit, 'T1');
+    const failed = await fx.until(id, (r) => taskIn(r, 'T1').pause?.kind === 'failure', 60_000);
+    assert.match(JSON.stringify(taskIn(failed, 'T1').pause), /스테이징한 내용이 .*README\.md/);
+    const frontend = wtOf(fx, 'frontend');
+    assert.equal(git(frontend, 'show', ':README.md'), 'staged');
+    git(frontend, 'add', 'README.md');
+    await fx.engine.resolve(id, 'implement', 'retry', { taskId: 'T1', visit: taskIn(failed, 'T1').pause!.visit });
+    await done(fx, id);
+    assert.deepEqual([fx.look(id, 'frontend').commits, fx.look(id, 'frontend').status], [['flow: 확인한 변경 (T1 뒤에 발견)'], []]);
+  });
+
   test('a commit that moves the branch after the last look refuses the one of the hub', async (t) => {
     const fx = setupMulti(t, { defs: [defOf('parallel')] });
     fx.agent.script = script([['backend']], { T1: () => put(wtOf(fx, 'frontend'), 'shown.txt', 'shown\n') });

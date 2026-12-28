@@ -299,18 +299,33 @@ test('reads the working files as a tree without a change to the shared index', a
   assert.deepEqual(found.files, [
     { change: 'added', path: '.gitignore' }, { change: 'deleted', path: 'data.bin' }, { change: 'changed', path: 'tracked.txt' }, { change: 'added', path: '새 폴더/a b.txt' },
   ]);
+  assert.deepEqual(found.stagedOnly, ['tracked.txt']);
   assert.equal(git(repo, 'show', `${found.tree}:tracked.txt`), 'in the worktree\n');
   assert.equal(fs.statSync(index).mtimeMs, old.getTime(), 'the index was not written');
   assert.deepEqual([fs.readFileSync(index), git(repo, 'status', '--porcelain', '-uall')], before);
   assert.deepEqual(temporary(), left);
 
-  // Only the index differs: the working files are what counts.
+  // Only the index differs: what is staged is in no commit and no file.
   git(repo, 'reset', '-q', '--hard');
   git(repo, 'clean', '-fdxq');
   fs.writeFileSync(path.join(repo, 'tracked.txt'), 'staged\n');
   git(repo, 'add', 'tracked.txt');
   fs.writeFileSync(path.join(repo, 'tracked.txt'), 'base text\n');
+  const { files, stagedOnly } = (await readChanges(repo, base))!;
+  assert.deepEqual([files, stagedOnly], [[], ['tracked.txt']]);
+  await assert.rejects(matchIndex(repo, base, base), /tracked\.txt/);
+  assert.equal(git(repo, 'show', ':tracked.txt'), 'staged\n');
+
+  // Taken out of the index only, or staged as the file is now: nothing would be lost.
+  git(repo, 'reset', '-q', '--hard');
+  git(repo, 'rm', '-q', '--cached', 'tracked.txt');
   assert.equal(await readChanges(repo, base), null);
+  git(repo, 'reset', '-q', '--hard');
+  fs.writeFileSync(path.join(repo, '한글 이름.txt'), 'staged\n');
+  git(repo, 'add', '-A');
+  assert.deepEqual((await readChanges(repo, base))!.stagedOnly, []);
+  fs.rmSync(path.join(repo, '한글 이름.txt'));
+  assert.deepEqual((await readChanges(repo, base))!.stagedOnly, ['한글 이름.txt']);
 });
 
 test('commits a tree only while the branch is where it was, without hooks, and leaves the working files', async (t) => {

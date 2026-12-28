@@ -548,6 +548,8 @@ async function recoverTasks(ctx: StepContext, tasks: PlanTask[]): Promise<StepOu
       if (!at.ok) return repoStop(at.problem);
     }
     try {
+      // The check before the next merge asks about it, and the tasks of the other repositories go on.
+      if (isMultiRepo(run) && await ctx.wt.mergeOfOthers(worktree)) continue;
       await ctx.wt.abortLeftoverMerge(worktree);
     } catch (err) {
       return fail(`${isMultiRepo(run) ? `저장소 ${repoId}: ` : ''}실행 worktree에 남은 합치기를 되돌리지 못함: ${messageOf(err)}`);

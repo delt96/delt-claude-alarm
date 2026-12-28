@@ -91,7 +91,7 @@ describe('restarts and broken worktrees in a parallel implementation over severa
     fx.agent.script = script(specs);
     let died = false;
     fx.at('before', 'mergeTask', (() => {
-      git(wtOf(fx, 'backend'), 'merge', '-q', '--no-ff', '--no-commit', `flow/${firstRun(fx)}-T1`);
+      git(wtOf(fx, 'backend'), 'merge', '-q', '--no-ff', '--no-commit', '-m', 'Merge T1: 작업 1', `flow/${firstRun(fx)}-T1`);
       fx.die();
       died = true;
     }), isMergeOf('T1'));
@@ -107,6 +107,37 @@ describe('restarts and broken worktrees in a parallel implementation over severa
     const { head, status, commits } = next.look(id, 'backend');
     assert.deepEqual([commits.toSorted(), status, taskIn(run, 'T1').mergeCommit], [['Merge T1: 작업 1', 'flow: T1 작업 1'], [], head]);
     await cleansUp(next, id);
+  });
+
+  test('a merge that a person is making is still there after the step goes on, and the step asks to finish it', async (t) => {
+    const fx = setupMulti(t, { defs: [defOf()] });
+    const specs: Spec[] = [['backend'], ['frontend']];
+    fx.agent.script = script(specs);
+    let died = false;
+    fx.at('before', 'mergeTask', () => { fx.die(); died = true; }, isMergeOf('T1'));
+    const { id } = await start(fx);
+    await fx.waitFor(() => died, 60_000);
+    const backend = wtOf(fx, 'backend');
+    git(backend, 'checkout', '-q', '-b', 'side');
+    commitFile(backend, 'side.txt', 'side\n');
+    git(backend, 'checkout', '-q', `flow/${id}`);
+    git(backend, 'merge', '-q', '--no-ff', '--no-commit', 'side');
+
+    const next = restartMulti(t, fx);
+    next.agent.script = script(specs);
+    next.store.update(id, (r) => { for (const a of r.steps.implement.attempts) a.termination = 'confirmed'; });
+    await next.engine.recover();
+    await next.engine.resolve(id, 'implement', 'retry');
+    const stop = await strayOf(next, id, 'T1');
+    assert.match(stop.repos[0].blocked!, /저장소 backend: 직접 하던 합치기/);
+    assert.equal(git(backend, 'rev-parse', 'MERGE_HEAD'), git(backend, 'rev-parse', 'side'));
+
+    git(backend, 'commit', '-qm', 'merged by hand');
+    await recheck(next, id, 'T1');
+    await strayOf(next, id, 'T1', stop.visit);
+    await commitChanges(next, id, 'T1');
+    await done(next, id);
+    assert.ok(next.look(id, 'backend').commits.includes('merged by hand'));
   });
 
   test('nothing is merged into a run worktree that is not as the hub made it', async (t) => {

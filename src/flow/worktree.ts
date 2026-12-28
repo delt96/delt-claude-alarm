@@ -714,20 +714,43 @@ export async function mergeTask(
   } catch (error) {
     const files = (await git(runWorktree, 'diff', '--name-only', '--diff-filter=U', '-z')).split('\0').filter(Boolean);
     if (!files.length) throw error;
-    await git(runWorktree, 'merge', '--abort');
+    // Git refuses to start beside a merge of someone else, whose conflicts are then the ones listed here.
+    await abortLeftoverMerge(runWorktree);
     return { ok: false, files };
   }
   return { ok: true, commit: await headOf(runWorktree) };
 }
 
-export async function abortLeftoverMerge(worktree: string): Promise<boolean> {
+export const OTHERS_MERGE = '직접 하던 합치기가 worktree에 남아 있음. 커밋해서 끝내거나 git merge --abort로 취소한 뒤 다시 확인하거나 다시 시도';
+
+// Git keeps the message of a merge until it is committed. A merge of a task branch by hand has another one, so the branch does not tell.
+const HUB_MERGE = /^Merge T[0-9]+: /;
+
+async function mergeInProgress(worktree: string): Promise<'hub' | 'others' | null> {
   try {
     await git(worktree, 'rev-parse', '-q', '--verify', 'MERGE_HEAD');
   } catch (error) {
     // Exit 1 is the only answer meaning "no MERGE_HEAD"; anything else leaves the question open.
-    if ((error as { code?: unknown }).code === 1) return false;
+    if ((error as { code?: unknown }).code === 1) return null;
     throw error;
   }
+  const file = path.resolve(worktree, (await git(worktree, 'rev-parse', '--git-path', 'MERGE_MSG')).replace(/\r?\n$/, ''));
+  const message = await fs.promises.readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return '';
+  });
+  return HUB_MERGE.test(message) ? 'hub' : 'others';
+}
+
+export async function mergeOfOthers(worktree: string): Promise<boolean> {
+  return await mergeInProgress(worktree) === 'others';
+}
+
+/** Undoes a merge of a task that the hub left half done. Throws at one that someone else is making. */
+export async function abortLeftoverMerge(worktree: string): Promise<boolean> {
+  const merge = await mergeInProgress(worktree);
+  if (merge === null) return false;
+  if (merge === 'others') throw new FlowError('conflict', OTHERS_MERGE);
   await git(worktree, 'merge', '--abort');
   return true;
 }
@@ -783,17 +806,44 @@ async function workingTree(worktree: string): Promise<string> {
   }
 }
 
+// The paths whose staged content is in none of these trees or commits: a new index would lose it for good.
+async function stagedOutside(worktree: string, trees: string[]): Promise<string[]> {
+  let left: Set<string> | undefined;
+  for (const tree of trees) {
+    const fields = (await git(worktree, 'diff-index', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z', tree, '--')).split('\0');
+    const differs = new Set<string>();
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      const [, , from, to] = fields[index].split(' ');
+      // All zeros: taken out of the index, or in conflict there.
+      if (from !== to && !/^0+$/.test(to)) differs.add(fields[index + 1]);
+    }
+    left = left ? new Set([...left].filter((name) => differs.has(name))) : differs;
+    if (left.size === 0) return [];
+  }
+  return [...left ?? []];
+}
+
+const STAGED_LISTED_MAX = 10;
+
+export function stagedProblem(files: string[]): string {
+  const more = files.length > STAGED_LISTED_MAX ? ` 외 ${files.length - STAGED_LISTED_MAX}개` : '';
+  return `스테이징한 내용이 지금 파일과 달라, 계속하면 스테이징한 내용이 사라짐: ${files.slice(0, STAGED_LISTED_MAX).join(', ')}${more}. worktree에서 스테이징한 내용을 커밋하거나, 필요 없으면 git add -A로 지금 파일에 맞춘 뒤 다시 확인하거나 다시 시도`;
+}
+
 const CHANGE: Record<string, StrayFile['change']> = { A: 'added', D: 'deleted' };
 
-/** The working files as a tree when they differ from head, and what differs. The index is not told apart from them. */
-export async function readChanges(worktree: string, head: string): Promise<{ tree: string; files: StrayFile[] } | null> {
+/** The working files as a tree when they differ from head, and what differs. stagedOnly: files staged with content that is in neither. */
+export async function readChanges(
+  worktree: string, head: string,
+): Promise<{ tree: string; files: StrayFile[]; stagedOnly: string[] } | null> {
   // Without the option, status writes the shared index anew.
   if (!(await git(worktree, '--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all'))) return null;
   const tree = await workingTree(worktree);
   const fields = (await git(worktree, 'diff-tree', '-r', '--no-renames', '--name-status', '-z', head, tree, '--')).split('\0');
   const files: StrayFile[] = [];
   for (let index = 0; index + 1 < fields.length; index += 2) files.push({ change: CHANGE[fields[index]] ?? 'changed', path: fields[index + 1] });
-  return files.length > 0 ? { tree, files } : null;
+  const stagedOnly = await stagedOutside(worktree, [head, tree]);
+  return files.length > 0 || stagedOnly.length > 0 ? { tree, files, stagedOnly } : null;
 }
 
 export async function commitParts(worktree: string, commit: string): Promise<{ tree: string; parents: string[] }> {
@@ -832,8 +882,16 @@ export async function commitTree(
   return commit;
 }
 
-/** Makes the shared index read as the commit does. The working files stay, so whatever differs shows as uncommitted. */
-export async function matchIndex(worktree: string, commit: string): Promise<void> {
+/**
+ * Makes the shared index read as the commit does. The working files stay, so whatever differs shows as uncommitted. With from, the
+ * commit the index was at, it throws instead of dropping staged content that is nowhere else.
+ */
+export async function matchIndex(worktree: string, commit: string, from?: string): Promise<void> {
+  if (from !== undefined) {
+    const lost = await stagedOutside(worktree, [from, commit]);
+    const files = lost.length > 0 ? await stagedOutside(worktree, [from, commit, await workingTree(worktree)]) : [];
+    if (files.length > 0) throw new FlowError('conflict', stagedProblem(files));
+  }
   await git(worktree, 'read-tree', '--reset', commit);
 }
 
@@ -864,6 +922,7 @@ export type WorktreeOps = {
   removeTaskWorktree: typeof removeTaskWorktree;
   keepTaskBranch: typeof keepTaskBranch;
   abortLeftoverMerge: typeof abortLeftoverMerge;
+  mergeOfOthers: typeof mergeOfOthers;
   isAncestor: typeof isAncestor;
   mergeCommitOf: typeof mergeCommitOf;
   findMerge: typeof findMerge;
