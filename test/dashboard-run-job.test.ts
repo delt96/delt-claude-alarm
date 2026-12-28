@@ -187,6 +187,77 @@ test('the commits that were not seen at the approval are counted by the hub', as
   assert.doesNotMatch(text, /fe no conflicts ·/);
 });
 
+test('what the step that pushes made by itself is told as not reviewed', async () => {
+  const made = { commits: [{ hash: 'f1'.padEnd(40, '0'), subject: 'fix <b data-evil>' }], count: 3, edited: true };
+  const merges = [{ repoId: 'be', conflicts: 0, merged: false, made }, { repoId: 'fe', conflicts: 0, merged: false, made: { commits: [], count: 0, edited: false } }];
+  const told = async (list: object[]) => {
+    const page = await openRun(stoppedAt('push', NOT_PUSHED, { answer: answerOf(), merges: list }));
+    assert.equal(page.$('[data-evil]'), null);
+    return row(page, 'Made after your approval', '#runEntries');
+  };
+  assert.match(await told(merges), /^be 3 commits of this step, not reviewed ?f1000000 fix <b data-evil> ?2 more ?a merge changed more than Git would have, not reviewed$/);
+  assert.equal(await told(merges.slice(1)), '');
+});
+
+test('results from before the commits that go up are marked', async () => {
+  const result = resultOf({ push: [pushOf('be', 'not_pushed', { head: 'be-tested' }), pushOf('fe', 'not_pushed', { head: 'fe-head' })], answer: { tests: [{ repoId: 'be', name: 'unit', result: 'pass', note: '' }] } });
+  const page = await openRun(jobRun({ result }));
+  for (const name of ['Latest main', 'Tests']) assert.match(row(page, name), /^HEAD has changed since this result: be\. It does not cover what would be pushed now/, name);
+  assert.match(row(page, 'Tests'), /1 passed be: unit$/);
+  assert.equal(page.$(act('approve')).disabled, false);
+  result.push[0].head = 'be-head';
+  assert.doesNotMatch((await openRun(jobRun({ result }))).text('#runCards'), /HEAD has changed/);
+});
+
+test('a merge step that was skipped after a call is not told as never done', async () => {
+  const cut = async (job: object) => {
+    const run = jobRun({ result: null });
+    Object.assign(run.steps.test, { status: 'skipped', job: { startHeads: {}, ...job } });
+    return openRun(run);
+  };
+  const page = await cut({});
+  assert.match(row(page, 'Latest main'), /^Skipped after the AI had begun\. Whatever it merged was neither checked nor reviewed to the end$/);
+  assert.doesNotMatch(page.text('#runCards'), /not merged or tested/);
+  const finding = { severity: 'important', title: 'one side is gone <b data-evil>', detail: 'x' };
+  for (const left of [{ fixing: [finding] }, { fix: [finding], fixing: [] }]) {
+    const found = await cut(left);
+    assert.match(row(found, 'Latest main'), /1 finding not fixed Important one side is gone <b data-evil>$/);
+    assert.equal(found.$('[data-evil]'), null);
+  }
+});
+
+test('what the AI had said when it stopped stays readable', async () => {
+  const asked = { reason: 'Which side <b data-evil>?', tests: [{ repoId: 'be', name: 'lint', result: 'pass', note: '' }, { repoId: 'be', name: 'unit', result: 'fail', note: '3 of 40' }] };
+  const said = /1 failed be: unit \(3 of 40\) 1 passed be: lint Which side <b data-evil>\?$/;
+  const run = jobRun();
+  const lapsed = { nodeId: 'ok', visit: 2, action: 'approval_lapsed', by: 'auto', active: true, detail: 'be: HEAD', asked, at: run.createdAt + 28 };
+  const texts = (page: any) => [...page.document.querySelectorAll('#runEntries .log')].map((entry: any) => {
+    for (const br of entry.querySelectorAll('br')) br.replaceWith(' ');
+    return entry.textContent;
+  }).filter((text: string) => text.includes('When the AI stopped'));
+  run.decisions = [{ nodeId: 'push', visit: 2, action: 'job_answer', comment: 'left', active: false, asked, at: run.createdAt + 27 }, lapsed];
+  const page = await openRun(run);
+  assert.match(row(page, 'When the AI stopped'), said);
+  const [told, ...more] = texts(page);
+  assert.match(told, /You answered the AI and it went on.*When the AI stopped.*3 of 40.*Which side.*left$/);
+  assert.equal(more.length, 0, 'the same is not told twice');
+  assert.equal(page.$('[data-evil]'), null);
+
+  run.decisions = [{ ...lapsed, asked: { reason: null, tests: asked.tests } }];
+  assert.match(texts(await openRun(run))[0], /Hub: approval taken back.*When the AI stopped.*3 of 40/);
+  run.decisions = [{ nodeId: 'push', visit: 2, action: 'job_retest', reworkTo: 'test', active: true, asked: { reason: 'only this', tests: [] }, at: run.createdAt + 27 }];
+  assert.match(texts(await openRun(run))[0], /tested again.*When the AI stoppedonly this/);
+  run.decisions[0].asked = { reason: null, tests: [] };
+  assert.deepEqual(texts(await openRun(run)), []);
+});
+
+test('why the approval is locked, or asked again, stands first', async () => {
+  const run = jobRun();
+  run.decisions = [{ nodeId: 'ok', visit: 2, action: 'approval_lapsed', by: 'auto', active: true, detail: 'be: HEAD', asked: { reason: 'x', tests: [] }, at: run.createdAt + 28 }];
+  const page = await openRun(run, { preview: previewOf({ repos: [repoOf('be', { unfinished: { merging: false, files: ['a.txt'], fileCount: 1 } }), repoOf('fe')] }) });
+  assert.deepEqual(names(page).slice(0, 4), ['Left uncommitted', 'Approval taken back', 'When the AI stopped', 'To approve']);
+});
+
 test('a push without a merge step before it says so', async () => {
   const page = await openRun(jobRun({ nodes: NODES.filter(({ id }) => id !== 'test') }), { preview: previewOf({ retest: null }) });
   assert.equal(row(page, 'Latest main'), 'not merged or tested');
@@ -324,6 +395,10 @@ test('work can go back to an AI task, but not by default and never past a push',
 
 const STOPPED = { kind: 'job', why: 'stopped', reason: 'Which side is <b data-evil>right</b>?' };
 const NOT_PUSHED = { kind: 'job', why: 'not_pushed', push: [pushOf('be', 'pushed'), pushOf('fe', 'not_pushed')] };
+const REWRITTEN = {
+  kind: 'job', why: 'rewritten', push: [pushOf('fe', 'pushed')],
+  lost: [{ repoId: 'fe', commits: [{ hash: 'd1'.padEnd(40, '0'), subject: 'team <b data-evil>' }], count: 23 }],
+};
 const EARLY = { kind: 'job', why: 'pushed_early', reason: 'x', push: [pushOf('fe', 'pushed')] };
 
 test('each stop has the buttons of the design', async () => {
@@ -333,6 +408,7 @@ test('each stop has the buttons of the design', async () => {
     [STOPPED, ['job_retest', 'askLeave', 'abort'], { job_retest: decision('job_retest') }],
     [NOT_PUSHED, ['recheck', 'retry', 'askLeave', 'abort'], { recheck: resolve('recheck'), retry: resolve('retry') }],
     [EARLY, ['continue', 'abort'], { continue: decision('continue') }],
+    [REWRITTEN, ['recheck', 'continue', 'abort'], { recheck: resolve('recheck'), continue: decision('continue') }],
   ];
   for (const [pause, buttons, sends] of table) {
     for (const [id, sent] of Object.entries(sends)) {
@@ -349,9 +425,36 @@ test('each stop has the buttons of the design', async () => {
   assert.deepEqual(acts(await openRun(testing)), ['skip', 'abort'], 'nothing is pushed there');
 });
 
+test('commits that are gone from the remote are listed', async () => {
+  const page = await openRun(stoppedAt('push', REWRITTEN, { push: [pushOf('be', 'unread', { remote: null, error: 'timed out' }), pushOf('fe', 'pushed')] }));
+  assert.equal(page.text('#runWaitTitle'), 'Push: commits are gone from the remote');
+  assert.match(row(page, 'Gone from the remote'), /^fe origin\/main feremote · 23 commits ?d1000000 team <b data-evil> ?22 more/);
+  assert.match(page.text('#runCards'), /were there before this step.*It is not known who removed them/);
+  assert.match(row(page, 'Target branch'), /Remote not read: be \(timed out\)/);
+  assert.equal(page.$('[data-evil]'), null);
+  assert.equal(page.text(act('recheck')), 'Only check the remotes again');
+});
+
+test('commits that nobody approved are listed where they are told', async () => {
+  const unapproved = [{ hash: 'e1'.padEnd(40, '0'), subject: 'sneaky <b data-evil>' }];
+  const push = [pushOf('be', 'none', { unapproved } as object), pushOf('fe', 'unread', { remote: null, error: 'timed out' })];
+  const early = await openRun(stoppedAt('push', { ...EARLY, push: push.slice(0, 1) }, { push }));
+  assert.match(row(early, 'Repository'), /^be origin\/main beremote ?e1000000 sneaky <b data-evil>$/);
+  assert.match(row(early, 'Target branch'), /Remote not read: fe \(timed out\)/, 'the other remote is not passed over in silence');
+  assert.equal(early.$('[data-evil]'), null);
+
+  const pushing = await openRun(stoppedAt('push', NOT_PUSHED, { answer: answerOf(), push }));
+  const [first] = pushing.$('#runEntries').lastElementChild.querySelectorAll('tbody tr');
+  assert.match(first.textContent, /^beNothing to push1 commit nobody approvede1000000 sneaky/);
+  const testing = await openRun(jobRun({ result: resultOf({ push }) }));
+  assert.match(testing.$('#runEntries [data-doc="test-v1"]').closest('.ent').textContent, /There without approvalbe origin\/main beremote ?e1000000 sneaky/);
+  const changed = { kind: 'repo_changed', before: 'a', after: 'b', pushedEarly: push.slice(0, 1) };
+  assert.match(row(await openRun(stoppedAt('test', changed, { push })), 'There without approval'), /e1000000 sneaky/);
+});
+
 test('each stop says what was seen, and never who pushed', async () => {
   const early = await openRun(stoppedAt('test', EARLY, { answer: answerOf() }));
-  assert.equal(early.text('#runWaitTitle'), 'Merge and test: commits are on the target branch before you approved');
+  assert.equal(early.text('#runWaitTitle'), 'Merge and test: commits that nobody approved are on the target branch');
   assert.match(early.text('#runCards'), /fe.*origin\/main.*It is not known who pushed them/);
   const left = await openRun(stoppedAt('push', { ...NOT_PUSHED, push: [...NOT_PUSHED.push, pushOf('db', 'unread', { remote: null, error: 'no answer' })] }, {}));
   assert.equal(left.text('#runWaitTitle'), 'Push: the push is not confirmed');
@@ -368,19 +471,24 @@ test('a question of the AI comes with the remotes that could not be read', async
 test('a changed source folder comes with what is on the remotes', async () => {
   const changed = { kind: 'repo_changed', before: 'a', after: 'b', repos: [{ repoId: 'be', repoPath: 'C:/src/be' }] };
   const early = await openRun(stoppedAt('test', { ...changed, pushedEarly: [pushOf('fe', 'pushed')] }, { push: [pushOf('fe', 'pushed')] }));
-  assert.equal(row(early, 'There before you approved'), 'fe origin/main feremote Going on asks about these commits once more');
+  assert.equal(row(early, 'There without approval'), 'fe origin/main feremote Going on asks about these commits once more');
   assert.match(early.text('#runCards'), /C:\/src\/be/);
   assert.doesNotMatch(early.text('#runCards'), /AI pushed/);
   const lost = [pushOf('fe', 'unread', { remote: null, error: 'timed out <b data-evil>' })];
   const unread = await openRun(stoppedAt('test', { ...changed, unread: lost }, { push: [pushOf('be', 'none'), ...lost] }));
-  assert.equal(row(unread, 'There before you approved'), '');
+  assert.equal(row(unread, 'There without approval'), '');
   assert.equal(row(unread, 'Target branch'), 'Remote not read: fe (timed out <b data-evil>)');
   assert.equal(unread.$('[data-evil]'), null);
-  const old = await openRun(stoppedAt('push', changed, { push: [pushOf('be', 'not_pushed'), ...lost] }));
-  assert.equal(row(old, 'Target branch'), 'Not known whether anything was pushed', 'nothing was read this time, and what is saved is from before');
   assert.match((await openRun(stoppedAt('test', changed, {}))).text('#runCards'), /Not known whether anything was pushed/);
   const plain = await openRun(stoppedAt('impl', changed, undefined));
   assert.deepEqual(names(plain), ['Repository']);
+});
+
+test('a source folder that is on another branch names both', async () => {
+  const branches = [{ repoId: 'be', from: 'main', to: '<b data-evil>' }, { repoId: 'fe', from: 'main', to: null }];
+  const page = await openRun(stoppedAt('test', { kind: 'repo_changed', before: 'a', after: 'b', branches }, { push: [] }));
+  assert.equal(row(page, 'Branch of the source folder'), 'be main → <b data-evil> fe main → no branch');
+  assert.equal(page.$('[data-evil]'), null);
 });
 
 test('going on with findings left says how many that will be', async () => {
@@ -560,6 +668,10 @@ test('a stop of the push says that the approval can be asked again', async () =>
   for (const pause of [NOT_PUSHED, failure, { kind: 'recovery', reason: 'x' }]) assert.match(await card('push', pause, { leftAt: {} }), again);
   assert.match(await card('push', failure, undefined), again, 'before the first call it is compared with the approval');
   assert.doesNotMatch(await card('push', failure, {}), again, 'the hub died in the call, so there is nothing to compare with');
+  const saved = { leftAt: {}, answer: answerOf() };
+  assert.doesNotMatch(await card('push', failure, saved), again, 'only the checks are done again');
+  for (const more of [{ fix: [] }, { resume: { reason: 'x' } }]) assert.match(await card('push', failure, { ...saved, ...more }), again);
+  assert.match(await card('push', NOT_PUSHED, saved), again, 'here trying again always calls the AI');
   assert.doesNotMatch(await card('test', failure, { leftAt: {} }), again);
   assert.doesNotMatch(await card('push', STOPPED, { leftAt: {} }), again, 'there is nothing to try again');
 
@@ -639,8 +751,8 @@ test('text from the AI is escaped', async () => {
   const approving = await openRun(run, { preview: previewOf({ repos }) });
   for (const name of ['commits', 'moved']) await press(approving, `#runCards [data-show="${name}"]`);
   assert.equal(approving.document.querySelectorAll('[data-evil]').length, 0);
-  for (const why of ['stopped', 'not_pushed', 'pushed_early']) {
-    const page = await openRun(stoppedAt('push', { kind: 'job', why, reason: EVIL, push }, { answer: answerOf(answer), push }), { preview: previewOf({ repos }) });
+  for (const why of ['stopped', 'not_pushed', 'pushed_early', 'rewritten']) {
+    const page = await openRun(stoppedAt('push', { kind: 'job', why, reason: EVIL, push, lost: [{ repoId: EVIL, commits: [line(EVIL, EVIL)], count: 1 }] }, { answer: answerOf(answer), push }), { preview: previewOf({ repos }) });
     if (page.$(act('askLeave'))) await press(page, act('askLeave'));
     assert.equal(page.document.querySelectorAll('[data-evil]').length, 0, why);
   }

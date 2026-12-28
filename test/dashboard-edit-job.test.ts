@@ -72,7 +72,7 @@ test('a default text sets the push with it, in the language of the page', () => 
   const node = { ...newNode('job', [], {}, 0), onFail: { mode: 'retry', times: 2 } };
   const push = fillJob(node, 'push');
   assert.equal(push.job.push, true);
-  assert.equal(push.onFail.mode, 'ask');
+  assert.equal('onFail' in push, false, 'the same form as the switch leaves');
   assert.equal(push.instruction, JOB_TEXTS.push[0]);
   const merge = fillJob(node, 'test');
   assert.deepEqual([merge.job.push, merge.onFail, merge.instruction], [false, node.onFail, JOB_TEXTS.test[0]]);

@@ -13,8 +13,8 @@ import { drawAsk, initAsk, pressAsk, questionBeingAnswered } from './run-ask.js'
 import { draftOf, drawDraft, fixPlace, initDraft, sendDraft, talkKey, talkPlace, unsent } from './run-drafts.js';
 import { fillPicks, findingHtml, limitHtml, limitOf, picksOf, waitKey } from './run-limits.js';
 import {
-  askLeave, endedPushHtml, initPush, isLeaving, isPushApproval, jobStopHtml, leaveActions, leaveHtml, mayAskAgain, pushActions, pushRows, pushSum, readPushAgain,
-  remoteRows, togglePushPart, undoneHtml, watchPush,
+  askLeave, branchRow, endedPushHtml, initPush, isLeaving, isPushApproval, jobStopHtml, leaveActions, leaveHtml, mayAskAgain, pushActions,
+  pushFirstRows, pushRows, pushSum, readPushAgain, remoteRows, togglePushPart, undoneHtml, watchPush,
 } from './run-job.js';
 import { fillRulings, keptGroupsOf, rulingsHtml, splitRulings } from './run-rulings.js';
 import { reviewHistory, timeline } from './run-timeline.js';
@@ -132,7 +132,8 @@ function approveHtml(run, stop) {
     esc(modelsText(roles)),
     ...(pushes ? pushSum(run, stop).map(esc) : []),
   ]);
-  return factsHtml([factHtml(t('dock.toApprove'), about, readHtml(doc.id, 'btn')), ...historyRows(run, nodeId), ...(pushes ? pushRows(run, stop) : [])]);
+  const rows = [factHtml(t('dock.toApprove'), about, readHtml(doc.id, 'btn')), ...historyRows(run, nodeId)];
+  return factsHtml(pushes ? [...pushFirstRows(run, stop), ...rows, ...pushRows(run, stop)] : rows);
 }
 
 const leftHtml = (items) => factsHtml([factHtml(t('dock.left'), `<ul class="left">${items.join('')}</ul>`)]);
@@ -161,7 +162,7 @@ function strayHtml(run, { pause: { repos, foundBy, running } }) {
 function sourceHtml(run, stop) {
   const { repos } = stop.pause;
   const rows = repos ? repos.map(({ repoId, repoPath }) => `<b>${esc(repoId)}</b><br><code>${esc(repoPath)}</code>`) : [`<code>${esc(run.repoPath ?? run.repoId)}</code>`];
-  return `<p>${esc(t('dock.repoNote'))}</p>${factsHtml([...rows.map((row) => factHtml(t('dock.repo'), row)), ...remoteRows(run, stop)])}`;
+  return `<p>${esc(t('dock.repoNote'))}</p>${factsHtml([...rows.map((row) => factHtml(t('dock.repo'), row)), branchRow(stop), ...remoteRows(run, stop)].filter(Boolean))}`;
 }
 
 // problems counts all of the round, of an AI task only: the result will name that number.

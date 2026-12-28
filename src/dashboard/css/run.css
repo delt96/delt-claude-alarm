@@ -101,11 +101,15 @@
 .facts .sev { font-size: var(--fs-s); }
 .facts .btn { min-height: 28px; }
 .facts code { font: 12px/1.6 var(--mono); }
-.facts .commits { padding: 2px 0 6px; color: var(--muted); list-style: none; }
+.facts .lines { white-space: pre-wrap; }
+:is(.facts, .pushed) .commits { padding: 2px 0 6px; color: var(--muted); list-style: none; }
+.pushed code { font: 12px/1.6 var(--mono); }
 .ent :is(.facts, .pushed) { max-width: var(--line); margin-top: 12px; }
+.ent.log .facts { margin-block: 4px; }
 .pushed b { font-weight: 600; }
 .pushed .tasks { margin-top: 4px; }
 .pushed .bad { color: var(--bad-text); }
+.pushed .note { color: var(--note); }
 .left { list-style: none; }
 .left li + li { margin-top: 8px; }
 .acts > .next { margin-left: auto; }

@@ -437,8 +437,9 @@ test('a stop of an AI task says on the page why it waits', () => {
   const card = { path: [{ id: 'finish', label: '마무리' }] };
   const words = {
     stopped: ['마무리, 멈추고 답을 기다림', '마무리: the AI task needs your answer'],
-    not_pushed: ['마무리, 아직 올라가지 않은 저장소가 있음', '마무리: not every repository was pushed'],
-    pushed_early: ['마무리, 승인하기 전인데 반영 대상에 올라간 커밋이 있음', '마무리: commits are on the target branch before you approved'],
+    not_pushed: ['마무리, 푸시가 확인되지 않음', '마무리: the push is not confirmed'],
+    pushed_early: ['마무리, 승인하지 않은 커밋이 반영 대상에 있음', '마무리: commits that nobody approved are on the target branch'],
+    rewritten: ['마무리, 원격에서 사라진 커밋이 있음', '마무리: commits are gone from the remote'],
   };
   for (const [why, texts] of Object.entries(words)) {
     const told = ['ko', 'en'].map((language) => { setLanguageSetting(language); return reasonOf(card, { kind: 'job', nodeId: 'finish', why }); });
@@ -883,6 +884,7 @@ test('pause actions: each stop of an AI task offers what the hub takes', () => {
   assert.deepEqual(offered('stopped', steps.filter(([id]) => id !== 'test')), [['job_answer', 'decision', false], skip, abort]);
   assert.deepEqual(offered('not_pushed'), [['recheck', 'resolve', false], ['retry', 'resolve', false], skip, abort]);
   assert.deepEqual(offered('pushed_early'), [['continue', 'decision', false], abort]);
+  assert.deepEqual(offered('rewritten'), [['recheck', 'resolve', false], ['continue', 'decision', false], abort]);
   assert.deepEqual(offered('not_pushed', steps, { attempts: [attempt('unconfirmed')] }).map(([id, , blocked]: any) => [id, blocked]),
     [['recheck', true], ['retry', true], ['skip', true], ['abort', false]]);
 });

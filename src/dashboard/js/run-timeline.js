@@ -105,10 +105,17 @@ function leftBy(run, decision) {
   return { ...(detail && { noted: detail }), ...(isLast && (!detail || !step.job) && { left: step.job?.push ?? 'unchecked' }) };
 }
 
+// What the AI had said when it stopped. An approval that is taken back after the answer of the person has it once more.
+function askedBy(run, { by, asked }, no) {
+  if (!asked) return {};
+  const before = run.decisions.slice(0, no).findLast((d) => d.asked)?.asked;
+  return by === 'auto' && JSON.stringify(before) === JSON.stringify(asked) ? {} : { asked };
+}
+
 function decisionsOf(run) {
   return run.decisions.flatMap((decision, no) => {
     const { at, nodeId, taskId, action, reworkTo, comment, photos, detail, rulings, by, via } = decision;
-    const line = { key: `decision:${no}`, at, nodeId, taskId, action, detail };
+    const line = { key: `decision:${no}`, at, nodeId, taskId, action, detail, ...askedBy(run, decision, no) };
     if (by === 'auto') return { ...line, type: 'auto' };
     if (by || action === 'review_reject' || action === 'confirm') return [];
     return { ...line, type: 'person', reworkTo, comment, ...photosIn(photos), ...(rulings && { counts: countRulings(rulings) }), ...repeatsOf(decision), ...(via && { via }), ...leftBy(run, decision) };

@@ -40,8 +40,7 @@ const TEXT_NAMES = { test: 'job.textTest', push: 'job.textPush' };
 
 export function fillJob(node, which) {
   const filled = applyFormValue(node, 'instruction', JOB_TEXTS[which][state.language === 'ko' ? 0 : 1]);
-  const isPush = which === 'push';
-  return { ...applyFormValue(filled, 'job.push', isPush), ...(isPush && { onFail: { mode: 'ask' } }) };
+  return applyFormValue(filled, 'job.push', which === 'push');
 }
 
 export const jobInstructionHtml = () => `<div>${labeled(t('form.instruction'),
