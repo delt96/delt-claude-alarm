@@ -288,8 +288,9 @@ function startClaudeSession() {
   setInterval(refreshSessionFacts, 30_000).unref();
   const sessionControl = new SessionControl(hubClient, sessionId, {
     controlDir: CONTROL_DIR,
-    adviceDir: path.join(claudeConfigDir(), 'claude-jev-advisor', 'advice'),
-    advisorConfigFile: path.join(claudeConfigDir(), 'claude-jev-advisor', 'config.json'),
+    adviceDir: path.join(claudeConfigDir(), 'jev-advisor', 'advice'),
+    advisorConfigFile: path.join(claudeConfigDir(), 'jev-advisor', 'config.json'),
+    legacyAdvisorDir: path.join(claudeConfigDir(), 'claude-jev-advisor'),
     claudeSessionId: () => resolveClaudeSession()?.sessionId,
   });
   setInterval(() => sessionControl.refresh(), POLL_MS).unref();
