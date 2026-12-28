@@ -324,12 +324,14 @@ function talk(run: FlowRun, share: number): string {
 function decisions(run: FlowRun, share: number): string {
   const lines: Array<{ at: number; nodeId: string; taskId?: string; text: string }> = [];
   for (const d of run.decisions) {
-    // The reviewer's rejection is in its document, and what the conductor decided is told below with its reason.
-    if (d.by || d.action === 'review_reject') continue;
+    // The reviewer's rejection is in its document, and what the conductor decided is told below with its reason. An approval that the hub
+    // took back is why the person was asked for another.
+    const isLapsed = d.action === 'approval_lapsed';
+    if ((d.by && !isLapsed) || d.action === 'review_reject') continue;
     const ruled = Object.values(d.rulings ?? {});
     const counts = ruled.length > 0 ? `고침 ${ruled.filter((r) => r === 'fix').length} · 둠 ${ruled.filter((r) => r === 'keep').length}` : '';
     const what = [actionName(d.action), d.reworkTo && `${labelOf(run, d.reworkTo)}(으)로 돌려보냄`, counts, d.detail, d.comment];
-    lines.push({ ...d, text: `사람: ${what.filter(Boolean).join(' · ')}` });
+    lines.push({ ...d, text: `${isLapsed ? '허브' : '사람'}: ${what.filter(Boolean).join(' · ')}` });
   }
   for (const c of run.conductor?.log ?? []) {
     if (c.applied === 'person') continue;

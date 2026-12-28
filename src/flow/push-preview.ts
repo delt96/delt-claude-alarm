@@ -39,12 +39,20 @@ export async function branchState(wt: Ops['wt'], run: FlowRun, { worktree, repoK
   return current === `refs/heads/${branch}` ? 'ok' : 'other_branch';
 }
 
-export async function readUnfinished(wt: Pick<WorktreeOps, 'isMerging' | 'readChanges'>, worktree: string, head: string): Promise<Unfinished | null> {
+type FolderOps = Pick<WorktreeOps, 'isMerging' | 'readChanges'>;
+
+/** What stands in a worktree beside its HEAD. mark: another one for any other content, also of the same files. */
+export async function readFolder(wt: FolderOps, worktree: string, head: string): Promise<{ unfinished: Unfinished | null; mark: string }> {
   const merging = await wt.isMerging(worktree);
-  const changes = await wt.readChanges(worktree, head);
-  const files = changes ? [...new Set([...changes.files.map((file) => file.path), ...changes.stagedOnly])] : [];
-  return merging || files.length > 0 ? { merging, files: files.slice(0, FILES_SENT), fileCount: files.length } : null;
+  const { tree, files: changed, stagedOnly } = await wt.readChanges(worktree, head) ?? { tree: null, files: [], stagedOnly: [] };
+  const files = [...new Set([...changed.map((file) => file.path), ...stagedOnly])];
+  return {
+    unfinished: merging || files.length > 0 ? { merging, files: files.slice(0, FILES_SENT), fileCount: files.length } : null,
+    mark: JSON.stringify([merging, tree, stagedOnly]),
+  };
 }
+
+export const readUnfinished = async (wt: FolderOps, worktree: string, head: string) => (await readFolder(wt, worktree, head)).unfinished;
 
 export function unfinishedText({ merging, files, fileCount }: Unfinished): string {
   if (merging) return '끝나지 않은 병합이 있음';

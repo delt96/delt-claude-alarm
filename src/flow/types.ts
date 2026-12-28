@@ -187,8 +187,9 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | { kind: 'approve'; artifactId: string; artifactVersion: number; tasks?: PlanTask[]; reviews?: string[]; skipped?: Array<{ nodeId: string; detail: string }> }
   | LimitWait
   // repos: runs over several repositories only, those whose source changed. before and after then cover all of the run.
-  // pushedEarly: of an AI task only, the repositories with commits on the remote that nobody approved. Going on does not accept them.
-  | { kind: 'repo_changed'; before: string; after: string; repos?: Array<{ repoId: string; repoPath: string }>; pushedEarly?: RepoPush[] }
+  // Of an AI task only. pushedEarly: the repositories with commits on the remote that nobody approved, which going on does not accept.
+  // unread: those whose remote could not be read, so that nobody knows.
+  | { kind: 'repo_changed'; before: string; after: string; repos?: Array<{ repoId: string; repoPath: string }>; pushedEarly?: RepoPush[]; unread?: RepoPush[] }
   // problems: of an AI task only, how many the round found, with those that the conductor let be.
   | { kind: 'review_exhausted'; findings: ReviewFinding[]; reworkCount: number; maxRework: number; taskId?: string; problems?: number }
   | { kind: 'failure'; error: string; permission?: boolean; person?: true }
@@ -304,6 +305,9 @@ export type JobState = {
   answer?: JobAnswer; // Once it is here the AI is not called again: the step goes on with the checks.
   attemptId?: string;
   push?: RepoPush[]; // Absent from the start of a call until its checks.
+  // Of a step that pushes: how its last call left each repository, with a mark of what is not committed. Empty when that could not be
+  // read, absent from the start of a call until its end, and so after a hub that died in it.
+  leftAt?: Record<string, { head: string; mark: string }>;
   merged?: Record<string, MergedState>; // As the last check found it, until it is saved in the run with the work.
   merges?: RepoMerge[];
   sourceAccepted?: true; // A person chose to go on at repo_changed. Gone once the source folders are taken as they are then.
