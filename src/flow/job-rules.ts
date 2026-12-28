@@ -24,11 +24,20 @@ export function pushJobAfter(def: FlowDefinition, nodeId: string): string | null
   return next && isPush(next) ? next.id : null;
 }
 
-/** What the person saw of each repository when approving the push of this step */
-export function seenAtApproval(run: FlowRun, node: StepNode): FlowRun['decisions'][number]['seen'] {
-  if (!isPush(node)) return undefined;
-  return run.decisions.filter((d) => d.active && d.action === 'approve' && pushJobAfter(run.definition, d.nodeId) === node.id).at(-1)?.seen;
+/** The nearest approval that leads to the push. */
+export function approvalBefore(def: FlowDefinition, pushId: string): string | null {
+  return nodesBefore(def, pushId).reverse().find(({ id }) => pushJobAfter(def, id) === pushId)?.id ?? null;
 }
+
+/** The decision that lets this step push, for as long as it holds */
+export function approvalOf(run: FlowRun, node: StepNode): FlowRun['decisions'][number] | undefined {
+  if (!isPush(node)) return undefined;
+  const approval = approvalBefore(run.definition, node.id);
+  return run.decisions.filter((d) => d.active && d.action === 'approve' && d.nodeId === approval).at(-1);
+}
+
+/** What the person saw of each repository when approving the push of this step */
+export const seenAtApproval = (run: FlowRun, node: StepNode) => approvalOf(run, node)?.seen;
 
 /** The nearest earlier job that does not push, or null when an implementation or a push comes after it. */
 export function retestJobBefore(def: FlowDefinition, nodeId: string): string | null {

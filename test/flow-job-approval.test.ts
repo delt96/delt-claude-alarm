@@ -8,7 +8,7 @@ import { deferred, linearDef, rejectsWith } from './helpers/flow-engine-fixture.
 import {
   approvalOf, implementNode, jobNode, jobPause, seenIn, setupJob, solve, type JobFixture, type Seen,
 } from './helpers/flow-job-fixture.js';
-import { commitFile, git } from './helpers/flow-multi-fixture.js';
+import { commitFile, git, restartMulti } from './helpers/flow-multi-fixture.js';
 
 const APPROVE = { id: 'approve', kind: 'approve', approve: { reworkTo: 'implement' } } as const;
 const NO_MERGE = linearDef('no-merge', [implementNode(), { ...APPROVE }, jobNode('push', true)], [['approve', 'implement']]);
@@ -71,6 +71,31 @@ describe('a push is approved as it was seen', { concurrency: 4 }, () => {
     go.resolve();
     await answer;
     assert.deepEqual([fx.run().status, approvals(fx.run())], ['cancelled', []]);
+  });
+
+  test('a hub that stops while the remotes are read approves nothing', async (t) => {
+    const reading = deferred();
+    const go = deferred();
+    let held = false;
+    const fx = setupJob(t, { remote: { readRemote: async (...args) => {
+      if (held) {
+        reading.resolve();
+        await go.promise;
+      }
+      return remoteOps.readRemote(...args);
+    } } });
+    const { pause } = (await fx.runTo('test')).steps.approve;
+    const seen = seenIn(await fx.preview());
+    held = true;
+    const answer = rejectsWith(approve(fx, seen), 'conflict');
+    await reading.promise;
+    const stopping = fx.engine.stop();
+    go.resolve();
+    await Promise.all([answer, stopping]);
+    const next = restartMulti(t, fx);
+    await next.engine.recover();
+    const run = next.get(fx.run().id);
+    assert.deepEqual([run.steps.approve.pause, approvals(run)], [pause, []]);
   });
 
   test('an unread remote can be approved as unread', async (t) => {

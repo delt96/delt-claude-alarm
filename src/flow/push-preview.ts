@@ -14,12 +14,18 @@ export type PushPreview = {
     repoId: string; target: RepoTarget; head: string; remote: string | null; error?: string; status: PushStatus;
     // before: those of commits that were there before the run, listed only here. Both are empty where nothing goes up.
     commits: CommitLine[]; before: CommitLine[]; newUpstream: CommitLine[];
+    unfinished?: Unfinished; // The push cannot be approved while a repository has it.
   }>;
 };
+/** What stands in a worktree beside its HEAD. files: the first of them; fileCount: all. */
+export type Unfinished = { merging: boolean; files: string[]; fileCount: number };
 
 export type Seen = NonNullable<FlowRun['decisions'][number]['seen']>;
-type Ops = { wt: Pick<WorktreeOps, 'checkOwnership' | 'currentBranch' | 'headOf'>; remote: RemoteOps };
-type RepoNow = { repo: RunRepo; target: RepoTarget; worktree: string; head: string; read: RemoteRead };
+type Ops = { wt: Pick<WorktreeOps, 'checkOwnership' | 'currentBranch' | 'headOf' | 'isMerging' | 'readChanges'>; remote: RemoteOps };
+type RepoNow = { repo: RunRepo; target: RepoTarget; worktree: string; head: string; read: RemoteRead; unfinished: Unfinished | null };
+
+const FILES_SENT = 20;
+const FILES_NAMED = 5;
 
 const bad = (message: string) => new FlowError('bad_request', message);
 const conflict = (message: string) => new FlowError('conflict', message);
@@ -33,14 +39,29 @@ export async function branchState(wt: Ops['wt'], run: FlowRun, { worktree, repoK
   return current === `refs/heads/${branch}` ? 'ok' : 'other_branch';
 }
 
+export async function readUnfinished(wt: Pick<WorktreeOps, 'isMerging' | 'readChanges'>, worktree: string, head: string): Promise<Unfinished | null> {
+  const merging = await wt.isMerging(worktree);
+  const changes = await wt.readChanges(worktree, head);
+  const files = changes ? [...new Set([...changes.files.map((file) => file.path), ...changes.stagedOnly])] : [];
+  return merging || files.length > 0 ? { merging, files: files.slice(0, FILES_SENT), fileCount: files.length } : null;
+}
+
+export function unfinishedText({ merging, files, fileCount }: Unfinished): string {
+  if (merging) return '끝나지 않은 병합이 있음';
+  const more = fileCount > FILES_NAMED ? ` 외 ${fileCount - FILES_NAMED}개` : '';
+  return `커밋하지 않은 변경이 있음: ${files.slice(0, FILES_NAMED).join(', ')}${more}`;
+}
+
 async function readRepo({ wt, remote }: Ops, run: FlowRun, repo: RunRepo): Promise<RepoNow> {
   const { repoId, worktree, target } = repo;
   if (!worktree || !target) throw conflict(`저장소 ${repoId}: 작업 폴더나 반영 대상이 없음`);
   try {
     const state = await branchState(wt, run, repo);
     if (state !== 'ok') throw conflict(`저장소 ${repoId}: ${OWNERSHIP_PROBLEM[state]}: ${worktree}`);
-    const [head, read] = await Promise.all([wt.headOf(worktree), remote.readRemote(worktree, target)]);
-    return { repo, target, worktree, head, read };
+    // The folder last: a remote can take more than a minute.
+    const read = await remote.readRemote(worktree, target);
+    const head = await wt.headOf(worktree);
+    return { repo, target, worktree, head, read, unfinished: await readUnfinished(wt, worktree, head) };
   } catch (err) {
     if (err instanceof FlowError) throw err;
     throw conflict(`저장소 ${repoId}: 상태를 읽지 못함: ${err instanceof Error ? err.message : String(err)}`);
@@ -59,7 +80,7 @@ async function knownThere({ remote }: Ops, run: FlowRun, { repo, target, worktre
 
 async function previewRepo(ops: Ops, run: FlowRun, now: RepoNow): Promise<PushPreview['repos'][number]> {
   const { remote } = ops;
-  const { repo, target, worktree, head, read } = now;
+  const { repo, target, worktree, head, read, unfinished } = now;
   const { status, error } = await remote.pushOf(worktree, repo, head, read);
   const there = read.ok ? [read.commit] : await knownThere(ops, run, now);
   const base = repo.baseCommit!;
@@ -68,6 +89,7 @@ async function previewRepo(ops: Ops, run: FlowRun, now: RepoNow): Promise<PushPr
   return {
     repoId: repo.repoId, target, head, remote: read.ok ? read.commit : null, ...(read.ok ? {} : { error: error ?? read.error }), status,
     commits, before, newUpstream: read.ok ? await remote.aheadOf(worktree, read.commit, [head]) : [],
+    ...(unfinished && { unfinished }),
   };
 }
 
@@ -96,7 +118,10 @@ export function isSeen(value: unknown): value is Seen {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every(isOne);
 }
 
-/** Reads every repository again, and throws unless each is still as the person saw it. Gives what the approval is recorded with. */
+/**
+ * Reads every repository again, and throws unless each is still as the person saw it, with nothing left to commit. Gives what the
+ * approval is recorded with.
+ */
 export async function confirmSeen(ops: Ops, run: FlowRun, seen: unknown): Promise<Seen> {
   const repoIds = runRepos(run).map(({ repoId }) => repoId);
   if (!isSeen(seen) || Object.keys(seen).length !== repoIds.length || !repoIds.every((repoId) => Object.hasOwn(seen, repoId))) {
@@ -106,6 +131,10 @@ export async function confirmSeen(ops: Ops, run: FlowRun, seen: unknown): Promis
   const changed = now.filter(({ repo: { repoId }, head, read }) => seen[repoId].head !== head || seen[repoId].remote !== (read.ok ? read.commit : null));
   if (changed.length > 0) {
     throw conflict(`화면을 연 뒤 저장소가 바뀌어 승인하지 않음: ${changed.map(({ repo }) => repo.repoId).join(', ')}. 바뀐 내용을 다시 확인해야 함`);
+  }
+  const left = now.flatMap(({ repo: { repoId }, unfinished }) => (unfinished ? [`${repoId}: ${unfinishedText(unfinished)}`] : []));
+  if (left.length > 0) {
+    throw conflict(`작업 폴더에 커밋하지 않은 것이 남아 있어 승인하지 않음. 다시 테스트하거나 고칠 점을 적어 되돌려야 함\n${left.join('\n')}`);
   }
   return Object.fromEntries(repoIds.map((repoId) => [repoId, { head: seen[repoId].head, remote: seen[repoId].remote }]));
 }

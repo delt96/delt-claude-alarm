@@ -43,6 +43,7 @@ export type StepOutcome =
   | { type: 'fail'; error: string }
   | { type: 'rework'; to: string; findings: ReviewFinding[]; save?: SaveRulings }
   | { type: 'skip'; visit: number; detail: string } // As a person chose at the stop of that visit.
+  | { type: 'lapsed'; detail: string } // The push was approved for something else than what is there now.
   | { type: 'stale' }
   | { type: 'idle' };
 

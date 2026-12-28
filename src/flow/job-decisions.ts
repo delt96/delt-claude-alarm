@@ -1,7 +1,7 @@
 import { FlowError } from './errors.js';
 import { isPush } from './job-rules.js';
-import { runRepos, setRepoGit } from './run-repos.js';
-import type { FlowRun, JobState, MergeReview, Pause, PushStatus, RepoPush, ReviewFinding, StepNode, StepState } from './types.js';
+import { findRepo, runRepos, setRepoGit } from './run-repos.js';
+import type { FlowRun, JobState, MergeReview, Pause, PushStatus, ReviewFinding, StepNode, StepState } from './types.js';
 
 type JobPause = Extract<Pause, { kind: 'job' }>;
 type Choice = 'job_answer' | 'job_retest' | 'continue' | 'recheck' | 'retry' | 'skip' | 'abort';
@@ -32,13 +32,23 @@ export function retryJob(job: JobState | undefined, pause: Pause): void {
   if (pause.kind === 'job') job.resume = { reason: '아직 반영 대상에 올라가지 않은 저장소가 있음' };
 }
 
-export function acceptEarlyPush(job: JobState, { push = [] }: JobPause): void {
-  // Unread at the end, a remote had the commits at the start already.
-  const there = push.flatMap(({ repoId, remote }) => {
-    const commit = remote ?? job.startRemotes?.[repoId];
-    return commit === undefined ? [] : [[repoId, commit]];
+// Unread at the end, a remote had the commits at the start already.
+const earlyCommits = (job: JobState, { push = [] }: JobPause): Array<[repoId: string, commit: string]> => push.flatMap(({ repoId, remote }) => {
+  const commit = remote ?? job.startRemotes?.[repoId];
+  return commit === undefined ? [] : [[repoId, commit]];
+});
+
+export function acceptEarlyPush(job: JobState, pause: JobPause): void {
+  job.earlyAccepted = { ...job.earlyAccepted, ...Object.fromEntries(earlyCommits(job, pause)) };
+}
+
+/** What a person let be when going on from an early push: the stop that named it is gone afterwards. */
+export function acceptedDetail(run: FlowRun, job: JobState, pause: JobPause): string {
+  const named = earlyCommits(job, pause).map(([repoId, commit]) => {
+    const target = findRepo(run, repoId)?.target;
+    return `${repoId}(${[...(target ? [target.remote, target.branch] : []), commit.slice(0, 12)].join(' ')})`;
   });
-  job.earlyAccepted = { ...job.earlyAccepted, ...Object.fromEntries(there) };
+  return `승인 없이 올라간 커밋을 두고 진행: ${named.join(', ')}`;
 }
 
 export function leaveFindings(job: JobState, findings: number, verdict: MergeReview['verdict'] = 'left'): void {
@@ -71,10 +81,20 @@ export function skipReason({ why, reason = '' }: JobPause): string {
   return why === 'stopped' ? `AI 작업이 멈춘 뒤 건너뜀(${reason.split('\n')[0]})` : '푸시가 끝나지 않은 채 건너뜀';
 }
 
+export const UNCHECKED_PUSH = '푸시 상태를 확인하지 못함';
+
+/** Whether a call of the step went out that nobody has looked at since: it can have pushed. */
+const isUnchecked = (job: JobState | undefined): boolean => job !== undefined && job.push === undefined;
+
+/** For the record of what ends a run at this step */
+export const endDetail = (step: StepState | undefined): { detail?: string } => (isUnchecked(step?.job) ? { detail: UNCHECKED_PUSH } : {});
+
 /** The reason of a skip, with what stays undone and what the hub could not look at */
-export function skipDetail(node: StepNode, reason: string, push: RepoPush[] | undefined): string {
-  const named = (status: PushStatus) => (push ?? []).filter((entry) => entry.status === status).map(({ repoId }) => repoId).join(', ');
+export function skipNote(node: StepNode, reason: string, job: JobState | undefined): string {
+  const named = (status: PushStatus) => (job?.push ?? []).filter((entry) => entry.status === status).map(({ repoId }) => repoId).join(', ');
   const left = isPush(node) ? named('not_pushed') : '';
   const unread = named('unread');
-  return [reason, ...(left ? [`올라가지 않음: ${left}`] : []), ...(unread ? [`원격을 확인하지 못함: ${unread}`] : [])].join(' · ');
+  return [
+    reason, ...(left ? [`올라가지 않음: ${left}`] : []), ...(unread ? [`원격을 확인하지 못함: ${unread}`] : []), ...(isUnchecked(job) ? [UNCHECKED_PUSH] : []),
+  ].join(' · ');
 }

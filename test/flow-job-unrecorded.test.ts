@@ -37,11 +37,9 @@ describe('what an AI task merged is known although its work was not recorded', {
     await fx.resolve('test', 'skip');
     const skipped = await fx.goOn('test');
     approvalOf(skipped);
+    fs.rmSync(path.join(fx.wt('be'), 'left.txt'));
     assert.deepEqual([skipped.steps.test.status, findRepo(skipped, 'be')!.mergedUpstream], ['skipped', theirs]);
-    fx.acts.push = () => {
-      fs.rmSync(path.join(fx.wt('be'), 'left.txt'));
-      fx.pushAll();
-    };
+    fx.acts.push = () => fx.pushAll();
     const run = await fx.goOn('report');
     assert.equal(run.status, 'done', JSON.stringify(run.steps[run.current ?? 'push'].pause));
     showsOwn(reportOf(fx, run), 'report');

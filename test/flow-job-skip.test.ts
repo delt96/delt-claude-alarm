@@ -1,13 +1,13 @@
 // Must stay the first import: it redirects the home directory before any src module reads it.
 import './isolate-home.js';
-import { describe, test, type TestContext } from 'node:test';
+import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { remoteOps } from '../src/flow/remote.js';
 import { findRepo } from '../src/flow/run-repos.js';
 import type { FlowRun } from '../src/flow/types.js';
-import { FakeAgent, deferred, linearDef, type SetupOptions } from './helpers/flow-engine-fixture.js';
+import { linearDef, type SetupOptions } from './helpers/flow-engine-fixture.js';
 import {
-  CODEX_M, FAILED, FINISH, approvalOf, failureOf, implementNode, jobNode, jobPause, put, sendBack, setupJob, startMerge, type JobFixture,
+  CODEX_M, FAILED, FINISH, approvalOf, dieIn, failureOf, implementNode, jobNode, jobPause, put, sendBack, setupJob, startMerge,
 } from './helpers/flow-job-fixture.js';
 import { git, restartMulti } from './helpers/flow-multi-fixture.js';
 
@@ -19,37 +19,6 @@ function shaky() {
   const net = { down: false };
   const remote: SetupOptions['remote'] = { readRemote: async (...args) => (net.down ? { ok: false, error: 'offline' } : remoteOps.readRemote(...args)) };
   return { net, remote };
-}
-
-/** Starts a run whose hub dies in the first call of a step, after act, and gives the hub that comes after it. */
-async function dieIn(t: TestContext, fx: JobFixture, nodeId: string, act: () => void, over: SetupOptions = {}) {
-  const called = deferred();
-  fx.acts[nodeId] = async (req) => {
-    act();
-    called.resolve();
-    return { result: await FakeAgent.untilAborted(req) };
-  };
-  const going = fx.runTo(nodeId);
-  await called.promise;
-  await fx.engine.stop();
-  await going;
-  const next = restartMulti(t, fx, over);
-  next.setPolicy({ allowAiWork: true });
-  await next.engine.recover();
-  const { id } = fx.run();
-  const stopped = (r: FlowRun) => r.finishedAt !== undefined || (r.current !== null && r.steps[r.current].pause !== undefined);
-  return {
-    next,
-    id,
-    async resolve(action: 'skip' | 'retry') {
-      await next.engine.resolve(id, nodeId, action, { visit: next.get(id).steps[nodeId].pause!.visit });
-      return next.until(id, stopped, 120_000);
-    },
-    async goOn() {
-      await next.engine.decide(id, { nodeId, visit: next.get(id).steps[nodeId].pause!.visit, action: 'continue' });
-      return next.until(id, stopped, 120_000);
-    },
-  };
 }
 
 describe('an AI task that is left out', { concurrency: 4 }, () => {

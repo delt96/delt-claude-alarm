@@ -12,8 +12,8 @@ import type { PushPreview } from '../../src/flow/push-preview.js';
 import { findRepo } from '../../src/flow/run-repos.js';
 import type { FlowDefinition, FlowRun, JobAnswer, Pause, StepNode } from '../../src/flow/types.js';
 import { FLOW_DIR } from '../../src/shared/constants.js';
-import { JOB_DONE, linearDef, roleOf } from './flow-engine-fixture.js';
-import { commitFile, git, setupMulti, type MultiFixture, type MultiOptions } from './flow-multi-fixture.js';
+import { FakeAgent, JOB_DONE, deferred, linearDef, roleOf } from './flow-engine-fixture.js';
+import { commitFile, git, restartMulti, setupMulti, type MultiFixture, type MultiOptions } from './flow-multi-fixture.js';
 import { rulingsText, type Round } from './repeat-findings.js';
 
 export const CLAUDE_M = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
@@ -142,11 +142,13 @@ export function setupJob(t: TestContext, opts: JobOptions = {}) {
     },
     /** The calls of an AI task so far */
     jobCalls: () => base.agent.calls.filter((_req, i) => base.agent.roles()[i] === 'job'),
+    /** The run once it has ended or stopped */
+    stopped: () => base.until(runId, isStopped, 120_000),
     /** Goes on until the run ends or stops, giving every approval before the step. */
     async goOn(nodeId: string): Promise<FlowRun> {
       const order = mainPath(run().definition);
       for (;;) {
-        const now = await base.until(runId, (r) => r.finishedAt !== undefined || (r.current !== null && r.steps[r.current].pause !== undefined), 120_000);
+        const now = await fx.stopped();
         const at = now.current;
         if (now.finishedAt !== undefined || at === null) return now;
         if (now.steps[at].pause!.kind !== 'approve' || order.indexOf(at) > order.indexOf(nodeId)) return now;
@@ -166,6 +168,39 @@ export function setupJob(t: TestContext, opts: JobOptions = {}) {
     },
   };
   return fx;
+}
+
+const isStopped = (r: FlowRun) => r.finishedAt !== undefined || (r.current !== null && r.steps[r.current].pause !== undefined);
+
+/** Starts a run whose hub dies in the first call of a step, after act, and gives the hub that comes after it. */
+export async function dieIn(t: TestContext, fx: JobFixture, nodeId: string, act: () => void, over: MultiOptions = {}) {
+  const called = deferred();
+  fx.acts[nodeId] = async (req) => {
+    act();
+    called.resolve();
+    return { result: await FakeAgent.untilAborted(req) };
+  };
+  const going = fx.runTo(nodeId);
+  await called.promise;
+  await fx.engine.stop();
+  await going;
+  const next = restartMulti(t, fx, over);
+  next.setPolicy({ allowAiWork: true });
+  await next.engine.recover();
+  const { id } = fx.run();
+  const visit = () => next.get(id).steps[nodeId].pause!.visit;
+  return {
+    next,
+    id,
+    async resolve(action: 'skip' | 'retry' | 'abort') {
+      await next.engine.resolve(id, nodeId, action, { visit: visit() });
+      return next.until(id, isStopped, 120_000);
+    },
+    async goOn() {
+      await next.engine.decide(id, { nodeId, visit: visit(), action: 'continue' });
+      return next.until(id, isStopped, 120_000);
+    },
+  };
 }
 
 export function jobPause(run: FlowRun, nodeId: string): JobPause {

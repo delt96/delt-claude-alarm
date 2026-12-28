@@ -36,7 +36,7 @@ function mergeLines(run: FlowRun, merges: RepoMerge[]): string[] {
     const solved = conflicts === 0 ? '충돌 없음' : `충돌한 파일 ${conflicts}개를 AI가 해결함`;
     const more = took ? took.count - took.commits.length : 0;
     return [
-      `- ${repoId}: ${target ? `${target.remote} ${target.branch}` : '반영 대상'}의 커밋${took ? ` ${took.count}개를` : '을'} 합침, ${solved}`,
+      `- ${repoId}: ${target ? `${target.remote} ${target.branch}` : '반영 대상'}의 커밋${took ? ` ${took.count}개${took.unseen > 0 ? `(승인할 때 보지 못한 커밋 ${took.unseen}개)` : ''}를` : '을'} 합침, ${solved}`,
       ...(took?.commits ?? []).map(({ hash, subject, unseen }) => `  - ${short(hash)} ${subject}${unseen ? ' (승인할 때 보지 못한 커밋)' : ''}`),
       ...(more > 0 ? [`  - 외 ${more}개`] : []),
     ];

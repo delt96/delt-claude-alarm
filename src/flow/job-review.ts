@@ -103,9 +103,10 @@ async function mergedForPush(ctx: StepContext, { repoId, repo, head }: RepoAt): 
   const line = new Set((await ctx.wt.branchCommits(worktree, from, head)).map(({ hash }) => hash));
   const before = approved ? await ctx.remote.aheadOf(worktree, approved, [from]) : [];
   const later = (await ctx.remote.aheadOf(worktree, head, [from, ...(approved ? [approved] : [])])).filter(({ hash }) => !line.has(hash));
-  const took = [...before, ...later.map((commit) => ({ ...commit, ...(seen && { unseen: true as const }) }))];
+  // Those that the person has not seen first: the list is cut.
+  const took = [...later.map((commit) => ({ ...commit, ...(seen && { unseen: true as const }) })), ...before];
   const { conflicts } = await ctx.remote.mergeWork(worktree, from, head, approved);
-  return { repoId, conflicts, merged: took.length > 0, ...(took.length > 0 && { took: { count: took.length, commits: took.slice(0, TOOK_MAX) } }) };
+  return { repoId, conflicts, merged: took.length > 0, ...(took.length > 0 && { took: { count: took.length, unseen: seen ? later.length : 0, commits: took.slice(0, TOOK_MAX) } }) };
 }
 
 /**
@@ -170,7 +171,7 @@ export async function reviewMerges(ctx: StepContext, repos: RepoAt[]): Promise<S
   }
   const { reworkCount, reworkExtra } = ctx.run().steps[node.id];
   const maxRework = MAX_REWORK + reworkExtra;
-  if (reworkCount >= maxRework) return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount, maxRework }, save };
+  if (reworkCount >= maxRework) return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount, maxRework, problems }, save };
   return ctx.progress((s) => {
     save(s);
     s.job!.fix = fix;

@@ -13,8 +13,10 @@ import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseAskAnswer, parseNex
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { countProblems, settleRulings } from './guide.js';
-import { acceptEarlyPush, answerJob, fixFindings, leaveFindings, requireChoice, retryJob, settleMerged, skipDetail, skipReason } from './job-decisions.js';
-import { canReworkTo, isPush, mergeReviewerBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
+import {
+  acceptEarlyPush, acceptedDetail, answerJob, endDetail, fixFindings, leaveFindings, requireChoice, retryJob, settleMerged, skipNote, skipReason,
+} from './job-decisions.js';
+import { approvalBefore, approvalOf, canReworkTo, isPush, mergeReviewerBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { clearMcpFiles } from './job-tools.js';
 import { roundOf, saveRulings } from './kept.js';
 import {
@@ -1008,7 +1010,8 @@ export class FlowEngine extends EventEmitter {
     this.write(runId, (r) => {
       const now = this.deps.now();
       const nodeId = r.current ?? mainPath(r.definition).at(-1)!;
-      r.decisions.push({ nodeId, visit: r.steps[nodeId]?.pause?.visit ?? r.pauseSeq, action: 'cancel', active: true, at: now });
+      const visit = r.steps[nodeId]?.pause?.visit ?? r.pauseSeq;
+      r.decisions.push({ nodeId, visit, action: 'cancel', ...endDetail(r.steps[nodeId]), active: true, at: now });
       settleMerged(r, nodeId);
       r.status = 'cancelled';
       r.finishedAt = now;
@@ -1370,7 +1373,7 @@ export class FlowEngine extends EventEmitter {
         if (inJob) {
           goOn((s) => {
             letRestBe(s, pause, by, round, undefined);
-            leaveFindings(s.job!, pause.findings.length);
+            leaveFindings(s.job!, pause.problems ?? pause.findings.length);
           });
           break;
         }
@@ -1512,7 +1515,7 @@ export class FlowEngine extends EventEmitter {
         if (pause.kind === 'job') {
           requireChoice(pause, 'continue');
           if (resumeBlocked()) return;
-          goOn((s) => acceptEarlyPush(s.job!, pause));
+          goOn((s) => acceptEarlyPush(s.job!, pause), { detail: acceptedDetail(run, step.job!, pause) });
           break;
         }
         if (pause.kind !== 'repo_changed') throw bad('원본 변경 정지가 아님');
@@ -1582,7 +1585,7 @@ export class FlowEngine extends EventEmitter {
         if (pause.kind !== 'failure' && pause.kind !== 'recovery') throw bad('해제는 실패·복구 정지에서만 할 수 있음');
         this.write(runId, (r) => {
           this.abandonCalls(r);
-          consume(r);
+          consume(r, endDetail(r.steps[d.nodeId]));
           for (const s of Object.values(r.steps)) delete s.currentAttemptIds;
           r.steps[d.nodeId].retryBlockedReason = '종료를 확인하지 못한 AI 호출을 사람이 해제함';
           settleMerged(r, d.nodeId);
@@ -2055,7 +2058,7 @@ export class FlowEngine extends EventEmitter {
       settleMerged(r, decision.nodeId);
       r.status = 'aborted';
       r.finishedAt = now;
-      r.decisions.push({ ...decision, active: true, at: now });
+      r.decisions.push({ ...decision, ...endDetail(s), active: true, at: now });
     });
   }
 
@@ -2352,13 +2355,28 @@ export class FlowEngine extends EventEmitter {
         }
         let { error } = outcome;
         if (onFail.mode === 'skip' && !blocked && !this.skipRefusal(run, nodeId, undefined)) {
-          const detail = skipDetail(nodeOf(run.definition, nodeId)!, `실패해 자동으로 건너뜀(${firstLine(error)})`, run.steps[nodeId].job?.push);
+          const detail = skipNote(nodeOf(run.definition, nodeId)!, `실패해 자동으로 건너뜀(${firstLine(error)})`, run.steps[nodeId].job);
           const unsaved = this.skipStep(runId, nodeId, { visit: 0, detail, by: 'auto' });
           if (unsaved === null) return true;
           error = `${error}\n${unsaved}`;
         }
         this.pauseStep(runId, nodeId, { kind: 'failure', error });
         return false;
+      }
+      case 'lapsed': {
+        const run = this.deps.store.get(runId);
+        if (!run || !live(run)) return false;
+        const node = nodeOf(run.definition, nodeId)!;
+        const approval = approvalBefore(run.definition, nodeId);
+        if (approval === null) {
+          this.pauseStep(runId, nodeId, { kind: 'failure', error: `반영을 승인하는 단계가 없음\n${outcome.detail}` });
+          return false;
+        }
+        // The approval step comes to its stop again, so only a person can let the push go on from here.
+        this.write(runId, (r) => this.reworkInPlace(r, nodeId, approval, {
+          nodeId: approval, visit: approvalOf(run, node)?.visit ?? 0, action: 'approval_lapsed', by: 'auto', detail: outcome.detail,
+        }));
+        return true;
       }
       case 'skip': {
         const run = this.deps.store.get(runId);

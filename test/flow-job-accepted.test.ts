@@ -28,6 +28,7 @@ describe('going on after an early push', { concurrency: 4 }, () => {
     const { pushed: sent, mergedUpstream, mergedPastPush } = findRepo(run, 'be')!;
     assert.deepEqual([sent, mergedUpstream, mergedPastPush], [fx.head('be'), theirs, undefined]);
     assert.equal(findRepo(run, 'fe')!.pushed, undefined);
+    assert.equal(run.decisions.find(({ action }) => action === 'continue')!.detail, `승인 없이 올라간 커밋을 두고 진행: be(origin main ${fx.remoteHead('be').slice(0, 12)})`);
     // What it merged is still told apart, so the conflict it solved is reviewed.
     assert.deepEqual([fx.jobCalls().length, reviews.length, docOf(run, 'test').job!.merges[0].conflicts], [1, 1, 1]);
     assert.deepEqual((await fx.preview()).repos.map(({ status, commits }) => [status, commits.length]), [['pushed', 0], ['none', 0]]);

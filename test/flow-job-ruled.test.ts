@@ -47,6 +47,16 @@ describe('findings on an AI task are settled inside the step', { concurrency: 4 
     assert.deepEqual(run.steps.test.ruled!.map(({ action, by }) => [action, by]), [['keep', '사람']]);
   });
 
+  test('what the conductor let be in the same round counts among the findings that were left', async (t) => {
+    const round: Round = { findings: [NAME, LOST], rulings: [{ id: 'F1', action: 'keep' }, { id: 'F2', action: 'fix' }] };
+    const { fx } = await stopAt(t, 'review_exhausted', [round, round, round], { defs: [CONDUCTED] });
+    await fx.until(fx.run().id, (r) => r.steps.test.pause?.opinion !== undefined);
+    await fx.decide('test', 'proceed');
+    const run = await fx.goOn('test');
+    approvalOf(run);
+    assert.deepEqual(docOf(run, 'test').job!.review, { verdict: 'left', findings: 2 });
+  });
+
   test('one more round fixes inside the step', async (t) => {
     const { fx, reviews } = await stopAt(t, 'review_exhausted', lost(4));
     await rejectsWith(fx.decide('test', 'extra_rework', { reworkTo: 'implement' }), 'bad_request');

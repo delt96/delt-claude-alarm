@@ -296,6 +296,8 @@ export class FakeWorktree {
         return was;
       },
       mergeOfOthers: async () => false,
+      isMerging: async () => false,
+      readChanges: async () => null,
       currentBranch: async (wt) => `refs/heads/flow/${path.basename(wt).slice('wt-'.length)}`,
       inHead: async (_wt, file) => this.tracked.has(file),
       // As in git, a task branch that made no commit is an ancestor too: its tip is still a commit of the run branch.
