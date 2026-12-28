@@ -26,8 +26,10 @@ export function waitingOf(id) {
   return { ...unanswered[0], since: Math.min(...unanswered.map((w) => w.since)) };
 }
 
-export function reasonOf({ path }, { kind, nodeId, taskId, permission, autoOff }) {
-  const step = taskId ?? path.find(({ id }) => id === nodeId)?.label ?? nodeId;
+export function reasonOf({ path }, { kind, nodeId, taskId, permission, autoOff, ruling }) {
+  // A task that is done in order is named only by the ruling.
+  const step = ruling?.taskId ?? taskId ?? path.find(({ id }) => id === nodeId)?.label ?? nodeId;
+  if (ruling) return t(ruling.unjudged ? 'wait.findings' : 'wait.newFindings', { step, n: ruling.fresh });
   return t(`wait.${autoOff ? 'auto_off' : permission ? 'permission' : kind}`, { step });
 }
 

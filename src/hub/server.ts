@@ -33,6 +33,7 @@ import { SessionManager } from './session-manager.js';
 import { Notifier } from './notifier.js';
 import { SentMessages } from './sent-messages.js';
 import { TelegramBot } from './telegram.js';
+import { TelegramRulings } from './telegram-rulings.js';
 import { CodexControl, codexCommandReader } from './codex-control.js';
 import { CodexSupervisor, adapterEnv, resolveAdapterScript } from './codex-supervisor.js';
 import { ConfigFileError, loadConfig, loadConfigOrThrow, readConfigFile, updateConfig } from '../shared/config.js';
@@ -123,6 +124,7 @@ export class HubServer {
 
   private telegramBot?: TelegramBot;
   private routineMessages: SentMessages;
+  private readonly rulings: TelegramRulings;
   private heartbeatInterval?: ReturnType<typeof setInterval>;
   private channelAlive = new Map<string, boolean>(); // sessionId -> alive flag
   private socketOwners = new WeakMap<WebSocket, string>();
@@ -189,6 +191,11 @@ export class HubServer {
     this.languageSetting = readLanguageSetting(config?.language);
     this.flowOptions = { aiInstalled: options.features?.aiInstalled, ...options.flow };
     this.routineMessages = new SentMessages(path.join(this.flowOptions.dir ?? FLOW_DIR, 'telegram-messages.json'));
+    this.rulings = new TelegramRulings(path.join(this.flowOptions.dir ?? FLOW_DIR, 'telegram-rulings.json'), {
+      bot: () => this.telegramBot,
+      flow: () => this.flowManager,
+      language: () => this.language(),
+    });
     this.onShutdown = options.onShutdown;
     this.fixedDashboardDir = options.dashboardDir;
     if (config?.flow?.enabled === true) this.flowManager = this.makeFlowManager(config.flow);
@@ -507,8 +514,18 @@ export class HubServer {
       onNotice: (notice) => {
         const { title, message, level } = noticeText(notice, this.language());
         void this.notifier.notifyWithSession(undefined, undefined, title, message, level);
-        void this.telegramBot?.sendRoutineNotice(title, message);
+        const { ruling, taskId } = notice;
+        // The ruling message takes the place of the notice on Telegram. ruling.taskId only names a task done in order:
+        // the stop of that one is the step's own.
+        if (ruling) {
+          const { runId, nodeId, visit } = ruling;
+          void this.rulings.open({ runId, nodeId, visit, ...(taskId !== undefined && { taskId }) });
+        } else {
+          void this.telegramBot?.sendRoutineNotice(title, message);
+        }
       },
+      onRun: (run) => this.rulings.runChanged(run),
+      onRecovered: () => void this.rulings.reconcile(),
     }, (msg) => this.sendToLocalDashboards(msg));
   }
 
@@ -1480,7 +1497,9 @@ export class HubServer {
         logger.info(`Telegram choice [${requestId}]: ${choiceId} -> session ${sessionId}`);
       }
     };
+    bot.rulings = this.rulings;
     this.notifier.configure({ telegramBot: bot });
+    void this.rulings.reconcile();
   }
 
   private async handleTelegramSave(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

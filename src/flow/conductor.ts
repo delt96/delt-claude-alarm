@@ -1,5 +1,7 @@
 import { isRecord } from '../shared/usage-limits.js';
+import { markRepeats } from './kept.js';
 import { BRIEF_HEAD, join, reposSection } from './steps.js';
+import { isBlank } from './text.js';
 import type { ConductorKind, FlowRun, Ruling } from './types.js';
 
 export type ConsultResult =
@@ -16,7 +18,7 @@ export const CONDUCTOR_SCHEMAS = {
   findings: strictObject({
     rulings: {
       type: 'array',
-      items: strictObject({ id: string, action: { type: 'string', enum: ['fix', 'keep', 'ask'] }, reason: string, dupOf: string }),
+      items: strictObject({ id: string, action: { type: 'string', enum: ['fix', 'keep', 'ask'] }, reason: string, dupOf: string, sameAs: string, changed: string }),
     },
     summary: string,
   }),
@@ -26,7 +28,7 @@ export const CONDUCTOR_SCHEMAS = {
 const NEXT_FORMAT = 'JSON 객체 하나로만 답한다: {"decision":"물음에서 허용한 결정", "reason":"이유"}';
 const FORMAT: Record<ConductorKind, string> = {
   brief: 'JSON 객체 하나로만 답한다: {"addition":"추가할 메모 또는 빈 문자열"}',
-  findings: 'JSON 객체 하나로만 답한다: {"rulings":[{"id":"지적 ID","action":"fix"|"keep"|"ask","reason":"이유","dupOf":"대표 지적 ID 또는 빈 문자열"}],"summary":"판정 요약"}\n모든 지적 ID를 한 번씩 적는다. 겹치는 지적은 keep으로 두고 dupOf에 대표 지적 ID를 적는다.',
+  findings: 'JSON 객체 하나로만 답한다: {"rulings":[{"id":"지적 ID","action":"fix"|"keep"|"ask","reason":"이유","dupOf":"대표 지적 ID 또는 빈 문자열","sameAs":"K 번호 또는 빈 문자열","changed":"새로 확인된 사실 또는 빈 문자열"}],"summary":"판정 요약"}\n모든 지적 ID를 한 번씩 적는다. 겹치는 지적은 keep으로 두고 dupOf에 대표 지적 ID를 적는다.\nsameAs에는 물음의 "이미 두기로 한 지적"과 같은 문제면 그 K 번호를, 아니면 빈 문자열을 적는다. changed에는 그 뒤에 새로 확인된 사실을, 없으면 빈 문자열을 적는다.\nreason의 첫 문장은 코드를 보지 않은 사람이 읽고 고를 수 있게 쉬운 말로 쓴다. fix면 이어서 무엇을 어떻게 고칠지, 바꾸면 안 되는 것이 있으면 무엇인지 적는다. ask면 사용자가 정할 것을 질문으로 적는다.',
   failure: NEXT_FORMAT,
   review_exhausted: NEXT_FORMAT,
   merge_conflict: NEXT_FORMAT,
@@ -56,23 +58,26 @@ function readRulings(value: unknown): { rulings: Ruling[]; summary: string } | n
   const byId = new Map<string, Ruling>();
   for (const item of value.rulings) {
     if (!isRecord(item)) return null;
-    const { id, action, reason, dupOf } = item;
+    const { id, action, reason, dupOf, sameAs = '', changed = '' } = item;
     if (typeof id !== 'string' || byId.has(id) || (action !== 'fix' && action !== 'keep' && action !== 'ask')
-      || typeof reason !== 'string' || typeof dupOf !== 'string') return null;
-    byId.set(id, { id, action, reason, ...(dupOf !== '' && { dupOf }) });
+      || typeof reason !== 'string' || typeof dupOf !== 'string' || typeof sameAs !== 'string' || typeof changed !== 'string') return null;
+    byId.set(id, { id, action, reason, ...(dupOf !== '' && { dupOf }), ...(sameAs !== '' && { sameAs }), ...(changed !== '' && { changed }) });
   }
-  for (const { id, action, dupOf } of byId.values()) {
+  for (const { id, action, dupOf, changed = '' } of byId.values()) {
     if (dupOf === undefined) continue;
     const representative = byId.get(dupOf);
-    if (action !== 'keep' || id === dupOf || !representative || representative.dupOf !== undefined) return null;
+    // A new fact may take a duplicate out of its group, but only parseRulings knows the K numbers it needs for that.
+    if ((action !== 'keep' && isBlank(changed)) || id === dupOf || !representative || representative.dupOf !== undefined) return null;
   }
   return { rulings: [...byId.values()], summary: value.summary };
 }
 
-export function parseRulings(value: unknown, ids: string[]): { rulings: Ruling[]; summary: string } | null {
+export function parseRulings(value: unknown, ids: string[], known: ReadonlySet<string> = new Set()): { rulings: Ruling[]; summary: string } | null {
   const answer = readRulings(value);
   const expected = new Set(ids);
-  return answer && answer.rulings.length === expected.size && answer.rulings.every(({ id }) => expected.has(id)) ? answer : null;
+  if (!answer || answer.rulings.length !== expected.size || !answer.rulings.every(({ id }) => expected.has(id))) return null;
+  const rulings = markRepeats(answer.rulings, known);
+  return rulings.every((r) => r.dupOf === undefined || r.action === 'keep') ? { rulings, summary: answer.summary } : null;
 }
 
 function readNext(value: unknown): { decision: string; reason: string } | null {

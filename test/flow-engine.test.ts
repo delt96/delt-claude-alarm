@@ -2482,7 +2482,7 @@ test('a final review judged by the conductor reworks with the fix findings only'
   const run = await fx.until(id, (r) => r.status === 'done');
   const rework = run.decisions.find((d) => d.action === 'review_reject')!;
   assert.equal(rework.reworkTo, 'implement');
-  assert.match(rework.comment!, /^- F1 \[important\] 첫째 — codex-m high: 첫째 내용$/);
+  assert.match(rework.comment!, /^- F1 \[important\] 첫째 — codex-m high: 첫째 내용 \/ 고치는 방향\(지휘자\): F1 이유$/);
   const fixes = callsOfRole(fx, 'fix');
   assert.equal(fixes.length, 1);
   assert.match(fixes[0].brief, /# 반려 의견\n- F1 \[important\] 첫째/);

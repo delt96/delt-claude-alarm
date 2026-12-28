@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { flowCard, type FlowCard, type FlowWait } from '../src/flow/card.js';
 import type { FlowRun, Pause } from '../src/flow/types.js';
-import { FlowNotices, noticeText, type FlowNotice } from '../src/hub/flow-notices.js';
+import { FlowNotices, noticeText, routineName, rulingCounts, type FlowNotice } from '../src/hub/flow-notices.js';
 import { logger } from '../src/shared/logger.js';
 import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
@@ -115,6 +115,49 @@ test('a notice names the situation, the routine, the repository and the step', (
   assert.deepEqual(noticeText({ kind: 'done', defId: 'flow', defName: 'Flow', repoId: 'repo' }, 'en'),
     { title: '[Orchestration] Finished', message: 'repo', level: 'success' });
   assert.equal(noticeText({ ...notice, defId: 'sdd', defName: 'SDD' }, 'ko').title, '[SDD] 승인을 기다립니다');
+});
+
+test('a wait for a ruling is told with the round and how many are new', () => {
+  const notice: FlowNotice = {
+    kind: 'conductor_ask', defId: 'mine', defName: '내 방식', repoId: 'repo', step: '최종 검토',
+    ruling: { runId: 'run1', nodeId: 'review', visit: 7, round: 4, fresh: 3, repeats: 8 },
+  };
+  const ruling = notice.ruling!;
+  assert.deepEqual(noticeText(notice, 'ko'),
+    { title: '[내 방식] 지적 판정을 기다립니다', message: 'repo · 최종 검토 · 4회차 · 새 지적 3건 · 이미 두기로 한 지적 8건', level: 'warning' });
+  assert.equal(noticeText(notice, 'en').message, 'repo · 최종 검토 · round 4 · new findings: 3 · already kept: 8');
+  assert.equal(noticeText({ ...notice, ruling: { ...ruling, repeats: 0, taskId: 'T11' } }, 'ko').message, 'repo · 최종 검토 · 작업 T11 · 4회차 · 새 지적 3건');
+  assert.equal(noticeText({ ...notice, ruling: { ...ruling, fresh: 11, repeats: 0, unjudged: true } }, 'ko').message, 'repo · 최종 검토 · 4회차 · 지적 11건');
+  assert.equal(rulingCounts('en', { fresh: 11, repeats: 0, unjudged: true }), 'findings: 11');
+  assert.equal(routineName('en', { defId: 'flow', defName: '오케스트레이션' }), 'Orchestration');
+  assert.equal(routineName('en', { defId: 'mine', defName: '내 방식' }), '내 방식');
+});
+
+test('a task of a parallel step and one done in order both name the task', (t) => {
+  const { notices, sent } = open(tempFile(t));
+  notices.start([]);
+  const definition = linearDef('mine', [{ id: 'build', kind: 'implement', implement: { mode: 'parallel' } }]);
+  const run = (id: string, step: Partial<FlowRun['steps'][string]>): FlowRun => ({
+    id, rev: 1, defId: 'mine', defName: 'mine', definition, instruction: '작업', repoId: 'repo', repoKey: 'k', docDirId: 'docs',
+    worktree: 'wt', status: 'awaiting', current: 'build', artifacts: [], chat: [], decisions: [], pauseSeq: 9, createdAt: 1, updatedAt: 1,
+    steps: { build: emptyStep('build', { taskRework: { T11: { count: 2, extra: 0 } }, ...step }) },
+  });
+  const asked = {
+    kind: 'conductor_ask' as const, findings: [{ id: 'F1', severity: 'minor' as const, title: 't', detail: 'd' }],
+    rulings: [{ id: 'F1', action: 'ask' as const, reason: 'r' }], summary: 's',
+  };
+  const task = { status: 'awaiting' as const, failures: 0, conflictRounds: 0, keptBranches: [], pause: { ...asked, visit: 3 } };
+  notices.observe(flowCard(run('parallel', { status: 'running', tasks: { T11: task } })));
+  notices.observe(flowCard(run('ordered', { status: 'awaiting', pause: { ...asked, visit: 4, taskId: 'T11' } })));
+
+  const about = { runId: 'parallel', nodeId: 'build', visit: 3, round: 3, fresh: 1, repeats: 0 };
+  assert.deepEqual(sent.map(({ taskId, ruling }) => ({ taskId, ruling })), [
+    { taskId: 'T11', ruling: about },
+    { taskId: undefined, ruling: { ...about, runId: 'ordered', visit: 4, taskId: 'T11' } },
+  ]);
+  assert.deepEqual(sent.map((notice) => noticeText(notice, 'ko').message),
+    Array(2).fill('repo · build · 작업 T11 · 3회차 · 새 지적 1건'));
+  assert.equal(noticeText(sent[0], 'en').message, 'repo · build · task T11 · round 3 · new findings: 1');
 });
 
 test('a notice of a run over several repositories names their group, or the first one and how many more', (t) => {

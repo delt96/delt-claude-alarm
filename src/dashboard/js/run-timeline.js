@@ -10,6 +10,9 @@ export function countsOf(decision) {
   return fix === undefined ? null : { fix: Number(fix), keep: Number(keep), ask: Number(ask) };
 }
 
+// Nothing new: every finding of the round was one that had been let be. A decision of a person names no findings.
+const repeatsOf = ({ repeats, findingIds }) => (repeats > 0 ? { repeats, ...(repeats === findingIds?.length && { nothingNew: true }) } : {});
+
 const roleOf = ({ ai, model, effort }) => ({ ai, ...(model && { model }), ...(effort && { effort }) });
 const photosIn = (photos) => photos && { photos };
 
@@ -52,11 +55,12 @@ function documentsOf(run) {
 }
 
 function conductorOf(run) {
-  return (run.conductor?.log ?? []).flatMap(({ at, nodeId, taskId, kind, decision, reason, applied }, no) => {
+  return (run.conductor?.log ?? []).flatMap((entry, no) => {
+    const { at, nodeId, taskId, kind, decision, reason, applied } = entry;
     const isTold = taskId === undefined ? !NOT_TOLD.includes(kind) : TOLD_OF_TASKS.includes(kind);
     if (!isTold || applied === 'person') return [];
     return {
-      key: `conductor:${no}`, at, type: 'conductor', nodeId, taskId, kind, decision, reason, counts: countsOf(decision),
+      key: `conductor:${no}`, at, type: 'conductor', nodeId, taskId, kind, decision, reason, counts: countsOf(decision), ...repeatsOf(entry),
       ...(applied === 'failed' && { failed: true }), ...(applied === 'opinion' && { opinion: true }),
     };
   });
@@ -68,11 +72,12 @@ function countRulings(rulings) {
 }
 
 function decisionsOf(run) {
-  return run.decisions.flatMap(({ at, nodeId, taskId, action, reworkTo, comment, photos, detail, rulings, by }, no) => {
+  return run.decisions.flatMap((decision, no) => {
+    const { at, nodeId, taskId, action, reworkTo, comment, photos, detail, rulings, by, via } = decision;
     const line = { key: `decision:${no}`, at, nodeId, taskId, action, detail };
     if (by === 'auto') return { ...line, type: 'auto' };
     if (by || action === 'review_reject' || action === 'confirm') return [];
-    return { ...line, type: 'person', reworkTo, comment, ...photosIn(photos), ...(rulings && { counts: countRulings(rulings) }) };
+    return { ...line, type: 'person', reworkTo, comment, ...photosIn(photos), ...(rulings && { counts: countRulings(rulings) }), ...repeatsOf(decision), ...(via && { via }) };
   });
 }
 
@@ -142,7 +147,7 @@ export function reviewHistory(run, nodeId) {
     return [doc.createdAt, {
       type: 'round', nodeId: doc.nodeId, artifactId: doc.id, round: doc.version, verdict: doc.review?.verdict, findings: doc.review?.findings,
       roles: (doc.review?.by ?? []).map(roleOfLabel),
-      ...(counts && { ruled: { by: ruling.applied === 'person' ? 'person' : 'conductor', fix: counts.fix, keep: counts.keep } }),
+      ...(counts && { ruled: { by: ruling.applied === 'person' ? 'person' : 'conductor', fix: counts.fix, keep: counts.keep, ...repeatsOf(ruling) } }),
       ...(after.length > 0 && { after }),
     }];
   });

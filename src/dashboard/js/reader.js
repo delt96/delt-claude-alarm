@@ -10,7 +10,9 @@ import { refresh, register } from './render.js';
 import { requestText, wordsOf } from './request.js';
 import { isAnswering } from './run-answers.js';
 import { approvalOfPage, drawFix, isFixing, pressAnswer } from './run-dock.js';
+import { keptListHtml } from './run-rulings.js';
 import { timeline } from './run-timeline.js';
+import { readingItems } from './run-view.js';
 import { dropUnwantedRuns, needRun } from './runs.js';
 import { state } from './state.js';
 import { esc } from './text.js';
@@ -43,7 +45,14 @@ function versionsOf(run, doc) {
   return run.artifacts.filter((other) => other.kind !== 'prior' && other.nodeId === doc.nodeId && isReport(other) === isReport(doc));
 }
 
+function drawKept(body, { runId }) {
+  const full = state.fullRuns[runId] ?? {};
+  const { run } = full;
+  keyed(body, [...(run ? [['list', () => keptListHtml(run)]] : []), ...readingItems(full)], { key: ([key]) => key, html: ([, html]) => html() });
+}
+
 const ABOUT = {
+  kept: () => ({ title: t('reader.kept'), draw: drawKept }),
   runs: () => ({ title: t('list.past'), draw: drawPast }),
   run: (run, { runId }) => ({ title: runTitle(runId), draw: drawDetail }),
   request(run) {

@@ -74,6 +74,7 @@ function fresh() {
     askTimer: null,  // runs only while a question of the chosen run is answered
     askOffered: {},  // run id -> the model that its question box showed last
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }
+    repeatsOpen: {},  // run id and the key of the wait -> true while the findings let be before are unfolded
     canAsk: false,  // the hub takes questions about a run that has ended
     askRole: undefined,  // the model that was picked last for a question: { ai, model, effort }
     routineMeta: { value: null, error: null, reading: false, outdated: true, read: 0, refreshed: 0 },  // GET /api/flows/meta: see routine-meta.js

@@ -11,6 +11,8 @@ import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
+import { settleRulings } from './guide.js';
+import { roundOf, saveRulings } from './kept.js';
 import {
   dropIgnore, dueWaits, isCopiedWait, isSideList, openWait, outOfChecks, overrideFor, putOverride, sameRoles, servingEach, servingRoles, sinceOf, waitLists, type DueWait,
 } from './limit-wait.js';
@@ -29,9 +31,8 @@ import {
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, notCompleted, planTasksOf, recordRuled, reposSection, ruledBy, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
-  workBefore,
-  type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
+  type AgentCall, type CallResult, type PauseBody, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
@@ -95,6 +96,8 @@ export type DecisionInput = {
   taskId?: string;
   rulings?: Record<string, 'fix' | 'keep'>;
   photos?: string[];
+  // Set by the hub for a ruling that came over Telegram; the dashboard cannot send it.
+  via?: 'telegram';
 };
 
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
@@ -255,12 +258,33 @@ function rulingsOf(value: unknown, findings: ReviewFinding[]): Rulings {
   return Object.fromEntries(ids.map((id) => [id, value[id] as 'fix' | 'keep']));
 }
 
-function logPersonRuling(r: FlowRun, nodeId: string, taskId: string | undefined, rulings: Rulings, at: number): void {
+// Whether going back to target redoes what the review step looks at, so that its rulings no longer apply.
+function redoesReviewed(r: FlowRun, reviewId: string, target: string): boolean {
+  const order = mainPath(r.definition);
+  if (reviewTargetOf(r.definition, nodeOf(r.definition, reviewId)!) !== 'artifact') {
+    // The changes are what the implementation made: a document step between it and the review does not count.
+    return order.indexOf(target) < order.findIndex((id) => nodeOf(r.definition, id)?.kind === 'implement');
+  }
+  return order.slice(order.indexOf(target) + 1, order.indexOf(reviewId)).some((id) => {
+    const kind = nodeOf(r.definition, id)?.kind;
+    return kind === 'chat' || kind === 'write';
+  });
+}
+
+function logPersonRuling(r: FlowRun, nodeId: string, taskId: string | undefined, rulings: Rulings, repeats: number, at: number): void {
   const count = (action: 'fix' | 'keep') => Object.values(rulings).filter((v) => v === action).length;
   (r.conductor ??= { log: [] }).log.push({
     at, nodeId, ...(taskId !== undefined && { taskId }), kind: 'findings', decision: `고침 ${count('fix')} · 둠 ${count('keep')}`,
-    reason: '사람이 고름', findingIds: Object.keys(rulings), by: '사람', applied: 'person',
+    reason: '사람이 고름', findingIds: Object.keys(rulings), by: '사람', applied: 'person', ...(repeats > 0 && { repeats }),
   });
+}
+
+// Going on with what is left lets every finding of the stop be; only a conductor that chose it has a reason.
+function letRestBe(
+  s: StepState, pause: { findings: ReviewFinding[]; opinion?: Opinion }, by: 'conductor' | undefined, round: number, taskId: string | undefined,
+): void {
+  const reason = by && pause.opinion?.reason;
+  saveRulings(s, { items: pause.findings.map((finding) => ({ finding, action: 'keep', reason })), by: by ? '지휘자' : '사람', round, taskId });
 }
 
 // A fix past the review limit is the person's choice, so it counts as one more allowed round.
@@ -1243,18 +1267,17 @@ export class FlowEngine extends EventEmitter {
       case 'proceed': {
         if (pause.kind !== 'review_exhausted') throw bad('리뷰 재작업 소진 정지가 아님');
         if (resumeBlocked()) return;
+        const round = roundOf(run, d.nodeId, pause.taskId);
         this.write(runId, (r) => {
           consume(r);
           const s = r.steps[d.nodeId];
+          letRestBe(s, pause, by, round, pause.taskId);
           if (pause.taskId !== undefined) {
             if (!s.tasksDone.includes(pause.taskId)) s.tasksDone.push(pause.taskId);
             delete s.taskRework[pause.taskId]?.pendingFix;
             delete s.taskRework[pause.taskId]?.recheckOf;
             s.status = 'running';
           } else {
-            const reason = by && pause.opinion?.reason;
-            if (s.ruled) s.ruled = s.ruled.map((left) => (left.action === 'keep' ? left
-              : { finding: left.finding, action: 'keep', ...(reason && !isBlank(reason) && { reason }), by: by ? '지휘자' : '사람' }));
             s.status = 'done';
             s.endedAt = this.deps.now();
           }
@@ -1297,20 +1320,19 @@ export class FlowEngine extends EventEmitter {
       case 'rule_findings': {
         if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
         const rulings = rulingsOf(d.rulings, pause.findings);
-        const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
-        const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, this.deps.now());
-        const keepRuling = (r: FlowRun) => {
-          if (reviewTargetOf(r.definition, node) !== 'artifact') return;
-          // Without the conductor's dupOf: a person keeps a duplicate on purpose.
-          const ruled = pause.findings.map(({ id }) => ({ id: id!, action: rulings[id!] }));
-          recordRuled(r.steps[d.nodeId], pause.findings, ruledBy(pause.findings, ruled, '사람'));
-        };
+        const { items, fix: fixes, repeats } = settleRulings(pause.findings, pause.rulings, rulings);
+        const answer = { rulings, ...(repeats > 0 && { repeats }), ...(d.via && { via: d.via }) };
+        // Read before the write: reworkInPlace puts away the review document that counts the round.
+        const round = roundOf(run, d.nodeId, pause.taskId);
+        const keepRuling = (r: FlowRun) => saveRulings(r.steps[d.nodeId], { items, by: '사람', round, taskId: pause.taskId });
+        const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, repeats, this.deps.now());
         if (pause.taskId !== undefined) {
           if (fixes.length > 0 && resumeBlocked()) return;
           const taskId = pause.taskId;
           const max = taskReviewOf(node.implement)?.maxRework ?? 2;
           this.write(runId, (r) => {
-            consume(r, { rulings });
+            consume(r, answer);
+            keepRuling(r);
             const s = r.steps[d.nodeId];
             if (fixes.length > 0) {
               queueTaskFix(s, taskId, fixes, max);
@@ -1331,7 +1353,7 @@ export class FlowEngine extends EventEmitter {
           const exhausted = step.reworkCount >= (node.review?.maxRework ?? 2) + step.reworkExtra;
           this.write(runId, (r) => {
             keepRuling(r);
-            this.reworkInPlace(r, d.nodeId, target!, { ...record, comment: findingsText(fixes), reworkTo: target, rulings });
+            this.reworkInPlace(r, d.nodeId, target!, { ...record, comment: findingsText(fixes), reworkTo: target, ...answer });
             const s = r.steps[d.nodeId];
             s.reworkCount += 1;
             if (exhausted) s.reworkExtra += 1;
@@ -1339,7 +1361,7 @@ export class FlowEngine extends EventEmitter {
           });
         } else {
           this.write(runId, (r) => {
-            consume(r, { rulings });
+            consume(r, answer);
             keepRuling(r);
             const s = r.steps[d.nodeId];
             s.status = 'done';
@@ -1674,6 +1696,7 @@ export class FlowEngine extends EventEmitter {
         delete s.taskThreads?.[taskId];
         delete t.stage;
         s.taskRework[taskId] = { count: 0, extra: 0 };
+        delete s.taskRuled?.[taskId];
         delete s.reviewRounds?.[taskId];
         (s.taskEvents ??= []).push({ at: this.deps.now(), taskId, kind: 'rework', detail: String(t.conflictRounds) });
       });
@@ -1684,7 +1707,9 @@ export class FlowEngine extends EventEmitter {
         answerStray(s, pause, true, taskId);
       });
     } else if (d.action === 'proceed' && pause.kind === 'review_exhausted') {
+      const round = roundOf(run, d.nodeId, taskId);
       this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
+        letRestBe(s, pause, by, round, taskId);
         t.status = 'merge_wait';
         delete t.stage;
         delete s.taskRework[taskId]?.pendingFix;
@@ -1703,7 +1728,7 @@ export class FlowEngine extends EventEmitter {
     } else if (d.action === 'rule_findings') {
       if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
       const rulings = rulingsOf(d.rulings, pause.findings);
-      const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
+      const { items, fix: fixes, repeats } = settleRulings(pause.findings, pause.rulings, rulings);
       if (fixes.length > 0) {
         const stop = this.permissionStop(run, d.nodeId);
         if (stop) {
@@ -1715,7 +1740,10 @@ export class FlowEngine extends EventEmitter {
         }
       }
       const max = taskReviewOf(nodeOf(run.definition, d.nodeId)?.implement)?.maxRework ?? 2;
-      this.changeTask(runId, d.nodeId, taskId, { ...record, rulings }, (s, t, r) => {
+      const round = roundOf(run, d.nodeId, taskId);
+      const answer = { ...record, rulings, ...(repeats > 0 && { repeats }), ...(d.via && { via: d.via }) };
+      this.changeTask(runId, d.nodeId, taskId, answer, (s, t, r) => {
+        saveRulings(s, { items, by: '사람', round, taskId });
         if (fixes.length > 0) {
           queueTaskFix(s, taskId, fixes, max);
           t.status = 'queued';
@@ -1726,7 +1754,7 @@ export class FlowEngine extends EventEmitter {
           delete s.reviewRounds?.[taskId];
           delete s.taskRework[taskId]?.recheckOf;
         }
-        logPersonRuling(r, d.nodeId, taskId, rulings, this.deps.now());
+        logPersonRuling(r, d.nodeId, taskId, rulings, repeats, this.deps.now());
       });
     } else {
       throw bad('이 작업 정지에서 할 수 없는 결정');
@@ -1928,10 +1956,16 @@ export class FlowEngine extends EventEmitter {
   private reworkInPlace(r: FlowRun, decisionNode: string, target: string, decision: Omit<FlowRun['decisions'][number], 'active' | 'at'>): void {
     const order = mainPath(r.definition);
     const range = new Set(order.slice(order.indexOf(target), order.indexOf(decisionNode) + 1));
-    // Read before the artifacts below are put away. A review past decisionNode can hold rulings of an earlier visit.
+    // A review past decisionNode can hold rulings of an earlier visit.
     for (const id of order.slice(order.indexOf(target) + 1)) {
-      const reviewed = r.steps[id]?.ruled && workBefore(r, id);
-      if (reviewed && reviewed.kind !== 'prior' && order.indexOf(target) < order.indexOf(reviewed.nodeId)) delete r.steps[id].ruled;
+      if (nodeOf(r.definition, id)?.kind !== 'review') continue;
+      const s = r.steps[id];
+      if (redoesReviewed(r, id, target)) {
+        delete s.ruled;
+        delete s.rejects;
+      } else if (decision.action === 'reject') {
+        (s.rejects ??= []).push(decision.comment!);
+      }
     }
     for (const id of range) {
       const s = r.steps[id];
@@ -1947,6 +1981,7 @@ export class FlowEngine extends EventEmitter {
         s.tasksDone = [];
         delete s.tasks;
         delete s.taskTiers;
+        delete s.taskRuled;
         delete s.briefNotes;
         delete s.helperNotes;
         delete s.asks;
@@ -2074,6 +2109,7 @@ export class FlowEngine extends EventEmitter {
       case 'done':
         return !!this.tryWrite(runId, live, (r) => {
           const s = r.steps[nodeId];
+          outcome.save?.(s);
           s.status = 'done';
           s.endedAt = this.deps.now();
           delete s.currentAttemptIds;
@@ -2082,7 +2118,7 @@ export class FlowEngine extends EventEmitter {
       case 'pause': {
         const run = this.deps.store.get(runId);
         if (!run) return false;
-        this.pauseStep(runId, nodeId, waitOrFailure(outcome.pause, this.retryBlock(run, nodeId)), live);
+        this.pauseStep(runId, nodeId, waitOrFailure(outcome.pause, this.retryBlock(run, nodeId)), live, outcome.save);
         return false;
       }
       case 'idle': {
@@ -2103,6 +2139,7 @@ export class FlowEngine extends EventEmitter {
       }
       case 'rework':
         return !!this.tryWrite(runId, live, (r) => {
+          outcome.save?.(r.steps[nodeId]);
           this.reworkInPlace(r, nodeId, outcome.to, {
             nodeId, visit: 0, action: 'review_reject', comment: findingsText(outcome.findings), reworkTo: outcome.to,
           });
@@ -2129,9 +2166,10 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private pauseStep(runId: string, nodeId: string, body: PauseBody, guard?: (r: FlowRun) => boolean): void {
+  private pauseStep(runId: string, nodeId: string, body: PauseBody, guard?: (r: FlowRun) => boolean, save?: SaveRulings): void {
     const mutate = (r: FlowRun) => {
       const s = r.steps[nodeId];
+      save?.(s);
       r.pauseSeq += 1;
       s.pause = { ...(body.kind === 'limit_wait' ? openWait(s, body) : body), visit: r.pauseSeq, since: sinceOf(s, body.kind, this.deps.now()) } as Pause;
       s.status = body.kind === 'failure' ? 'failed' : body.kind === 'limit_wait' ? 'limit_wait' : body.kind === 'recovery' ? 'aborted' : 'awaiting';

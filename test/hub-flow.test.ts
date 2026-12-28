@@ -953,6 +953,18 @@ test('flow_decision carries rulings and refuses bad values', async (t) => {
   assert.equal('rulings' in decisions[1], false);
 });
 
+test('a decision of the dashboard may not say it came from Telegram', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: unknown[] = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (_runId: string, d: unknown) => { decisions.push(d); });
+  await fx.start();
+  const cookie = await socket(t);
+  const refused = await decide(cookie, { runId: 'run1', nodeId: 'implement', visit: 3, action: 'rule_findings', rulings: { F1: 'fix' }, via: 'telegram' });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /via/);
+  assert.equal(decisions.length, 0);
+});
+
 test('loop decisions pass through flow_decision', async (t) => {
   const fx = fixture(t, { clone: true });
   const decisions: Array<Record<string, unknown>> = [];

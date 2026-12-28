@@ -21,6 +21,7 @@ const WORKING = ['running', 'reviewing', 'merge_wait'];
 
 export const dotted = (parts) => parts.filter(Boolean).join(' · ');
 export const modelsText = (roles) => [...new Set(roles.map(roleText))].join(', ');
+export const withRepeats = (text, repeats) => (repeats ? t('talk.repeats', { text, n: repeats }) : text);
 // The first line has its date only while it is not today, which refreshTimes() sees to. Where the day changes it always stands.
 const DAYS = { first: (at) => `<span class="day" data-day="${esc(at)}"></span> `, next: (at) => `<span class="day">${esc(formatDate(at))}</span> ` };
 const timeHtml = ({ at, day }) =>
@@ -76,21 +77,22 @@ function stepHtml(run, entry) {
 
 const subjectOf = (run, { nodeId, taskId }) => dotted([stepLabel(run, nodeId), taskId]);
 
-function didText(run, { action, reworkTo, detail, counts }) {
+function didText(run, { action, reworkTo, detail, counts, repeats }) {
   const key = `did.${action}`;
   if (!Object.hasOwn(STRINGS, key) || (action === 'rule_findings' && !counts)) return t('log.person', { text: actionName(action) });
-  return t(key, { ...counts, detail, ...(reworkTo && { step: stepLabel(run, reworkTo) }) });
+  return withRepeats(t(key, { ...counts, detail, ...(reworkTo && { step: stepLabel(run, reworkTo) }) }), repeats);
 }
 
 function personHtml(run, entry) {
   // Any other action carries the findings here, which are in the document of the review.
   const said = entry.action === 'reject' && entry.comment ? `<p class="said">${esc(entry.comment)}</p>` : '';
-  return logHtml(entry, subjectOf(run, entry), [esc(didText(run, entry))], said + photosHtml(run.id, entry.photos));
+  return logHtml(entry, subjectOf(run, entry), [esc(didText(run, entry)), entry.via === 'telegram' && esc(t('talk.fromTelegram'))], said + photosHtml(run.id, entry.photos));
 }
 
-function ruledText({ decision, counts, failed, opinion }) {
+function ruledText({ decision, counts, repeats, nothingNew, failed, opinion }) {
   if (failed && (counts || decision === 'ask')) return t('talk.conductorFailed');
-  const text = !counts ? t('talk.conductor', { decision: actionName(decision) }) : t(counts.ask ? 'talk.ruledAsk' : 'talk.ruled', counts);
+  if (nothingNew) return t('talk.nothingNew', { n: repeats });
+  const text = !counts ? t('talk.conductor', { decision: actionName(decision) }) : withRepeats(t(counts.ask ? 'talk.ruledAsk' : 'talk.ruled', counts), repeats);
   if (failed) return t('log.failed', { text });
   return opinion ? t('log.opinion', { text }) : text;
 }

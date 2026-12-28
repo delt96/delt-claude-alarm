@@ -2,6 +2,8 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
+import { GUIDE_MARK, GUIDE_RULE, findingsText, settleRulings } from './guide.js';
+import { earlierSection, judgeSection, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
 import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
 import { messageText, photosOf } from './photos.js';
@@ -27,11 +29,15 @@ export { lastCheckpoint };
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 export type PauseBody = DistributiveOmit<Pause, 'visit'>;
 
+// Runs inside the write that changes the step's state: rulings saved on their own would read as the earlier ones of the
+// same round after a hub that died in between.
+export type SaveRulings = (step: StepState) => void;
+
 export type StepOutcome =
-  | { type: 'done' }
-  | { type: 'pause'; pause: PauseBody }
+  | { type: 'done'; save?: SaveRulings }
+  | { type: 'pause'; pause: PauseBody; save?: SaveRulings }
   | { type: 'fail'; error: string }
-  | { type: 'rework'; to: string; findings: ReviewFinding[] }
+  | { type: 'rework'; to: string; findings: ReviewFinding[]; save?: SaveRulings }
   | { type: 'stale' }
   | { type: 'idle' };
 
@@ -295,13 +301,7 @@ export function parseReview(value: unknown): { verdict: 'pass' | 'reject'; findi
   return { verdict: value.verdict, findings };
 }
 
-export function findingsText(findings: ReviewFinding[]): string {
-  if (findings.length === 0) return '(지적 목록 없음)';
-  return findings.map((f) => {
-    const file = f.file ? ` (${f.file})` : '';
-    return f.id && f.by ? `- ${f.id} [${f.severity}] ${f.title}${file} — ${f.by}: ${f.detail}` : `- [${f.severity}] ${f.title}${file}: ${f.detail}`;
-  }).join('\n');
-}
+export { findingsText } from './guide.js';
 
 type ReviewResult = NonNullable<ReviewRound['results'][number]>;
 
@@ -313,69 +313,63 @@ export function mergeVerdicts(results: ReviewResult[]): { verdict: 'pass' | 'rej
   };
 }
 
-type Judgment = { ask: boolean; rulings: Ruling[]; summary: string; fix: ReviewFinding[] };
+export type Judgment = { ask: boolean; rulings: Ruling[]; summary: string; fix: ReviewFinding[]; repeats: number; failed: boolean };
 
-// null: the step is no longer live. ask: the person rules (an ask, an unreadable answer, or autoProceed off).
-async function judgeFindings(ctx: StepContext, findings: ReviewFinding[], where: string, taskId?: string, lane?: string): Promise<Judgment | null> {
+// null: the step is no longer live. ask: the person rules something new (an ask or autoProceed off), or the conductor's
+// answer could not be used. Nothing is saved here.
+export async function judgeFindings(ctx: StepContext, findings: ReviewFinding[], where: string, taskId?: string, lane?: string): Promise<Judgment | null> {
   const ids = findings.map((f) => f.id!);
+  // A copy of the step: numbering it gives the K numbers judgeSection shows and saveRulings will give.
+  const step = ctx.run().steps[ctx.node.id];
+  const section = judgeSection(step, taskId);
+  const known = new Set(numberRuled(step, taskId).map((entry) => entry.id!));
   const question = join([
     '# 물음: 리뷰 지적 판정',
     where,
     `# 지적\n${findingsText(findings)}`,
+    section,
     '같은 문제를 다른 검토자가 적었으면 하나를 대표로 판정하고 나머지는 dupOf에 대표 id를 적고 keep으로 둔다.',
   ]);
   const answer = await ctx.consult('findings', question, CONDUCTOR_SCHEMAS.findings, lane);
-  const read = answer.ok ? parseRulings(answer.value, ids) : null;
+  const read = answer.ok ? parseRulings(answer.value, ids, known) : null;
   const failure = read ? null : answer.ok ? '지휘자 응답 형식 오류' : answer.reason;
+  const failed = failure !== null;
   const rulings = read?.rulings ?? ids.map((id): Ruling => ({ id, action: 'ask', reason: '' }));
-  const summary = read?.summary ?? `지휘자 판정 실패: ${failure}`;
+  const unfiltered = known.size > 0 ? ' · 이미 두기로 한 지적을 가리지 못해 모두 보입니다' : '';
+  const summary = read?.summary ?? `지휘자 판정 실패: ${failure}${unfiltered}`;
+  const repeats = repeatCount(rulings);
+  const fresh = findings.length - repeats;
   const opinion = ctx.run().definition.conductor?.autoProceed === false;
   const count = (action: Ruling['action']) => rulings.filter((r) => r.action === action).length;
   if (!ctx.logConductor({
     kind: 'findings', ...(taskId !== undefined && { taskId }), decision: `고침 ${count('fix')} · 둠 ${count('keep')} · 사람에게 ${count('ask')}`,
-    reason: summary, findingIds: ids, by: answer.ok ? answer.by : '지휘자', applied: failure !== null ? 'failed' : opinion ? 'opinion' : 'auto',
+    reason: summary, findingIds: ids, by: answer.ok ? answer.by : '지휘자', ...(repeats > 0 && { repeats }),
+    // With nothing new the step goes on by itself, and the approval's review history leaves opinions out.
+    applied: failed ? 'failed' : opinion && fresh > 0 ? 'opinion' : 'auto',
   })) return null;
-  const fixIds = new Set(rulings.filter((r) => r.action === 'fix').map((r) => r.id));
-  return { ask: opinion || failure !== null || count('ask') > 0, rulings, summary, fix: findings.filter((f) => fixIds.has(f.id!)) };
+  const ask = failed || (fresh > 0 && (opinion || count('ask') > 0));
+  return { ask, rulings, summary, fix: settleRulings(findings, rulings).fix, repeats, failed };
 }
 
-export function ruledBy(
-  findings: ReviewFinding[], rulings: Array<Omit<Ruling, 'reason'> & { reason?: string }>, by: RuledFinding['by'],
-): RuledFinding[] {
-  const byId = new Map(rulings.map((r) => [r.id, r]));
-  return findings.flatMap((finding): RuledFinding[] => {
-    const ruling = byId.get(finding.id!);
-    if (!ruling || ruling.action === 'ask') return [];
-    const { action, reason, dupOf } = ruling;
-    // Told as kept, a duplicate would keep the reviewer from saying that its representative was not fixed.
-    if (action === 'keep' && dupOf !== undefined && byId.get(dupOf)?.action === 'fix') return [];
-    return [{ finding, action, ...(reason !== undefined && !isBlank(reason) && { reason }), by }];
-  });
-}
-
-// findings: those ruled on in this round, also the ones ruled leaves out.
-export function recordRuled(step: StepState, findings: ReviewFinding[], ruled: RuledFinding[]): void {
-  const textOf = (f: ReviewFinding) => JSON.stringify([f.title, f.detail, f.file ?? null]);
-  // The same finding can be ruled again, also of the same round after a restart; the latest ruling stands.
-  const again = new Set(findings.map(textOf));
-  const kept = (step.ruled ?? []).filter((r) => r.action === 'keep' && !again.has(textOf(r.finding)));
-  // An id counts within its own round only, and the next review is told what was found, not who found it.
-  const plain = ruled.map(({ finding: { id: _id, by: _by, ...finding }, ...ruling }): RuledFinding => ({ finding, ...ruling }));
-  step.ruled = [...kept, ...plain];
-}
-
-function ruledSection(ruled: RuledFinding[]): string {
-  if (ruled.length === 0) return '';
-  const group = (action: RuledFinding['action'], head: string) => {
-    const lines = ruled.filter((r) => r.action === action)
-      .map((r) => `${findingsText([r.finding])}${r.reason !== undefined && action === 'keep' ? ` (이유: ${r.reason})` : ''}`);
-    return lines.length === 0 ? '' : `${head}\n${lines.join('\n')}`;
-  };
-  return join([
-    '# 앞선 검토\n이 문서는 아래 지적을 받고 고친 것이다. 문서 전체를 다시 검토한다.',
-    group('fix', '## 고치기로 한 지적\n고쳐졌는지 먼저 확인한다.'),
-    group('keep', '## 그대로 두기로 한 지적\n새로 확인한 사실이 없으면 다시 적지 않는다.'),
-  ]);
+// What a review's verdict leaves to fix and what saves its rulings, or the question that stops it for the person.
+// null: the step is no longer live.
+async function ruleReview(
+  ctx: StepContext, { verdict, findings }: ReturnType<typeof mergeVerdicts>, where: string, taskId?: string, lane?: string,
+): Promise<{ stop: StepOutcome } | { fix: ReviewFinding[] | null; save: SaveRulings } | null> {
+  const round = roundOf(ctx.run(), ctx.node.id, taskId);
+  const saving = (items: RuledItem[], by: RuledFinding['by']): SaveRulings => (step) => saveRulings(step, { items, by, round, taskId });
+  const fix = verdict === 'pass' ? null : findings;
+  if (!ctx.run().definition.conductor) return { fix, save: saving((fix ?? []).map((finding) => ({ finding, action: 'fix' })), '검토자') };
+  if (findings.length === 0) return { fix, save: saving([], '지휘자') };
+  const judged = await judgeFindings(ctx, findings, where, taskId, lane);
+  if (!judged) return null;
+  if (judged.ask) {
+    const pause: PauseBody = {
+      kind: 'conductor_ask', findings, rulings: judged.rulings, summary: judged.summary, ...(taskId !== undefined && { taskId }),
+    };
+    return { stop: { type: 'pause', pause, save: (step) => { numberRuled(step, taskId); } } };
+  }
+  return { fix: judged.fix.length > 0 ? judged.fix : null, save: saving(settleRulings(findings, judged.rulings).items, '지휘자') };
 }
 
 const positionIn = (order: string[], a: ArtifactRecord) => (a.kind === 'prior' ? -1 : order.indexOf(a.nodeId));
@@ -427,7 +421,10 @@ function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean, withPhoto
   }
   if (earlier.length > 0) parts.push(`# 앞선 산출물\n${earlier.map((a) => `- ${labelOf(a)} v${a.version}: ${a.file}`).join('\n')}`);
   const notes = reworkNotes(run, ctx.node.id);
-  if (notes.length > 0) parts.push(`# 반려 의견\n${notes.map((d) => d.comment).join('\n\n')}`);
+  if (notes.length > 0) {
+    const comments = notes.map((d) => d.comment).join('\n\n');
+    parts.push(`# 반려 의견\n${comments}${comments.includes(GUIDE_MARK) ? `\n\n${GUIDE_RULE}` : ''}`);
+  }
   return join(parts);
 }
 
@@ -913,7 +910,7 @@ function reportSection(step: StepState, taskId: string): string {
   ]);
 }
 
-const RECHECK_HEAD = '# 재검토\n아래 직전 지적이 고쳐졌는지만 본다. 고쳐지지 않은 지적만 findings에 다시 적는다.';
+const RECHECK_HEAD = '# 재검토\n아래 직전 지적이 고쳐졌는지만 본다. 고쳐지지 않은 지적만 findings에 다시 적는다. 고치는 방향이 적혀 있으면 그 방향대로 고쳤는지도 본다.';
 
 type ReviewText = { brief: string; files?: ReviewFiles };
 type TaskChange = ReviewChange & { to: string };
@@ -951,6 +948,7 @@ async function taskReviewBrief(ctx: StepContext, task: PlanTask, changes: TaskCh
     placeSection(ctx.run(), place),
     taskSection(task),
     reportSection(ctx.run().steps[ctx.node.id], task.id),
+    earlierSection(ctx.run().steps[ctx.node.id], 'task', task.id),
     `# 변경${rangeOf(changes, place)}\n${text || '(변경 없음)'}`,
     formatFor(place),
   ]);
@@ -988,7 +986,7 @@ function firstStop(stopped: StepOutcome[]): StepOutcome | undefined {
 
 // Results already in the round for this HEAD, scope and reviewer lists are kept, so a retry or a limit recheck calls only the
 // reviewers without one; a recheck's results never stand in for a full review's.
-async function reviewRound(
+export async function reviewRound(
   ctx: StepContext, key: string, reviewers: RoleList[], scope: NonNullable<ReviewRound['scope']>, head: string, brief: string, place: Place, taskId?: string,
   readDirs?: string[],
 ): Promise<{ results: ReviewResult[] } | { outcome: StepOutcome }> {
@@ -1046,7 +1044,9 @@ async function headsAt(ctx: StepContext, place: Place): Promise<Awaited<ReturnTy
 }
 
 // headBefore: the commit the task began at, by repository with everyRepo.
-export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: string | Record<string, string>, place: Place): Promise<StepOutcome | null> {
+export async function reviewTask(
+  ctx: StepContext, task: PlanTask, headBefore: string | Record<string, string>, place: Place, complete: (step: StepState) => void,
+): Promise<StepOutcome | null> {
   const review = taskReviewOf(ctx.node.implement)!;
   const max = review.maxRework ?? 2;
   const nodeId = ctx.node.id;
@@ -1060,16 +1060,21 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
       if (!ctx.progress((s) => { delete s.reviewRounds?.[task.id]; })) return STALE;
       const findings = pending.findings;
       // A new thread has none of the implementation's conversation, so it gets the run's input, the task's folder and range again.
-      const brief = ({ resumed }: BriefPick) => join([
-        workHead('fix', place),
-        resumed ? '' : inputText(ctx, ctx.run(), true),
-        resumed || place.lane === undefined ? '' : folderSection(task),
-        resumed ? '' : placeSection(ctx.run(), place, true),
-        taskSection(task),
-        resumed ? '' : `# 이 작업의 변경\n이 작업의 커밋은 ${typeof headBefore === 'string'
-          ? `${headBefore}..HEAD 범위다. git log ${headBefore}..HEAD 와 git diff ${headBefore}..HEAD 로 본다.` : rangeLines(headBefore)}`,
-        `# 리뷰 지적\n${findingsText(findings)}`,
-      ]);
+      const brief = ({ resumed }: BriefPick) => {
+        const input = resumed ? '' : inputText(ctx, ctx.run(), true);
+        return join([
+          workHead('fix', place),
+          input,
+          resumed || place.lane === undefined ? '' : folderSection(task),
+          resumed ? '' : placeSection(ctx.run(), place, true),
+          taskSection(task),
+          resumed ? '' : `# 이 작업의 변경\n이 작업의 커밋은 ${typeof headBefore === 'string'
+            ? `${headBefore}..HEAD 범위다. git log ${headBefore}..HEAD 와 git diff ${headBefore}..HEAD 로 본다.` : rangeLines(headBefore)}`,
+          `# 리뷰 지적\n${findingsText(findings)}`,
+          // A rejection comment in the input can have brought the rule already.
+          findings.some((f) => f.guide) && !input.includes(GUIDE_RULE) ? GUIDE_RULE : '',
+        ]);
+      };
       const fixed = await fixCall(ctx, brief, `fix: review round ${round}`, task.id, place, who);
       if (fixed) return fixed;
     }
@@ -1097,32 +1102,29 @@ export async function reviewTask(ctx: StepContext, task: PlanTask, headBefore: s
     const round = await reviewRound(ctx, task.id, reviewers, scoped ? 'recheck' : 'full', head, brief, place, task.id, readDirs)
       .finally(() => files?.remove());
     if ('outcome' in round) return round.outcome;
-    const verdict = mergeVerdicts(round.results);
-    let fix = verdict.verdict === 'pass' ? null : verdict.findings;
+    const ruled = await ruleReview(ctx, mergeVerdicts(round.results), `# 작업 ${task.id}: ${task.title}`, task.id, place.lane);
+    if (!ruled) return STALE;
     // A conductor_ask keeps the round; a fix the person rules clears it when the fix starts (step 1 above).
-    if (ctx.run().definition.conductor && verdict.findings.length > 0) {
-      const judged = await judgeFindings(ctx, verdict.findings, `# 작업 ${task.id}: ${task.title}`, task.id, place.lane);
-      if (!judged) return STALE;
-      if (judged.ask) {
-        return { type: 'pause', pause: { kind: 'conductor_ask', findings: verdict.findings, rulings: judged.rulings, summary: judged.summary, taskId: task.id } };
-      }
-      fix = judged.fix.length > 0 ? judged.fix : null;
-    }
+    if ('stop' in ruled) return ruled.stop;
+    const { fix, save } = ruled;
     if (fix === null) {
       return ctx.progress((s) => {
         delete s.reviewRounds?.[task.id];
         delete s.taskRework[task.id]?.recheckOf;
+        save(s);
+        complete(s);
       }) ? null : STALE;
     }
     const tr = ctx.run().steps[nodeId].taskRework[task.id] ?? { count: 0, extra: 0 };
     // recheckOf stays until the person's or conductor's decision on this pause, so a re-entry at this HEAD rechecks the same scope.
     if (tr.count >= max + tr.extra) {
-      return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: tr.count, maxRework: max + tr.extra, taskId: task.id } };
+      return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: tr.count, maxRework: max + tr.extra, taskId: task.id }, save };
     }
     if (!ctx.progress((s) => {
       const next = (s.taskRework[task.id] ??= { count: 0, extra: 0 });
       next.pendingFix = { findings: fix };
       delete next.recheckOf;
+      save(s);
     })) return STALE;
   }
 }
@@ -1230,13 +1232,11 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
     const committed = await commitAttempt(ctx, c.attemptId, message, place);
     if (committed) return committed;
   }
-  if (taskReviewOf(node.implement)) {
-    const reviewed = await reviewTask(ctx, task, headBefore, place);
-    if (reviewed) return reviewed;
-  }
-  return ctx.progress((s) => {
+  const complete = (s: StepState) => {
     if (!s.tasksDone.includes(task.id)) s.tasksDone.push(task.id);
-  }) ? null : STALE;
+  };
+  if (taskReviewOf(node.implement)) return reviewTask(ctx, task, headBefore, place, complete);
+  return ctx.progress(complete) ? null : STALE;
 }
 
 async function leftoverNote(ctx: StepContext, place: Place): Promise<string> {
@@ -1496,7 +1496,7 @@ function documentInput(ctx: StepContext): ReviewInput | StepOutcome {
   return {
     head: `artifact:${work.id}`,
     brief: join([
-      BRIEF_HEAD.reviewDoc, reposSection(run), inputText(ctx, run, false), ruledSection(run.steps[ctx.node.id].ruled ?? []), formatFor(placeOf(ctx)),
+      BRIEF_HEAD.reviewDoc, reposSection(run), inputText(ctx, run, false), earlierSection(run.steps[ctx.node.id], 'document'), formatFor(placeOf(ctx)),
       '다음 단계에 필요한 자료를 찾았으면 detail에 내용과 출처를 적는다.',
     ]),
     where: `# 단계: ${ctx.node.label}\n검토 대상: ${work.file}`,
@@ -1524,6 +1524,7 @@ async function reposChangesInput(ctx: StepContext, run: FlowRun): Promise<Review
       '# 최종 리뷰\n저장소마다 기준 커밋부터 이 실행의 전체 변경을 본다.',
       reposSection(run),
       inputs,
+      earlierSection(run.steps[ctx.node.id], 'changes'),
       `# 전체 변경\n${changes.text}`,
       formatFor(placeOf(ctx)),
     ]),
@@ -1552,6 +1553,7 @@ async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome
       BRIEF_HEAD.review,
       `# 최종 리뷰\n기준 커밋 ${short(ctx.baseCommit)}부터 이 실행의 전체 변경을 본다.`,
       inputText(ctx, run, false),
+      earlierSection(run.steps[ctx.node.id], 'changes'),
       `# 커밋\n${commitLines(commits)}`,
       `# 전체 변경\n${diff || '(변경 없음)'}`,
       REVIEW_FORMAT,
@@ -1590,26 +1592,22 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   });
   if (published) return published;
   const reworkTo = node.review?.reworkTo;
-  if (reworkTo === undefined) return DONE;
-  let fix = verdict.verdict === 'pass' ? null : verdict.findings;
-  const ruledOn = conducted ? verdict.findings : fix ?? [];
-  let ruled = ruledOn.map((finding): RuledFinding => ({ finding, action: 'fix', by: '검토자' }));
-  if (conducted && verdict.findings.length > 0) {
-    const judged = await judgeFindings(ctx, verdict.findings, input.where);
-    if (!judged) return STALE;
-    if (judged.ask) return { type: 'pause', pause: { kind: 'conductor_ask', findings: verdict.findings, rulings: judged.rulings, summary: judged.summary } };
-    fix = judged.fix.length > 0 ? judged.fix : null;
-    ruled = ruledBy(verdict.findings, judged.rulings, '지휘자');
+  // Nothing is ruled without a step to go back to, but the rejections told to this review are used up.
+  if (reworkTo === undefined) {
+    const round = roundOf(ctx.run(), node.id);
+    return { type: 'done', save: (step) => saveRulings(step, { items: [], by: '검토자', round }) };
   }
-  if (ofDocument && (verdict.findings.length > 0 || ctx.run().steps[node.id].ruled)
-    && !ctx.progress((s) => recordRuled(s, ruledOn, ruled))) return STALE;
-  if (fix === null) return DONE;
+  const ruled = await ruleReview(ctx, verdict, input.where);
+  if (!ruled) return STALE;
+  if ('stop' in ruled) return ruled.stop;
+  const { fix, save } = ruled;
+  if (fix === null) return { type: 'done', save };
   const step = ctx.run().steps[node.id];
   const max = node.review?.maxRework ?? 2;
   if (step.reworkCount >= max + step.reworkExtra) {
-    return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: step.reworkCount, maxRework: max + step.reworkExtra } };
+    return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: step.reworkCount, maxRework: max + step.reworkExtra }, save };
   }
-  return { type: 'rework', to: reworkTo, findings: fix };
+  return { type: 'rework', to: reworkTo, findings: fix, save };
 }
 
 const cell = (value: unknown) => String(value ?? '-').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
@@ -1706,6 +1704,7 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>, p
     out.push('');
   }
   out.push(
+    ...keptLines(run),
     '## 한도 (계정 값)',
     '',
     '> 호출 직전과 직후에 읽은 계정 전체의 사용률이다. 이 실행이 쓴 양이 아니다(같은 계정의 다른 사용도 들어 있다). Gemini는 모델 그룹(Neon·Carbon·Hydrogen 등)이 함께 쓰는 그룹 한도다.',
