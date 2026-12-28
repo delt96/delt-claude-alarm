@@ -11,7 +11,7 @@ import { FlowPolicy } from '../../src/flow/policy.js';
 import { remoteOps, type RemoteOps } from '../../src/flow/remote.js';
 import { RunStore } from '../../src/flow/run-store.js';
 import { BRIEF_HEAD } from '../../src/flow/steps.js';
-import type { Ai, FlowDefinition, FlowRun, LimitSnapshot, Pause } from '../../src/flow/types.js';
+import type { Ai, FlowDefinition, FlowRun, JobAnswer, LimitSnapshot, Pause } from '../../src/flow/types.js';
 import type { WorktreeOps } from '../../src/flow/worktree.js';
 import type { writeJsonAtomic } from '../../src/shared/json-file.js';
 import type { AgentLimits } from '../../src/shared/types.js';
@@ -39,10 +39,10 @@ export const PLAN_TEXT = [
 
 const PNG_HEAD = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review' | 'conductor' | 'helper' | 'judge' | 'loop' | 'question';
+export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review' | 'conductor' | 'helper' | 'judge' | 'loop' | 'question' | 'job';
 
 // Each key is read once the task that adds it to BRIEF_HEAD lands; until then the lookup finds nothing.
-const SIDE_ROLES = ['conductor', 'helper', 'judge', 'loop', 'question'] as const;
+const SIDE_ROLES = ['conductor', 'helper', 'judge', 'loop', 'question', 'job'] as const;
 
 export function roleOf(req: AgentRequest): Role {
   const heads: Partial<Record<Role, string>> = BRIEF_HEAD;
@@ -96,14 +96,16 @@ export class FakeAgent {
   }
 }
 
+export const JOB_DONE: JobAnswer = { status: 'done', summary: '다 했다', reason: null, tests: [], unchecked: [], documents: [] };
+
 function defaultResult(req: AgentRequest, role: Role, index: number): AgentResult {
   const text = role === 'plan' ? PLAN_TEXT : role === 'summary' ? '# 설계\n대화 요약' : `${role} answer ${index}`;
   const json = role === 'review' ? { verdict: 'pass', findings: [] } : role === 'judge' ? { achieved: true, remaining: [] }
-    : role === 'conductor' ? conductorAnswer(req.brief) : null;
+    : role === 'conductor' ? conductorAnswer(req.brief) : role === 'job' ? { ...JOB_DONE } : null;
   return {
     status: 'completed',
     text: json ? JSON.stringify(json) : text,
-    structured: role === 'review' || role === 'judge' || (role === 'conductor' && req.ai === 'codex' && req.outputSchema) ? json : null,
+    structured: role === 'review' || role === 'judge' || role === 'job' || (role === 'conductor' && req.ai === 'codex' && req.outputSchema) ? json : null,
     error: null,
     threadRef: { ai: req.ai, id: `thread-${index}` },
     durationMs: 1,

@@ -35,14 +35,14 @@ import {
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
-  type AgentCall, type CallResult, type PauseBody, type SaveRulings, type StepContext, type StepOutcome,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, isWorkDoc, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
+  type AgentCall, type CallResult, type NewArtifact, type PauseBody, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
   AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
-  Pause, PauseAt, Photo, PlanTask, RepoTarget, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
+  Pause, PauseAt, Photo, RepoTarget, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
@@ -220,6 +220,8 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   branchCommits: worktreeOps.branchCommits,
   commitTree: worktreeOps.commitTree,
   matchIndex: worktreeOps.matchIndex,
+  currentBranch: worktreeOps.currentBranch,
+  isMerging: worktreeOps.isMerging,
 };
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -546,7 +548,8 @@ export class FlowEngine extends EventEmitter {
     for (const { repoId: id, target } of targets ?? []) setRepoGit(run, id, { target });
     if (read || targets) {
       // The settings may have changed while the repositories were read.
-      const changed = this.runPaths(run, this.deps.policy()).problems;
+      const latest = this.deps.policy();
+      const changed = [...this.runPaths(run, latest).problems, ...(targets ? this.startProblems(def, startId, latest) : [])];
       if (changed.length > 0) throw bad(changed.join('\n'));
     }
     this.creating.add(runId);
@@ -577,7 +580,7 @@ export class FlowEngine extends EventEmitter {
     let prior: ArtifactRecord | undefined;
     if (priorArtifact !== undefined) {
       try {
-        prior = this.artifactRecord(current, startId, docDirPath, 'prior', priorArtifact);
+        prior = this.artifactRecord(current, startId, docDirPath, { kind: 'prior', text: priorArtifact });
       } catch (err) {
         this.closeStart(runId, made);
         throw bad(messageOf(err));
@@ -745,7 +748,7 @@ export class FlowEngine extends EventEmitter {
     let prior: ArtifactRecord | undefined;
     if (priorArtifact !== undefined) {
       try {
-        prior = this.artifactRecord(this.mustGet(runId), startId, docDirPath, 'prior', priorArtifact);
+        prior = this.artifactRecord(this.mustGet(runId), startId, docDirPath, { kind: 'prior', text: priorArtifact });
       } catch (err) {
         throw bad(messageOf(err));
       }
@@ -1586,7 +1589,7 @@ export class FlowEngine extends EventEmitter {
       try {
         const { docDir, problems } = this.runPaths(run, this.deps.policy());
         if (problems.length > 0 || !docDir) throw new Error(problems.join('\n'));
-        doc = this.artifactRecord(run, nodeId, docDir, 'doc', answers.text, undefined, answers.review);
+        doc = this.artifactRecord(run, nodeId, docDir, { kind: 'doc', ...answers });
       } catch (err) {
         return `검토 의견을 남기지 못해 건너뛰지 않음: ${messageOf(err)}`;
       }
@@ -1975,7 +1978,7 @@ export class FlowEngine extends EventEmitter {
     const at = order.indexOf(nodeId);
     const next = order[at + 1] === undefined ? undefined : nodeOf(def, order[at + 1]);
     const hasOtherWork = (before: string) => activeBefore(run, before)
-      .some((a) => a.kind === 'prior' || (a.nodeId !== nodeId && nodeOf(def, a.nodeId)?.kind !== 'review'));
+      .some((a) => a.kind === 'prior' || (a.nodeId !== nodeId && isWorkDoc(run, a)));
     if (next?.kind === 'approve' && !hasOtherWork(next.id)) return '건너뛰면 다음 사람 확인 단계가 보여 줄 산출물이 없어짐';
     if (next?.kind !== 'review') return null;
     if (reviewTargetOf(def, next) === 'artifact') return hasOtherWork(next.id) ? null : '건너뛰면 다음 검토 단계가 볼 산출물이 없어짐';
@@ -2017,6 +2020,7 @@ export class FlowEngine extends EventEmitter {
       delete s.startedAt;
       delete s.endedAt;
       delete s.limitSince;
+      delete s.job;
       if (nodeOf(r.definition, id)?.kind === 'review') delete s.reviewRounds;
       // Redoing an earlier step changes what this implementation was built from, so it starts over.
       if (id !== target && nodeOf(r.definition, id)?.kind === 'implement') {
@@ -2105,7 +2109,8 @@ export class FlowEngine extends EventEmitter {
     const node = nodeOf(run.definition, nodeId)!;
     let paths = this.runPaths(run, this.deps.policy());
     if (isMultiRepo(run) && paths.problems.length === 0) {
-      const found = await this.repoProblems(run, node.kind === 'implement' || node.kind === 'job');
+      // An AI task may have left a repository on another branch, which its own checks tell of after what matters more.
+      const found = await this.repoProblems(run, node.kind === 'implement' || (node.kind === 'job' && !run.steps[nodeId].job));
       run = this.mustGet(runId);
       if (this.stopped || run.status !== 'running') return { outcome: { type: 'stale' } };
       paths = this.runPaths(run, this.deps.policy());
@@ -2528,9 +2533,9 @@ export class FlowEngine extends EventEmitter {
         const current = this.deps.store.get(runId);
         if (!current || !(attemptId ? liveAttempt(current, attemptId) : liveStep(current))) return null;
         // The file is written and registered in one synchronous stretch, so nothing can end the attempt in between.
-        const record = this.artifactRecord(current, nodeId, docDir, artifact.kind, artifact.text, artifact.tasks, artifact.review);
+        const record = this.artifactRecord(current, nodeId, docDir, artifact);
         this.write(runId, (r) => {
-          if (artifact.review) for (const a of r.artifacts) if (a.kind !== 'prior' && a.nodeId === nodeId) a.active = false;
+          if (artifact.review || artifact.job) for (const a of r.artifacts) if (a.kind !== 'prior' && a.nodeId === nodeId) a.active = false;
           r.artifacts.push(record);
           if (attemptId) r.steps[nodeId].attempts.find((a) => a.id === attemptId)?.checkpoint.artifactIds.push(record.id);
         });
@@ -2835,8 +2840,9 @@ export class FlowEngine extends EventEmitter {
     let base: string | undefined;
     if (call.writes && isMultiRepo(run)) {
       if (call.everyRepo) {
-        const found = await readRunHeads(this.wt, run);
-        if (!found.ok) return { type: 'pause', pause: this.permissionPause(found.problems) };
+        // Not where an AI task goes on from its last call, for the same reason as in execute().
+        const found = call.job && run.steps[nodeId].job ? null : await readRunHeads(this.wt, run);
+        if (found && !found.ok) return { type: 'pause', pause: this.permissionPause(found.problems) };
       } else {
         if (call.repoId === undefined) throw new Error('저장소를 정하지 않은 쓰기 호출');
         const found = call.lane === undefined ? await readRunHead(this.wt, run, call.repoId)
@@ -3170,7 +3176,7 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private artifactRecord(run: FlowRun, nodeId: string, docDir: string, kind: ArtifactRecord['kind'], text: string, tasks?: PlanTask[], review?: ArtifactRecord['review']): ArtifactRecord {
+  private artifactRecord(run: FlowRun, nodeId: string, docDir: string, { kind, text, ...about }: NewArtifact): ArtifactRecord {
     const stem = stemOf(kind, nodeId);
     const key = stem.toLowerCase();
     // Versions count per file stem, so a node named "report" or "prior" never writes over the run's report or prior file.
@@ -3181,7 +3187,7 @@ export class FlowEngine extends EventEmitter {
     } catch (err) {
       throw new Error(`문서를 쓰지 못함(문서 폴더 ${run.docDirId}): ${messageOf(err)}`);
     }
-    return { id: `${stem}-v${version}`, nodeId, version, file, kind, active: true, ...(tasks && { tasks }), ...(review && { review }), createdAt: this.deps.now() };
+    return { id: `${stem}-v${version}`, nodeId, version, file, kind, active: true, ...withoutUndefined(about), createdAt: this.deps.now() };
   }
 
   private closeStart(runId: string, made?: { worktree: string; branch: string; baseCommit: string }): void {

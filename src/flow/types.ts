@@ -184,6 +184,7 @@ export type Pause = { visit: number; since?: number; judging?: true; opinion?: O
   | { kind: 'conductor_ask'; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; taskId?: string }
   | { kind: 'loop_max'; rounds: number; remaining: string[] }
   | { kind: 'stray_changes' } & StrayChanges
+  // push: with pushed_early only the repositories it is about, otherwise all of them.
   | { kind: 'job'; why: 'stopped' | 'not_pushed' | 'pushed_early'; reason?: string; push?: RepoPush[] }
 );
 

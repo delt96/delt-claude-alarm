@@ -10,6 +10,7 @@ import { EXECUTORS, type AgentCall, type StepContext, type StepOutcome } from '.
 import type { FlowDefinition, FlowRun, StepNode } from '../src/flow/types.js';
 import { FLOW_DIR } from '../src/shared/constants.js';
 import { COMBOS, deferred, linearDef, rejectsWith, setup, type Fixture, type SetupOptions } from './helpers/flow-engine-fixture.js';
+import { trackRemote } from './helpers/flow-job-fixture.js';
 import { git, setupMulti, type MultiFixture } from './helpers/flow-multi-fixture.js';
 
 const CLAUDE_M = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
@@ -63,16 +64,6 @@ async function waitOf(fx: Fixture, id: string, nodeId = 'test') {
   const pause = run.steps[nodeId].pause;
   assert.ok(pause?.kind === 'limit_wait');
   return pause;
-}
-
-function trackRemote(fx: MultiFixture, repoId: string): void {
-  const repo = fx.paths[repoId];
-  const bare = path.join(fx.root, 'remotes', `${repoId}.git`);
-  fs.mkdirSync(bare, { recursive: true });
-  git(bare, 'init', '-q', '--bare');
-  git(repo, 'branch', '-M', 'main');
-  git(repo, 'remote', 'add', 'origin', bare);
-  git(repo, 'push', '-qu', 'origin', 'main');
 }
 
 function assertNothingMade(fx: MultiFixture): void {
@@ -150,6 +141,14 @@ test('a routine without an AI task starts with no upstream', async (t) => {
   const { id } = await fx.start({ defId: 'plain' });
   const run = await fx.until(id, (r) => r.status === 'done');
   assert.deepEqual([reads, 'repoGit' in run], [0, false]);
+});
+
+test('a switch turned off while the target is read refuses the start', async (t) => {
+  let act = () => {};
+  const fx = setupJobs(t, [SHORT], { remote: { readTarget: async () => { act(); return TARGET; } } });
+  act = () => fx.setPolicy({ allowAiWork: false });
+  await rejectsWith(fx.start({ defId: 'short' }), 'bad_request', AI_WORK_OFF);
+  assert.deepEqual([fx.store.list(), fx.wt.created], [[], []]);
 });
 
 test('nothing is made when the settings change or the engine stops while the target is read', async (t) => {

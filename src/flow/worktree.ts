@@ -480,6 +480,16 @@ async function registrationOf(repoPath: string, folder: string): Promise<string 
   return (await listWorktrees(repoPath)).slice(1).find((entry) => matches(entry.folder))?.folder;
 }
 
+/** The checked-out branch as a full ref, or null when HEAD is detached */
+export async function currentBranch(worktree: string): Promise<string | null> {
+  try {
+    return (await git(worktree, 'symbolic-ref', '-q', 'HEAD')).trim();
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return null;
+    throw error;
+  }
+}
+
 /** Whether the folder is still the worktree the hub made there. A missing folder counts as another one. */
 export async function checkOwnership(
   folder: string, savedId: string | undefined, repoKey: string, branch: string,
@@ -498,13 +508,8 @@ export async function checkOwnership(
   // Without its .git, Git answers for whatever repository surrounds the folder.
   if (realKey(folder, top) !== realKey(folder, '.')) return 'disconnected';
   if (realKey(folder, common) !== repoKey) return 'other_repo';
-  let head: string;
-  try {
-    head = (await git(folder, 'symbolic-ref', '-q', 'HEAD')).trim();
-  } catch (error) {
-    if ((error as { code?: unknown }).code === 1) return 'detached';
-    throw error;
-  }
+  const head = await currentBranch(folder);
+  if (head === null) return 'detached';
   return head === `refs/heads/${branch}` ? 'ok' : 'other_branch';
 }
 
@@ -724,14 +729,19 @@ export async function mergeTask(
   return { ok: true, commit: await headOf(runWorktree) };
 }
 
-export async function abortLeftoverMerge(worktree: string): Promise<boolean> {
+export async function isMerging(worktree: string): Promise<boolean> {
   try {
     await git(worktree, 'rev-parse', '-q', '--verify', 'MERGE_HEAD');
+    return true;
   } catch (error) {
     // Exit 1 is the only answer meaning "no MERGE_HEAD"; anything else leaves the question open.
     if ((error as { code?: unknown }).code === 1) return false;
     throw error;
   }
+}
+
+export async function abortLeftoverMerge(worktree: string): Promise<boolean> {
+  if (!(await isMerging(worktree))) return false;
   await git(worktree, 'merge', '--abort');
   return true;
 }
@@ -875,4 +885,6 @@ export type WorktreeOps = {
   branchCommits: typeof branchCommits;
   commitTree: typeof commitTree;
   matchIndex: typeof matchIndex;
+  currentBranch: typeof currentBranch;
+  isMerging: typeof isMerging;
 };

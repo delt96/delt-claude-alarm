@@ -3,6 +3,7 @@ import { jsonFromText, refusedError, type AgentRequest, type AgentResult } from 
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
 import { GUIDE_MARK, GUIDE_RULE, findingsText, settleRulings } from './guide.js';
+import { jobStep } from './job.js';
 import { earlierSection, judgeSection, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
 import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
@@ -89,6 +90,8 @@ export type CallResult =
   | { type: 'pause'; pause: PauseBody }
   | { type: 'stale'; attemptId?: string };
 
+export type NewArtifact = { text: string } & Pick<ArtifactRecord, 'kind' | 'tasks' | 'review' | 'job' | 'copyOf'>;
+
 export type StepRepo = { repoId: string; worktree: string; repoPath: string; baseCommit: string };
 
 export interface StepContext {
@@ -120,10 +123,8 @@ export interface StepContext {
   // commits ends the pending commit. confirmedHead, in a run over several repositories, is the tip they leave in the one of the call.
   settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[]; confirmedHead?: string }): boolean;
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
-  // A review document also takes the place of the step's live one.
-  writeArtifact(
-    attemptId: string | null, artifact: { kind: ArtifactRecord['kind']; text: string; tasks?: PlanTask[]; review?: ArtifactRecord['review'] },
-  ): ArtifactRecord | null;
+  // The document of a review or an AI task also takes the place of the step's live ones.
+  writeArtifact(attemptId: string | null, artifact: NewArtifact): ArtifactRecord | null;
   readArtifact(record: ArtifactRecord): string;
   // The brief section on the run's photos, '' without one; at: those of the chat message sent then only.
   photos(at?: number): string;
@@ -162,6 +163,7 @@ export const BRIEF_HEAD = {
   helper: '도움 요청이다. 다른 AI가 작업 중에 의견을 묻는다. 파일을 만들거나 고치지 않고 답만 한다.',
   loop: '반복 구현 단계다. 지금 폴더(이 실행의 worktree)에서 아래 성공 목표를 향해 한 바퀴 작업한다. 커밋은 하지 않는다(허브가 바퀴마다 커밋한다).',
   judge: '판정 단계다. 아래 성공 목표가 지금 worktree에서 이뤄졌는지 본다. 파일을 만들거나 고치지 않는다.',
+  job: 'AI 작업 단계다. 아래 지시를 이 실행의 작업 폴더에서만 한다. 원래 폴더의 파일과 브랜치는 바꾸지 않는다. 커밋은 직접 한다(허브가 커밋하지 않는다). 확신이 없으면 진행하지 말고 stopped로 답한다.',
   question: '끝난 실행에 대한 질문이다. 아래 기록과 읽을 수 있는 파일을 보고 답한다. 파일을 만들거나 고치지 않는다. 확인한 것과 짐작한 것을 구분하고, 알 수 없는 것은 알 수 없다고 적는다. 이 자리에서는 다음 메시지에서도 아무것도 바꿀 수 없으므로 고쳐 주겠다고 제안하지 말고, 바꾸려면 새 실행이 필요하다고 알린다.',
 };
 
@@ -227,7 +229,7 @@ export function shareLimit(lengths: number[], limit: number): number[] {
 }
 
 // By repository id. It waits for all of them, and an error names every one that failed.
-async function inEveryRepo<R extends { repoId: string }, T>(repos: R[], read: (repo: R) => Promise<T>): Promise<Record<string, T>> {
+export async function inEveryRepo<R extends { repoId: string }, T>(repos: R[], read: (repo: R) => Promise<T>): Promise<Record<string, T>> {
   const found = await Promise.allSettled(repos.map(read));
   const problems = found.flatMap((r, i) => (r.status === 'rejected' ? [`저장소 ${repos[i].repoId}: ${messageOf(r.reason)}`] : []));
   if (problems.length > 0) throw new Error(problems.join('\n'));
@@ -289,7 +291,7 @@ async function reviewDiff(ctx: StepContext, diff: string, from: string, to?: str
 
 const REVIEW_SHAPE_ERROR = '리뷰 응답이 {verdict, findings} 형식이 아님';
 
-const DONE: StepOutcome = { type: 'done' };
+export const DONE: StepOutcome = { type: 'done' };
 export const STALE: StepOutcome = { type: 'stale' };
 export const fail = (error: string): StepOutcome => ({ type: 'fail', error });
 export const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -388,17 +390,27 @@ export function activeBefore(run: FlowRun, nodeId: string): ArtifactRecord[] {
     .sort((a, b) => positionIn(order, a) - positionIn(order, b) || a.version - b.version);
 }
 
-const isReviewResult = (run: FlowRun, a: ArtifactRecord) =>
-  a.kind !== 'prior' && run.definition.nodes.some(({ id, kind }) => id === a.nodeId && kind === 'review');
+const stepKindOf = (run: FlowRun, a: ArtifactRecord) => (a.kind === 'prior' ? undefined : run.definition.nodes.find(({ id }) => id === a.nodeId)?.kind);
+const isReviewResult = (run: FlowRun, a: ArtifactRecord) => stepKindOf(run, a) === 'review';
+
+// Not what a review or an AI task says of the work, nor the copies such a task leaves.
+export function isWorkDoc(run: FlowRun, a: ArtifactRecord): boolean {
+  const kind = stepKindOf(run, a);
+  return kind !== 'review' && kind !== 'job';
+}
 
 export function workBefore(run: FlowRun, nodeId: string): ArtifactRecord | null {
-  return activeBefore(run, nodeId).filter((a) => !isReviewResult(run, a)).at(-1) ?? null;
+  return activeBefore(run, nodeId).filter((a) => isWorkDoc(run, a)).at(-1) ?? null;
+}
+
+function resultsSince(run: FlowRun, nodeId: string): ArtifactRecord[] {
+  const earlier = activeBefore(run, nodeId);
+  const work = workBefore(run, nodeId);
+  return earlier.slice(work ? earlier.indexOf(work) + 1 : 0).filter((a) => a.copyOf === undefined);
 }
 
 export function reviewsSince(run: FlowRun, nodeId: string): ArtifactRecord[] {
-  const earlier = activeBefore(run, nodeId);
-  const work = workBefore(run, nodeId);
-  return earlier.slice(work ? earlier.indexOf(work) + 1 : 0);
+  return resultsSince(run, nodeId).filter((a) => isReviewResult(run, a));
 }
 
 // Undefined for a step that was not skipped, and for one a run that started later passed over.
@@ -411,18 +423,23 @@ export function reworkNotes(run: FlowRun, nodeId: string) {
   return run.decisions.filter((d) => d.active && d.reworkTo === nodeId && typeof d.comment === 'string' && !isBlank(d.comment));
 }
 
-function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean, withPhotos = true): string {
+export const ownInstruction = ({ instruction }: StepNode) => (instruction && !isBlank(instruction) ? `# 이 단계의 지시\n${instruction}` : '');
+
+// Leave a part out where the brief has it in another place.
+export function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean, { photos = true, instruction = true } = {}): string {
   const parts = [`# 작업 지시\n${run.instruction}`];
   // Kept near the top: a model that cuts a long brief drops its end.
-  if (withPhotos) parts.push(ctx.photos());
-  if (ctx.node.instruction && !isBlank(ctx.node.instruction)) parts.push(`# 이 단계의 지시\n${ctx.node.instruction}`);
+  if (photos) parts.push(ctx.photos());
+  if (instruction) parts.push(ownInstruction(ctx.node));
   const earlier = activeBefore(run, ctx.node.id);
   if (allBodies) {
-    for (const a of earlier) parts.push(`# 앞 단계 산출물: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
+    for (const a of earlier) if (a.copyOf === undefined) parts.push(`# 앞 단계 산출물: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
   } else {
     const work = workBefore(run, ctx.node.id);
     if (work) parts.push(`# 직전 산출물: ${labelOf(work)} v${work.version}\n${ctx.readArtifact(work)}`);
-    for (const a of reviewsSince(run, ctx.node.id)) parts.push(`# 검토 결과: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
+    for (const a of resultsSince(run, ctx.node.id)) {
+      parts.push(`# ${isReviewResult(run, a) ? '검토' : 'AI 작업'} 결과: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
+    }
   }
   if (earlier.length > 0) parts.push(`# 앞선 산출물\n${earlier.map((a) => `- ${labelOf(a)} v${a.version}: ${a.file}`).join('\n')}`);
   const notes = reworkNotes(run, ctx.node.id);
@@ -552,7 +569,7 @@ export function failAttempt(ctx: StepContext, attemptId: string, error: string):
 export const repoStop = (error: string): StepOutcome => ({ type: 'pause', pause: { kind: 'failure', error, permission: true } });
 
 // Without a repository, a run over several works in all of them at once.
-function placeOf(ctx: StepContext, repoId?: string): Place {
+export function placeOf(ctx: StepContext, repoId?: string): Place {
   if (!isMultiRepo(ctx.run())) return { worktree: ctx.worktree };
   if (repoId === undefined) return { worktree: ctx.worktree, everyRepo: true };
   const repo = ctx.repos.find((r) => r.repoId === repoId);
@@ -560,7 +577,7 @@ function placeOf(ctx: StepContext, repoId?: string): Place {
   return { worktree: repo.worktree, repoId: repo.repoId };
 }
 
-function save(ctx: StepContext, attemptId: string | null, artifact: Parameters<StepContext['writeArtifact']>[1]): StepOutcome | null {
+export function save(ctx: StepContext, attemptId: string | null, artifact: NewArtifact): StepOutcome | null {
   let record: ArtifactRecord | null;
   try {
     record = ctx.writeArtifact(attemptId, artifact);
@@ -1040,7 +1057,7 @@ export async function reviewRound(
 }
 
 // The HEAD of each repository a place holds.
-async function headsAt(ctx: StepContext, place: Place): Promise<Awaited<ReturnType<typeof readRunHeads>>> {
+export async function headsAt(ctx: StepContext, place: Place): Promise<Awaited<ReturnType<typeof readRunHeads>>> {
   if (place.everyRepo) return readRunHeads(ctx.wt, ctx.run());
   if (place.repoId === undefined) return { ok: true, heads: { [ctx.repos[0].repoId]: await ctx.wt.headOf(place.worktree) } };
   const found = place.lane === undefined ? await readRunHead(ctx.wt, ctx.run(), place.repoId)
@@ -1375,15 +1392,15 @@ async function runInOrder(ctx: StepContext, tasks: PlanTask[], context: string, 
 // One name for the state of all repositories, always in the order of the run.
 const joinStates = (ctx: StepContext, states: Record<string, string>) => ctx.repos.map(({ repoId }) => `${repoId}:${states[repoId]}`).join(' ');
 
-type SourceStates = Pick<StepState, 'repoSnapshot' | 'repoSnapshots'>;
+export type SourceStates = Pick<StepState, 'repoSnapshot' | 'repoSnapshots'>;
 
 // The original folders, not the worktrees of the run. All or none: one missing at the start could not be compared at the end.
-async function readSources(ctx: StepContext): Promise<SourceStates> {
+export async function readSources(ctx: StepContext): Promise<SourceStates> {
   if (!isMultiRepo(ctx.run())) return { repoSnapshot: await ctx.wt.snapshotRepo(ctx.repoPath) };
   return { repoSnapshots: await inEveryRepo(ctx.repos, ({ repoPath }) => ctx.wt.snapshotRepo(repoPath)) };
 }
 
-function sourceChange(ctx: StepContext, before: SourceStates, after: SourceStates): PauseBody | null {
+export function sourceChange(ctx: StepContext, before: SourceStates, after: SourceStates): PauseBody | null {
   if (!before.repoSnapshots || !after.repoSnapshots) {
     return before.repoSnapshot === after.repoSnapshot ? null : { kind: 'repo_changed', before: before.repoSnapshot!, after: after.repoSnapshot! };
   }
@@ -1427,7 +1444,7 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const loop = node.implement?.mode === 'loop';
   const tasks = loop ? [] : planTasksOf(run, node.id, ctx.readArtifact);
   // A round of a loop puts the photos under its role, ahead of its goal.
-  const context = inputText(ctx, run, true, !loop);
+  const context = inputText(ctx, run, true, { photos: !loop });
   const wholeFix = !loop && isWholeFix(run, node.id, tasks);
   // With several repositories a task of one is told of its own only.
   const apart = isMultiRepo(run) && !wholeFix && tasks.every(({ repoId }) => repoId !== undefined);
@@ -1751,5 +1768,5 @@ export const EXECUTORS: Record<StepKind, (ctx: StepContext) => Promise<StepOutco
   review: reviewStep,
   approve: approveStep,
   report: reportStep,
-  job: async () => fail('AI 작업 단계를 아직 실행할 수 없음'),
+  job: jobStep,
 };

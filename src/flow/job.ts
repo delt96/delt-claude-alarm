@@ -1,0 +1,405 @@
+import { isRecord } from '../shared/usage-limits.js';
+import { jsonFromText, refusedError } from './agents.js';
+import { isPush, pushJobAfter } from './job-rules.js';
+import { folderTools, writeMcpFile, type FolderTools } from './job-tools.js';
+import type { RemoteRead } from './remote.js';
+import { nodeRoles } from './roles.js';
+import { commitsIn, findRepo, isMultiRepo, runRepos, setRepoGit } from './run-repos.js';
+import {
+  BRIEF_HEAD, DONE, STALE, fail, failAttempt, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources, repoStop,
+  reposSection, sameThread, save, short, sourceChange, type CallResult, type SourceStates, type StepContext, type StepOutcome,
+} from './steps.js';
+import { isBlank } from './text.js';
+import type { FlowRun, JobAnswer, JobState, MergeReview, Pause, PushStatus, RepoPush, RunRepo, StepNode, StepState } from './types.js';
+import { OWNERSHIP_PROBLEM, type Ownership } from './worktree.js';
+
+const STRING = { type: 'string' };
+const listOf = (properties: Record<string, object>) => ({
+  type: 'array', items: { type: 'object', additionalProperties: false, required: Object.keys(properties), properties },
+});
+
+export const JOB_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['status', 'summary', 'reason', 'tests', 'unchecked', 'documents'],
+  properties: {
+    status: { type: 'string', enum: ['done', 'stopped'] },
+    summary: STRING,
+    reason: { type: ['string', 'null'] },
+    tests: listOf({ repoId: STRING, name: STRING, result: { type: 'string', enum: ['pass', 'fail', 'not_run'] }, note: STRING }),
+    unchecked: listOf({ repoId: STRING, item: STRING, how: STRING }),
+    documents: listOf({ title: STRING, path: STRING }),
+  },
+};
+
+const JOB_FORMAT = [
+  '# 답 형식',
+  'JSON 객체 하나로만 답한다: {"status":"done"|"stopped","summary":"...","reason":"..." 또는 null,"tests":[{"repoId":"...","name":"...","result":"pass"|"fail"|"not_run","note":"..."}],"unchecked":[{"repoId":"...","item":"...","how":"..."}],"documents":[{"title":"...","path":"..."}]}',
+  '- status: 할 일을 모두 끝냈으면 done이다. 끝내지 못했거나 물어볼 것이 있으면 stopped다.',
+  '- summary: 사용자가 읽을 결과를 마크다운으로 적는다.',
+  '- reason: stopped이면 멈춘 이유나 질문을 적고, done이면 null로 둔다.',
+  '- tests: 빌드와 테스트의 결과를 적는다. 실행하지 못한 것은 not_run으로 적고 note에 이유를 쓴다.',
+  '- unchecked: 사람이 확인해야 하는 항목과 확인 방법을 적는다.',
+  '- documents: 이 단계에서 쓰거나 고친 문서의 제목과 절대 경로를 적는다.',
+  '- repoId에는 저장소 표의 저장소 이름을 적는다.',
+  'done으로 답하기 전에 저장소마다 실행 브랜치에 있는지, 커밋하지 않은 변경이나 끝나지 않은 병합이 없는지 확인한다. 허브가 작업 폴더와 원격을 직접 다시 확인한다.',
+].join('\n');
+
+const JOB_SHAPE_ERROR = 'AI 작업의 답이 정해진 형식이 아님';
+
+function listIn<K extends string>(value: unknown, ...keys: K[]): Array<Record<K, string>> | null {
+  if (!Array.isArray(value)) return null;
+  const rows = value.map((row) => (isRecord(row) && keys.every((key) => typeof row[key] === 'string')
+    ? Object.fromEntries(keys.map((key) => [key, row[key]])) as Record<K, string> : null));
+  return rows.every((row) => row !== null) ? rows : null;
+}
+
+export function parseJob(value: unknown): JobAnswer | null {
+  if (!isRecord(value)) return null;
+  const { status, summary, reason = null } = value;
+  if ((status !== 'done' && status !== 'stopped') || typeof summary !== 'string' || (reason !== null && typeof reason !== 'string')) return null;
+  const tests = listIn(value.tests, 'repoId', 'name', 'result', 'note');
+  const unchecked = listIn(value.unchecked, 'repoId', 'item', 'how');
+  const documents = listIn(value.documents, 'title', 'path');
+  if (!tests || !unchecked || !documents || !tests.every(({ result }) => result === 'pass' || result === 'fail' || result === 'not_run')) return null;
+  return { status, summary, reason, tests: tests as JobAnswer['tests'], unchecked, documents };
+}
+
+// repo: with the remote commit that its HEAD holds by now, which is saved in the run only once the step ends.
+type RepoAt = { repoId: string; repo: RunRepo; head: string };
+type RepoCheck = RepoAt & { branch: Ownership; push: RepoPush; early: boolean; onRemote: boolean };
+
+const jobOf = (ctx: StepContext): JobState => ctx.run().steps[ctx.node.id].job!;
+const nameIn = (run: FlowRun, repoId: string) => (isMultiRepo(run) ? `저장소 ${repoId}: ` : '');
+
+/** What the person saw of each repository when approving the push of this step */
+function seenAtApproval(run: FlowRun, node: StepNode): FlowRun['decisions'][number]['seen'] {
+  if (!isPush(node)) return undefined;
+  return run.decisions.filter((d) => d.active && d.action === 'approve' && pushJobAfter(run.definition, d.nodeId) === node.id).at(-1)?.seen;
+}
+
+const PUSH_NAME: Record<PushStatus, string> = { none: '푸시 안 함', unread: '확인 못 함', pushed: '올라감', not_pushed: '올라가지 않음' };
+
+function pushLine({ repoId, status, head, remote, error }: RepoPush): string {
+  const facts = [`HEAD ${short(head)}`, ...(remote === null ? [] : [`원격 ${short(remote)}`]), ...(error === undefined ? [] : [error])];
+  return `- ${repoId}: ${PUSH_NAME[status]} (${facts.join(', ')})`;
+}
+
+type JobBrief = {
+  resumed: boolean;
+  repos: Array<RepoAt & { own: number }>; // own: how many commits the run itself has made there.
+  guides: string[];
+  // What was found of the push after an earlier call of this pass, which this one goes on from.
+  push?: RepoPush[];
+};
+
+function repoTable(run: FlowRun, node: StepNode, repos: JobBrief['repos']): string {
+  const seen = seenAtApproval(run, node);
+  const rows = repos.map(({ repoId, repo, head, own }) => {
+    const { worktree, repoPath, branch, baseCommit, target } = repo;
+    const approved = seen?.[repoId] ? seen[repoId].remote ?? PUSH_NAME.unread : '-';
+    return [repoId, worktree, repoPath, branch, baseCommit, head, target ? `${target.remote} ${target.branch}` : '-', approved, own > 0 ? `커밋 ${own}개` : PUSH_NAME.none];
+  });
+  const head = ['저장소', '작업 폴더', '원래 폴더', '실행 브랜치', '기준 커밋', 'HEAD', '반영 대상', '승인 때 본 원격', '푸시할 것'];
+  return [
+    '# 저장소',
+    ...[head, head.map(() => '---'), ...rows].map((cells) => `| ${cells.join(' | ')} |`),
+    '',
+    '- 반영 대상은 원격 이름과 그 원격의 브랜치 이름이다.',
+    `- 푸시할 것이 "${PUSH_NAME.none}"인 저장소는 이 실행에서 고치지 않았다. 합치지도 푸시하지도 않는다.`,
+    ...(seen ? [
+      '- 승인 때 본 원격은 사용자가 반영을 승인할 때 본 반영 대상의 커밋이다. 그 뒤에 다른 사람의 커밋이 원격에 올라왔으면 푸시하지 않고 stopped로 답한다.',
+      `- 승인 때 본 원격이 "${PUSH_NAME.unread}"이면 그때 원격을 읽지 못한 것이다. 원격에 HEAD에 없는 커밋이 하나라도 있으면 푸시하지 않고 stopped로 답한다.`,
+    ] : []),
+  ].join('\n');
+}
+
+function resumeSection({ job, attempts }: StepState, push: RepoPush[]): string {
+  const reason = job!.resume?.reason ?? attempts.filter(({ side }) => !side).at(-1)?.error ?? '앞의 호출이 답을 남기지 못하고 끝남';
+  const comment = job!.resume?.comment;
+  return join([
+    '# 이어서 하기\n이 단계의 앞 호출이 일을 끝내지 못했다. 작업 폴더의 지금 상태를 확인하고, 이미 된 것은 다시 하지 않고 남은 것만 한다.',
+    `## 멈춘 이유\n${reason}`,
+    comment === undefined ? '' : `## 사용자의 답\n${comment}`,
+    `## 허브가 확인한 푸시 상태\n${push.map(pushLine).join('\n')}`,
+  ]);
+}
+
+export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: JobBrief): string {
+  const run = ctx.run();
+  const { node } = ctx;
+  // A conversation that is taken up in a later pass has not been told of the new work.
+  const told = resumed && push !== undefined;
+  return join([
+    BRIEF_HEAD.job,
+    told || guides.length === 0 ? '' : `# 먼저 읽을 파일\n원래 폴더와 그 위 폴더에 있는 프로젝트 규칙이다. 작업하기 전에 모두 읽고 따른다. 고치지는 않는다.\n${guides.map((file) => `- ${file}`).join('\n')}`,
+    told ? '' : reposSection(run),
+    repoTable(run, node, repos),
+    told ? '' : inputText(ctx, run, false, { instruction: false }),
+    ownInstruction(node),
+    push ? resumeSection(run.steps[node.id], push) : '',
+    JOB_FORMAT,
+    isPush(node) ? '' : '이 단계에서는 푸시하지 않는다.',
+  ]);
+}
+
+// begun: what the first call of a pass starts from. push: what was checked before a later one.
+async function callJob(
+  ctx: StepContext, at: RepoAt[], { begun, push }: { begun?: SourceStates & Pick<JobState, 'startHeads'>; push?: RepoPush[] },
+): Promise<StepOutcome | null> {
+  const { node } = ctx;
+  let own: Record<string, number>;
+  let tools: FolderTools;
+  let mcp: ReturnType<typeof writeMcpFile>;
+  try {
+    own = await inEveryRepo(at, async ({ repo, head }) => (await ctx.remote.runCommits(repo.worktree!, repo, head)).length);
+    tools = folderTools(ctx.repos.map(({ repoPath }) => repoPath));
+    mcp = writeMcpFile(ctx.mcpDir, ctx.runId, tools.servers);
+  } catch (err) {
+    return fail(`AI 작업을 준비하지 못함: ${messageOf(err)}`);
+  }
+  const repos = at.map((repo) => ({ ...repo, own: own[repo.repoId] }));
+  const place = placeOf(ctx);
+  let c: CallResult;
+  try {
+    c = await ctx.callAgent({
+      roles: nodeRoles(node), limitKind: 'job', brief: ({ resumed }) => jobBrief(ctx, { resumed, repos, guides: tools.guides, push }),
+      writes: true, job: mcp ? { mcpConfig: mcp.file } : {}, everyRepo: place.everyRepo, cwd: place.worktree,
+      threadRef: sameThread(ctx.run().steps[node.id]), keepThread: true, outputSchema: JOB_SCHEMA,
+      // Not before: a step without a job state has made no call yet, so it is looked at in full again after a wait for the limit.
+      onLaunch: () => {
+        ctx.progress((s) => {
+          if (begun) {
+            const { startHeads, ...sources } = begun;
+            Object.assign(s, sources);
+            s.job = { startHeads };
+          }
+          if (tools.problems.length > 0) s.job!.mcpProblems = tools.problems;
+          else delete s.job!.mcpProblems;
+        });
+      },
+    });
+  } finally {
+    mcp?.remove();
+  }
+  const bad = notCompleted(c);
+  if (bad || c.type !== 'ok') return bad ?? STALE;
+  const { attemptId, result } = c;
+  const answer = parseJob(result.structured ?? (result.text ? jsonFromText(result.text) : null));
+  if (!answer) return failAttempt(ctx, attemptId, refusedError(result.denied, JOB_SHAPE_ERROR));
+  return ctx.progress((s) => {
+    const { fix: _fixed, resume: _resumed, push: _before, ...job } = s.job!;
+    s.job = { ...job, answer, attemptId };
+  }, attemptId) ? null : STALE;
+}
+
+async function firstCall(ctx: StepContext): Promise<StepOutcome | null> {
+  let sources: SourceStates;
+  let found: Awaited<ReturnType<typeof headsAt>>;
+  try {
+    sources = await readSources(ctx);
+    found = await headsAt(ctx, placeOf(ctx));
+  } catch (err) {
+    return fail(`저장소 상태를 읽지 못함: ${messageOf(err)}`);
+  }
+  if (!found.ok) return repoStop(`AI 작업을 시작할 수 없음: ${found.problems.join('\n')}`);
+  const { heads } = found;
+  const at = runRepos(ctx.run()).map((repo) => ({ repoId: repo.repoId, repo, head: heads[repo.repoId] }));
+  return callJob(ctx, at, { begun: { ...sources, startHeads: heads } });
+}
+
+async function checkSources(ctx: StepContext): Promise<StepOutcome | null> {
+  let now: SourceStates;
+  try {
+    now = await readSources(ctx);
+  } catch (err) {
+    return fail(`원본 저장소 상태를 읽지 못함: ${messageOf(err)}`);
+  }
+  const pause = sourceChange(ctx, ctx.run().steps[ctx.node.id], now);
+  return pause && { type: 'pause', pause };
+}
+
+async function branchState(ctx: StepContext, run: FlowRun, { worktree, repoKey, branch }: RunRepo): Promise<Ownership> {
+  if (isMultiRepo(run)) return ctx.wt.checkOwnership(worktree!, run.folderIds?.[worktree!], repoKey, branch!);
+  // A run in one repository saves no identity of its folder.
+  const current = await ctx.wt.currentBranch(worktree!);
+  if (current === null) return 'detached';
+  return current === `refs/heads/${branch}` ? 'ok' : 'other_branch';
+}
+
+/** Whether something the run made is on the remote although no approval has let it go there */
+async function isPushedEarly(ctx: StepContext, repo: RunRepo, startHead: string, head: string, remote: string): Promise<boolean> {
+  const worktree = repo.worktree!;
+  // What came in with a merge is on its second parent, so along the first one there is only what was committed here.
+  const since = (await ctx.wt.branchCommits(worktree, startHead, head)).filter(({ parents }) => parents.length === 1);
+  for (const [tip, commits] of [[startHead, await ctx.remote.runCommits(worktree, repo, startHead)], [head, since]] as const) {
+    if (commits.length === 0) continue;
+    const beyond = async (known: string) => new Set((await ctx.remote.aheadOf(worktree, tip, [known])).map(({ hash }) => hash));
+    const unsent = await beyond(remote);
+    const unapproved = repo.pushed === undefined ? undefined : await beyond(repo.pushed);
+    if (commits.some(({ hash }) => !unsent.has(hash) && (unapproved === undefined || unapproved.has(hash)))) return true;
+  }
+  return false;
+}
+
+/** The newest commit of the remote branch that HEAD has taken over */
+async function upstreamIn(ctx: StepContext, repo: RunRepo, head: string, remote: RemoteRead): Promise<string | undefined> {
+  const worktree = repo.worktree!;
+  if (!isPush(ctx.node)) return remote.ok ? ctx.remote.nextUpstream(worktree, repo, head, remote.commit) : repo.mergedUpstream;
+  // After the push the remote holds the work of the run itself, so only what was there at the approval counts.
+  const seen = seenAtApproval(ctx.run(), ctx.node)?.[repo.repoId]?.remote;
+  return seen && await ctx.wt.isAncestor(worktree, seen, head) ? ctx.remote.nextUpstream(worktree, repo, head, seen) : repo.mergedUpstream;
+}
+
+async function checkRepo(ctx: StepContext, repo: RunRepo, branch: Ownership): Promise<RepoCheck> {
+  const { repoId, target } = repo;
+  const worktree = repo.worktree!;
+  if (!target) throw new Error('반영 대상이 기록되어 있지 않음');
+  const [head, remote] = await Promise.all([ctx.wt.headOf(worktree), ctx.remote.readRemote(worktree, target)]);
+  // Before anything is taken for a merged upstream, which would count the pushed work itself as the remote's.
+  const early = !isPush(ctx.node) && remote.ok && await isPushedEarly(ctx, repo, jobOf(ctx).startHeads[repoId], head, remote.commit);
+  const at = early ? repo : { ...repo, mergedUpstream: await upstreamIn(ctx, repo, head, remote) };
+  const push = await ctx.remote.pushOf(worktree, at, head, remote);
+  const onRemote = push.status === 'pushed' && remote.ok && await ctx.wt.isAncestor(worktree, head, remote.commit);
+  return { repoId, repo: at, head, branch, push, early, onRemote };
+}
+
+const LOST: ReadonlySet<Ownership> = new Set<Ownership>(['other_folder', 'disconnected', 'other_repo']);
+
+/** Reads every remote and records what is there. An unread one is no stop by itself. */
+async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { stop: StepOutcome }> {
+  const run = ctx.run();
+  const all = runRepos(run);
+  let repos: RepoCheck[];
+  try {
+    const branches = await inEveryRepo(all, (repo) => branchState(ctx, run, repo));
+    // Git in such a folder would answer for another repository.
+    const lost = all.flatMap(({ repoId, worktree }) => {
+      const state = branches[repoId];
+      return state !== 'ok' && LOST.has(state) ? [`${nameIn(run, repoId)}${OWNERSHIP_PROBLEM[state]}: ${worktree}`] : [];
+    });
+    if (lost.length > 0) return { stop: repoStop(`AI 작업의 결과를 확인할 수 없음: ${lost.join('\n')}`) };
+    const found = await inEveryRepo(all, (repo) => checkRepo(ctx, repo, branches[repo.repoId]));
+    repos = all.map(({ repoId }) => found[repoId]);
+  } catch (err) {
+    return { stop: fail(`푸시 상태를 확인하지 못함: ${messageOf(err)}`) };
+  }
+  if (!ctx.progress((s, r) => {
+    s.job!.push = repos.map(({ push }) => push);
+    if (isPush(ctx.node)) for (const { repoId, head, onRemote } of repos) if (onRemote) setRepoGit(r, repoId, { pushed: head });
+  })) return { stop: STALE };
+  const early = repos.filter((repo) => repo.early).map(({ push }) => push);
+  return early.length > 0 ? { stop: jobStop({ why: 'pushed_early', push: early }) } : { repos };
+}
+
+const jobStop = (stop: Pick<Extract<Pause, { kind: 'job' }>, 'why' | 'reason' | 'push'>): StepOutcome => ({ type: 'pause', pause: { kind: 'job', ...stop } });
+
+// The two checks that come before everything else, also before a call is made again.
+async function checkOutside(ctx: StepContext): ReturnType<typeof checkPush> {
+  const stop = await checkSources(ctx);
+  return stop ? { stop } : checkPush(ctx);
+}
+
+async function nextCall(ctx: StepContext): Promise<StepOutcome | null> {
+  const checked = await checkOutside(ctx);
+  if ('stop' in checked) return checked.stop;
+  return callJob(ctx, checked.repos, { push: checked.repos.map(({ push }) => push) });
+}
+
+const FILES_NAMED = 5;
+
+async function leftIn(ctx: StepContext, { repoId, repo, head, branch }: RepoCheck): Promise<string[]> {
+  const worktree = repo.worktree!;
+  const start = jobOf(ctx).startHeads[repoId];
+  const problems: string[] = [];
+  if (await ctx.wt.isMerging(worktree)) problems.push('끝나지 않은 병합이 있음');
+  else {
+    const files = (await ctx.wt.readChanges(worktree, head))?.files.map((file) => file.path) ?? [];
+    const more = files.length > FILES_NAMED ? ` 외 ${files.length - FILES_NAMED}개` : '';
+    if (files.length > 0) problems.push(`커밋하지 않은 변경이 있음: ${files.slice(0, FILES_NAMED).join(', ')}${more}`);
+  }
+  if (branch !== 'ok') problems.push(`실행 브랜치 ${repo.branch}가 아니라 ${OWNERSHIP_PROBLEM[branch]}`);
+  if (!(await ctx.wt.isAncestor(worktree, start, head))) problems.push(`단계를 시작할 때의 커밋(${short(start)})이 지금 HEAD에 없음`);
+  return problems;
+}
+
+async function checkFolders(ctx: StepContext, repos: RepoCheck[]): Promise<StepOutcome | null> {
+  const run = ctx.run();
+  let left: Record<string, string[]>;
+  try {
+    left = await inEveryRepo(repos, (repo) => leftIn(ctx, repo));
+  } catch (err) {
+    return fail(`작업 폴더를 확인하지 못함: ${messageOf(err)}`);
+  }
+  const problems = repos.flatMap(({ repoId }) => left[repoId].map((problem) => nameIn(run, repoId) + problem));
+  if (problems.length === 0) return null;
+  const error = `AI 작업이 끝났다고 답했지만 작업 폴더가 끝난 상태가 아님\n${problems.join('\n')}`;
+  // The next try has Claude finish it: reading the same answer again would only fail the same way.
+  if (!ctx.progress((s) => { s.job!.resume = { reason: error }; })) return STALE;
+  return failAttempt(ctx, jobOf(ctx).attemptId!, error);
+}
+
+// In one save: the commits, the tip they leave and the remote commit they are told apart from.
+async function recordWork(ctx: StepContext, repos: RepoCheck[]): Promise<StepOutcome | null> {
+  const { startHeads, attemptId } = jobOf(ctx);
+  let made: Record<string, string[]>;
+  try {
+    made = await inEveryRepo(repos, async ({ repoId, repo, head }) =>
+      (await ctx.wt.branchCommits(repo.worktree!, startHeads[repoId], head)).map(({ hash }) => hash));
+  } catch (err) {
+    return fail(`AI 작업의 커밋을 읽지 못함: ${messageOf(err)}`);
+  }
+  return ctx.progress((s, r) => {
+    const attempt = s.attempts.find(({ id }) => id === attemptId)!;
+    const calls = Object.values(r.steps).flatMap(({ attempts }) => attempts);
+    for (const { repoId, repo, head } of repos) {
+      const known = new Set(calls.flatMap((call) => commitsIn(r, call, repoId)));
+      const commits = made[repoId].filter((hash) => !known.has(hash));
+      if (repo.mergedUpstream !== undefined) setRepoGit(r, repoId, { mergedUpstream: repo.mergedUpstream });
+      const work = attempt.repoWork?.[repoId];
+      if (!work) {
+        attempt.checkpoint.commits.push(...commits);
+        continue;
+      }
+      work.commits.push(...commits);
+      work.status = work.commits.length > 0 ? 'committed' : 'unchanged';
+      findRepo(r, repoId)!.confirmedHead = head;
+    }
+  }) ? null : STALE;
+}
+
+const NO_REVIEW: MergeReview = { verdict: 'none', findings: 0 };
+
+function jobDocument(node: StepNode, { summary }: JobAnswer, mcpProblems: string[] = []): string {
+  return join([
+    `# AI 작업 결과: ${node.label}`,
+    summary,
+    mcpProblems.length === 0 ? '' : `## 읽지 못한 설정 파일\n이 파일에 있는 MCP 서버나 규칙은 쓰지 못했을 수 있다.\n${mcpProblems.map((file) => `- ${file}`).join('\n')}`,
+  ]);
+}
+
+async function checkWork(ctx: StepContext): Promise<StepOutcome> {
+  const { node } = ctx;
+  const checked = await checkOutside(ctx);
+  if ('stop' in checked) return checked.stop;
+  const { repos } = checked;
+  const push = repos.map((repo) => repo.push);
+  const answer = jobOf(ctx).answer!;
+  if (answer.status === 'stopped') {
+    return jobStop({ why: 'stopped', reason: answer.reason === null || isBlank(answer.reason) ? answer.summary : answer.reason, push });
+  }
+  const stop = await checkFolders(ctx, repos) ?? await recordWork(ctx, repos);
+  if (stop) return stop;
+  if (isPush(node) && push.some(({ status }) => status !== 'pushed' && status !== 'none')) return jobStop({ why: 'not_pushed', push });
+  const { merges = [], review = NO_REVIEW, mcpProblems } = jobOf(ctx);
+  return save(ctx, null, { kind: 'doc', text: jobDocument(node, answer, mcpProblems), job: { answer, push, merges, review } }) ?? DONE;
+}
+
+/** Claude does the work with Git, and the hub looks at the repositories and their remotes after every call. */
+export async function jobStep(ctx: StepContext): Promise<StepOutcome> {
+  const { job } = ctx.run().steps[ctx.node.id];
+  let stop: StepOutcome | null = null;
+  if (!job) stop = await firstCall(ctx);
+  else if (!job.answer || job.fix || job.resume) stop = await nextCall(ctx);
+  return stop ?? checkWork(ctx);
+}
