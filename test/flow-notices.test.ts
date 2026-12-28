@@ -117,6 +117,22 @@ test('a notice names the situation, the routine, the repository and the step', (
   assert.equal(noticeText({ ...notice, defId: 'sdd', defName: 'SDD' }, 'ko').title, '[SDD] 승인을 기다립니다');
 });
 
+test('a stop of an AI task is told with its reason', (t) => {
+  const words = {
+    stopped: ['AI 작업이 멈추고 답을 기다립니다', 'Paused: the AI task needs your answer'],
+    not_pushed: ['아직 올라가지 않은 저장소가 있습니다', 'Paused: not every repository was pushed'],
+    pushed_early: ['승인하기 전인데 반영 대상에 올라간 커밋이 있습니다', 'Paused: commits are on the target branch before you approved'],
+  } as const;
+  const { notices, sent } = open(tempFile(t));
+  notices.start([]);
+  for (const [i, why] of (Object.keys(words) as Array<keyof typeof words>).entries()) {
+    notices.observe(card({ waits: [wait(String(i), 'job', { why })] }));
+    assert.deepEqual((['ko', 'en'] as const).map((language) => noticeText(sent[i], language)),
+      words[why].map((text) => ({ title: `[내 방식] ${text}`, message: 'repo · 계획', level: 'warning' })));
+  }
+  assert.equal(sent.length, 3);
+});
+
 test('a wait for a ruling is told with the round and how many are new', () => {
   const notice: FlowNotice = {
     kind: 'conductor_ask', defId: 'mine', defName: '내 방식', repoId: 'repo', step: '최종 검토',
@@ -185,6 +201,7 @@ test('a notice holds no text of the request or of an error', (t) => {
     { visit: 6, kind: 'failure', error: secret },
     { visit: 7, kind: 'review_exhausted', findings, reworkCount: 1, maxRework: 1 },
     { visit: 8, kind: 'loop_max', rounds: 1, remaining: [secret] },
+    { visit: 11, kind: 'job', why: 'stopped', reason: secret, push: [{ repoId: secret, status: 'unread', head: 'h', remote: null, error: secret }] },
     {
       visit: 10, kind: 'stray_changes', running: [],
       repos: [{ repoId: secret, worktree: secret, confirmed: 'c', files: [{ change: 'added', path: secret }], fileCount: 1, commits: [{ hash: 'h', subject: secret }], commitCount: 1 }],

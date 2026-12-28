@@ -84,6 +84,19 @@ test('a wait for a ruling says the round and how many are new', () => {
   assert.equal(flowCard(stopped({ visit: 9, kind: 'failure', error: 'x' })).waits[0].ruling, undefined);
 });
 
+test('a stop of an AI task says why, and nothing the AI wrote', () => {
+  const definition = linearDef('flow', [{ id: 'finish', kind: 'job', job: { push: true } }]);
+  const waitOf = (pause: Pause) => {
+    const run = plannedRun({ status: 'awaiting', current: 'finish', definition, steps: { finish: emptyStep('finish', { status: 'awaiting', pause }) } });
+    return flowCard(run).waits[0];
+  };
+  const push = [{ repoId: 'be', status: 'not_pushed' as const, head: 'h', remote: null }];
+  for (const why of ['stopped', 'not_pushed', 'pushed_early'] as const) {
+    assert.deepEqual(waitOf({ visit: 7, since: 30, kind: 'job', why, reason: '비밀', push }), { key: '7', kind: 'job', nodeId: 'finish', since: 30, why });
+  }
+  assert.equal('why' in waitOf({ visit: 8, kind: 'failure', error: 'x' }), false);
+});
+
 test('tasks are counted only while an implementation that has them is the current step', () => {
   const run = plannedRun();
   run.steps.implement.tasksDone = ['T1', 'T2'];

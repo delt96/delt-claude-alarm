@@ -11,6 +11,8 @@ export interface FlowNotice extends RepoNames {
   defName: string;
   step?: string;
   taskId?: string;
+  /** Always on a job, and only there */
+  why?: FlowWait['why'];
   /** On a conductor_ask only. A task of a parallel step is the taskId above, as for other kinds. */
   ruling?: NonNullable<FlowWait['ruling']> & { runId: string; nodeId: string };
 }
@@ -49,11 +51,11 @@ export class FlowNotices {
       if (card.status === 'done') notices.push({ kind: 'done', ...about });
     } else {
       const keys = [...(told ?? [])];
-      const add = (key: string, kind: FlowNotice['kind'], { nodeId, taskId, ruling }: FlowWait) => {
+      const add = (key: string, kind: FlowNotice['kind'], { nodeId, taskId, why, ruling }: FlowWait) => {
         if (keys.includes(key)) return;
         keys.push(key);
         const step = card.path.find(({ id }) => id === nodeId)?.label ?? nodeId;
-        notices.push({ kind, ...about, step, ...(taskId !== undefined && { taskId }), ...(ruling && { ruling: { runId: card.id, nodeId, ...ruling } }) });
+        notices.push({ kind, ...about, step, ...(taskId !== undefined && { taskId }), ...(why && { why }), ...(ruling && { ruling: { runId: card.id, nodeId, ...ruling } }) });
       };
       for (const wait of card.waits) {
         if (wait.kind === 'chat') continue;
@@ -92,13 +94,14 @@ export function rulingCounts(language: Language, { fresh, repeats, unjudged }: {
 }
 
 export function noticeText(notice: FlowNotice, language: Language): { title: string; message: string; level: NotifyLevel } {
-  const { kind, step, taskId, ruling } = notice;
+  const { kind, step, taskId, why, ruling } = notice;
+  const situation = kind === 'job' ? `job.${why!}` as const : kind;
   const task = ruling?.taskId ?? taskId;
   const about = ruling
     ? [task === undefined ? undefined : hubText(language, 'routine.task', { id: task }), hubText(language, 'routine.round', { n: ruling.round }), rulingCounts(language, ruling)]
     : [task];
   return {
-    title: `[${routineName(language, notice)}] ${hubText(language, `routine.${kind}`)}`,
+    title: `[${routineName(language, notice)}] ${hubText(language, `routine.${situation}`)}`,
     message: [repoLabel(language, notice), step, ...about].filter((part) => part !== undefined).join(' · '),
     level: LEVELS[kind] ?? 'warning',
   };

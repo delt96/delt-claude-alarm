@@ -20,6 +20,8 @@ export interface FlowWait {
   since: number;
   /** failure only: a permission check refused it */
   permission?: true;
+  /** job only */
+  why?: Extract<Pause, { kind: 'job' }>['why'];
   /** These three are on a limit_wait only. */
   resetsAt?: number | null;
   auto?: boolean;
@@ -95,6 +97,7 @@ function waitOf(run: FlowRun, stop: Stop): FlowWait {
     kind: pause.kind, nodeId, ...(taskId !== undefined && { taskId }),
     since: pause.since ?? run.updatedAt,
     ...(pause.kind === 'failure' && pause.permission && { permission: true as const }),
+    ...(pause.kind === 'job' && { why: pause.why }),
     ...(pause.kind === 'conductor_ask' && { ruling: rulingOf(run, stop, pause) }),
     ...(limit && {
       resetsAt: limit.resetsAt, auto: limit.autoResume === true,

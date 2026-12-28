@@ -22,6 +22,8 @@ import { actionName, conductorRows, implementText, runHistory, settingsRows, ste
 import { setLanguageSetting } from '../src/dashboard/js/i18n.js';
 // @ts-expect-error plain browser module without types
 import { resetState } from '../src/dashboard/js/state.js';
+// @ts-expect-error plain browser module without types
+import { reasonOf } from '../src/dashboard/js/waiting.js';
 
 const { mainPathOf, openAttempts, reworkRange, roleListText, roleText, setKnownModels, shortModel } = model;
 
@@ -429,6 +431,21 @@ test('the text of an implementation says how its tasks are done', () => {
   assert.equal(implementText({ kind: 'implement', implement: { mode: 'parallel', maxParallel: 5 } }), '동시에 · 최대 5');
   assert.equal(implementText({ kind: 'implement', implement: { mode: 'sequential', reviewEach: { ai: 'claude' } } }), '하나씩 · 작업마다 리뷰');
   assert.equal(implementText({ kind: 'implement' }), '');
+});
+
+test('a stop of an AI task says on the page why it waits', () => {
+  const card = { path: [{ id: 'finish', label: '마무리' }] };
+  const words = {
+    stopped: ['마무리, 멈추고 답을 기다림', '마무리: the AI task needs your answer'],
+    not_pushed: ['마무리, 아직 올라가지 않은 저장소가 있음', '마무리: not every repository was pushed'],
+    pushed_early: ['마무리, 승인하기 전인데 반영 대상에 올라간 커밋이 있음', '마무리: commits are on the target branch before you approved'],
+  };
+  for (const [why, texts] of Object.entries(words)) {
+    const told = ['ko', 'en'].map((language) => { setLanguageSetting(language); return reasonOf(card, { kind: 'job', nodeId: 'finish', why }); });
+    assert.deepEqual(told, texts);
+  }
+  const step = { status: 'awaiting', pause: { visit: 1, kind: 'job', why: 'stopped' } };
+  assert.deepEqual(['ko', 'en'].map((language) => { setLanguageSetting(language); return stepStatusText(step); }), ['AI 작업 확인', 'AI task stopped']);
 });
 
 test('the status of a step counts the tasks that wait for a person', () => {

@@ -49,6 +49,7 @@ function quotedIn(path: string, part: RegExp): string[] {
 const FLOW = 'flow/types.ts';
 const SHARED = 'shared/types.ts';
 const pauses = ['limit_wait', ...quotedIn(FLOW, /type (?:Task)?Pause = [^]+?\n\);/)];
+const jobStops = quotedIn(FLOW, /kind: 'job'; why: [^;]+/);
 // A decision is saved as any text, so these are all the words of the engine.
 const decided = quotedIn('flow/engine.ts', /'[a-z_]+'/);
 
@@ -58,7 +59,7 @@ const JOINED: Record<string, string[]> = {
   ask: ['sending', ...quotedIn(SHARED, /type QuestionState = [^;]+/)],
   'ask.changes': ['lost', 'cut'], 'ask.read': quotedIn(FLOW, /code: 'worktree'[^;]+/),
   codex: quotedIn(SHARED, /type CodexStatus = [^;]+/),
-  dock: pauses, pause: pauses, wait: [...pauses, 'auto_off', 'permission'],
+  dock: pauses, pause: pauses, wait: [...pauses, 'auto_off', 'permission'], 'wait.job': jobStops,
   'dock.ended': ['done', 'cancelled', 'aborted'],
   issue: quotedIn('flow/definition.ts', /type DefErrorCode =[^;]+/),
   kind: quotedIn(FLOW, /type StepKind = [^;]+/),
