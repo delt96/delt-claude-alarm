@@ -101,4 +101,12 @@ describe('a call that ended without an answer is looked at before anything else'
     down = false;
     assert.equal(failureOf(await fx.retry('test'), 'test').error.split('\n').length, 3);
   });
+
+  test('in a step that pushes it is told as not knowing whether the commits went up', async (t) => {
+    const fx = setupJob(t, { remote: { readRemote: async () => ({ ok: false, error: 'offline' }) } });
+    const run = await fx.runTo('push', { job: () => FAILED });
+    assert.deepEqual(failureOf(run, 'push').error.split('\n'), [
+      'AI 호출 실패: 연결이 끊김', '원격을 읽지 못해, 커밋이 올라갔는지 확인하지 못했다.', '- be: offline',
+    ]);
+  });
 });

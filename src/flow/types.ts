@@ -272,7 +272,8 @@ export type JobAnswer = {
   unchecked: Array<{ repoId: string; item: string; how: string }>;
   documents: Array<{ title: string; path: string }>;
 };
-export type MergeReview = { verdict: 'pass' | 'left' | 'none'; findings: number };
+// left: findings of a rejecting review were let be. none: there was nothing to review, or with noReviewer nobody to review it.
+export type MergeReview = { verdict: 'pass' | 'left' | 'none'; findings: number; noReviewer?: true };
 export type RepoMerge = { repoId: string; conflicts: number; merged: boolean };
 
 // Dropped when the step starts afresh.
@@ -286,8 +287,8 @@ export type JobState = {
   push?: RepoPush[]; // Absent from the start of a call until its checks.
   merges?: RepoMerge[];
   sourceAccepted?: true; // A person chose to go on at repo_changed.
-  review?: MergeReview;
-  fix?: ReviewFinding[];
+  review?: MergeReview; // Once it is here the answer is not reviewed any more.
+  fix?: ReviewFinding[]; // For the next call; the answer before it is still here until then.
   resume?: { reason: string; comment?: string };
   mcpProblems?: string[];
 };
@@ -311,8 +312,8 @@ export type StepState = {
   briefNotes?: Record<string, string>;
   helperNotes?: Record<string, string[]>;
   asks?: Record<string, number>;
-  reviewRounds?: Record<string, ReviewRound>; // Keyed by task id; a review step's own round is under ''.
-  // For document and change reviews: the latest round's fixes and every finding let be so far. Task reviews use taskRuled.
+  reviewRounds?: Record<string, ReviewRound>; // Keyed by task id; the round of a review step or an AI task itself is under ''.
+  // For document and change reviews and those inside an AI task: the latest round's fixes and every finding let be so far. Task reviews use taskRuled.
   ruled?: RuledFinding[];
   taskRuled?: Record<string, RuledFinding[]>; // Keyed by task id.
   keptSeq?: number; // Last K number given; never lowered, so that a dropped number is not given again.

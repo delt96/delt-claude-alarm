@@ -321,6 +321,11 @@ export function mergeVerdicts(results: ReviewResult[]): { verdict: 'pass' | 'rej
   };
 }
 
+export function roundVerdict(ctx: StepContext, results: ReviewResult[]): ReturnType<typeof mergeVerdicts> {
+  if (ctx.run().definition.conductor || results.length > 1) return mergeVerdicts(results);
+  return { verdict: results[0].verdict, findings: results[0].findings };
+}
+
 export type Judgment = { ask: boolean; rulings: Ruling[]; summary: string; fix: ReviewFinding[]; repeats: number; failed: boolean };
 
 // null: the step is no longer live. ask: the person rules something new (an ask or autoProceed off), or the conductor's
@@ -362,7 +367,7 @@ export async function judgeFindings(ctx: StepContext, findings: ReviewFinding[],
 
 // What a review's verdict leaves to fix and what saves its rulings, or the question that stops it for the person.
 // null: the step is no longer live.
-async function ruleReview(
+export async function ruleReview(
   ctx: StepContext, { verdict, findings }: ReturnType<typeof mergeVerdicts>, where: string, taskId?: string, lane?: string,
 ): Promise<{ stop: StepOutcome } | { fix: ReviewFinding[] | null; save: SaveRulings } | null> {
   const round = roundOf(ctx.run(), ctx.node.id, taskId);
@@ -569,6 +574,9 @@ export function failAttempt(ctx: StepContext, attemptId: string, error: string):
 
 // Not a failure: onFail would try again or skip the step while a repository is not as the hub left it.
 export const repoStop = (error: string): StepOutcome => ({ type: 'pause', pause: { kind: 'failure', error, permission: true } });
+
+// For a check of the hub itself. Not onFail's to retry or skip: what it was to find out is still open.
+export const checkFailed = (error: string): StepOutcome => ({ type: 'pause', pause: { kind: 'failure', error } });
 
 // Without a repository, a run over several works in all of them at once.
 export function placeOf(ctx: StepContext, repoId?: string): Place {
@@ -973,7 +981,7 @@ export const reviewFolder = (ctx: StepContext, taskId?: string) => ctx.runFile(`
 
 // With everyRepo each repository has its range under its own heading.
 const rangeOf = ([{ from, to }]: TaskChange[], place: Place) => (place.everyRepo ? '' : ` (${short(from)}..${short(to)})`);
-const formatFor = (place: Place) => (place.everyRepo ? `${REVIEW_FORMAT}\n${REPOS_REVIEW}` : REVIEW_FORMAT);
+export const formatFor = (place: Place) => (place.everyRepo ? `${REVIEW_FORMAT}\n${REPOS_REVIEW}` : REVIEW_FORMAT);
 
 async function taskReviewBrief(ctx: StepContext, task: PlanTask, changes: TaskChange[], place: Place): Promise<ReviewText> {
   const { text, files } = await taskDiff(ctx, task, changes, place);
@@ -1621,8 +1629,7 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
     .finally(() => files?.remove());
   if ('outcome' in round) return round.outcome;
   const { results } = round;
-  const conducted = definition.conductor !== undefined;
-  const verdict = conducted || results.length > 1 ? mergeVerdicts(results) : { verdict: results[0].verdict, findings: results[0].findings };
+  const verdict = roundVerdict(ctx, results);
   const published = publishReview(ctx, reviewDoc(node, verdict, results), {
     verdict: verdict.verdict, findings: verdict.findings.length, by: results.map((r) => r.by),
   });

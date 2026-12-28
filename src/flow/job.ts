@@ -1,12 +1,13 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError } from './agents.js';
 import { isPush, pushJobAfter } from './job-rules.js';
+import { NO_REVIEW, fixSection, reviewMerges } from './job-review.js';
 import { folderTools, writeMcpFile, type FolderTools } from './job-tools.js';
 import { nodeRoles } from './roles.js';
 import { commitsIn, findRepo, isMultiRepo, runRepos, setRepoGit } from './run-repos.js';
 import {
-  BRIEF_HEAD, DONE, STALE, fail, failAttempt, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources, repoStop,
-  reposSection, sameThread, save, short, sourceChange, type CallResult, type PauseBody, type SourceStates, type StepContext, type StepOutcome,
+  BRIEF_HEAD, DONE, STALE, checkFailed, fail, failAttempt, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources,
+  repoStop, reposSection, sameThread, save, short, sourceChange, type CallResult, type PauseBody, type SourceStates, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
 import type { FlowRun, JobAnswer, JobState, MergeReview, Pause, PushStatus, RepoPush, RunRepo, StepNode, StepState } from './types.js';
@@ -65,12 +66,10 @@ export function parseJob(value: unknown): JobAnswer | null {
 }
 
 // repo: with mergedUpstream as its HEAD is now, which is saved in the run only once the step ends. remote: where it could be read.
-type RepoAt = { repoId: string; repo: RunRepo; head: string; remote?: string };
+export type RepoAt = { repoId: string; repo: RunRepo; head: string; remote?: string };
 type RepoCheck = RepoAt & { branch: Ownership; push: RepoPush; early: boolean };
 
 const jobOf = (ctx: StepContext): JobState => ctx.run().steps[ctx.node.id].job!;
-// Not onFail's to retry or skip: what the check was to find out is still open.
-const checkFailed = (error: string): StepOutcome => ({ type: 'pause', pause: { kind: 'failure', error } });
 const nameIn = (run: FlowRun, repoId: string) => (isMultiRepo(run) ? `저장소 ${repoId}: ` : '');
 
 /** What the person saw of each repository when approving the push of this step */
@@ -118,13 +117,18 @@ function repoTable(run: FlowRun, node: StepNode, repos: JobBrief['repos']): stri
 }
 
 function resumeSection({ job, attempts }: StepState, push: RepoPush[]): string {
-  const reason = job!.resume?.reason ?? attempts.filter(({ side }) => !side).at(-1)?.error ?? '앞의 호출이 답을 남기지 못하고 끝남';
-  const comment = job!.resume?.comment;
+  const { resume, fix } = job!;
+  const last = attempts.filter(({ side, role }) => !side && role !== 'review').at(-1);
+  // Nothing was left undone when a review sends back a finished answer.
+  if (fix && !resume && last?.outcome === 'completed') return fixSection(fix);
+  const reason = resume?.reason ?? last?.error ?? '앞의 호출이 답을 남기지 못하고 끝남';
+  const comment = resume?.comment;
   return join([
     '# 이어서 하기\n이 단계의 앞 호출이 일을 끝내지 못했다. 작업 폴더의 지금 상태를 확인하고, 이미 된 것은 다시 하지 않고 남은 것만 한다.',
     `## 멈춘 이유\n${reason}`,
     comment === undefined ? '' : `## 사용자의 답\n${comment}`,
     `## 허브가 확인한 푸시 상태\n${push.map(pushLine).join('\n')}`,
+    fix ? fixSection(fix) : '',
   ]);
 }
 
@@ -160,7 +164,8 @@ async function countWork(ctx: StepContext, { repo, head, remote }: RepoAt): Prom
 
 const unreadLines = (push: RepoPush[]) => push.filter(({ status }) => status === 'unread')
   .map(({ repoId, error = '' }) => `- ${repoId}: ${error.replace(/\s+/g, ' ')}`);
-const UNREAD_NOTE = '원격을 읽지 못해, 승인 없이 올라간 커밋이 있는지 확인하지 못했다.';
+const unreadNote = (node: StepNode) => (isPush(node)
+  ? '원격을 읽지 못해, 커밋이 올라갔는지 확인하지 못했다.' : '원격을 읽지 못해, 승인 없이 올라간 커밋이 있는지 확인하지 못했다.');
 
 // Below the error: its first line is what stays of a failure that was skipped.
 function addToFailure(ended: StepOutcome, text: string): StepOutcome {
@@ -179,7 +184,7 @@ async function afterFailure(ctx: StepContext, ended: StepOutcome): Promise<StepO
   const checked = await checkOutside(ctx);
   if (!('stop' in checked)) {
     const unread = unreadLines(checked.repos.map(({ push }) => push));
-    return unread.length === 0 ? ended : addToFailure(ended, [UNREAD_NOTE, ...unread].join('\n'));
+    return unread.length === 0 ? ended : addToFailure(ended, [unreadNote(ctx.node), ...unread].join('\n'));
   }
   const { stop } = checked;
   const confirmed = ctx.run().steps[ctx.node.id].attempts.at(-1)?.termination === 'confirmed';
@@ -221,6 +226,8 @@ async function callJob(
             const { startHeads, startRemotes, ...sources } = begun;
             Object.assign(s, sources);
             s.job = { startHeads, ...(startRemotes && { startRemotes }) };
+            // The count goes on over the passes, and each pass may fix as often as the first.
+            s.reworkExtra = s.reworkCount;
           }
           delete s.job!.push;
           if (tools.problems.length > 0) s.job!.mcpProblems = tools.problems;
@@ -236,9 +243,12 @@ async function callJob(
   const { attemptId, result } = c;
   const answer = result.status === 'completed' ? parseJob(result.structured ?? (result.text ? jsonFromText(result.text) : null)) : null;
   if (!ctx.progress((s) => {
-    const { fix: _fixed, resume: _resumed, ...job } = s.job!;
-    if (answer) s.job = { ...job, told: true, answer, attemptId };
-    else if (result.threadRef) s.job!.told = true;
+    const { fix: _fixed, resume: _resumed, merges: _merges, review: _review, ...job } = s.job!;
+    if (answer) {
+      s.job = { ...job, told: true, answer, attemptId };
+      // Also when HEAD is still the same: the reviewers are to say whether a finding stands that was not fixed.
+      delete s.reviewRounds;
+    } else if (result.threadRef) s.job!.told = true;
   }, attemptId)) return STALE;
   return answer ? null : afterFailure(ctx, notCompleted(c) ?? failAttempt(ctx, attemptId, refusedError(result.denied, JOB_SHAPE_ERROR)));
 }
@@ -475,19 +485,19 @@ async function recordWork(ctx: StepContext, repos: RepoCheck[]): Promise<StepOut
   }) ? null : STALE;
 }
 
-const NO_REVIEW: MergeReview = { verdict: 'none', findings: 0 };
-
-function jobDocument(node: StepNode, { summary }: JobAnswer, push: RepoPush[], mcpProblems: string[] = []): string {
+function jobDocument(node: StepNode, { summary }: JobAnswer, push: RepoPush[], review: MergeReview, mcpProblems: string[] = []): string {
   const unread = unreadLines(push);
   return join([
     `# AI 작업 결과: ${node.label}`,
     summary,
-    unread.length === 0 ? '' : `## 확인하지 못한 원격\n${[UNREAD_NOTE, ...unread].join('\n')}`,
+    review.noReviewer ? '## 충돌 검토\n검토 안 함: 충돌을 푼 곳이나 새로 만든 커밋이 있지만, 이 단계 앞에 변경을 보는 검토 단계가 없다.' : '',
+    unread.length === 0 ? '' : `## 확인하지 못한 원격\n${[unreadNote(node), ...unread].join('\n')}`,
     mcpProblems.length === 0 ? '' : `## 읽지 못한 설정 파일\n이 파일에 있는 MCP 서버나 규칙은 쓰지 못했을 수 있다.\n${mcpProblems.map((file) => `- ${file}`).join('\n')}`,
   ]);
 }
 
-async function checkWork(ctx: StepContext): Promise<StepOutcome> {
+// null: a review has left findings to fix, which the next call gets.
+async function checkWork(ctx: StepContext): Promise<StepOutcome | null> {
   const { node } = ctx;
   const checked = await checkOutside(ctx);
   if ('stop' in checked) return checked.stop;
@@ -497,11 +507,12 @@ async function checkWork(ctx: StepContext): Promise<StepOutcome> {
   if (answer.status === 'stopped') {
     return jobStop({ why: 'stopped', reason: answer.reason === null || isBlank(answer.reason) ? answer.summary : answer.reason, push });
   }
-  const stop = await checkFolders(ctx, repos) ?? await recordWork(ctx, repos);
+  const stop = await checkFolders(ctx, repos) ?? await recordWork(ctx, repos) ?? await reviewMerges(ctx, repos);
   if (stop) return stop;
+  if (jobOf(ctx).fix) return null;
   if (isPush(node) && push.some(({ status }) => status !== 'pushed' && status !== 'none')) return jobStop({ why: 'not_pushed', push });
   const { merges = [], review = NO_REVIEW, mcpProblems } = jobOf(ctx);
-  return save(ctx, null, { kind: 'doc', text: jobDocument(node, answer, push, mcpProblems), job: { answer, push, merges, review } }) ?? DONE;
+  return save(ctx, null, { kind: 'doc', text: jobDocument(node, answer, push, review, mcpProblems), job: { answer, push, merges, review } }) ?? DONE;
 }
 
 /** Claude does the work with Git, and the hub looks at the repositories and their remotes after every call. */
@@ -510,5 +521,9 @@ export async function jobStep(ctx: StepContext): Promise<StepOutcome> {
   let stop: StepOutcome | null = null;
   if (!job) stop = await firstCall(ctx);
   else if (!job.answer || job.fix || job.resume) stop = await nextCall(ctx);
-  return stop ?? checkWork(ctx);
+  for (;;) {
+    const ended = stop ?? await checkWork(ctx);
+    if (ended) return ended;
+    stop = await nextCall(ctx);
+  }
 }

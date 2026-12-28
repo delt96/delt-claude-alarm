@@ -13,7 +13,7 @@ import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, 
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { settleRulings } from './guide.js';
-import { isPush } from './job-rules.js';
+import { isPush, mergeReviewerBefore } from './job-rules.js';
 import { clearMcpFiles } from './job-tools.js';
 import { roundOf, saveRulings } from './kept.js';
 import {
@@ -271,6 +271,10 @@ function rulingsOf(value: unknown, findings: ReviewFinding[]): Rulings {
     throw bad('모든 지적에 고침·둠을 골라야 함');
   }
   return Object.fromEntries(ids.map((id) => [id, value[id] as 'fix' | 'keep']));
+}
+
+function isReviewed(def: FlowDefinition, node: StepNode): boolean {
+  return node.kind === 'review' || (node.kind === 'job' && !isPush(node) && mergeReviewerBefore(def, node.id) !== null);
 }
 
 // Whether going back to target redoes what the review step looks at, so that its rulings no longer apply.
@@ -2006,7 +2010,7 @@ export class FlowEngine extends EventEmitter {
     const range = new Set(order.slice(order.indexOf(target), order.indexOf(decisionNode) + 1));
     // A review past decisionNode can hold rulings of an earlier visit.
     for (const id of order.slice(order.indexOf(target) + 1)) {
-      if (nodeOf(r.definition, id)?.kind !== 'review') continue;
+      if (!isReviewed(r.definition, nodeOf(r.definition, id)!)) continue;
       const s = r.steps[id];
       if (redoesReviewed(r, id, target)) {
         delete s.ruled;
@@ -2024,9 +2028,10 @@ export class FlowEngine extends EventEmitter {
       delete s.endedAt;
       delete s.limitSince;
       delete s.job;
-      if (nodeOf(r.definition, id)?.kind === 'review') delete s.reviewRounds;
+      const kind = nodeOf(r.definition, id)?.kind;
+      if (kind === 'review' || kind === 'job') delete s.reviewRounds;
       // Redoing an earlier step changes what this implementation was built from, so it starts over.
-      if (id !== target && nodeOf(r.definition, id)?.kind === 'implement') {
+      if (id !== target && kind === 'implement') {
         s.tasksDone = [];
         delete s.tasks;
         delete s.taskTiers;

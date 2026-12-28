@@ -9,8 +9,9 @@ import { mainPath } from '../../src/flow/definition.js';
 import type { StartInput } from '../../src/flow/engine.js';
 import { findRepo } from '../../src/flow/run-repos.js';
 import type { FlowDefinition, FlowRun, JobAnswer, Pause, StepNode } from '../../src/flow/types.js';
-import { JOB_DONE, linearDef } from './flow-engine-fixture.js';
+import { JOB_DONE, linearDef, roleOf } from './flow-engine-fixture.js';
 import { commitFile, git, setupMulti, type MultiFixture, type MultiOptions } from './flow-multi-fixture.js';
+import { rulingsText, type Round } from './repeat-findings.js';
 
 export const CLAUDE_M = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
 export const CODEX_M = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
@@ -76,7 +77,7 @@ export function setupJob(t: TestContext, opts: JobOptions = {}) {
     }
     if (role !== 'job') return undefined;
     const nodeId = run().current!;
-    const nth = base.agent.calls.filter((call) => call.brief.includes(`${nodeId} 단계에서 할 일`)).length - 1;
+    const nth = base.agent.calls.filter((call) => roleOf(call) === 'job' && call.brief.includes(`${nodeId} 단계에서 할 일`)).length - 1;
     const reply = await acts[nodeId]?.(req, nth);
     if (reply && 'result' in reply) return reply.result;
     return { structured: { ...JOB_DONE, ...reply } };
@@ -102,8 +103,8 @@ export function setupJob(t: TestContext, opts: JobOptions = {}) {
     teammate(repoId: string, file = 'team.txt', text = 'team\n'): string {
       const mate = path.join(base.root, 'mates', repoId);
       if (!fs.existsSync(mate)) {
-        git(base.root, 'clone', '-q', bares[repoId], mate);
-        for (const [key, value] of [['user.name', 'Mate'], ['user.email', 'mate@example.invalid'], ['core.autocrlf', 'false'], ['commit.gpgsign', 'false']]) {
+        git(base.root, 'clone', '-q', '-c', 'core.autocrlf=false', bares[repoId], mate);
+        for (const [key, value] of [['user.name', 'Mate'], ['user.email', 'mate@example.invalid'], ['commit.gpgsign', 'false']]) {
           git(mate, 'config', key, value);
         }
       }
@@ -161,6 +162,33 @@ export function startMerge(fx: JobFixture, repoId: string): void {
   try {
     git(fx.wt(repoId), 'merge', '-q', '--no-ff', '--no-commit', 'origin/main');
   } catch { /* It conflicts. */ }
+}
+
+/** Merges the remote branch into the run, settling what conflicts in the file of the repository. */
+export function solve(fx: JobFixture, repoId: string, text = 'both\n'): string {
+  startMerge(fx, repoId);
+  put(fx.wt(repoId), `${repoId}.txt`, text);
+  git(fx.wt(repoId), 'add', '-A');
+  git(fx.wt(repoId), 'commit', '-qm', 'merge main');
+  return fx.head(repoId);
+}
+
+/** The reviewers of the merge step answer round by round, and pass past the last one. The conductor rules on the round reviewed last. */
+export function playMergeReviews(fx: JobFixture, rounds: Round[] = []) {
+  const reviews: AgentRequest[] = [];
+  const questions: string[] = [];
+  const work = fx.agent.script;
+  fx.agent.script = (req, role, index) => {
+    if (fx.run().current !== 'test' || (role !== 'review' && role !== 'conductor')) return work(req, role, index);
+    if (role === 'review') {
+      const round = rounds[reviews.push(req) - 1];
+      return round && { structured: { verdict: round.findings.length > 0 ? 'reject' : 'pass', findings: round.findings } };
+    }
+    questions.push(req.brief);
+    const round = rounds[reviews.length - 1];
+    return round && rulingsText(...round.rulings);
+  };
+  return { reviews, questions };
 }
 
 export function approvalOf(run: FlowRun): Extract<Pause, { kind: 'approve' }> {

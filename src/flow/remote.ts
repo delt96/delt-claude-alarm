@@ -8,7 +8,8 @@ const READ_TRIES = 3;
 const BRANCH_REF = 'refs/heads/';
 
 export type RemoteRead = { ok: true; commit: string } | { ok: false; error: string };
-export type MergeEdit = { hash: string; subject: string; merge: boolean; diff: string };
+// parents: of a merge only.
+export type MergeEdit = { hash: string; subject: string; merge: boolean; parents?: string[]; diff: string };
 type Merged = Pick<RunRepo, 'baseCommit' | 'mergedUpstream'>;
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -169,12 +170,17 @@ function showCommit(worktree: string, commit: string, merge: boolean): Promise<s
 /** What someone wrote in these commits: every commit that is no merge, and the merges that differ from what Git makes by itself */
 async function editsIn(worktree: string, head: string, exclude: string[]): Promise<{ edits: MergeEdit[]; merges: number }> {
   const commits = await listCommits(worktree, head, exclude);
-  const merges = new Set((await listCommits(worktree, head, exclude, '--merges')).map(({ hash }) => hash));
+  const lines = await git(worktree, 'rev-list', '--merges', '--parents', head, ...exclude.map((commit) => `^${commit}`), '--');
+  const merges = new Map(lines.split('\n').filter(Boolean).map((line) => {
+    const [hash, ...parents] = line.split(' ');
+    return [hash, parents];
+  }));
   const edits: MergeEdit[] = [];
   for (const { hash, subject } of commits) {
-    const merge = merges.has(hash);
+    const parents = merges.get(hash);
+    const merge = parents !== undefined;
     const diff = await showCommit(worktree, hash, merge);
-    if (!merge || diff) edits.push({ hash, subject, merge, diff });
+    if (!merge || diff) edits.push({ hash, subject, merge, ...(merge && { parents }), diff });
   }
   return { edits, merges: merges.size };
 }

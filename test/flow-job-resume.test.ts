@@ -138,7 +138,8 @@ describe('an AI task is taken up again where it stopped', { concurrency: 4 }, ()
     assert.deepEqual([artifactId, reviews], ['implement-v1', ['review-v1']]);
     const doc = docOf(run, 'test');
     assert.deepEqual([doc.kind, doc.active, doc.job], ['doc', true, {
-      answer: { ...JOB_DONE, summary: '합치고 테스트함' }, push: run.steps.test.job!.push, merges: [], review: { verdict: 'none', findings: 0 },
+      answer: { ...JOB_DONE, summary: '합치고 테스트함' }, push: run.steps.test.job!.push,
+      merges: ['be', 'fe'].map((repoId) => ({ repoId, conflicts: 0, merged: false })), review: { verdict: 'none', findings: 0 },
     }]);
     const copy: ArtifactRecord = { ...doc, id: 'test-v2', version: 2, copyOf: 'C:/notes/test.md' };
     delete copy.job;
