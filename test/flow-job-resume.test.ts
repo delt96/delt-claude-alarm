@@ -10,9 +10,7 @@ import { findRepo } from '../src/flow/run-repos.js';
 import { BRIEF_HEAD, workBefore } from '../src/flow/steps.js';
 import type { ArtifactRecord } from '../src/flow/types.js';
 import { FakeAgent, JOB_DONE } from './helpers/flow-engine-fixture.js';
-import { REVIEWED, approvalOf, docOf, elsewhere, failureOf, jobPause, put, setupJob } from './helpers/flow-job-fixture.js';
-
-const FAILED = { result: { status: 'failed', text: null, structured: null, error: '연결이 끊김' } } as const;
+import { FAILED, REVIEWED, approvalOf, docOf, elsewhere, failureOf, jobPause, put, setupJob } from './helpers/flow-job-fixture.js';
 
 describe('an AI task is taken up again where it stopped', { concurrency: 4 }, () => {
   test('a call that failed is followed by the checks before the next one', async (t) => {
@@ -23,29 +21,33 @@ describe('an AI task is taken up again where it stopped', { concurrency: 4 }, ()
     } } });
     const run = await fx.runTo('push', { job: (_req, nth) => {
       events.push('call');
-      if (nth > 0) return undefined;
-      fx.pushAll();
-      return FAILED;
+      if (nth === 1) fx.commit('be', 'more.txt');
+      else fx.pushAll();
+      return nth < 2 ? FAILED : undefined;
     } });
     assert.match(failureOf(run, 'push').error, /연결이 끊김/);
+    failureOf(await fx.retry('push'), 'push');
     const done = await fx.retry('push');
     assert.equal(done.status, 'done');
-    assert.deepEqual(events.slice(events.indexOf('call')), ['call', 'read', 'read', 'call', 'read', 'read']);
-    const { brief } = fx.jobCalls().at(-1)!;
-    assert.match(brief, /# 이어서 하기\n[^#]*## 멈춘 이유\n.*연결이 끊김/);
-    assert.match(brief, /- be: 올라감/);
-    assert.match(brief, /- fe: 푸시 안 함/);
+    const reads = ['read', 'read'];
+    assert.deepEqual(events.slice(events.indexOf('call')), ['call', ...reads, ...reads, 'call', ...reads, ...reads, 'call', ...reads]);
+
+    const [first, second, third] = fx.jobCalls().slice(-3).map(({ brief }) => brief);
+    assert.match(second, /# 이어서 하기\n[^#]*## 멈춘 이유\n.*연결이 끊김/);
+    assert.match(second, /- be: 올라감/);
+    assert.match(second, /- fe: 푸시 안 함/);
+    const left = [first, second, third].map((brief) => brief.split('\n').filter((line) => /^\| (be|fe) /.test(line)).map((line) => line.split(' | ').at(-1)));
+    assert.deepEqual(left, [['커밋 1개 |', '푸시 안 함 |'], ['올라감 |', '푸시 안 함 |'], ['커밋 1개 |', '푸시 안 함 |']]);
   });
 
-  test('a call that failed after an early push on another branch is told of the push, and not made again', async (t) => {
+  test('a call that failed after an early push on another branch is told of the push', async (t) => {
     const fx = setupJob(t);
     const run = await fx.runTo('test', { job: () => {
       fx.push('be');
       elsewhere(fx.wt('be'));
       return FAILED;
     } });
-    failureOf(run, 'test');
-    assert.equal(jobPause(await fx.retry('test'), 'test').why, 'pushed_early');
+    assert.equal(jobPause(run, 'test').why, 'pushed_early');
     assert.equal(fx.jobCalls().length, 1);
   });
 
@@ -156,6 +158,21 @@ describe('an AI task is taken up again where it stopped', { concurrency: 4 }, ()
     assert.doesNotMatch(fx.jobCalls()[1].brief, /# 이어서 하기/);
     assert.notEqual(again.steps.test.job!.startHeads.be, before);
     assert.deepEqual(again.artifacts.filter(({ nodeId }) => nodeId === 'test').map(({ active }) => active), [false, true]);
+  });
+
+  test('the work is told again until the conversation has heard of this pass', async (t) => {
+    const fx = setupJob(t);
+    const { visit, artifactVersion } = approvalOf(await fx.runTo('test', { job: (_req, nth) => {
+      if (nth === 1) return { result: { ...FAILED.result, threadRef: null } };
+      return nth === 2 ? FAILED : undefined;
+    } }));
+    await fx.engine.decide(fx.run().id, { nodeId: 'approve', visit, artifactVersion, action: 'reject', comment: '고쳐라' });
+    failureOf(await fx.goOn('test'), 'test');
+    failureOf(await fx.retry('test'), 'test');
+    approvalOf(await fx.retry('test'));
+    const calls = fx.jobCalls();
+    assert.deepEqual(calls.map(({ threadRef }) => threadRef !== undefined), [false, true, true, true]);
+    assert.deepEqual(calls.map(({ brief }) => [brief.includes('# 작업 지시\n'), brief.includes('# 이어서 하기\n')]), [[true, false], [true, false], [true, true], [false, true]]);
   });
 });
 

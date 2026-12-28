@@ -152,6 +152,8 @@ export function failureOf(run: FlowRun, nodeId: string): Extract<Pause, { kind: 
   return pause;
 }
 
+export const FAILED = { result: { status: 'failed', text: null, structured: null, error: '연결이 끊김' } } as const;
+
 export const elsewhere = (folder: string) => git(folder, 'checkout', '-q', '-b', 'elsewhere');
 
 export function startMerge(fx: JobFixture, repoId: string): void {

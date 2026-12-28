@@ -275,9 +275,12 @@ export type RepoMerge = { repoId: string; conflicts: number; merged: boolean };
 // Dropped when the step starts afresh.
 export type JobState = {
   startHeads: Record<string, string>;
+  // The remote commits before the first call, of the remotes that could be read then. Only steps that do not push have it.
+  startRemotes?: Record<string, string>;
+  told?: true; // The conversation has heard of the work of this pass.
   answer?: JobAnswer; // Once it is here the AI is not called again: the step goes on with the checks.
   attemptId?: string;
-  push?: RepoPush[];
+  push?: RepoPush[]; // Absent from the start of a call until its checks.
   merges?: RepoMerge[];
   sourceAccepted?: true; // A person chose to go on at repo_changed.
   review?: MergeReview;

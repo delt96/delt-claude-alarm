@@ -62,10 +62,11 @@ describe('what an AI task did is checked after its call', { concurrency: 4 }, ()
   });
 
   // From the commits alone this cannot be told from a push, so the reason says only what was seen.
-  test('an untouched repository moved forward to the main branch stops the step, without a word of who pushed', async (t) => {
+  test('an untouched repository moved forward to a commit that came during the call stops the step, without a word of who pushed', async (t) => {
     const fx = setupJob(t);
-    const theirs = fx.teammate('fe');
+    let theirs = '';
     const run = await fx.runTo('test', { job: () => {
+      theirs = fx.teammate('fe');
       git(fx.wt('fe'), 'fetch', '-q', 'origin');
       git(fx.wt('fe'), 'merge', '-q', '--ff-only', 'origin/main');
     } });

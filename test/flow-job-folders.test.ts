@@ -54,17 +54,17 @@ describe('the folders an AI task leaves', { concurrency: 4 }, () => {
     });
   }
 
-  test('a rebase that was not pushed fails over the lost start commit, and so does a HEAD on an older commit', async (t) => {
+  test('a rebase that was not pushed fails over the lost start commit, and so does a HEAD on an older or the remote commit', async (t) => {
     const fx = setupJob(t);
     fx.teammate('be');
     const run = await fx.runTo('test', { job: (_req, nth) => {
       if (nth === 0) rebase(fx, 'be');
-      else git(fx.wt('be'), 'checkout', '-q', '--detach', findRepo(fx.run(), 'be')!.baseCommit!);
+      else git(fx.wt('be'), 'checkout', '-q', '--detach', nth === 1 ? findRepo(fx.run(), 'be')!.baseCommit! : 'origin/main');
     } });
     const lost = /저장소 be: 단계를 시작할 때의 커밋\([0-9a-f]{12}\)이 지금 HEAD에 없음/;
     assert.match(failureOf(run, 'test').error, lost);
     assert.equal(findRepo(run, 'be')!.mergedUpstream, undefined);
-    assert.match(failureOf(await fx.retry('test'), 'test').error, lost);
+    for (const _again of ['older', 'remote']) assert.match(failureOf(await fx.retry('test'), 'test').error, lost);
   });
 
   test('a rebase that was pushed is told as work on the remote', async (t) => {
