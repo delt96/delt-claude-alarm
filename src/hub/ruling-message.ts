@@ -62,6 +62,7 @@ export const RULING_TEXT = {
   toTask: ['고칠 지적 {n}건을 작업 {task}에 보냈습니다.', 'Findings sent to task {task} to be fixed: {n}.'],
   taskDone: ['작업 {task}의 리뷰를 끝냅니다.', 'The review of task {task} ends.'],
   nextStep: ['다음 단계로 넘어갑니다.', 'Going on to the next step.'],
+  jobGoesOn: ['AI 작업의 남은 확인을 이어서 합니다.', 'The AI task goes on with the checks that are left.'],
   ended: ['실행이 중단되어 판정하지 않았습니다.', 'The run was stopped, so nothing was ruled.'],
   refused: ['판정하지 못했습니다: {reason}', 'Could not rule: {reason}'],
   already: ['이미 처리한 판정입니다', 'This ruling was already handled'],
@@ -335,12 +336,14 @@ export function drawEnd(
   else {
     const telegram = end.via === 'telegram';
     const n = Object.values(end.rulings).filter((action) => action === 'fix').length;
-    const targetId = end.reworkTo ?? node?.review?.reworkTo;
+    // An AI task fixes the findings by itself.
+    const isJob = node?.kind === 'job';
+    const targetId = end.reworkTo ?? node?.review?.reworkTo ?? (isJob ? node.id : undefined);
     const target = run?.definition.nodes.find((one) => one.id === targetId);
     const task = saved.shownTask === undefined ? undefined : label(saved.shownTask);
     const next = task !== undefined
       ? text(language, n > 0 ? 'toTask' : 'taskDone', { n, task })
-      : n > 0 ? text(language, 'toStep', { n, step: label(target ? stepName(target) : targetId ?? '') }) : text(language, 'nextStep');
+      : n > 0 ? text(language, 'toStep', { n, step: label(target ? stepName(target) : targetId ?? '') }) : text(language, isJob ? 'jobGoesOn' : 'nextStep');
     const status = [
       text(language, telegram ? 'onTelegram' : 'onDashboard'),
       ...(!telegram && Object.keys(saved.picks).length > 0 ? [text(language, 'notSent')] : []),

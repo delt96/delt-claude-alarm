@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { AgentResult } from '../src/flow/agents.js';
 import { runRepos } from '../src/flow/run-repos.js';
 import { EXECUTORS, type AgentCall, type StepContext, type StepOutcome } from '../src/flow/steps.js';
-import type { FlowDefinition, FlowRun, StepNode } from '../src/flow/types.js';
+import type { FlowDefinition, FlowRun, Pause, StepNode } from '../src/flow/types.js';
 import { FLOW_DIR } from '../src/shared/constants.js';
 import { COMBOS, deferred, linearDef, rejectsWith, setup, type Fixture, type SetupOptions } from './helpers/flow-engine-fixture.js';
 import { trackRemote } from './helpers/flow-job-fixture.js';
@@ -263,7 +263,8 @@ test('a failure of the step that pushes is left to a person, one of the step bef
     test: { type: 'fail', error: '합치지 못함' }, push: { type: 'fail', error: '올리지 못함' },
   };
   setJob(t, async (ctx) => outcomes[ctx.node.id]);
-  const fx = setupJobs(t, [{ ...FULL, conductor: { roles: [{ ...CODEX_M }], autoProceed: false } }]);
+  const remote = { readTarget: async () => TARGET, readRemote: async () => ({ ok: true as const, commit: 'theirs' }) };
+  const fx = setupJobs(t, [{ ...FULL, conductor: { roles: [{ ...CODEX_M }], autoProceed: false } }], { remote });
   const asked = () => fx.agent.roles().filter((role) => role === 'conductor').length;
   const { id } = await fx.start({ defId: 'finish' });
   const first = await fx.until(id, (r) => r.steps.test.pause?.opinion !== undefined);
@@ -273,7 +274,8 @@ test('a failure of the step that pushes is left to a person, one of the step bef
 
   outcomes.test = { type: 'done' };
   await fx.engine.resolve(id, 'test', 'retry', { visit: failureOf(first).visit });
-  await fx.approve(id);
+  const { visit, artifactVersion } = (await fx.pauseOf(id, 'approve')).steps.approve.pause as Extract<Pause, { kind: 'approve' }>;
+  await fx.engine.decide(id, { nodeId: 'approve', visit, action: 'approve', artifactVersion, seen: { repo: { head: fx.wt.head, remote: 'theirs' } } });
   const failed = failureOf(await fx.pauseOf(id, 'failure'));
   assert.deepEqual([failed.error, failed.person], ['올리지 못함', true]);
   outcomes.push = { type: 'pause', pause: { kind: 'failure', error: '사진이 없음' } };

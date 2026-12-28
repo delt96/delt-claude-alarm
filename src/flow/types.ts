@@ -300,11 +300,14 @@ export type JobState = {
   attemptId?: string;
   push?: RepoPush[]; // Absent from the start of a call until its checks.
   merges?: RepoMerge[];
-  sourceAccepted?: true; // A person chose to go on at repo_changed.
+  sourceAccepted?: true; // A person chose to go on at repo_changed. Gone once the source folders are taken as they are then.
+  earlyAccepted?: Record<string, string>; // The remote commit of each repository where a person went on from an early push.
   review?: MergeReview; // Once it is here the answer is not reviewed any more.
   fix?: ReviewFinding[]; // For the next call; the answer before it is still here until then.
   fixing?: ReviewFinding[]; // What the answer was to fix, until the folders are found finished.
-  resume?: { reason: string; comment?: string };
+  // at: the time of the decision that has the comment, and maybe photos.
+  resume?: { reason: string; comment?: string; at?: number };
+  skip?: { visit: number; detail: string }; // The step is to be left out once its remotes have been looked at.
   mcpProblems?: string[];
 };
 

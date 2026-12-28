@@ -17,6 +17,7 @@ import { PHOTO_BYTES_MAX } from '../src/flow/photos.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../src/flow/engine.js';
 import type { ModelEntry, ModelSources } from '../src/flow/models.js';
+import { FlowError } from '../src/flow/errors.js';
 import { toStoredShape } from '../src/flow/roles.js';
 import type { FlowRun, Photo, StepNode } from '../src/flow/types.js';
 import { WORKTREE_IN_USE, runLocation } from '../src/flow/worktree.js';
@@ -965,6 +966,48 @@ test('a decision of the dashboard may not say it came from Telegram', async (t) 
   assert.equal(decisions.length, 0);
 });
 
+test('the approval of a push carries what was seen, and an AI task is answered through flow_decision', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: Array<Record<string, unknown>> = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (_runId: string, d: Record<string, unknown>) => { decisions.push(d); });
+  await fx.start();
+  const cookie = await socket(t);
+  const approval = { runId: 'run1', nodeId: 'approve', visit: 3, action: 'approve', artifactVersion: 1 };
+  const seen = { be: { head: 'a1', remote: 'b2' }, fe: { head: 'c3', remote: null } };
+  const result = await decide(cookie, { ...approval, seen });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(decisions[0].seen, seen);
+  for (const wrong of [[], 'a1', null, { be: 'a1' }, { be: { head: 'a1' } }, { be: { head: 'a1', remote: 2 } }]) {
+    const refused = await decide(cookie, { ...approval, seen: wrong });
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /seen 값이 올바르지 않음/);
+  }
+  assert.equal((await decide(cookie, approval)).ok, true);
+  assert.equal('seen' in decisions[1], false);
+  assert.equal((await decide(cookie, { ...approval, artifactVersion: undefined, action: 'job_answer', comment: '왼쪽', photos: ['p1'] })).ok, true);
+  assert.equal((await decide(cookie, { ...approval, artifactVersion: undefined, action: 'job_retest' })).ok, true);
+  assert.deepEqual(decisions.slice(2).map((d) => [d.action, d.comment, d.photos]), [['job_answer', '왼쪽', ['p1']], ['job_retest', undefined, undefined]]);
+});
+
+test('the push preview is read for the step it names', async (t) => {
+  const asked: unknown[][] = [];
+  const preview = { pushStep: 'push', retest: null, result: null, repos: [] };
+  t.mock.method(FlowEngine.prototype, 'pushPreview', async (...args: unknown[]) => {
+    asked.push(args);
+    if (args[1] === 'plan') throw new FlowError('conflict', '기다리는 결정이 없음');
+    return preview;
+  });
+  await fixture(t).start();
+  const url = `${RUNS}/run1/push-preview`;
+  const res = await get(`${url}?node=approve`);
+  assert.deepEqual([res.status, await res.json()], [200, { preview }]);
+  const refused = await get(`${url}?node=plan`);
+  assert.deepEqual([refused.status, await refused.json()], [409, { error: '기다리는 결정이 없음' }]);
+  for (const query of ['', '?node=', '?node=../plan']) assert.equal((await get(url + query)).status, 400, query);
+  assert.equal((await get(`${url}?node=approve`, REMOTE)).status, 404);
+  assert.deepEqual(asked, [['run1', 'approve'], ['run1', 'plan']]);
+});
+
 test('loop decisions pass through flow_decision', async (t) => {
   const fx = fixture(t, { clone: true });
   const decisions: Array<Record<string, unknown>> = [];
@@ -1788,7 +1831,7 @@ test('photos go with a start, a chat answer and a rejection', async (t) => {
   const decision = { runId: id, nodeId: 'approve', visit: pause.visit, artifactVersion: pause.artifactVersion };
   const refused = await decide(sock, { ...decision, action: 'approve', photos: [fixed] });
   assert.equal(refused.ok, false);
-  assert.match(refused.error, /사진은 고칠 점에만/);
+  assert.match(refused.error, /사진은 고칠 점이나 AI 작업의 물음에 대한 답에만/);
   assert.deepEqual((await detail(id)).steps.approve.pause, pause);
   const result = await decide(sock, { ...decision, action: 'reject', comment: '이렇게', photos: [fixed] });
   assert.equal(result.ok, true, result.error);

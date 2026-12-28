@@ -55,7 +55,7 @@ function firstLineOf(text: string): string {
   return line.slice(0, HEAD_MAX).replace(/[\uD800-\uDBFF]$/, '');
 }
 
-// '' when there is no photo. at: only the message of the chat sent at that time.
+// '' when there is no photo. at: only the message of the chat, or the answer, sent at that time.
 export function photosSection(run: FlowRun, fileOf: (photo: Photo) => string, { at, exists }: { at?: number; exists?: (file: string) => boolean } = {}): string {
   const group = (heading: string, text: string, photos: Photo[]) => [
     `## ${heading}: ${messageText(firstLineOf(text))}`,
@@ -73,12 +73,12 @@ export function photosSection(run: FlowRun, fileOf: (photo: Photo) => string, { 
     if (!message.photos?.length || (at !== undefined && message.at !== at)) return [];
     return [{ at: message.at, text: group(`${stepOf(message.nodeId)}의 대화`, message.text, message.photos) }];
   });
-  const fixes = at !== undefined ? [] : run.decisions.flatMap((decision) => {
-    if (!decision.photos?.length) return [];
+  const fixes = run.decisions.flatMap((decision) => {
+    if (!decision.photos?.length || (at !== undefined && decision.at !== at)) return [];
     const document = run.artifacts.find(({ id }) => id === decision.artifactId);
     // Named as the briefs name it among the earlier documents.
     const about = document ? `${document.kind === 'prior' ? 'prior' : document.nodeId} v${document.version}` : stepOf(decision.nodeId);
-    const heading = `${about}의 ${decision.active ? '' : '이전 '}고칠 점`;
+    const heading = `${about}의 ${decision.active ? '' : '이전 '}${decision.action === 'job_answer' ? '물음에 대한 답' : '고칠 점'}`;
     return [{ at: decision.at, text: group(heading, decision.comment ?? '', decision.photos) }];
   });
   const groups = [...request, ...[...messages, ...fixes].sort((a, b) => a.at - b.at).map(({ text }) => text)];

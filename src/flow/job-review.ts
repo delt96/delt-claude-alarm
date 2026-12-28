@@ -1,4 +1,5 @@
 import { GUIDE_RULE, findingsText } from './guide.js';
+import { MAX_REWORK } from './job-decisions.js';
 import { isPush, mergeReviewerBefore } from './job-rules.js';
 import { seenAtApproval, type RepoAt } from './job.js';
 import { earlierSection } from './kept.js';
@@ -11,8 +12,6 @@ import {
 } from './steps.js';
 import type { JobState, MergeReview, RepoMerge, ReviewFinding } from './types.js';
 
-const MAX_REWORK = 2;
-
 export const NO_REVIEW: MergeReview = { verdict: 'none', findings: 0 };
 
 type RepoEdits = { repoId: string; from: string; head: string; edits: MergeEdit[] };
@@ -20,16 +19,17 @@ type RepoEdits = { repoId: string; from: string; head: string; edits: MergeEdit[
 const jobOf = (ctx: StepContext): JobState => ctx.run().steps[ctx.node.id].job!;
 
 /** The newest commit of others that the step took over, which its own work is told apart from */
-async function takenOver(ctx: StepContext, { repoId, repo, head, remote }: RepoAt): Promise<string | undefined> {
+export async function takenOver(ctx: StepContext, { repoId, repo, head, remote }: RepoAt): Promise<string | undefined> {
   const worktree = repo.worktree!;
-  const { startHeads: { [repoId]: from }, startRemotes } = jobOf(ctx);
+  const { startHeads: { [repoId]: from }, startRemotes, earlyAccepted } = jobOf(ctx);
   // Not mergedUpstream, which stays behind once the run has pushed.
   const sharedWith = (known: string) => ctx.remote.nextUpstream(worktree, { baseCommit: from }, head, known);
-  if (remote !== undefined) return sharedWith(remote);
+  // After an early push the remote has the work of the step itself.
+  if (remote !== undefined && earlyAccepted?.[repoId] === undefined) return sharedWith(remote);
   const merge = (await ctx.wt.branchCommits(worktree, from, head)).filter(({ parents }) => parents.length > 1).at(-1);
   if (merge) return merge.parents[1];
   const before = startRemotes?.[repoId];
-  return before === undefined ? undefined : sharedWith(before);
+  return (before === undefined ? undefined : await sharedWith(before)) ?? repo.mergedUpstream;
 }
 
 function editText({ hash, subject, parents, diff }: MergeEdit): string {

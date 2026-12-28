@@ -6,7 +6,9 @@ import path from 'node:path';
 import type { TestContext } from 'node:test';
 import type { AgentRequest, AgentResult } from '../../src/flow/agents.js';
 import { mainPath } from '../../src/flow/definition.js';
-import type { StartInput } from '../../src/flow/engine.js';
+import type { DecisionInput, ResolveAction, StartInput } from '../../src/flow/engine.js';
+import { pushJobAfter } from '../../src/flow/job-rules.js';
+import type { PushPreview } from '../../src/flow/push-preview.js';
 import { findRepo } from '../../src/flow/run-repos.js';
 import type { FlowDefinition, FlowRun, JobAnswer, Pause, StepNode } from '../../src/flow/types.js';
 import { FLOW_DIR } from '../../src/shared/constants.js';
@@ -17,6 +19,9 @@ import { rulingsText, type Round } from './repeat-findings.js';
 export const CLAUDE_M = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
 export const CODEX_M = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
 export type JobPause = Extract<Pause, { kind: 'job' }>;
+export type Seen = NonNullable<DecisionInput['seen']>;
+/** What the screen sends back with an approval */
+export const seenIn = ({ repos }: PushPreview): Seen => Object.fromEntries(repos.map(({ repoId, head, remote }) => [repoId, { head, remote }]));
 
 export const jobNode = (id: string, push: boolean, over: Partial<StepNode> = {}) =>
   ({ id, kind: 'job' as const, roles: [{ ...CLAUDE_M }], instruction: `${id} 단계에서 할 일`, job: { push }, ...over });
@@ -92,12 +97,33 @@ export function setupJob(t: TestContext, opts: JobOptions = {}) {
     head,
     push,
     pushAll: () => changed.forEach(push),
+    preview: (nodeId = 'approve') => base.engine.pushPreview(runId, nodeId),
+    /** Approves a step. Before a push it does so with what is there right now, as the screen does. */
+    async approve(id: string, nodeId = 'approve'): Promise<void> {
+      const { definition, steps } = await base.pauseOf(id, 'approve');
+      const pause = steps[nodeId].pause as Extract<Pause, { kind: 'approve' }>;
+      const seen = pushJobAfter(definition, nodeId) === null ? undefined : seenIn(await fx.preview(nodeId));
+      await base.engine.decide(id, { nodeId, visit: pause.visit, action: 'approve', artifactVersion: pause.artifactVersion, seen });
+    },
+    /** Answers the stop of a step, whatever it is. */
+    decide(nodeId: string, action: DecisionInput['action'], over: Partial<DecisionInput> = {}): Promise<void> {
+      return base.engine.decide(runId, { nodeId, visit: run().steps[nodeId].pause!.visit, action, ...over });
+    },
+    resolve(nodeId: string, action: ResolveAction): Promise<void> {
+      return base.engine.resolve(runId, nodeId, action, { visit: run().steps[nodeId].pause!.visit });
+    },
     remoteHead: (repoId: string) => git(bares[repoId], 'rev-parse', 'refs/heads/main'),
     commit: (repoId: string, file: string, text = 'text\n', message?: string) => commitFile(wt(repoId), file, text, message),
     /** Merges the remote branch in, always with a merge commit. */
     merge(repoId: string): string {
       git(wt(repoId), 'fetch', '-q', 'origin');
       git(wt(repoId), 'merge', '-q', '--no-ff', '--no-edit', 'origin/main');
+      return head(repoId);
+    },
+    /** Moves the run branch forward to the remote branch, without a commit of its own. */
+    forward(repoId: string): string {
+      git(wt(repoId), 'fetch', '-q', 'origin');
+      git(wt(repoId), 'merge', '-q', '--ff-only', 'origin/main');
       return head(repoId);
     },
     /** A commit of someone else on the remote branch */
@@ -120,11 +146,11 @@ export function setupJob(t: TestContext, opts: JobOptions = {}) {
     async goOn(nodeId: string): Promise<FlowRun> {
       const order = mainPath(run().definition);
       for (;;) {
-        const now = await base.until(runId, (r) => r.finishedAt !== undefined || (r.current !== null && r.steps[r.current].pause !== undefined), 60_000);
+        const now = await base.until(runId, (r) => r.finishedAt !== undefined || (r.current !== null && r.steps[r.current].pause !== undefined), 120_000);
         const at = now.current;
         if (now.finishedAt !== undefined || at === null) return now;
         if (now.steps[at].pause!.kind !== 'approve' || order.indexOf(at) > order.indexOf(nodeId)) return now;
-        await base.approve(runId, at);
+        await fx.approve(runId, at);
       }
     },
     /** Starts a run whose AI task at the step does job, and goes on as far as it gets. */
@@ -135,7 +161,7 @@ export function setupJob(t: TestContext, opts: JobOptions = {}) {
     },
     /** Tries a stopped step again and goes on. */
     async retry(nodeId: string): Promise<FlowRun> {
-      await base.engine.resolve(runId, nodeId, 'retry', { visit: run().steps[nodeId].pause!.visit });
+      await fx.resolve(nodeId, 'retry');
       return fx.goOn(nodeId);
     },
   };
@@ -224,8 +250,8 @@ export function backToTest(fx: JobFixture): Promise<FlowRun> {
 
 /** Rejects at the approval, which goes back to the implementation, and goes on past the test step. */
 export async function sendBack(fx: JobFixture): Promise<FlowRun> {
-  const { visit, artifactVersion } = approvalOf(fx.run());
-  await fx.engine.decide(fx.run().id, { nodeId: 'approve', visit, artifactVersion, action: 'reject', comment: '고쳐라' });
+  const { artifactVersion } = approvalOf(fx.run());
+  await fx.decide('approve', 'reject', { artifactVersion, comment: '고쳐라' });
   return fx.goOn('test');
 }
 

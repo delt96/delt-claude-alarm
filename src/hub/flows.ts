@@ -14,6 +14,7 @@ import { writeContainedDoc } from '../flow/paths.js';
 import { PHOTO_BYTES_MAX, PhotoStore, photosOf } from '../flow/photos.js';
 import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
+import { isSeen } from '../flow/push-preview.js';
 import { isAsking } from '../flow/run-questions.js';
 import { usesRepo } from '../flow/run-repos.js';
 import { RunStore, unreadableRun } from '../flow/run-store.js';
@@ -52,11 +53,12 @@ const AIS = ['claude', 'codex', 'gemini'] as const;
 const START_KINDS = ['chat', 'write', 'implement'] as const;
 const DECISION_ACTIONS = [
   'approve', 'reject', 'proceed', 'extra_rework', 'continue', 'release', 'rework_task', 'rule_findings', 'loop_more', 'loop_next_model', 'commit_changes',
-  'tell', 'go_without',
+  'tell', 'go_without', 'job_answer', 'job_retest',
 ] as const;
 const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_EVENT_DELAY_MS = 100;
 const DEFINITIONS = '/api/flows/definitions';
+const PREVIEW_ROUTE = /^\/api\/flows\/runs\/([^/]+)\/push-preview$/;
 const DEFINITION_ROUTE = /^\/api\/flows\/definitions\/([^/]+?)(\/delete)?$/;
 const REFRESH_MODELS = '/api/flows/models/refresh';
 const SAVE_FIELDS = ['name', 'nodes', 'edges', 'conductor', 'baseHash'] as const;
@@ -337,6 +339,13 @@ export class FlowManager implements RulingFlow {
   async handleHttp(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
     try {
       if (req.method === 'GET') {
+        const preview = PREVIEW_ROUTE.exec(pathname);
+        if (preview) {
+          this.requireWritable();
+          const node = new URL(req.url ?? '', 'http://localhost').searchParams.get('node');
+          json(res, 200, { preview: await this.engine.pushPreview(id(preview[1], 'runId'), id(node, 'node')) });
+          return;
+        }
         this.handleRead(res, pathname);
         return;
       }
@@ -461,10 +470,11 @@ export class FlowManager implements RulingFlow {
     const result = decisionResult(value);
     try {
       this.requireWritable();
-      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings', 'photos']);
-      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings, photos } = value;
+      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings', 'photos', 'seen']);
+      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings, photos, seen } = value;
       if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
       if (rulings !== undefined && !isRulings(rulings)) throw bad('rulings 값이 올바르지 않음');
+      if (seen !== undefined && !isSeen(seen)) throw bad('seen 값이 올바르지 않음');
       await this.engine.decide(id(runId, 'runId'), {
         nodeId: id(nodeId, 'nodeId'), visit: integer(visit, 'visit', 0),
         action: oneOf(action, DECISION_ACTIONS, 'action'),
@@ -474,6 +484,7 @@ export class FlowManager implements RulingFlow {
         ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }),
         ...(rulings !== undefined && { rulings }),
         ...(photos !== undefined && { photos: photoIds(photos) }),
+        ...(seen !== undefined && { seen }),
       });
       return { ...result, ok: true };
     } catch (err) {

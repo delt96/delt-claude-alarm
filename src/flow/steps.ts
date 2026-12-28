@@ -42,6 +42,7 @@ export type StepOutcome =
   | { type: 'pause'; pause: PauseBody; save?: SaveRulings }
   | { type: 'fail'; error: string }
   | { type: 'rework'; to: string; findings: ReviewFinding[]; save?: SaveRulings }
+  | { type: 'skip'; visit: number; detail: string } // As a person chose at the stop of that visit.
   | { type: 'stale' }
   | { type: 'idle' };
 
@@ -1497,6 +1498,24 @@ export function sourceChange(ctx: StepContext, before: SourceStates, after: Sour
   return repos.length === 0 ? null : { kind: 'repo_changed', before: joinStates(ctx, was), after: joinStates(ctx, is), repos };
 }
 
+// Committed along with the work, a merge that an AI task left half done would be gone without a word, conflict marks and all.
+async function unfinishedMerge(ctx: StepContext): Promise<StepOutcome | null> {
+  const { definition, steps } = ctx.run();
+  const { attempts, startedAt = 0 } = steps[ctx.node.id];
+  const isAfterJob = definition.nodes.some(({ id, kind }) => kind === 'job' && (steps[id]?.attempts.length ?? 0) > 0);
+  if (!isAfterJob || attempts.some((a) => a.startedAt >= startedAt)) return null;
+  let merging: Record<string, boolean>;
+  try {
+    merging = await inEveryRepo(ctx.repos, ({ worktree }) => ctx.wt.mergeOfOthers(worktree));
+  } catch (err) {
+    return checkFailed(`작업 폴더를 확인하지 못함: ${messageOf(err)}`);
+  }
+  const folders = ctx.repos.filter(({ repoId }) => merging[repoId]).map(({ repoId, worktree }) => `- ${repoId}: ${worktree}`);
+  if (folders.length === 0) return null;
+  const error = `끝나지 않은 병합이 작업 폴더에 남아 있어 구현을 시작하지 않음. 커밋해서 끝내거나 git merge --abort로 취소한 뒤 다시 시도\n${folders.join('\n')}`;
+  return { type: 'pause', pause: { kind: 'failure', person: true, error } };
+}
+
 async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
   const answers = openAnswers(ctx.run().steps[node.id]);
@@ -1528,6 +1547,8 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
     if (!ctx.progress((s) => { Object.assign(s, taken); })) return STALE;
     before = taken;
   }
+  const merge = await unfinishedMerge(ctx);
+  if (merge) return merge;
   const run = ctx.run();
   const loop = node.implement?.mode === 'loop';
   const tasks = loop ? [] : planTasksOf(run, node.id, ctx.readArtifact);
