@@ -1,17 +1,21 @@
 // Must stay the first import: it redirects the home directory before any src module reads it.
 import './isolate-home.js';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentResult } from '../src/flow/agents.js';
+import type { AgentRequest, AgentResult } from '../src/flow/agents.js';
+import { saveRulings, type RuledItem } from '../src/flow/kept.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
 import { RunStore } from '../src/flow/run-store.js';
-import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, recordRuled, ruledBy, workBefore } from '../src/flow/steps.js';
+import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, workBefore } from '../src/flow/steps.js';
 import { PLAN_TASK_FORMAT } from '../src/flow/tasks.js';
-import type { FlowRun } from '../src/flow/types.js';
-import { COMBOS, FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup } from './helpers/flow-engine-fixture.js';
+import type { FlowDefinition, FlowRun, ImplementSetup } from '../src/flow/types.js';
+import { COMBOS, FakeAgent, PLAN_TEXT, deferred, linearDef, rejectsWith, roleOf, settle, setup, type Script } from './helpers/flow-engine-fixture.js';
+import { setupMulti } from './helpers/flow-multi-fixture.js';
+import { planOf, put, taskOf } from './helpers/flow-multi-parallel-fixture.js';
 
 const FAIL = (error: string): Partial<AgentResult> => ({ status: 'failed', text: null, error });
 const finding = (title: string, detail: string) => ({ severity: 'important', title, detail, file: null });
@@ -2050,7 +2054,7 @@ test('a document that comes back is reviewed with what was decided about it', as
   const rounds = reviewBriefs(fx);
   assert.equal(rounds.length, 3);
   assert.doesNotMatch(rounds[0], /# 앞선 검토/);
-  assert.match(rounds[1], /## 고치기로 한 지적\n고쳐졌는지 먼저 확인한다\.\n- \[critical\] 잠금 없음/);
+  assert.match(rounds[1], /## 고치기로 한 지적\n고쳐졌는지, 고치는 방향이 적혀 있으면 그대로 했는지 먼저 확인한다\..*\n- \[critical\] 잠금 없음: .* \(고치는 방향: 꼭 필요함\)/);
   assert.match(rounds[1], /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: .* \(이유: 이번 범위 밖\)\n\n# 답 형식/);
   assert.match(rounds[2], /옛 스크립트/, 'a kept finding stays known in every later round');
   assert.match(rounds[2], /- \[important\] 빠진 필드/);
@@ -2064,8 +2068,17 @@ test('the ruling of a person is handed on too', async (t) => {
   await fx.engine.decide(id, { nodeId: 'check', visit: fx.pause(id).visit, action: 'rule_findings', rulings: { F1: 'keep', F2: 'fix' } });
   await fx.pauseOf(id, 'approve');
   const rounds = reviewBriefs(fx);
-  assert.match(rounds[1], /## 고치기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다\n\n## 그대로 두기로 한 지적\n.*\n- \[critical\] 잠금 없음: 두 창이 함께 쓴다\n\n# 답 형식/);
-  assert.deepEqual(fx.get(id).steps.check.ruled?.map((r) => [r.finding.title, r.action, r.by]), [['잠금 없음', 'keep', '사람']]);
+  // The lock is a duplicate of the script that is to be fixed, so it goes along with it and is not kept.
+  assert.match(rounds[1], /## 고치기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다 \(같은 문제를 적은 다른 지적: \[critical\] 잠금 없음: 두 창이 함께 쓴다\)\n\n# 답 형식/);
+  assert.deepEqual(fx.get(id).steps.check.ruled, []);
+
+  const kept = await startPlanReview(t, { conductor: true, askFirst: true });
+  await kept.fx.engine.decide(kept.id, { nodeId: 'check', visit: kept.fx.pause(kept.id).visit, action: 'rule_findings', rulings: { F1: 'keep', F2: 'keep' } });
+  await kept.fx.pauseOf(kept.id, 'approve');
+  assert.deepEqual(kept.fx.get(kept.id).steps.check.ruled?.map((r) => [r.finding.title, r.action, r.by]), [['옛 스크립트', 'keep', '사람']]);
+  await kept.fx.engine.decide(kept.id, { nodeId: 'approve', visit: kept.fx.pause(kept.id).visit, action: 'reject', comment: '다시', reworkTo: 'plan' });
+  await kept.fx.waitFor(() => reviewBriefs(kept.fx).length >= 2);
+  assert.match(reviewBriefs(kept.fx)[1], /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다\n/);
 });
 
 test('findings left over by going on past the limit are handed on as kept', async (t) => {
@@ -2125,7 +2138,7 @@ test('sending the work back behind the document forgets the rulings', async (t) 
   assert.equal(reviewBriefs(fx).length, 5);
 });
 
-test('a review of code changes gets no such section', async (t) => {
+test('the second review of the changes is told what was ruled, before the commits', async (t) => {
   const { fx, id } = await startPlanReview(t, { conductor: false });
   const [, second, third] = reviewBriefs(fx);
   assert.match(second, /## 고치기로 한 지적\n.*\n- \[critical\] 잠금 없음: .*\n- \[minor\] 옛 스크립트: /);
@@ -2135,23 +2148,23 @@ test('a review of code changes gets no such section', async (t) => {
   fx.agent.script = (_req, role) => (role === 'review' && ++finals === 1 ? REJECT() : undefined);
   await fx.approve(id);
   const run = await fx.until(id, (r) => r.status === 'done');
-  const changes = reviewBriefs(fx).filter(isFinal);
-  assert.equal(changes.length, 2);
-  for (const brief of changes) assert.doesNotMatch(brief, /# 앞선 검토/);
-  assert.equal(run.steps.review.ruled, undefined);
+  const [first, again, ...rest] = reviewBriefs(fx).filter(isFinal);
+  assert.equal(rest.length, 0);
+  assert.doesNotMatch(first, /# 앞선 검토/);
+  assert.match(again, /# 앞선 검토\n이 변경은 아래 지적을 받고 고친 것이다\. 전체 변경을 다시 검토한다\.\n\n## 고치기로 한 지적\n.*\n- \[important\] 고칠 것: 이 부분을 고쳐라\n\n# 커밋\n/);
+  assert.deepEqual(run.steps.review.ruled, []);
 });
 
 test('a duplicate of a finding to fix is not handed on as kept, and a round ruled twice counts once', () => {
-  const findings = [{ ...finding('대표', 'd'), id: 'F1' }, { ...finding('겹침', 'd'), id: 'F2' }, { ...finding('둘 것', 'd'), id: 'F3' }]
-    .map((f) => ({ ...f, severity: 'minor' as const, file: undefined }));
-  const ruled = ruledBy(findings, [
-    { id: 'F1', action: 'fix', reason: '' }, { id: 'F2', action: 'keep', reason: '', dupOf: 'F1' }, { id: 'F3', action: 'keep', reason: '범위 밖' },
-  ], '지휘자');
-  assert.deepEqual(ruled.map((r) => [r.finding.title, r.action]), [['대표', 'fix'], ['둘 것', 'keep']]);
-  const step = { nodeId: 'check', status: 'running' as const, attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
-  recordRuled(step, findings, ruled);
-  recordRuled(step, findings, ruled);
-  assert.deepEqual((step as FlowRun['steps'][string]).ruled?.map((r) => [r.finding.title, r.action]), [['대표', 'fix'], ['둘 것', 'keep']]);
+  const [head, twin, left] = ['대표', '겹침', '둘 것']
+    .map((title, i) => ({ id: `F${i + 1}`, severity: 'minor' as const, title, detail: 'd' }));
+  const items: RuledItem[] = [
+    { finding: head, action: 'fix' }, { finding: twin, action: 'keep', dupOf: 'F1' }, { finding: left, action: 'keep', reason: '범위 밖' },
+  ];
+  const step: FlowRun['steps'][string] = { nodeId: 'check', status: 'running', attempts: [], reworkCount: 0, reworkExtra: 0, taskRework: {}, tasksDone: [] };
+  saveRulings(step, { items, by: '지휘자', round: 1 });
+  saveRulings(step, { items, by: '지휘자', round: 1 });
+  assert.deepEqual(step.ruled?.map((r) => [r.finding.title, r.action, r.rounds]), [['둘 것', 'keep', [1]], ['대표', 'fix', undefined]]);
 });
 
 test('a run saved without reports is summed up as before', async (t) => {
@@ -2170,4 +2183,174 @@ test('a run saved without reports is summed up as before', async (t) => {
   const run = await resumed.until(id, (r) => r.status === 'done');
   const doc = resumed.readDoc(run.artifacts.find((a) => a.nodeId === 'implement')!.file);
   assert.match(doc, /^# 구현 결과: .*\n\n- T1 첫 작업: 완료, 커밋 c1\n- T2 둘째 작업: 완료, 커밋 c2$/);
+});
+
+const CLAUDE_M = { ai: 'claude', model: 'claude-m', effort: 'low' } as const;
+const CODEX_M = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
+const GEMINI_M = { ai: 'gemini', model: 'gemini-4-neon-low', effort: 'low' } as const;
+
+// Every kind of call an engine makes: talk, plan, both reviews, notes and rulings of a conductor, a helper, a fix and its recheck.
+function everyCallDef(mode: 'sequential' | 'parallel'): FlowDefinition {
+  const implement: ImplementSetup = {
+    mode, ...(mode === 'parallel' && { maxParallel: 2 }),
+    taskReview: { reviewers: [[{ ...CODEX_M }]], recheck: [{ ...GEMINI_M }] },
+    helpers: [{ when: [[{ kind: 'deps', op: 'gte', value: 0 }]], roles: [{ ...GEMINI_M }], task: '조사' }],
+  };
+  return {
+    ...linearDef('every-call', [
+      { id: 'chat', kind: 'chat', roles: [{ ...CLAUDE_M }], chat: { aiStarts: false } },
+      { id: 'plan', kind: 'write', roles: [{ ...CLAUDE_M }], write: { plan: true } },
+      { id: 'check', kind: 'review', roles: [{ ...CODEX_M }], review: { reworkTo: 'plan' } },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+      { id: 'implement', kind: 'implement', roles: [{ ...CLAUDE_M }], implement },
+      { id: 'final', kind: 'review', roles: [{ ...CODEX_M }] },
+      { id: 'report', kind: 'report' },
+    ], [['check', 'plan'], ['approve', 'plan']]),
+    conductor: { roles: [{ ...CLAUDE_M }] },
+  };
+}
+
+function everyCallScript(plan: string, work: (req: AgentRequest) => void = () => {}): Script {
+  let rejected = false;
+  return (req, role) => {
+    if (role === 'plan') return { text: plan };
+    if (role === 'implement') work(req);
+    if (role === 'review' && !rejected && req.brief.includes('# 작업별 리뷰')) {
+      rejected = true;
+      return REJECT();
+    }
+    if (role !== 'conductor') return undefined;
+    return {
+      text: JSON.stringify(req.brief.includes('# 물음: 작업 브리프 보강') ? { addition: '메모' }
+        : { rulings: [{ id: 'F1', action: 'fix', reason: '고친다', dupOf: '' }], summary: '판정' }),
+    };
+  };
+}
+
+const writeTaskFiles = (req: AgentRequest) => {
+  put(req.cwd, 'src/a.ts', `${taskOf(req)}\n`);
+  put(req.cwd, `${taskOf(req)}.txt`, `${taskOf(req)}\n`);
+};
+
+type Runner = Pick<ReturnType<typeof setup>, 'engine' | 'pauseOf' | 'until' | 'get' | 'confirmChat' | 'approve'> & {
+  agent: FakeAgent;
+  start(over: { defId: string; photos?: string[] }): Promise<FlowRun>;
+};
+
+async function runEveryCall(fx: Runner, photos?: string[]): Promise<string> {
+  const { id } = await fx.start({ defId: 'every-call', ...(photos && { photos }) });
+  for (const [i, text] of ['첫 메시지', '둘째 메시지'].entries()) {
+    await fx.pauseOf(id, 'chat');
+    await fx.engine.chatSend(id, 'chat', text);
+    await fx.until(id, (r) => r.chat.length === 2 * (i + 1) && r.steps.chat.pause?.kind === 'chat');
+  }
+  await fx.confirmChat(id);
+  await fx.approve(id);
+  await fx.until(id, (r) => r.status === 'done', 60_000);
+  return id;
+}
+
+const LOOP_DEF = linearDef('every-round', [
+  { id: 'loop', kind: 'implement', roles: [{ ...CLAUDE_M }], implement: { mode: 'loop', loop: { goal: { text: '버튼을 파랗게' }, judge: [{ ...CODEX_M }] } } },
+  { id: 'report', kind: 'report' },
+]);
+
+async function runLoop(fx: Runner, photos?: string[]): Promise<string> {
+  let judged = 0;
+  fx.agent.script = (_req, role) => (role === 'judge' && ++judged === 1
+    ? { structured: { achieved: false, remaining: ['남음'] }, text: '{}' } : undefined);
+  const { id } = await fx.start({ defId: LOOP_DEF.id, ...(photos && { photos }) });
+  await fx.until(id, (r) => r.status === 'done');
+  return id;
+}
+
+// Each routine gives the run and every request the fake AI got.
+const ROUTINES: Record<string, (t: TestContext, withPhoto: boolean) => Promise<{ root: string; folder: string; runId: string; calls: AgentRequest[] }>> = {
+  ...Object.fromEntries((['sequential', 'parallel'] as const).flatMap((mode) => [
+    [mode, async (t: TestContext, withPhoto: boolean) => {
+      const fx = setup(t, { defs: [everyCallDef(mode)] });
+      fx.agent.script = everyCallScript(PLAN_TEXT);
+      const runId = await runEveryCall(fx, withPhoto ? [fx.attach()] : undefined);
+      return { root: fx.root, folder: fx.photos.folder(runId), runId, calls: fx.agent.calls };
+    }],
+    [`${mode} over two repositories`, async (t: TestContext, withPhoto: boolean) => {
+      const fx = setupMulti(t, { defs: [everyCallDef(mode)] });
+      fx.agent.script = everyCallScript(planOf([['backend'], ['frontend', 'T1']]), writeTaskFiles);
+      const runId = await runEveryCall(fx, withPhoto ? [fx.attach()] : undefined);
+      return { root: fx.root, folder: fx.photos.folder(runId), runId, calls: fx.agent.calls };
+    }],
+  ])),
+  loop: async (t, withPhoto) => {
+    const fx = setup(t, { defs: [LOOP_DEF] });
+    const runId = await runLoop(fx, withPhoto ? [fx.attach()] : undefined);
+    return { root: fx.root, folder: fx.photos.folder(runId), runId, calls: fx.agent.calls };
+  },
+};
+
+const SECTION = '# 붙인 사진\n';
+const sectionsIn = (brief: string) => brief.split(SECTION).length - 1;
+// A conversation that goes on has been given the photos: its next message, its summary, and a fix in the thread of the implementation.
+const goesOn = ({ brief }: AgentRequest) => brief === '둘째 메시지'
+  || [BRIEF_HEAD.summary, BRIEF_HEAD.fix, BRIEF_HEAD.fixRepos].some((head) => brief.startsWith(head));
+
+for (const [name, routine] of Object.entries(ROUTINES)) {
+  test(`photos: every AI of a ${name} run is told of them once and may read their folder`, async (t) => {
+    const { folder, calls } = await routine(t, true);
+    const heads: string[] = Object.values(BRIEF_HEAD);
+    for (const req of calls) {
+      assert.ok(req.readDirs.includes(folder), `${JSON.stringify(req.readDirs)}\n${req.brief}`);
+      assert.equal(sectionsIn(req.brief), goesOn(req) ? 0 : 1, req.brief);
+      if (goesOn(req)) continue;
+      const before = req.brief.slice(0, req.brief.indexOf(SECTION)).trimEnd();
+      assert.ok(before.endsWith('# 작업 지시\n할 일') || heads.includes(before) || /\n# 흐름 실행\n[^#]*지금 노드: \S*$/.test(before), req.brief);
+      assert.match(req.brief, /\n## 요청: 할 일\n- 사진 1: .+\.png(\n|$)/);
+    }
+    if (name === 'loop') assert.deepEqual([...new Set(calls.map(roleOf))], ['loop', 'judge']);
+    else assert.deepEqual([...new Set(calls.map(roleOf))].sort(), ['chat', 'conductor', 'fix', 'helper', 'implement', 'plan', 'review', 'summary']);
+  });
+}
+
+// The briefs and folders of each call, with what differs from one test run to the next taken out.
+function digests(root: string, runId: string, calls: AgentRequest[]): string[] {
+  const forward = (text: string) => text.replaceAll('\\', '/');
+  const places: Array<[string, string]> = [[root, '<root>'], [os.homedir(), '<home>']];
+  const names = places.flatMap(([place, name]) => [fs.realpathSync.native(place), place].map((found): [string, string] => [forward(found), name]))
+    .sort(([a], [b]) => b.length - a.length);
+  const plain = (text: string) => names.reduce((out, [found, name]) => out.replaceAll(found, name), forward(text))
+    .replaceAll(runId, '<run>').replace(/m[0-9a-f]{8}-\d+/g, '<id>').replace(/\b[0-9a-f]{7,64}\b/g, '<hash>').replace(/answer \d+/g, 'answer');
+  return calls.map((req) => createHash('sha256').update(JSON.stringify([plain(req.brief), req.readDirs.map(plain)])).digest('hex').slice(0, 12));
+}
+
+// Taken from code that tells no AI about photos (cd5ba74): a run without one must not differ by a character.
+const WITHOUT_PHOTOS: Record<string, string> = {
+  sequential: 'ad8a2e119bc4 5ee8bccd0a15 333433fff0bd 0babe63e443e 22dc1a5ddbf2 8050551cb32a 9097aa82eb8d 47ec54fc27a7 363f5085009d 25f24e9395bd 5c33018c0c13 e7b26cad679e e1b33276c800 2eca54d54b35 b8d52ffe0486 d05397fd9bb4 a4ba93d1ad35',
+  'sequential over two repositories': '545e1d958cbd 5ee8bccd0a15 333433fff0bd 7121ddf26eb4 876626e3658f c5f10c78c0d3 623e417ebcab 79a32e50d8ec fcaf8230fa16 88fbea0a7efa 6bb20246e601 551275171769 5d1fbb63b901 d4f0a7f0ead7 3c2dda6fea1a 01019a8497a1 2fcb8f045c8e',
+  parallel: 'ad8a2e119bc4 5ee8bccd0a15 333433fff0bd 0babe63e443e 22dc1a5ddbf2 8050551cb32a 9097aa82eb8d 0c235ab125a4 363f5085009d 25f24e9395bd 5c33018c0c13 e7b26cad679e 3365dc889648 2eca54d54b35 ccccb9c744b3 29c542e9d804 6547041502f5',
+  'parallel over two repositories': '545e1d958cbd 5ee8bccd0a15 333433fff0bd 7121ddf26eb4 876626e3658f c5f10c78c0d3 e02abb363a6f 5afdd6387515 2e7e8bc416a1 88fbea0a7efa 6bb20246e601 20fa4608474c 604ca83a17d8 66c9d9fe86c5 5a1fbef2f858 043b2e70ef4b 533119766772',
+  loop: '5337ba14cbf7 a4a8ec27d6c2 fb6ca74a6d38 981512046843',
+};
+
+for (const [name, routine] of Object.entries(ROUTINES)) {
+  test(`photos: a ${name} run without one is briefed as before`, async (t) => {
+    const { root, runId, calls } = await routine(t, false);
+    assert.deepEqual(digests(root, runId, calls), WITHOUT_PHOTOS[name].split(' '));
+  });
+}
+
+test('report: says how many photos the run has and where they are, and nothing without any', async (t) => {
+  const def = linearDef('photo-report', [{ id: 'chat', kind: 'chat', ai: 'claude' }, { id: 'report', kind: 'report' }]);
+  for (const withPhotos of [false, true]) {
+    const fx = setup(t, { defs: [def] });
+    const { id } = await fx.start({ defId: def.id, ...(withPhotos && { photos: [fx.attach('one'), fx.attach('two')] }) });
+    await fx.pauseOf(id, 'chat');
+    if (withPhotos) {
+      await fx.engine.chatSend(id, 'chat', '', undefined, [fx.attach('three')]);
+      await fx.until(id, (r) => r.chat.length === 2 && r.steps.chat.pause?.kind === 'chat');
+    }
+    await fx.confirmChat(id);
+    const run = await fx.until(id, (r) => r.status === 'done');
+    const text = fx.readDoc(run.artifacts.find((a) => a.kind === 'report')!.file);
+    const line = withPhotos ? `붙인 사진: 3장 (${fx.photos.folder(id)})\n\n` : '';
+    assert.ok(text.includes(`## 작업 지시\n\n할 일\n\n${line}## 산출물\n`), text);
+  }
 });

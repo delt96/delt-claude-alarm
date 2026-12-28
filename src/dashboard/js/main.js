@@ -14,6 +14,7 @@ import { checkAuth, initLogin, showLogin } from './login.js';
 import { initNew } from './new.js';
 import { initNotifications } from './notifications.js';
 import { initPermissions } from './permissions.js';
+import { initPhotos, placeNow } from './photos.js';
 import { initPresses } from './presses.js';
 import { initQuestions } from './questions.js';
 import { closeReader, initReader } from './reader.js';
@@ -71,6 +72,7 @@ function takeFeatures({ features }) {
   allowSettings(has('feature_settings'));
   if (!has('flow_cards')) closeReader();
   state.canAsk = has('flow_questions');
+  state.canAttachPhotos = has('flow_photos');
   offerRuns(has('flow_cards'));
   offerRoutines(has('flow'));
   refresh('usage', 'new', 'runDock');
@@ -108,6 +110,7 @@ export function start() {
   initWorkflows();
   initNotifications();
   initNew();
+  initPhotos({ placeNow });
   initSettings();
   initEditor();
   initEditPage();

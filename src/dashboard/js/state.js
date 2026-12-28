@@ -61,6 +61,7 @@ function fresh() {
     readerOpener: null,
     readerShown: null,  // what the text in it was made from
     pressedOutside: false,
+    photoViewPressedOutside: false,
     readerAsked: null,  // the document in the reader that a run waited for: { runId, artifactId }
     releasing: null,  // the calls whose release is being asked about: run id and visit
     readerFootShown: null,  // what the buttons under it were for
@@ -73,6 +74,7 @@ function fresh() {
     askTimer: null,  // runs only while a question of the chosen run is answered
     askOffered: {},  // run id -> the model that its question box showed last
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }
+    repeatsOpen: {},  // run id and the key of the wait -> true while the findings let be before are unfolded
     canAsk: false,  // the hub takes questions about a run that has ended
     askRole: undefined,  // the model that was picked last for a question: { ai, model, effort }
     routineMeta: { value: null, error: null, reading: false, outdated: true, read: 0, refreshed: 0 },  // GET /api/flows/meta: see routine-meta.js
@@ -107,6 +109,9 @@ function fresh() {
     runDockShown: null,  // what the buttons there were for
     runNotes: new Set(),  // the waits that a notification was made for
     canConfigure: false,
+    canAttachPhotos: false,  // the hub takes photos of runs
+    lastPhoto: 0,  // the key of the newest attached photo
+    photoPicker: null,  // the place that the file picker was opened for
     routinesOffered: false,
     settingsPane: undefined,  // the tab: 'general' | 'routine' | 'webhook' | 'telegram'
     // What goes wrong there is kept as { text } from the hub, or { key, params }: see request.js.
@@ -135,6 +140,8 @@ function fresh() {
       recheck: false,  // choices that are gone are to be dropped once the routines have been read again
       repoChosen: false,  // the person has checked or added a repository, or pressed a group
       docsShown: false,  // the only document folder is another one than before
+      photos: [],  // the attached ones: see photos.js
+      photoNotices: [],  // why files were left out: { key, params }
       added: [],  // the ids of repositories just added, until the list that holds them has been read
       naming: null,  // the open box that saves the checked repositories as a group: { saving, error }
       starting: false,

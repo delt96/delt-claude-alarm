@@ -4,15 +4,17 @@ import { isCopiedWait, pauseActions, rulingsReady, rulingValue, runActions, task
 import { actionName } from './flow-text.js';
 import { formatDuration } from './format.js';
 import { t } from './i18n.js';
+import { drawPhotos, idsOf, photosReady, takePhotoClick, unsentNote, withoutSent } from './photos.js';
 import { guardClicks, isOutdated, lock, restClicks } from './presses.js';
 import { closeReader, openReader } from './reader.js';
 import { refresh, register } from './render.js';
 import { cancelRun, chooseLimit, confirmTalk, decide, isAnswering, isSendingQuestion, resolvePause, say } from './run-answers.js';
 import { drawAsk, initAsk, pressAsk, questionBeingAnswered } from './run-ask.js';
-import { draftOf, drawDraft, initDraft, sendDraft, unsent } from './run-drafts.js';
-import { fillPicks, fillRulings, findingHtml, limitHtml, limitOf, picksOf, rulingsHtml, waitKey } from './run-limits.js';
+import { draftOf, drawDraft, fixPlace, initDraft, sendDraft, talkKey, talkPlace, unsent } from './run-drafts.js';
+import { fillPicks, findingHtml, limitHtml, limitOf, picksOf, waitKey } from './run-limits.js';
+import { fillRulings, keptGroupsOf, rulingsHtml, splitRulings } from './run-rulings.js';
 import { reviewHistory, timeline } from './run-timeline.js';
-import { dotted, modelsText, toneHtml } from './run-view.js';
+import { dotted, modelsText, toneHtml, withRepeats } from './run-view.js';
 import { chosenRun, closeCard, closeErrorOf } from './runs.js';
 import { closeStep } from './sessions.js';
 import { on } from './socket.js';
@@ -26,7 +28,6 @@ const REWORKABLE = ['chat', 'write', 'implement'];
 const IN_DETAILS = ['cleanup', 'release'];
 const AT_WORK = ['running', 'reviewing', 'merge_wait'];
 
-const draftKey = (runId) => `run:${runId}`;
 const isOff = (runId) => !state.connected || isAnswering(runId);
 
 function taskStopsOf(run, step) {
@@ -70,6 +71,10 @@ function titleOf(run, { nodeId, taskId, pause }) {
   const name = taskId ?? dotted([stepLabel(run, nodeId), pause.taskId]);
   if (pause.kind === 'approve') return t('dock.approve', { name: nameOfDoc(run, pause), n: pause.artifactVersion });
   if (pause.kind === 'failure' && pause.permission) return t('dock.permission', { step: name });
+  if (pause.kind === 'conductor_ask') {
+    const { fresh, unjudged } = splitRulings(pause);
+    if (!unjudged) return t('dock.newFindings', { step: name, n: fresh.length });
+  }
   return t(`dock.${pause.kind}`, { step: name, n: pause.reworkCount ?? pause.rounds });
 }
 
@@ -89,7 +94,8 @@ function roundHtml({ round, verdict, findings, ruled, after = [] }) {
   return dotted([
     told,
     findings > 0 && esc(t('talk.findings', { n: findings })),
-    ruled && esc(t(ruled.by === 'person' ? 'review.ruledByYou' : 'review.ruled', ruled)),
+    ruled && esc(ruled.nothingNew ? t('talk.nothingNew', { n: ruled.repeats })
+      : withRepeats(t(ruled.by === 'person' ? 'review.ruledByYou' : 'review.ruled', ruled), ruled.repeats)),
     ...after.map(({ action }) => esc(t(action === 'proceed' ? 'review.proceed' : 'review.extra'))),
   ]);
 }
@@ -159,7 +165,7 @@ const STOPS = {
   review_exhausted: (run, { pause }) => leftHtml(pause.findings.map((finding) => `<li>${findingHtml(finding)}</li>`)),
   loop_max: (run, { pause }) => leftHtml(pause.remaining.map((text) => `<li class="lines">${esc(text)}</li>`)),
   limit_wait: (run, stop) => limitHtml(limitOf(run, stop), (action, look) => buttonHtml(action, look, stop)),
-  conductor_ask: (run, { pause }) => rulingsHtml(pause),
+  conductor_ask: rulingsHtml,
   merge_conflict: (run, { pause }) => factsHtml([factHtml(t('dock.files'), pause.files?.length ? pause.files.map((file) => `<code>${esc(file)}</code>`).join('<br>') : esc(t('dock.filesUnknown')))]),
 };
 
@@ -212,8 +218,10 @@ function endedHtml(run) {
   const result = ['done', 'cancelled'].includes(run.status) ? run.status : 'aborted';
   const release = runActions(run).find(({ id }) => id === 'release');
   const report = run.artifacts.findLast(({ kind }) => kind === 'report');
+  const letBe = keptGroupsOf(run).reduce((sum, { items }) => sum + items.length, 0);
   return `<div class="ended"><b>${esc(t(`dock.ended.${result}`))}</b><span class="muted num">${esc(formatDuration(run.finishedAt - run.createdAt))}</span>`
     + `<span class="ended-acts">${report ? `<button class="txt" type="button" data-doc="${esc(report.id)}">${esc(t('dock.readReport'))}</button>` : ''}`
+    + `${letBe ? `<button class="txt" type="button" data-kept>${esc(t('dock.kept', { n: letBe }))}</button>` : ''}`
     + `${state.runs[run.id]?.shown ? `<button class="txt" type="button" data-act="close">${esc(t('dock.closeCard'))}</button>` : ''}`
     + `${hasLeftovers(run) ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span></div>`;
 }
@@ -290,7 +298,7 @@ function drawCards(run, stops) {
     // It changes with the other tasks. Made anew for it, all the cards would go and with them the place that was scrolled to.
     if (stop.taskId !== undefined) setText(card.querySelector('.next'), taskNote(stop));
     if (stop.pause.kind === 'limit_wait') fillPicks(card, limitOf(run, stop));
-    if (stop.pause.kind === 'conductor_ask') fillRulings(card, stop.pause, state.rulingPicks[card.dataset.stop]);
+    if (stop.pause.kind === 'conductor_ask') fillRulings(card, stop.pause, state.rulingPicks[card.dataset.stop], state.repeatsOpen[card.dataset.stop]);
   }
 }
 
@@ -319,13 +327,17 @@ function drawSay(run, talk) {
   $('#sayBox').hidden = !talk;
   if (!talk) return;
   const { nodeId, visit } = talk;
-  drawDraft($('#sayInput'), draftKey(run.id));
-  const isUnsent = draftOf(draftKey(run.id)).trim() !== '';
-  const next = isUnsent ? t('dock.unsent') : nextText(run, nodeId, 'dock.confirmNext');
+  const key = talkKey(run.id);
+  drawDraft($('#sayInput'), key);
+  const { photos = [], photoNotices } = state.drafts[key] ?? {};
+  drawPhotos($('#sayBox'), photos, { notices: photoNotices });
+  const text = draftOf(key).trim();
+  const isUnsent = text !== '' || photos.length > 0;
+  const next = isUnsent ? unsentNote(text) : nextText(run, nodeId, 'dock.confirmNext');
   setText($('#sayNext'), visit === undefined ? t('dock.answering', talk) : next);
   for (const button of [$('#sayConfirm'), $('#saySend')]) {
     Object.assign(button.dataset, { node: nodeId, visit: visit ?? '' });
-    lock(button, visit === undefined || isOff(run.id) || (button.id === 'sayConfirm' && isUnsent));
+    lock(button, visit === undefined || isOff(run.id) || (button.id === 'sayConfirm' ? isUnsent : !photosReady(photos)));
   }
 }
 
@@ -372,7 +384,9 @@ export function drawFix() {
   const again = reworkRange(mainPathOf(run.definition), nodeId, reworkTo).map((id) => stepLabel(run, id)).join(' → ');
   setText($('#fixAgain'), again && t('fix.again', { steps: again }));
   Object.assign($('#fixSend').dataset, { node: nodeId, visit, version: artifactVersion });
-  lock($('#fixSend'), isOff(run.id) || !text.trim() || reworkTo === undefined);
+  const photos = fix?.photos ?? [];
+  drawPhotos(box, photos, { notices: fix?.photoNotices });
+  lock($('#fixSend'), isOff(run.id) || !text.trim() || reworkTo === undefined || !photosReady(photos));
 }
 
 // A card that is drawn anew for the same wait, as one of a limit is when the usage changes, has the same buttons.
@@ -457,14 +471,14 @@ function closeFix(runId) {
 
 function sendText({ node, visit }) {
   const runId = state.selectedRun;
-  return sendDraft(draftKey(runId), (text) => say(runId, node, Number(visit), text));
+  return sendDraft(talkKey(runId), (text, photos) => say(runId, node, Number(visit), text, photos));
 }
 
 // The visit and the version are those that the button was drawn with, and not what the run has come to since.
 export async function pressAnswer(target, runId) {
   const button = target.closest('button');
   if (!button) return;
-  const { act, via, doc, details, node, task, visit, version, rule } = button.dataset;
+  const { act, via, doc, details, kept, node, task, visit, version, rule } = button.dataset;
   const card = button.closest('.ask');
   const page = shownPage();
   const at = [runId, node, Number(visit)];
@@ -473,16 +487,23 @@ export async function pressAnswer(target, runId) {
   const leavePage = (taken) => { if (taken && page && shownPage() === page) closeReader(); };
   if (doc !== undefined) openReader({ kind: 'doc', runId, artifactId: doc });
   else if (details !== undefined) openReader({ kind: 'run', runId, nodeId: details || undefined, part: '#detailFolder' });
+  else if (kept !== undefined) openReader({ kind: 'kept', runId });
   else if (rule !== undefined) pickRuling(card, button);
   else if (act === 'fix') openFix(runId);
   else if (act === 'closeFix') closeFix(runId);
   else if (act === 'approve') leavePage(await decide(...at, 'approve', approved));
   else if (act === 'sendFix') {
-    const comment = state.fixes[runId].text;
-    const taken = await decide(...at, 'reject', { ...approved, comment, reworkTo: $('#fixTo').value });
+    const { text: comment, photos = [], photoNotices = [] } = state.fixes[runId];
+    const ids = idsOf(photos);
+    const taken = await decide(...at, 'reject', { ...approved, comment, reworkTo: $('#fixTo').value, ...(ids.length && { photos: ids }) });
     if (taken) {
-      const text = unsent(state.fixes[runId].text, comment);
-      if (text) state.fixes[runId] = { text, open: false };
+      const { text: currentText, photos: currentPhotos = [], photoNotices: currentNotices = [] } = state.fixes[runId];
+      const text = unsent(currentText, comment);
+      const left = withoutSent(currentPhotos, ids);
+      const notices = currentNotices.filter((notice) => !photoNotices.includes(notice));
+      if (text || left.length || notices.length) state.fixes[runId] = {
+        text, open: false, ...(left.length && { photos: left }), ...(notices.length && { photoNotices: notices }),
+      };
       else delete state.fixes[runId];
     }
     refresh('runDock', 'reader');
@@ -499,10 +520,25 @@ export async function pressAnswer(target, runId) {
   else if (via === 'resolve') void resolvePause(...at, act, task);
 }
 
-function pickRuling(card, { dataset: { rule }, parentElement }) {
+function pickRuling(card, button) {
   const { stop } = card.dataset;
-  state.rulingPicks[stop] = { ...state.rulingPicks[stop], [parentElement.dataset.finding]: rule };
+  const { rule, change } = button.dataset;
+  state.rulingPicks[stop] = { ...state.rulingPicks[stop], [change ?? button.parentElement.dataset.finding]: rule };
   refresh('runDock');
+  if (change === undefined) return;
+  button.nextElementSibling.querySelector('[data-rule="fix"]').focus({ preventScroll: true });
+  restClicks('run');
+}
+
+function toggleRepeats(event) {
+  const summary = event.target.closest('.repeats > summary');
+  if (!summary) return;
+  // The card can be drawn anew, so whether it is open is kept here and not by the element.
+  event.preventDefault();
+  const { stop } = summary.closest('.ask').dataset;
+  state.repeatsOpen[stop] = !state.repeatsOpen[stop];
+  refresh('runDock');
+  restClicks('run');
 }
 
 function rulingsOf(runId, card) {
@@ -520,6 +556,7 @@ function switchAuto(box) {
 
 function initPicks() {
   const cards = $('#runCards');
+  cards.addEventListener('click', toggleRepeats);
   cards.addEventListener('change', ({ target }) => {
     if (target.dataset.act === 'auto') return switchAuto(target);
     const { stop } = target.closest('.ask').dataset;
@@ -539,18 +576,21 @@ function initPicks() {
 }
 
 function initFix() {
+  const writtenRun = () => (approvalOfPage(shownPage()) ? shownPage().runId : state.selectedRun);
   const change = (what) => {
-    const { runId } = approvalOfPage(shownPage()) ? shownPage() : { runId: state.selectedRun };
+    const runId = writtenRun();
     state.fixes[runId] = { ...state.fixes[runId], ...what };
     drawFix();
   };
+  $('#fixBox').addEventListener('click', (event) => takePhotoClick(event, fixPlace(writtenRun())));
   $('#fixInput').addEventListener('input', ({ target }) => change({ text: target.value }));
   $('#fixTo').addEventListener('change', ({ target }) => change({ reworkTo: target.value }));
 }
 
 function initSay() {
   const button = $('#saySend');
-  initDraft($('#sayInput'), button, { act: 'say', keyOf: draftKey, press: () => void sendText(button.dataset) });
+  initDraft($('#sayInput'), button, { act: 'say', keyOf: talkKey, press: () => void sendText(button.dataset) });
+  $('#sayBox').addEventListener('click', (event) => takePhotoClick(event, talkPlace(state.selectedRun)));
 }
 
 export function initRunDock() {

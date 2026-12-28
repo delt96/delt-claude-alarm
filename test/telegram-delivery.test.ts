@@ -185,3 +185,14 @@ test('only the newest sent messages are kept', (t) => {
   for (const key of ['1', '2', '3']) messages.add(key);
   for (const kept of [messages, new SentMessages(file, 2)]) assert.deepEqual(['1', '2', '3'].map((key) => kept.has(key)), [false, true, true]);
 });
+
+test('a reply to a ruling that is no longer kept does not reach a session', async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ruling-reply-')), 'sent.json');
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const { bot, calls, texts } = setup(t, [s('a')], true, new SentMessages(file));
+  bot.rulings = { press: async () => {}, owns: () => false, ownsButton: () => false };
+  assert.equal(await bot.sendRuling('<b>ruling</b>', [[{ text: 'Go', callback_data: 'rf:0123456789abcdef:go' }]]), 7);
+  await say(bot, 'thanks', { message_id: 2, reply_to_message: { message_id: 7 } });
+  assert.deepEqual(texts, []);
+  assert.equal(sent(calls).at(-1), 'Answer routines in the dashboard.');
+});

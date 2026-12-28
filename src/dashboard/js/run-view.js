@@ -21,6 +21,7 @@ const WORKING = ['running', 'reviewing', 'merge_wait'];
 
 export const dotted = (parts) => parts.filter(Boolean).join(' · ');
 export const modelsText = (roles) => [...new Set(roles.map(roleText))].join(', ');
+export const withRepeats = (text, repeats) => (repeats ? t('talk.repeats', { text, n: repeats }) : text);
 // The first line has its date only while it is not today, which refreshTimes() sees to. Where the day changes it always stands.
 const DAYS = { first: (at) => `<span class="day" data-day="${esc(at)}"></span> `, next: (at) => `<span class="day">${esc(formatDate(at))}</span> ` };
 const timeHtml = ({ at, day }) =>
@@ -28,7 +29,19 @@ const timeHtml = ({ at, day }) =>
 const entryHtml = (entry, body) => `<div class="ent">${timeHtml(entry)}${body}</div>`;
 const logHtml = (entry, subject, parts, below = '') =>
   `<div class="ent log">${timeHtml(entry)}<div class="log-line"><b>${esc(subject)}</b> ${dotted(parts)}${below}</div></div>`;
-const mineHtml = (body) => `<span class="sr">${esc(t('chat.you'))}</span><div class="me">${body}</div>`;
+// The pictures have a fixed size and do not change with an update, so they are read once. See .ph-pic for the one that is lost.
+function photosHtml(runId, photos) {
+  if (!photos) return '';
+  const items = photos.map(({ id }, at) => {
+    const n = at + 1;
+    const src = `/api/flows/photos/${encodeURIComponent(runId)}/${encodeURIComponent(id)}`;
+    return `<li class="ph" data-photo><button class="ph-pic" type="button" data-photo-open aria-label="${esc(t('photo.open', { n }))}"><img src="${esc(src)}" alt="" draggable="false"></button><span class="ph-name">${esc(t('photo.name', { n }))}</span></li>`;
+  });
+  return `<ul class="ph-list sent-photos">${items.join('')}</ul>`;
+}
+
+// A message can be photos alone, which gets no empty box.
+const mineHtml = (body, photos = '') => `<span class="sr">${esc(t('chat.you'))}</span>${body && `<div class="me">${body}</div>`}${photos}`;
 const clipped = (body) => `<div class="clip">${body}</div>`;
 const openHtml = (what) => `<button class="txt" type="button" ${what}>${esc(t('talk.open'))}</button>`;
 const whoHtml = (name, about, button = '') => `<div class="who"><b>${esc(name)}</b><span>${esc(about)}</span>${button}</div>`;
@@ -64,21 +77,22 @@ function stepHtml(run, entry) {
 
 const subjectOf = (run, { nodeId, taskId }) => dotted([stepLabel(run, nodeId), taskId]);
 
-function didText(run, { action, reworkTo, detail, counts }) {
+function didText(run, { action, reworkTo, detail, counts, repeats }) {
   const key = `did.${action}`;
   if (!Object.hasOwn(STRINGS, key) || (action === 'rule_findings' && !counts)) return t('log.person', { text: actionName(action) });
-  return t(key, { ...counts, detail, ...(reworkTo && { step: stepLabel(run, reworkTo) }) });
+  return withRepeats(t(key, { ...counts, detail, ...(reworkTo && { step: stepLabel(run, reworkTo) }) }), repeats);
 }
 
 function personHtml(run, entry) {
   // Any other action carries the findings here, which are in the document of the review.
   const said = entry.action === 'reject' && entry.comment ? `<p class="said">${esc(entry.comment)}</p>` : '';
-  return logHtml(entry, subjectOf(run, entry), [esc(didText(run, entry))], said);
+  return logHtml(entry, subjectOf(run, entry), [esc(didText(run, entry)), entry.via === 'telegram' && esc(t('talk.fromTelegram'))], said + photosHtml(run.id, entry.photos));
 }
 
-function ruledText({ decision, counts, failed, opinion }) {
+function ruledText({ decision, counts, repeats, nothingNew, failed, opinion }) {
   if (failed && (counts || decision === 'ask')) return t('talk.conductorFailed');
-  const text = !counts ? t('talk.conductor', { decision: actionName(decision) }) : t(counts.ask ? 'talk.ruledAsk' : 'talk.ruled', counts);
+  if (nothingNew) return t('talk.nothingNew', { n: repeats });
+  const text = !counts ? t('talk.conductor', { decision: actionName(decision) }) : withRepeats(t(counts.ask ? 'talk.ruledAsk' : 'talk.ruled', counts), repeats);
   if (failed) return t('log.failed', { text });
   return opinion ? t('log.opinion', { text }) : text;
 }
@@ -99,7 +113,8 @@ function swapHtml(run, entry) {
 }
 
 function requestHtml(run, entry) {
-  return entryHtml(entry, mineHtml(`<div class="clip lines">${esc(entry.text)}</div><button class="txt" type="button" data-request>${esc(t('talk.readAll'))}</button>`));
+  const body = `<div class="clip lines">${esc(entry.text)}</div><button class="txt" type="button" data-request>${esc(t('talk.readAll'))}</button>`;
+  return entryHtml(entry, mineHtml(body, photosHtml(run.id, entry.photos)));
 }
 
 function answerHtml(run, entry) {
@@ -219,7 +234,7 @@ function tasksHtml(run, entry, table) {
   return entryHtml(entry, `<div>${whoHtml(stepLabel(run, nodeId), dotted([how, count]))}${tableHtml(table)}</div>`);
 }
 
-const saidHtml = (run, entry) => entryHtml(entry, mineHtml(esc(entry.text)));
+const saidHtml = (run, entry) => entryHtml(entry, mineHtml(esc(entry.text), photosHtml(run.id, entry.photos)));
 
 const LINES = {
   request: requestHtml, me: saidHtml, answer: answerHtml, report: reportHtml, asked: saidHtml, reply: replyHtml,

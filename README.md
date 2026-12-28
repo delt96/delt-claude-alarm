@@ -105,7 +105,7 @@ A routine takes one request through several steps (design, plan, implement, revi
 - **Conductor**, below the steps, names a model that rules on what the reviewers found and decides what to do when a step fails or gets stuck. It goes on by itself and asks you only when it is unsure, or it gives an opinion and leaves the decision to you. Without one, every decision comes to you.
 - **Save** keeps your changes, and nothing is kept before that. If something is wrong, the page says what and at which step. If a routine was saved in another window meanwhile, **Save** is refused; **Reload** reads the file again and asks before it drops your changes. Runs that have started go on with the routine they started with.
 
-**In the list** a run has its title, the step it is at, a strip of all its steps and, when it waits for you, the reason in yellow. A finished run stays until you close it with **×**; **Past runs** below the list keeps all of them.
+**In the list** a run has its title, the step it is at (or, during an implementation with several tasks, how many of them are done), a strip of all its steps and, when it waits for you, the reason in yellow. The implementation is the wide part of the strip, and with several tasks it fills up as they are done. A finished run stays until you close it with **×**; **Past runs** below the list keeps all of them.
 
 **The conversation of a run** has your request, what the AIs answered, a line for every step that ended (who did it, how the review went, the document it made), what you or the conductor decided, a table of the tasks, and the report at the end. **Steps** in the right column shows how long each step took and which models really did the work.
 
@@ -114,17 +114,38 @@ A routine takes one request through several steps (design, plan, implement, revi
 - **A talk**: write and press Enter (Shift+Enter for a new line). **Confirm** ends the talk and goes on to the next step.
 - **An approval**: what there is to approve, with the rounds of its review. **Approve** it, or press **Request changes**, say what has to change and pick the step to go back to.
 - **A usage limit**: wait and let it continue by itself after the reset, or go on at once with another model, past the limit or, for a review step, without that review.
-- **Findings left for you**: choose **Fix** or **Keep** for each one and send the rulings.
+- **Findings left for you**: choose **Fix** or **Keep** for each new one and send the rulings. The ones kept before are folded under **findings already kept** (see [below](#findings-kept-before)).
 - **Changes outside the task**, in a run over several repositories: what changed where, to take in or to undo (see [below](#several-repositories-in-one-run)).
 - **A failure, a merge conflict, a restart of the hub, a changed source repository, or no reworks or rounds left**: the reason, and what can be done about it. A button that can't be used says why.
 
 If several tasks of a run wait, their cards stand below each other while the other tasks go on. No single key answers a routine: Enter only sends what you wrote.
 
+**Photos** go with three things you write: the request of a new run, a message in a talk, and what has to change. Paste them (Ctrl+V), drop them on the page or click **Attach photos**: PNG, JPEG, GIF or WebP, up to 10 in one message and 10 MB each. They are numbered in the order you added them, so your text can point at "photo 2", and you can open or remove one before you send. A message in a talk can be photos alone; the request and a change need text, and a talk can't be confirmed while a photo is still unsent. The AIs of the steps that follow, reviewers, helpers and the conductor included, are given the files and told to open the ones that matter and not to guess at one they can't open. Sent photos stay in the run history. They are kept in `~/.claude-alarm/flows/photos`, outside your repository, and stay after **Clean up**. You can't add photos to decisions on a single task or to a question about a finished run, though the AI that answers such a question can open the ones sent before.
+
 **Long texts open in a large window**: plans, reviews, reports and answers, with a table of contents, the earlier versions and the source. A document that waits for approval can be approved, or sent back, right there. **Run details** opens the same window with the settings of each step, every AI call, the decisions of the conductor and the history. When a run has ended, its worktree and branch can be cleaned up there with **Clean up**, pressed twice; that also deletes commits you have not merged. There is no CLI command for it: it is done on the dashboard or with `POST /api/flows/runs/<runId>/cleanup`.
 
-**Notices**: when a run waits for you, or finishes, a notice goes to the desktop, to webhooks and to Telegram, once for each wait. It names the situation, the routine, the repository (for several, their group or the first one and how many more) and the step, and never the request or an error text. Answer in the dashboard: a reply to such a notice on Telegram is not passed on to any session, and the bot tells you so. A step where you talk with the AI shows only on the dashboard, and so does a run that you cancel or stop yourself. The answer to a [question about a finished run](#ask-about-a-finished-run) is also told only there: under **Notifications**, and as a number in the row of the run, unless you have its conversation open.
+**Notices**: when a run waits for you, or finishes, a notice goes to the desktop, to webhooks and to Telegram, once for each wait. It names the situation, the routine, the repository (for several, their group or the first one and how many more) and the step, and never the request or an error text. A wait for a ruling on findings also tells the round (and the task, if it is the review of one) and how many findings are new and how many were already kept; desktop and webhook notices carry no title or reason of a finding, and Telegram gets a [message you can rule from](#rule-on-findings-from-telegram) instead. Everything else is answered in the dashboard: a reply to a notice on Telegram is not passed on to any session, and the bot tells you so. A step where you talk with the AI shows only on the dashboard, and so does a run that you cancel or stop yourself. The answer to a [question about a finished run](#ask-about-a-finished-run) is also told only there: under **Notifications**, and as a number in the row of the run, unless you have its conversation open.
 
 The AIs that a routine calls have no session of their own in the list; the run shows what they do.
+
+#### Findings kept before
+
+A review that can send work back remembers what was kept, and the next round of it is told so. With a **Conductor**, a finding that repeats one already kept, even in other words or with another severity, is kept again without asking; without one, only the reviewer is told. The run stops only for new findings. When nothing is new it goes on, and the record says how many findings were already kept.
+
+- A finding comes back as new when the conductor names a new fact about it, which is shown with it. One that was to be fixed and was not is new too.
+- When you rule, the repeats are folded under **findings already kept**. Unfold the list to see who kept each, in which rounds it was found and why; **Fix it instead** has one fixed after all.
+- When a finding is fixed that the conductor suggested to fix, its reason goes to the AI that does the rework, and to the next reviewer, as the way to fix it.
+- After the run has ended, the button **findings let be** below its conversation lists what was kept, by step and task. A routine with a report step puts the same list in the report.
+
+#### Rule on findings from Telegram
+
+With [Telegram](#telegram-bot) set up, a run that waits for a ruling on findings sends one message with each new finding: its number, severity and title, what the conductor suggests and why, and, for one kept before, the new fact. File paths and long descriptions are not sent, but a title or a reason may name your code, and it passes through Telegram's servers.
+
+- **Go as suggested** sends the suggestions at once. When some findings are left to you, you pick those first. **Pick one by one** and **Keep all** are there too, and a single finding has just **Fix** and **Keep**. When the findings do not all fit in one message, you can only pick one by one.
+- Repeats stay kept. To have one fixed, rule in the dashboard.
+- Only presses in the configured chat count. **If that chat is a group, anyone in it can rule.**
+- Once the findings are ruled on, here or in the dashboard, the message shows the result. The buttons keep working after a hub restart. A run that was already waiting before the update, or a message sent with another bot or chat, is answered in the dashboard.
+- Telegram rules on findings only. **Approvals are given in the dashboard only**, and so are change requests, choices at a usage limit and retries.
 
 #### Several repositories in one run
 
@@ -144,8 +165,8 @@ A repository can't be removed from the list while an unfinished run uses it. Onc
 Below the conversation of a run that has ended there is a box for questions, such as why something was done one way or what is still open. It is there for a run that is done and for one you cancelled or stopped, but not for one that failed or was cut off and still waits for your decision. Write, pick the model that answers and press Enter (Shift+Enter for a new line).
 
 - **It only reads.** The model is called without the right to write, and the result of the run and the time it took stay as they are. Another run can work in the same repository meanwhile.
-- **What it sees**: the record of the run (the request, the documents, the talk, the decisions and errors, the report, the changes in the code and the earlier questions with their answers), shortened where it is long, and the code. That is the worktree of the run while it exists, and after the cleanup the present code of the repository, which may have changed since. If the repository was removed from the list, moved or deleted, only the record is left. In a run over several repositories this is decided for each of them: one can be read in its worktree while another is cleaned up or gone, and the question is answered from what is left. Gemini takes in less text than the others, so its record is shortened more, and a question of much more than 50,000 Korean or 150,000 English letters is refused. A line above each answer says what was read (for each repository if there are several), and whether the changes could be shown only in part or not recovered.
-- **Codex cannot read the code.** It answers from the record alone, with only the first part of a long change.
+- **What it sees.** The model can read the photos attached to the run, its record (the request, the documents, the talk, the decisions and errors, the report, the changes in the code and the earlier questions with their answers), shortened where it is long, and the code. That is the worktree of the run while it exists, and after the cleanup the present code of the repository, which may have changed since. If the repository was removed from the list, moved or deleted, the model can still read the record and any available photos. In a run over several repositories, one can be read in its worktree while another is cleaned up or gone, and the question is answered from what is left. Gemini takes in less text than the others, so its record is shortened more, and a question of much more than 50,000 Korean or 150,000 English letters is refused. A line above each answer says what was read (for each repository if there are several), and whether the changes could be shown only in part or not recovered.
+- **Codex cannot read the code.** It answers from the record and the photos of the run, with only the first part of a long change.
 - **One question at a time.** **Stop** ends the one that is being answered, and after 20 minutes it ends by itself. A question that got no answer, also because the hub was restarted, stays in the conversation with the reason; **Ask again** sends it once more to the model picked now. The worktree can't be cleaned up while a question is being answered.
 - **Limits**: a model whose AI has reached its **Pause before the limit** (see [Settings](#settings)), or has used its week, is not called. The box says why; pick a model of another AI. A question does not wait for the reset.
 - **A run whose card you closed** can still be asked: open it from **Past runs** and click **Open the conversation**. Its answer comes only as a notification, and the card stays closed.
@@ -322,6 +343,7 @@ Two-way messaging with Claude sessions via Telegram — text and images.
 **Features:**
 - Notifications forwarded to Telegram with session labels
 - Reply to a notification → routed to the correct session (a notice of a [routine](#routines) is answered in the dashboard)
+- [Rule on the findings of a routine](#rule-on-findings-from-telegram) with buttons; approvals stay in the dashboard
 - Send a new message → auto-delivered if 1 session, or pick from a list
 - Send photos from Telegram → downloaded and forwarded to Claude
 - Photo captions included as text alongside the image

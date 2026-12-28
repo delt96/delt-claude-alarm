@@ -1,14 +1,19 @@
 .row-line { grid-column: 1 / -1; overflow: hidden; color: var(--muted); font-size: var(--fs-s); text-overflow: ellipsis; white-space: nowrap; }
+.row-doing { display: flex; white-space: pre; }
+.row-doing > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-doing > :last-child { flex: none; }
 .row.run.wait .row-state { grid-column: 1; }
 .row.done .row-name { color: var(--muted); font-weight: 450; }
 .row.done .row-line { grid-column: 1; }
 
 .mini { grid-column: 1 / -1; display: flex; gap: 3px; margin-top: 5px; }
 .mini i { flex: var(--n) 1 0; display: flex; gap: 1px; }
-.mini b { flex: 1; height: 5px; background: color-mix(in srgb, var(--text) 13%, transparent); }
+.mini b { flex: var(--w, 1) 1 0; height: 5px; background: color-mix(in srgb, var(--text) 13%, transparent); }
 .mini b.done { background: color-mix(in srgb, var(--text) 42%, transparent); }
-.mini b.run { background: var(--run); }
-.mini b.wait { background: var(--wait); }
+.mini b.run { --tone: var(--run); background: var(--tone); }
+.mini b.wait { --tone: var(--wait); background: var(--tone); }
+.mini b.counted { background: color-mix(in srgb, var(--tone) 28%, transparent); }
+.mini b.counted::before { content: ""; display: block; width: var(--p); height: 100%; background: var(--tone); }
 .mini b.fail { background: var(--fail); }
 
 .note-run { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -131,6 +136,20 @@
 .rule .btn { min-width: 60px; }
 .rule .btn + .btn { margin-left: -1px; }
 .rule .btn[aria-pressed="true"] { position: relative; border-color: var(--text); background: var(--active); font-weight: 600; }
+.rulings .q { font-weight: 600; }
+.repeats { border-bottom: 1px solid var(--rule); }
+.rulings + .repeats { margin-top: 0; }
+.repeats > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; padding: 10px 0; cursor: pointer; list-style: none; }
+.repeats > summary::-webkit-details-marker { display: none; }
+.repeats > summary::before { content: ""; align-self: center; width: 7px; height: 7px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.repeats[open] > summary::before { transform: rotate(45deg) translate(-2px, -2px); }
+.repeats > summary b { font-weight: 600; }
+.repeats ul { list-style: none; padding-left: 17px; }
+.repeats li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 14px; align-items: start; padding: 8px 0; border-top: 1px solid var(--rule); }
+.repeats li b { font-weight: 550; }
+.repeats li > :is(.txt, .rule) { justify-self: start; }
+.repeats li > .txt:disabled { opacity: .45; cursor: not-allowed; }
+.repeats .sev { font-size: var(--fs-s); }
 /* The way to approve it is under the field in the meantime. */
 .dock:has(#fixBox:not([hidden])) .ask { padding-bottom: 2px; }
 /* The card has no buttons then, so it gives way to the field. */
@@ -147,7 +166,9 @@
   .picks { grid-row: 2; grid-column: 1 / -1; max-width: none; }
   .opt { grid-template-columns: minmax(0, 1fr) auto; }
   .opt > .btn { grid-column: 2; }
-  .rulings > li { grid-template-columns: minmax(0, 1fr); }
+  .rulings > li, .repeats li { grid-template-columns: minmax(0, 1fr); }
+  .rulings .rule { justify-self: start; }
+  .repeats > summary, .repeats li > .txt { min-height: 44px; }
   .ended-acts { flex-basis: 100%; margin: 0; }
   .acts > .next { flex-basis: 100%; margin: 0; }
   .answerbox .acts > .next { flex-basis: 100%; }

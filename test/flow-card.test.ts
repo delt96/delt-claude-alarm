@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { flowCard, titleOf } from '../src/flow/card.js';
-import type { FlowRun, LimitWait, Pause, RunQuestion, StepStatus, TaskPause, TaskState, TaskStatus } from '../src/flow/types.js';
+import type { FlowRun, LimitWait, Pause, Ruling, RunQuestion, StepStatus, TaskPause, TaskState, TaskStatus } from '../src/flow/types.js';
 import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
 const task = (status: TaskStatus, pause?: TaskPause, over: Partial<TaskState> = {}): TaskState =>
@@ -62,6 +62,26 @@ test('the card says what waits for a person and since when', () => {
   const own = stopped({ visit: 9, kind: 'failure', error: 'x', permission: true }, { tasks: { T1: task('awaiting', { visit: 5, kind: 'merge_conflict', files: [], since: 30 }) } });
   assert.deepEqual(flowCard(own).waits.map(({ key, since, permission }) => ({ key, since, permission })),
     [{ key: '9', since: 40, permission: true }, { key: '5', since: 30, permission: undefined }], 'the step comes first');
+});
+
+test('a wait for a ruling says the round and how many are new', () => {
+  const findings = ['F1', 'F2', 'F3', 'F4'].map((id) => ({ id, severity: 'minor' as const, title: id, detail: id }));
+  const rulings: Ruling[] = [
+    { id: 'F1', action: 'keep', reason: 'r', sameAs: 'K1' },
+    { id: 'F2', action: 'keep', reason: '', dupOf: 'F1' },
+    { id: 'F3', action: 'keep', reason: 'r', sameAs: 'K2', changed: '새로 확인함' },
+    { id: 'F4', action: 'ask', reason: 'r' },
+  ];
+  const asked = (over: Ruling[]) => {
+    const run = plannedRun({ status: 'awaiting', current: 'review' });
+    run.artifacts.push({ id: 'r4', nodeId: 'review', version: 4, file: 'f', kind: 'review', active: true, createdAt: 2 });
+    Object.assign(run.steps.review, { status: 'awaiting', pause: { visit: 7, kind: 'conductor_ask', findings, rulings: over, summary: 's' } });
+    return flowCard(run).waits[0];
+  };
+  assert.deepEqual(asked(rulings).ruling, { visit: 7, round: 4, fresh: 2, repeats: 2 });
+  assert.deepEqual(asked(findings.map(({ id }) => ({ id, action: 'ask', reason: '' }))).ruling,
+    { visit: 7, round: 4, fresh: 4, repeats: 0, unjudged: true });
+  assert.equal(flowCard(stopped({ visit: 9, kind: 'failure', error: 'x' })).waits[0].ruling, undefined);
 });
 
 test('tasks are counted only while an implementation that has them is the current step', () => {

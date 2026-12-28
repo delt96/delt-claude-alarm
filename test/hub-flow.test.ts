@@ -13,11 +13,12 @@ import { dashboardCookieValue } from '../src/hub/auth.js';
 import { HubServer, type HubFlowOptions } from '../src/hub/server.js';
 import { flowCard } from '../src/flow/card.js';
 import { RunStore } from '../src/flow/run-store.js';
+import { PHOTO_BYTES_MAX } from '../src/flow/photos.js';
 import { PRESETS } from '../src/flow/presets.js';
 import { FlowEngine, type AskInput, type AskResult, type StartInput } from '../src/flow/engine.js';
 import type { ModelEntry, ModelSources } from '../src/flow/models.js';
 import { toStoredShape } from '../src/flow/roles.js';
-import type { FlowRun, StepNode } from '../src/flow/types.js';
+import type { FlowRun, Photo, StepNode } from '../src/flow/types.js';
 import { WORKTREE_IN_USE, runLocation } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
 import { logger } from '../src/shared/logger.js';
@@ -519,6 +520,9 @@ test('recovery gates HTTP writes and socket decisions while reads remain availab
       assert.equal(refused.status, 409, path);
       assert.match((await refused.json()).error, /복구 중/);
     }
+    const upload = await send('POST', PHOTOS, { headers: { ...AUTH, ...OCTET }, body: PNG });
+    assert.equal(upload.status, 409);
+    assert.match(upload.body.toString(), /복구 중/);
     const client = await socket(t);
     const result = await decide(client, { runId: run.id, nodeId: 'chat', visit: 1, action: 'release' });
     assert.equal(result.ok, false);
@@ -721,7 +725,7 @@ test('a chat answer passes on the stop it names', async (t) => {
   assert.equal((await post(url, { nodeId: 'chat', text: '말', visit: 2 })).status, 202);
   assert.equal((await post(`${url}/confirm`, { nodeId: 'chat', visit: 3 })).status, 200);
   assert.equal((await post(`${url}/confirm`, { nodeId: 'chat' })).status, 200);
-  assert.deepEqual(sent, [['run1', 'chat', '말', 2], ['run1', 'chat', 3], ['run1', 'chat', undefined]]);
+  assert.deepEqual(sent, [['run1', 'chat', '말', 2, undefined], ['run1', 'chat', 3], ['run1', 'chat', undefined]]);
 });
 
 test('flow_decision carries taskId and resolve needs visit with taskId', async (t) => {
@@ -947,6 +951,18 @@ test('flow_decision carries rulings and refuses bad values', async (t) => {
   assert.equal(decisions.length, 1);
   assert.equal((await decide(cookie, decision)).ok, true);
   assert.equal('rulings' in decisions[1], false);
+});
+
+test('a decision of the dashboard may not say it came from Telegram', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: unknown[] = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (_runId: string, d: unknown) => { decisions.push(d); });
+  await fx.start();
+  const cookie = await socket(t);
+  const refused = await decide(cookie, { runId: 'run1', nodeId: 'implement', visit: 3, action: 'rule_findings', rulings: { F1: 'fix' }, via: 'telegram' });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /via/);
+  assert.equal(decisions.length, 0);
 });
 
 test('loop decisions pass through flow_decision', async (t) => {
@@ -1569,4 +1585,246 @@ test('saving or deleting a flow tells the other local dashboards', async (t) => 
   await saveDef(`${DEFS}/${created.id}/delete`, { baseHash: updated.hash }, 200);
   assert.equal(await configNews(local), 3);
   assert.equal(await configNews(remote), 0);
+});
+
+const PHOTOS = '/api/flows/photos';
+const OCTET = { 'Content-Type': 'application/octet-stream' };
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('png body')]);
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from('jpeg body')]);
+const WEBP = Buffer.from('RIFF0000WEBPwebp body', 'latin1');
+
+type Sent = { status: number; headers: http.IncomingHttpHeaders; body: Buffer; reused: boolean };
+
+// fetch adds headers of its own and hides which connection it used.
+function send(method: string, url: string,
+  opts: { headers?: Record<string, string>; body?: Buffer; chunked?: boolean; agent?: http.Agent } = {}): Promise<Sent> {
+  return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = { ...(opts.headers ?? AUTH) };
+    if (opts.body && !opts.chunked) headers['Content-Length'] = String(opts.body.length);
+    if (opts.chunked) headers['Transfer-Encoding'] = 'chunked';
+    const req = http.request({ host: '::1', port: PORT, path: url, method, headers, agent: opts.agent ?? false }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks), reused: req.reusedSocket }));
+    });
+    req.on('error', reject);
+    req.end(opts.body);
+  });
+}
+
+const upload = (body: Buffer, opts: { chunked?: boolean; agent?: http.Agent } = {}) =>
+  send('POST', PHOTOS, { ...opts, headers: { ...AUTH, ...OCTET }, body });
+
+async function uploaded(body: Buffer): Promise<string> {
+  const res = await upload(body);
+  assert.equal(res.status, 201, res.body.toString());
+  return JSON.parse(res.body.toString()).id;
+}
+
+function pendingPhotos(dir: string): string[] {
+  const pending = path.join(dir, 'photos', 'pending');
+  return fs.existsSync(pending) ? fs.readdirSync(pending).sort() : [];
+}
+
+function putPhoto(dir: string, folder: string, name: string, bytes: Buffer, hoursOld = 0): void {
+  const file = path.join(dir, 'photos', folder, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes);
+  const at = new Date(Date.now() - hoursOld * 3_600_000);
+  fs.utimesSync(file, at, at);
+}
+
+function seedEnded(dir: string, id: string, over: Partial<FlowRun>): void {
+  const definition = PRESETS[0];
+  seedRun(path.join(dir, 'runs'), {
+    id, rev: 1, definition, defId: definition.id, defName: definition.name,
+    instruction: 'photos', repoId: 'repo', repoKey: 'repo-key', docDirId: 'docs',
+    status: 'cancelled', current: 'chat', artifacts: [], chat: [], decisions: [], pauseSeq: 0,
+    createdAt: 1, updatedAt: 2, finishedAt: 2, steps: { chat: emptyStep('chat', { status: 'done' }) },
+    ...over,
+  });
+}
+
+test('a photo is taken as raw bytes and waits in pending', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+
+  const res = await upload(PNG);
+  assert.equal(res.status, 201, res.body.toString());
+  assert.equal(res.headers['content-type'], 'application/json');
+  const answer = JSON.parse(res.body.toString());
+  assert.deepEqual(Object.keys(answer), ['id']);
+  assert.deepEqual(pendingPhotos(fx.dir), [`${answer.id}.png`]);
+  assert.deepEqual(fs.readFileSync(path.join(fx.dir, 'photos', 'pending', `${answer.id}.png`)), PNG);
+
+  for (const body of [Buffer.alloc(0), Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')]) {
+    const refused = await upload(body);
+    assert.equal(refused.status, 400);
+    assert.match(JSON.parse(refused.body.toString()).error, /PNG, JPEG, GIF, WebP/);
+  }
+  const json = await send('POST', PHOTOS, { headers: { ...AUTH, 'Content-Type': 'application/json' }, body: PNG });
+  assert.equal(json.status, 404, 'only raw bytes are an upload');
+  assert.equal(pendingPhotos(fx.dir).length, 1);
+});
+
+test('only an octet-stream upload of a photo gets past the JSON check', async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+
+  for (const type of ['text/plain', 'image/png', 'multipart/form-data; boundary=x', 'text/plain;application/octet-stream', undefined]) {
+    const res = await send('POST', PHOTOS, { headers: { ...AUTH, ...(type && { 'Content-Type': type }) }, body: PNG });
+    assert.equal(res.status, 415, String(type));
+  }
+  for (const url of [RUNS, '/api/login', ASK, `${PHOTOS}/`, `${PHOTOS}/run/photo`]) {
+    const res = await send('POST', url, { headers: { ...AUTH, ...OCTET }, body: PNG });
+    assert.equal(res.status, 415, url);
+  }
+  assert.deepEqual(pendingPhotos(fx.dir), []);
+});
+
+test('a photo over 10MB leaves no file and the connection takes the next request', { timeout: 60_000 }, async (t) => {
+  const fx = fixture(t);
+  await fx.start();
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const sized = (size: number) => {
+    const bytes = Buffer.alloc(size);
+    PNG.copy(bytes);
+    return bytes;
+  };
+
+  for (const chunked of [false, true]) {
+    for (const size of [PHOTO_BYTES_MAX + 1, PHOTO_BYTES_MAX + 4 * 1024 * 1024]) {
+      const label = `${size} bytes, chunked ${chunked}`;
+      const refused = await upload(sized(size), { chunked, agent });
+      assert.equal(refused.status, 400, label);
+      assert.match(JSON.parse(refused.body.toString()).error, /10MB/);
+      const next = await send('GET', META, { agent });
+      assert.equal(next.status, 200, label);
+      assert.equal(next.reused, true, label);
+    }
+  }
+  assert.deepEqual(pendingPhotos(fx.dir), []);
+
+  assert.equal((await upload(sized(PHOTO_BYTES_MAX), { agent })).status, 201, 'exactly 10MB is taken');
+  assert.equal(pendingPhotos(fx.dir).length, 1);
+});
+
+test('a photo is shown only for the run whose record holds it', async (t) => {
+  const fx = fixture(t);
+  const photo = (id: string, mimeType: Photo['mimeType'], bytes: Buffer): Photo => ({ id, mimeType, size: bytes.length });
+  const asked = photo('asked', 'image/png', PNG);
+  const said = photo('said', 'image/jpeg', JPEG);
+  const fixed = photo('fixed', 'image/webp', WEBP);
+  const gone = photo('gone', 'image/png', PNG);
+  const other = photo('other', 'image/png', PNG);
+  seedEnded(fx.dir, 'one', {
+    instructionPhotos: [asked, gone],
+    chat: [{ nodeId: 'chat', role: 'user', text: '', at: 1, attemptId: 'a1', photos: [said] }],
+    decisions: [{ nodeId: 'chat', visit: 1, action: 'reject', active: true, at: 1, photos: [fixed] }],
+  });
+  seedEnded(fx.dir, 'two', { instructionPhotos: [other] });
+  putPhoto(fx.dir, 'one', 'asked.png', PNG);
+  putPhoto(fx.dir, 'one', 'said.jpg', JPEG);
+  putPhoto(fx.dir, 'one', 'fixed.webp', WEBP);
+  putPhoto(fx.dir, 'two', 'other.png', PNG);
+  // A copy that no record names, as a send that failed half way could leave.
+  putPhoto(fx.dir, 'one', 'stray.png', PNG);
+  await fx.start();
+  const pending = await uploaded(PNG);
+  // An img element sends the cookie only.
+  const view = (run: string, id: string) => send('GET', `${PHOTOS}/${run}/${id}`, { headers: COOKIE });
+
+  for (const [{ id, mimeType }, bytes] of [[asked, PNG], [said, JPEG], [fixed, WEBP]] as const) {
+    const res = await view('one', id);
+    assert.equal(res.status, 200, id);
+    assert.equal(res.headers['content-type'], mimeType);
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
+    assert.deepEqual(res.body, bytes);
+  }
+  for (const [run, id] of [['one', 'other'], ['one', pending], ['pending', pending], ['one', 'gone'], ['one', 'stray'],
+    ['missing', 'asked'], ['one', 'asked.png'], ['..', 'asked']] as const) {
+    assert.equal((await view(run, id)).status, 404, `${run}/${id}`);
+  }
+  assert.equal((await send('GET', `${PHOTOS}/one/asked`, { headers: {} })).status, 401);
+  assert.equal((await send('GET', `${PHOTOS}/one/asked`, { headers: REMOTE })).status, 404);
+});
+
+test('pending photos older than a day go when the hub starts and when a photo arrives', async (t) => {
+  const fx = fixture(t);
+  putPhoto(fx.dir, 'pending', 'old.png', PNG, 25);
+  putPhoto(fx.dir, 'pending', 'fresh.png', PNG, 23);
+  putPhoto(fx.dir, 'kept', 'sent.png', PNG, 25);
+  await fx.start();
+  assert.deepEqual(pendingPhotos(fx.dir), ['fresh.png']);
+
+  putPhoto(fx.dir, 'pending', 'later.png', PNG, 25);
+  const id = await uploaded(PNG);
+  assert.deepEqual(pendingPhotos(fx.dir), [`${id}.png`, 'fresh.png'].sort());
+  assert.ok(fs.existsSync(path.join(fx.dir, 'photos', 'kept', 'sent.png')), 'a sent photo stays');
+});
+
+const NOT_IDS = ['photo', [3], [null], ['../photo'], { 0: 'photo' }, null];
+
+test('photos go with a start, a chat answer and a rejection', async (t) => {
+  const fx = fixture(t, { clone: true });
+  await fx.start();
+  const sock = await socket(t);
+  const [asked, said, fixed] = [await uploaded(PNG), await uploaded(JPEG), await uploaded(WEBP)];
+  const { id } = await startRun({ ...INPUT, photos: [asked] });
+  const url = `${RUNS}/${id}/chat`;
+  await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat');
+  for (const photos of [undefined, []]) assert.equal((await post(url, { nodeId: 'chat', text: '', photos })).status, 400);
+  assert.equal((await post(url, { nodeId: 'chat', photos: [said] })).status, 400, 'the text is still a string');
+  assert.equal((await post(url, { nodeId: 'chat', text: ' ', photos: [said] })).status, 202);
+  const answered = await until(() => detail(id), (r) => r.steps.chat.pause?.kind === 'chat' && r.chat.some((m) => m.photos));
+  assert.equal((await post(url, { nodeId: 'chat', text: '또', photos: [said] })).status, 400);
+  assert.deepEqual((await detail(id)).chat, answered.chat);
+
+  assert.equal((await post(`${url}/confirm`, { nodeId: 'chat' })).status, 200);
+  const { steps } = await until(() => detail(id), (r) => r.steps.approve.pause?.kind === 'approve');
+  const pause = steps.approve.pause!;
+  assert.ok(pause.kind === 'approve');
+  const decision = { runId: id, nodeId: 'approve', visit: pause.visit, artifactVersion: pause.artifactVersion };
+  const refused = await decide(sock, { ...decision, action: 'approve', photos: [fixed] });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /사진은 고칠 점에만/);
+  assert.deepEqual((await detail(id)).steps.approve.pause, pause);
+  const result = await decide(sock, { ...decision, action: 'reject', comment: '이렇게', photos: [fixed] });
+  assert.equal(result.ok, true, result.error);
+
+  const run = await detail(id);
+  assert.deepEqual(run.instructionPhotos, [{ id: asked, mimeType: 'image/png', size: PNG.length }]);
+  const message = run.chat.find((m) => m.photos)!;
+  assert.deepEqual([message.text, message.photos], ['', [{ id: said, mimeType: 'image/jpeg', size: JPEG.length }]]);
+  const rejection = run.decisions.find((d) => d.action === 'reject')!;
+  assert.deepEqual([rejection.photos, rejection.artifactId], [[{ id: fixed, mimeType: 'image/webp', size: WEBP.length }], pause.artifactId]);
+  assert.deepEqual(pendingPhotos(fx.dir), []);
+  for (const photo of [asked, said, fixed]) assert.equal((await send('GET', `${PHOTOS}/${id}/${photo}`)).status, 200);
+});
+
+test('photos that are not a list of ids never reach the engine, and requests without them are passed on as before', async (t) => {
+  const calls: unknown[][] = [];
+  for (const name of ['start', 'chatSend', 'decide'] as const) {
+    t.mock.method(FlowEngine.prototype, name, async (...args: unknown[]) => { calls.push([name, ...args]); });
+  }
+  await fixture(t).start();
+  const sock = await socket(t);
+  const decision = { runId: 'run1', nodeId: 'approve', visit: 3, action: 'reject', comment: '다시' };
+  for (const photos of NOT_IDS) {
+    for (const [url, body] of [[RUNS, INPUT], [`${RUNS}/run1/chat`, { nodeId: 'chat', text: '말' }]] as const) {
+      const res = await post(url, { ...body, photos });
+      assert.equal(res.status, 400, JSON.stringify(photos));
+      assert.match((await res.json()).error, /photos/);
+    }
+    const result = await decide(sock, { ...decision, photos });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /photos/);
+  }
+  assert.deepEqual(calls, []);
+
+  assert.equal((await decide(sock, decision)).ok, true);
+  assert.equal('photos' in (calls[0][2] as object), false);
+  assert.equal((await decide(sock, { ...decision, photos: ['photo'] })).ok, true);
+  assert.deepEqual((calls[1][2] as { photos: string[] }).photos, ['photo']);
 });

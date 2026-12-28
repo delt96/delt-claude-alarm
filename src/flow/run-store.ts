@@ -6,6 +6,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { mainPath } from './definition.js';
 import { FlowError } from './errors.js';
 import { sinceOf } from './limit-wait.js';
+import { isPhotoList } from './photos.js';
 import type { FlowRun, StepState } from './types.js';
 
 const RUN_STATUSES = new Set(['running', 'awaiting', 'done', 'failed', 'cancelled', 'aborted']);
@@ -22,11 +23,15 @@ const isRunRepo = (repo: unknown): boolean => isRecord(repo) && isSafeId(repo.re
 const isRepoList = (repos: unknown): boolean => Array.isArray(repos) && repos.length > 1 && repos.every(isRunRepo)
   && new Set(repos.map(({ repoId }) => repoId)).size === repos.length;
 
+const hasPhotoShape = (entry: unknown): boolean => isRecord(entry) && (entry.photos === undefined || isPhotoList(entry.photos));
+
 function hasRunShape(run: Record<string, unknown>): boolean {
   return typeof run.repoKey === 'string' && typeof run.instruction === 'string' && typeof run.status === 'string' && RUN_STATUSES.has(run.status)
     && Number.isSafeInteger(run.pauseSeq) && typeof run.rev === 'number'
     && (run.current === null || isSafeId(run.current))
-    && Array.isArray(run.artifacts) && Array.isArray(run.chat) && Array.isArray(run.decisions)
+    && (run.instructionPhotos === undefined || isPhotoList(run.instructionPhotos))
+    && Array.isArray(run.artifacts) && Array.isArray(run.chat) && run.chat.every(hasPhotoShape)
+    && Array.isArray(run.decisions) && run.decisions.every((d) => hasPhotoShape(d) && (d.artifactId === undefined || typeof d.artifactId === 'string'))
     && (run.repos === undefined || isRepoList(run.repos))
     && (run.folderIds === undefined || (isRecord(run.folderIds) && Object.values(run.folderIds).every((id) => typeof id === 'string')))
     && (run.leftovers === undefined || (Array.isArray(run.leftovers) && run.leftovers.every((left) => isRecord(left)

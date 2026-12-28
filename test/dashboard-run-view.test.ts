@@ -344,3 +344,60 @@ test('the table of tasks names their repositories only in a run over several', a
   assert.deepEqual(heads(page).slice(0, 2), ['Task', 'Repository']);
   assert.deepEqual([...page.document.querySelectorAll('#runEntries .task-repo')].map(clean), ['api', 'web']);
 });
+
+const photo = (id: string) => ({ id, mimeType: 'image/png' as const, size: 3 });
+
+/** A request with two photos, a message of a photo alone and a rejection with one */
+function photoRun(): FlowRun {
+  const run = talkingRun('What for?', { instructionPhotos: [photo('a'), photo('b')] });
+  const at = run.chat[0].at;
+  run.chat.push({ nodeId: 'chat', role: 'user', text: '', at: at + 1, attemptId: '', photos: [photo('c')] });
+  run.decisions = [{ nodeId: 'approve', visit: 1, action: 'reject', active: true, reworkTo: 'plan', comment: 'split T2', artifactId: 'plan-v1', photos: [photo('d')], at: at + 2 }];
+  return run;
+}
+
+const pictures = (page: any): any[] => [...page.document.querySelectorAll('#runEntries .sent-photos img')];
+const shown = (entry: any) => [...entry.querySelectorAll('.sent-photos [data-photo]')].map((item: any) => [
+  item.querySelector('img').getAttribute('src'), item.querySelector('[data-photo-open]').getAttribute('aria-label'), clean(item),
+]);
+const at = (id: string, n: number) => [`/api/flows/photos/r1/${id}`, `사진 ${n} 크게 보기`, `사진 ${n}`];
+
+test('the photos of a request, a message and a rejection stand below what was written', async () => {
+  const page = await openRun(photoRun(), { language: 'ko' });
+  const [request, , message, rejection] = entries(page);
+  assert.deepEqual(shown(request), [at('a', 1), at('b', 2)]);
+  assert.ok(request.querySelector('.me + .sent-photos'));
+  assert.deepEqual(shown(message), [at('c', 1)], 'the numbers start anew with each message');
+  assert.equal(message.querySelector('.me'), null, 'no empty box for a message without a text');
+  assert.deepEqual(shown(rejection), [at('d', 1)]);
+  assert.ok(rejection.querySelector('.log-line > .said + .sent-photos'));
+  assert.ok(pictures(page).every((img) => img.getAttribute('draggable') === 'false'));
+});
+
+test('a run without photos has no place for them', async () => {
+  const run = talkingRun('What for?');
+  run.chat.push({ nodeId: 'chat', role: 'user', text: 'and?', at: run.chat[0].at + 1, attemptId: '' });
+  const page = await openRun(run);
+  assert.equal(page.document.querySelectorAll('#runEntries :is(.sent-photos, img)').length, 0);
+});
+
+test('a picture of the record that cannot be read says so, and is not opened', async () => {
+  const page = await openRun(photoRun(), { language: 'ko' });
+  const button = page.$('#runEntries [data-photo-open]');
+  button.querySelector('img').dispatchEvent(new page.window.Event('error'));
+  assert.equal(clean(button), '사진을 찾지 못함');
+  assert.equal(button.hasAttribute('aria-label'), false, 'its name is what it says');
+  await page.click(button);
+  assert.equal(page.$('#photoView').open, false);
+});
+
+test('an update does not read the photos again', async () => {
+  const run = photoRun();
+  const page = await openRun(run);
+  const before = pictures(page);
+  assert.equal(before.length, 4);
+  run.chat.push({ nodeId: 'chat', role: 'ai', text: 'second', at: run.chat[0].at + 3, attemptId: 'a1' });
+  await page.push(later(run));
+  assert.equal(entries(page).some((entry) => clean(entry).includes('second')), true);
+  pictures(page).forEach((img, no) => same(img, before[no]));
+});

@@ -6,6 +6,7 @@ import type { AgentRequest, AgentResult, AgentRunner, confirmEnded, endHandle } 
 import { FlowCatalog } from '../../src/flow/catalog.js';
 import { FlowEngine, type DocsWriter } from '../../src/flow/engine.js';
 import { writeContainedDoc } from '../../src/flow/paths.js';
+import { PhotoStore } from '../../src/flow/photos.js';
 import { FlowPolicy } from '../../src/flow/policy.js';
 import { RunStore } from '../../src/flow/run-store.js';
 import { BRIEF_HEAD } from '../../src/flow/steps.js';
@@ -34,6 +35,8 @@ export const PLAN_TEXT = [
   '둘째 작업 본문',
   '완료 조건: 둘째 작업이 끝남',
 ].join('\n');
+
+const PNG_HEAD = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
 export type Role = 'chat' | 'summary' | 'write' | 'plan' | 'implement' | 'fix' | 'review' | 'conductor' | 'helper' | 'judge' | 'loop' | 'question';
 
@@ -350,6 +353,8 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
   const runsDir = opts.runsDir ?? path.join(root, 'runs');
   const runDir = path.join(root, 'loop');
   const store = new RunStore(runsDir, opts.storeWrite && { write: opts.storeWrite });
+  const photosDir = path.join(root, 'photos');
+  const photos = new PhotoStore(photosDir);
   const catalog = new FlowCatalog({ policy: () => policyBox.current, file: defsFile });
   const agent = new FakeAgent();
   const wt = new FakeWorktree(root);
@@ -388,6 +393,7 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     caps: opts.caps ?? ALL_CAPS,
     worktree: ops,
     docsWriter: opts.docsWriter ?? writeContainedDoc,
+    photos,
     now,
     timer: (run, ms) => {
       const set = { run, ms };
@@ -410,8 +416,13 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     });
   }
 
+  const photoFiles = (folder: string): string[] => {
+    const dir = path.join(photosDir, folder);
+    return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+  };
+
   const fx = {
-    root, repo, docs, defsFile, runsDir, runDir, clock, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
+    root, repo, docs, defsFile, runsDir, runDir, photosDir, photos, clock, store, catalog, agent, wt, engine, limitCalls, limitValues, limitGate, termination,
     confirmCalls, endCalls, policyBox, config,
     setPolicy(next: Record<string, unknown>) {
       policyBox.current = new FlowPolicy({ ...config, ...next } as ConstructorParameters<typeof FlowPolicy>[0]);
@@ -419,6 +430,12 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     start(over: Partial<Parameters<FlowEngine['start']>[0]> = {}) {
       return engine.start({ defId: 'design-then-implement', instruction: '할 일', repoId: 'repo', docDirId: 'docs', ...over });
     },
+    /** Uploads a PNG as the dashboard does and gives its id; it waits in pending. */
+    attach(body = 'photo'): string {
+      return photos.save(Buffer.concat([Buffer.from(PNG_HEAD), Buffer.from(body)])).id;
+    },
+    /** The names of the files in a folder of photos: pending, or that of a run. */
+    photoFiles,
     get(runId: string): FlowRun {
       const run = store.get(runId);
       if (!run) throw new Error(`run ${runId} missing`);

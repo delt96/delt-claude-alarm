@@ -185,3 +185,17 @@ test('a question stands after the report, and one that is being answered has no 
   run.questions[1] = questionOf('q2', { at: at + 2, endedAt: at + 3 });
   assert.deepEqual(lines(run, 'reply').map(({ live }) => live), [false, true], 'the last answer stays open while the next one is made');
 });
+
+test('the request, a message and a rejection carry the photos they were sent with', () => {
+  const run = sddRun({ createdAt: 1 });
+  const photo = (id: string) => ({ id, mimeType: 'image/png' as const, size: 3 });
+  run.instructionPhotos = [photo('a')];
+  run.chat = [
+    { nodeId: 'chat', role: 'user', text: '', at: 10, attemptId: '', photos: [photo('b'), photo('c')] },
+    { nodeId: 'chat', role: 'user', text: 'x', at: 11, attemptId: '' },
+  ];
+  run.decisions = [decision(20, { nodeId: 'approve', action: 'reject', reworkTo: 'plan', comment: 'split T2', artifactId: 'plan-v1', photos: [photo('d')] })];
+  const told = lines(run, 'request', 'me', 'person');
+  assert.deepEqual(told.map((e) => [e.type, e.photos?.map(({ id }: any) => id)]), [['request', ['a']], ['me', ['b', 'c']], ['me', undefined], ['person', ['d']]]);
+  assert.equal('photos' in told[2], false);
+});

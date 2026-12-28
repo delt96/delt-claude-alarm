@@ -6,7 +6,7 @@ import { DEFAULT_MAX_PARALLEL, heldRepos, openAnswers, pickStartable, stepIdle }
 import {
   BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, folderSection, implementRoles, join, messageOf, notCompleted, repoStop, reviewTask, sameThread, short,
   taskBriefNote, taskHelperNotes, taskSection, taskTier, waitOrFailure,
-  taskRepoSection, type DistributiveOmit, type PauseBody, type Place, type StepContext, type StepOutcome,
+  taskRepoSection, type DistributiveOmit, type PauseBody, type Place, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
 import { findStrays, readStray, settleAnswers, strayPause } from './stray.js';
 import type { Attempt, LimitWait, PlanTask, RoleOverride, StepState, StrayRepo, TaskPause, TaskState } from './types.js';
@@ -68,8 +68,9 @@ function asTaskPause(body: PauseBody): { status: TaskState['status']; pause: Tas
   }
 }
 
-function pauseTask(ctx: StepContext, taskId: string, status: TaskState['status'], pause: TaskPauseBody): boolean {
+function pauseTask(ctx: StepContext, taskId: string, status: TaskState['status'], pause: TaskPauseBody, save?: SaveRulings): boolean {
   const paused = ctx.progress((s, r) => {
+    save?.(s);
     const t = s.tasks![taskId];
     t.status = status;
     r.pauseSeq += 1;
@@ -219,9 +220,13 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
   if (state.stage !== 'review') {
     const message = `flow: ${task.id} ${task.title}`;
     const rework = state.rework ? await reworkSection(ctx, state.rework, place.worktree) : '';
+    const gone = ctx.photosMissing();
+    if (gone) return gone;
     const note = await taskBriefNote(ctx, tasks, task, task.id);
+    if (typeof note !== 'string') return note;
     const help = await taskHelperNotes(ctx, tasks, task, place);
     if (help === null) return STALE;
+    if (typeof help !== 'string') return help;
     const c = await ctx.callAgent({
       roles, limitKind: 'implement', tier: tier ?? undefined,
       brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskRepoSection(ctx.run(), task.repoId, task.id), taskSection(task), rework, note, help]), writes: true,
@@ -233,20 +238,20 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
     const committed = await commitAttempt(ctx, c.attemptId, message, place);
     if (committed) return committed;
   }
+  const complete = (s: StepState) => {
+    const t = s.tasks![task.id];
+    t.status = 'merge_wait';
+    delete t.stage;
+  };
   if (taskReviewOf(node.implement)) {
     if (!ctx.progress((s) => {
       const t = s.tasks![task.id];
       t.status = 'reviewing';
       t.stage = 'review';
     })) return STALE;
-    const reviewed = await reviewTask(ctx, task, headBefore, place);
-    if (reviewed) return reviewed;
+    return reviewTask(ctx, task, headBefore, place, complete);
   }
-  return ctx.progress((s) => {
-    const t = s.tasks![task.id];
-    t.status = 'merge_wait';
-    delete t.stage;
-  }) ? null : STALE;
+  return ctx.progress(complete) ? null : STALE;
 }
 
 async function removeTaskWorktree(ctx: StepContext, task: PlanTask): Promise<void> {
@@ -614,7 +619,7 @@ export async function runParallel(ctx: StepContext, tasks: PlanTask[], context: 
         return;
       }
       const { status, pause } = asTaskPause(stop);
-      if (!pauseTask(ctx, task.id, status, pause)) stale = true;
+      if (!pauseTask(ctx, task.id, status, pause, result.save)) stale = true;
       else if (status !== 'limit_wait') includeLimited = true;
       return;
     }

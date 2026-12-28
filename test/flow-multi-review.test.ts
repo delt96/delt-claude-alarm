@@ -82,6 +82,23 @@ describe('final review, report and source watch over several repositories', { co
     assert.ok(parts.portal.includes('\n(변경 없음)\n') && !parts.portal.includes('###'), parts.portal);
   });
 
+  test('the second review of the changes is told what was ruled, before the commits', async (t) => {
+    const fx = setupMulti(t, { defs: [defOf()] });
+    let reviews = 0;
+    fx.agent.script = script((req, role) => {
+      if (role === 'fix') put(req.cwd, 'frontend/new.txt', 'fixed\n');
+      return role === 'review' && ++reviews === 1 ? reject('frontend/new.txt') : undefined;
+    });
+    const { id } = await start(fx);
+    await done(fx, id);
+
+    const [first, again] = callsOf(fx, 'review').map(({ brief }) => brief);
+    assert.doesNotMatch(first, /# 앞선 검토/);
+    const at = again.indexOf('# 앞선 검토\n이 변경은 아래 지적을 받고 고친 것이다.');
+    assert.ok(at > 0 && at < again.indexOf('# 전체 변경\n') && at < again.indexOf('### 커밋\n'), again);
+    assert.match(again, /## 고치기로 한 지적\n.*\n- \[important\] 필드 이름이 다름 \(frontend\/new\.txt\): 맞춰라\n/);
+  });
+
   test('a review past the limit gets the whole of each cut repository as a file, and the others are not pushed out', async (t) => {
     const fx = setupMulti(t, { repoIds: ALL, defs: [defOf()] });
     const old = Array.from({ length: 3000 }, (_, i) => `old line ${i}`).join('\n');

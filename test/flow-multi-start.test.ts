@@ -221,6 +221,72 @@ describe('starting over several repositories', { concurrency: 4 }, () => {
     await fx.until(id, (r) => r.steps.implement.status === 'done', 60_000);
   });
 
+  test('overlapping multi-repository starts cannot use the same pending photo', async (t) => {
+    const fx = setupMulti(t);
+    const photo = fx.attach();
+    const reached = deferred();
+    const gate = deferred();
+    fx.at('before', 'createRunWorktree', () => { reached.resolve(); return gate.promise; });
+    const first = fx.start({ photos: [photo] });
+    await reached.promise;
+    try {
+      await rejectsWith(fx.start({ photos: [photo] }), 'conflict', /다른 실행에서 사용 중인 사진/);
+    } finally {
+      gate.resolve();
+      await first;
+    }
+    const { id } = await first;
+    assert.deepEqual(fx.store.list().map((run) => run.id), [id]);
+    assert.deepEqual(fs.readdirSync(fx.photosDir).filter((name) => name !== 'pending'), [id]);
+    assert.deepEqual([fx.photoFiles(id), fx.photoFiles('pending')], [[`${photo}.png`], []]);
+  });
+
+  test('photos leave pending only once every worktree is made', async (t) => {
+    const fx = setupMulti(t);
+    const photos = [fx.attach()];
+    const files = photos.map((id) => `${id}.png`);
+    fx.at('before', 'createRunWorktree', () => { throw new Error('no space left'); }, (_repo, _run, into) => into.repoId === 'frontend');
+    await rejectsWith(fx.start({ photos }), 'conflict', /frontend.*no space left/);
+    const [failed] = fx.store.list();
+    assert.equal(failed.status, 'aborted');
+    assertTakenApart(fx, failed.id);
+    assert.deepEqual(failed.instructionPhotos!.map(({ id }) => id), photos);
+    assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(failed.id)], [files, files]);
+
+    fx.at('after', 'createRunWorktree', () => fx.engine.cancel(fx.store.list().find(({ finishedAt }) => !finishedAt)!.id));
+    const cancelled = await fx.start({ photos });
+    assert.equal(cancelled.status, 'cancelled');
+    assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(cancelled.id)], [files, files]);
+
+    const waiting: string[][] = [];
+    fx.at('after', 'createRunWorktree', () => waiting.push(fx.photoFiles('pending')), (_repo, _run, into) => into.repoId === 'frontend');
+    const run = await fx.start({ photos });
+    assert.deepEqual(run.instructionPhotos!.map(({ id }) => id), photos);
+    assert.deepEqual([waiting, fx.photoFiles('pending'), fx.photoFiles(run.id)], [[files], [], files]);
+  });
+
+  test('a start the engine stops on the way keeps its photos in pending', async (t) => {
+    const fx = setupMulti(t);
+    const photo = fx.attach();
+    let stop: Promise<void> | undefined;
+    fx.at('after', 'createRunWorktree', () => { stop = fx.engine.stop(); });
+    const run = await fx.start({ photos: [photo] });
+    await stop;
+    assert.equal(run.status, 'aborted');
+    assert.deepEqual([fx.photoFiles('pending'), fx.photoFiles(run.id)], [[`${photo}.png`], [`${photo}.png`]]);
+  });
+
+  test('a photo that goes while the repositories are read refuses the start', async (t) => {
+    const fx = setupMulti(t);
+    const photos = [fx.attach(), fx.attach()];
+    fx.at('before', 'headOf', () => fs.rmSync(path.join(fx.photosDir, 'pending', `${photos[1]}.png`)));
+    await rejectsWith(fx.start({ photos }), 'bad_request', /사진을 다시 붙여야 함/);
+    assertNothingMade(fx);
+    assert.deepEqual(fs.readdirSync(fx.photosDir), ['pending']);
+    assert.deepEqual(fx.photoFiles('pending'), [`${photos[0]}.png`]);
+    assert.equal(fx.engine.hasLiveWork(), false);
+  });
+
   for (const which of BOTH) {
     test(`a cancel while the worktree of ${which} is made takes everything apart and makes no other`, async (t) => {
       const fx = setupMulti(t);

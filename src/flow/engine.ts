@@ -11,6 +11,8 @@ import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
+import { settleRulings } from './guide.js';
+import { roundOf, saveRulings } from './kept.js';
 import {
   dropIgnore, dueWaits, isCopiedWait, isSideList, openWait, outOfChecks, overrideFor, putOverride, sameRoles, servingEach, servingRoles, sinceOf, waitLists, type DueWait,
 } from './limit-wait.js';
@@ -18,6 +20,7 @@ import { checkLimit, limitReached, type LimitCheck, type LimitReader } from './l
 import { DEFAULT_MAX_ROUNDS, loopCommandProblem, nextLoopRole } from './loop.js';
 import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
+import { photosOf, photosSection, type PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
@@ -28,15 +31,14 @@ import {
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, notCompleted, planTasksOf, recordRuled, reposSection, ruledBy, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
-  workBefore,
-  type AgentCall, type CallResult, type PauseBody, type StepContext, type StepOutcome,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
+  type AgentCall, type CallResult, type PauseBody, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
   AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
-  Pause, PauseAt, PlanTask, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
+  Pause, PauseAt, Photo, PlanTask, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
@@ -55,6 +57,7 @@ export interface FlowEngineDeps {
   aiInstalled?: (ai: SwitchableAi) => boolean;
   worktree?: Partial<WorktreeOps>;
   docsWriter: DocsWriter;
+  photos: PhotoStore;
   now: () => number;
   /** Calls run once after ms unless the returned function is called first. */
   timer?: (run: () => void, ms: number) => () => void;
@@ -80,6 +83,7 @@ export type StartInput = {
   docDirId: string;
   startKind?: 'chat' | 'write' | 'implement';
   priorArtifact?: string;
+  photos?: string[];
 };
 
 export type DecisionInput = {
@@ -91,6 +95,9 @@ export type DecisionInput = {
   reworkTo?: string;
   taskId?: string;
   rulings?: Record<string, 'fix' | 'keep'>;
+  photos?: string[];
+  // Set by the hub for a ruling that came over Telegram; the dashboard cannot send it.
+  via?: 'telegram';
 };
 
 export type ResolveAction = 'retry' | 'skip' | 'abort' | 'recheck';
@@ -104,7 +111,7 @@ type TaskChange = (s: StepState, t: TaskState, r: FlowRun) => void;
 type MultiRun = FlowRun & { repos: RunRepo[] };
 type Source = { repoId: string; repoPath: string };
 // How a run begins once its worktrees are there.
-type Opening = { startId: string; skipped: string[]; docDirPath: string; priorArtifact?: string };
+type Opening = { startId: string; skipped: string[]; docDirPath: string; priorArtifact?: string; photos: Photo[] };
 
 type Signal = { promise: Promise<void>; resolve: () => void };
 
@@ -120,7 +127,7 @@ type RolePick = { override?: RoleOverride } & (
   | { ok: false; pause: PauseBody }
 );
 
-type ConsultAnswer = ConsultResult | { ok: false; reason: string; called: false; refused: 'limit' | 'permission' };
+type ConsultAnswer = ConsultResult | { ok: false; reason: string; called: false; refused: 'limit' | 'permission' | 'photos' };
 
 type AskTicket = {
   runId: string;
@@ -252,12 +259,33 @@ function rulingsOf(value: unknown, findings: ReviewFinding[]): Rulings {
   return Object.fromEntries(ids.map((id) => [id, value[id] as 'fix' | 'keep']));
 }
 
-function logPersonRuling(r: FlowRun, nodeId: string, taskId: string | undefined, rulings: Rulings, at: number): void {
+// Whether going back to target redoes what the review step looks at, so that its rulings no longer apply.
+function redoesReviewed(r: FlowRun, reviewId: string, target: string): boolean {
+  const order = mainPath(r.definition);
+  if (reviewTargetOf(r.definition, nodeOf(r.definition, reviewId)!) !== 'artifact') {
+    // The changes are what the implementation made: a document step between it and the review does not count.
+    return order.indexOf(target) < order.findIndex((id) => nodeOf(r.definition, id)?.kind === 'implement');
+  }
+  return order.slice(order.indexOf(target) + 1, order.indexOf(reviewId)).some((id) => {
+    const kind = nodeOf(r.definition, id)?.kind;
+    return kind === 'chat' || kind === 'write';
+  });
+}
+
+function logPersonRuling(r: FlowRun, nodeId: string, taskId: string | undefined, rulings: Rulings, repeats: number, at: number): void {
   const count = (action: 'fix' | 'keep') => Object.values(rulings).filter((v) => v === action).length;
   (r.conductor ??= { log: [] }).log.push({
     at, nodeId, ...(taskId !== undefined && { taskId }), kind: 'findings', decision: `고침 ${count('fix')} · 둠 ${count('keep')}`,
-    reason: '사람이 고름', findingIds: Object.keys(rulings), by: '사람', applied: 'person',
+    reason: '사람이 고름', findingIds: Object.keys(rulings), by: '사람', applied: 'person', ...(repeats > 0 && { repeats }),
   });
+}
+
+// Going on with what is left lets every finding of the stop be; only a conductor that chose it has a reason.
+function letRestBe(
+  s: StepState, pause: { findings: ReviewFinding[]; opinion?: Opinion }, by: 'conductor' | undefined, round: number, taskId: string | undefined,
+): void {
+  const reason = by && pause.opinion?.reason;
+  saveRulings(s, { items: pause.findings.map((finding) => ({ finding, action: 'keep', reason })), by: by ? '지휘자' : '사람', round, taskId });
 }
 
 // A fix past the review limit is the person's choice, so it counts as one more allowed round.
@@ -392,6 +420,7 @@ export class FlowEngine extends EventEmitter {
   private readonly again = new Set<string>();
   // Runs whose worktrees are being made, or taken away again after a start that broke off.
   private readonly creating = new Set<string>();
+  private readonly claimedPhotos = new Set<string>();
   private readonly starts = new Set<Promise<unknown>>();
   private readonly calls = new Set<Promise<unknown>>();
   private readonly judgments = new Set<Promise<void>>();
@@ -412,6 +441,7 @@ export class FlowEngine extends EventEmitter {
     this.timer = deps.timer ?? defaultTimer;
     this.questions = new RunQuestions({
       agent: deps.agent, wt: this.wt, now: deps.now, newId: this.newId, runDir: deps.runDir, calls: this.calls,
+      photos: this.deps.photos,
       acquire: (runId) => this.acquire(runId),
       getRun: (runId) => this.getRun(runId),
       write: (runId, mutate) => this.write(runId, mutate),
@@ -431,8 +461,21 @@ export class FlowEngine extends EventEmitter {
 
   async start(input: StartInput): Promise<FlowRun> {
     if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
+    const fields = isRecord(input) ? input : ({} as Partial<StartInput>);
+    const photos = this.pendingPhotos(fields.photos);
+    for (const { id } of photos) this.claimedPhotos.add(id);
+    try {
+      return await this.startRun(fields, photos);
+    } finally {
+      for (const { id } of photos) this.claimedPhotos.delete(id);
+    }
+  }
+
+  private async startRun(input: Partial<StartInput>, photos: Photo[]): Promise<FlowRun> {
     const policy = this.deps.policy();
-    const { defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact } = isRecord(input) ? input : ({} as Partial<StartInput>);
+    const {
+      defId, instruction, repoId, repoIds, repoGroupName, docDirId, startKind, priorArtifact,
+    } = input;
     if (!isSafeId(defId)) throw bad('작업 루틴 id가 올바르지 않음');
     if (repoId !== undefined && repoIds !== undefined) throw bad('repoId와 repoIds는 함께 쓸 수 없음');
     const ids: unknown = repoIds ?? [repoId];
@@ -476,7 +519,8 @@ export class FlowEngine extends EventEmitter {
     const runId = this.newId();
     const now = this.deps.now();
     const run: FlowRun = {
-      id: runId, rev: 0, defId, defName: def.name, definition: def, instruction, repoId: firstId, repoKey, repoPath, docDirId, docDirPath,
+      id: runId, rev: 0, defId, defName: def.name, definition: def, instruction, ...(photos.length > 0 && { instructionPhotos: photos }),
+      repoId: firstId, repoKey, repoPath, docDirId, docDirPath,
       status: 'running', current: startId, steps: Object.fromEntries(def.nodes.map((n) => [n.id, emptyStep(n.id)])),
       artifacts: [], chat: [], decisions: [], card: 'open', pauseSeq: 0, createdAt: now, updatedAt: now,
     };
@@ -492,13 +536,13 @@ export class FlowEngine extends EventEmitter {
     }
     this.creating.add(runId);
     try {
-      this.afterWrite(this.deps.store.create(run));
+      this.withCopies(runId, photos, () => this.afterWrite(this.deps.store.create(run)));
     } catch (err) {
       this.creating.delete(runId);
       throw err;
     }
 
-    if (isMultiRepo(run)) return this.whileMaking(runId, () => this.makeRepos(run, { startId, skipped, docDirPath, priorArtifact }));
+    if (isMultiRepo(run)) return this.whileMaking(runId, () => this.makeRepos(run, { startId, skipped, docDirPath, priorArtifact, photos }));
 
     let made: Awaited<ReturnType<WorktreeOps['createRunWorktree']>>;
     try {
@@ -531,8 +575,35 @@ export class FlowEngine extends EventEmitter {
       for (const id of skipped) r.steps[id].status = 'skipped';
       if (prior) r.artifacts.push(prior);
     });
+    this.deps.photos.dropPending(photos);
     this.wake(runId);
     return started;
+  }
+
+  // Copies are made just before the record names them, and go again when it could not be written.
+  private withCopies<T>(runId: string, photos: Photo[], write: () => T): T {
+    if (photos.length === 0) return write();
+    this.deps.photos.copy(runId, photos);
+    try {
+      return write();
+    } catch (err) {
+      this.deps.photos.dropCopies(runId, photos);
+      throw err;
+    }
+  }
+
+  private pendingPhotos(ids: string[] | undefined): Photo[] {
+    const photos = this.deps.photos.pending(ids);
+    if (photos.some(({ id }) => this.claimedPhotos.has(id))) throw conflict('다른 실행에서 사용 중인 사진이 들어 있음. 잠시 뒤 다시 시도해야 함');
+    return photos;
+  }
+
+  // A pending file can outlast its message. Sent again, its copy would take the place of the first one.
+  private unsentPhotos(run: FlowRun, ids: string[] | undefined): Photo[] {
+    const photos = this.pendingPhotos(ids);
+    const sent = new Set(photosOf(run).map(({ id }) => id));
+    if (photos.some(({ id }) => sent.has(id))) throw bad('이미 보낸 사진이 들어 있음. 빼거나 다시 붙여야 함');
+    return photos;
   }
 
   private sourceKey({ repoId, repoPath }: Source): string {
@@ -612,6 +683,7 @@ export class FlowEngine extends EventEmitter {
       await this.undoStart(runId);
       return this.mustGet(runId);
     }
+    this.deps.photos.dropPending(opening.photos);
     this.wake(runId);
     return started;
   }
@@ -766,22 +838,26 @@ export class FlowEngine extends EventEmitter {
     return [this.creating, this.busy, this.loops, this.conductorQueue, this.judgments, this.calls].some((work) => work.size > 0);
   }
 
-  async chatSend(runId: string, nodeId: string, text: string, visit?: number): Promise<void> {
+  async chatSend(runId: string, nodeId: string, text: string, visit?: number, photoIds?: string[]): Promise<void> {
     const release = this.acquire(runId);
     try {
       const run = this.openRun(runId);
+      const photos = this.unsentPhotos(run, photoIds);
       const step = this.chatStepOf(run, nodeId, visit);
-      if (typeof text !== 'string' || isBlank(text)) throw bad('메시지가 비어 있음');
+      if (typeof text !== 'string' || (isBlank(text) && photos.length === 0)) throw bad('메시지가 비어 있음');
       if (step.status === 'running') throw conflict('AI 답을 기다리는 중');
       if (run.current !== nodeId || step.pause?.kind !== 'chat') throw conflict('대화를 기다리는 중이 아님');
       const problems = this.nodeProblems(run, nodeId);
-      this.write(runId, (r) => {
+      this.withCopies(runId, photos, () => this.write(runId, (r) => {
         const s = r.steps[nodeId];
-        r.chat.push({ nodeId, role: 'user', text, at: this.deps.now(), attemptId: '' });
+        r.chat.push({
+          nodeId, role: 'user', text: isBlank(text) ? '' : text, at: this.deps.now(), attemptId: '', ...(photos.length > 0 && { photos }),
+        });
         delete s.pause;
         s.status = 'running';
         r.status = 'running';
-      });
+      }));
+      this.deps.photos.dropPending(photos);
       if (problems.length > 0) this.pauseStep(runId, nodeId, { kind: 'failure', error: problems.join('\n'), permission: true });
       else this.wake(runId);
     } finally {
@@ -1126,6 +1202,7 @@ export class FlowEngine extends EventEmitter {
   private decideNow(runId: string, d: DecisionInput, by?: 'conductor'): void {
     const run = this.getRun(runId);
     if (!isRecord(d) || !isSafeId(d.nodeId) || !Number.isInteger(d.visit)) throw bad('결정 형식이 올바르지 않음');
+    if (d.photos !== undefined && (d.action !== 'reject' || d.taskId !== undefined)) throw bad('사진은 고칠 점에만 붙일 수 있음');
     if (d.taskId !== undefined) {
       this.decideTask(runId, run, d, by);
       return;
@@ -1175,6 +1252,7 @@ export class FlowEngine extends EventEmitter {
         break;
       }
       case 'reject': {
+        const photos = this.unsentPhotos(run, d.photos);
         if (pause.kind !== 'approve') throw bad('승인을 기다리는 단계가 아님');
         if (d.artifactVersion !== undefined && d.artifactVersion !== pause.artifactVersion) throw conflict('반려하려는 산출물 버전이 다름');
         if (typeof d.comment !== 'string' || isBlank(d.comment)) throw bad('반려 사유가 비어 있음');
@@ -1182,24 +1260,25 @@ export class FlowEngine extends EventEmitter {
         const problem = this.reworkTargetProblem(run, d.nodeId, target, ['chat', 'write', 'implement']);
         if (problem) throw bad(problem);
         if (resumeBlocked()) return;
-        this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target!, { ...record, reworkTo: target }));
+        const rejection = { ...record, reworkTo: target, artifactId: pause.artifactId, ...(photos.length > 0 && { photos }) };
+        this.withCopies(runId, photos, () => this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target!, rejection)));
+        this.deps.photos.dropPending(photos);
         break;
       }
       case 'proceed': {
         if (pause.kind !== 'review_exhausted') throw bad('리뷰 재작업 소진 정지가 아님');
         if (resumeBlocked()) return;
+        const round = roundOf(run, d.nodeId, pause.taskId);
         this.write(runId, (r) => {
           consume(r);
           const s = r.steps[d.nodeId];
+          letRestBe(s, pause, by, round, pause.taskId);
           if (pause.taskId !== undefined) {
             if (!s.tasksDone.includes(pause.taskId)) s.tasksDone.push(pause.taskId);
             delete s.taskRework[pause.taskId]?.pendingFix;
             delete s.taskRework[pause.taskId]?.recheckOf;
             s.status = 'running';
           } else {
-            const reason = by && pause.opinion?.reason;
-            if (s.ruled) s.ruled = s.ruled.map((left) => (left.action === 'keep' ? left
-              : { finding: left.finding, action: 'keep', ...(reason && !isBlank(reason) && { reason }), by: by ? '지휘자' : '사람' }));
             s.status = 'done';
             s.endedAt = this.deps.now();
           }
@@ -1242,20 +1321,19 @@ export class FlowEngine extends EventEmitter {
       case 'rule_findings': {
         if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
         const rulings = rulingsOf(d.rulings, pause.findings);
-        const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
-        const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, this.deps.now());
-        const keepRuling = (r: FlowRun) => {
-          if (reviewTargetOf(r.definition, node) !== 'artifact') return;
-          // Without the conductor's dupOf: a person keeps a duplicate on purpose.
-          const ruled = pause.findings.map(({ id }) => ({ id: id!, action: rulings[id!] }));
-          recordRuled(r.steps[d.nodeId], pause.findings, ruledBy(pause.findings, ruled, '사람'));
-        };
+        const { items, fix: fixes, repeats } = settleRulings(pause.findings, pause.rulings, rulings);
+        const answer = { rulings, ...(repeats > 0 && { repeats }), ...(d.via && { via: d.via }) };
+        // Read before the write: reworkInPlace puts away the review document that counts the round.
+        const round = roundOf(run, d.nodeId, pause.taskId);
+        const keepRuling = (r: FlowRun) => saveRulings(r.steps[d.nodeId], { items, by: '사람', round, taskId: pause.taskId });
+        const logPerson = (r: FlowRun) => logPersonRuling(r, d.nodeId, pause.taskId, rulings, repeats, this.deps.now());
         if (pause.taskId !== undefined) {
           if (fixes.length > 0 && resumeBlocked()) return;
           const taskId = pause.taskId;
           const max = taskReviewOf(node.implement)?.maxRework ?? 2;
           this.write(runId, (r) => {
-            consume(r, { rulings });
+            consume(r, answer);
+            keepRuling(r);
             const s = r.steps[d.nodeId];
             if (fixes.length > 0) {
               queueTaskFix(s, taskId, fixes, max);
@@ -1276,7 +1354,7 @@ export class FlowEngine extends EventEmitter {
           const exhausted = step.reworkCount >= (node.review?.maxRework ?? 2) + step.reworkExtra;
           this.write(runId, (r) => {
             keepRuling(r);
-            this.reworkInPlace(r, d.nodeId, target!, { ...record, comment: findingsText(fixes), reworkTo: target, rulings });
+            this.reworkInPlace(r, d.nodeId, target!, { ...record, comment: findingsText(fixes), reworkTo: target, ...answer });
             const s = r.steps[d.nodeId];
             s.reworkCount += 1;
             if (exhausted) s.reworkExtra += 1;
@@ -1284,7 +1362,7 @@ export class FlowEngine extends EventEmitter {
           });
         } else {
           this.write(runId, (r) => {
-            consume(r, { rulings });
+            consume(r, answer);
             keepRuling(r);
             const s = r.steps[d.nodeId];
             s.status = 'done';
@@ -1619,6 +1697,7 @@ export class FlowEngine extends EventEmitter {
         delete s.taskThreads?.[taskId];
         delete t.stage;
         s.taskRework[taskId] = { count: 0, extra: 0 };
+        delete s.taskRuled?.[taskId];
         delete s.reviewRounds?.[taskId];
         (s.taskEvents ??= []).push({ at: this.deps.now(), taskId, kind: 'rework', detail: String(t.conflictRounds) });
       });
@@ -1629,7 +1708,9 @@ export class FlowEngine extends EventEmitter {
         answerStray(s, pause, true, taskId);
       });
     } else if (d.action === 'proceed' && pause.kind === 'review_exhausted') {
+      const round = roundOf(run, d.nodeId, taskId);
       this.changeTask(runId, d.nodeId, taskId, record, (s, t) => {
+        letRestBe(s, pause, by, round, taskId);
         t.status = 'merge_wait';
         delete t.stage;
         delete s.taskRework[taskId]?.pendingFix;
@@ -1648,7 +1729,7 @@ export class FlowEngine extends EventEmitter {
     } else if (d.action === 'rule_findings') {
       if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
       const rulings = rulingsOf(d.rulings, pause.findings);
-      const fixes = pause.findings.filter((f) => rulings[f.id!] === 'fix');
+      const { items, fix: fixes, repeats } = settleRulings(pause.findings, pause.rulings, rulings);
       if (fixes.length > 0) {
         const stop = this.permissionStop(run, d.nodeId);
         if (stop) {
@@ -1660,7 +1741,10 @@ export class FlowEngine extends EventEmitter {
         }
       }
       const max = taskReviewOf(nodeOf(run.definition, d.nodeId)?.implement)?.maxRework ?? 2;
-      this.changeTask(runId, d.nodeId, taskId, { ...record, rulings }, (s, t, r) => {
+      const round = roundOf(run, d.nodeId, taskId);
+      const answer = { ...record, rulings, ...(repeats > 0 && { repeats }), ...(d.via && { via: d.via }) };
+      this.changeTask(runId, d.nodeId, taskId, answer, (s, t, r) => {
+        saveRulings(s, { items, by: '사람', round, taskId });
         if (fixes.length > 0) {
           queueTaskFix(s, taskId, fixes, max);
           t.status = 'queued';
@@ -1671,7 +1755,7 @@ export class FlowEngine extends EventEmitter {
           delete s.reviewRounds?.[taskId];
           delete s.taskRework[taskId]?.recheckOf;
         }
-        logPersonRuling(r, d.nodeId, taskId, rulings, this.deps.now());
+        logPersonRuling(r, d.nodeId, taskId, rulings, repeats, this.deps.now());
       });
     } else {
       throw bad('이 작업 정지에서 할 수 없는 결정');
@@ -1873,10 +1957,16 @@ export class FlowEngine extends EventEmitter {
   private reworkInPlace(r: FlowRun, decisionNode: string, target: string, decision: Omit<FlowRun['decisions'][number], 'active' | 'at'>): void {
     const order = mainPath(r.definition);
     const range = new Set(order.slice(order.indexOf(target), order.indexOf(decisionNode) + 1));
-    // Read before the artifacts below are put away. A review past decisionNode can hold rulings of an earlier visit.
+    // A review past decisionNode can hold rulings of an earlier visit.
     for (const id of order.slice(order.indexOf(target) + 1)) {
-      const reviewed = r.steps[id]?.ruled && workBefore(r, id);
-      if (reviewed && reviewed.kind !== 'prior' && order.indexOf(target) < order.indexOf(reviewed.nodeId)) delete r.steps[id].ruled;
+      if (nodeOf(r.definition, id)?.kind !== 'review') continue;
+      const s = r.steps[id];
+      if (redoesReviewed(r, id, target)) {
+        delete s.ruled;
+        delete s.rejects;
+      } else if (decision.action === 'reject') {
+        (s.rejects ??= []).push(decision.comment!);
+      }
     }
     for (const id of range) {
       const s = r.steps[id];
@@ -1892,6 +1982,7 @@ export class FlowEngine extends EventEmitter {
         s.tasksDone = [];
         delete s.tasks;
         delete s.taskTiers;
+        delete s.taskRuled;
         delete s.briefNotes;
         delete s.helperNotes;
         delete s.asks;
@@ -2019,6 +2110,7 @@ export class FlowEngine extends EventEmitter {
       case 'done':
         return !!this.tryWrite(runId, live, (r) => {
           const s = r.steps[nodeId];
+          outcome.save?.(s);
           s.status = 'done';
           s.endedAt = this.deps.now();
           delete s.currentAttemptIds;
@@ -2027,7 +2119,7 @@ export class FlowEngine extends EventEmitter {
       case 'pause': {
         const run = this.deps.store.get(runId);
         if (!run) return false;
-        this.pauseStep(runId, nodeId, waitOrFailure(outcome.pause, this.retryBlock(run, nodeId)), live);
+        this.pauseStep(runId, nodeId, waitOrFailure(outcome.pause, this.retryBlock(run, nodeId)), live, outcome.save);
         return false;
       }
       case 'idle': {
@@ -2048,6 +2140,7 @@ export class FlowEngine extends EventEmitter {
       }
       case 'rework':
         return !!this.tryWrite(runId, live, (r) => {
+          outcome.save?.(r.steps[nodeId]);
           this.reworkInPlace(r, nodeId, outcome.to, {
             nodeId, visit: 0, action: 'review_reject', comment: findingsText(outcome.findings), reworkTo: outcome.to,
           });
@@ -2074,9 +2167,10 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private pauseStep(runId: string, nodeId: string, body: PauseBody, guard?: (r: FlowRun) => boolean): void {
+  private pauseStep(runId: string, nodeId: string, body: PauseBody, guard?: (r: FlowRun) => boolean, save?: SaveRulings): void {
     const mutate = (r: FlowRun) => {
       const s = r.steps[nodeId];
+      save?.(s);
       r.pauseSeq += 1;
       s.pause = { ...(body.kind === 'limit_wait' ? openWait(s, body) : body), visit: r.pauseSeq, since: sinceOf(s, body.kind, this.deps.now()) } as Pause;
       s.status = body.kind === 'failure' ? 'failed' : body.kind === 'limit_wait' ? 'limit_wait' : body.kind === 'recovery' ? 'aborted' : 'awaiting';
@@ -2404,6 +2498,12 @@ export class FlowEngine extends EventEmitter {
         return fs.readFileSync(real, 'utf8');
       },
       runFile: (name) => path.join(this.deps.runDir, runId, name),
+      photos: (at) => this.photosText(this.mustGet(runId), at),
+      photoDir: () => this.photoDir(this.mustGet(runId)),
+      photosMissing: () => {
+        const pause = this.photosGone(this.mustGet(runId));
+        return pause && { type: 'pause', pause };
+      },
       command: (id) => this.deps.policy().command(id),
       runCommand: (cmd, vars) => {
         // Not an attempt id, so inspect() and the open-attempt checks never read it as a live call.
@@ -2454,7 +2554,10 @@ export class FlowEngine extends EventEmitter {
       if (!req.registry) this.sideCalls.set(runId, registry);
       const c = await this.startCall(runId, nodeId, {
         roles: setup.roles, limitKind: 'review', role: 'conductor', writes: false, keepThread: true, side: { parent: req.parent },
-        brief: ({ resumed }) => conductorBrief(this.mustGet(runId), req.kind, req.question, { fresh: !resumed }),
+        brief: ({ resumed }) => {
+          const latest = this.mustGet(runId);
+          return conductorBrief(latest, req.kind, req.question, { fresh: !resumed, photos: this.photosText(latest) });
+        },
         threadRef: ref?.model !== undefined && ref.effort !== undefined ? ref : undefined,
         lane: req.lane, taskId: req.taskId, outputSchema: req.schema, timeoutMs: req.timeoutMs, signal: req.signal, onLaunch: req.onLaunch,
       }, { step: live, attempt: live }, registry).finally(() => {
@@ -2463,7 +2566,8 @@ export class FlowEngine extends EventEmitter {
       if (c.type === 'stale') return stale(c.attemptId !== undefined);
       if (c.type === 'pause') {
         const reason = c.pause.kind === 'failure' ? c.pause.error : c.pause.kind === 'limit_wait' ? c.pause.reason : '지휘자 호출 실패';
-        return { ok: false, reason, called: false, refused: c.pause.kind === 'limit_wait' ? 'limit' : 'permission' };
+        const refused = c.pause.kind === 'limit_wait' ? 'limit' : c.pause.kind === 'failure' && !c.pause.permission ? 'photos' : 'permission';
+        return { ok: false, reason, called: false, refused };
       }
       const { result, used } = c;
       const current = this.deps.store.get(runId);
@@ -2489,7 +2593,7 @@ export class FlowEngine extends EventEmitter {
     let launched = false;
     const run = this.mustGet(entry.runId);
     const calling = this.startCall(entry.runId, entry.nodeId, {
-      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, entry.repoId === undefined ? reposSection(run) : taskRepoSection(run, entry.repoId, entry.lane), `# 질문\n${question}`]), writes: false,
+      roles, limitKind: 'review', brief: join([BRIEF_HEAD.helper, this.photosText(run), entry.repoId === undefined ? reposSection(run) : taskRepoSection(run, entry.repoId, entry.lane), `# 질문\n${question}`]), writes: false,
       ...(isMultiRepo(run) && { readDirs: [run.worktree!] }),
       taskId: entry.taskId, repoId: entry.repoId, lane: entry.lane, cwd: entry.cwd, side: { parent: entry.attemptId }, keepThread: false, role: 'helper',
       timeoutMs: how.timeoutMs, signal: how.signal, onLaunch: () => { launched = true; },
@@ -2502,7 +2606,8 @@ export class FlowEngine extends EventEmitter {
     }
     if (c.type === 'pause') {
       const error = c.pause.kind === 'limit_wait' ? `모든 모델이 한도에 막힘: ${c.pause.reason}`
-        : `권한 문제로 부를 수 없음: ${c.pause.kind === 'failure' ? c.pause.error : c.pause.kind}`;
+        : c.pause.kind === 'failure' && !c.pause.permission ? c.pause.error
+          : `권한 문제로 부를 수 없음: ${c.pause.kind === 'failure' ? c.pause.error : c.pause.kind}`;
       return { ok: false, error, called: false };
     }
     if (c.type === 'stale') {
@@ -2530,7 +2635,8 @@ export class FlowEngine extends EventEmitter {
     if (answer === null) reply = { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true };
     else if (answer.ok) reply = { ok: true, answer: answer.text };
     else if ('refused' in answer) {
-      const error = answer.refused === 'limit' ? `모든 모델이 한도에 막힘: ${answer.reason}` : `권한 문제로 부를 수 없음: ${answer.reason}`;
+      const error = answer.refused === 'limit' ? `모든 모델이 한도에 막힘: ${answer.reason}`
+        : answer.refused === 'photos' ? answer.reason : `권한 문제로 부를 수 없음: ${answer.reason}`;
       reply = { ok: false, error, called: false };
     } else if (!answer.called) return { ok: false, error: how.droppedText(), called: false };
     else reply = { ok: false, error: how.cutText() ?? `지휘자 답을 받지 못함: ${answer.reason}`, called: true };
@@ -2713,6 +2819,11 @@ export class FlowEngine extends EventEmitter {
       const changed = roleProblems();
       if (changed.length > 0) return { type: 'pause', pause: this.permissionPause(changed) };
     }
+    // Last before the attempt is recorded, since a file can go while limits and HEAD are read.
+    const latest = this.deps.store.get(runId);
+    if (!live(latest)) return STALE;
+    const gone = this.photosGone(latest);
+    if (gone) return { type: 'pause', pause: gone };
     const attemptId = this.newId();
     const lane = call.lane ?? '';
     const slot = call.slot ?? '';
@@ -2796,8 +2907,10 @@ export class FlowEngine extends EventEmitter {
     const { attemptId, used } = sent;
     let result: AgentResult;
     try {
+      const photoDir = this.photoDir(this.mustGet(runId));
       result = await this.deps.agent({
-        ai: used.ai, model: used.model!, effort: used.effort!, brief: sent.brief, cwd: sent.cwd, readDirs: [sent.docDir, ...(call.readDirs ?? [])],
+        ai: used.ai, model: used.model!, effort: used.effort!, brief: sent.brief, cwd: sent.cwd,
+        readDirs: [sent.docDir, ...(call.readDirs ?? []), ...(photoDir === undefined ? [] : [photoDir])],
         writes: call.writes, fullAccess: call.writes && allowFullAccess, threadRef: sent.threadRef,
         outputSchema: call.outputSchema, timeoutMs: call.timeoutMs ?? TIMEOUT_MS[call.limitKind], signal,
         onProgress: () => {},
@@ -2866,6 +2979,20 @@ export class FlowEngine extends EventEmitter {
       return { type: 'pause', pause: { kind: 'failure', person: true, error: `한도를 무시하고 부른 호출이 실패함: ${result.error ?? CALL_FAILURE.failed}` } };
     }
     return { type: 'ok', attemptId, result, used, index: sent.index };
+  }
+
+  private photosText(run: FlowRun, at?: number): string {
+    return photosSection(run, (photo) => this.deps.photos.file(run.id, photo), { at });
+  }
+
+  private photoDir(run: FlowRun): string | undefined {
+    return photosOf(run).length > 0 ? this.deps.photos.folder(run.id) : undefined;
+  }
+
+  // No AI is called over a photo it cannot open; the person puts the file back and retries.
+  private photosGone(run: FlowRun): PauseBody | null {
+    const files = this.deps.photos.missing(run).map((photo) => this.deps.photos.file(run.id, photo));
+    return files.length === 0 ? null : { kind: 'failure', error: ['붙인 사진 파일이 없음. 파일을 되돌린 뒤 다시 시도해야 함', ...files].join('\n') };
   }
 
   private recordHandle(runId: string, nodeId: string, attemptId: string, h: AgentHandle): void {

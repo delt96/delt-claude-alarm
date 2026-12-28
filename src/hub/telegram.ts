@@ -10,7 +10,9 @@ import { sessionLabel } from '../shared/session-label.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { readAnswers } from '../shared/questions.js';
 import { linkify } from '../shared/links.js';
+import { rulingText, type RulingKeyboard } from './ruling-message.js';
 import type { SentMessages } from './sent-messages.js';
+import type { RulingBot, TelegramRulings } from './telegram-rulings.js';
 
 const TELEGRAM_API = 'https://api.telegram.org/bot';
 const MAX_CHOICE_MESSAGES = 200;
@@ -73,7 +75,7 @@ interface TelegramMessage {
   text?: string;
   caption?: string;
   photo?: TelegramPhotoSize[];
-  reply_to_message?: { message_id: number };
+  reply_to_message?: { message_id: number; reply_markup?: { inline_keyboard?: Array<Array<{ callback_data?: string }>> } };
 }
 
 interface TelegramCallbackQuery {
@@ -92,9 +94,10 @@ interface TelegramUpdate {
 type ReasonKey = 'gone' | 'agyNoMessages' | 'tooLarge' | 'noFile' | 'downloadFailed';
 
 // The part of the token before the colon is the id of the bot, not a secret.
-const sentKey = ({ botToken, chatId }: TelegramConfig, messageId: number): string => `${botToken.split(':')[0]}:${chatId}:${messageId}`;
+const botKey = ({ botToken, chatId }: TelegramConfig): string => `${botToken.split(':')[0]}:${chatId}`;
+const sentKey = (config: TelegramConfig, messageId: number): string => `${botKey(config)}:${messageId}`;
 
-export class TelegramBot {
+export class TelegramBot implements RulingBot {
   private config: TelegramConfig;
   private offset = 0;
   private polling = false;
@@ -121,6 +124,7 @@ export class TelegramBot {
   private questionReplies = new Map<number, { key: string; qid: string }>();
   // Callback: get current sessions list
   public getSessions?: () => SessionInfo[];
+  public rulings?: Pick<TelegramRulings, 'press' | 'owns' | 'ownsButton'>;
   private latestSelection: string | undefined;
   // Keyed by prompt, not by chat: buttons from an older prompt must still send that prompt's message.
   private selections = new Map<string, PendingSelection>();
@@ -149,6 +153,30 @@ export class TelegramBot {
     const { config } = this;
     const result = await this.sendMessage(this.fit((body) => `<b>${this.escHtml(title)}</b>\n${this.escHtml(body)}`, message));
     if (result?.message_id) this.routineNotices?.add(sentKey(config, result.message_id));
+  }
+
+  get key(): string {
+    return botKey(this.config);
+  }
+
+  async sendRuling(html: string, keyboard: RulingKeyboard): Promise<number | null> {
+    const { config } = this;
+    const sent = await this.sendMessage(html, undefined, { inline_keyboard: keyboard });
+    if (!sent?.message_id) return null;
+    this.routineNotices?.add(sentKey(config, sent.message_id));
+    return sent.message_id;
+  }
+
+  editRuling(messageId: number, html: string, keyboard: RulingKeyboard | null): Promise<boolean> {
+    return this.editMessageText(this.config.chatId, messageId, html, keyboard ? { inline_keyboard: keyboard } : undefined);
+  }
+
+  answerPress(queryId: string, text?: string): Promise<void> {
+    return this.answerCallbackQuery(queryId, text);
+  }
+
+  expirePress(queryId: string, messageId?: number): Promise<void> {
+    return this.expireButtons(queryId, this.config.chatId, messageId);
   }
 
   private rememberSession(messageId: number, sessionId: string): void {
@@ -276,9 +304,19 @@ export class TelegramBot {
     // Only process messages from the configured chat
     if (String(msg.chat.id) !== String(this.config.chatId)) return;
 
-    if (msg.reply_to_message && this.routineNotices?.has(sentKey(this.config, msg.reply_to_message.message_id))) {
-      await this.sendMessage(this.t('routine.answerThere'));
-      return;
+    // Before the routine notices: a ruling message is one of those too.
+    const reply = msg.reply_to_message;
+    if (reply) {
+      const buttons = reply.reply_markup?.inline_keyboard?.flat()
+        .flatMap(({ callback_data }) => callback_data?.startsWith('rf:') ? [callback_data] : []) ?? [];
+      if (this.rulings?.owns(reply.message_id) || buttons.some((data) => this.rulings?.ownsButton(data, this.key))) {
+        await this.sendMessage(rulingText(this.language(), 'useButtons'));
+        return;
+      }
+      if (buttons.length > 0 || this.routineNotices?.has(sentKey(this.config, reply.message_id))) {
+        await this.sendMessage(this.t('routine.answerThere'));
+        return;
+      }
     }
 
     const hasPhoto = msg.photo && msg.photo.length > 0;
@@ -749,6 +787,11 @@ export class TelegramBot {
     if (!query.data) return;
     if (String(query.message?.chat.id) !== String(this.config.chatId)) return;
 
+    if (query.data.startsWith('rf:') && this.rulings) {
+      await this.rulings.press({ queryId: query.id, data: query.data, messageId: query.message?.message_id, bot: this });
+      return;
+    }
+
     if (query.data.startsWith('sel:')) {
       await this.handleSessionSelectCallback(query);
       return;
@@ -820,7 +863,7 @@ export class TelegramBot {
     }
   }
 
-  private async answerCallbackQuery(callbackQueryId: string, text: string): Promise<void> {
+  private async answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
     try {
       await fetch(`${this.apiUrl}/answerCallbackQuery`, {
         method: 'POST',
@@ -832,9 +875,13 @@ export class TelegramBot {
     }
   }
 
-  private async expire(query: TelegramCallbackQuery): Promise<void> {
-    await this.answerCallbackQuery(query.id, this.t('expired'));
-    if (query.message) await this.removeButtons(query.message.chat.id, query.message.message_id);
+  private expire(query: TelegramCallbackQuery): Promise<void> {
+    return this.expireButtons(query.id, query.message?.chat.id ?? this.config.chatId, query.message?.message_id);
+  }
+
+  private async expireButtons(queryId: string, chatId: number | string, messageId?: number): Promise<void> {
+    await this.answerCallbackQuery(queryId, this.t('expired'));
+    if (messageId !== undefined) await this.removeButtons(chatId, messageId);
   }
 
   private async removeButtons(chatId: number | string, messageId: number): Promise<void> {
@@ -850,16 +897,22 @@ export class TelegramBot {
   }
 
   // Telegram drops the buttons of an edited message unless reply_markup is sent again.
-  private async editMessageText(chatId: number | string, messageId: number, text: string, replyMarkup?: { inline_keyboard: InlineKeyboard }): Promise<void> {
+  private async editMessageText(chatId: number | string, messageId: number, text: string, replyMarkup?: { inline_keyboard: InlineKeyboard }): Promise<boolean> {
     try {
-      await fetch(`${this.apiUrl}/editMessageText`, {
+      const res = await fetch(`${this.apiUrl}/editMessageText`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, parse_mode: 'HTML', ...(replyMarkup ? { reply_markup: replyMarkup } : {}) }),
       });
+      if (res.ok) return true;
+      const err = await res.text();
+      // Telegram refuses an edit to what the message already reads.
+      if (err.includes('message is not modified')) return true;
+      logger.warn(`Telegram editMessageText failed: ${res.status} ${err}`);
     } catch (err) {
       logger.warn(`Telegram editMessageText error: ${(err as Error).message}`);
     }
+    return false;
   }
 
   private escHtml(s: string): string {

@@ -5,7 +5,7 @@ import { isIPv4 } from 'node:net';
 export const SESSION_COOKIE = 'ca_session';
 const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
 
-export type RequestLike = { headers: http.IncomingHttpHeaders; url?: string };
+export type RequestLike = { headers: http.IncomingHttpHeaders; url?: string; method?: string };
 
 export function safeEqual(a: string | null | undefined, b: string): boolean {
   if (typeof a !== 'string') return false;
@@ -73,6 +73,12 @@ export function isCrossOrigin(req: RequestLike): boolean {
 
 export function isJsonRequest(req: RequestLike): boolean {
   return String(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json');
+}
+
+// The one POST that is not JSON. Another site cannot send this type without a preflight, so the JSON rule still holds.
+export function isPhotoUpload(req: RequestLike, pathname: string): boolean {
+  return req.method === 'POST' && pathname === '/api/flows/photos'
+    && String(req.headers['content-type'] ?? '').toLowerCase() === 'application/octet-stream';
 }
 
 export function isSecureRequest(req: RequestLike): boolean {

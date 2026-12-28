@@ -4,17 +4,22 @@ const refusalOf = ({ status }, answer) => (answer?.error ? { text: answer.error 
 
 // Resolves to what the hub answered. When it refused or could not be reached, error says why: { text } in the words of the
 // hub, or { key, params } for a text of the page, which is put into words only when it is drawn. A refusal also has status.
-export async function request(url, body) {
-  const res = await fetch(url, body && {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  }).catch(() => null);
+async function answerOf(url, init) {
+  const res = await fetch(url, init).catch(() => null);
   if (!res) return { error: { key: 'common.offline' } };
   const answer = await res.json().catch(() => null);
   if (res.ok && answer && !answer.error) return answer;
   return { ...answer, error: refusalOf(res, answer), status: res.status };
 }
+
+export const request = (url, body) => answerOf(url, body && {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+// The bytes of a file as they are: the hub takes a photo only as this type.
+export const upload = (url, file) => answerOf(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
 
 // The same for a document, which comes as plain text: { text } or { error }.
 export async function requestText(url) {

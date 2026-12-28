@@ -63,6 +63,11 @@ export const HUB_TEXT = {
   'routine.done': ['끝났습니다', 'Finished'],
   'routine.answerThere': ['작업 루틴에는 대시보드에서 답하세요.', 'Answer routines in the dashboard.'],
   'routine.repos': ['{repo} 외 {n}개', '{repo} and {n} more'],
+  'routine.round': ['{n}회차', 'round {n}'],
+  'routine.task': ['작업 {id}', 'task {id}'],
+  'routine.newFindings': ['새 지적 {n}건', 'new findings: {n}'],
+  'routine.findings': ['지적 {n}건', 'findings: {n}'],
+  'routine.keptFindings': ['이미 두기로 한 지적 {n}건', 'already kept: {n}'],
   'preset.flow': ['오케스트레이션', 'Orchestration'],
   'preset.design-then-implement': ['설계 후 바로 구현', 'Design, then implement'],
 } as const satisfies Record<string, readonly [ko: string, en: string]>;
