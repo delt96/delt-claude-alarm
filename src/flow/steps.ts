@@ -5,7 +5,7 @@ import { mainPath, reviewTargetOf } from './definition.js';
 import { GUIDE_MARK, GUIDE_RULE, countProblems, findingsText, settleRulings } from './guide.js';
 import { jobStep } from './job.js';
 import type { MadeWork } from './job-decisions.js';
-import { pushReport } from './job-result.js';
+import { lostNow, pushReport, type LostNow } from './job-result.js';
 import { earlierSection, judgeSection, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
 import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
@@ -41,7 +41,7 @@ export type SaveRulings = (step: StepState) => void;
 export type StepOutcome =
   | { type: 'done'; save?: SaveRulings }
   | { type: 'pause'; pause: PauseBody; save?: SaveRulings }
-  | { type: 'fail'; error: string }
+  | { type: 'fail'; error: string; note?: string } // note: what the reason has to say as well when onFail skips the step.
   | { type: 'rework'; to: string; findings: ReviewFinding[]; save?: SaveRulings }
   | { type: 'skip'; visit: number; detail: string } // As a person chose at the stop of that visit.
   // The push was approved for something else than what is there now. made: by repository, what its calls had committed until then.
@@ -1757,7 +1757,7 @@ function usage(snap: LimitSnapshot | undefined, window: 'fiveHour' | 'sevenDay')
 const REPORT_GRAPH_WIDTH = 40;
 
 // sent: the commits of the run that are on the remote.
-type RepoResult = Pick<RunWork, 'commits' | 'notes'> & { stat: string; sent: CommitLine[] };
+type RepoResult = Pick<RunWork, 'commits' | 'notes'> & { stat: string; sent: CommitLine[]; lost?: LostNow[] };
 
 function resultLines({ commits, stat }: RepoResult, heading: string): string[] {
   return [`${heading} 커밋 (${commits.length})`, '', commitLines(commits), '', `${heading} 변경 요약`, '', '```', stat.trimEnd() || '(변경 없음)', '```', ''];
@@ -1848,7 +1848,7 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>, p
     ]), '');
   }
   out.push(
-    ...pushReport(run, Object.fromEntries(Object.entries(results).map(([repoId, { sent }]) => [repoId, sent]))),
+    ...pushReport(run, Object.fromEntries(Object.entries(results).map(([repoId, { sent }]) => [repoId, sent])), Object.values(results).flatMap(({ lost = [] }) => lost)),
     ...keptLines(run),
     '## 한도 (계정 값)',
     '',
@@ -1865,7 +1865,9 @@ async function repoResult(ctx: StepContext, repo: StepRepo, statOf: (worktree: s
   const { from, commits, notes } = await runWork(ctx, repo);
   const known = findRepo(ctx.run(), repo.repoId)!;
   const sent = known.pushed === undefined ? [] : await ctx.remote.runCommits(repo.worktree, known, known.pushed);
-  return { commits, notes, sent, stat: await statOf(repo.worktree, from) };
+  // Of every pass, also those that were redone.
+  const lost = await lostNow(ctx, ctx.run().decisions.flatMap((decision) => decision.lost ?? []).filter(({ repoId }) => repoId === repo.repoId));
+  return { commits, notes, sent, lost, stat: await statOf(repo.worktree, from) };
 }
 
 async function reportStep(ctx: StepContext): Promise<StepOutcome> {

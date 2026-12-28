@@ -14,7 +14,7 @@ import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { countProblems, settleRulings } from './guide.js';
 import {
-  answerJob, askedOf, endDetail, fixFindings, keepPass, leaveFindings, letBe, letBeDetail, requireChoice, retryJob, settleMerged, skipNote, skipReason,
+  answerJob, askedOf, endDetail, fixFindings, keepPass, leaveFindings, letBe, letBeRecord, requireChoice, retryJob, settleMerged, skipNote, skipReason,
 } from './job-decisions.js';
 import { approvalBefore, approvalOf, canReworkTo, isPush, mergeReviewerBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { clearMcpFiles } from './job-tools.js';
@@ -1516,7 +1516,7 @@ export class FlowEngine extends EventEmitter {
         if (pause.kind === 'job') {
           requireChoice(pause, 'continue');
           if (resumeBlocked()) return;
-          goOn((s) => letBe(s.job!, pause), { detail: letBeDetail(run, step.job!, pause) });
+          goOn((s) => letBe(s.job!, pause), letBeRecord(run, step.job!, pause));
           break;
         }
         if (pause.kind !== 'repo_changed') throw bad('원본 변경 정지가 아님');
@@ -2355,9 +2355,11 @@ export class FlowEngine extends EventEmitter {
           retries.set(nodeId, (retries.get(nodeId) ?? 0) + 1);
           return true;
         }
+        const { note } = outcome;
         let { error } = outcome;
         if (onFail.mode === 'skip' && !blocked && !this.skipRefusal(run, nodeId, undefined)) {
-          const detail = skipNote(nodeOf(run.definition, nodeId)!, `실패해 자동으로 건너뜀(${firstLine(error)})`, run.steps[nodeId].job);
+          const reason = skipNote(nodeOf(run.definition, nodeId)!, `실패해 자동으로 건너뜀(${firstLine(error)})`, run.steps[nodeId].job);
+          const detail = note === undefined ? reason : `${reason} · ${note}`;
           const unsaved = this.skipStep(runId, nodeId, { visit: 0, detail, by: 'auto' });
           if (unsaved === null) return true;
           error = `${error}\n${unsaved}`;

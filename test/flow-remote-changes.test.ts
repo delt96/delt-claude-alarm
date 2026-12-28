@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readRemote, readTarget, remoteChanges } from '../src/flow/remote.js';
+import { readRemote, readTarget, remoteChanges, revivedCommits } from '../src/flow/remote.js';
 import { commitFile, git } from './helpers/flow-worktree-fixture.js';
 import { refusingServer, setupRemote } from './helpers/flow-remote-fixture.js';
 
@@ -42,6 +42,15 @@ test('commits that the remote had and has no more are lost', async (t) => {
   git(fx.wt, 'push', '-q', '--force', 'origin', 'HEAD:refs/heads/main');
   assert.deepEqual((await remoteChanges(fx.wt, { ...at, held: theirs, now: fx.remote() })).lost, [{ hash: theirs, subject: 'team: team.txt' }]);
   assert.deepEqual((await remoteChanges(fx.wt, { ...at, held: theirs })).lost, []);
+});
+
+test('the commits that would come back are told from where the remote once was, as far as that is still known', async (t) => {
+  const fx = await setupRemote(t);
+  const [base, once] = [fx.base, fx.commit('more.txt', 'more\n', 'more work')];
+  fx.commit('last.txt', 'last\n', 'last work');
+  const revived = async (there: string[], former: string[]) => subjects(await revivedCommits(fx.wt, fx.head(), there, former));
+  assert.deepEqual(await revived([base], [base, once, 'f'.repeat(40)]), ['own work', 'more work']);
+  assert.deepEqual([await revived([base], [base]), await revived([once], [once]), await revived([fx.head()], [once])], [[], [], []]);
 });
 
 test('what a step has made after the approval is told apart from what it took over', async (t) => {

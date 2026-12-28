@@ -44,8 +44,8 @@ describe('commits that are gone from the remote', { concurrency: 4 }, () => {
     assert.deepEqual([run.status, fx.jobCalls().length], ['done', 2], JSON.stringify(run.steps.push.pause));
     const short = theirs.slice(0, 12);
     assert.equal(run.decisions.find(({ action }) => action === 'continue')!.detail, '원격에서 사라진 커밋을 두고 진행: be(origin main, 커밋 1개: ' + short + ')');
-    assert.ok(jobDocOf(fx, run, 'push').includes('- be: origin main에서 1개\n  - ' + short + ' team: team.txt'), jobDocOf(fx, run, 'push'));
-    assert.match(reportOf(fx, run), /### 원격에서 사라진 커밋\n[^#]*- be: origin main에서 1개\n {2}- [0-9a-f]{12} team: team\.txt/);
+    assert.ok(jobDocOf(fx, run, 'push').includes('- be: origin main에서 1개, 지금도 원격에 없음\n  - ' + short + ' team: team.txt'), jobDocOf(fx, run, 'push'));
+    assert.match(reportOf(fx, run), /### 원격에서 사라진 커밋\n[^#]*- be: origin main에서 1개, 지금도 원격에 없음\n {2}- [0-9a-f]{12} team: team\.txt/);
   });
 
   test('in a step that does not push, before commits that went up without an approval', async (t) => {
@@ -67,7 +67,7 @@ describe('commits that are gone from the remote', { concurrency: 4 }, () => {
     const run = await fx.goOn('test');
     approvalOf(run);
     assert.equal(fx.jobCalls().length, 1);
-    assert.match(jobDocOf(fx, run), /## 원격에서 사라진 커밋\n.*\n- fe: origin main에서 1개\n {2}- [0-9a-f]{12} team: two\.txt/);
+    assert.match(jobDocOf(fx, run), /## 원격에서 사라진 커밋\n.*\n- fe: origin main에서 1개, 지금도 원격에 없음\n {2}- [0-9a-f]{12} team: two\.txt/);
   });
 
   test('commits that came up during the step count as well, and an abort names them', async (t) => {

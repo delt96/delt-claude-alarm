@@ -13,8 +13,9 @@ export type PushPreview = {
   repos: Array<{
     // remote: null where it could not be read. What goes up is then counted from the commits known to be there.
     repoId: string; target: RepoTarget; head: string; remote: string | null; error?: string; status: PushStatus;
-    // before: those of commits that were there before the run, listed only here. Both are empty where nothing goes up.
-    commits: CommitLine[]; before: CommitLine[]; newUpstream: CommitLine[];
+    // before: those from before the run, listed only here. Both are empty where nothing goes up. revived: listed in neither, commits that
+    // the remote once had and has no more, so that this push would bring them back.
+    commits: CommitLine[]; before: CommitLine[]; revived?: CommitLine[]; newUpstream: CommitLine[];
     unfinished?: Unfinished; // The push cannot be approved while a repository has it.
   }>;
 };
@@ -79,25 +80,43 @@ async function readRepo({ wt, remote }: Ops, run: FlowRun, repo: RunRepo): Promi
 
 const readRepos = (ops: Ops, run: FlowRun) => Promise.all(runRepos(run).map((repo) => readRepo(ops, run, repo)));
 
-/** The commits that were on the remote whenever the run, or the user, has read it */
-async function knownThere({ remote }: Ops, run: FlowRun, { repo, target, worktree }: RepoNow): Promise<string[]> {
+/**
+ * former: where the remote branch was whenever the run, or the user, has read it. there: those of them that it is not known to have lost,
+ * which is all there is to go by while it cannot be read.
+ */
+async function knownTips(remote: RemoteOps, run: FlowRun, repo: RunRepo): Promise<{ former: string[]; there: string[] }> {
   const { repoId, mergedUpstream, pushed } = repo;
-  const read = Object.values(run.steps).flatMap(({ job }) => [job?.startRemotes?.[repoId], job?.push?.find((push) => push.repoId === repoId)?.remote]);
-  const known = [...read, mergedUpstream, pushed, await remote.trackedCommit(worktree, target)];
-  return [...new Set(known.filter((commit): commit is string => typeof commit === 'string'))];
+  const read = Object.values(run.steps).flatMap(({ job }) =>
+    [job?.startRemotes?.[repoId], job?.remotes?.[repoId], job?.push?.find((push) => push.repoId === repoId)?.remote]);
+  const seen = run.decisions.map((decision) => decision.seen?.[repoId]?.remote);
+  const lost = run.decisions.flatMap((decision) => decision.lost ?? []).filter((one) => one.repoId === repoId).flatMap(({ commits }) => commits.map(({ hash }) => hash));
+  const known = [...read, ...seen, mergedUpstream, pushed, await remote.trackedCommit(repo.worktree!, repo.target!)]
+    .filter((commit): commit is string => typeof commit === 'string');
+  return { former: [...new Set([...known, ...lost])], there: [...new Set(known)].filter((commit) => !lost.includes(commit)) };
+}
+
+/** The commits that a push of head would bring back to the remote. now: where it is, or undefined where that is not known. */
+export async function revivedBy(remote: RemoteOps, run: FlowRun, repo: RunRepo, head: string, now: string | undefined): Promise<{ there: string[]; revived: CommitLine[] }> {
+  const { former, there: known } = await knownTips(remote, run, repo);
+  const there = now === undefined ? known : [now];
+  return { there, revived: await remote.revivedCommits(repo.worktree!, head, there, former) };
 }
 
 async function previewRepo(ops: Ops, run: FlowRun, now: RepoNow): Promise<PushPreview['repos'][number]> {
   const { remote } = ops;
   const { repo, target, worktree, head, read, unfinished } = now;
   const { status, error } = await remote.pushOf(worktree, repo, head, read);
-  const there = read.ok ? [read.commit] : await knownThere(ops, run, now);
   const base = repo.baseCommit!;
-  const [commits, before] = status === 'none' ? [[], []]
-    : await Promise.all([remote.aheadOf(worktree, head, [...there, base]), remote.aheadOf(worktree, base, there)]);
+  const goesUp = async () => {
+    const { there, revived } = await revivedBy(remote, run, repo, head, read.ok ? read.commit : undefined);
+    const once = new Set(revived.map(({ hash }) => hash));
+    const [commits, before] = await Promise.all([remote.aheadOf(worktree, head, [...there, base]), remote.aheadOf(worktree, base, there)]);
+    const never = (found: CommitLine[]) => found.filter(({ hash }) => !once.has(hash));
+    return { commits: never(commits), before: never(before), ...(revived.length > 0 && { revived }) };
+  };
   return {
     repoId: repo.repoId, target, head, remote: read.ok ? read.commit : null, ...(read.ok ? {} : { error: error ?? read.error }), status,
-    commits, before, newUpstream: read.ok ? await remote.aheadOf(worktree, read.commit, [head]) : [],
+    ...(status === 'none' ? { commits: [], before: [] } : await goesUp()), newUpstream: read.ok ? await remote.aheadOf(worktree, read.commit, [head]) : [],
     ...(unfinished && { unfinished }),
   };
 }

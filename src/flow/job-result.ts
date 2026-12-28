@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { logger } from '../shared/logger.js';
+import { mainPath } from './definition.js';
 import { isPush } from './job-rules.js';
-import { recordedCommits, runRepos } from './run-repos.js';
+import { findRepo, recordedCommits, runRepos } from './run-repos.js';
 import { commitLines, join, messageOf, short, type StepContext } from './steps.js';
-import type { ArtifactRecord, FlowRun, JobAnswer, JobState, MergeReview, PushStatus, RepoMerge, RepoPush, RunRepo, StepNode } from './types.js';
+import type { ArtifactRecord, FlowRun, JobAnswer, JobState, LostCommits, MergeReview, PushStatus, RepoMerge, RepoPush, RunRepo, StepNode } from './types.js';
 import type { CommitLine } from './worktree.js';
 
 export const PUSH_NAME: Record<PushStatus, string> = { none: '푸시 안 함', unread: '확인 못 함', pushed: '올라감', not_pushed: '올라가지 않음' };
@@ -37,21 +38,51 @@ function testLines({ tests }: JobAnswer, result: JobAnswer['tests'][number]['res
 
 export const COMMITS_LISTED = 20;
 
-const targetText = ({ target }: Pick<RunRepo, 'target'>) => (target ? `${target.remote} ${target.branch}` : '반영 대상');
+export const targetText = ({ target }: Pick<RunRepo, 'target'>) => (target ? `${target.remote} ${target.branch}` : '반영 대상');
 
 /** The commits below a line that says how many there are of them all */
-function subLines(commits: Array<CommitLine & { unseen?: true }>, count: number): string[] {
+export function subLines(commits: Array<CommitLine & { unseen?: true; back?: true }>, count: number): string[] {
   const more = count - commits.length;
   return [
-    ...commits.map(({ hash, subject, unseen }) => `  - ${short(hash)} ${subject}${unseen ? ' (승인할 때 보지 못한 커밋)' : ''}`),
+    ...commits.map(({ hash, subject, unseen, back }) => `  - ${short(hash)} ${subject}${unseen ? ' (승인할 때 보지 못한 커밋)' : ''}${back ? ' (다시 원격에 있음)' : ''}`),
     ...(more > 0 ? [`  - 외 ${more}개`] : []),
   ];
+}
+
+// gone: those the remote is still without, as it was last read. Absent where that is not known.
+export type LostNow = LostCommits & { gone?: ReadonlySet<string> };
+
+/** Where the last AI task that made a call has found the remote, or undefined when it could not be read then */
+function lastRemote(run: FlowRun, repoId: string): string | undefined {
+  const job = mainPath(run.definition).flatMap((id) => run.steps[id]?.job ?? []).at(-1);
+  return job?.push?.find((push) => push.repoId === repoId)?.remote ?? undefined;
+}
+
+export function lostNow(ctx: StepContext, lost: LostCommits[]): Promise<LostNow[]> {
+  const run = ctx.run();
+  return Promise.all(lost.map(async (one) => {
+    const now = lastRemote(run, one.repoId);
+    if (now === undefined) return one;
+    try {
+      const gone = await ctx.remote.aheadOf(findRepo(run, one.repoId)!.worktree!, one.commits.at(-1)!.hash, [now]);
+      return { ...one, gone: new Set(gone.map(({ hash }) => hash)) };
+    } catch {
+      return one;
+    }
+  }));
+}
+
+function lostLines({ repoId, commits, count, gone }: LostNow, target: string): string[] {
+  const now = !gone ? '지금 원격에 있는지 확인하지 못함' : gone.size === 0 ? '모두 다시 원격에 있음' : gone.size < count ? '일부는 다시 원격에 있음' : '지금도 원격에 없음';
+  const isPart = gone !== undefined && gone.size > 0 && gone.size < count;
+  const rows = commits.map((commit) => (isPart && !gone.has(commit.hash) ? { ...commit, back: true as const } : commit));
+  return [`- ${repoId}: ${target}에서 ${count}개, ${now}`, ...subLines(rows, count)];
 }
 
 type Told = { title: string; note: string; lines: string[] };
 
 /** What happened in these steps beside what was approved: by the kind of it, those of all repositories */
-function besideApproval(run: FlowRun, jobs: JobState[], step: '이' | '푸시'): Told[] {
+function besideApproval(run: FlowRun, jobs: JobState[], lost: LostNow[], step: '이' | '푸시'): Told[] {
   const inOrder = <T extends { repoId: string }>(found: T[], lines: (one: T, target: string) => string[]) => runRepos(run)
     .flatMap((repo) => found.filter(({ repoId }) => repoId === repo.repoId).flatMap((one) => lines(one, targetText(repo))));
   const all: Told[] = [
@@ -61,8 +92,8 @@ function besideApproval(run: FlowRun, jobs: JobState[], step: '이' | '푸시'):
         ({ repoId, commits }, target) => [`- ${repoId}: ${target}에 ${commits.length}개`, ...subLines(commits.slice(0, COMMITS_LISTED), commits.length)]),
     },
     {
-      title: '원격에서 사라진 커밋', note: '이 단계 전이나 도중에 원격에 있었는데 지금은 없는 커밋이다. 누가 지웠는지는 알 수 없고, 사용자가 그대로 두고 진행했다.',
-      lines: inOrder(jobs.flatMap(({ lost = [] }) => lost), ({ repoId, commits, count }, target) => [`- ${repoId}: ${target}에서 ${count}개`, ...subLines(commits, count)]),
+      title: '원격에서 사라진 커밋', note: '누가 지웠는지는 알 수 없고, 사용자가 그대로 두고 진행했다. 지금 있는지는 허브가 마지막으로 읽은 원격에서 확인했다.',
+      lines: inOrder(lost, lostLines),
     },
     {
       title: `승인한 뒤 ${step} 단계에서 만들거나 고친 커밋`, note: '승인할 때 없던 변경이고, 검토하지 않았다.',
@@ -94,7 +125,7 @@ function reviewText({ verdict, findings, noReviewer }: MergeReview): string {
 }
 
 /** What an AI task came to: the answer of the AI beside what the hub has found by itself */
-export function jobDocument(run: FlowRun, node: StepNode): string {
+export function jobDocument(run: FlowRun, node: StepNode, lost: LostNow[]): string {
   const job = run.steps[node.id].job!;
   const { answer, push = [], merges = [], review, mcpProblems = [] } = job;
   const { summary, unchecked, documents } = answer!;
@@ -107,7 +138,7 @@ export function jobDocument(run: FlowRun, node: StepNode): string {
     list('통과한 테스트', testLines(answer!, 'pass')),
     list('문서', documents.map(({ title, path: file }) => `- ${oneLine(title)}: ${file.replace(/[\r\n]+/g, ' ')}`)),
     isPush(node) ? list('허브가 확인한 푸시 상태', push.map(pushLine)) : '',
-    ...besideApproval(run, [job], '이').map(({ title, note, lines }) => list(title, lines, note)),
+    ...besideApproval(run, [job], lost, '이').map(({ title, note, lines }) => list(title, lines, note)),
     list('합친 것', mergeLines(run, merges)),
     list('충돌 검토', [review ? reviewText(review) : ''].filter(Boolean)),
     list('확인하지 못한 원격', unreadLines(push), unreadNote(node)),
@@ -162,7 +193,7 @@ export function copyDocuments(ctx: StepContext, { documents }: JobAnswer): Artif
 const MAY_BE_MIXED = '다른 사람의 커밋이 섞여 있을 수 있음';
 
 /** What went where, for the report. sent: by repository, the commits beyond its base that are on the remote. Empty for a run that pushed nothing. */
-export function pushReport(run: FlowRun, sent: Record<string, CommitLine[]>): string[] {
+export function pushReport(run: FlowRun, sent: Record<string, CommitLine[]>, lost: LostNow[]): string[] {
   const jobsOf = (nodes: StepNode[]) => nodes.flatMap(({ id }) => run.steps[id]?.job ?? []);
   const pushes = jobsOf(run.definition.nodes.filter(isPush));
   const all = jobsOf(run.definition.nodes);
@@ -170,7 +201,7 @@ export function pushReport(run: FlowRun, sent: Record<string, CommitLine[]>): st
   // A call went out that could have pushed, and what an earlier check had found says nothing of it.
   const isUnchecked = pushes.some(({ push }) => push === undefined);
   const repos = runRepos(run);
-  const told = besideApproval(run, all, '푸시').flatMap(({ title, note, lines }) => [`### ${title}`, '', note, '', ...lines, '']);
+  const told = besideApproval(run, all, lost, '푸시').flatMap(({ title, note, lines }) => [`### ${title}`, '', note, '', ...lines, '']);
   if (pushes.length === 0 && repos.every(({ pushed }) => pushed === undefined)) return told.length > 0 ? ['## 푸시', '', ...told] : [];
   const own = new Map(repos.map(({ repoId, mergedPastPush, mergedUnread }) => {
     const all = sent[repoId] ?? [];

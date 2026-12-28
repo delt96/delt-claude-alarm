@@ -2,9 +2,13 @@
 import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rejectsWith } from './helpers/flow-engine-fixture.js';
-import { approvalOf, jobPause, put, seenIn, setupJob, type JobFixture } from './helpers/flow-job-fixture.js';
+import { linearDef, rejectsWith } from './helpers/flow-engine-fixture.js';
+import { FAILED, approvalOf, implementNode, jobNode, jobPause, put, seenIn, setupJob, type JobFixture } from './helpers/flow-job-fixture.js';
 import { git } from './helpers/flow-multi-fixture.js';
+
+const SKIPS = linearDef('skips', [
+  implementNode(), jobNode('test', false, { onFail: { mode: 'skip' } }), { id: 'approve', kind: 'approve', approve: { reworkTo: 'implement' } },
+], [['approve', 'implement']]);
 
 /** Takes the file of the run out of the index only: it stands in the folder as before. */
 const unstage = (fx: JobFixture) => git(fx.wt('be'), 'rm', '-q', '--cached', 'be.txt');
@@ -65,4 +69,20 @@ describe('an AI task that is left out after it threw work of the run away', { co
     approvalOf(await other.goOn('test'));
     assert.equal(detailOf(other, 'skip'), 'AI 작업이 멈춘 뒤 건너뜀(다시 만들까요?)');
   });
+
+  for (const [name, reply, why] of [
+    ['answered', undefined, 'AI 작업이 끝났다고 답했지만 작업 폴더가 끝난 상태가 아님'], ['failed', FAILED, 'AI 호출 실패: 연결이 끊김'],
+  ] as const) {
+    test('so does the reason of the hub when it leaves the step out by itself after a call that ' + name, async (t) => {
+      const fx = setupJob(t, { defs: [SKIPS] });
+      let start = '';
+      await fx.runTo('test', { job: () => {
+        start = fx.head('be');
+        git(fx.wt('be'), 'reset', '-q', '--hard', 'HEAD~1');
+        return reply;
+      } });
+      approvalOf(fx.run());
+      assert.equal(detailOf(fx, 'skip'), '실패해 자동으로 건너뜀(' + why + ') · 단계를 시작할 때의 커밋이 지금 HEAD에 없음: be(' + start.slice(0, 12) + ')');
+    });
+  }
 });

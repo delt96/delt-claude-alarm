@@ -2,6 +2,7 @@
 import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { remoteOps } from '../src/flow/remote.js';
 import { jobDocOf, jobPause, pushed, reportOf, setupJob, approvalOf, type JobFixture } from './helpers/flow-job-fixture.js';
 import { commitFile, git } from './helpers/flow-multi-fixture.js';
 
@@ -63,6 +64,23 @@ describe('commits that nobody approved on the remote', { concurrency: 4 }, () =>
     const run = await fx.goOn('push');
     assert.deepEqual([run.status, run.steps.push.job!.push!.map(({ unapproved }) => unapproved)], ['done', [undefined, undefined]], JSON.stringify(run.steps.push.pause));
     assert.doesNotMatch(jobDocOf(fx, run, 'push') + reportOf(fx, run), /승인하지 않/);
+  });
+
+  test('with the remote unread at the approval, what the merge step had read last is what was there', async (t) => {
+    let down = false;
+    const fx = setupJob(t, { remote: { readRemote: async (...args) => (down ? { ok: false, error: 'offline' } : remoteOps.readRemote(...args)) } });
+    const commit = mine(fx);
+    await fx.runTo('test');
+    down = true;
+    fx.acts.push = () => {
+      down = false;
+      fx.push('be');
+      fx.push('fe');
+    };
+    await fx.approve(fx.run().id);
+    await fx.stopped();
+    const { why, push } = jobPause(fx.run(), 'push');
+    assert.deepEqual([why, push!.map(({ repoId, unapproved }) => [repoId, unapproved!.map(({ hash }) => hash)])], ['pushed_early', [['fe', [commit]]]]);
   });
 
   test('a merge that the step made in a repository without work of the run and pushed', async (t) => {

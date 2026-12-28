@@ -42,10 +42,9 @@ const earlyCommits = (job: JobState, { push = [] }: JobPause): Array<[repoId: st
 
 /** Goes on over what is on the remotes, or gone from them, as it is at this stop: the same is not asked again. */
 export function letBe(job: JobState, pause: JobPause): void {
-  const { why, push = [], lost = [] } = pause;
+  const { why, push = [] } = pause;
   if (why === 'rewritten') {
     job.remotes = { ...job.remotes, ...Object.fromEntries(push.flatMap(({ repoId, remote }) => (remote === null ? [] : [[repoId, remote]]))) };
-    job.lost = [...(job.lost ?? []), ...lost];
     return;
   }
   job.earlyAccepted = { ...job.earlyAccepted, ...Object.fromEntries(earlyCommits(job, pause)) };
@@ -67,11 +66,12 @@ function lostNames(run: FlowRun, lost: LostCommits[]): string {
   }).join(', ');
 }
 
-/** What a person let be: the stop that named it is gone afterwards. */
-export function letBeDetail(run: FlowRun, job: JobState, pause: JobPause): string {
-  if (pause.why === 'rewritten') return `원격에서 사라진 커밋을 두고 진행: ${lostNames(run, pause.lost ?? [])}`;
+/** What a person let be, for the decision: the stop that named it is gone afterwards. */
+export function letBeRecord(run: FlowRun, job: JobState, pause: JobPause): Pick<FlowRun['decisions'][number], 'detail' | 'lost'> {
+  const { why, lost = [] } = pause;
+  if (why === 'rewritten') return { detail: `원격에서 사라진 커밋을 두고 진행: ${lostNames(run, lost)}`, lost };
   const named = earlyCommits(job, pause).map(([repoId, commit]) => `${repoId}(${targetOf(run, repoId)} ${commit.slice(0, 12)})`);
-  return `승인 없이 올라간 커밋을 두고 진행: ${named.join(', ')}`;
+  return { detail: `승인 없이 올라간 커밋을 두고 진행: ${named.join(', ')}` };
 }
 
 /** Why an AI has stopped, in its own words, or null when it has not */

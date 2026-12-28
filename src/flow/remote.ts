@@ -249,6 +249,19 @@ export async function mergeWork(
   return { conflicts, merged, edits };
 }
 
+/**
+ * The commits of head that a push would bring back: there, what the remote has now, is without them, and at one of former it had them.
+ */
+export async function revivedCommits(worktree: string, head: string, there: string[], former: string[]): Promise<CommitLine[]> {
+  const missing = await listCommits(worktree, head, there);
+  const tips = [...new Set(former)].filter((commit) => !there.includes(commit));
+  if (missing.length === 0 || tips.length === 0) return [];
+  // Git may have cleaned up a commit that nothing leads to any more. It is not in head then.
+  const kept = (await Promise.all(tips.map(async (commit) => (await hasCommit(worktree, commit) ? [commit] : [])))).flat();
+  const never = new Set((await listCommits(worktree, head, [...there, ...kept])).map(({ hash }) => hash));
+  return missing.filter(({ hash }) => !never.has(hash));
+}
+
 // start: HEAD as the step began, which in a step that pushes is the approved one, and approval says so. head: HEAD now.
 // before: the remote before the step. held: what the remote was last read to have. now: the remote now. Each is absent where unknown.
 // approved: what may be on the remote, with all that is below it. own: further commits that may not, those of the run or the step.
@@ -312,6 +325,9 @@ export type RemoteOps = {
   aheadOf: typeof aheadOf;
   trackedCommit: typeof trackedCommit;
   remoteChanges: typeof remoteChanges;
+  revivedCommits: typeof revivedCommits;
 };
 
-export const remoteOps: RemoteOps = { readTarget, readRemote, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf, trackedCommit, remoteChanges };
+export const remoteOps: RemoteOps = {
+  readTarget, readRemote, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf, trackedCommit, remoteChanges, revivedCommits,
+};

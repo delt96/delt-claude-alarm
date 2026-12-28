@@ -326,9 +326,7 @@ export type JobState = {
   merges?: RepoMerge[];
   sourceAccepted?: true; // A person chose to go on at repo_changed. Gone once the source folders are taken as they are then.
   earlyAccepted?: Record<string, string>; // The remote commit of each repository where a person went on from an early push.
-  // What a person went on over: the commits of those early pushes, and those that were gone from a remote.
-  unapproved?: Record<string, CommitLine[]>;
-  lost?: LostCommits[];
+  unapproved?: Record<string, CommitLine[]>; // The commits of those early pushes.
   review?: MergeReview; // Once it is here the answer is not reviewed any more.
   fix?: ReviewFinding[]; // For the next call; the answer before it is still here until then.
   fixing?: ReviewFinding[]; // What the answer was to fix, until the folders are found finished.
@@ -501,6 +499,7 @@ export type FlowRun = {
     artifactId?: string; // On a rejection: the document it is about. Absent in runs saved before it was recorded.
     repeats?: number;
     via?: 'telegram';
+    lost?: LostCommits[]; // On going on over commits that were gone from a remote. Kept here since it has to outlast the state of the step.
     // On job_answer, job_retest and approval_lapsed: what the AI had said last, which the step has no more after them.
     asked?: { reason: string | null; tests: JobAnswer['tests'] };
   }>;
