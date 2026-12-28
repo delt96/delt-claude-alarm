@@ -94,6 +94,8 @@ export function pauseActions(step, run) {
       return [act('continue', t('act.continue'), 'decision'), act('abort', t('act.abort'), 'resolve')];
     case 'stray_changes':
       return strayActions(pause, act);
+    case 'needs_person':
+      return [act('tell', t('act.tell'), 'decision'), act('go_without', t('act.go_without'), 'decision'), act('abort', t('act.abort'), 'resolve')];
     case 'review_exhausted':
       return [act('proceed', t('act.proceed'), 'decision'), act('extra_rework', t('act.extra_rework'), 'decision'), act('abort', t('act.abort'), 'resolve')];
     case 'conductor_ask':
@@ -186,6 +188,8 @@ export function taskPauseActions(run, step, taskId) {
       const blocked = taskRetryBlock(step, taskId);
       return [act('retry', t('act.retry'), 'resolve', blocked), ...(blocked ? [act('recheck', t('act.recheckEnd'), 'resolve')] : []), act('abort', t('act.abort'), 'resolve')];
     }
+    case 'needs_person':
+      return [act('tell', t('act.tell'), 'decision'), act('go_without', t('act.go_without'), 'decision'), act('abort', t('act.abort'), 'resolve')];
     case 'review_exhausted':
       return [act('proceed', t('act.proceed'), 'decision'), act('extra_rework', t('act.extra_rework'), 'decision'), act('abort', t('act.abort'), 'resolve')];
     case 'limit_wait':

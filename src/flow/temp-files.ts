@@ -37,8 +37,8 @@ export async function setFilesAside(
     try {
       const file = path.resolve(at.cwd, name);
       if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
-      // The real folder: a link in the worktree can lead out of it.
-      const real = path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
+      // The real path: a link in the worktree can lead out of it, and Git tells names apart by case where Windows does not.
+      const real = fs.realpathSync.native(file);
       const worktree = at.worktrees.map((dir) => fs.realpathSync.native(dir)).find((dir) => within(dir, real) !== null);
       if (worktree === undefined) continue;
       const rel = within(worktree, real)!.split(path.sep).join('/');

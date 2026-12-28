@@ -9,7 +9,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { AGENT_CAPS, jsonFromText, refusedError, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
 import type { FlowCatalog } from './catalog.js';
 import { runAllowedCommand } from './commands.js';
-import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
+import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseAskAnswer, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { settleRulings } from './guide.js';
@@ -35,7 +35,7 @@ import {
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, isWorkDoc, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, isWorkDoc, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure, needAnswersSection, neededSection,
   type AgentCall, type CallResult, type NewArtifact, type PauseBody, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
 import { TEMP_FILES_RULE, leftFilesOf } from './temp-files.js';
@@ -43,7 +43,7 @@ import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
   AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
-  Pause, PauseAt, Photo, RepoTarget, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef,
+  Pause, PauseAt, Photo, RepoTarget, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef, PlanTask, NeedsPause,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
 import { OWNERSHIP_PROBLEM, type WorktreeOps } from './worktree.js';
@@ -95,7 +95,7 @@ export type StartInput = {
 export type DecisionInput = {
   nodeId: string;
   visit: number;
-  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model' | 'commit_changes';
+  action: 'approve' | 'reject' | 'proceed' | 'extra_rework' | 'continue' | 'release' | 'rework_task' | 'rule_findings' | 'loop_more' | 'loop_next_model' | 'commit_changes' | 'tell' | 'go_without';
   artifactVersion?: number;
   comment?: string;
   reworkTo?: string;
@@ -215,6 +215,7 @@ const DEFAULT_WORKTREE: WorktreeOps = {
   removeTaskWorktree: worktreeOps.removeTaskWorktree,
   keepTaskBranch: worktreeOps.keepTaskBranch,
   abortLeftoverMerge: worktreeOps.abortLeftoverMerge,
+  mergeOfOthers: worktreeOps.mergeOfOthers,
   isAncestor: worktreeOps.isAncestor,
   mergeCommitOf: worktreeOps.mergeCommitOf,
   findMerge: worktreeOps.findMerge,
@@ -242,6 +243,14 @@ const earliest = (times: Array<number | null>) => {
   const known = times.flatMap((time) => (time === null ? [] : [time]));
   return known.length > 0 ? Math.min(...known) : null;
 };
+
+// comment: what the person says to the worker, for 'tell' only.
+function answerNeed(s: StepState, { need, without }: NeedsPause, d: DecisionInput, taskId: string | undefined, at: number): void {
+  const text = d.action === 'tell' && typeof d.comment === 'string' && !isBlank(d.comment) ? d.comment.trim() : undefined;
+  (s.needAnswers ??= []).push({
+    ...(taskId !== undefined && { taskId }), need, without, ...(text !== undefined && { text }), ...(d.action === 'go_without' && { goWithout: true as const }), at,
+  });
+}
 
 function isNextPause(pause: Pause | TaskPause | undefined): pause is NextPause {
   return pause?.kind === 'failure' || pause?.kind === 'review_exhausted' || pause?.kind === 'merge_conflict' || pause?.kind === 'loop_max';
@@ -1452,6 +1461,19 @@ export class FlowEngine extends EventEmitter {
         });
         break;
       }
+      case 'tell':
+      case 'go_without': {
+        if (pause.kind !== 'needs_person') throw bad('사용자의 준비를 기다리는 정지가 아님');
+        if (resumeBlocked()) return;
+        this.write(runId, (r) => {
+          consume(r, d.action === 'tell' && d.comment !== undefined ? { comment: d.comment } : {});
+          const s = r.steps[d.nodeId];
+          answerNeed(s, pause, d, pause.taskId, this.deps.now());
+          s.status = 'running';
+          r.status = 'running';
+        });
+        break;
+      }
       case 'commit_changes': {
         if (pause.kind !== 'stray_changes') throw bad('확인할 변경이 있는 정지가 아님');
         requireApprovable(pause);
@@ -1751,6 +1773,19 @@ export class FlowEngine extends EventEmitter {
         delete s.taskRuled?.[taskId];
         delete s.reviewRounds?.[taskId];
         (s.taskEvents ??= []).push({ at: this.deps.now(), taskId, kind: 'rework', detail: String(t.conflictRounds) });
+      });
+    } else if ((d.action === 'tell' || d.action === 'go_without') && pause.kind === 'needs_person') {
+      const stop = this.permissionStop(run, d.nodeId);
+      if (stop) {
+        this.write(runId, (r) => {
+          const s = r.steps[d.nodeId];
+          stop(s, s.tasks![taskId], r);
+        });
+        throw conflict(NOT_APPLIED);
+      }
+      this.changeTask(runId, d.nodeId, taskId, { ...record, ...(d.action === 'tell' && d.comment !== undefined && { comment: d.comment }) }, (s, t) => {
+        answerNeed(s, pause, d, taskId, this.deps.now());
+        t.status = 'queued';
       });
     } else if (d.action === 'commit_changes' && pause.kind === 'stray_changes') {
       requireApprovable(pause);
@@ -2688,6 +2723,7 @@ export class FlowEngine extends EventEmitter {
     let launched = false;
     const answering = this.consult(entry.runId, entry.nodeId, {
       kind: 'ask', question: ['# 물음: 구현 AI의 질문', ...(entry.taskId === undefined ? [] : [`작업: ${entry.taskId}`]), question].join('\n'),
+      schema: CONDUCTOR_SCHEMAS.ask,
       lane: entry.lane, taskId: entry.taskId, registry: entry.registry, timeoutMs: how.timeoutMs, signal: how.signal, parent: entry.attemptId,
       guard: how.live, onLaunch: () => { launched = true; },
     });
@@ -2695,8 +2731,14 @@ export class FlowEngine extends EventEmitter {
     if (answer === null) answering.catch((err) => logger.warn(`flow conductor ask of ${entry.runId} failed after it was cut: ${messageOf(err)}`));
     if (answer === null && !launched) return { ok: false, error: how.droppedText(), called: false };
     let reply: AskReply;
+    let needs: Attempt['needs'];
     if (answer === null) reply = { ok: false, error: how.cutText() ?? ASK_CUT.parent, called: true };
-    else if (answer.ok) reply = { ok: true, answer: answer.text };
+    else if (answer.ok) {
+      const read = parseAskAnswer(answer.value, answer.text);
+      needs = read.needs;
+      reply = { ok: true, answer: read.needs === undefined ? read.answer
+        : `사용자에게 물을 것: ${read.needs.need}\n이 호출에서는 답을 받을 수 없다. 새 일을 시작하지 말고, 만든 파일은 그대로 둔 채 지금까지 한 것과 남은 것을 짧게 적고 끝낸다. 사용자가 답하면 이어서 진행한다.` };
+    }
     else if ('refused' in answer) {
       const error = answer.refused === 'limit' ? `모든 모델이 한도에 막힘: ${answer.reason}`
         : answer.refused === 'photos' ? answer.reason : `권한 문제로 부를 수 없음: ${answer.reason}`;
@@ -2704,8 +2746,11 @@ export class FlowEngine extends EventEmitter {
     } else if (!answer.called) return { ok: false, error: how.droppedText(), called: false };
     else reply = { ok: false, error: how.cutText() ?? `지휘자 답을 받지 못함: ${answer.reason}`, called: true };
     this.logConductor(entry.runId, {
-      nodeId: entry.nodeId, ...(entry.taskId !== undefined && { taskId: entry.taskId }), kind: 'ask', decision: '답함',
-      reason: reply.ok ? firstLine(question.trim()) : reply.error, by: answer?.ok ? answer.by : '지휘자', applied: reply.ok ? 'auto' : 'failed',
+      nodeId: entry.nodeId, ...(entry.taskId !== undefined && { taskId: entry.taskId }), kind: 'ask', decision: needs ? '사용자에게 넘김' : '답함',
+      reason: needs ? needs.need : reply.ok ? firstLine(question.trim()) : reply.error, by: answer?.ok ? answer.by : '지휘자', applied: reply.ok ? 'auto' : 'failed',
+    }, (s) => {
+      const asking = needs && s.attempts.find((a) => a.id === entry.attemptId);
+      if (asking) asking.needs = needs;
     });
     return reply;
   }
@@ -2844,6 +2889,10 @@ export class FlowEngine extends EventEmitter {
       times.push(check.ok ? this.deps.now() : check.resetsAt);
       if (!check.ok && !same) blocked.push({ role, check });
     }
+    if (this.savedOverride(runId, nodeId, call)?.use) {
+      const own = await this.pickFree(nodeId, call);
+      times.push(...('used' in own ? [this.deps.now()] : own.resets));
+    }
     return this.limitPause(call, blocked, earliest(times));
   }
 
@@ -2962,6 +3011,7 @@ export class FlowEngine extends EventEmitter {
     if (!created) return STALE;
     call.onLaunch?.();
     const ticket = call.withAsk ? this.openTicket(run, nodeId, call, attemptId, cwd, guard, registry) : null;
+    brief = join([brief, call.commitMessage && !resumed ? neededSection(run.steps[nodeId], call.taskId, call.lane) : '', needAnswersSection(run)]);
     if (call.commitMessage) brief = join([brief, TEMP_FILES_RULE]);
     if (ticket) brief = join([brief, ticket.section]);
     const controller = new AbortController();
@@ -3019,6 +3069,7 @@ export class FlowEngine extends EventEmitter {
     const failedPast = result.status === 'failed' && result.terminationConfirmed ? sent.ignored : undefined;
     const ranOut = failedPast && after ? limitReached(after, this.deps.now()) : null;
     let counted = false;
+    let needs: Attempt['needs'];
     // Always written, even for a cancelled or stopped attempt: whether the call ended decides if the run can be cleaned up.
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
@@ -3042,7 +3093,11 @@ export class FlowEngine extends EventEmitter {
         const left = leftFilesOf(result.text);
         if (left.length > 0) a.leftFiles = left;
       }
-      if (call.commitMessage && result.status === 'completed' && !call.side) a.pendingCommit = call.commitMessage;
+      // Not completed: the call is made again once the person has answered, and what it left is committed then.
+      if (a.needs && result.status === 'completed' && !call.side) {
+        needs = a.needs;
+        a.outcome = 'interrupted';
+      } else if (call.commitMessage && result.status === 'completed' && !call.side) a.pendingCommit = call.commitMessage;
       else {
         a.outcome = result.status;
         if (result.error) a.error = result.error;
@@ -3069,6 +3124,7 @@ export class FlowEngine extends EventEmitter {
     if (call.writes && !result.terminationConfirmed) {
       return { type: 'pause', pause: { kind: 'failure', error: '이전 AI 호출의 종료를 확인하지 못함' } };
     }
+    if (needs) return { type: 'pause', pause: { kind: 'needs_person', ...(needs as NonNullable<Attempt['needs']>), ...(call.taskId !== undefined && { taskId: call.taskId }) } };
     // A pause, not a failed result: onFail and a task's own retries would call past the same limit again.
     if (after && ranOut) return { type: 'pause', pause: await this.ranOutPause(runId, nodeId, call, { role: used, check: ranOut }, after) };
     if (failedPast) {

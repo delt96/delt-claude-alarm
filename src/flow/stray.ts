@@ -2,6 +2,7 @@ import { findRepo, isMultiRepo, readRunHead, runRepos } from './run-repos.js';
 import { heldRepos } from './schedule.js';
 import type { StepContext } from './steps.js';
 import type { FlowRun, StrayAnswer, StrayPause, StrayRepo } from './types.js';
+import { OTHERS_MERGE, stagedProblem } from './worktree.js';
 
 const LISTED_MAX = 100;
 
@@ -15,9 +16,12 @@ export async function readStray({ wt }: Pick<StepContext, 'wt'>, run: FlowRun, r
   if (!at.ok) return { ...none, blocked: at.problem };
   const { head } = at;
   try {
+    // Committed as they are, the files of such a merge would lose what they were merged from. It may show no change at all.
+    const isMerging = await wt.mergeOfOthers(worktree);
     const changes = await wt.readChanges(worktree, head);
-    if (!changes && head === confirmed) return null;
-    const { tree, files } = changes ?? { tree: (await wt.commitParts(worktree, head)).tree, files: [] };
+    if (!isMerging && !changes && head === confirmed) return null;
+    const { tree, files, stagedOnly } = changes ?? { tree: (await wt.commitParts(worktree, head)).tree, files: [], stagedOnly: [] };
+    const problem = isMerging ? OTHERS_MERGE : stagedOnly.length > 0 ? stagedProblem(stagedOnly) : undefined;
     const taskOf = new Map(Object.values(run.steps).flatMap(({ attempts }) => attempts)
       .flatMap(({ lane, checkpoint }) => (lane === undefined ? [] : checkpoint.commits.map((hash) => [hash, lane] as const))));
     const commits = (head === confirmed ? [] : await wt.branchCommits(worktree, confirmed, head)).map(({ hash, subject, parents }) => {
@@ -25,7 +29,7 @@ export async function readStray({ wt }: Pick<StepContext, 'wt'>, run: FlowRun, r
       return { hash, subject, ...(merge !== undefined && { merge }) };
     });
     return {
-      ...none, head, tree,
+      ...none, ...(problem === undefined ? { head, tree } : { blocked: `저장소 ${repoId}: ${problem}` }),
       files: files.slice(0, LISTED_MAX), fileCount: files.length, commits: commits.slice(-LISTED_MAX), commitCount: commits.length,
     };
   } catch (err) {
@@ -74,7 +78,7 @@ async function settleAnswer(ctx: StepContext, { repoId, approved, foundBy }: Str
     // Committed already by a hub that died before it saved so.
     const { tree, parents } = await ctx.wt.commitParts(worktree!, at.head);
     if (tree === approved.tree && parents.length === 1 && parents[0] === approved.head) {
-      await ctx.wt.matchIndex(worktree!, at.head);
+      await ctx.wt.matchIndex(worktree!, at.head, approved.head);
       return end(at.head);
     }
   }
@@ -84,7 +88,7 @@ async function settleAnswer(ctx: StepContext, { repoId, approved, foundBy }: Str
   if (!ctx.alive()) return { type: 'stale' };
   const commit = await ctx.wt.commitTree(worktree!, branch!, approved, `flow: 확인한 변경${foundBy === undefined ? '' : ` (${foundBy} 뒤에 발견)`}`);
   if (commit === null) return look();
-  await ctx.wt.matchIndex(worktree!, commit);
+  await ctx.wt.matchIndex(worktree!, commit, approved.head);
   return end(commit);
 }
 

@@ -151,6 +151,8 @@ const ACTION: Record<string, string> = {
   abort: '중단', cancel: '취소', retry: '다시 시도', recheck: '다시 확인', skip: '건너뜀', rework_task: 'AI 재작업', rule_findings: '지적 판정',
   loop_more: '더 돌림', loop_next_model: '다음 모델로 더 돌림', use_model: '다른 모델로 진행', ignore_limit: '한도 무시하고 진행', ask: '사람에게 넘김',
   commit_changes: '커밋하고 계속',
+  tell: '필요한 것을 알리고 이어서 진행',
+  go_without: '필요한 것 없이 진행',
 };
 const actionName = (action: string) => (Object.hasOwn(ACTION, action) ? ACTION[action] : action.replace(/^tier_up:/, '등급 올려 다시: '));
 

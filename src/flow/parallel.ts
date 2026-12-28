@@ -4,7 +4,7 @@ import { taskReviewOf } from './roles.js';
 import { findRepo, isMultiRepo, readRunHead, readTaskHead } from './run-repos.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, openAnswers, pickStartable, stepIdle } from './schedule.js';
 import {
-  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, folderSection, implementRoles, join, messageOf, notCompleted, repoStop, reviewTask, sameThread, short,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, folderSection, implementRoles, join, messageOf, neededCalls, notCompleted, repoStop, reviewTask, sameThread, short,
   taskBriefNote, taskHelperNotes, taskSection, taskTier, waitOrFailure,
   taskRepoSection, type DistributiveOmit, type PauseBody, type Place, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
@@ -61,6 +61,8 @@ function asTaskPause(body: PauseBody): { status: TaskState['status']; pause: Tas
       return { status: 'awaiting', pause: { kind: 'conductor_ask', findings: body.findings, rulings: body.rulings, summary: body.summary } };
     case 'stray_changes':
       return { status: 'awaiting', pause: body };
+    case 'needs_person':
+      return { status: 'awaiting', pause: { kind: 'needs_person', need: body.need, without: body.without } };
     case 'failure':
       return { status: 'failed', pause: body };
     default:
@@ -481,6 +483,10 @@ async function recoverActive(ctx: StepContext, task: PlanTask): Promise<StepOutc
       if (built) t.stage = 'review';
     }) ? null : STALE;
   }
+  // What a call left that stopped for the person is in no commit yet, so the next call has to find it there.
+  if (state.worktree !== undefined && neededCalls(step, task.id, task.id).length > 0) {
+    return ctx.progress((s) => { s.tasks![task.id].status = 'queued'; }) ? null : STALE;
+  }
   // Removed by location, not by the recorded path: a death between making the worktree and recording it leaves one unrecorded.
   try {
     await removeTaskWorktree(ctx, task);
@@ -542,6 +548,8 @@ async function recoverTasks(ctx: StepContext, tasks: PlanTask[]): Promise<StepOu
       if (!at.ok) return repoStop(at.problem);
     }
     try {
+      // The check before the next merge asks about it, and the tasks of the other repositories go on.
+      if (isMultiRepo(run) && await ctx.wt.mergeOfOthers(worktree)) continue;
       await ctx.wt.abortLeftoverMerge(worktree);
     } catch (err) {
       return fail(`${isMultiRepo(run) ? `저장소 ${repoId}: ` : ''}실행 worktree에 남은 합치기를 되돌리지 못함: ${messageOf(err)}`);

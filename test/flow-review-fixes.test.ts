@@ -129,6 +129,9 @@ test('only new files of the worktree are set aside, as Git tells them', async (t
   assert.deepEqual(names, ['임시.txt', 'old[1].txt', '.git/config', '없음'].slice(0, 3));
   assert.deepEqual(await setFilesAside({ inHead }, names, { cwd: repo, worktrees: [repo], folder: path.join(root, 'aside') }), ['임시.txt']);
   assert.ok(fs.existsSync(path.join(repo, 'old[1].txt')) && fs.existsSync(path.join(repo, '.git', 'config')));
+  if (process.platform === 'win32') {
+    assert.deepEqual(await setFilesAside({ inHead }, ['OLD[1].TXT'], { cwd: repo, worktrees: [repo], folder: path.join(root, 'aside') }), [], 'the same file in another case');
+  }
   git('add', '-A');
   assert.equal(git('status', '--porcelain'), '', 'a staged one is gone from the index as well');
 });

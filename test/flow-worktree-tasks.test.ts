@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { FlowError } from '../src/flow/errors.js';
 import {
-  WORKTREE_IN_USE, abortLeftoverMerge, createTaskWorktree, diffRange, headOf, isAncestor, keepTaskBranch, mergeCommitOf, mergeTask,
+  WORKTREE_IN_USE, abortLeftoverMerge, createTaskWorktree, diffRange, headOf, isAncestor, keepTaskBranch, mergeCommitOf, mergeOfOthers, mergeTask,
   removeRunWorktree, removeTaskWorktree, taskLocation,
 } from '../src/flow/worktree.js';
 import { FLOW_DIR } from '../src/shared/constants.js';
@@ -156,11 +156,27 @@ test('abortLeftoverMerge undoes a merge left in progress', async (t) => {
   const task = await createTaskWorktree(repo, runId, 'T1', base);
   commitFile(task.worktree, 'same.txt', 'from task\n', 'task');
   commitFile(worktree, 'same.txt', 'from run\n', 'run');
-  assert.throws(() => git(worktree, 'merge', '--no-ff', '--no-edit', task.branch));
+  assert.throws(() => git(worktree, 'merge', '--no-ff', '--no-edit', '-m', 'Merge T1: 제목', task.branch));
   assert.match(git(worktree, 'status', '--porcelain'), /same\.txt/);
+  assert.equal(await mergeOfOthers(worktree), false);
   assert.equal(await abortLeftoverMerge(worktree), true);
   assert.equal(git(worktree, 'status', '--porcelain'), '');
   assert.equal(await abortLeftoverMerge(worktree), false);
+});
+
+test('a merge that someone else is making is neither undone nor merged into', async (t) => {
+  const { repo, runId, worktree, base } = await taskFixture(t);
+  const task = await createTaskWorktree(repo, runId, 'T1', base);
+  commitFile(task.worktree, 'same.txt', 'from task\n', 'task');
+  commitFile(worktree, 'same.txt', 'from run\n', 'run');
+  assert.equal(await mergeOfOthers(worktree), false);
+  assert.throws(() => git(worktree, 'merge', '--no-ff', '--no-edit', task.branch));
+  fs.writeFileSync(path.join(worktree, 'same.txt'), 'solved by hand\n');
+  assert.equal(await mergeOfOthers(worktree), true);
+  await assert.rejects(abortLeftoverMerge(worktree), /직접 하던 합치기/);
+  await assert.rejects(mergeTask(worktree, task.branch, 'Merge T1: 제목'), /직접 하던 합치기/);
+  assert.equal(fs.readFileSync(path.join(worktree, 'same.txt'), 'utf8'), 'solved by hand\n');
+  assert.ok(git(worktree, 'rev-parse', '--verify', 'MERGE_HEAD'));
 });
 
 test('removeRunWorktree also removes task branches and worktrees of that run only', async (t) => {

@@ -53,6 +53,7 @@ test('each stop offers its buttons and names the stop it answers', async () => {
     [{ kind: 'repo_changed', before: 'a', after: 'b' }, { continue: decision('continue'), abort: resolve('abort') }],
     [{ kind: 'stray_changes', running: [], repos: [] }, { commit_changes: decision('commit_changes'), recheck: resolve('recheck'), abort: resolve('abort') }],
     [{ kind: 'review_exhausted', findings: [finding], reworkCount: 2, maxRework: 2 }, { proceed: decision('proceed'), extra_rework: decision('extra_rework'), abort: resolve('abort') }],
+    [{ kind: 'needs_person', need: 'x', without: 'y' }, { tell: decision('tell'), go_without: decision('go_without'), abort: resolve('abort') }],
     [{ kind: 'loop_max', rounds: 5, remaining: ['x'] }, { loop_more: decision('loop_more'), abort: resolve('abort') }],
     [{ kind: 'recovery', reason: 'x' }, { retry: resolve('retry'), skip: resolve('skip'), abort: resolve('abort'), recheck: resolve('recheck') }],
   ];
@@ -507,4 +508,17 @@ test('changes outside the tasks are shown by repository, and one that is not rig
   assert.equal(other.$('#runCards [data-act="commit_changes"]').disabled, true);
   assert.equal(other.$('#runCards [data-act="recheck"]').disabled, false);
   assert.match(other.text('#runCards .ask'), /저장소 fe: git 연결이 끊김[^]*커밋하고 계속 불가: fe 저장소를 먼저 바로잡아야 함/);
+});
+
+test('what a worker needs is shown as text, and what is written for it goes along and survives updates', async () => {
+  const run = stoppedRun({ kind: 'needs_person', need: '<b>DB</b> account', without: '13 tests' });
+  const page = await openRun(run);
+  assert.match(page.text('#runCards'), /<b>DB<\/b> account[\s\S]*13 tests/);
+  const field = page.$('#runCards [data-need]');
+  page.type(field, ' read .env ');
+  field.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  await page.push(later(run));
+  assert.equal(page.$('#runCards [data-need]').value, ' read .env ');
+  await press(page, '#runCards [data-act="tell"]');
+  assert.deepEqual(answers(page), [{ type: 'flow_decision', runId: 'r1', nodeId: 'plan', visit: 3, action: 'tell', comment: 'read .env' }]);
 });

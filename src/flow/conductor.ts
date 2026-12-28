@@ -23,6 +23,7 @@ export const CONDUCTOR_SCHEMAS = {
     summary: string,
   }),
   next: strictObject({ decision: string, reason: string }),
+  ask: strictObject({ answer: string, needs: string, without: string }),
 };
 
 const NEXT_FORMAT = 'JSON 객체 하나로만 답한다: {"decision":"물음에서 허용한 결정", "reason":"이유"}';
@@ -33,7 +34,7 @@ const FORMAT: Record<ConductorKind, string> = {
   review_exhausted: NEXT_FORMAT,
   merge_conflict: NEXT_FORMAT,
   loop_max: NEXT_FORMAT,
-  ask: '질문에 필요한 답만 간결하게 적는다.',
+  ask: 'JSON 객체 하나로만 답한다: {"answer":"답","needs":"필요한 것 또는 빈 문자열","without":"없으면 못 하는 것 또는 빈 문자열"}\nanswer에는 질문에 필요한 답만 간결하게 적는다.\n계정, 비밀번호, 권한, 외부 서비스 접속처럼 사용자만 줄 수 있는 것이 없어 막힌 질문이면 needs에 무엇이 필요한지, without에 그것이 없으면 확인하거나 끝내지 못하는 것을 쉬운 말로 적는다. 그러면 허브가 사용자에게 묻는다. 코드와 계획을 읽고 정할 수 있는 것은 직접 답하고 needs를 비운다. 사용자가 이미 답한 것은 needs에 다시 적지 않는다.',
 };
 
 export function conductorBrief(run: FlowRun, kind: ConductorKind, question: string, { fresh, photos }: { fresh: boolean; photos: string }): string {
@@ -80,6 +81,14 @@ export function parseRulings(value: unknown, ids: string[], known: ReadonlySet<s
   return rulings.every((r) => r.dupOf === undefined || r.action === 'keep') ? { rulings, summary: answer.summary } : null;
 }
 
+/** An answer that is no such object is the answer itself. */
+export function parseAskAnswer(value: unknown, text: string): { answer: string; needs?: { need: string; without: string } } {
+  if (!isRecord(value) || typeof value.answer !== 'string') return { answer: text };
+  const { answer, needs, without } = value;
+  const need = typeof needs === 'string' ? needs.trim() : '';
+  return { answer, ...(need !== '' && { needs: { need, without: typeof without === 'string' ? without.trim() : '' } }) };
+}
+
 function readNext(value: unknown): { decision: string; reason: string } | null {
   if (!isRecord(value) || typeof value.decision !== 'string' || typeof value.reason !== 'string') return null;
   return { decision: value.decision, reason: value.reason };
@@ -94,7 +103,7 @@ export function validConductorAnswer(kind: ConductorKind, value: unknown, text: 
   switch (kind) {
     case 'brief': return parseBriefAnswer(value) !== null;
     case 'findings': return readRulings(value) !== null;
-    case 'ask': return schema === undefined ? text.trim() !== '' : isRecord(value);
+    case 'ask': return schema === undefined ? text.trim() !== '' : isRecord(value) || text.trim() !== '';
     default: return readNext(value) !== null;
   }
 }
