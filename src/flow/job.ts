@@ -1,6 +1,7 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError } from './agents.js';
 import { isPush, pushJobAfter } from './job-rules.js';
+import { PUSH_NAME, copyDocuments, jobDocument, pushLine, unreadLines, unreadNote } from './job-result.js';
 import { NO_REVIEW, fixSection, reviewMerges } from './job-review.js';
 import { folderTools, writeMcpFile, type FolderTools } from './job-tools.js';
 import { nodeRoles } from './roles.js';
@@ -10,7 +11,7 @@ import {
   repoStop, reposSection, sameThread, save, short, sourceChange, type CallResult, type PauseBody, type SourceStates, type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
-import type { FlowRun, JobAnswer, JobState, MergeReview, Pause, PushStatus, RepoPush, RunRepo, StepNode, StepState } from './types.js';
+import type { FlowRun, JobAnswer, JobState, Pause, RepoPush, RunRepo, StepNode, StepState } from './types.js';
 import { OWNERSHIP_PROBLEM, type Ownership } from './worktree.js';
 
 const STRING = { type: 'string' };
@@ -65,7 +66,7 @@ export function parseJob(value: unknown): JobAnswer | null {
   return { status, summary, reason, tests: tests as JobAnswer['tests'], unchecked, documents };
 }
 
-// repo: with mergedUpstream as its HEAD is now, which is saved in the run only once the step ends. remote: where it could be read.
+// repo: with mergedUpstream as its HEAD is now, which is saved in the run only once the step ends or this HEAD is pushed. remote: where it could be read.
 export type RepoAt = { repoId: string; repo: RunRepo; head: string; remote?: string };
 type RepoCheck = RepoAt & { branch: Ownership; push: RepoPush; early: boolean };
 
@@ -76,13 +77,6 @@ const nameIn = (run: FlowRun, repoId: string) => (isMultiRepo(run) ? `저장소 
 function seenAtApproval(run: FlowRun, node: StepNode): FlowRun['decisions'][number]['seen'] {
   if (!isPush(node)) return undefined;
   return run.decisions.filter((d) => d.active && d.action === 'approve' && pushJobAfter(run.definition, d.nodeId) === node.id).at(-1)?.seen;
-}
-
-const PUSH_NAME: Record<PushStatus, string> = { none: '푸시 안 함', unread: '확인 못 함', pushed: '올라감', not_pushed: '올라가지 않음' };
-
-function pushLine({ repoId, status, head, remote, error }: RepoPush): string {
-  const facts = [`HEAD ${short(head)}`, ...(remote === null ? [] : [`원격 ${short(remote)}`]), ...(error === undefined ? [] : [error])];
-  return `- ${repoId}: ${PUSH_NAME[status]} (${facts.join(', ')})`;
 }
 
 type JobBrief = {
@@ -172,11 +166,6 @@ async function countWork(ctx: StepContext, { repo, head, remote }: RepoAt): Prom
   const unsent = await beyond(ctx, worktree, head, [repo.pushed, remote].filter((commit) => commit !== undefined));
   return { own: commits.length, left: commits.filter(({ hash }) => unsent.has(hash)).length };
 }
-
-const unreadLines = (push: RepoPush[]) => push.filter(({ status }) => status === 'unread')
-  .map(({ repoId, error = '' }) => `- ${repoId}: ${error.replace(/\s+/g, ' ')}`);
-const unreadNote = (node: StepNode) => (isPush(node)
-  ? '원격을 읽지 못해, 커밋이 올라갔는지 확인하지 못했다.' : '원격을 읽지 못해, 승인 없이 올라간 커밋이 있는지 확인하지 못했다.');
 
 // Below the error: its first line is what stays of a failure that was skipped.
 function addToFailure(ended: StepOutcome, text: string): StepOutcome {
@@ -376,6 +365,17 @@ async function upstreamIn(ctx: StepContext, repo: RunRepo, head: string, known: 
   return seen && await ctx.wt.isAncestor(worktree, seen, head) ? ctx.remote.nextUpstream(worktree, repo, head, seen) : repo.mergedUpstream;
 }
 
+/** Whether commits came in after the run had pushed that it has not made itself, as far as that can be told */
+async function hasMergedPastPush(ctx: StepContext, repo: RunRepo, head: string): Promise<boolean> {
+  const { pushed, mergedUpstream } = repo;
+  if (pushed === undefined) return false;
+  const later = await ctx.remote.runCommits(repo.worktree!, { baseCommit: pushed, mergedUpstream }, head);
+  if (later.length === 0) return false;
+  // A step that pushes does not know where the remote was before, so what it has fast-forwarded to would look like its own.
+  const own = new Set([...recordedIn(ctx.run(), repo.repoId), ...(isPush(ctx.node) ? [] : await madeSince(ctx, repo, head))]);
+  return later.some(({ hash }) => !own.has(hash));
+}
+
 async function checkRepo(ctx: StepContext, repo: RunRepo, branch: Ownership): Promise<RepoCheck> {
   const { repoId, target } = repo;
   const worktree = repo.worktree!;
@@ -386,7 +386,9 @@ async function checkRepo(ctx: StepContext, repo: RunRepo, branch: Ownership): Pr
   const early = !isPush(ctx.node) && known !== undefined && await isPushedEarly(ctx, repo, head, known);
   const at = early ? repo : { ...repo, mergedUpstream: await upstreamIn(ctx, repo, head, known) };
   const push = await ctx.remote.pushOf(worktree, at, head, remote);
-  const checked = early ? repo : { ...at, pushed: await approvedIn(ctx, repo, head, push) };
+  const checked = early ? repo : {
+    ...at, pushed: await approvedIn(ctx, repo, head, push), ...(await hasMergedPastPush(ctx, repo, head) && { mergedPastPush: true as const }),
+  };
   return { repoId, repo: checked, head, ...(remote.ok && { remote: remote.commit }), branch, push, early };
 }
 
@@ -412,7 +414,14 @@ async function checkPush(ctx: StepContext): Promise<{ repos: RepoCheck[] } | { s
   }
   if (!ctx.progress((s, r) => {
     s.job!.push = repos.map(({ push }) => push);
-    for (const { repoId, repo: { pushed } } of repos) if (pushed !== undefined) setRepoGit(r, repoId, { pushed });
+    for (const { repoId, head, repo: { pushed, mergedUpstream, mergedPastPush } } of repos) {
+      if (pushed === undefined) continue;
+      setRepoGit(r, repoId, {
+        pushed, ...(mergedPastPush && { mergedPastPush }),
+        // Once this HEAD is known as pushed, what it had merged before cannot be found any more, and the step may stop here.
+        ...(isPush(ctx.node) && pushed === head && mergedUpstream !== undefined && { mergedUpstream }),
+      });
+    }
   })) return { stop: STALE };
   const early = repos.filter((repo) => repo.early);
   if (early.length === 0) return { repos };
@@ -497,17 +506,6 @@ async function recordWork(ctx: StepContext, repos: RepoCheck[]): Promise<StepOut
   }) ? null : STALE;
 }
 
-function jobDocument(node: StepNode, { summary }: JobAnswer, push: RepoPush[], review: MergeReview, mcpProblems: string[] = []): string {
-  const unread = unreadLines(push);
-  return join([
-    `# AI 작업 결과: ${node.label}`,
-    summary,
-    review.noReviewer ? '## 충돌 검토\n검토 안 함: 충돌을 푼 곳이나 새로 만든 커밋이 있지만, 이 단계 앞에 변경을 보는 검토 단계가 없다.' : '',
-    unread.length === 0 ? '' : `## 확인하지 못한 원격\n${[unreadNote(node), ...unread].join('\n')}`,
-    mcpProblems.length === 0 ? '' : `## 읽지 못한 설정 파일\n이 파일에 있는 MCP 서버나 규칙은 쓰지 못했을 수 있다.\n${mcpProblems.map((file) => `- ${file}`).join('\n')}`,
-  ]);
-}
-
 // null: a review has left findings to fix, which the next call gets.
 async function checkWork(ctx: StepContext): Promise<StepOutcome | null> {
   const { node } = ctx;
@@ -523,8 +521,12 @@ async function checkWork(ctx: StepContext): Promise<StepOutcome | null> {
   if (stop) return stop;
   if (jobOf(ctx).fix) return null;
   if (isPush(node) && push.some(({ status }) => status !== 'pushed' && status !== 'none')) return jobStop({ why: 'not_pushed', push });
-  const { merges = [], review = NO_REVIEW, mcpProblems } = jobOf(ctx);
-  return save(ctx, null, { kind: 'doc', text: jobDocument(node, answer, push, review, mcpProblems), job: { answer, push, merges, review } }) ?? DONE;
+  const { merges = [], review = NO_REVIEW } = jobOf(ctx);
+  const saved = save(ctx, null, { kind: 'doc', text: jobDocument(ctx.run(), node), job: { answer, push, merges, review } });
+  if (saved) return saved;
+  // Not before the document, which takes the place of everything the step has written.
+  copyDocuments(ctx, answer);
+  return DONE;
 }
 
 /** Claude does the work with Git, and the hub looks at the repositories and their remotes after every call. */

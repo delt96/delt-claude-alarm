@@ -4,8 +4,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { remoteOps, type RemoteOps } from '../src/flow/remote.js';
 import { findRepo } from '../src/flow/run-repos.js';
-import type { FlowRun } from '../src/flow/types.js';
-import { approvalOf, docOf, failureOf, jobPause, pushed, setupJob, type JobFixture } from './helpers/flow-job-fixture.js';
+import { approvalOf, backToTest, docOf, failureOf, jobPause, pushed, sendBack, setupJob, type JobFixture } from './helpers/flow-job-fixture.js';
 import { git } from './helpers/flow-multi-fixture.js';
 
 /** The merge an AI makes by itself: a fast-forward where that is possible. */
@@ -14,32 +13,9 @@ function plainMerge(fx: JobFixture, repoId: string): void {
   git(fx.wt(repoId), 'merge', '-q', '--no-edit', 'origin/main');
 }
 
-/** Goes back from a stopped push to the step before the approval, which starts over. */
-function backToTest(fx: JobFixture): Promise<FlowRun> {
-  fx.store.update(fx.run().id, (r) => {
-    for (const id of ['test', 'approve', 'push']) {
-      delete r.steps[id].job;
-      delete r.steps[id].pause;
-      r.steps[id].status = 'pending';
-    }
-    r.pauseSeq += 1;
-    r.steps.test.status = 'failed';
-    r.steps.test.pause = { kind: 'failure', error: '다시 테스트', visit: r.pauseSeq };
-    r.status = 'failed';
-    r.current = 'test';
-  });
-  return fx.retry('test');
-}
-
 /** The real remote while down gives false, and one that cannot be read otherwise */
 const readUnless = (down: () => boolean): Pick<RemoteOps, 'readRemote'> =>
   ({ readRemote: async (...args) => (down() ? { ok: false, error: 'offline' } : remoteOps.readRemote(...args)) });
-
-async function sendBack(fx: JobFixture): Promise<FlowRun> {
-  const { visit, artifactVersion } = approvalOf(fx.run());
-  await fx.engine.decide(fx.run().id, { nodeId: 'approve', visit, artifactVersion, action: 'reject', comment: '고쳐라' });
-  return fx.goOn('test');
-}
 
 describe('what is on the remote without an approval, and what is not', { concurrency: 4 }, () => {
   for (const unread of [false, true]) {

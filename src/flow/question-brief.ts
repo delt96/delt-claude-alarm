@@ -1,5 +1,6 @@
 import { mainPath } from './definition.js';
 import { messageText } from './photos.js';
+import { changeRange, remoteOps, type RemoteOps } from './remote.js';
 import { roleLabel } from './roles.js';
 import { findRepo, isStarted } from './run-repos.js';
 import { BRIEF_HEAD, clipReport, implementationSummary, join, planTasksOf, shareLimit } from './steps.js';
@@ -7,8 +8,8 @@ import type { ArtifactRecord, FlowRun, QuestionRead, QuestionRepo, RunRepo, Step
 import type { WorktreeOps } from './worktree.js';
 
 export type RunChanges = { kind: 'none' } | { kind: 'lost' } | {
-  // last: the end of the run branch, where it was read from the repository.
-  kind: 'found'; diff: string; stat: string; whole: boolean; last?: string;
+  // last: the end of the run branch, where it was read from the repository. notes: what the diff leaves out or may have too much.
+  kind: 'found'; diff: string; stat: string; whole: boolean; last?: string; notes?: string[];
 };
 
 // One repository of a run over several. folder: where the AI reads its code. source: the repository itself, while it can be read.
@@ -42,48 +43,60 @@ async function tipOf(wt: WorktreeOps, repo: string, commits: string[]): Promise<
   return tip;
 }
 
-export async function readChanges(wt: WorktreeOps, run: FlowRun, at: { worktree?: string; repo?: string }): Promise<RunChanges> {
-  const base = run.baseCommit;
-  if (base === undefined) return { kind: 'none' };
+type RangeOps = Pick<RemoteOps, 'changeBase'>;
+
+export async function readChanges(
+  wt: WorktreeOps, run: FlowRun, at: { worktree?: string; repo?: string }, remote: RangeOps = remoteOps,
+): Promise<RunChanges> {
+  if (run.baseCommit === undefined) return { kind: 'none' };
+  const own = findRepo(run, run.repoId)!;
   const folder = at.worktree ?? at.repo;
   if (folder === undefined) return { kind: 'lost' };
   try {
     let last: string | undefined;
     if (at.worktree === undefined) {
-      const commits = run.lastCommit === undefined ? runBranchCommits(run) : [run.lastCommit];
+      const commits = run.lastCommit === undefined ? [...runBranchCommits(run), ...(own.pushed === undefined ? [] : [own.pushed])] : [run.lastCommit];
       if (commits.length === 0) return { kind: 'none' };
       last = await tipOf(wt, folder, commits);
       if (last === undefined) return { kind: 'lost' };
     }
-    return await readDiff(wt, folder, base, last);
+    return await readDiff(wt, remote, folder, own, last);
   } catch {
     return { kind: 'lost' };
   }
 }
 
 // Without last, up to the files as they are in the folder.
-async function readDiff(wt: WorktreeOps, folder: string, base: string, last?: string): Promise<RunChanges> {
+async function readDiff(wt: WorktreeOps, remote: RangeOps, folder: string, repo: RunRepo, last?: string): Promise<RunChanges> {
   try {
-    const diff = last === undefined ? await wt.diffSince(folder, base, CHANGES_MAX) : await wt.diffRange(folder, base, last, CHANGES_MAX);
+    const { from, notes } = await changeRange(remote, folder, repo);
+    const diff = last === undefined ? await wt.diffSince(folder, from, CHANGES_MAX) : await wt.diffRange(folder, from, last, CHANGES_MAX);
     if (diff === '') return { kind: 'none' };
-    const { stat } = await wt.diffSummary(folder, base, last);
-    return { kind: 'found', diff, stat, whole: diff.length < CHANGES_MAX, ...(last !== undefined && { last }) };
+    const { stat } = await wt.diffSummary(folder, from, last);
+    return { kind: 'found', diff, stat, whole: diff.length < CHANGES_MAX, ...(last !== undefined && { last }), ...(notes.length > 0 && { notes }) };
   } catch {
     return { kind: 'lost' };
   }
 }
 
 /** readChanges for one repository of a run over several */
-export async function readRepoChanges(wt: WorktreeOps, repo: RunRepo, at: { worktree?: string; repo?: string }): Promise<RunChanges> {
-  const { state, baseCommit: base, lastCommit, confirmedHead } = repo;
+export async function readRepoChanges(
+  wt: WorktreeOps, repo: RunRepo, at: { worktree?: string; repo?: string }, remote: RangeOps = remoteOps,
+): Promise<RunChanges> {
+  const { state, baseCommit: base, lastCommit, confirmedHead, pushed } = repo;
   if (base === undefined) return { kind: 'none' };
-  if (at.worktree !== undefined) return readDiff(wt, at.worktree, base);
-  const last = lastCommit ?? confirmedHead ?? base;
+  if (at.worktree !== undefined) return readDiff(wt, remote, at.worktree, repo);
+  const recorded = confirmedHead ?? base;
+  // A push is recorded before the other commits of its call are.
+  const newest = lastCommit === undefined && pushed !== undefined && at.repo !== undefined
+    ? await tipOf(wt, at.repo, [recorded, pushed]).catch(() => undefined) : undefined;
+  const last = lastCommit ?? newest ?? recorded;
   // Without lastCommit a worktree that stands may hold more than what was recorded, which only its repository can tell.
   if (last === base && (at.repo !== undefined || lastCommit !== undefined || state !== 'ready')) return { kind: 'none' };
-  return at.repo === undefined ? { kind: 'lost' } : readDiff(wt, at.repo, base, last);
+  return at.repo === undefined ? { kind: 'lost' } : readDiff(wt, remote, at.repo, repo, last);
 }
 
+const notesOf = (changes: RunChanges) => (changes.kind === 'found' ? changes.notes ?? [] : []).map((note) => `- ${note}`).join('\n');
 const diffsOf = (all: RunChanges[]) => all.map((changes) => (changes.kind === 'found' ? changes.diff : ''));
 
 /** The changes of several repositories, cut so that together they are no longer than those of one may be */
@@ -99,9 +112,10 @@ export function fitBrief(all: RunChanges[]): boolean[] {
   return shareLimit(lengths, BRIEF_DIFF_MAX).map((share, i) => lengths[i] <= share);
 }
 
-function repoSection({ read }: RepoMaterial, body: string): string {
+function repoSection({ read, changes }: RepoMaterial, body: string): string {
   const none = read.changes === 'lost' ? `되살리지 못함: ${WHY[read.why ?? 'unread']}` : read.why === 'worktree' ? '기록한 커밋까지는 변경 없음' : '변경 없음';
-  return `## 저장소: ${read.repoId}\n${body || `(${none})`}`;
+  const notes = notesOf(changes);
+  return `## 저장소: ${read.repoId}\n${notes && `${notes}\n\n`}${body || `(${none})`}`;
 }
 
 /** All repositories in one text, for the file with the changes */
@@ -214,7 +228,7 @@ function repoLines(run: FlowRun, { read, folder, changes }: RepoMaterial): strin
     ...(read.code === 'gone' ? [`코드를 읽을 수 없다: ${why}`] : []),
     read.changes === 'lost' ? `코드 변경을 되살리지 못했다: ${why}` : (read.why === 'worktree' ? RECORDED : SEEN)[read.changes],
     ...(read.why === 'worktree' ? ['이 실행의 작업 폴더를 확인하지 못해, 그 커밋 뒤에 바뀐 것은 빠져 있을 수 있다.'] : []),
-    ...(state === 'cleaned' ? [branchGone(changes, lastCommit ?? confirmedHead)] : []),
+    ...(state === 'cleaned' ? [branchGone(changes, lastCommit ?? (changes.kind === 'found' ? changes.last : undefined) ?? confirmedHead)] : []),
     ...(state !== 'cleaned' && lastCommit !== undefined ? ['정리하다 만 저장소라 이 실행의 작업 폴더는 읽지 않는다.'] : []),
     ...(state !== 'cleaned' && lastCommit === undefined && !isStarted(run) ? ['시작을 마치지 못한 실행이라 이 실행의 작업 폴더는 읽지 않는다.'] : []),
   ].join('\n  - ');
@@ -263,14 +277,15 @@ function overview(run: FlowRun, repos?: RepoMaterial[]): string {
 
 function documents(run: FlowRun, readDoc: ReadDoc, share: number): string {
   const order = mainPath(run.definition);
-  const nameOf = (a: ArtifactRecord) => `${a.kind === 'prior' ? '이전 산출물' : labelOf(run, a.nodeId)} v${a.version}`;
+  const nameOf = (a: ArtifactRecord) => `${a.kind === 'prior' ? '이전 산출물' : labelOf(run, a.nodeId)} v${a.version}${a.copyOf === undefined ? '' : `, ${a.copyOf}의 사본`}`;
   const notes = new Map<ArtifactRecord, string>();
   const bodies: Array<{ place: number; head: string; text: string; record?: ArtifactRecord }> = [];
   for (const a of run.artifacts) {
     if (!a.active || a.kind === 'report') continue;
     const text = readDoc(a);
     if (text === null) notes.set(a, ' (읽지 못함)');
-    else bodies.push({ place: a.kind === 'prior' ? -1 : order.indexOf(a.nodeId), head: nameOf(a), text, record: a });
+    // The copies get what room the documents of the run leave.
+    else bodies.push({ place: a.copyOf !== undefined ? -2 : a.kind === 'prior' ? -1 : order.indexOf(a.nodeId), head: nameOf(a), text, record: a });
   }
   for (const node of run.definition.nodes) {
     if (node.kind !== 'implement' || !run.steps[node.id]?.attempts.length) continue;
@@ -334,7 +349,7 @@ function lastReport(run: FlowRun, readDoc: ReadDoc, share: number): string {
 
 function codeChanges(changes: RunChanges, share: number): string {
   if (changes.kind !== 'found') return '';
-  return join([cut(changes.stat.trimEnd(), STAT_MAX * share), cut(changes.diff, BRIEF_DIFF_MAX * share)]);
+  return join([notesOf(changes), cut(changes.stat.trimEnd(), STAT_MAX * share), cut(changes.diff, BRIEF_DIFF_MAX * share)]);
 }
 
 function repoChanges(repos: RepoMaterial[], share: number): string {

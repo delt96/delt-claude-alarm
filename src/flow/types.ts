@@ -268,7 +268,8 @@ export type LoopRound = {
 export type LoopState = { roleIndex: number; budget: number; remaining: string[]; rounds: LoopRound[]; done?: true; reworkAt?: number };
 
 export type RepoTarget = { remote: string; branch: string };
-export type RepoGit = { target?: RepoTarget; mergedUpstream?: string; pushed?: string };
+// mergedPastPush: commits of others came in after the run had pushed. No single commit to compare with keeps those apart.
+export type RepoGit = { target?: RepoTarget; mergedUpstream?: string; pushed?: string; mergedPastPush?: true };
 
 export type PushStatus = 'none' | 'unread' | 'pushed' | 'not_pushed';
 export type RepoPush = { repoId: string; status: PushStatus; head: string; remote: string | null; error?: string };

@@ -4,6 +4,7 @@ import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult }
 import { mainPath, reviewTargetOf } from './definition.js';
 import { GUIDE_MARK, GUIDE_RULE, countProblems, findingsText, settleRulings } from './guide.js';
 import { jobStep } from './job.js';
+import { pushReport } from './job-result.js';
 import { earlierSection, judgeSection, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
 import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
@@ -13,7 +14,7 @@ import { openAnswers } from './schedule.js';
 import { findStrays, settleAnswers, strayPause } from './stray.js';
 import type { CommandResult } from './commands.js';
 import type { AllowedCommand } from './policy.js';
-import type { RemoteOps } from './remote.js';
+import { changeRange, type ChangeRange, type RemoteOps } from './remote.js';
 import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-files.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
 import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, type HeadRead } from './run-repos.js';
@@ -239,7 +240,7 @@ export async function inEveryRepo<R extends { repoId: string }, T>(repos: R[], r
 
 type DiffText = { text: string; files?: ReviewFiles };
 
-const commitLines = (commits: CommitLine[]) => commits.map(({ hash, subject }) => `- ${short(hash)} ${subject}`).join('\n') || '(없음)';
+export const commitLines = (commits: CommitLine[]) => commits.map(({ hash, subject }) => `- ${short(hash)} ${subject}`).join('\n') || '(없음)';
 
 // For a reviewer that can run Git and works in the folder around the repositories.
 const repoCommands = ({ repoId, from, to }: ReviewChange) => [
@@ -248,8 +249,19 @@ const repoCommands = ({ repoId, from, to }: ReviewChange) => [
   ...(to === undefined ? [`추적되지 않은 파일은 git -C ${repoId} ls-files --others --exclude-standard로 확인하고, 각 파일의 전체 내용을 읽는다.`] : []),
 ].join('\n');
 
+// from: what to compare with, which need not be a commit.
+type RunWork = Pick<ChangeRange, 'from' | 'notes'> & { commits: CommitLine[] };
+
+const rangeIn = (ctx: StepContext, { repoId, worktree }: StepRepo) => changeRange(ctx.remote, worktree, findRepo(ctx.run(), repoId)!);
+
+/** What the run itself has done in a repository, apart from what it merged */
+async function runWork(ctx: StepContext, repo: StepRepo): Promise<RunWork> {
+  const { from, exclude, notes } = await rangeIn(ctx, repo);
+  return { from, notes, commits: await ctx.wt.commitsSince(repo.worktree, repo.baseCommit, exclude) };
+}
+
 // The changes of several repositories under a heading each, within the limit of one brief. files, the caller's to remove, has the whole of those cut.
-async function reposDiff(ctx: StepContext, changes: ReviewChange[], folder: string, commits?: Record<string, CommitLine[]>): Promise<DiffText> {
+async function reposDiff(ctx: StepContext, changes: ReviewChange[], folder: string, work?: Record<string, RunWork>): Promise<DiffText> {
   const read = await inEveryRepo(changes, ({ worktree, from, to }) => (to === undefined
     ? ctx.wt.diffSince(worktree, from, REVIEW_DIFF_LIMIT + 1) : ctx.wt.diffRange(worktree, from, to, REVIEW_DIFF_LIMIT + 1)));
   const diffs = changes.map(({ repoId }) => read[repoId]);
@@ -262,10 +274,10 @@ async function reposDiff(ctx: StepContext, changes: ReviewChange[], folder: stri
       const i = changes.indexOf(change);
       const file = files?.files[repoId];
       const text = file === undefined ? diffs[i] || '(변경 없음)' : await cutDiff(ctx, change, diffs[i].slice(0, shares[i]), file, '###', repoCommands(change));
-      const made = commits?.[repoId] ?? [];
-      const listed = commits !== undefined && (made.length > 0 || diffs[i] !== '');
+      const { commits: made = [], notes = [] } = work?.[repoId] ?? {};
+      const listed = work !== undefined && (made.length > 0 || diffs[i] !== '');
       return join([
-        `## 저장소: ${repoId}\n비교 범위: ${short(from)}..${to === undefined ? '작업 파일' : short(to)}`,
+        [`## 저장소: ${repoId}`, `비교 범위: ${short(from)}..${to === undefined ? '작업 파일' : short(to)}`, ...notes].join('\n'),
         listed ? `### 커밋\n${commitLines(made)}` : '',
         listed && file === undefined ? `### 전체 변경\n${text}` : text,
       ]);
@@ -451,7 +463,8 @@ export function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean, { 
       parts.push(`# ${isReviewResult(run, a) ? '검토' : 'AI 작업'} 결과: ${labelOf(a)} v${a.version}\n${ctx.readArtifact(a)}`);
     }
   }
-  if (earlier.length > 0) parts.push(`# 앞선 산출물\n${earlier.map((a) => `- ${labelOf(a)} v${a.version}: ${a.file}`).join('\n')}`);
+  const copied = ({ copyOf }: ArtifactRecord) => (copyOf === undefined ? '' : ` (${copyOf}의 사본)`);
+  if (earlier.length > 0) parts.push(`# 앞선 산출물\n${earlier.map((a) => `- ${labelOf(a)} v${a.version}: ${a.file}${copied(a)}`).join('\n')}`);
   const notes = reworkNotes(run, ctx.node.id);
   if (notes.length > 0) {
     const comments = notes.map((d) => d.comment).join('\n\n');
@@ -501,11 +514,25 @@ function placeSection(run: FlowRun, place: Place, writes = false): string {
   return writes ? `${reposSection(run)}\n이 호출에서는 참여 저장소를 모두 고칠 수 있다. 고칠 필요가 있는 저장소만 고친다.\n파일은 위 저장소 폴더 안에만 만든다. 지금 폴더에 바로 만든 파일은 커밋되지 않고, 실행을 정리할 때 지워진다.` : reposSection(run);
 }
 
+const RANGE_HEAD = '저장소마다 아래 범위다. 저장소 폴더 안에서 git log <범위>와 git diff <범위>로 본다.';
 // from: the commit before the first one, by repository.
 const rangeLines = (from: Record<string, string>) => [
-  '저장소마다 아래 범위다. 저장소 폴더 안에서 git log <범위>와 git diff <범위>로 본다.',
+  RANGE_HEAD,
   ...Object.entries(from).map(([repoId, commit]) => `- ${repoId}: ${commit}..HEAD`),
 ].join('\n');
+
+// Like rangeLines, for the whole run. What it is compared with after a merge can be a tree, which git log does not take.
+function runRangeLines(repos: StepRepo[], ranges: Record<string, ChangeRange>): string {
+  const lineOf = ({ repoId, baseCommit }: StepRepo) => {
+    const { from, exclude, notes } = ranges[repoId];
+    if (exclude.length === 0) return `- ${repoId}: ${baseCommit}..HEAD`;
+    return [
+      `- ${repoId}: 범위 대신 다음 두 명령으로 본다.`,
+      `git log HEAD ${[baseCommit, ...exclude].map((commit) => `^${commit}`).join(' ')}`, `git diff ${from} HEAD`, ...notes,
+    ].join('\n  - ');
+  };
+  return [RANGE_HEAD, ...repos.map(lineOf)].join('\n');
+}
 
 function transcript(messages: FlowRun['chat']): string {
   return `# 지금까지의 대화\n${messages.map((m) => `## ${m.role === 'user' ? '사용자' : 'AI'}\n${messageText(m.text)}`).join('\n\n')}`;
@@ -1520,7 +1547,7 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
       && a.outcome === 'completed' && a.startedAt >= (run.steps[node.id].startedAt ?? 0));
     if (!fixedThisPass) {
       const work = isMultiRepo(run)
-        ? `# 이 실행의 변경\n지금까지의 커밋은 ${rangeLines(Object.fromEntries(ctx.repos.map(({ repoId, baseCommit }) => [repoId, baseCommit])))}` : '';
+        ? `# 이 실행의 변경\n지금까지의 커밋은 ${runRangeLines(ctx.repos, await inEveryRepo(ctx.repos, (repo) => rangeIn(ctx, repo)))}` : '';
       const place = placeOf(ctx);
       const brief = join([workHead('fix', place), context, leftover, placeSection(run, place, true), work]);
       const fixed = await fixCall(ctx, brief, fixMessage(run, node.id, notes));
@@ -1595,8 +1622,8 @@ async function reposChangesInput(ctx: StepContext, run: FlowRun): Promise<Review
     const found = await readRunHeads(ctx.wt, run);
     if (!found.ok) return repoStop(`실행의 변경을 읽지 못함: ${found.problems.join('\n')}`);
     head = joinStates(ctx, await inEveryRepo(ctx.repos, ({ worktree }) => ctx.wt.snapshotRepo(worktree)));
-    const commits = await inEveryRepo(ctx.repos, ({ worktree, baseCommit }) => ctx.wt.commitsSince(worktree, baseCommit));
-    changes = await reposDiff(ctx, ctx.repos.map(({ repoId, worktree, baseCommit }) => ({ repoId, worktree, from: baseCommit })), reviewFolder(ctx), commits);
+    const work = await inEveryRepo(ctx.repos, (repo) => runWork(ctx, repo));
+    changes = await reposDiff(ctx, ctx.repos.map(({ repoId, worktree }) => ({ repoId, worktree, from: work[repoId].from })), reviewFolder(ctx), work);
   } catch (err) {
     return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);
   }
@@ -1621,12 +1648,12 @@ async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome
   if (isMultiRepo(run)) return reposChangesInput(ctx, run);
   let head: string;
   let diff: string;
-  let commits: CommitLine[];
+  let work: RunWork;
   try {
     // Covers uncommitted and untracked changes whole, which HEAD does not show and the brief may cut.
     head = await ctx.wt.snapshotRepo(ctx.worktree);
-    diff = await reviewDiff(ctx, await ctx.wt.diffSince(ctx.worktree, ctx.baseCommit, REVIEW_DIFF_LIMIT + 1), ctx.baseCommit);
-    commits = await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit);
+    work = await runWork(ctx, ctx.repos[0]);
+    diff = await reviewDiff(ctx, await ctx.wt.diffSince(ctx.worktree, work.from, REVIEW_DIFF_LIMIT + 1), work.from);
   } catch (err) {
     return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);
   }
@@ -1634,10 +1661,10 @@ async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome
     head,
     brief: join([
       BRIEF_HEAD.review,
-      `# 최종 리뷰\n기준 커밋 ${short(ctx.baseCommit)}부터 이 실행의 전체 변경을 본다.`,
+      ['# 최종 리뷰', `기준 커밋 ${short(ctx.baseCommit)}부터 이 실행의 전체 변경을 본다.`, ...work.notes].join('\n'),
       inputText(ctx, run, false),
       earlierSection(run.steps[ctx.node.id], 'changes'),
-      `# 커밋\n${commitLines(commits)}`,
+      `# 커밋\n${commitLines(work.commits)}`,
       `# 전체 변경\n${diff || '(변경 없음)'}`,
       REVIEW_FORMAT,
     ]),
@@ -1702,7 +1729,8 @@ function usage(snap: LimitSnapshot | undefined, window: 'fiveHour' | 'sevenDay')
 
 const REPORT_GRAPH_WIDTH = 40;
 
-type RepoResult = { commits: CommitLine[]; stat: string };
+// sent: the commits of the run that are on the remote.
+type RepoResult = Pick<RunWork, 'commits' | 'notes'> & { stat: string; sent: CommitLine[] };
 
 function resultLines({ commits, stat }: RepoResult, heading: string): string[] {
   return [`${heading} 커밋 (${commits.length})`, '', commitLines(commits), '', `${heading} 변경 요약`, '', '```', stat.trimEnd() || '(변경 없음)', '```', ''];
@@ -1711,7 +1739,7 @@ function resultLines({ commits, stat }: RepoResult, heading: string): string[] {
 // The report outlives the worktrees and branches of the run, so it says where each repository began and what became of it.
 function repoResultLines({ repoId, repoPath, branch, baseCommit }: RunRepo, result: RepoResult): string[] {
   return [
-    `## 저장소: ${repoId}`, '', `- 원본: ${repoPath}`, `- 브랜치: ${branch ?? '-'}`, `- 기준 커밋: ${baseCommit ?? '-'}`, '',
+    `## 저장소: ${repoId}`, '', `- 원본: ${repoPath}`, `- 브랜치: ${branch ?? '-'}`, `- 기준 커밋: ${baseCommit ?? '-'}`, ...result.notes.map((note) => `- ${note}`), '',
     ...(result.commits.length === 0 && result.stat === '' ? ['(변경 없음)', ''] : resultLines(result, '###')),
   ];
 }
@@ -1727,7 +1755,7 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>, p
     `- 실행: ${run.id}`,
     ...(several
       ? [...(run.repoGroupName === undefined ? [] : [`- 저장소 묶음: ${run.repoGroupName}`]), `- 저장소: ${run.repos.map(({ repoId }) => repoId).join(', ')}`]
-      : [`- 저장소: ${run.repoId}`, `- 브랜치: ${run.branch ?? '-'}`, `- 기준 커밋: ${run.baseCommit ?? '-'}`]),
+      : [`- 저장소: ${run.repoId}`, `- 브랜치: ${run.branch ?? '-'}`, `- 기준 커밋: ${run.baseCommit ?? '-'}`, ...results[run.repoId].notes.map((note) => `- ${note}`)]),
     '',
     '## 작업 지시',
     '',
@@ -1740,7 +1768,7 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>, p
   if (run.artifacts.length === 0) out.push('(없음)');
   else {
     out.push('| 단계 | 버전 | 종류 | 상태 | 파일 |', '|---|---|---|---|---|');
-    for (const a of run.artifacts) out.push(`| ${cell(labelOf(a))} | v${a.version} | ${a.kind} | ${a.active ? '활성' : '이력'} | ${cell(a.file)} |`);
+    for (const a of run.artifacts) out.push(`| ${cell(labelOf(a))} | v${a.version} | ${a.copyOf === undefined ? a.kind : '사본'} | ${a.active ? '활성' : '이력'} | ${cell(a.file)} |`);
   }
   out.push('', '## 단계별 AI 호출', '');
   const limitRows: string[] = [];
@@ -1793,6 +1821,7 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>, p
     ]), '');
   }
   out.push(
+    ...pushReport(run, Object.fromEntries(Object.entries(results).map(([repoId, { sent }]) => [repoId, sent]))),
     ...keptLines(run),
     '## 한도 (계정 값)',
     '',
@@ -1805,6 +1834,13 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>, p
   return out.join('\n');
 }
 
+async function repoResult(ctx: StepContext, repo: StepRepo, statOf: (worktree: string, from: string) => Promise<string>): Promise<RepoResult> {
+  const { from, commits, notes } = await runWork(ctx, repo);
+  const known = findRepo(ctx.run(), repo.repoId)!;
+  const sent = known.pushed === undefined ? [] : await ctx.remote.runCommits(repo.worktree, known, known.pushed);
+  return { commits, notes, sent, stat: await statOf(repo.worktree, from) };
+}
+
 async function reportStep(ctx: StepContext): Promise<StepOutcome> {
   const run = ctx.run();
   let results: Record<string, RepoResult>;
@@ -1812,15 +1848,11 @@ async function reportStep(ctx: StepContext): Promise<StepOutcome> {
     if (isMultiRepo(run)) {
       const found = await readRunHeads(ctx.wt, run);
       if (!found.ok) return repoStop(`커밋 목록을 읽지 못함: ${found.problems.join('\n')}`);
-      results = await inEveryRepo(ctx.repos, async ({ worktree, baseCommit }) => ({
-        commits: await ctx.wt.commitsSince(worktree, baseCommit),
-        // Unlike diffStatSince it cuts no path short and counts untracked files.
-        stat: (await ctx.wt.diffSummary(worktree, baseCommit, undefined, REPORT_GRAPH_WIDTH)).stat,
-      }));
+      // Unlike diffStatSince it cuts no path short and counts untracked files.
+      results = await inEveryRepo(ctx.repos, (repo) => repoResult(ctx, repo,
+        async (worktree, from) => (await ctx.wt.diffSummary(worktree, from, undefined, REPORT_GRAPH_WIDTH)).stat));
     } else {
-      results = { [run.repoId]: {
-        commits: await ctx.wt.commitsSince(ctx.worktree, ctx.baseCommit), stat: await ctx.wt.diffStatSince(ctx.worktree, ctx.baseCommit),
-      } };
+      results = { [run.repoId]: await repoResult(ctx, ctx.repos[0], ctx.wt.diffStatSince) };
     }
   } catch (err) {
     return fail(`커밋 목록을 읽지 못함: ${messageOf(err)}`);

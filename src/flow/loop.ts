@@ -4,7 +4,9 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError } from './agents.js';
 import { stepName } from './definition.js';
 import type { AllowedCommand } from './policy.js';
+import { changeRange } from './remote.js';
 import { nodeRoles } from './roles.js';
+import { findRepo } from './run-repos.js';
 import {
   BRIEF_HEAD, STALE, commitAttempt, fail, failAttempt, join, messageOf, notCompleted, reworkNotes, short, workBefore,
   type StepContext, type StepOutcome,
@@ -198,8 +200,11 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
 
   if (setup.judge !== undefined && roundIn(step(), no).judge === undefined) {
     let stat: string;
+    let notes: string[];
     try {
-      stat = await ctx.wt.diffStatSince(ctx.worktree, ctx.baseCommit);
+      const range = await changeRange(ctx.remote, ctx.worktree, findRepo(ctx.run(), ctx.run().repoId)!);
+      ({ notes } = range);
+      stat = await ctx.wt.diffStatSince(ctx.worktree, range.from);
     } catch (err) {
       return fail(`실행의 변경을 읽지 못함: ${messageOf(err)}`);
     }
@@ -213,7 +218,7 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
         ctx.photos(),
         `# 성공 목표\n${goal}`,
         check ? `# 확인 명령 결과\n${label}: ${checkWord(check)}\n\`\`\`\n${check.tail.slice(-TAIL_LIMIT).trim()}\n\`\`\`` : '',
-        `# 변경 요약\n기준 커밋 ${short(ctx.baseCommit)}부터\n${stat.trimEnd() || '(변경 없음)'}\n진행 기록 파일: ${file}`,
+        `# 변경 요약\n${[`기준 커밋 ${short(ctx.baseCommit)}부터`, ...notes].join('\n')}\n${stat.trimEnd() || '(변경 없음)'}\n진행 기록 파일: ${file}`,
         JUDGE_FORMAT,
       ]),
     });

@@ -469,7 +469,7 @@ export class FlowEngine extends EventEmitter {
     this.newId = deps.newId ?? defaultId;
     this.timer = deps.timer ?? defaultTimer;
     this.questions = new RunQuestions({
-      agent: deps.agent, wt: this.wt, now: deps.now, newId: this.newId, runDir: deps.runDir, calls: this.calls,
+      agent: deps.agent, wt: this.wt, remote: this.remote, now: deps.now, newId: this.newId, runDir: deps.runDir, calls: this.calls,
       photos: this.deps.photos,
       acquire: (runId) => this.acquire(runId),
       getRun: (runId) => this.getRun(runId),

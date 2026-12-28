@@ -8,6 +8,7 @@ import { photosOf, photosSection, type PhotoStore } from './photos.js';
 import {
   BRIEF_DIFF_MAX, fitBrief, joinChanges, questionBrief, readChanges, readRepoChanges, shareChanges, type RepoMaterial, type RunChanges,
 } from './question-brief.js';
+import type { RemoteOps } from './remote.js';
 import { isMultiRepo, isStarted } from './run-repos.js';
 import { CALL_FAILURE } from './steps.js';
 import { isBlank } from './text.js';
@@ -20,6 +21,7 @@ export type QuestionInput = QuestionModel & { text: string };
 export interface RunQuestionsDeps {
   agent: AgentRunner;
   wt: WorktreeOps;
+  remote: Pick<RemoteOps, 'changeBase'>;
   photos: PhotoStore;
   now: () => number;
   newId: () => string;
@@ -201,7 +203,7 @@ export class RunQuestions {
     // With lastCommit saved a cleanup has begun: a folder that is still there may be half removed.
     const worktree = repo !== undefined && run.lastCommit === undefined && run.worktree !== undefined && fs.existsSync(run.worktree) ? run.worktree : undefined;
     const code = ai === 'codex' ? 'ai' : repo === undefined ? 'gone' : worktree !== undefined ? 'worktree' : 'repo';
-    const changes: RunChanges = repo === undefined ? { kind: 'lost' } : await readChanges(this.deps.wt, run, { worktree, repo });
+    const changes: RunChanges = repo === undefined ? { kind: 'lost' } : await readChanges(this.deps.wt, run, { worktree, repo }, this.deps.remote);
     const seen = changes.kind !== 'found' ? changes.kind
       : changes.whole && (ai !== 'codex' || changes.diff.length <= BRIEF_DIFF_MAX) ? 'whole' : 'cut';
     return {
@@ -245,7 +247,7 @@ export class RunQuestions {
   private async readRepo(run: FlowRun, { repo, path: at, listed }: RepoSource): Promise<{
     code: 'worktree' | 'repo' | 'gone'; folder?: string; source?: string; why?: QuestionRepo['why']; changes: RunChanges;
   }> {
-    const { wt } = this.deps;
+    const { wt, remote } = this.deps;
     const { state, worktree, branch, repoKey, lastCommit } = repo;
     const gone = !listed ? 'off_list' : at === undefined ? 'moved'
       : await wt.readRepositoryKey(at).catch(() => undefined) !== repoKey ? 'other_repo' : undefined;
@@ -254,7 +256,7 @@ export class RunQuestions {
     const stands = isStarted(run) && state === 'ready' && lastCommit === undefined;
     const usable = stands && worktree !== undefined && branch !== undefined
       && await wt.checkOwnership(worktree, run.folderIds?.[worktree], repoKey, branch).catch(() => undefined) === 'ok';
-    const changes = await readRepoChanges(wt, repo, { worktree: usable ? worktree : undefined, repo: at });
+    const changes = await readRepoChanges(wt, repo, { worktree: usable ? worktree : undefined, repo: at }, remote);
     const why = changes.kind === 'lost' ? 'unread' : stands && !usable ? 'worktree' : undefined;
     return { code: usable ? 'worktree' : 'repo', folder: usable ? worktree : at, source: at, why, changes };
   }

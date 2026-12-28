@@ -200,3 +200,44 @@ export function approvalOf(run: FlowRun): Extract<Pause, { kind: 'approve' }> {
 export const put = (folder: string, file: string, text = 'left\n') => fs.writeFileSync(path.join(folder, file), text);
 export const docOf = (run: FlowRun, nodeId: string) => run.artifacts.findLast((a) => a.nodeId === nodeId)!;
 export const pushed = (run: FlowRun, nodeId: string) => run.steps[nodeId].job!.push!.map(({ repoId, status }) => [repoId, status]);
+
+/** Goes back from a stopped push to the step before the approval, which starts over. */
+export function backToTest(fx: JobFixture): Promise<FlowRun> {
+  fx.store.update(fx.run().id, (r) => {
+    for (const id of ['test', 'approve', 'push']) {
+      delete r.steps[id].job;
+      delete r.steps[id].pause;
+      r.steps[id].status = 'pending';
+    }
+    r.pauseSeq += 1;
+    r.steps.test.status = 'failed';
+    r.steps.test.pause = { kind: 'failure', error: '다시 테스트', visit: r.pauseSeq };
+    r.status = 'failed';
+    r.current = 'test';
+  });
+  return fx.retry('test');
+}
+
+/** Rejects at the approval, which goes back to the implementation, and goes on past the test step. */
+export async function sendBack(fx: JobFixture): Promise<FlowRun> {
+  const { visit, artifactVersion } = approvalOf(fx.run());
+  await fx.engine.decide(fx.run().id, { nodeId: 'approve', visit, artifactVersion, action: 'reject', comment: '고쳐라' });
+  return fx.goOn('test');
+}
+
+export const reportOf = (fx: JobFixture, run: FlowRun) => fx.readDoc(docOf(run, 'report').file);
+
+/** Asks the finished run, and gives the brief of the call. */
+export async function asked(fx: JobFixture): Promise<string> {
+  const { id } = fx.run();
+  await fx.engine.askRun(id, { ...CLAUDE_M, text: '무엇이 바뀌었나요?' });
+  const run = await fx.until(id, (r) => r.questions?.at(-1)?.status !== 'running');
+  assert.equal(run.questions!.at(-1)!.status, 'done');
+  return fx.agent.calls.at(-1)!.brief;
+}
+
+/** The text names the file of the run, and neither that of the teammate nor that from before the run. */
+export function showsOwn(text: string, what: string): void {
+  assert.match(text, /be\.txt/, what);
+  assert.doesNotMatch(text, /team\.txt|before\.txt/, `${what}\n${text}`);
+}
