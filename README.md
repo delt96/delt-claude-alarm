@@ -276,6 +276,7 @@ If `config.json` can't be read (for example after a typo while editing it), the 
 | `claude-alarm flow start --flow <id> --task <text\|-> --repo <id> --docs <id>` | Start a run of a [routine](#routines) and print its id. Repeat `--repo` for a run over several repositories, or name a saved group with `--group <groupId>`; both together add up. `--from chat\|write\|implement` begins at a later step, with `--prior <file\|->` as the document it goes on from; the file has to be inside the document folder given with `--docs` (`-` reads it from standard input). `--flow` takes `design-then-implement`, `sdd` or `flow` (Orchestration) for the built-in routines, or the `id` of one of your own in `~/.claude-alarm/flows/definitions.json`. The ids for `--repo`, `--group` and `--docs` are in the `flow` section of `config.json`, under `repos`, `repoGroups` and `docDirs` |
 | `claude-alarm flow list` / `flow status <runId>` | List the runs, or show one, with their repositories (also while the hub is off) |
 | `claude-alarm workflows [--json]` | List running and recently finished Claude Code workflows of connected sessions (`--json` prints the hub's list as JSON) |
+| `claude-alarm --version` (`-v`, `version`) | Show the installed version |
 
 ## Tools Available to Claude
 
