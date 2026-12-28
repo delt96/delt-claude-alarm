@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { FlowError } from '../src/flow/errors.js';
 import {
-  WORKTREE_IN_USE, checkOwnership, createRunWorktree, createTaskWorktree, folderIdOf, headOf, keepTaskBranch, makeFlowFolder,
+  WORKTREE_IN_USE, checkOwnership, createRunWorktree, createTaskWorktree, folderIdOf, headOf, isLostLink, keepTaskBranch, makeFlowFolder,
   removeRunFolders, removeRunWorktree, removeTaskWorktree, repositoryKey, runLocation, runWorktreeState, taskLocation, tasksFolder,
   type OwnedRepo,
 } from '../src/flow/worktree.js';
@@ -217,6 +217,14 @@ describe('a run over several repositories', { concurrency: 8 }, () => {
     assert.equal(await check(), 'disconnected');
     relink(pointer);
     assert.equal(await check(), 'ok');
+  });
+
+  test('the words of each Git version for a lost link are known', () => {
+    for (const words of [
+      'fatal: not a git repository: nowhere', 'fatal: invalid gitfile format: /run/backend/.git', 'fatal: this operation must be run in a work tree',
+      'fatal: gitfile does not point to a valid repository: /run/backend/.git',
+    ]) assert.equal(isLostLink(new Error(words)), true, words);
+    assert.equal(isLostLink(new Error('fatal: unknown error occurred while reading the configuration files')), false);
   });
 
   test('the state of a run worktree reports its folder, registration and branch separately', async (t) => {
