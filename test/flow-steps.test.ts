@@ -2320,7 +2320,7 @@ function digests(root: string, runId: string, calls: AgentRequest[]): string[] {
   const plain = (text: string) => names.reduce((out, [found, name]) => out.replaceAll(found, name), forward(text))
     .replaceAll(runId, '<run>').replace(/m[0-9a-f]{8}-\d+/g, '<id>').replace(/\b[0-9a-f]{7,64}\b/g, '<hash>').replace(/answer \d+/g, 'answer');
   // Added since cd5ba74 for every run alike.
-  const TASK_FOLDER = /\n\n# 작업 폴더\n.*\n(.*)/;
+  const TASK_FOLDER = /\n\n# 바뀐 코드가 있는 폴더\n.*\n(.*)/;
   const asBefore = (brief: string) => brief.replace(`\n\n${TEMP_FILES_RULE}`, '').replace(TASK_FOLDER, '')
     .replace('판정하기 전에 지적이 가리키는 코드를 읽고 맞는지 확인한다. 읽지 못한 것이 있으면 무엇을 읽지 못했는지 summary에 적는다.\n\n', '');
   const dirsBefore = ({ brief, readDirs }: AgentRequest) => readDirs.filter((dir) => dir !== TASK_FOLDER.exec(brief)?.[1]);

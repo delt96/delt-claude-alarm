@@ -2557,7 +2557,7 @@ export class FlowEngine extends EventEmitter {
       const folder = req.lane === undefined || req.kind === 'brief' ? undefined : run.steps[nodeId].tasks?.[req.lane]?.worktree;
       const taskFolder = folder !== undefined && fs.existsSync(folder) ? folder : undefined;
       const question = taskFolder === undefined ? req.question
-        : `${req.question}\n\n# 작업 폴더\n작업 ${req.lane}의 변경은 아직 합쳐지지 않아 지금 폴더에 없다. 바뀐 코드는 다음 폴더에서 읽는다.\n${taskFolder}`;
+        : `${req.question}\n\n# 바뀐 코드가 있는 폴더\n작업 ${req.lane}의 변경은 아직 합쳐지지 않아 지금 폴더에 없다. 바뀐 코드는 다음 폴더에서 읽는다.\n${taskFolder}`;
       if (!req.registry) this.sideCalls.set(runId, registry);
       const c = await this.startCall(runId, nodeId, {
         roles: setup.roles, limitKind: 'review', role: 'conductor', writes: false, keepThread: true, side: { parent: req.parent },
