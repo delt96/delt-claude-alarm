@@ -90,7 +90,7 @@ The list on the left has every session and, with [routines](#routines) turned on
 - What you type stays with its session when you go to another one, until you reload the page.
 - In a narrow window the right column folds away; the button at the top right of the conversation and **Notifications** at the bottom of the list open it, and the usage moves below the list. On a phone the list and the conversation take turns.
 
-A row shows a Claude session's context size (for example `312k`). The channel server reads it from the session's transcript under `~/.claude/projects` every 30 seconds. **Context** in the right column shows the exact count when you hover, the change since the last update, and how much is left until auto-compact. When [claude-jev-advisor](https://www.npmjs.com/package/@delt/claude-jev-advisor) suggests `/compact` or `/clear`, or the context is within its `redRemainingPct` (20% by default) of auto-compact, the row says so. The share left needs the claude-alarm mod (`claude-alarm mod install`), which reports Claude Code's auto-compact threshold; sessions started before the mod was installed or updated do not show it. Links in session messages open in a new tab and show their title, or the decoded address for a bare URL.
+A row shows a Claude session's context size (for example `312k`). The channel server reads it from the session's transcript under `~/.claude/projects` every 30 seconds. **Context** in the right column shows the exact count when you hover, the change since the last update, and how much is left until auto-compact. When [jev-advisor](https://www.npmjs.com/package/@delt/jev-advisor) suggests `/compact` or `/clear`, or the context is within its `redRemainingPct` (20% by default) of auto-compact, the row says so. The share left needs the claude-alarm mod (`claude-alarm mod install`), which reports Claude Code's auto-compact threshold; sessions started before the mod was installed or updated do not show it. Links in session messages open in a new tab and show their title, or the decoded address for a bare URL.
 
 ### Routines
 
@@ -224,7 +224,7 @@ If `config.json` can't be read (for example after a typo while editing it), the 
 - Run `claude-alarm mod install` once (needs a global install; `claude-alarm init` offers it). It adds the mod to `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json` next to any other entries, and only sessions started afterwards load it.
 - The buttons are greyed out while the session is answering; **/clear** turns into **Clear?** and runs on the second press. The result appears in the notifications.
 - While Claude answers, the session's row says **Working** even if Claude did not report its status.
-- With [claude-jev-advisor](https://www.npmjs.com/package/@delt/claude-jev-advisor) writing its advice, the suggested button is highlighted and the session's row says `/compact suggested` or `/clear suggested`.
+- With [jev-advisor](https://www.npmjs.com/package/@delt/jev-advisor) writing its advice, the suggested button is highlighted and the session's row says `/compact suggested` or `/clear suggested`.
 - `claude-alarm mod uninstall` takes it out again; open sessions keep it until they restart.
 
 ## CLI Commands
