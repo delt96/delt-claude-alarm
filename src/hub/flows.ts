@@ -209,7 +209,7 @@ export class FlowManager implements RulingFlow {
   private readonly notices: FlowNotices;
   private readonly pending = new Map<string, { run: FlowRun; timer: ReturnType<typeof setTimeout> }>();
   private policy: FlowPolicy;
-  private policyMtime?: number;
+  private policyStamp?: string;
   private policyProblem?: string;
   private recovering = true;
   private recoveryStarted = false;
@@ -297,7 +297,7 @@ export class FlowManager implements RulingFlow {
   }
 
   configChanged(): void {
-    this.policyMtime = undefined;
+    this.policyStamp = undefined;
   }
 
   currentPolicy(): FlowPolicy {
@@ -621,9 +621,11 @@ export class FlowManager implements RulingFlow {
 
   private readPolicy(): FlowPolicy {
     try {
-      const { mtimeMs } = fs.statSync(CONFIG_FILE);
-      if (mtimeMs === this.policyMtime) return this.policy;
-      this.policyMtime = mtimeMs;
+      const { mtimeMs, size } = fs.statSync(CONFIG_FILE);
+      // Linux moves the file time in steps of some milliseconds, so two writes in a row can carry the same one.
+      const stamp = `${mtimeMs}:${size}`;
+      if (stamp === this.policyStamp) return this.policy;
+      this.policyStamp = stamp;
       const saved = readSavedFlow();
       if (!saved.ok) {
         this.policyProblem = `config.json을 읽지 못해 마지막 정책을 씀: ${saved.error}`;
@@ -634,7 +636,7 @@ export class FlowManager implements RulingFlow {
         if ((['codex', 'gemini'] as const).some((ai) => this.policy.aiOn(ai) && !previous.aiOn(ai))) this.models.refreshIfStale();
       }
     } catch (err) {
-      this.policyMtime = undefined;
+      this.policyStamp = undefined;
       this.policyProblem = `config.json을 읽지 못해 마지막 정책을 씀: ${errorMessage(err)}`;
     }
     return this.policy;
