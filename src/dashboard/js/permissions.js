@@ -1,4 +1,4 @@
-import { showAnswerNotSent, showNotDelivered } from './composer.js';
+import { clearAnswerError, showAnswerNotSent, showNotDelivered } from './composer.js';
 import { readingHtml } from './conversation.js';
 import { t } from './i18n.js';
 import { flashTitle, markRead, notify } from './notifications.js';
@@ -149,6 +149,7 @@ const redraw = () => refresh('sessions', 'dock', 'notifications');
 function answer(message, taken) {
   if (!send(message)) return showAnswerNotSent();
   taken(message);
+  clearAnswerError();
   redraw();
 }
 
@@ -203,10 +204,12 @@ export function initPermissions() {
   });
   on('permission_response', (message) => {
     settle(message);
+    clearAnswerError();
     redraw();
   });
   on('permission_resolved', (message) => {
     settle(message, message.state);
+    clearAnswerError();
     redraw();
   });
   on('permission_rejected', (message) => {

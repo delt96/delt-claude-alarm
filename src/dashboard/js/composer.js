@@ -34,6 +34,11 @@ export function showBoxError(text) {
 
 export const showAnswerNotSent = () => showBoxError(`${t('fail.answer')}: ${t('fail.noHub')}`);
 
+// The line under the message box is also used for messages and images, which have to stay.
+export function clearAnswerError() {
+  if ($('#boxError').textContent.startsWith(t('fail.answer'))) showBoxError(null);
+}
+
 export function showNotDelivered(sessionId, label, reason) {
   state.waitingReply[sessionId] = false;
   refresh('conversation');

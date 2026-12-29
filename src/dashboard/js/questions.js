@@ -1,4 +1,4 @@
-import { showAnswerNotSent, showBoxError, showNotDelivered } from './composer.js';
+import { clearAnswerError, showAnswerNotSent, showNotDelivered } from './composer.js';
 import { addMessage, readingHtml, settleMessagesScroll } from './conversation.js';
 import { $ } from './dom.js';
 import { t } from './i18n.js';
@@ -84,11 +84,6 @@ export function fillQuestion(card, message) {
 function changed() {
   saveMessages();
   refresh('sessions', 'conversation', 'notifications');
-}
-
-// The line under the message box is also used for messages and images, which have to stay.
-function clearAnswerError() {
-  if ($('#boxError').textContent.startsWith(t('fail.answer'))) showBoxError(null);
 }
 
 function answer(sessionId, requestId, answers) {

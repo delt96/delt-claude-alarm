@@ -141,10 +141,22 @@ test('an answer the hub refuses can be given again on the page that gave it', as
   assert.match(page.text('#boxError'), /the session is gone/);
   answerPermission('s1', 'r1', 'deny');
   await settle();
+  assert.equal(page.$('#boxError').hidden, true, 'the old refusal is not about this answer');
   assert.deepEqual(page.sent.filter((m: any) => m.type === 'permission_response').map((m: any) => m.behavior), ['allow', 'deny']);
   assert.deepEqual(openIds(), []);
   await page.receive(refused());
   assert.deepEqual([openIds(), refusals(page)], [['r1'], 2]);
+  for (const confirmed of [
+    { type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'allow' },
+    { type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'resolved' },
+  ]) {
+    await page.receive(ask('r1', { restored: true }));
+    answerPermission('s1', 'r1', 'allow');
+    await page.receive(refused());
+    assert.equal(page.$('#boxError').hidden, false);
+    await page.receive(confirmed);
+    assert.equal(page.$('#boxError').hidden, true, confirmed.type);
+  }
 });
 
 test('one refusal opens a request once', async () => {
