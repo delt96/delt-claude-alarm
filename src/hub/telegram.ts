@@ -435,6 +435,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
 
   private async poll(): Promise<void> {
     if (!this.polling) return;
+    const { signal: stopped } = this.stopped;
 
     try {
       const res = await fetch(`${this.apiUrl}/getUpdates?offset=${this.offset}&timeout=30`, {
@@ -448,6 +449,9 @@ export class TelegramBot implements RulingBot, RoutineBot {
       }
 
       const data = await res.json() as { ok: boolean; result: TelegramUpdate[] };
+      // Stopped while it waited: the settings may name another chat by now. Without a new offset
+      // Telegram keeps these updates for the next poll, which checks them against its own chat.
+      if (stopped.aborted) return;
       if (data.ok && data.result.length > 0) {
         for (const update of data.result) {
           this.offset = update.update_id + 1;

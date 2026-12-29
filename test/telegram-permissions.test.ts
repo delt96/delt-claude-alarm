@@ -1038,3 +1038,51 @@ test('half of a character is replaced, whole ones stay', async (t) => {
     assert.ok(text.includes(emoji), text);
   }
 });
+
+test('updates that arrive after the bot was stopped are left for the next poll', async (t) => {
+  const { bot, offer, sentButtons, verdicts } = setup(t);
+  await offer();
+  const said: string[] = [];
+  bot.getSessions = () => [{ id: S, name: 'proj', channelEnabled: true }] as any;
+  bot.onMessageToSession = (_id, content) => { said.push(content); return true; };
+  const chat = { id: 111, type: 'private' };
+  const updates = [
+    { update_id: 7, message: { message_id: 1, chat, text: 'hello' } },
+    { update_id: 8, callback_query: { id: 'q', data: sentButtons()[0], message: { chat, message_id: 100, text: '' } } },
+  ];
+
+  const telegram = globalThis.fetch;
+  const polls: Array<{ offset: string | null; answer: () => Promise<void> }> = [];
+  t.mock.method(globalThis, 'fetch', (url: string, init: any) => {
+    if (!String(url).includes('/getUpdates')) return telegram(url, init);
+    return new Promise<Response>((resolve) => {
+      polls.push({
+        offset: new URL(url).searchParams.get('offset'),
+        answer: async () => {
+          resolve(new Response(JSON.stringify({ ok: true, result: updates })));
+          await settle();
+        },
+      });
+    });
+  });
+  const tick = clock(t);
+
+  bot.startPolling();
+  bot.stopPolling();
+  await polls[0].answer();
+  assert.deepEqual([verdicts, said], [[], []]);
+
+  bot.startPolling();
+  bot.stopPolling();
+  bot.startPolling();
+  await polls[1].answer();
+  await tick(5_000);
+  assert.deepEqual([verdicts, said], [[], []]);
+  assert.deepEqual(polls.map((p) => p.offset), ['0', '0', '0'], 'nothing is confirmed and only the new loop goes on');
+
+  await polls[2].answer();
+  assert.deepEqual([verdicts, said], [[`${S}|r1|allow`], ['hello']]);
+  await tick(1_000);
+  assert.equal(polls[3].offset, '9');
+  bot.stopPolling();
+});
