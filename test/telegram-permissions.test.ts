@@ -3,7 +3,7 @@ import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { TelegramBot } from '../src/hub/telegram.js';
+import { TelegramBot, visibleLength } from '../src/hub/telegram.js';
 import type { PermissionVerdictResult } from '../src/shared/types.js';
 
 interface Call { api: string; body: any }
@@ -462,4 +462,149 @@ test('the oldest of more than 200 requests is dropped with its buttons', async (
   assert.deepEqual(verdicts, []);
   assert.deepEqual(toasts(), ['만료됨']);
   assert.deepEqual(screen.get(100)!.buttons, []);
+});
+
+const NOTIFY = 'mcp__claude-alarm__notify';
+const LONE_SURROGATE = /\p{Surrogate}/u;
+const CUT = '\n\n<i>…(줄임)</i>';
+const escaped = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+async function textOf(t: any, toolName: string, inputPreview: string, { description = 'run', label = 'proj' } = {}): Promise<string> {
+  const { bot, calls } = setup(t);
+  await bot.sendPermissionRequest(S, label, 'r1', toolName, description, inputPreview);
+  return calls[0].body.text;
+}
+
+// What stands under the tool name.
+const bodyOf = (html: string) => html.slice(html.indexOf('</b>\n', html.indexOf('🔧')) + 5);
+
+function assertWithinLimit(html: string): void {
+  assert.ok(visibleLength(html) <= 3800, `${visibleLength(html)}`);
+  assert.doesNotMatch(html, LONE_SURROGATE);
+}
+
+const json = JSON.stringify;
+const pre = (code: string, lang = '') => `<pre><code${lang ? ` class="language-${lang}"` : ''}>${escaped(code)}</code></pre>`;
+const inline = (code: string) => `<code>${escaped(code)}</code>`;
+
+const BODIES: Array<[string, string, string, string]> = [
+  ['an Edit', 'Edit', json({ replace_all: false, file_path: 'a.ts', old_string: 'x\ny', new_string: 'z' }),
+    pre('a.ts\n- x\n- y\n+ z\nreplace_all: false', 'typescript')],
+  ['an Edit that removes text', 'Edit', json({ file_path: 'a.ts', old_string: 'x', new_string: '' }),
+    pre('a.ts\n- x\nnew_string: ""', 'typescript')],
+  ['a Bash with a timeout', 'Bash', json({ command: 'sleep 1', timeout: 600000, description: 'wait' }),
+    pre('$ sleep 1\ntimeout: 600000\ndescription: wait', 'bash')],
+  ['a Write with an unknown argument', 'Write', json({ file_path: 'a.txt', content: 'body', mode: { a: [1] } }),
+    pre('a.txt\nbody\nmode: {"a":[1]}')],
+  ['an unknown tool with old_string', 'mcp__x__swap', json({ old_string: 'a', title: 'T', message: {} }),
+    pre('old_string: a\ntitle: T\nmessage: {}')],
+  ['content alone', 'mcp__x__post', json({ content: '**not** `markdown`' }), inline('**not** `markdown`')],
+  ['a command with markdown signs', 'Bash', json({ command: 'echo **a** `b`' }), inline('$ echo **a** `b`')],
+  ['an empty command', 'Bash', json({ command: '' }), inline('command: ""')],
+  ['an input without arguments', 'mcp__x__ping', '{}', inline('{}')],
+  ['a cut off Write', 'Write', '{"file_path":"a.txt","content":"abc', inline('{"file_path":"a.txt","content":"abc') + CUT],
+  ['a cut off command', 'Bash', '{"command":"ls -la","description":"li', inline('$ ls -la') + CUT],
+  ['a cut off notify', NOTIFY, '{"title":"T","message":"ab', inline('{"title":"T","message":"ab') + CUT],
+  ['a long whole content', 'Write', json({ file_path: 'a.txt', content: 'c'.repeat(600) }), pre(`a.txt\n${'c'.repeat(600)}`)],
+  ['a notify with a level', NOTIFY, json({ title: 'T', message: '**done**', level: 'info' }), `<b>done</b>\n${inline('level: info')}`],
+  ['a notify with a title only', NOTIFY, json({ title: 'T', level: 'info' }), inline('level: info')],
+  ['a notify with content', NOTIFY, json({ content: '*soft*' }), '<i>soft</i>'],
+  ['markdown whose tags do not nest', NOTIFY, json({ title: 'T', message: '**a *b** c*' }), '**a *b** c*'],
+  ['a notify with a message that is no text', NOTIFY, '{"title":"제목","message":{}}', inline('{"title":"제목","message":{}}')],
+  ['a notify with a title that is no text', NOTIFY, json({ title: { a: 1 }, message: 'm' }), inline(json({ title: { a: 1 }, message: 'm' }))],
+  ['a command that is no text', 'Bash', json({ command: { a: 1 } }), inline(json({ command: { a: 1 } }))],
+  ['null', 'Bash', 'null', inline('null')],
+  ['an array', 'Bash', '[1,2]', inline('[1,2]')],
+];
+
+for (const [name, toolName, inputPreview, body] of BODIES) {
+  test(`${name} is shown with every argument`, async (t) => {
+    assert.equal(bodyOf(await textOf(t, toolName, inputPreview)), body);
+  });
+}
+
+test('a notify is named by its title, unless that is no text', async (t) => {
+  assert.match(await textOf(t, NOTIFY, json({ title: '<제목>', message: 'm' })), /🔧 <b>&lt;제목&gt;<\/b>/);
+  assert.match(await textOf(t, NOTIFY, '{"title":"제목","message":{}}'), /🔧 <b>제목<\/b>/);
+  assert.match(await textOf(t, NOTIFY, '{"title":"제목","message":"ab'), /🔧 <b>제목<\/b>/);
+  assert.match(await textOf(t, NOTIFY, json({ title: { a: 1 } })), /🔧 <b>Notify<\/b>/);
+});
+
+test('without a preview the description is shown as plain text', async (t) => {
+  assert.equal(bodyOf(await textOf(t, 'Bash', '', { description: 'rm <all> & **go**' })), 'rm &lt;all&gt; &amp; **go**');
+  assert.equal(bodyOf(await textOf(t, 'Bash', '', { description: '' })), '');
+  const long = bodyOf(await textOf(t, 'Bash', '', { description: '&'.repeat(10_000) }));
+  assert.ok(long.endsWith(CUT));
+  assertWithinLimit(long);
+});
+
+const LONG: Array<[string, string, string]> = [
+  ['command', 'Bash', json({ command: '<'.repeat(10_000) })],
+  ['file content', 'Write', json({ file_path: 'a.txt', content: 'c\n'.repeat(5000) })],
+  ['extra argument', 'Bash', json({ command: 'ls', env: 'e'.repeat(10_000) })],
+  ['notify message', NOTIFY, json({ title: 'T', message: `\`\`\`\n${'m\n'.repeat(5000)}` })],
+  ['notify message and extra', NOTIFY, json({ title: 'T', message: 'm'.repeat(10_000), extra: 'e'.repeat(10_000) })],
+  ['short notify message and long extra', NOTIFY, json({ title: 'T', message: 'short', extra: 'e'.repeat(10_000) })],
+  ['cut off input', 'Write', `{"content":"${'c'.repeat(10_000)}`],
+];
+
+for (const [name, toolName, inputPreview] of LONG) {
+  test(`a long ${name} is cut to fit and says so once`, async (t) => {
+    const text = await textOf(t, toolName, inputPreview);
+    assertWithinLimit(text);
+    assert.ok(visibleLength(text) > 3700, `${visibleLength(text)}`);
+    assert.ok(text.endsWith(CUT));
+    assert.equal(text.split('(줄임)').length, 2);
+  });
+}
+
+test('both halves of a long notify keep their share', async (t) => {
+  const text = await textOf(t, NOTIFY, json({ title: 'T', message: 'm'.repeat(10_000), extra: 'e'.repeat(10_000) }));
+  assert.match(text, /m{1700}/);
+  assert.match(text, /e{1700}/);
+  assert.match(await textOf(t, NOTIFY, json({ title: 'T', message: 'short', extra: 'e'.repeat(10_000) })), /short\n<pre>/);
+});
+
+test('a long title and session label are shortened between characters', async (t) => {
+  const family = '👨‍👩‍👧';
+  const text = await textOf(t, NOTIFY, json({ title: family.repeat(100), message: 'm' }), { label: family.repeat(100) });
+  assert.ok(text.includes(`— ${family.repeat(12)}…\n`));
+  assert.ok(text.includes(`🔧 <b>${family.repeat(24)}…</b>`));
+  assert.equal(bodyOf(text), 'm');
+  const code = await textOf(t, 'Bash', json({ command: family.repeat(1000) }));
+  assertWithinLimit(code);
+  assert.ok(code.includes(`${family}</code></pre>${CUT}`));
+});
+
+for (const language of ['ko', 'en'] as const) {
+  test(`the longest request still fits once a result is written under it (${language})`, async (t) => {
+    const { bot, screen } = setup(t, language);
+    const results = ['allow', 'deny', 'resolved', 'expired', 'dismissed'] as const;
+    for (const [i, result] of results.entries()) {
+      const preview = json({ title: 't'.repeat(1000), message: 'm'.repeat(10_000), extra: 'e'.repeat(10_000) });
+      await bot.sendPermissionRequest(S, 'l'.repeat(1000), result, NOTIFY, 'run', preview);
+      await bot.resolvePermissionRequest(S, result, result, 'dashboard');
+      const { text } = screen.get(100 + i)!;
+      assert.ok(visibleLength(text) > 3800);
+      assert.ok(visibleLength(text) <= 4096, `${visibleLength(text)}`);
+    }
+  });
+}
+
+test('half of a character is replaced, whole ones stay', async (t) => {
+  const emoji = '\u{1F600}';
+  const half = emoji.slice(0, 1);
+  const cases: Array<[string, string, { description?: string; label?: string }?]> = [
+    ['Bash', `{"command":"echo ${emoji}${half}`],
+    ['Write', `{"file_path":"a","content":"${emoji}${half}`],
+    ['Bash', JSON.stringify({ command: `${emoji}${half}` })],
+    [NOTIFY, JSON.stringify({ title: half, message: `${emoji}${half}` })],
+    ['Bash', '', { description: `${emoji}${half}`, label: half }],
+  ];
+  for (const [toolName, preview, more] of cases) {
+    const text = await textOf(t, toolName, preview, more);
+    assert.doesNotMatch(text, LONE_SURROGATE);
+    assert.ok(text.includes('\uFFFD'), text);
+    assert.ok(text.includes(emoji), text);
+  }
 });

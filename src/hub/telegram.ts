@@ -12,7 +12,7 @@ import { readAnswers } from '../shared/questions.js';
 import { rulingText, type RulingKeyboard } from './ruling-message.js';
 import type { SentMessages } from './sent-messages.js';
 import type { RulingBot, TelegramRulings } from './telegram-rulings.js';
-import { escapeHtml, isPrivateChatId, mdToHtml, visibleLength } from './telegram-doc.js';
+import { cutMarkdown, cutText, escapeHtml, isPrivateChatId, mdToHtml, safeHtml, startOf, visibleLength } from './telegram-doc.js';
 import type { Keyboard, PhotoResult, RoutineBot, RoutineInbox, RoutinePhoto } from './telegram-doc.js';
 
 export { visibleLength };
@@ -27,6 +27,10 @@ const MAX_QUESTION_REQUESTS = 100;
 const SHOWN_ANSWER = 300;
 // Room kept free in a question message for the "Selected" or result line added when it is edited.
 const QUESTION_EDIT_ROOM = 400;
+// The same for the result line added to a permission request.
+const PERMISSION_EDIT_ROOM = 200;
+const MAX_PERMISSION_LABEL = 100;
+const MAX_PERMISSION_TITLE = 200;
 
 interface ChoiceMessage {
   html: string;
@@ -37,6 +41,18 @@ interface ChoiceMessage {
 type InlineKeyboard = Array<Array<{ text: string; callback_data: string }>>;
 
 type PermissionTokens = Record<'allow' | 'deny', string>;
+
+interface PermissionInput {
+  title?: string; // of a notify, which names the request
+  prose: string; // markdown
+  code: string; // the exact characters
+  lang: string;
+  cut: boolean; // the preview arrived cut off
+}
+
+const isText = (value: unknown): value is string => typeof value === 'string' && value !== '';
+const asIs = (value: string): string => value;
+const marked = (mark: string) => (value: string): string => value.split('\n').map((line) => `${mark} ${line}`).join('\n');
 
 interface PermissionScreen {
   text: string;
@@ -606,61 +622,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
 
   /** Send a permission request with inline buttons */
   async sendPermissionRequest(sessionId: string, sessionLabel: string, requestId: string, toolName: string, description: string, inputPreview: string): Promise<void> {
-    // Parse inputPreview for readable display.
-    // kind 'code' must stay byte-exact: running it through mdToHtml would swallow the
-    // ** and ` characters the approver needs to judge what actually gets executed.
-    // Only notify-style messages (prose Claude wrote) are safe to render as markdown.
-    const isNotify = toolName.endsWith('__notify') || toolName === 'notify';
-    let preview = inputPreview;
-    let kind: 'code' | 'prose' = 'code';
-    let lang = '';
-    let truncated = false;
-    try {
-      const p = JSON.parse(inputPreview);
-      if (p.command) { preview = `$ ${p.command}`; lang = 'bash'; }
-      else if (p.title && p.message) { preview = p.message; kind = 'prose'; }
-      else if (p.file_path) {
-        preview = p.file_path;
-        lang = this.langOf(p.file_path);
-        if (p.content) { preview += '\n' + p.content.slice(0, 3000); if (p.content.length > 500) truncated = true; }
-      } else if (p.content && typeof p.content === 'string') {
-        preview = p.content.slice(0, 3000);
-        if (isNotify) kind = 'prose';
-        if (p.content.length > 500) truncated = true;
-      }
-    } catch {
-      truncated = true;
-      const cmdMatch = inputPreview.match(/"command"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-      const contentMatch = inputPreview.match(/"content"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-      if (cmdMatch) { preview = `$ ${cmdMatch[1]}`; lang = 'bash'; }
-      else if (contentMatch) preview = contentMatch[1].slice(0, 3000);
-    }
-
-    const truncNote = truncated ? `\n\n<i>${this.t('cut')}</i>` : '';
-    const previewSlice = preview.slice(0, 3000);
-    // Short single-line commands read better inline; anything longer gets a code block
-    const isShort = !previewSlice.includes('\n') && previewSlice.length < 100;
-    const langAttr = lang ? ` class="language-${lang}"` : '';
-    const previewHtml = kind === 'prose'
-      ? this.mdToHtml(previewSlice)
-      : isShort
-        ? `<code>${this.escHtml(previewSlice)}</code>`
-        : `<pre><code${langAttr}>${this.escHtml(previewSlice)}</code></pre>`;
-    // Friendly tool name for Telegram — use title for notify tools
-    let displayTool = toolName;
-    if ((toolName.endsWith('__notify') || toolName === 'notify') && inputPreview) {
-      try { const pp = JSON.parse(inputPreview); if (pp.title) displayTool = pp.title; } catch {
-        const tm = inputPreview.match(/"title"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-        if (tm) displayTool = tm[1];
-      }
-    } else {
-      const mcpMatch = toolName.match(/__([^_]+)$/);
-      if (mcpMatch) displayTool = mcpMatch[1].charAt(0).toUpperCase() + mcpMatch[1].slice(1);
-    }
-
-    const text = `⚠️ <b>${this.t('permission')}</b> — ${this.escHtml(sessionLabel)}\n\n` +
-      `🔧 <b>${this.escHtml(displayTool)}</b>\n` +
-      `${previewHtml}${truncNote}`;
+    const text = this.permissionHtml(sessionLabel, toolName, description, inputPreview);
 
     const key = permissionKey(sessionId, requestId);
     const previous = this.permissionMessages.get(key);
@@ -676,6 +638,107 @@ export class TelegramBot implements RulingBot, RoutineBot {
     if (sent) await this.learnPermissionMessage(entry, sent.message_id);
     // A press may have shown that the message arrived even though its answer was lost.
     else if (entry.messageId === undefined) this.dropPermission(entry);
+  }
+
+  private permissionHtml(sessionLabel: string, toolName: string, description: string, inputPreview: string): string {
+    // Without a preview the description is all there is to judge by.
+    const input = inputPreview ? this.readPermissionInput(toolName, inputPreview) : { prose: '', code: '', lang: '', cut: false };
+    const plain = inputPreview ? '' : description;
+    const mcp = toolName.match(/__([^_]+)$/);
+    const name = input.title ?? (mcp ? mcp[1].charAt(0).toUpperCase() + mcp[1].slice(1) : toolName);
+    const head =
+      `⚠️ <b>${this.t('permission')}</b> — ${this.escHtml(cutText(sessionLabel, MAX_PERMISSION_LABEL))}\n\n` +
+      `🔧 <b>${this.escHtml(cutText(name, MAX_PERMISSION_TITLE))}</b>\n`;
+    const block = (code: string): string => {
+      if (!code) return '';
+      // Short single-line commands read better inline; anything longer gets a code block
+      if (!code.includes('\n') && code.length < 100) return `<code>${this.escHtml(code)}</code>`;
+      return `<pre><code${input.lang ? ` class="language-${input.lang}"` : ''}>${this.escHtml(code)}</code></pre>`;
+    };
+    // The note about a cut stays outside the code, where it cannot pass for a part of what gets run.
+    // Telegram refuses a message with half of a character, which a preview cut inside an emoji ends with.
+    // U+FFFD is as long as what it replaces, so the lengths measured here hold.
+    const build = (prose: string, code: string, text: string, cut: boolean): string =>
+      (head + [prose, block(code), this.escHtml(text)].filter(Boolean).join('\n') + (cut ? `\n\n<i>${this.t('cut')}</i>` : ''))
+        .replace(/\p{Surrogate}/gu, '\uFFFD');
+
+    const max = MAX_VISIBLE_CHARS - PERMISSION_EDIT_ROOM;
+    const full = build(input.prose && safeHtml(input.prose), input.code, plain, input.cut);
+    if (visibleLength(full) <= max) return full;
+
+    // One less for the line break between prose and code.
+    const room = max - visibleLength(build('', '', '', true)) - 1;
+    // Prose and code each keep at least half of the room when both are long.
+    const prose = input.prose && cutMarkdown(input.prose, Math.max(room - input.code.length, Math.floor(room / 2))).html;
+    const left = room - visibleLength(prose);
+    return build(prose, startOf(input.code, left), startOf(plain, left), true);
+  }
+
+  // Whoever approves has to see every argument, also the ones that nobody expected.
+  // Only the prose of a notify is markdown: anywhere else it would swallow the ** and ` of what gets executed.
+  private readPermissionInput(toolName: string, preview: string): PermissionInput {
+    const isNotify = toolName.endsWith('__notify') || toolName === 'notify';
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(preview);
+    } catch {
+      // A long input arrives cut off, which is no JSON any more.
+      const field = (key: string) => new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(preview)?.[1];
+      const command = field('command');
+      return {
+        title: (isNotify && field('title')) || undefined,
+        prose: '',
+        code: command ? `$ ${command}` : preview,
+        lang: command ? 'bash' : '',
+        cut: true,
+      };
+    }
+
+    const asRaw = { prose: '', code: preview, lang: '', cut: false };
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return asRaw;
+    const input = parsed as Record<string, unknown>;
+    const title = isNotify && isText(input.title) ? input.title : undefined;
+    const typed = isNotify
+      ? ['title', 'message', 'content']
+      : ['command', 'file_path', 'content', ...(toolName === 'Edit' ? ['old_string', 'new_string'] : [])];
+    if (typed.some((field) => Object.hasOwn(input, field) && typeof input[field] !== 'string')) return { ...asRaw, title };
+
+    let prose = '';
+    let lang = '';
+    let fields: Array<[string, (value: string) => string]> = [];
+    const used = new Set<string>();
+    if (isNotify) {
+      const said = isText(input.message) ? 'message' : 'content';
+      if (title) used.add('title');
+      if (isText(input[said])) {
+        prose = input[said];
+        used.add(said);
+      }
+    } else if (isText(input.command)) {
+      fields = [['command', (value) => `$ ${value}`]];
+      lang = 'bash';
+    } else {
+      fields = [
+        ['file_path', asIs],
+        ...(toolName === 'Edit'
+          ? [['old_string', marked('-')], ['new_string', marked('+')]] as typeof fields
+          : [['content', asIs]] as typeof fields),
+      ];
+      if (isText(input.file_path)) lang = this.langOf(input.file_path);
+    }
+
+    const lines: string[] = [];
+    for (const [field, draw] of fields) {
+      const value = input[field];
+      if (!isText(value)) continue;
+      lines.push(draw(value));
+      used.add(field);
+    }
+    for (const [field, value] of Object.entries(input)) {
+      if (!used.has(field)) lines.push(`${field}: ${isText(value) ? value : JSON.stringify(value)}`);
+    }
+    // An input without arguments is shown as it came.
+    return { title, prose, code: lines.join('\n') || (isNotify ? '' : preview), lang, cut: false };
   }
 
   hasOpenPermission(sessionId: string, requestId: string): boolean {
