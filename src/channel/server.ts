@@ -20,6 +20,7 @@ import { ContextTokenReporter } from './context-reporter.js';
 import { WorkflowReporter } from './workflow-reporter.js';
 import { WorkflowScanner, readWorkflows } from './workflows.js';
 import { OPEN_REQUEST_POLL_MS, TerminalAnswers, readSessionActivity } from './terminal-answers.js';
+import { PermissionRelay, normalizePermissionRequest } from './permission-relay.js';
 import { ASK_DROPPED, ASK_TOOL, ASK_UNSUPPORTED, askRequest, askResultText } from './ask.js';
 import { answerText } from '../shared/questions.js';
 import { AGY_INSTRUCTIONS, agyRegistration, serveMode } from '../agy/serve-mode.js';
@@ -87,9 +88,17 @@ const hubClient = new HubClient(
   hubToken,
   () => peerName,
   // agy hooks also change the status, at the hub, so the last one sent from here can be out of date.
-  mode.agy ? () => ({ ...agyRegistration(mode, process.ppid), status: 'idle' }) : undefined,
+  mode.agy ? () => ({ ...agyRegistration(mode, process.ppid), status: 'idle' }) : () => ({ permissionDelivery: true }),
 );
 const terminalAnswers = new TerminalAnswers(hubClient, sessionId);
+const permissionRelay = new PermissionRelay(sessionId, {
+  notify: (requestId, behavior) => server.notification({
+    method: 'notifications/claude/channel/permission',
+    params: { request_id: requestId, behavior },
+  }),
+  answered: (requestId) => terminalAnswers.answered(requestId),
+  send: (msg) => hubClient.send(msg),
+});
 
 // --- Tools ---
 
@@ -235,8 +244,8 @@ const PermissionRequestSchema = z.object({
   params: z.object({
     request_id: z.string(),
     tool_name: z.string(),
-    description: z.string(),
-    input_preview: z.string(),
+    description: z.unknown().optional(),
+    input_preview: z.unknown().optional(),
   }),
 });
 
@@ -245,8 +254,9 @@ if (!mode.agy && !mode.flow) {
   server.setNotificationHandler(
     PermissionRequestSchema,
     async (notification) => {
-      const { request_id, tool_name, description, input_preview } = notification.params;
+      const { request_id, tool_name, description, input_preview } = normalizePermissionRequest(notification.params);
       logger.info(`Permission request [${request_id}]: ${tool_name} - ${description}`);
+      permissionRelay.requested(request_id);
       terminalAnswers.requested({
         sessionId,
         requestId: request_id,
@@ -309,6 +319,7 @@ function startClaudeSession() {
       workflows.refresh();
       sessionControl.reset();
       sessionControl.refresh();
+      permissionRelay.resend();
       terminalAnswers.resend();
       return;
     }
@@ -357,14 +368,7 @@ function startClaudeSession() {
       terminalAnswers.dismissed(msg.requestId);
     } else if (msg.type === 'permission_response' && msg.sessionId === sessionId) {
       logger.info(`Permission verdict [${msg.requestId}]: ${msg.behavior}`);
-      await server.notification({
-        method: 'notifications/claude/channel/permission',
-        params: {
-          request_id: msg.requestId,
-          behavior: msg.behavior,
-        },
-      });
-      terminalAnswers.answered(msg.requestId);
+      await permissionRelay.relayPermissionVerdict(msg);
     }
   });
 }
