@@ -105,7 +105,7 @@ function telegram() {
   bot.hasOpenPermission = (sessionId: string, requestId: string) => open.has(`${sessionId} ${requestId}`);
   (hub as any).telegramBot = bot;
   (hub as any).wireTelegram(bot);
-  return { bot, calls };
+  return { bot, calls, open };
 }
 
 const request = (sessionId: string, requestId: string, extra: object = {}) =>
@@ -117,6 +117,7 @@ const ask = (sessionId: string, requestId: string) => ({ type: 'question', sessi
 const answer = (sessionId: string, requestId: string) => ({ type: 'question_answer', sessionId, requestId, answers: { q1: 'Red' } });
 const waiting = (sessionId: string) => ({ type: 'status', sessionId, status: 'waiting_input' });
 
+const sentFor = (calls: string[], sessionId: string) => calls.filter((c) => c.startsWith(`sendPermissionRequest ${sessionId} `)).length;
 const ended = (calls: string[]) => calls.filter((c) => c.startsWith('resolve'));
 const allow = (sessionId: string, requestId: string) => ({ type: 'permission_response', sessionId, requestId, behavior: 'allow' });
 
@@ -367,7 +368,7 @@ test('a request sent again is not announced twice', async () => {
   claude.send(request('again', 'r1', { restored: true }));
   await settle();
   assert.deepEqual(dash.rest('permission_request'), [request('again', 'r1', { restored: true })]);
-  assert.deepEqual(calls, []);
+  assert.equal(sentFor(calls, 'again'), 1);
   const { requests } = await (await dashboard()).next('permission_pending');
   assert.deepEqual(requests.map((r: any) => [r.requestId, 'restored' in r]), [['r1', false]]);
 });
@@ -383,7 +384,63 @@ test('a request that expired with the connection comes back when the session sen
   second.send(request('back', 'r1', { restored: true }));
   assert.equal((await dash.next('permission_request')).restored, true);
   assert.deepEqual(await listed(), ['r1']);
-  assert.equal(calls.filter((c) => c.startsWith('sendPermissionRequest')).length, 1);
+  assert.equal(sentFor(calls, 'back'), 2);
+});
+
+test('a request sent again after its session moved goes to Telegram only when the bot no longer has it', async () => {
+  const { calls, open } = telegram();
+  const first = await channel('tgmove');
+  first.send(request('tgmove', 'r1'));
+  const dash = await dashboard();
+  const second = await channel('tgmove');
+  second.send(request('tgmove', 'r1', { restored: true }));
+  await second.flush();
+  assert.equal(sentFor(calls, 'tgmove'), 1);
+
+  open.clear();
+  second.send(request('tgmove', 'r1', { restored: true }));
+  second.send(request('tgmove', 'r1', { restored: true }));
+  await settle();
+  assert.equal(sentFor(calls, 'tgmove'), 2);
+  assert.deepEqual(dash.rest('permission_request'), []);
+  assert.deepEqual(await listed(), ['r1']);
+});
+
+test('a dismissed request sent again on a new connection stays away, tells the session so and still takes a verdict', async () => {
+  const { calls } = telegram();
+  const first = await channel('disagain');
+  first.send(request('disagain', 'r1'));
+  const dash = await dashboard();
+  dash.send({ type: 'permission_dismiss', sessionId: 'disagain', requestId: 'r1' });
+  await dash.next('permission_resolved');
+  const second = await channel('disagain');
+  await settle();
+  assert.deepEqual(second.rest('permission_dismissed'), []);
+
+  for (let i = 0; i < 2; i++) {
+    second.send(request('disagain', 'r1', { restored: true }));
+    assert.deepEqual(await second.next('permission_dismissed'), { type: 'permission_dismissed', sessionId: 'disagain', requestId: 'r1' });
+  }
+  await settle();
+  assert.deepEqual([...dash.rest('permission_request'), ...dash.rest('permission_resolved')], []);
+  assert.deepEqual(await listed(), []);
+  assert.equal(sentFor(calls, 'disagain'), 1);
+  assert.deepEqual(ended(calls), ['resolvePermissionRequest disagain r1 dismissed']);
+
+  dash.send(allow('disagain', 'r1'));
+  assert.equal((await second.next('permission_response')).behavior, 'allow');
+  assert.equal((await dash.next('permission_response')).behavior, 'allow');
+});
+
+test('Codex choices sent again reach the dashboards but not Telegram', async () => {
+  const { calls } = telegram();
+  const codex = await channel('codex:again', { agentKind: 'codex' });
+  const dash = await dashboard();
+  codex.send(request('codex:again', 'r1', { choices, restored: true }));
+  codex.send(request('codex:again', 'r1', { choices, restored: true }));
+  await settle();
+  assert.equal(dash.rest('permission_request').length, 1);
+  assert.deepEqual(calls, []);
 });
 
 test('a request stays listed while its session moves to a new connection, and an answer lost with the old one can be given again', async () => {
@@ -407,6 +464,7 @@ test('a request stays listed while its session moves to a new connection, and an
 });
 
 test('a request sent again that crosses its answer on the way does not come back', async () => {
+  const { calls } = telegram();
   const claude = await channel('cross');
   claude.send(request('cross', 'r1'));
   const dash = await dashboard();
@@ -416,6 +474,7 @@ test('a request sent again that crosses its answer on the way does not come back
   await settle();
   assert.deepEqual(dash.rest('permission_request'), []);
   assert.deepEqual(await listed(), []);
+  assert.equal(sentFor(calls, 'cross'), 1);
 
   claude.send(request('cross', 'r1'));
   assert.equal((await dash.next('permission_request')).requestId, 'r1');
