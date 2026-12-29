@@ -632,11 +632,11 @@ function telegramApi(t: TestContext) {
     calls.push({ method: String(url).split('/').pop()!, body: JSON.parse(init.body) });
     return new Response(JSON.stringify({ ok: true, result: { message_id: 100 + calls.length } }));
   });
-  const save = async (chatId: string, botToken = BOT_TOKEN) => {
+  const save = async (chatId: string, botToken = BOT_TOKEN, enabled = true) => {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/telegram`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
-      body: JSON.stringify({ telegram: { botToken, chatId, enabled: true } }),
+      body: JSON.stringify({ telegram: { botToken, chatId, enabled } }),
     });
     assert.equal(res.status, 200);
   };
@@ -704,4 +704,50 @@ test('a bot with other settings gets the open Claude requests once', async (t) =
     if (Date.now() > end) assert.fail('the message of the new bot was not edited');
     await pause();
   }
+});
+
+for (const [name, chatId, enabled] of [['moved to another chat', '2', true], ['switched off', '1', false]] as const) {
+  test(`the messages of open requests lose their buttons when Telegram is ${name}`, async (t) => {
+    const { save, edited, sent } = telegramApi(t);
+    await save('1');
+    const id = `tg-left-${enabled}`;
+    const claude = await channel(id);
+    claude.send(request(id, 'r1'));
+    const dash = await dashboard();
+    assert.equal(sent().length, 1);
+
+    await save(chatId, BOT_TOKEN, enabled);
+    const edits = await edited();
+    assert.deepEqual(edits.map((e) => [e.chat_id, e.message_id, e.reply_markup]), [['1', 101, undefined]]);
+    assert.match(edits[0].text, /⌛/);
+    await settle();
+    assert.equal(sent().length, enabled ? 2 : 1);
+    assert.deepEqual([dash.rest('permission_resolved'), dash.rest('permission_request')], [[], []]);
+    assert.deepEqual(await listed(), ['r1']);
+    dash.send(allow(id, 'r1'));
+    assert.equal((await claude.next('permission_response')).behavior, 'allow');
+  });
+}
+
+test('saving the Telegram settings does not wait for the old chat, which is edited only once', async (t) => {
+  const { save, sent } = telegramApi(t);
+  await save('1');
+  const claude = await channel('tg-slow');
+  claude.send(request('tg-slow', 'r1'));
+  await settle();
+  const old = (hub as any).telegramBot;
+  let refuse = () => {};
+  const api = globalThis.fetch;
+  let edits = 0;
+  t.mock.method(globalThis, 'fetch', (url: any, init?: any) => {
+    if (!String(url).endsWith('/editMessageText')) return api(url, init);
+    edits++;
+    return new Promise<Response>((resolve) => { refuse = () => resolve(new Response('{"ok":false}', { status: 500 })); });
+  });
+  await save('2');
+  await settle();
+  assert.deepEqual([edits, sent().map((m) => m.chat_id)], [1, ['1', '2']]);
+  refuse();
+  await settle();
+  assert.deepEqual([edits, old.retryWaits.size], [1, 0]);
 });

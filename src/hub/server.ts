@@ -1724,6 +1724,10 @@ export class HubServer {
 
     // Stop existing bot if running
     if (this.telegramBot) {
+      // Nobody else can edit its messages later, and presses in a chat that is no longer set are ignored.
+      for (const { sessionId, requestId, choices } of this.permissions.values()) {
+        if (!choices) void this.telegramBot.resolvePermissionRequest(sessionId, requestId, 'expired');
+      }
       this.telegramBot.stopPolling();
       this.telegramBot = undefined;
       this.notifier.configure({ telegramBot: undefined });
