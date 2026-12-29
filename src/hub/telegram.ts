@@ -656,8 +656,11 @@ export class TelegramBot implements RulingBot, RoutineBot {
       return `<pre><code${input.lang ? ` class="language-${input.lang}"` : ''}>${this.escHtml(code)}</code></pre>`;
     };
     // The note about a cut stays outside the code, where it cannot pass for a part of what gets run.
+    // Telegram refuses a message with half of a character, which a preview cut inside an emoji ends with.
+    // U+FFFD is as long as what it replaces, so the lengths measured here hold.
     const build = (prose: string, code: string, text: string, cut: boolean): string =>
-      head + [prose, block(code), this.escHtml(text)].filter(Boolean).join('\n') + (cut ? `\n\n<i>${this.t('cut')}</i>` : '');
+      (head + [prose, block(code), this.escHtml(text)].filter(Boolean).join('\n') + (cut ? `\n\n<i>${this.t('cut')}</i>` : ''))
+        .replace(/\p{Surrogate}/gu, '\uFFFD');
 
     const max = MAX_VISIBLE_CHARS - PERMISSION_EDIT_ROOM;
     const full = build(input.prose && safeHtml(input.prose), input.code, plain, input.cut);

@@ -590,3 +590,21 @@ for (const language of ['ko', 'en'] as const) {
     }
   });
 }
+
+test('half of a character is replaced, whole ones stay', async (t) => {
+  const emoji = '\u{1F600}';
+  const half = emoji.slice(0, 1);
+  const cases: Array<[string, string, { description?: string; label?: string }?]> = [
+    ['Bash', `{"command":"echo ${emoji}${half}`],
+    ['Write', `{"file_path":"a","content":"${emoji}${half}`],
+    ['Bash', JSON.stringify({ command: `${emoji}${half}` })],
+    [NOTIFY, JSON.stringify({ title: half, message: `${emoji}${half}` })],
+    ['Bash', '', { description: `${emoji}${half}`, label: half }],
+  ];
+  for (const [toolName, preview, more] of cases) {
+    const text = await textOf(t, toolName, preview, more);
+    assert.doesNotMatch(text, LONE_SURROGATE);
+    assert.ok(text.includes('\uFFFD'), text);
+    assert.ok(text.includes(emoji), text);
+  }
+});
