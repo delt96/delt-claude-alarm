@@ -370,6 +370,52 @@ test('a changed remote address is warned about at the top, without the address',
   }
 });
 
+test('a long push target is shown whole, or blocks the approval', () => {
+  const branch = `feature/${'long-name-'.repeat(15)}only-this-end`;
+  const preview = previewOf({ repos: [repoOf({ target: { remote: 'origin', branch } })] });
+  const screen = drawPush(runOf(), SHIP, preview, 'ko');
+  assert.ok(screen.html.includes(`<b>repo → origin/${branch}</b>`), screen.html);
+  assert.equal(screen.truncated, false);
+  assert.equal(screen.canApprove, true);
+  assert.ok(drawPushConfirm(runOf(), SHIP, preview, 'ko').html.includes(`repo → origin/${branch}: 커밋 1개`));
+
+  const endless = previewOf({ repos: [repoOf({ target: { remote: 'origin', branch: 'a'.repeat(5000) } })] });
+  const blocked = drawPush(runOf(), SHIP, endless, 'ko');
+  assert.equal(blocked.truncated, true);
+  assert.equal(blocked.canApprove, false);
+  assert.deepEqual(blocked.blockReason, ['truncated']);
+  assert.ok(!actions(blocked.keyboard).flat().includes('ok'));
+  // The title is shortened too, so that it does not take everything after it along.
+  inOrder(blocked.html, ['repo → origin/aaa', '· 12345678 버튼 추가', '단위 테스트', '…(줄임)']);
+  fits(blocked);
+});
+
+test('a long list of repositories is shown whole, or blocks the approval', () => {
+  const repoIds = Array.from({ length: 20 }, (_, i) => `sample-repository-${i + 10}`);
+  const all = repoIds.join(', ');
+  assert.ok(all.length > 300);
+  const run = runOf({ repoIds });
+  const repos = repoIds.map((repoId) => repoOf({ repoId }));
+  const result = resultOf({}, { push: repoIds.map((repoId) => ({ repoId, status: 'not_pushed', head: 'other', remote: null })), merges: [] });
+
+  const older = drawPush(run, SHIP, previewOf({ repos, result }), 'ko');
+  assert.ok(older.html.includes(`HEAD가 바뀐 저장소: ${all}. `), older.html);
+  assert.equal(older.canApprove, true);
+  assert.ok(drawPushConfirm(run, SHIP, previewOf({ repos, result }), 'ko').html.includes(`HEAD가 바뀐 저장소: ${all}. `));
+
+  const moved = drawPush(run, SHIP, previewOf({ repos }), 'ko', { moved: repoIds });
+  assert.ok(moved.html.includes('원격 주소가 바뀐 저장소: sample-repository-10, '));
+  assert.ok(!moved.html.split('\n\n')[1].includes(repoIds.at(-1)!));
+  assert.equal(moved.truncated, true);
+  assert.equal(moved.canApprove, false);
+  assert.deepEqual(moved.blockReason, ['truncated']);
+  assert.deepEqual(actions(moved.keyboard), [['fix', 'reread'], ['retest']]);
+  fits(moved);
+
+  const few = drawPush(run, SHIP, previewOf({ repos }), 'ko', { moved: repoIds.slice(0, 5) });
+  assert.equal(few.canApprove, true);
+});
+
 test('the second look repeats the targets and what speaks against', () => {
   const result = resultOf({ tests: [{ repoId: 'repo', name: '깨진 것', result: 'fail', note: '긴 설명' }] });
   const screen = drawPushConfirm(runOf(), SHIP, previewOf({ result, repos: [repoOf({ before: [{ hash: 'b'.repeat(40), subject: '전' }] })] }), 'ko');

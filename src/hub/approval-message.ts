@@ -6,7 +6,7 @@ import type { FlowRun, StepKind } from '../flow/types.js';
 import { hubText, repoLabel, type HubTextKey } from '../shared/hub-text.js';
 import type { Language } from '../shared/language.js';
 import { routineName } from './flow-notices.js';
-import { cutMarkdown, documentName, escapeHtml, pagesOf, type Keyboard } from './telegram-doc.js';
+import { cutMarkdown, documentName, escapeHtml, pagesOf, visibleLength, type Keyboard } from './telegram-doc.js';
 
 export type ApprovalSheet = { token: string; gen: number; nodeId: string; artifactId: string; artifactVersion: number };
 export type DocView = { at: 'start' } | { at: 'full'; page: number };
@@ -196,7 +196,8 @@ function clip(value: string, max: number): string {
   return `${kept}…`;
 }
 
-const oneLine = (value: string, max = NAME_CUT) => clip(value.replace(/\s+/g, ' ').trim(), max);
+const flat = (value: string) => value.replace(/\s+/g, ' ').trim();
+const oneLine = (value: string, max = NAME_CUT) => clip(flat(value), max);
 const listed = (values: string[]) => oneLine(values.join(', '), NAMES_CUT);
 
 const nodeOf = (run: FlowRun, nodeId: string) => run.definition.nodes.find((node) => node.id === nodeId);
@@ -221,8 +222,6 @@ function headOf(run: FlowRun, saved: Saved, language: Language, waiting: boolean
   return `<b>${escapeHtml(title)}</b>\n${escapeHtml(about)}`;
 }
 
-const plainLength = (html: string) => html.replace(/<[^>]*>/g, '').replace(/&(?:amp|lt|gt);/g, '&').length;
-
 type Block = { title?: string; lines: string[] };
 
 // Whole lines only, so that no tag or escape is ever cut in two.
@@ -235,10 +234,11 @@ function fill(blocks: Block[], room: number, lineCut: number): { parts: string[]
     let full = false;
     for (const line of lines) {
       const shown = clip(line, lineCut);
-      const heading = out.length === 0 && title !== undefined ? title : undefined;
+      const named = out.length === 0 ? title : undefined;
+      const heading = named === undefined ? undefined : clip(named, lineCut);
       const cost = shown.length + (out.length > 0 ? 1 : 2) + (heading === undefined ? 0 : heading.length + 1);
       full = cost > left;
-      cut ||= full || shown !== line;
+      cut ||= full || shown !== line || heading !== named;
       if (full) break;
       left -= cost;
       if (heading !== undefined) out.push(`<b>${escapeHtml(heading)}</b>`);
@@ -252,7 +252,7 @@ function fill(blocks: Block[], room: number, lineCut: number): { parts: string[]
 
 /** top is never cut. The rest is shown whole if it fits in room, and line by line from the start otherwise. */
 function fit(top: string[], blocks: Block[], room: number, language: Language): { parts: string[]; cut: boolean } {
-  const left = room - top.reduce((sum, part) => sum + plainLength(part) + 2, -2);
+  const left = room - top.reduce((sum, part) => sum + visibleLength(part) + 2, -2);
   const whole = fill(blocks, left, Infinity);
   if (!whole.cut) return { parts: [...top, ...whole.parts], cut: false };
   const mark = hubText(language, 'cut');
@@ -338,7 +338,7 @@ export function drawDoc(run: FlowRun, sheet: ApprovalSheet, markdown: string | n
   const { parts, cut } = fit([head], blocks, room, language);
   let isCut = cut;
   if (markdown !== null && !tasks?.length && outline.length === 0) {
-    const used = parts.reduce((sum, part) => sum + plainLength(part) + 2, 0);
+    const used = parts.reduce((sum, part) => sum + visibleLength(part) + 2, 0);
     const excerpt = cutMarkdown(markdown, Math.max(0, Math.min(EXCERPT_CUT, room - used)));
     if (excerpt.html) parts.push(excerpt.html);
     isCut ||= excerpt.truncated;
@@ -367,7 +367,8 @@ function statusText(repo: Repo, language: Language): string {
   return repo.remote === null ? `${status} · ${text(language, 'statusUnread')}` : status;
 }
 
-const repoTitle = ({ repoId, target }: Repo) => `${oneLine(repoId)} → ${oneLine(`${target.remote}/${target.branch}`)}`;
+// Not shortened here: a push target that does not fit whole has to reach fit, which then blocks the approval.
+const repoTitle = ({ repoId, target }: Repo) => `${flat(repoId)} → ${flat(`${target.remote}/${target.branch}`)}`;
 
 function repoBlock(repo: Repo, language: Language): Block {
   const part = (title: TextKey, commits: Repo['commits']) => (commits.length > 0 ? [`${text(language, title)}:`, ...commitLines(commits)] : []);
@@ -393,7 +394,7 @@ function cautionLines(preview: PushPreview, language: Language): string[] {
     ...per('revivedWarn', repos, ({ revived = [] }) => revived.length),
     ...per('beforeWarn', repos, ({ before }) => before.length),
     ...per('newWarn', repos.filter(goesUp), ({ newUpstream }) => newUpstream.length),
-    ...(changed.length > 0 ? [text(language, 'older', { repos: listed(changed.map(({ repoId }) => repoId)) })] : []),
+    ...(changed.length > 0 ? [text(language, 'older', { repos: flat(changed.map(({ repoId }) => repoId).join(', ')) })] : []),
   ].map((line) => `⚠️ ${line}`);
 }
 
@@ -485,7 +486,12 @@ export type PushOptions = {
   reason?: string; // Why the last press did not approve, shown at the end.
 };
 
-const movedLines = (moved: string[], language: Language) => (moved.length > 0 ? [escapeHtml(text(language, 'moved', { repos: listed(moved) }))] : []);
+// It stands where nothing is cut, so its list is shortened here and the caller is told.
+function movedWarning(moved: string[], language: Language): { lines: string[]; cut: boolean } {
+  const all = flat(moved.join(', '));
+  const repos = clip(all, NAMES_CUT);
+  return { lines: moved.length > 0 ? [escapeHtml(text(language, 'moved', { repos }))] : [], cut: repos !== all };
+}
 const reasonLines = (reason: string | undefined) => (reason ? [escapeHtml(clip(reason, REASON_CUT))] : []);
 
 /**
@@ -499,17 +505,18 @@ export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPrevie
     ...againBlocks(run, sheet.nodeId, language),
     ...(preview ? [{ lines: cautionLines(preview, language) }, ...preview.repos.map((repo) => repoBlock(repo, language)), ...resultBlocks(run, preview, language)] : []),
   ];
+  const warning = movedWarning(moved, language);
   const compose = (codes: typeof blockers) => {
     const blocked = codes.length === 0 ? [] : [[
       text(language, 'blockedHead'),
       ...codes.map(({ code, repos }) => `· ${text(language, `block.${code}`, { repos: listed(repos) })}`),
     ].map(escapeHtml).join('\n')];
-    return fit([headOf(run, sheet, language, true), ...movedLines(moved, language), ...blocked], blocks, LIMIT - REASON_ROOM, language);
+    return fit([headOf(run, sheet, language, true), ...warning.lines, ...blocked], blocks, LIMIT - REASON_ROOM, language);
   };
 
   let codes = blockers;
   let shown = compose(codes);
-  const truncated = shown.cut;
+  const truncated = shown.cut || warning.cut;
   if (truncated) {
     codes = [{ code: 'truncated', repos: [] }, ...blockers];
     shown = compose(codes);
@@ -526,7 +533,7 @@ export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPrevie
 /** The second look at a push, drawn from the preview of the first one. */
 export function drawPushConfirm(run: FlowRun, sheet: ApprovalSheet, preview: PushPreview, language: Language, { moved = [], reason }: PushOptions = {}) {
   const button = buttonOf(sheet);
-  const top = [headOf(run, sheet, language, true), ...movedLines(moved, language), escapeHtml(text(language, 'sureQuestion'))];
+  const top = [headOf(run, sheet, language, true), ...movedWarning(moved, language).lines, escapeHtml(text(language, 'sureQuestion'))];
   const tested = preview.result && testGroups(run, preview.result, language);
   const blocksOf = (named: boolean): Block[] => {
     const group = (key: TextKey, rows: Array<{ name: string }>) =>
@@ -608,7 +615,7 @@ export function drawReworkConfirm(
   const top = [headOf(run, sheet, language, true), reworkAbout(run, sheet, reworkTo, language), `<b>${text(language, 'written')}</b>`];
   const after = photo ? [text(language, 'noPhoto')] : [];
   const note = text(language, 'commentCut');
-  const room = LIMIT - [...top, ...after].reduce((sum, part) => sum + plainLength(part) + 2, note.length + 2);
+  const room = LIMIT - [...top, ...after].reduce((sum, part) => sum + visibleLength(part) + 2, note.length + 2);
   const shown = clip(comment, room);
   return {
     html: [...top, escapeHtml(shown), ...(shown !== comment ? [note] : []), ...after].join('\n\n'),
