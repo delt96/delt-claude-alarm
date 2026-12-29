@@ -172,7 +172,7 @@ When the approval is blocked, the message keeps **Request changes** and adds **R
 
 Long texts pass through Telegram's servers, and so do talks, plan summaries, commit titles and test results. A long text is sent only when you press a button for it.
 
-**After a restart or a change.** The buttons keep working after a hub restart. A change request that you had not sent yet is lost, so write it again. A talk or an approval that was waiting before the update, a talk or an approval that started while the bot was off (it is not sent once the bot is back), and a message sent with another bot or another chat are answered in the dashboard. A new token for the same bot keeps the old messages working. If a connection drops or the hub restarts, the same message can arrive twice; then only the newest one's buttons work.
+**After a restart or a change.** The buttons keep working after a hub restart. A change request that you had not sent yet is lost, so write it again. A talk or an approval that was waiting before the update, a talk or an approval that started while the bot was off (it is not sent once the bot is back), and a message sent with another bot or another chat are answered in the dashboard. A new token for the same bot keeps the old messages working. A message that could not be sent is tried again by itself, after 10 seconds at first and later every 15 minutes, for as long as the run waits. If a connection drops or the hub restarts, the same message can arrive twice; then only the newest one's buttons work.
 
 #### Let AI tasks merge, test and push
 

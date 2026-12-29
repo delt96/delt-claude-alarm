@@ -146,9 +146,11 @@ async function setup(t: TestContext, { bot = new FakeRoutineBot(), first = false
   if (!first) fs.writeFileSync(file, JSON.stringify({ messages: [], told: {} }));
   const flow = new FakeFlow();
   const waits: number[] = [];
+  const timers: Array<{ job: () => void; ms: number }> = [];
   const on: { bot: FakeRoutineBot | undefined; flow: FakeFlow | undefined; wait: () => Promise<void> } = { bot, flow, wait: async () => {} };
   const make = () => new TelegramChats(file, {
     bot: () => on.bot, flow: () => on.flow, language: () => 'ko', wait: async (ms) => { waits.push(ms); await on.wait(); },
+    later: (job, ms) => { timers.push({ job, ms }); },
   });
   let chats = make();
   const newRun = (id?: string) => {
@@ -165,7 +167,7 @@ async function setup(t: TestContext, { bot = new FakeRoutineBot(), first = false
   const reply = (messageId: number, text: string, over: Partial<Parameters<TelegramChats['reply']>[0]> = {}) =>
     chats.reply({ messageId, buttons: [], incomingId: 900, text, isPrivate: true, bot, ...over });
   return {
-    file, flow, bot, on, waits, newRun, pressData, reply,
+    file, flow, bot, on, waits, timers, newRun, pressData, reply,
     saved: () => JSON.parse(fs.readFileSync(file, 'utf8')) as Saved,
     tap: (messageId: number, label: string) => pressData(bot.button(messageId, label), messageId),
     /** What was sent as an answer under a reply */
@@ -740,3 +742,18 @@ test('with routines turned off the buttons stay', async (t) => {
   assert.deepEqual(s.told(), ['작업 루틴이 꺼져 있습니다']);
   assert.ok(s.bot.screen(100)!.keyboard);
 });
+
+for (const op of ['send', 'notice'] as const) {
+  test(`a conversation whose ${op} failed is tried again although its run does not change`, async (t) => {
+    const s = await setup(t, { bot: new FakeRoutineBot({ isPrivate: op === 'send' }) });
+    s.bot.fail(op, 2);
+    s.newRun().says();
+    await settle();
+    for (const i of [0, 1]) {
+      s.timers[i].job();
+      await settle();
+    }
+    assert.deepEqual(s.timers.map(({ ms }) => ms / 1000), [10, 60]);
+    assert.equal(op === 'send' ? s.asked().length : s.bot.notices.length, 1);
+  });
+}

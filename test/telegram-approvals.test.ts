@@ -216,9 +216,11 @@ async function setup(t: TestContext, { bot = new FakeRoutineBot() }: { bot?: Fak
   const file = path.join(dir, 'telegram-approvals.json');
   const flow = new FakeFlow();
   const waits: number[] = [];
+  const timers: Array<{ job: () => void; ms: number }> = [];
   const on: { bot: FakeRoutineBot | undefined; flow: FakeFlow | undefined; wait: () => Promise<void> } = { bot, flow, wait: async () => {} };
   const make = () => new TelegramApprovals(file, {
     bot: () => on.bot, flow: () => on.flow, language: () => 'ko', wait: async (ms) => { waits.push(ms); await on.wait(); },
+    later: (job, ms) => { timers.push({ job, ms }); },
   });
   let approvals = make();
   let query = 0;
@@ -228,7 +230,7 @@ async function setup(t: TestContext, { bot = new FakeRoutineBot() }: { bot?: Fak
     return bot.answers.find((a) => a.queryId === queryId)?.text;
   };
   return {
-    file, flow, bot, on, waits, pressData,
+    file, flow, bot, on, waits, timers, pressData,
     newRun(id?: string, withChat?: boolean) {
       const run = new FakeRun((changed) => approvals.runChanged(changed), id, withChat);
       flow.runs.push(run);
@@ -909,6 +911,54 @@ test('with routines turned off the buttons stay', async (t) => {
   await s.reply(100);
   assert.deepEqual(s.told(), ['작업 루틴이 꺼져 있습니다']);
   assert.ok(s.bot.screen(100)!.keyboard);
+});
+
+test('a message that could not be sent is tried again although its run does not change', async (t) => {
+  const s = await setup(t);
+  s.bot.fail('send', 5);
+  await s.open(s.newRun().asks());
+  for (let i = 0; i < 5; i++) {
+    assert.equal(s.timers.length, i + 1);
+    s.timers[i].job();
+    await settle();
+  }
+  assert.deepEqual(s.timers.map(({ ms }) => ms / 1000), [10, 60, 300, 900, 900]);
+  assert.equal(s.asked().length, 1);
+  await s.tap(s.asked()[0], APPROVE);
+  assert.equal(s.flow.approvals.length, 1);
+});
+
+test('a try that is no longer needed sends nothing', async (t) => {
+  const s = await setup(t);
+  s.bot.fail('send', 3);
+  const [settled, sent, off] = [s.newRun('settled'), s.newRun('sent'), s.newRun('off')];
+  for (const run of [settled, sent, off]) await s.open(run.asks());
+  assert.equal(s.timers.length, 3);
+  settled.decide('approve');
+  sent.tell();
+  await settle();
+  assert.equal(s.asked().length, 1);
+  s.on.bot = undefined;
+  for (const { job } of s.timers) job();
+  await settle();
+  assert.deepEqual([s.asked().length, s.timers.length], [1, 3]);
+  assert.deepEqual(s.saved().map((m) => m.pendingSend), [undefined, undefined, true]);
+});
+
+test('new contents that could not be sent go out by themselves, and the old message says so', async (t) => {
+  const s = await setup(t);
+  await s.open(s.newRun().asks('ship'));
+  s.flow.repo = repoOf({ head: 'head2' });
+  s.bot.fail('send');
+  await s.tap(100, PUSH);
+  await s.tap(100, PUSH_SURE);
+  await settle();
+  assert.match(s.bot.screen(100)!.html, NOT_RESENT);
+  s.timers[0].job();
+  await settle();
+  await settle();
+  assert.equal(s.asked().length, 2);
+  assert.match(s.bot.screen(100)!.html, RESENT);
 });
 
 test('a message that failed to be sent goes out later, unless the approval is over by then', async (t) => {

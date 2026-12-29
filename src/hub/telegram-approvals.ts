@@ -15,6 +15,7 @@ import {
   type ApprovalSheet, type ApprovalStopText, type ApprovalView, type BlockReason, type DocView,
 } from './approval-message.js';
 import { noticeText, type FlowNotice } from './flow-notices.js';
+import { Resends, type Later } from './resends.js';
 import {
   escapeHtml, type Keyboard, type RoutineBot, type RoutineFlow, type RoutineInbox, type RoutinePress, type RoutineReply, type RoutineResult,
   type RoutineSeen, type RoutineSpot,
@@ -45,7 +46,7 @@ type Draft = { comment: string; photo: boolean };
 // key: the bot as it was when the input came in. The same object can be given another chat later.
 type Received<T> = T & { key: string };
 
-type Deps = { bot(): RoutineBot | undefined; flow(): RoutineFlow | undefined; language(): Language; wait?(ms: number): Promise<void> };
+type Deps = { bot(): RoutineBot | undefined; flow(): RoutineFlow | undefined; language(): Language; wait?(ms: number): Promise<void>; later?: Later };
 
 const KEPT_MESSAGES = 100;
 const RETRIES = 3;
@@ -180,7 +181,10 @@ export class TelegramApprovals implements RoutineInbox {
   // logged: the errors in it can hold folder paths and addresses.
   private readonly previews = new Map<string, PushPreview | null>();
 
+  private readonly resends: Resends;
+
   constructor(private readonly file: string, private readonly deps: Deps) {
+    this.resends = new Resends(deps.later);
     const read = readJsonObject(file);
     if (!read.ok) logger.warn(`Could not read the approval messages: ${file}`);
     const saved = read.ok ? read.value?.messages : undefined;
@@ -413,6 +417,7 @@ export class TelegramApprovals implements RoutineInbox {
       try {
         await (entry.kind === 'push' ? this.postPush(entry, flow) : this.post(entry, flow, (run) => this.draw(entry, run, flow)));
       } finally {
+        this.followSend(entry);
         this.checkFormer(entry, retry);
       }
       return;
@@ -423,6 +428,13 @@ export class TelegramApprovals implements RoutineInbox {
     if (entry.superseded) return this.showSuperseded(entry, run, tried);
     const end = approvalEnd(run, entry);
     if (end) await this.finish(entry, run, end);
+  }
+
+  /** While Telegram is turned off nothing is tried: setting the bot checks every message. */
+  private followSend(entry: SavedApproval): void {
+    const { token } = entry;
+    if (entry.pendingSend && this.deps.bot()) this.resends.add(token, () => this.inLine(token, () => this.check(token, true)));
+    else this.resends.drop(token);
   }
 
   /**

@@ -11,6 +11,7 @@ import {
   chatFile, chatText, chatTurn, drawChat, drawChatEnd, readChatPress, type ChatAction, type ChatEnd, type ChatStopText, type ChatView,
 } from './chat-message.js';
 import { routineName } from './flow-notices.js';
+import { Resends, type Later } from './resends.js';
 import {
   escapeHtml, type Keyboard, type RoutineBot, type RoutineFlow, type RoutineInbox, type RoutinePress, type RoutineReply, type RoutineSpot,
 } from './telegram-doc.js';
@@ -32,7 +33,7 @@ type SavedChat = RoutineSpot & {
 // key: the bot as it was when the input came in. The same object can be given another chat later.
 type Received<T> = T & { key: string };
 
-type Deps = { bot(): RoutineBot | undefined; flow(): RoutineFlow | undefined; language(): Language; wait?(ms: number): Promise<void> };
+type Deps = { bot(): RoutineBot | undefined; flow(): RoutineFlow | undefined; language(): Language; wait?(ms: number): Promise<void>; later?: Later };
 
 const KEPT_MESSAGES = 100;
 const RETRIES = 3;
@@ -100,7 +101,10 @@ export class TelegramChats implements RoutineInbox {
   // Not saved: after a restart such a message is worth another try.
   private readonly uneditable = new Set<string>();
 
+  private readonly resends: Resends;
+
   constructor(private readonly file: string, private readonly deps: Deps) {
+    this.resends = new Resends(deps.later);
     const read = readJsonObject(file);
     if (!read.ok) logger.warn(`Could not read the conversation messages: ${file}`);
     const { messages, told } = (read.ok && read.value) || {};
@@ -304,10 +308,20 @@ export class TelegramChats implements RoutineInbox {
     if (!bot) return;
     // A message of another bot or chat cannot be edited from here, and what was meant for that chat is not sent to this one.
     if (entry.bot !== bot.key) return this.close(entry);
-    if (entry.messageId === undefined) return this.send(entry, run!, bot);
+    if (entry.messageId === undefined) {
+      await this.send(entry, run!, bot);
+      return this.followSend(entry);
+    }
     if (!retry && this.uneditable.has(token)) return;
     if (entry.group) return this.hideFromGroup(entry, run);
     if (end) await this.finish(entry, run, end);
+  }
+
+  /** While Telegram is turned off nothing is tried: setting the bot checks every message. */
+  private followSend(entry: SavedChat): void {
+    const { token } = entry;
+    if (entry.pendingSend && this.deps.bot()) this.resends.add(token, () => this.inLine(token, () => this.check(token, true)));
+    else this.resends.drop(token);
   }
 
   private async send(entry: SavedChat, run: FlowRun, bot: RoutineBot): Promise<void> {
