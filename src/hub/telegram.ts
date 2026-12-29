@@ -9,10 +9,12 @@ import type { TelegramConfig, SessionInfo, PermissionChoice, MessageSource, Ques
 import { sessionLabel } from '../shared/session-label.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { readAnswers } from '../shared/questions.js';
-import { linkify } from '../shared/links.js';
 import { rulingText, type RulingKeyboard } from './ruling-message.js';
 import type { SentMessages } from './sent-messages.js';
 import type { RulingBot, TelegramRulings } from './telegram-rulings.js';
+import { escapeHtml, mdToHtml, visibleLength } from './telegram-doc.js';
+
+export { visibleLength };
 
 const TELEGRAM_API = 'https://api.telegram.org/bot';
 const MAX_CHOICE_MESSAGES = 200;
@@ -23,11 +25,6 @@ const MAX_QUESTION_REQUESTS = 100;
 const SHOWN_ANSWER = 300;
 // Room kept free in a question message for the "Selected" or result line added when it is edited.
 const QUESTION_EDIT_ROOM = 400;
-
-// Telegram's 4096 limit counts the text left after parsing entities: tags are free and each escape is one character.
-export function visibleLength(html: string): number {
-  return html.replace(/<[^>]*>/g, '').replace(/&(?:amp|lt|gt);/g, '&').length;
-}
 
 interface ChoiceMessage {
   html: string;
@@ -916,7 +913,7 @@ export class TelegramBot implements RulingBot {
   }
 
   private escHtml(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return escapeHtml(s);
   }
 
   private static readonly LANG_BY_EXT: Record<string, string> = {
@@ -933,47 +930,8 @@ export class TelegramBot implements RulingBot {
     return m ? (TelegramBot.LANG_BY_EXT[m[1].toLowerCase()] ?? '') : '';
   }
 
-  /** Convert markdown to Telegram HTML (escape first, then apply formatting) */
   private mdToHtml(s: string): string {
-    // Handle tables before escaping (convert to clean text format)
-    // NUL marks the placeholders below; one in the input would be swapped for a kept token.
-    let text = s.replace(/\u0000/g, '').replace(
-      /^(\|.+\|)\n\|[-| :]+\|\n((?:\|.+\|\n?)*)/gm,
-      (_match, header: string, body: string) => {
-        const cells = (row: string) => row.trim().slice(1, -1).split('|').map((c) => c.trim());
-        const headerLine = cells(header).join(' | ');
-        const bodyLines = body.trim().split('\n').map((row: string) => cells(row).join(' | '));
-        return `**${headerLine}**\n${bodyLines.join('\n')}`;
-      },
-    );
-    // Extract code spans/blocks BEFORE escaping/formatting so that bold/italic
-    // regexes can't cross into them and produce overlapping tags (Telegram rejects).
-    const tokens: string[] = [];
-    // Escaped text of each token without tags: code inside a link title goes in as plain label text.
-    const plain: string[] = [];
-    const placeholder = (i: number) => `\u0000CODE${i}\u0000`;
-    const park = (html: string, text: string) => {
-      plain.push(text);
-      return placeholder(tokens.push(html) - 1);
-    };
-    text = text.replace(/```(?:\w*)\n?([\s\S]*?)```/g, (_m, body: string) => park(`<pre>${this.escHtml(body)}</pre>`, this.escHtml(body)));
-    text = text.replace(/`([^`\n]+)`/g, (_m, body: string) => park(`<code>${this.escHtml(body)}</code>`, this.escHtml(body)));
-    text = linkify(text, (href, label) => {
-      const shown = this.escHtml(label).replace(/\u0000CODE(\d+)\u0000/g, (_m, n: string) => plain[Number(n)] ?? '');
-      return park(`<a href="${this.escHtml(href).replace(/"/g, '&quot;')}">${shown}</a>`, shown);
-    });
-
-    let html = this.escHtml(text);
-    // Headings: # / ## / ### → bold (Telegram has no heading tags)
-    html = html.replace(/^#{1,3}\s+(.+)$/gm, '<b>$1</b>');
-    // Bold: **...**
-    html = html.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
-    // Italic: *...* (single line only, to avoid swallowing across blocks)
-    html = html.replace(/\*([^*\n]+)\*/g, '<i>$1</i>');
-
-    // Restore code and link tokens
-    html = html.replace(/\u0000CODE(\d+)\u0000/g, (_m, n: string) => tokens[Number(n)] ?? '');
-    return html;
+    return mdToHtml(s);
   }
 
   /** Update config (e.g., from dashboard settings) */
