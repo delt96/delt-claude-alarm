@@ -1,3 +1,4 @@
+import { logger } from '../shared/logger.js';
 import type { ChannelMessage, PendingPermission } from '../shared/types.js';
 import { claudeConfigDir, readSessionRecords } from './peer-name.js';
 
@@ -6,6 +7,8 @@ export const OPEN_REQUEST_POLL_MS = 500;
 
 // With two prompts queued, the wait may break off for a moment between them.
 const READS_TO_SETTLE = 2;
+
+const REPORTS_KEPT = 50;
 
 export interface SessionActivity {
   status?: string;
@@ -44,6 +47,8 @@ interface AnswersHub {
 export class TerminalAnswers {
   private readonly open = new Map<string, { request: PendingPermission; shown: boolean }>();
   private readonly unreported = new Set<string>();
+  // A socket that died unnoticed loses a report without an error, so reports go out again on every reconnect.
+  private readonly reported = new Set<string>();
   private readsNotWaiting = 0;
   private promptedAt: number | undefined;
   private deliveredSinceRead = false;
@@ -58,8 +63,12 @@ export class TerminalAnswers {
   }
 
   requested(request: PendingPermission): void {
+    this.forgetReport(request.requestId);
+    // Reads from before this request say nothing about its prompt.
+    this.readsNotWaiting = 0;
     this.open.set(request.requestId, { request, shown: false });
-    this.hub.send({ type: 'permission_request', ...request });
+    const result = this.hub.send({ type: 'permission_request', ...request });
+    logger.info(`Permission request [${request.requestId}] to hub: ${result}`);
   }
 
   answered(requestId: string): void {
@@ -69,7 +78,7 @@ export class TerminalAnswers {
   // Only stops the request from being sent again: a late verdict still reaches the session.
   dismissed(requestId: string): void {
     this.open.delete(requestId);
-    this.unreported.delete(requestId);
+    this.forgetReport(requestId);
   }
 
   // Hub messages leave promptedAt alone today; if a release counts them too, they must not pass for typing.
@@ -88,9 +97,14 @@ export class TerminalAnswers {
 
   resend(): void {
     if (!this.hub.supports(TERMINAL_ANSWERS_FEATURE)) return;
-    for (const requestId of this.unreported) this.report(requestId);
+    // report() changes the set it would be iterating, which would never end.
+    const answered = [...new Set([...this.reported, ...this.unreported])];
     this.unreported.clear();
-    for (const { request } of this.open.values()) this.hub.send({ type: 'permission_request', ...request, restored: true });
+    for (const requestId of answered) this.report(requestId);
+    for (const { request } of this.open.values()) {
+      const result = this.hub.send({ type: 'permission_request', ...request, restored: true });
+      logger.info(`Permission request [${request.requestId}] to hub again (restored): ${result}`);
+    }
   }
 
   private readStatus(status: string): void {
@@ -122,6 +136,15 @@ export class TerminalAnswers {
   }
 
   private report(requestId: string): void {
-    this.hub.send({ type: 'permission_resolved', sessionId: this.sessionId, requestId, state: 'resolved' });
+    const result = this.hub.send({ type: 'permission_resolved', sessionId: this.sessionId, requestId, state: 'resolved' });
+    logger.debug(`Permission request [${requestId}] answered in the terminal, report to hub: ${result}`);
+    this.reported.delete(requestId);
+    this.reported.add(requestId);
+    if (this.reported.size > REPORTS_KEPT) this.reported.delete(this.reported.values().next().value!);
+  }
+
+  private forgetReport(requestId: string): void {
+    this.reported.delete(requestId);
+    this.unreported.delete(requestId);
   }
 }

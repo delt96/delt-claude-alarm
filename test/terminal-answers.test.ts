@@ -13,10 +13,10 @@ import { until } from './helpers/fake-codex-daemon.js';
 
 function setup(features = ['terminal_answers']) {
   const sent: any[] = [];
-  const link = { features, waitsEnded: 0 };
+  const link = { features, waitsEnded: 0, result: 'sent' };
   const answers = new TerminalAnswers({
     supports: (f) => link.features.includes(f),
-    send: (m) => { sent.push(m); return 'sent'; },
+    send: (m) => { sent.push(m); return link.result; },
     endWaiting: () => { link.waitsEnded++; },
   }, 's1');
   return { sent, answers, link };
@@ -124,7 +124,7 @@ test('a prompt typed before the session file was first read is no answer', () =>
   assert.deepEqual(sent, []);
 });
 
-test('after a reconnect only the open requests are sent again, marked as restored', () => {
+test('after a reconnect only the open requests are sent again, marked as restored, after what the terminal answered', () => {
   const { sent, answers } = setup();
   answers.requested(request('hub', 1));
   answers.requested(request('terminal', 2));
@@ -135,7 +135,7 @@ test('after a reconnect only the open requests are sent again, marked as restore
   answers.requested(request('open', 3));
   sent.length = 0;
   answers.resend();
-  assert.deepEqual(sent, [{ type: 'permission_request', ...request('open', 3), restored: true }]);
+  assert.deepEqual(sent, [resolved('terminal'), { type: 'permission_request', ...request('open', 3), restored: true }]);
 });
 
 test('a request answered in the terminal while the hub was away is reported when it is back', () => {
@@ -151,7 +151,101 @@ test('a request answered in the terminal while the hub was away is reported when
   link.features = ['terminal_answers'];
   answers.resend();
   answers.resend();
+  assert.deepEqual(sent.slice(2), [resolved('r1'), resolved('r1')]);
+});
+
+const answerInTerminal = (answers: TerminalAnswers, ...requestIds: string[]) => {
+  for (const id of requestIds) answers.requested(request(id));
+  for (const status of ['waiting', 'busy', 'busy']) answers.observe({ status });
+};
+
+test('a report the hub never got is sent again on every reconnect', () => {
+  const { sent, answers, link } = setup();
+  link.result = 'dropped';
+  answerInTerminal(answers, 'r1');
+  link.result = 'sent';
+  sent.length = 0;
+  answers.resend();
+  answers.resend();
+  assert.deepEqual(sent, [resolved('r1'), resolved('r1')]);
+});
+
+test('a new request with the id of a reported one is not reported by that old answer', () => {
+  const { sent, answers } = setup();
+  answerInTerminal(answers, 'r1');
+  answers.requested(request('r1', 2));
+  sent.length = 0;
+  answers.resend();
+  assert.deepEqual(sent, [{ type: 'permission_request', ...request('r1', 2), restored: true }]);
+});
+
+test('a new request with the id of a report that waits for the hub is not reported either', () => {
+  const { sent, answers, link } = setup([]);
+  answerInTerminal(answers, 'r1');
+  answers.requested(request('r1', 2));
+  link.features = ['terminal_answers'];
+  sent.length = 0;
+  answers.resend();
+  assert.deepEqual(sent, [{ type: 'permission_request', ...request('r1', 2), restored: true }]);
+});
+
+test('a reported request that is marked as answered is not reported again', () => {
+  const { sent, answers } = setup();
+  answerInTerminal(answers, 'r1', 'r2');
+  answers.dismissed('r1');
+  sent.length = 0;
+  answers.resend();
+  assert.deepEqual(sent, [resolved('r2')]);
+});
+
+const ids = (count: number) => Array.from({ length: count }, (_, i) => `r${i + 1}`);
+
+test('only the last 50 reports are sent again', () => {
+  const { sent, answers } = setup();
+  answerInTerminal(answers, ...ids(51));
+  for (let i = 0; i < 2; i++) {
+    sent.length = 0;
+    answers.resend();
+    assert.deepEqual(sent, ids(51).slice(1).map(resolved));
+  }
+});
+
+test('reports that were never sent all go out once, however many there are', () => {
+  const { sent, answers, link } = setup();
+  answerInTerminal(answers, 'before');
+  link.features = [];
+  answerInTerminal(answers, ...ids(60));
+  link.features = ['terminal_answers'];
+  sent.length = 0;
+  answers.resend();
+  assert.deepEqual(sent, ['before', ...ids(60)].map(resolved));
+  sent.length = 0;
+  answers.resend();
+  assert.deepEqual(sent, ids(60).slice(10).map(resolved));
+});
+
+test('a request that comes in after one read without a wait starts the count again', () => {
+  const { sent, answers } = setup();
+  answers.requested(request('r1'));
+  answers.observe({ status: 'waiting' });
+  answers.observe({ status: 'busy' });
+  answers.requested(request('r2'));
+  answers.observe({ status: 'busy' });
+  assert.equal(sent.length, 2);
+  answers.observe({ status: 'busy' });
   assert.deepEqual(sent.slice(2), [resolved('r1')]);
+  assert.equal(answers.hasOpen(), true);
+});
+
+test('a request the full queue dropped is sent again after the reconnect', () => {
+  const { sent, answers, link } = setup([]);
+  link.result = 'dropped';
+  answers.requested(request('r1'));
+  assert.equal(answers.hasOpen(), true);
+  link.features = ['terminal_answers'];
+  link.result = 'sent';
+  answers.resend();
+  assert.deepEqual(sent.slice(1), [{ type: 'permission_request', ...request('r1'), restored: true }]);
 });
 
 test('typing while the hub is away sends nothing but ends the wait that would be registered', () => {
