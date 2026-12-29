@@ -159,6 +159,26 @@ test('an answer the hub refuses can be given again on the page that gave it', as
   }
 });
 
+test('the line about a refused answer stays when a request of another session ends', async () => {
+  const page = await openDashboard({ language: 'en', sessions: [session(), session({ id: 's2' })] });
+  const ends = (sessionId: string) => [
+    { type: 'permission_response', sessionId, requestId: 'r1', behavior: 'allow' },
+    { type: 'permission_resolved', sessionId, requestId: 'r1', state: 'resolved' },
+  ];
+  page.state.selectedSession = 's1';
+  for (const at of [0, 1]) {
+    await page.receive(ask('r1', { restored: true }));
+    await page.receive(ask('r1', { sessionId: 's2', restored: true }));
+    answerPermission('s1', 'r1', 'allow');
+    await page.receive(refused());
+    await page.receive(ends('s2')[at]);
+    assert.match(page.text('#boxError'), /the session is gone/);
+    assert.equal(page.$('#boxError').hidden, false, ends('s2')[at].type);
+    await page.receive(ends('s1')[at]);
+    assert.equal(page.$('#boxError').hidden, true, ends('s1')[at].type);
+  }
+});
+
 test('one refusal opens a request once', async () => {
   const page = await openDashboard({ language: 'en', sessions: [session()] });
   await page.receive(ask('r1'));

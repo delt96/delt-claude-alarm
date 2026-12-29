@@ -1,6 +1,6 @@
 // Must stay the first import: it redirects the home directory before any src module reads it.
 import './isolate-home.js';
-import { test, before, after, afterEach } from 'node:test';
+import { test, before, after, afterEach, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import WebSocket from 'ws';
 import { HubServer } from '../src/hub/server.js';
@@ -619,4 +619,89 @@ test('registering again on another connection tells dashboards how long the sess
   assert.deepEqual([title, waitingSince], ['New title', since]);
   await channel('codex:re', { agentKind: 'codex', status: 'waiting_input' });
   assert.equal((await dash.next('session_updated')).session.waitingSince, since);
+});
+
+const BOT_TOKEN = '8662133800:AAH-not-a-real-token';
+
+function telegramApi(t: TestContext) {
+  const real = globalThis.fetch;
+  const calls: { method: string; body: any }[] = [];
+  t.mock.method(TelegramBot.prototype, 'startPolling', () => {});
+  t.mock.method(globalThis, 'fetch', async (url: any, init?: any) => {
+    if (!String(url).startsWith('https://api.telegram.org/')) return real(url, init);
+    calls.push({ method: String(url).split('/').pop()!, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 100 + calls.length } }));
+  });
+  const save = async (chatId: string, botToken = BOT_TOKEN) => {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/telegram`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ telegram: { botToken, chatId, enabled: true } }),
+    });
+    assert.equal(res.status, 200);
+  };
+  const of = (method: string) => calls.filter((c) => c.method === method).map((c) => c.body);
+  const edited = async () => {
+    const end = Date.now() + 5_000;
+    while (of('editMessageText').length === 0) {
+      if (Date.now() > end) assert.fail('no edit');
+      await pause();
+    }
+    return of('editMessageText');
+  };
+  return { save, edited, sent: () => of('sendMessage') };
+}
+
+test('saving the Telegram settings unchanged keeps the messages of open requests', async (t) => {
+  const { save, edited, sent } = telegramApi(t);
+  await save('1');
+  const claude = await channel('tg-same');
+  claude.send(request('tg-same', 'r1'));
+  const dash = await dashboard();
+  assert.equal(sent().length, 1);
+  const bot = (hub as any).telegramBot;
+
+  await save('1');
+  await save('1', `${BOT_TOKEN.slice(0, 8)}...`);
+  await settle();
+  assert.equal((hub as any).telegramBot, bot);
+  assert.equal(bot.hasOpenPermission('tg-same', 'r1'), true);
+  assert.equal(sent().length, 1);
+
+  dash.send(allow('tg-same', 'r1'));
+  const edits = await edited();
+  assert.deepEqual(edits.map((e) => [e.chat_id, e.message_id]), [['1', 101]]);
+  assert.match(edits[0].text, /✅/);
+});
+
+test('a bot with other settings gets the open Claude requests once', async (t) => {
+  const { save, edited, sent } = telegramApi(t);
+  await save('1');
+  const claude = await channel('tg-moved');
+  const codex = await channel('tg-moved-codex', { agentKind: 'codex' });
+  claude.send(request('tg-moved', 'r1'));
+  claude.send(request('tg-moved', 'r2'));
+  claude.send(ask('tg-moved', 'q1'));
+  codex.send(request('tg-moved-codex', 'c1', { choices }));
+  const dash = await dashboard();
+  dash.send(allow('tg-moved', 'r2'));
+  await settle();
+  const before = sent().length;
+  assert.equal(before, 4);
+
+  await save('2');
+  await save('2');
+  await settle();
+  const again = sent().slice(before);
+  assert.deepEqual(again.map((m) => m.chat_id), ['2']);
+  assert.match(again[0].text, /tg-moved/);
+  assert.equal((hub as any).telegramBot.hasOpenPermission('tg-moved', 'r1'), true);
+  assert.deepEqual(dash.rest('permission_request'), []);
+
+  dash.send(allow('tg-moved', 'r1'));
+  const end = Date.now() + 5_000;
+  while (!(await edited()).some((e) => e.chat_id === '2')) {
+    if (Date.now() > end) assert.fail('the message of the new bot was not edited');
+    await pause();
+  }
 });

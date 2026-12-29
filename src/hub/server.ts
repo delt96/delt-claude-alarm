@@ -149,6 +149,7 @@ export class HubServer {
   private settingsSockets = new Set<WebSocket>();
 
   private telegramBot?: TelegramBot;
+  private telegramConfig?: TelegramConfig;
   private routineMessages: SentMessages;
   private readonly rulings: TelegramRulings;
   private readonly approvals: TelegramApprovals;
@@ -1631,6 +1632,7 @@ export class HubServer {
   }
 
   private initTelegram(config: TelegramConfig): void {
+    this.telegramConfig = config;
     this.telegramBot = new TelegramBot(config, () => this.language(), this.routineMessages);
     this.wireTelegram(this.telegramBot);
     this.telegramBot.startPolling();
@@ -1713,6 +1715,13 @@ export class HubServer {
     }
     updateConfig((config) => { config.telegram = telegram; });
 
+    // A new bot would not know the messages this one sent: their buttons would expire while the requests are still open.
+    const running = this.telegramBot && this.telegramConfig;
+    if (running && running.botToken === telegram.botToken && running.chatId === telegram.chatId && running.enabled === telegram.enabled) {
+      this.jsonResponse(res, 200, { ok: true });
+      return;
+    }
+
     // Stop existing bot if running
     if (this.telegramBot) {
       this.telegramBot.stopPolling();
@@ -1723,9 +1732,18 @@ export class HubServer {
     // Start new bot if enabled
     if (telegram.enabled && telegram.botToken && telegram.chatId) {
       this.initTelegram(telegram);
+      this.sendOpenPermissionsToTelegram();
     }
 
     this.jsonResponse(res, 200, { ok: true });
+  }
+
+  private sendOpenPermissionsToTelegram(): void {
+    for (const { sessionId, requestId, toolName, description, inputPreview, choices } of this.permissions.values()) {
+      if (choices || this.telegramBot?.hasOpenPermission(sessionId, requestId)) continue;
+      const label = this.getSessionLabel(this.sessions.get(sessionId));
+      void this.telegramBot?.sendPermissionRequest(sessionId, label, requestId, toolName, description, inputPreview);
+    }
   }
 
   private async handleTelegramTest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

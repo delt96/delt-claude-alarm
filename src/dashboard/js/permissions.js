@@ -144,6 +144,11 @@ function settle(message, outcome = null, asked = false) {
   if (request) Object.assign(request, { resolved: true, outcome, asked });
 }
 
+// The line under the message box is about the conversation in view.
+function clearErrorOf({ sessionId }) {
+  if (state.selectedSession === sessionId) clearAnswerError();
+}
+
 const redraw = () => refresh('sessions', 'dock', 'notifications');
 
 function answer(message, taken) {
@@ -204,12 +209,12 @@ export function initPermissions() {
   });
   on('permission_response', (message) => {
     settle(message);
-    clearAnswerError();
+    clearErrorOf(message);
     redraw();
   });
   on('permission_resolved', (message) => {
     settle(message, message.state);
-    clearAnswerError();
+    clearErrorOf(message);
     redraw();
   });
   on('permission_rejected', (message) => {
