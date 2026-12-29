@@ -2,23 +2,40 @@
 import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { TelegramBot, visibleLength } from '../src/hub/telegram.js';
 import type { PermissionVerdictResult } from '../src/shared/types.js';
 
-interface Call { api: string; body: any }
+interface Call { api: string; body: any; signal?: AbortSignal }
 interface Shown { text: string; buttons: string[] }
 type Hold = (call: Call) => boolean;
+// A number is the status of a refusal. 'lost' means Telegram did what was asked, but the answer never came.
+type Trouble = number | 'lost' | 'offline' | Response;
 
 const S = 's1';
-const settle = () => delay(5);
+// Not a timer: mocked timers would stop it as well.
+const settle = async () => {
+  for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+function clock(t: any): (ms: number) => Promise<void> {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  return async (ms) => {
+    t.mock.timers.tick(ms);
+    await settle();
+  };
+}
+
+const refusal = (status: number, description: string, parameters?: object) =>
+  new Response(JSON.stringify({ ok: false, error_code: status, description, parameters }), { status });
+const tooMany = (retryAfter: number) => refusal(429, 'Too Many Requests', { retry_after: retryAfter });
 
 // Stands in for Telegram: `screen` is what the chat shows, and a held call is applied only when it is released.
 function setup(t: any, language: 'ko' | 'en' = 'ko') {
   const calls: Call[] = [];
   const screen = new Map<number, Shown>();
-  const held: Array<{ call: Call; release: (failWith?: number) => Promise<void> }> = [];
+  const held: Array<{ call: Call; release: (trouble?: Trouble) => Promise<void> }> = [];
   let hold: Hold = () => false;
+  let trouble: (call: Call) => Trouble | undefined = () => undefined;
   let nextId = 100;
 
   const buttonsOf = (body: any): string[] => body.reply_markup?.inline_keyboard.flat().map((b: any) => b.callback_data) ?? [];
@@ -28,7 +45,11 @@ function setup(t: any, language: 'ko' | 'en' = 'ko') {
       screen.set(id, { text: body.text, buttons: buttonsOf(body) });
       return new Response(JSON.stringify({ ok: true, result: { message_id: id } }));
     }
-    if (api === 'editMessageText') screen.set(body.message_id, { text: body.text, buttons: buttonsOf(body) });
+    if (api === 'editMessageText') {
+      const next = { text: body.text, buttons: buttonsOf(body) };
+      if (JSON.stringify(screen.get(body.message_id)) === JSON.stringify(next)) return refusal(400, 'Bad Request: message is not modified');
+      screen.set(body.message_id, next);
+    }
     if (api === 'editMessageReplyMarkup') {
       const shown = screen.get(body.message_id);
       if (shown) shown.buttons = [];
@@ -36,15 +57,24 @@ function setup(t: any, language: 'ko' | 'en' = 'ko') {
     return new Response('{"ok":true}');
   };
 
-  t.mock.method(globalThis, 'fetch', (url: string, init: { body: string }) => {
-    const call = { api: String(url).split('/').pop()!, body: JSON.parse(init.body) };
+  const respond = async (call: Call, how?: Trouble): Promise<Response> => {
+    if (how === undefined) return apply(call);
+    if (typeof how === 'number') return new Response('refused', { status: how });
+    if (how === 'offline') throw new TypeError('fetch failed');
+    if (how !== 'lost') return how;
+    apply(call);
+    throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  };
+
+  t.mock.method(globalThis, 'fetch', (url: string, init: { body: string; signal?: AbortSignal }) => {
+    const call = { api: String(url).split('/').pop()!, body: JSON.parse(init.body), signal: init.signal };
     calls.push(call);
-    if (!hold(call)) return Promise.resolve(apply(call));
+    if (!hold(call)) return respond(call, trouble(call));
     return new Promise<Response>((resolve) => {
       held.push({
         call,
-        release: async (failWith) => {
-          resolve(failWith ? new Response('refused', { status: failWith }) : apply(call));
+        release: async (how) => {
+          resolve(respond(call, how));
           await settle();
         },
       });
@@ -62,6 +92,10 @@ function setup(t: any, language: 'ko' | 'en' = 'ko') {
   return {
     bot, calls, screen, held, verdicts, hub,
     holdWhen: (when: Hold) => { hold = when; },
+    // Each request to the api gets the next trouble; the ones after the last go through.
+    failNext: (api: string, ...troubles: Trouble[]) => {
+      trouble = (call) => (call.api === api ? troubles.shift() : undefined);
+    },
     offer: (requestId = 'r1', command = 'ls <dir>') =>
       bot.sendPermissionRequest(S, 'proj', requestId, 'Bash', 'run', JSON.stringify({ command })),
     press: (data: string, messageId = 100, chatId = 111) =>
@@ -308,20 +342,23 @@ test('a request that ends while its buttons are being brought back does not keep
   assert.deepEqual(screen.get(100)!.buttons, []);
 });
 
-test('an edit that failed is not repeated by itself and does not make the next one skipped', async (t) => {
-  const { bot, offer, holdWhen, held, screen, count } = setup(t);
+test('an edit that failed is tried again and does not make the next one skipped', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, screen, count } = setup(t);
   await offer();
   const before = screen.get(100)!;
-  holdWhen(({ api }) => api === 'editMessageText');
+  failNext('editMessageText', 500, 500);
   const sending = bot.markPermissionSending(S, 'r1');
   await settle();
-  await held[0].release(500);
-  await sending;
   assert.equal(count('editMessageText'), 1);
-  assert.deepEqual(screen.get(100), before);
-  holdWhen(() => false);
-  await bot.reopenPermissionRequest(S, 'r1', 'timed out');
+  await tick(1_999);
+  assert.equal(count('editMessageText'), 1);
+  await tick(1);
   assert.equal(count('editMessageText'), 2);
+  assert.deepEqual(screen.get(100), before);
+  await bot.reopenPermissionRequest(S, 'r1', 'timed out');
+  await sending;
+  assert.equal(count('editMessageText'), 3);
   assert.equal(screen.get(100)!.buttons.length, 2);
 });
 
@@ -336,7 +373,7 @@ test('a message that could not be sent is no longer tracked', async (t) => {
   const { bot, offer, holdWhen, held, press, sentButtons, verdicts } = setup(t);
   holdWhen(({ api }) => api === 'sendMessage');
   const sending = offer();
-  await held[0].release(500);
+  await held[0].release(403);
   await sending;
   assert.equal(bot.hasOpenPermission(S, 'r1'), false);
   await press(sentButtons()[0]);
@@ -462,6 +499,347 @@ test('the oldest of more than 200 requests is dropped with its buttons', async (
   assert.deepEqual(verdicts, []);
   assert.deepEqual(toasts(), ['만료됨']);
   assert.deepEqual(screen.get(100)!.buttons, []);
+});
+
+test('every send can time out, and so can the edits of a permission message', async (t) => {
+  const { bot, offer, calls } = setup(t);
+  await offer();
+  await bot.resolvePermissionRequest(S, 'r1', 'allow');
+  await bot.sendNotification(S, 'proj', 'T', 'm');
+  await bot.editRoutine(100, 'x', null);
+  assert.deepEqual(calls.map(({ api, signal }) => [api, signal instanceof AbortSignal]), [
+    ['sendMessage', true], ['editMessageText', true], ['sendMessage', true], ['editMessageText', false],
+  ]);
+});
+
+test('a message refused for its HTML is sent without tags, and so is its result', async (t) => {
+  const { bot, offer, failNext, screen, count } = setup(t);
+  failNext('sendMessage', 400);
+  await offer();
+  assert.equal(count('sendMessage'), 2);
+  const { text, buttons } = screen.get(100)!;
+  assert.match(text, /\$ ls &lt;dir&gt;$/);
+  assert.doesNotMatch(text, /<[^>]*>/);
+  assert.equal(buttons.length, 2);
+  assert.equal(count('editMessageText'), 0);
+  await bot.resolvePermissionRequest(S, 'r1', 'allow');
+  assert.deepEqual(screen.get(100), { text: `${text}\n\n✅ <b>허용함</b>`, buttons: [] });
+});
+
+test('a message refused without tags as well is given up at once', async (t) => {
+  const { bot, offer, failNext, count } = setup(t);
+  failNext('sendMessage', 400, 400);
+  await offer();
+  assert.equal(count('sendMessage'), 2);
+  assert.equal(bot.hasOpenPermission(S, 'r1'), false);
+});
+
+test('a send without tags that fails for a passing reason is tried again without tags', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, screen, count } = setup(t);
+  failNext('sendMessage', 400, 500);
+  const sending = offer();
+  await settle();
+  assert.equal(count('sendMessage'), 2);
+  await tick(2_000);
+  await sending;
+  assert.equal(count('sendMessage'), 3);
+  assert.doesNotMatch(screen.get(100)!.text, /<[^>]*>/);
+  assert.equal(bot.hasOpenPermission(S, 'r1'), true);
+});
+
+for (const [asked, waited] of [[7, 7], [600, 60]] as const) {
+  test(`a send told to come back in ${asked}s waits ${waited}s`, async (t) => {
+    const tick = clock(t);
+    const { bot, offer, failNext, count } = setup(t);
+    failNext('sendMessage', tooMany(asked));
+    const sending = offer();
+    await settle();
+    await tick(waited * 1000 - 1);
+    assert.equal(count('sendMessage'), 1);
+    await tick(1);
+    await sending;
+    assert.equal(count('sendMessage'), 2);
+    assert.equal(bot.hasOpenPermission(S, 'r1'), true);
+  });
+}
+
+for (const [name, troubles, tries] of [
+  ['5xx', [500, 502, 'offline', 500, 500], [2_000, 5_000, 15_000, 30_000]],
+  ['429 and 5xx together', [tooMany(3), 500, tooMany(3), 500, tooMany(3)], [3_000, 5_000, 3_000, 30_000]],
+] as Array<[string, Trouble[], number[]]>) {
+  test(`a send that keeps failing (${name}) is given up after four retries`, async (t) => {
+    const tick = clock(t);
+    const { bot, offer, failNext, press, sentButtons, count, verdicts } = setup(t);
+    failNext('sendMessage', ...troubles);
+    const sending = offer();
+    await settle();
+    for (const [i, wait] of tries.entries()) {
+      await tick(wait - 1);
+      assert.equal(count('sendMessage'), i + 1);
+      assert.equal(bot.hasOpenPermission(S, 'r1'), true);
+      await tick(1);
+      assert.equal(count('sendMessage'), i + 2);
+    }
+    await sending;
+    assert.equal(bot.hasOpenPermission(S, 'r1'), false);
+    await tick(600_000);
+    assert.equal(count('sendMessage'), 5);
+    await press(sentButtons()[0]);
+    assert.deepEqual(verdicts, []);
+    await offer();
+    assert.equal(bot.hasOpenPermission(S, 'r1'), true);
+  });
+}
+
+test('an answer without a message counts as a refusal', async (t) => {
+  const { bot, offer, failNext, count } = setup(t);
+  failNext('sendMessage', new Response('{"ok":true}'));
+  await offer();
+  assert.equal(count('sendMessage'), 1);
+  assert.equal(bot.hasOpenPermission(S, 'r1'), false);
+});
+
+test('a message sent again carries the buttons of that moment', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, press, sentButtons, screen, verdicts, count } = setup(t);
+  failNext('sendMessage', 500);
+  const sending = offer();
+  await settle();
+  await bot.markPermissionSending(S, 'r1');
+  await bot.reopenPermissionRequest(S, 'r1', 'timed out');
+  await tick(2_000);
+  await sending;
+  const [id, shown] = [...screen].find(([, s]) => s.buttons.length > 0)!;
+  assert.ok(shown.buttons.every((data) => !sentButtons().includes(data)));
+  assert.equal(count('editMessageText'), 0);
+  await press(shown.buttons[0], id);
+  assert.deepEqual(verdicts, [`${S}|r1|allow`]);
+});
+
+test('a press on a message whose answer was lost stops the next send', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, press, sentButtons, screen, verdicts, count } = setup(t);
+  failNext('sendMessage', 'lost');
+  const sending = offer();
+  await settle();
+  await press(sentButtons()[0], 100);
+  await sending;
+  await tick(600_000);
+  assert.equal(count('sendMessage'), 1);
+  assert.deepEqual(verdicts, [`${S}|r1|allow`]);
+  await bot.resolvePermissionRequest(S, 'r1', 'allow');
+  assert.match(screen.get(100)!.text, /허용함/);
+});
+
+test('a press after two sends makes no assumption about what its message shows', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, press, sentButtons, screen, hub } = setup(t);
+  hub.answer = () => 'rejected';
+  failNext('sendMessage', 'lost', 'lost');
+  const sending = offer();
+  await settle();
+  await bot.markPermissionSending(S, 'r1');
+  await tick(2_000);
+  assert.deepEqual(screen.get(101)!.buttons, []);
+  await press(sentButtons()[0], 100);
+  await sending;
+  assert.match(screen.get(100)!.text, /보내는 중/);
+  assert.deepEqual(screen.get(100)!.buttons, []);
+});
+
+test('a request that ends while its message waits to be sent again is not sent', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, count } = setup(t);
+  failNext('sendMessage', 500);
+  const sending = offer();
+  await settle();
+  await bot.resolvePermissionRequest(S, 'r1', 'resolved');
+  await sending;
+  await tick(600_000);
+  assert.equal(count('sendMessage'), 1);
+  assert.equal(count('editMessageText'), 0);
+});
+
+test('an edit without an answer lets the result through', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, screen, count } = setup(t);
+  await offer();
+  failNext('editMessageText', 'lost');
+  const sending = bot.markPermissionSending(S, 'r1');
+  await settle();
+  await bot.resolvePermissionRequest(S, 'r1', 'allow');
+  await sending;
+  assert.match(screen.get(100)!.text, /허용함/);
+  await tick(600_000);
+  assert.equal(count('editMessageText'), 2);
+});
+
+test('a result that was told to wait is written later', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, screen, count } = setup(t);
+  await offer();
+  failNext('editMessageText', tooMany(9));
+  const ended = bot.resolvePermissionRequest(S, 'r1', 'deny');
+  await settle();
+  assert.equal(screen.get(100)!.buttons.length, 2);
+  await tick(8_999);
+  assert.equal(count('editMessageText'), 1);
+  await tick(1);
+  await ended;
+  assert.match(screen.get(100)!.text, /거절함/);
+  assert.deepEqual(screen.get(100)!.buttons, []);
+});
+
+test('new content starts counting its retries from zero', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, screen, count } = setup(t);
+  await offer();
+  failNext('editMessageText', 500, 500, 500, 500, 500, 500, 500);
+  void bot.markPermissionSending(S, 'r1');
+  await settle();
+  for (const wait of [2_000, 5_000]) await tick(wait);
+  assert.equal(count('editMessageText'), 3);
+  const ended = bot.resolvePermissionRequest(S, 'r1', 'allow');
+  await settle();
+  assert.equal(count('editMessageText'), 4);
+  for (const wait of [2_000, 5_000, 15_000, 30_000]) await tick(wait);
+  await ended;
+  assert.equal(count('editMessageText'), 8);
+  assert.match(screen.get(100)!.text, /허용함/);
+});
+
+test('buttons that cannot be brought back end the tracking, a Sending that cannot be shown does not', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, press, screen, toasts, verdicts } = setup(t);
+  await offer();
+  failNext('editMessageText', 403);
+  await bot.markPermissionSending(S, 'r1');
+  assert.equal(bot.hasOpenPermission(S, 'r1'), true);
+
+  failNext('editMessageText', 'lost', 500, 500, 500, 500);
+  const reopened = bot.reopenPermissionRequest(S, 'r1', 'timed out');
+  await settle();
+  for (const wait of [2_000, 5_000, 15_000]) await tick(wait);
+  assert.equal(bot.hasOpenPermission(S, 'r1'), true);
+  await tick(30_000);
+  await reopened;
+  assert.equal(bot.hasOpenPermission(S, 'r1'), false);
+  await press(screen.get(100)!.buttons[0]);
+  assert.deepEqual(verdicts, []);
+  assert.deepEqual(toasts(), ['만료됨']);
+  assert.deepEqual(screen.get(100)!.buttons, []);
+});
+
+test('buttons that came back although the answer was lost work', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, press, screen, verdicts, count } = setup(t);
+  await offer();
+  await bot.markPermissionSending(S, 'r1');
+  failNext('editMessageText', 'lost');
+  const reopened = bot.reopenPermissionRequest(S, 'r1', 'timed out');
+  await settle();
+  const { buttons } = screen.get(100)!;
+  assert.equal(buttons.length, 2);
+  await tick(2_000);
+  await reopened;
+  assert.equal(count('editMessageText'), 3);
+  assert.deepEqual(screen.get(100)!.buttons, buttons);
+  assert.equal(bot.hasOpenPermission(S, 'r1'), true);
+  await press(buttons[0]);
+  assert.deepEqual(verdicts, [`${S}|r1|allow`]);
+});
+
+for (const answer of ['success', 'not modified'] as const) {
+  test(`a late "${answer}" for the buttons brought back does not pass for the result`, async (t) => {
+    const tick = clock(t);
+    const { bot, offer, failNext, holdWhen, held, screen } = setup(t);
+    await offer();
+    await bot.markPermissionSending(S, 'r1');
+    if (answer === 'not modified') failNext('editMessageText', 'lost');
+    else holdWhen(({ api }) => api === 'editMessageText');
+    const reopened = bot.reopenPermissionRequest(S, 'r1', 'timed out');
+    await settle();
+    if (answer === 'not modified') {
+      holdWhen(({ api }) => api === 'editMessageText');
+      await tick(2_000);
+    }
+    const ended = bot.resolvePermissionRequest(S, 'r1', 'allow');
+    await settle();
+    assert.equal(held.length, 1);
+    holdWhen(() => false);
+    await held[0].release();
+    await Promise.all([reopened, ended]);
+    assert.match(screen.get(100)!.text, /허용함/);
+    assert.deepEqual(screen.get(100)!.buttons, []);
+  });
+}
+
+test('stopping ends every wait and forgets what was not sent', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, calls } = setup(t);
+  await offer('shown');
+  await offer('ended');
+  failNext('editMessageText', 500, 500);
+  const edits = [bot.markPermissionSending(S, 'shown'), bot.resolvePermissionRequest(S, 'ended', 'allow')];
+  await settle();
+  failNext('sendMessage', 500);
+  const sending = offer('unsent');
+  await settle();
+  const before = calls.length;
+  bot.stopPolling();
+  await Promise.all([...edits, sending]);
+  await tick(600_000);
+  assert.equal(calls.length, before);
+  assert.equal(bot.hasOpenPermission(S, 'unsent'), false);
+
+  failNext('editMessageText', 500);
+  await bot.resolvePermissionRequest(S, 'shown', 'expired');
+  failNext('sendMessage', 500);
+  await offer('late');
+  await tick(600_000);
+  assert.equal(calls.length, before + 2);
+  assert.equal(bot.hasOpenPermission(S, 'late'), false);
+});
+
+test('a message still on its way when the bot stops loses its buttons', async (t) => {
+  const { bot, offer, holdWhen, held, screen } = setup(t);
+  holdWhen(({ api }) => api === 'sendMessage');
+  const sending = offer();
+  bot.stopPolling();
+  assert.equal(bot.hasOpenPermission(S, 'r1'), false);
+  await held[0].release();
+  await sending;
+  assert.match(screen.get(100)!.text, /만료됨/);
+  assert.deepEqual(screen.get(100)!.buttons, []);
+});
+
+test('a bot started again retries again', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, count } = setup(t);
+  bot.stopPolling();
+  t.mock.method(bot as any, 'poll', async () => {});
+  bot.startPolling();
+  failNext('sendMessage', 500);
+  const sending = offer();
+  await settle();
+  await tick(2_000);
+  await sending;
+  assert.equal(count('sendMessage'), 2);
+});
+
+test('other messages are neither sent again nor edited again', async (t) => {
+  const tick = clock(t);
+  const { bot, failNext, count } = setup(t);
+  for (const trouble of [400, 500, 'offline', tooMany(1)] as Trouble[]) {
+    failNext('sendMessage', trouble);
+    await bot.sendNotification(S, 'proj', 'T', '**m**');
+  }
+  failNext('editMessageText', 500);
+  assert.equal(await bot.editRoutine(100, 'x', null), false);
+  await tick(600_000);
+  assert.equal(count('sendMessage'), 4);
+  assert.equal(count('editMessageText'), 1);
 });
 
 const NOTIFY = 'mcp__claude-alarm__notify';
