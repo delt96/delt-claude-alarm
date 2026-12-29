@@ -85,6 +85,21 @@ type CodexCallOutcome = { status: number; body: unknown };
 // port at all, so Gemini usage is read with `agy usage` when agy hooks say work started, goes on or ended.
 const GEMINI_MIN_GAP_MS = 5 * 60_000;
 
+const ALREADY_ANSWERING = 'the request is already being answered';
+
+interface PermissionAttempt {
+  id: string;
+  behavior: 'allow' | 'deny';
+  source: MessageSource;
+}
+
+interface PermissionAttempts {
+  sessionId: string;
+  requestId: string;
+  sending?: PermissionAttempt & { timer: ReturnType<typeof setTimeout>; dashboard?: WebSocket };
+  failed: PermissionAttempt[];
+}
+
 function requestIdsOn(sockets: WeakMap<WebSocket, Set<string>>, ws: WebSocket): Set<string> {
   let ids = sockets.get(ws);
   if (!ids) {
@@ -149,6 +164,10 @@ export class HubServer {
   private answeredPermissions = new WeakMap<WebSocket, Set<string>>();
   // Requests taken off the list with "already answered". The session may still be waiting on one, so it takes a verdict.
   private dismissedPermissions = new WeakMap<WebSocket, Set<string>>();
+  // Verdicts handed to a channel that confirms them, kept until their request closes. One that seemed to fail may still
+  // have reached the session, and the channel answers every later verdict with the id of the one that got there first.
+  private permissionAttempts = new Map<string, PermissionAttempts>();
+  private permissionAckTimeoutMs: number;
   private questions = new QuestionBook();
   private workflows = new WorkflowBook();
   private workflowSnapshots = new WeakMap<WebSocket, WorkflowSnapshots>();
@@ -185,6 +204,7 @@ export class HubServer {
     config?: Partial<AppConfig>,
     options: {
       codexCallTimeoutMs?: number;
+      permissionAckTimeoutMs?: number;
       readUsageLimits?: () => Omit<UsageLimits, 'gemini'>;
       usageLimitsIntervalMs?: number;
       readGeminiLimits?: () => Promise<AgentLimits | null>;
@@ -196,6 +216,7 @@ export class HubServer {
     } = {},
   ) {
     this.codexCallTimeoutMs = options.codexCallTimeoutMs ?? 60_000;
+    this.permissionAckTimeoutMs = options.permissionAckTimeoutMs ?? 15_000;
     this.readUsageLimits = options.readUsageLimits ?? readUsageLimits;
     this.usageLimitsIntervalMs = options.usageLimitsIntervalMs ?? 30_000;
     this.readGeminiLimits = options.readGeminiLimits ?? (() => readAgyLimits());
@@ -329,6 +350,7 @@ export class HubServer {
         if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
         if (this.usageLimitsTimer) clearInterval(this.usageLimitsTimer);
         this.telegramBot?.stopPolling();
+        for (const key of [...this.permissionAttempts.keys()]) this.forgetPermissionAttempts(key);
 
         for (const ws of this.channelSockets.values()) ws.terminate();
         for (const ws of this.dashboardSockets) ws.terminate();
@@ -749,6 +771,9 @@ export class HubServer {
         // The answered ones stay behind: an answer lost with the old socket must be possible to give again.
         for (const requestId of this.dismissedOn(holder)) this.dismissedOn(ws).add(requestId);
         this.dismissedPermissions.delete(holder);
+        for (const { sessionId, requestId, sending } of [...this.permissionAttempts.values()]) {
+          if (sessionId === id && sending) this.failPermissionAttempt(id, requestId, sending.id, 'the session reconnected before it confirmed the answer');
+        }
       }
       this.socketOwners.set(ws, id);
     } else if ('sessionId' in msg && this.socketOwners.get(ws) !== msg.sessionId) {
@@ -873,7 +898,10 @@ export class HubServer {
         const answered = this.answeredOn(ws);
         if (restored && (this.permissions.has(key) || answered.has(msg.requestId))) break;
         answered.delete(msg.requestId);
-        if (!restored) this.dismissedOn(ws).delete(msg.requestId);
+        if (!restored) {
+          this.dismissedOn(ws).delete(msg.requestId);
+          this.forgetPermissionAttempts(key);
+        }
         this.sessions.updateActivity(msg.sessionId);
         const choices = validChoices(msg.choices);
         logger.info(`Permission request [${msg.requestId}] from ${msg.sessionId}: ${msg.toolName}${restored ? ' (sent again)' : ''}`);
@@ -904,6 +932,11 @@ export class HubServer {
         this.answeredOn(ws).add(msg.requestId);
         this.dismissedOn(ws).delete(msg.requestId);
         this.resolvePermission(msg.sessionId, msg.requestId, msg.state === 'expired' ? 'expired' : 'resolved');
+        break;
+      }
+
+      case 'permission_delivery': {
+        this.finishPermissionDelivery(ws, msg);
         break;
       }
 
@@ -1138,9 +1171,13 @@ export class HubServer {
         } else if (msg.type === 'question_dismiss') {
           this.dismissQuestion(msg.sessionId, msg.requestId);
         } else if (msg.type === 'permission_dismiss') {
-          this.dismissPermission(msg.sessionId, msg.requestId);
+          if (this.permissionAttempts.get(permissionKey(msg.sessionId, msg.requestId))?.sending) {
+            this.sendToSocket(ws, { type: 'permission_rejected', sessionId: msg.sessionId, requestId: msg.requestId, reason: ALREADY_ANSWERING });
+          } else {
+            this.dismissPermission(msg.sessionId, msg.requestId);
+          }
         } else if (msg.type === 'permission_response') {
-          const { result, reason } = this.forwardPermissionResponse(msg, 'dashboard');
+          const { result, reason } = this.forwardPermissionResponse(msg, 'dashboard', ws);
           if (result !== 'rejected') {
             const verdict = msg.choiceId !== undefined ? `choice ${msg.choiceId}` : msg.behavior;
             logger.info(`Permission verdict [${msg.requestId}]: ${verdict} -> session ${msg.sessionId}`);
@@ -1213,6 +1250,7 @@ export class HubServer {
   private forwardPermissionResponse(
     msg: { sessionId: string; requestId: string; behavior?: unknown; choiceId?: unknown },
     source: MessageSource,
+    dashboard?: WebSocket,
   ): { result: PermissionVerdictResult; reason?: string } {
     const { sessionId, requestId, behavior, choiceId } = msg;
     const key = permissionKey(sessionId, requestId);
@@ -1230,12 +1268,86 @@ export class HubServer {
     if (!this.permissions.has(key) && !this.dismissedOn(channelWs).has(requestId)) {
       return { result: 'rejected', reason: 'the request is no longer open' };
     }
+    if (this.permissionAttempts.get(key)?.sending) return { result: 'rejected', reason: ALREADY_ANSWERING };
+    if (this.sessions.get(sessionId)?.permissionDelivery === true) {
+      this.attemptPermission(channelWs, sessionId, requestId, behavior, source, dashboard);
+      return { result: 'sending' };
+    }
     channelWs.send(JSON.stringify({ type: 'permission_response', sessionId, requestId, behavior } satisfies ChannelMessage));
     this.confirmPermission(channelWs, sessionId, requestId, behavior, source);
     return { result: 'confirmed' };
   }
 
+  private attemptPermission(
+    channelWs: WebSocket,
+    sessionId: string,
+    requestId: string,
+    behavior: 'allow' | 'deny',
+    source: MessageSource,
+    dashboard?: WebSocket,
+  ): void {
+    const key = permissionKey(sessionId, requestId);
+    const id = randomUUID();
+    const fail = (reason: string) => this.failPermissionAttempt(sessionId, requestId, id, reason);
+    const timer = setTimeout(() => fail('the session did not confirm the answer in time'), this.permissionAckTimeoutMs);
+    const attempts = this.permissionAttempts.get(key) ?? { sessionId, requestId, failed: [] };
+    attempts.sending = { id, behavior, source, timer, dashboard };
+    this.permissionAttempts.set(key, attempts);
+    void this.telegramBot?.markPermissionSending(sessionId, requestId);
+    channelWs.send(
+      JSON.stringify({ type: 'permission_response', sessionId, requestId, behavior, attemptId: id } satisfies ChannelMessage),
+      (err) => { if (err) fail(err.message); },
+    );
+  }
+
+  // Told only to the dashboard that pressed: another one may have a newer verdict of its own on the way.
+  private failPermissionAttempt(sessionId: string, requestId: string, attemptId: string, reason: string): void {
+    const attempts = this.permissionAttempts.get(permissionKey(sessionId, requestId));
+    if (attempts?.sending?.id !== attemptId) return;
+    const { id, behavior, source, timer, dashboard } = attempts.sending;
+    clearTimeout(timer);
+    attempts.sending = undefined;
+    attempts.failed.push({ id, behavior, source });
+    logger.warn(`Permission verdict [${requestId}]: ${behavior} not confirmed by session ${sessionId}: ${reason}`);
+    if (dashboard) this.sendToSocket(dashboard, { type: 'permission_rejected', sessionId, requestId, reason });
+    void this.telegramBot?.reopenPermissionRequest(sessionId, requestId, reason);
+  }
+
+  private finishPermissionDelivery(ws: WebSocket, msg: Extract<ChannelMessage, { type: 'permission_delivery' }>): void {
+    const { sessionId, requestId, attemptId } = msg;
+    const key = permissionKey(sessionId, requestId);
+    const { sending, failed = [] } = this.permissionAttempts.get(key) ?? {};
+    const current = sending?.id === attemptId ? sending : undefined;
+    if (msg.ok !== true) {
+      if (current) this.failPermissionAttempt(sessionId, requestId, current.id, (typeof msg.reason === 'string' && msg.reason) || 'the session could not take the answer');
+      else logger.info(`Permission delivery [${requestId}]: late failure from session ${sessionId} ignored`);
+      return;
+    }
+    const delivered = current ?? failed.find((attempt) => attempt.id === attemptId);
+    if (delivered) {
+      logger.info(`Permission delivery [${requestId}]: ${delivered.behavior} confirmed by session ${sessionId}${current ? '' : ' (late)'}`);
+      this.confirmPermission(ws, sessionId, requestId, delivered.behavior, delivered.source);
+      return;
+    }
+    if (!this.permissions.has(key) && !this.dismissedOn(ws).has(requestId)) {
+      // Expected on every reconnect: the channel sends its recent confirmations again.
+      logger.debug(`Permission delivery [${requestId}]: session ${sessionId} confirmed a request that is not open`);
+      return;
+    }
+    // The attempt was forgotten when the connection dropped, so which verdict got through is no longer known.
+    logger.info(`Permission delivery [${requestId}]: session ${sessionId} confirmed an unknown attempt`);
+    this.answeredOn(ws).add(requestId);
+    this.dismissedOn(ws).delete(requestId);
+    this.resolvePermission(sessionId, requestId, 'resolved');
+  }
+
+  private forgetPermissionAttempts(key: string): void {
+    clearTimeout(this.permissionAttempts.get(key)?.sending?.timer);
+    this.permissionAttempts.delete(key);
+  }
+
   private confirmPermission(ws: WebSocket, sessionId: string, requestId: string, behavior: 'allow' | 'deny', source: MessageSource): void {
+    this.forgetPermissionAttempts(permissionKey(sessionId, requestId));
     this.answeredOn(ws).add(requestId);
     this.dismissedOn(ws).delete(requestId);
     this.permissions.delete(permissionKey(sessionId, requestId));
@@ -1253,6 +1365,7 @@ export class HubServer {
 
   private resolvePermission(sessionId: string, requestId: string, state: 'resolved' | 'expired'): void {
     const key = permissionKey(sessionId, requestId);
+    this.forgetPermissionAttempts(key); // Before the check below: a dismissed request is not listed but can have attempts.
     const pending = this.permissions.get(key);
     if (!pending) return;
     this.permissions.delete(key);
@@ -1264,6 +1377,9 @@ export class HubServer {
   private expirePermissions(sessionId: string): void {
     for (const pending of [...this.permissions.values()]) {
       if (pending.sessionId === sessionId) this.resolvePermission(sessionId, pending.requestId, 'expired');
+    }
+    for (const [key, attempts] of [...this.permissionAttempts]) {
+      if (attempts.sessionId === sessionId) this.forgetPermissionAttempts(key);
     }
   }
 
