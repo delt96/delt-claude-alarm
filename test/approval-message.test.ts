@@ -362,6 +362,78 @@ test('a push tells why it is asked again and what happened since the tests', () 
   assert.equal(drawPush(long, SHIP, previewOf(), 'ko').truncated, true);
 });
 
+const lapsedWith = (asked: unknown, over: Over = {}, detail?: string) =>
+  runOf({ ...over, decisions: [{ nodeId: 'ship', action: 'approval_lapsed', by: 'auto', detail, asked, at: 1, active: true }] });
+const testOf = (name: string, result: 'pass' | 'fail' | 'not_run', note = '', repoId = 'repo') => ({ repoId, name, result, note });
+
+test('what the AI of the push had said last stands apart from the tests of the step before', () => {
+  const asked = {
+    reason: '테스트가 <실패>했다.\n계속할까요?',
+    tests: [testOf('lint', 'pass'), testOf('e2e', 'not_run', '브라우저 없음'), testOf('unit', 'fail', '3 of 40')],
+  };
+  const steps = { push: { unheard: { reason: asked.reason, comment: '고쳤다' } } };
+  const screen = drawPush(lapsedWith(asked, { steps }, 'repo: HEAD가 바뀜'), SHIP, previewOf(), 'ko');
+  inOrder(screen.html, [
+    '<b>승인을 거둔 이유</b>\nrepo: HEAD가 바뀜\n\n',
+    '<b>AI가 멈췄을 때</b>\n테스트가 &lt;실패&gt;했다.\n계속할까요?\n❌ 실패 1개\n· unit (3 of 40)\n',
+    '❔ 실행하지 못했거나 확인할 항목 1개\n· e2e (브라우저 없음)\n✅ 통과 1개\nlint\n\n',
+    '고쳤다', '<b>테스트</b>\n✅ 통과 1개\n단위 테스트',
+  ]);
+  assert.equal(screen.canApprove, true);
+  fits(screen);
+
+  const done = drawPush(lapsedWith({ reason: null, tests: asked.tests }), SHIP, previewOf(), 'ko').html;
+  inOrder(done, ['<b>앞 호출의 결과</b>\n❌ 실패 1개\n· unit (3 of 40)', '<b>테스트</b>']);
+  assert.ok(!done.includes('승인을 거둔 이유'));
+  assert.ok(!done.includes('AI가 멈췄을 때'));
+
+  // Only while the hub's own taking back is the last word on this step.
+  const run = lapsedWith(asked);
+  run.decisions.push({ nodeId: 'ship', action: 'reject', reworkTo: 'build', at: 2, active: true, visit: 1 });
+  for (const { html } of [drawPush(run, SHIP, previewOf(), 'ko'), drawPushConfirm(run, SHIP, previewOf(), 'ko')]) assert.ok(!html.includes('unit'), html);
+});
+
+test('the last tests of the push name their repository where there are several', () => {
+  const asked = { reason: null, tests: [testOf('unit', 'pass', '', 'fe'), testOf('unit', 'not_run', '', 'be'), testOf('unit', 'fail', '', 'fe')] };
+  const run = lapsedWith(asked, { repoIds: ['be', 'fe'] });
+  const result = resultOf({ tests: [testOf('build', 'fail', '', 'be')] });
+  const preview = previewOf({ result, repos: [repoOf({ repoId: 'be' }), repoOf({ repoId: 'fe' })] });
+  inOrder(drawPush(run, SHIP, preview, 'ko').html, ['앞 호출의 결과', '실패 1개\n· fe: unit', '1개\n· be: unit', '통과 1개\nfe: unit', '<b>테스트</b>\n❌ 실패 1개\n· be: build']);
+  inOrder(drawPushConfirm(run, SHIP, preview, 'ko').html, ['앞 호출의 결과', '실패 1개\n· fe: unit', '1개\n· be: unit', '<b>테스트</b>\n❌ 실패 1개\n· be: build']);
+});
+
+test('what the AI had said last blocks the approval where it does not fit whole', () => {
+  const cases = [
+    { reason: '긴 이유 '.repeat(1500), tests: [testOf('unit', 'fail')] },
+    { reason: null, tests: Array.from({ length: 400 }, (_, i) => testOf(`깨진 테스트 ${i}`, 'fail')) },
+    { reason: null, tests: [testOf('unit', 'fail', '긴 설명 '.repeat(1500))] },
+  ];
+  for (const [i, asked] of cases.entries()) {
+    const screen = drawPush(lapsedWith(asked), SHIP, previewOf(), 'ko');
+    assert.deepEqual([screen.truncated, screen.canApprove, screen.blockReason], [true, false, ['truncated']], String(i));
+    assert.ok(!actions(screen.keyboard).flat().includes('ok'));
+    inOrder(screen.html, ['· 내용이 잘림', '❌ 실패', '…(줄임)']);
+    fits(screen, String(i));
+  }
+});
+
+test('the second look tells what failed or was not run in the push before', () => {
+  const asked = { reason: '계속할까요?', tests: [testOf('lint', 'pass'), testOf('e2e', 'not_run'), testOf('unit', 'fail', '3 of 40')] };
+  const screen = drawPushConfirm(lapsedWith(asked), SHIP, previewOf(), 'ko');
+  inOrder(screen.html, ['<b>AI가 멈췄을 때</b>\n❌ 실패 1개\n· unit\n❔ 실행하지 못했거나 확인할 항목 1개\n· e2e']);
+  assert.ok(!screen.html.includes('lint'));
+  fits(screen);
+
+  const many = { reason: null, tests: Array.from({ length: 300 }, (_, i) => testOf(`아주 긴 테스트 이름 ${i}`.repeat(3), 'fail')) };
+  const counted = drawPushConfirm(lapsedWith(many), SHIP, previewOf(), 'ko');
+  assert.ok(counted.html.includes('<b>앞 호출의 결과</b>\n❌ 실패 300개'), counted.html);
+  assert.ok(!counted.html.includes('아주 긴'));
+  fits(counted);
+
+  const passed = drawPushConfirm(lapsedWith({ reason: null, tests: [testOf('lint', 'pass')] }), SHIP, previewOf(), 'ko');
+  assert.ok(!passed.html.includes('앞 호출의 결과'));
+});
+
 test('a changed remote address is warned about at the top, without the address', () => {
   const run = runOf({ repoIds: ['be', 'fe'] });
   const preview = previewOf({ repos: [repoOf({ repoId: 'be' }), repoOf({ repoId: 'fe' })] });

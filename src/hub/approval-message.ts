@@ -2,7 +2,7 @@ import { mainPath, stepName } from '../flow/definition.js';
 import { canReworkTo, pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
 import type { PushPreview } from '../flow/push-preview.js';
 import { isMultiRepo, runRepos } from '../flow/run-repos.js';
-import type { FlowRun, StepKind } from '../flow/types.js';
+import type { FlowRun, JobAnswer, StepKind } from '../flow/types.js';
 import { hubText, repoLabel, type HubTextKey } from '../shared/hub-text.js';
 import type { Language } from '../shared/language.js';
 import { routineName } from './flow-notices.js';
@@ -80,6 +80,8 @@ export const APPROVAL_TEXT = {
   'block.previewFailed': ['푸시할 내용을 읽지 못했습니다', 'What would be pushed could not be read'],
 
   lapsed: ['승인을 거둔 이유', 'Approval taken back'],
+  asked: ['AI가 멈췄을 때', 'When the AI stopped'],
+  askedDone: ['앞 호출의 결과', 'Result of the call before'],
   answered: ['내 답(승인하면 AI에게 전합니다)', 'Your answer (the AI gets it once you approve)'],
   revivedWarn: ['{repo}에서 사라졌던 커밋 {n}개가 이 푸시로 다시 올라갑니다', 'Commits that were gone from {repo} go up again with this push: {n}'],
   beforeWarn: ['{repo}: 시작 전부터 푸시하지 않은 커밋 {n}개 포함', '{repo}: commits not pushed since before the run: {n}'],
@@ -148,7 +150,6 @@ export const APPROVAL_TEXT = {
   busy: ['잠시 뒤 다시 눌러 주세요', 'Press again in a moment'],
   off: ['작업 루틴이 꺼져 있습니다', 'Routines are turned off'],
   changed: ['저장소나 원격이 바뀌어 승인하지 않았습니다.', 'Not approved: a repository or a remote has changed.'],
-  previewFailed: ['푸시할 내용을 읽지 못했습니다. 자세한 이유는 대시보드에서 확인하세요.', 'What would be pushed could not be read. See the dashboard for details.'],
   blocked: ['텔레그램에서는 승인할 수 없습니다. 메시지의 이유를 확인하고 대시보드에서 처리하세요.', 'This cannot be approved on Telegram. See the reason in the message and use the dashboard.'],
   fileFailed: ['파일을 보내지 못했습니다', 'The file could not be sent'],
   useButtons: ['버튼으로 골라 주세요. 고칠 점은 「고칠 점 적기」를 누른 뒤 답장하세요.', 'Use the buttons. To request changes, press that button first and then reply.'],
@@ -158,7 +159,7 @@ export const APPROVAL_TEXT = {
 
 export type ApprovalNotice =
   | 'alreadyApproved' | 'alreadyRejected' | 'alreadyRetested' | 'alreadyStopped' | 'past' | 'screenChanged' | 'checking' | 'busy' | 'off'
-  | 'changed' | 'previewFailed' | 'blocked' | 'noDocument' | 'fileFailed' | 'useButtons' | 'needText' | 'draftLost';
+  | 'changed' | 'blocked' | 'noDocument' | 'fileFailed' | 'useButtons' | 'needText' | 'draftLost';
 
 type TextKey = keyof typeof APPROVAL_TEXT;
 type Params = Record<string, string | number>;
@@ -398,10 +399,9 @@ function cautionLines(preview: PushPreview, language: Language): string[] {
   ].map((line) => `⚠️ ${line}`);
 }
 
-type Test = NonNullable<PushPreview['result']>['answer']['tests'][number];
+type Test = JobAnswer['tests'][number];
 
-function testGroups(run: FlowRun, result: NonNullable<PushPreview['result']>, language: Language) {
-  const { tests, unchecked } = result.answer;
+function testGroups(run: FlowRun, { tests, unchecked }: Pick<JobAnswer, 'tests' | 'unchecked'>, language: Language) {
   const nameOf = (repoId: string, name: string) => `· ${isMultiRepo(run) ? `${repoId}: ` : ''}${name}`;
   const of = (wanted: Test['result']) => tests.filter((test) => test.result === wanted);
   const rowOf = ({ repoId, name, note }: Test) => ({ name: nameOf(repoId, name), note: note.trim() });
@@ -416,6 +416,14 @@ function testGroups(run: FlowRun, result: NonNullable<PushPreview['result']>, la
 }
 
 const withNote = ({ name, note }: { name: string; note: string }) => (note ? `${name} (${note})` : name);
+
+function testLines({ failed, unknown, passed }: ReturnType<typeof testGroups>, language: Language): string[] {
+  return [
+    ...(failed.length > 0 ? [text(language, 'failedTests', { n: failed.length }), ...failed.map(withNote)] : []),
+    ...(unknown.length > 0 ? [text(language, 'unknownTests', { n: unknown.length }), ...unknown.map(withNote)] : []),
+    ...(passed.length > 0 ? [text(language, 'passedTests', { n: passed.length }), passed.join(', ')] : []),
+  ];
+}
 
 function untestedLines(run: FlowRun, testedIn: string | null, language: Language): string[] {
   const job = testedIn === null ? undefined : run.steps[testedIn]?.job;
@@ -437,12 +445,7 @@ function reviewResult({ verdict, findings, noReviewer }: NonNullable<PushPreview
 function resultBlocks(run: FlowRun, preview: PushPreview, language: Language): Block[] {
   const { result, retest } = preview;
   if (!result) return [{ title: text(language, 'tests'), lines: untestedLines(run, retest, language) }];
-  const { failed, unknown, passed } = testGroups(run, result, language);
-  const tests = [
-    ...(failed.length > 0 ? [text(language, 'failedTests', { n: failed.length }), ...failed.map(withNote)] : []),
-    ...(unknown.length > 0 ? [text(language, 'unknownTests', { n: unknown.length }), ...unknown.map(withNote)] : []),
-    ...(passed.length > 0 ? [text(language, 'passedTests', { n: passed.length }), passed.join(', ')] : []),
-  ];
+  const tests = testLines(testGroups(run, result.answer, language), language);
 
   // Without merges the hub has not looked at the work yet.
   const { merges, review } = result;
@@ -460,13 +463,34 @@ function resultBlocks(run: FlowRun, preview: PushPreview, language: Language): B
   ];
 }
 
+/** The hub's own taking back of this approval, while nothing has been decided on the step since */
+function lapseOf(run: FlowRun, nodeId: string): FlowRun['decisions'][number] | undefined {
+  const last = run.decisions.filter((d) => d.active && d.nodeId === nodeId).at(-1);
+  return last?.action === 'approval_lapsed' ? last : undefined;
+}
+
+/** What the AI of the push had said last. The step has it no more, so nothing else tells of a test that failed there. */
+function askedLast(run: FlowRun, nodeId: string, language: Language) {
+  const asked = lapseOf(run, nodeId)?.asked;
+  if (!asked) return null;
+  const { reason, tests } = asked;
+  return {
+    // The hub keeps a reason only of an answer that had stopped.
+    title: text(language, reason === null ? 'askedDone' : 'asked'),
+    reason: reason?.trim() ? reason.trim().split('\n') : [],
+    tests: testGroups(run, { tests, unchecked: [] }, language),
+  };
+}
+
 /** Why it is asked again, and what the AI has not had yet of the person */
 function againBlocks(run: FlowRun, nodeId: string, language: Language): Block[] {
-  const last = run.decisions.filter((d) => d.active && d.nodeId === nodeId).at(-1);
+  const detail = lapseOf(run, nodeId)?.detail;
+  const asked = askedLast(run, nodeId, language);
   const pushStep = pushJobAfter(run.definition, nodeId);
   const answer = pushStep === null ? undefined : run.steps[pushStep]?.unheard?.comment;
   return [
-    ...(last?.action === 'approval_lapsed' && last.detail ? [{ title: text(language, 'lapsed'), lines: last.detail.split(/ · (?=\S+: )/) }] : []),
+    ...(detail ? [{ title: text(language, 'lapsed'), lines: detail.split(/ · (?=\S+: )/) }] : []),
+    ...(asked ? [{ title: asked.title, lines: [...asked.reason, ...testLines(asked.tests, language)] }] : []),
     ...(answer ? [{ title: text(language, 'answered'), lines: answer.split('\n') }] : []),
   ];
 }
@@ -534,18 +558,21 @@ export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPrevie
 export function drawPushConfirm(run: FlowRun, sheet: ApprovalSheet, preview: PushPreview, language: Language, { moved = [], reason }: PushOptions = {}) {
   const button = buttonOf(sheet);
   const top = [headOf(run, sheet, language, true), ...movedWarning(moved, language).lines, escapeHtml(text(language, 'sureQuestion'))];
-  const tested = preview.result && testGroups(run, preview.result, language);
+  const tested = preview.result && testGroups(run, preview.result.answer, language);
+  const asked = askedLast(run, sheet.nodeId, language);
   const blocksOf = (named: boolean): Block[] => {
     const group = (key: TextKey, rows: Array<{ name: string }>) =>
       (rows.length > 0 ? [text(language, key, { n: rows.length }), ...(named ? rows.map(({ name }) => oneLine(name, LINE_CUT)) : [])] : []);
+    const against = ({ failed, unknown }: ReturnType<typeof testGroups>) => [...group('failedTests', failed), ...group('unknownTests', unknown)];
     let tests = untestedLines(run, preview.retest, language);
     if (tested) {
       const none = tested.failed.length + tested.unknown.length + tested.passed.length === 0;
-      tests = none ? [text(language, 'noTests')] : [...group('failedTests', tested.failed), ...group('unknownTests', tested.unknown)];
+      tests = none ? [text(language, 'noTests')] : against(tested);
     }
     return [
       { lines: preview.repos.map((repo) => `${repoTitle(repo)}: ${statusText(repo, language)}`) },
       { lines: cautionLines(preview, language) },
+      ...(asked ? [{ title: asked.title, lines: against(asked.tests) }] : []),
       { title: text(language, 'tests'), lines: tests },
     ];
   };
