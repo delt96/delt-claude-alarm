@@ -31,6 +31,9 @@ const QUESTION_EDIT_ROOM = 400;
 const PERMISSION_EDIT_ROOM = 200;
 const MAX_PERMISSION_LABEL = 100;
 const MAX_PERMISSION_TITLE = 200;
+const REQUEST_TIMEOUT_MS = 15_000;
+const RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000];
+const MAX_RETRY_AFTER_SEC = 60;
 
 interface ChoiceMessage {
   html: string;
@@ -70,7 +73,8 @@ interface PermissionMessage {
   shown?: PermissionScreen;
   edits: Promise<void>;
   editQueued: boolean;
-  retryTimer?: ReturnType<typeof setTimeout>;
+  // Ends the wait before a retry at once.
+  wake?: () => void;
 }
 
 interface QuestionMessage {
@@ -136,6 +140,55 @@ interface SentMessage {
   chat?: { type?: string };
 }
 
+interface TelegramFailure {
+  ok: false;
+  status?: number;
+  retryAfterSec?: number;
+  description?: string;
+  network?: boolean; // no answer, so the message may have arrived all the same
+  aborted?: boolean; // the same, after waiting for as long as allowed
+}
+
+type SendResult = { ok: true; message: SentMessage } | TelegramFailure;
+
+async function readFailure(res: Response): Promise<TelegramFailure> {
+  // The status alone tells a refusal from an outage, also when the connection breaks off before the explanation.
+  const text = await res.text().catch(() => '');
+  let body: { description?: unknown; parameters?: { retry_after?: unknown } } | null = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    // A proxy in between answers with something else.
+  }
+  const retryAfter = body?.parameters?.retry_after;
+  return {
+    ok: false,
+    status: res.status,
+    description: typeof body?.description === 'string' ? body.description : text,
+    ...(res.status === 429 && typeof retryAfter === 'number' && retryAfter > 0 ? { retryAfterSec: retryAfter } : {}),
+  };
+}
+
+const thrownFailure = (err: unknown): TelegramFailure => {
+  const { name, message } = err as Error;
+  const aborted = name === 'TimeoutError' || name === 'AbortError';
+  return { ok: false, description: message, ...(aborted ? { aborted } : { network: true }) };
+};
+
+// A proxy or fetch itself may quote the URL of the request, which has the token in it.
+const failureText = ({ status, description, aborted }: TelegramFailure, botToken: string): string => {
+  const text = status !== undefined ? `failed: ${status} ${description}` : `${aborted ? 'timeout' : 'error'}: ${description}`;
+  const forms = [botToken, encodeURIComponent(botToken)].map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return botToken ? text.replace(new RegExp(forms.join('|'), 'gi'), '<token>') : text;
+};
+
+/** How long to wait before trying again, or undefined when that is of no use or was done often enough. */
+const retryDelay = ({ status, retryAfterSec, network, aborted }: TelegramFailure, retries: number): number | undefined => {
+  if (retries >= RETRY_DELAYS_MS.length) return undefined;
+  if (retryAfterSec !== undefined) return Math.min(retryAfterSec, MAX_RETRY_AFTER_SEC) * 1000;
+  return network || aborted || status === 429 || (status ?? 0) >= 500 ? RETRY_DELAYS_MS[retries] : undefined;
+};
+
 // The part of the token before the colon is the id of the bot, not a secret.
 const botKey = ({ botToken, chatId }: TelegramConfig): string => `${botToken.split(':')[0]}:${chatId}`;
 const sentKey = (config: TelegramConfig, messageId: number): string => `${botKey(config)}:${messageId}`;
@@ -158,6 +211,10 @@ export class TelegramBot implements RulingBot, RoutineBot {
   private permissionMessages = new Map<string, PermissionMessage>();
   // Retired tokens stay until their request ends: a press on one must still find the message it belongs to.
   private permissionTokens = new Map<string, { entry: PermissionMessage; sessionId: string; requestId: string; behavior: 'allow' | 'deny' }>();
+  // The waits before a retry, also those of requests that ended and are no longer in permissionMessages.
+  private retryWaits = new Set<() => void>();
+  // Aborted by stopPolling. `polling` cannot tell: it is also false before the first start.
+  private stopped = new AbortController();
   // Callback: when a Codex approval choice arrives from Telegram
   public onChoiceVerdict?: (sessionId: string, requestId: string, choiceId: string) => void;
   // Telegram caps callback_data at 64 bytes, so buttons carry a short token instead of the ids.
@@ -316,39 +373,46 @@ export class TelegramBot implements RulingBot, RoutineBot {
 
   /** Send a text message to the configured chat */
   private async sendMessage(text: string, replyToMessageId?: number, replyMarkup?: unknown): Promise<SentMessage | null> {
-    try {
-      const body: Record<string, unknown> = {
-        chat_id: this.config.chatId,
-        text,
-        parse_mode: 'HTML',
-      };
-      if (replyToMessageId) body.reply_to_message_id = replyToMessageId;
-      if (replyMarkup) body.reply_markup = replyMarkup;
+    const result = await this.sendMessageDetailed(text, replyToMessageId, replyMarkup);
+    return result.ok ? result.message : null;
+  }
 
+  private async sendMessageDetailed(text: string, replyToMessageId?: number, replyMarkup?: unknown): Promise<SendResult> {
+    const body: Record<string, unknown> = {
+      chat_id: this.config.chatId,
+      text,
+      parse_mode: 'HTML',
+    };
+    if (replyToMessageId) body.reply_to_message_id = replyToMessageId;
+    if (replyMarkup) body.reply_markup = replyMarkup;
+
+    let failure: TelegramFailure;
+    try {
       const res = await fetch(`${this.apiUrl}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
-
-      if (!res.ok) {
-        const err = await res.text();
-        logger.warn(`Telegram sendMessage failed: ${res.status} ${err}`);
-        return null;
+      if (res.ok) {
+        const data = await res.json() as { ok: boolean; result?: SentMessage; description?: string };
+        if (data.ok && data.result) return { ok: true, message: data.result };
+        failure = { ok: false, status: res.status, description: data.description ?? 'no message in the answer' };
+      } else {
+        failure = await readFailure(res);
       }
-
-      const data = await res.json() as { ok: boolean; result: SentMessage };
-      return data.ok ? data.result : null;
     } catch (err) {
-      logger.warn(`Telegram sendMessage error: ${(err as Error).message}`);
-      return null;
+      failure = thrownFailure(err);
     }
+    logger.warn(`Telegram sendMessage ${failureText(failure, this.config.botToken)}`);
+    return failure;
   }
 
   /** Start long polling for incoming messages */
   startPolling(): void {
     if (this.polling) return;
     this.polling = true;
+    if (this.stopped.signal.aborted) this.stopped = new AbortController();
     logger.info('Telegram bot polling started');
     this.poll();
   }
@@ -360,6 +424,12 @@ export class TelegramBot implements RulingBot, RoutineBot {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    this.stopped.abort();
+    for (const entry of [...this.permissionMessages.values()]) {
+      // Ended instead of just dropped: one whose send is still under way loses its buttons when it arrives.
+      if (entry.messageId === undefined) void this.endPermission(entry, this.permissionOutcome('expired'));
+    }
+    for (const wake of [...this.retryWaits]) wake();
     logger.info('Telegram bot polling stopped');
   }
 
@@ -630,14 +700,68 @@ export class TelegramBot implements RulingBot, RoutineBot {
 
     const entry: PermissionMessage = { key, html: text, state: 'open', edits: Promise.resolve(), editQueued: false };
     entry.tokens = this.issuePermissionTokens(entry, sessionId, requestId);
-    entry.shown = this.permissionScreen(entry);
     this.permissionMessages.set(key, entry);
     this.trimPermissionMessages();
+    await this.transmitPermission(entry);
+  }
 
-    const sent = await this.sendMessage(text, undefined, this.permissionKeyboard(entry.tokens));
-    if (sent) await this.learnPermissionMessage(entry, sent.message_id);
-    // A press may have shown that the message arrived even though its answer was lost.
-    else if (entry.messageId === undefined) this.dropPermission(entry);
+  private async transmitPermission(entry: PermissionMessage): Promise<void> {
+    const { signal } = this.stopped;
+    let retries = 0;
+    let isPlain = false;
+    for (let isFirst = true; ; isFirst = false) {
+      const screen = this.permissionScreen(entry);
+      // After a second send nobody can tell which of the two a press comes from.
+      entry.shown = isFirst ? screen : undefined;
+      const result = await this.sendMessageDetailed(screen.text, undefined, screen.tokens && this.permissionKeyboard(screen.tokens));
+      if (result.ok) {
+        if (entry.messageId === undefined) entry.shown = screen;
+        await this.learnPermissionMessage(entry, result.message.message_id);
+        return;
+      }
+      if (!this.isUnsent(entry)) return;
+      if (result.status === 400 && !isPlain && !signal.aborted) {
+        isPlain = true;
+        // The result written later is added to this text, so it has to be one that Telegram accepts.
+        entry.html = entry.html.replace(/<[^>]*>/g, '');
+        logger.warn('Telegram refused a permission message: sending it again without formatting');
+        continue;
+      }
+      const wait = signal.aborted ? undefined : retryDelay(result, retries);
+      if (wait === undefined) {
+        logger.warn(`Telegram permission message given up after ${retries} retries`);
+        // No longer tracked, a request that the channel restores is sent again.
+        this.dropPermission(entry);
+        return;
+      }
+      retries++;
+      logger.info(`Telegram permission message: retry ${retries} in ${wait / 1000}s`);
+      await this.waitForRetry(entry, wait);
+      if (!this.isUnsent(entry)) return;
+    }
+  }
+
+  private isTracked(entry: PermissionMessage): boolean {
+    return this.permissionMessages.get(entry.key) === entry;
+  }
+
+  // A press may have shown that the message arrived even though its answer was lost.
+  private isUnsent(entry: PermissionMessage): boolean {
+    return entry.messageId === undefined && this.isTracked(entry);
+  }
+
+  private waitForRetry(entry: PermissionMessage, ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const wake = (): void => {
+        clearTimeout(timer);
+        this.retryWaits.delete(wake);
+        entry.wake = undefined;
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
+      this.retryWaits.add(wake);
+      entry.wake = wake;
+    });
   }
 
   private permissionHtml(sessionLabel: string, toolName: string, description: string, inputPreview: string): string {
@@ -806,10 +930,10 @@ export class TelegramBot implements RulingBot, RoutineBot {
   }
 
   private dropPermission(entry: PermissionMessage): void {
-    clearTimeout(entry.retryTimer);
+    entry.wake?.();
     for (const [token, ref] of this.permissionTokens) if (ref.entry === entry) this.permissionTokens.delete(token);
     // A newer request may have taken the same id.
-    if (this.permissionMessages.get(entry.key) === entry) this.permissionMessages.delete(entry.key);
+    if (this.isTracked(entry)) this.permissionMessages.delete(entry.key);
   }
 
   private endPermission(entry: PermissionMessage, outcome: string): Promise<void> {
@@ -829,6 +953,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
   private async learnPermissionMessage(entry: PermissionMessage, messageId: number): Promise<void> {
     if (entry.messageId !== undefined) return;
     entry.messageId = messageId;
+    entry.wake?.();
     await this.syncPermission(entry);
   }
 
@@ -838,14 +963,39 @@ export class TelegramBot implements RulingBot, RoutineBot {
     const { messageId } = entry;
     if (messageId === undefined || entry.editQueued) return entry.edits;
     entry.editQueued = true;
-    entry.edits = entry.edits.then(async () => {
+    // An edit that waits to be retried holds up this one, and what it would write is outdated.
+    entry.wake?.();
+    entry.edits = entry.edits.then(() => {
       entry.editQueued = false;
-      const screen = this.permissionScreen(entry);
-      if (entry.shown?.text === screen.text && entry.shown.tokens === screen.tokens) return;
-      const edited = await this.editMessageText(this.config.chatId, messageId, screen.text, screen.tokens && this.permissionKeyboard(screen.tokens));
-      entry.shown = edited ? screen : undefined;
+      return this.editPermission(entry, messageId);
     });
     return entry.edits;
+  }
+
+  private async editPermission(entry: PermissionMessage, messageId: number): Promise<void> {
+    const { signal } = this.stopped;
+    for (let retries = 0; ; ) {
+      const screen = this.permissionScreen(entry);
+      if (entry.shown?.text === screen.text && entry.shown.tokens === screen.tokens) return;
+      const failure = await this.editMessageDetailed(
+        this.config.chatId, messageId, screen.text, screen.tokens && this.permissionKeyboard(screen.tokens), AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      );
+      // The state may have moved on during the request, so this records what the request carried.
+      entry.shown = failure ? undefined : screen;
+      if (!failure || entry.editQueued) return;
+      const wait = signal.aborted ? undefined : retryDelay(failure, retries);
+      if (wait === undefined) {
+        logger.warn(`Telegram permission edit (${entry.state}) given up after ${retries} retries`);
+        // Without its buttons the request cannot be answered here; untracked, it is sent again when the channel restores it.
+        if (entry.state === 'open' && !signal.aborted) this.dropPermission(entry);
+        return;
+      }
+      retries++;
+      logger.info(`Telegram permission edit (${entry.state}): retry ${retries} in ${wait / 1000}s`);
+      await this.waitForRetry(entry, wait);
+      // An open request that is no longer tracked has no tokens left: its buttons must not come back.
+      if (entry.editQueued || signal.aborted || (entry.state !== 'done' && !this.isTracked(entry))) return;
+    }
   }
 
   private async handlePermissionCallback(query: TelegramCallbackQuery): Promise<void> {
@@ -875,7 +1025,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
     const { tokens } = entry;
     if (query.message) void this.learnPermissionMessage(entry, query.message.message_id);
     const result = this.onPermissionVerdict?.(sessionId, requestId, behavior) ?? 'rejected';
-    const tracked = this.permissionMessages.get(entry.key) === entry;
+    const tracked = this.isTracked(entry);
     if (result === 'rejected') {
       await (tracked ? this.answerCallbackQuery(query.id, this.t('notDeliveredShort')) : this.expire(query));
       return;
@@ -1230,23 +1380,31 @@ export class TelegramBot implements RulingBot, RoutineBot {
     }
   }
 
-  // Telegram drops the buttons of an edited message unless reply_markup is sent again.
   private async editMessageText(chatId: number | string, messageId: number, text: string, replyMarkup?: { inline_keyboard: InlineKeyboard }): Promise<boolean> {
+    return !(await this.editMessageDetailed(chatId, messageId, text, replyMarkup));
+  }
+
+  // Telegram drops the buttons of an edited message unless reply_markup is sent again.
+  private async editMessageDetailed(
+    chatId: number | string, messageId: number, text: string, replyMarkup?: { inline_keyboard: InlineKeyboard }, signal?: AbortSignal,
+  ): Promise<TelegramFailure | null> {
+    let failure: TelegramFailure;
     try {
       const res = await fetch(`${this.apiUrl}/editMessageText`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, parse_mode: 'HTML', ...(replyMarkup ? { reply_markup: replyMarkup } : {}) }),
+        signal,
       });
-      if (res.ok) return true;
-      const err = await res.text();
+      if (res.ok) return null;
+      failure = await readFailure(res);
       // Telegram refuses an edit to what the message already reads.
-      if (err.includes('message is not modified')) return true;
-      logger.warn(`Telegram editMessageText failed: ${res.status} ${err}`);
+      if (failure.description?.includes('message is not modified')) return null;
     } catch (err) {
-      logger.warn(`Telegram editMessageText error: ${(err as Error).message}`);
+      failure = thrownFailure(err);
     }
-    return false;
+    logger.warn(`Telegram editMessageText ${failureText(failure, this.config.botToken)}`);
+    return failure;
   }
 
   private escHtml(s: string): string {
