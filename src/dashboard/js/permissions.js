@@ -1,4 +1,4 @@
-import { showAnswerNotSent } from './composer.js';
+import { showAnswerNotSent, showNotDelivered } from './composer.js';
 import { readingHtml } from './conversation.js';
 import { t } from './i18n.js';
 import { flashTitle, markRead, notify } from './notifications.js';
@@ -120,7 +120,7 @@ export const findPermission = ({ sessionId, requestId }) => state.permissionRequ
 function take({ sessionId, requestId, toolName, description, inputPreview, timestamp, choices }) {
   const request = {
     requestId, toolName, description, inputPreview, timestamp, choices: choices ?? null,
-    resolved: false, sent: null, outcome: null, expirySeen: false,
+    resolved: false, sent: null, outcome: null, expirySeen: false, asked: false,
   };
   const known = findPermission({ sessionId, requestId });
   if (known) Object.assign(known, request);
@@ -138,9 +138,10 @@ export function sawExpiry(message) {
   if (request.outcome === 'expired') request.expirySeen = true;
 }
 
-function settle(message, outcome = null) {
+// asked: pressed on this page, and the hub has not said yet what became of it. Only such a one is opened by a refusal.
+function settle(message, outcome = null, asked = false) {
   const request = findPermission(message);
-  if (request) Object.assign(request, { resolved: true, outcome });
+  if (request) Object.assign(request, { resolved: true, outcome, asked });
 }
 
 const redraw = () => refresh('sessions', 'dock', 'notifications');
@@ -152,7 +153,7 @@ function answer(message, taken) {
 }
 
 export function answerPermission(sessionId, requestId, behavior) {
-  answer({ type: 'permission_response', sessionId, requestId, behavior }, (message) => settle(message));
+  answer({ type: 'permission_response', sessionId, requestId, behavior }, (message) => settle(message, null, true));
 }
 
 export function choosePermission(sessionId, requestId, choiceId) {
@@ -160,7 +161,7 @@ export function choosePermission(sessionId, requestId, choiceId) {
 }
 
 export function dismissPermission(sessionId, requestId) {
-  answer({ type: 'permission_dismiss', sessionId, requestId }, (message) => settle(message, 'dismissed'));
+  answer({ type: 'permission_dismiss', sessionId, requestId }, (message) => settle(message, 'dismissed', true));
 }
 
 const summary = ({ toolName, description }) => writeOut(`${toolName}: ${description}`);
@@ -208,11 +209,19 @@ export function initPermissions() {
     settle(message, message.state);
     redraw();
   });
+  on('permission_rejected', (message) => {
+    const request = findPermission(message);
+    if (!request?.asked) return;
+    Object.assign(request, { resolved: false, outcome: null, asked: false });
+    redraw();
+    showNotDelivered(message.sessionId, t('fail.answer'), message.reason);
+  });
   on('permission_pending', ({ requests }) => {
     const found = requests.filter((request) => !findPermission(request));
     for (const sessionId of Object.keys(state.permissionRequests)) {
       for (const { requestId } of openPermissions(sessionId)) settle({ sessionId, requestId }, 'expired');
     }
+    for (const request of Object.values(state.permissionRequests).flat()) request.asked = false;
     requests.forEach(take);
     if (found.length) tellFound(found);
     found.forEach(chooseIfNone);
