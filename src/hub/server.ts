@@ -1499,9 +1499,9 @@ export class HubServer {
       return true;
     };
     bot.onPermissionVerdict = (sessionId, requestId, behavior) => {
-      if (this.forwardPermissionResponse({ sessionId, requestId, behavior })) {
-        logger.info(`Telegram permission verdict [${requestId}]: ${behavior} -> session ${sessionId}`);
-      }
+      if (!this.forwardPermissionResponse({ sessionId, requestId, behavior })) return 'rejected';
+      logger.info(`Telegram permission verdict [${requestId}]: ${behavior} -> session ${sessionId}`);
+      return 'confirmed';
     };
     bot.onQuestionAnswer = (sessionId, requestId, answers) => this.answerQuestion(sessionId, requestId, answers, 'telegram');
     bot.onChoiceVerdict = (sessionId, requestId, choiceId) => {

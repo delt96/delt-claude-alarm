@@ -5,7 +5,7 @@ import { logger } from '../shared/logger.js';
 import { UPLOADS_DIR } from '../shared/constants.js';
 import { hubText, type HubTextKey } from '../shared/hub-text.js';
 import type { Language } from '../shared/language.js';
-import type { TelegramConfig, SessionInfo, PermissionChoice, MessageSource, Question, QuestionAnswers, QuestionRequest, QuestionState } from '../shared/types.js';
+import type { TelegramConfig, SessionInfo, PermissionChoice, PermissionVerdictResult, MessageSource, Question, QuestionAnswers, QuestionRequest, QuestionState } from '../shared/types.js';
 import { sessionLabel } from '../shared/session-label.js';
 import { permissionKey } from '../shared/permission-key.js';
 import { readAnswers } from '../shared/questions.js';
@@ -19,6 +19,7 @@ export { visibleLength };
 
 const TELEGRAM_API = 'https://api.telegram.org/bot';
 const MAX_CHOICE_MESSAGES = 200;
+const MAX_PERMISSION_MESSAGES = 200;
 const MAX_SELECTIONS = 20;
 const MAX_VISIBLE_CHARS = 4000;
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
@@ -34,6 +35,27 @@ interface ChoiceMessage {
 }
 
 type InlineKeyboard = Array<Array<{ text: string; callback_data: string }>>;
+
+type PermissionTokens = Record<'allow' | 'deny', string>;
+
+interface PermissionScreen {
+  text: string;
+  tokens?: PermissionTokens;
+}
+
+interface PermissionMessage {
+  key: string;
+  html: string;
+  messageId?: number;
+  state: 'open' | 'sending' | 'done';
+  outcome?: string;
+  tokens?: PermissionTokens;
+  // What the message reads in the chat, taken from the request that wrote it; undefined when that is not known.
+  shown?: PermissionScreen;
+  edits: Promise<void>;
+  editQueued: boolean;
+  retryTimer?: ReturnType<typeof setTimeout>;
+}
 
 interface QuestionMessage {
   html: string;
@@ -116,7 +138,10 @@ export class TelegramBot implements RulingBot, RoutineBot {
   // Callback: when an image arrives from Telegram for a session
   public onImageToSession?: (sessionId: string, imagePath: string, mimeType: string, caption?: string) => boolean;
   // Callback: when a permission verdict arrives from Telegram
-  public onPermissionVerdict?: (sessionId: string, requestId: string, behavior: 'allow' | 'deny') => void;
+  public onPermissionVerdict?: (sessionId: string, requestId: string, behavior: 'allow' | 'deny') => PermissionVerdictResult;
+  private permissionMessages = new Map<string, PermissionMessage>();
+  // Retired tokens stay until their request ends: a press on one must still find the message it belongs to.
+  private permissionTokens = new Map<string, { entry: PermissionMessage; sessionId: string; requestId: string; behavior: 'allow' | 'deny' }>();
   // Callback: when a Codex approval choice arrives from Telegram
   public onChoiceVerdict?: (sessionId: string, requestId: string, choiceId: string) => void;
   // Telegram caps callback_data at 64 bytes, so buttons carry a short token instead of the ids.
@@ -637,14 +662,166 @@ export class TelegramBot implements RulingBot, RoutineBot {
       `🔧 <b>${this.escHtml(displayTool)}</b>\n` +
       `${previewHtml}${truncNote}`;
 
-    const replyMarkup = {
+    const key = permissionKey(sessionId, requestId);
+    const previous = this.permissionMessages.get(key);
+    if (previous) void this.endPermission(previous, this.permissionOutcome('expired'));
+
+    const entry: PermissionMessage = { key, html: text, state: 'open', edits: Promise.resolve(), editQueued: false };
+    entry.tokens = this.issuePermissionTokens(entry, sessionId, requestId);
+    entry.shown = this.permissionScreen(entry);
+    this.permissionMessages.set(key, entry);
+    this.trimPermissionMessages();
+
+    const sent = await this.sendMessage(text, undefined, this.permissionKeyboard(entry.tokens));
+    if (sent) await this.learnPermissionMessage(entry, sent.message_id);
+    // A press may have shown that the message arrived even though its answer was lost.
+    else if (entry.messageId === undefined) this.dropPermission(entry);
+  }
+
+  hasOpenPermission(sessionId: string, requestId: string): boolean {
+    return this.permissionMessages.has(permissionKey(sessionId, requestId));
+  }
+
+  async markPermissionSending(sessionId: string, requestId: string): Promise<void> {
+    const entry = this.permissionMessages.get(permissionKey(sessionId, requestId));
+    if (!entry || entry.state !== 'open') return;
+    entry.state = 'sending';
+    entry.tokens = undefined;
+    await this.syncPermission(entry);
+  }
+
+  async resolvePermissionRequest(
+    sessionId: string,
+    requestId: string,
+    result: 'allow' | 'deny' | 'resolved' | 'expired' | 'dismissed',
+    source?: MessageSource,
+  ): Promise<void> {
+    const entry = this.permissionMessages.get(permissionKey(sessionId, requestId));
+    if (entry) await this.endPermission(entry, this.permissionOutcome(result, source));
+  }
+
+  async reopenPermissionRequest(sessionId: string, requestId: string, reason: string): Promise<void> {
+    const entry = this.permissionMessages.get(permissionKey(sessionId, requestId));
+    if (!entry || entry.state !== 'sending') return;
+    entry.state = 'open';
+    entry.tokens = this.issuePermissionTokens(entry, sessionId, requestId);
+    await Promise.all([this.syncPermission(entry), this.sendMessage(this.t('notDelivered', { reason: this.escHtml(reason) }))]);
+  }
+
+  private permissionOutcome(result: 'allow' | 'deny' | 'resolved' | 'expired' | 'dismissed', source?: MessageSource): string {
+    const from = source && source !== 'telegram' ? ` (${this.t(`source.${source}`)})` : '';
+    switch (result) {
+      case 'allow': return `✅ <b>${this.t('allowed')}</b>${from}`;
+      case 'deny': return `❌ <b>${this.t('denied')}</b>${from}`;
+      case 'resolved': return `✅ <b>${this.t('resolved')}</b>${from}`;
+      case 'expired': return `⌛ <b>${this.t('expired')}</b>${from}`;
+      case 'dismissed': return `<i>${this.t('dismissed')}</i>${from}`;
+    }
+  }
+
+  private issuePermissionTokens(entry: PermissionMessage, sessionId: string, requestId: string): PermissionTokens {
+    const issue = (behavior: 'allow' | 'deny'): string => {
+      const token = randomUUID().replace(/-/g, '').slice(0, 16);
+      this.permissionTokens.set(token, { entry, sessionId, requestId, behavior });
+      return token;
+    };
+    return { allow: issue('allow'), deny: issue('deny') };
+  }
+
+  private permissionKeyboard(tokens: PermissionTokens): { inline_keyboard: InlineKeyboard } {
+    return {
       inline_keyboard: [[
-        { text: `✅ ${this.t('allow')}`, callback_data: `perm:allow:${sessionId}:${requestId}` },
-        { text: `❌ ${this.t('deny')}`, callback_data: `perm:deny:${sessionId}:${requestId}` },
+        { text: `✅ ${this.t('allow')}`, callback_data: `pm:${tokens.allow}` },
+        { text: `❌ ${this.t('deny')}`, callback_data: `pm:${tokens.deny}` },
       ]],
     };
+  }
 
-    await this.sendMessage(text, undefined, replyMarkup);
+  private permissionScreen(entry: PermissionMessage): PermissionScreen {
+    if (entry.state === 'open') return { text: entry.html, tokens: entry.tokens };
+    return { text: `${entry.html}\n\n${entry.outcome ?? `⏳ <b>${this.t('sending')}</b>`}` };
+  }
+
+  private dropPermission(entry: PermissionMessage): void {
+    clearTimeout(entry.retryTimer);
+    for (const [token, ref] of this.permissionTokens) if (ref.entry === entry) this.permissionTokens.delete(token);
+    // A newer request may have taken the same id.
+    if (this.permissionMessages.get(entry.key) === entry) this.permissionMessages.delete(entry.key);
+  }
+
+  private endPermission(entry: PermissionMessage, outcome: string): Promise<void> {
+    this.dropPermission(entry);
+    entry.state = 'done';
+    entry.tokens = undefined;
+    entry.outcome = outcome;
+    return this.syncPermission(entry);
+  }
+
+  private trimPermissionMessages(): void {
+    while (this.permissionMessages.size > MAX_PERMISSION_MESSAGES) {
+      this.dropPermission(this.permissionMessages.values().next().value as PermissionMessage);
+    }
+  }
+
+  private async learnPermissionMessage(entry: PermissionMessage, messageId: number): Promise<void> {
+    if (entry.messageId !== undefined) return;
+    entry.messageId = messageId;
+    await this.syncPermission(entry);
+  }
+
+  // Edits of one message go out one at a time, or a slow "Sending" could land on top of the result.
+  // Each one writes the state of its turn, so a single waiting edit covers every change made meanwhile.
+  private syncPermission(entry: PermissionMessage): Promise<void> {
+    const { messageId } = entry;
+    if (messageId === undefined || entry.editQueued) return entry.edits;
+    entry.editQueued = true;
+    entry.edits = entry.edits.then(async () => {
+      entry.editQueued = false;
+      const screen = this.permissionScreen(entry);
+      if (entry.shown?.text === screen.text && entry.shown.tokens === screen.tokens) return;
+      const edited = await this.editMessageText(this.config.chatId, messageId, screen.text, screen.tokens && this.permissionKeyboard(screen.tokens));
+      entry.shown = edited ? screen : undefined;
+    });
+    return entry.edits;
+  }
+
+  private async handlePermissionCallback(query: TelegramCallbackQuery): Promise<void> {
+    const token = query.data!.slice('pm:'.length);
+    const ref = this.permissionTokens.get(token);
+    const messageId = query.message?.message_id;
+    if (ref && ref.entry.tokens?.[ref.behavior] === token) {
+      await this.pressPermission(query, ref);
+      return;
+    }
+    const entry = ref && ref.entry.messageId === undefined
+      ? ref.entry
+      : [...this.permissionMessages.values()].find((each) => each.messageId !== undefined && each.messageId === messageId);
+    if (!entry) {
+      await this.expire(query);
+      return;
+    }
+    const toast = this.answerCallbackQuery(query.id, this.t(entry.state === 'sending' ? 'sending' : 'expired'));
+    if (messageId !== undefined) await this.learnPermissionMessage(entry, messageId);
+    await toast;
+  }
+
+  private async pressPermission(
+    query: TelegramCallbackQuery,
+    { entry, sessionId, requestId, behavior }: { entry: PermissionMessage; sessionId: string; requestId: string; behavior: 'allow' | 'deny' },
+  ): Promise<void> {
+    const { tokens } = entry;
+    if (query.message) void this.learnPermissionMessage(entry, query.message.message_id);
+    const result = this.onPermissionVerdict?.(sessionId, requestId, behavior) ?? 'rejected';
+    const tracked = this.permissionMessages.get(entry.key) === entry;
+    if (result === 'rejected') {
+      await (tracked ? this.answerCallbackQuery(query.id, this.t('notDeliveredShort')) : this.expire(query));
+      return;
+    }
+    if (tracked && result === 'confirmed') void this.resolvePermissionRequest(sessionId, requestId, behavior, 'telegram');
+    // During the verdict the hub may already have failed to deliver it and brought back new buttons, which must stay.
+    if (tracked && result === 'sending' && entry.tokens === tokens) void this.markPermissionSending(sessionId, requestId);
+    const outcome = behavior === 'allow' ? `✅ ${this.t('allowed')}` : `❌ ${this.t('denied')}`;
+    await this.answerCallbackQuery(query.id, result === 'sending' ? this.t('sending') : outcome);
   }
 
   async sendChoiceRequest(
@@ -897,6 +1074,11 @@ export class TelegramBot implements RulingBot, RoutineBot {
       return;
     }
 
+    if (query.data.startsWith('pm:')) {
+      await this.handlePermissionCallback(query);
+      return;
+    }
+
     if (!query.data.startsWith('perm:')) return;
 
     const parts = query.data.split(':');
@@ -904,21 +1086,13 @@ export class TelegramBot implements RulingBot, RoutineBot {
     const [, action, sessionId, requestId] = parts;
     const behavior = action === 'allow' ? 'allow' : 'deny';
 
-    // Send verdict
-    if (this.onPermissionVerdict) {
-      this.onPermissionVerdict(sessionId, requestId, behavior as 'allow' | 'deny');
+    // Sent by a version that did not track its messages, so the result cannot be written later.
+    if ((this.onPermissionVerdict?.(sessionId, requestId, behavior) ?? 'rejected') === 'rejected') {
+      await this.expire(query);
+      return;
     }
-
-    // Answer callback to remove loading state
-    const outcome = behavior === 'allow' ? this.t('allowed') : this.t('denied');
-    const mark = behavior === 'allow' ? '✅' : '❌';
-    await this.answerCallbackQuery(query.id, `${mark} ${outcome}`);
-
-    // Update message to show result (use escaped original text since it's plain)
-    if (query.message) {
-      const original = this.escHtml(query.message.text || '');
-      await this.editMessageText(query.message.chat.id, query.message.message_id, original + `\n\n${mark} <b>${outcome}</b>`);
-    }
+    await this.answerCallbackQuery(query.id, this.t('sending'));
+    if (query.message) await this.removeButtons(query.message.chat.id, query.message.message_id);
   }
 
   private async handleRoutineCallback(query: TelegramCallbackQuery): Promise<void> {
