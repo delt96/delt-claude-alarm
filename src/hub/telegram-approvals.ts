@@ -10,9 +10,9 @@ import { readJsonObject, writeJsonAtomic } from '../shared/json-file.js';
 import type { Language } from '../shared/language.js';
 import { logger } from '../shared/logger.js';
 import {
-  approvalText, docFile, drawDoc, drawEnd, drawPush, drawPushConfirm, drawRetest, drawReworkConfirm, drawReworkInput, drawReworkPick,
-  readApprovalPress, reworkSteps, type ApprovalAction, type ApprovalEnd, type ApprovalNotice, type ApprovalSheet, type ApprovalStopText,
-  type ApprovalView, type BlockReason, type DocView,
+  approvalText, docFile, drawDoc, drawEnd, drawPush, drawPushConfirm, drawResendFailed, drawResent, drawRetest, drawReworkConfirm,
+  drawReworkInput, drawReworkPick, readApprovalPress, reworkSteps, type ApprovalAction, type ApprovalEnd, type ApprovalNotice,
+  type ApprovalSheet, type ApprovalStopText, type ApprovalView, type BlockReason, type DocView,
 } from './approval-message.js';
 import { noticeText, type FlowNotice } from './flow-notices.js';
 import {
@@ -26,7 +26,9 @@ type SavedApproval = RoutineSpot & ApprovalSheet & {
   view: ApprovalView;
   messageId?: number;
   pendingSend?: true;
-  resendToken?: string; // The entry whose message takes the place of this one.
+  // The engine refused what the message shows, so it can never approve again. The entry of resendToken asks anew in its place.
+  superseded?: true;
+  resendToken?: string;
   group?: true; // Sent as to a private chat, but the answer named another kind: only the group notice may stay there.
   done?: true;
   // Of a push only. seen: what the message shows, left out unless every remote and push target in it is known.
@@ -80,6 +82,10 @@ function isWaiting(run: FlowRun, entry: SavedApproval): boolean {
     && pause.artifactId === entry.artifactId && pause.artifactVersion === entry.artifactVersion;
 }
 
+/** Also ended where the same visit waits for another document. */
+const endOf = (run: FlowRun | null, entry: SavedApproval): ApprovalEnd | null =>
+  approvalEnd(run, entry) ?? (run && isWaiting(run, entry) ? null : { state: 'failed', stopText: 'routine.approve' });
+
 const forGroup = (message: string, language: Language) => `${message}\n${hubText(language, 'routine.groupApprove')}`;
 
 function groupHtml(run: FlowRun | null, nodeId: string, language: Language): string {
@@ -99,8 +105,8 @@ const confirmIdOf = ({ view }: SavedApproval) => (view.at === 'reject_confirm' ?
 const showsPush = ({ kind }: SavedApproval, { at }: ApprovalView) => kind === 'push' && (at === 'start' || at === 'confirm_push');
 
 /** Whether the message showed all that an approval of the push is about. The drawn button alone does not tell: old data can be sent again. */
-const canPush = ({ kind, canApprove, truncated, seen }: SavedApproval) =>
-  kind === 'push' && canApprove === true && truncated === false && isFullSeen(seen);
+const canPush = ({ kind, superseded, canApprove, truncated, seen }: SavedApproval) =>
+  kind === 'push' && !superseded && canApprove === true && truncated === false && isFullSeen(seen);
 
 const isWriting = ({ view }: SavedApproval) => view.at === 'reject_input' || view.at === 'reject_confirm';
 
@@ -142,7 +148,8 @@ function isSaved(value: unknown): value is SavedApproval {
   const m = value as Partial<SavedApproval> | null;
   return typeof m?.token === 'string' && typeof m.bot === 'string' && typeof m.runId === 'string' && typeof m.nodeId === 'string'
     && typeof m.visit === 'number' && typeof m.artifactId === 'string' && typeof m.artifactVersion === 'number'
-    && (m.kind === 'doc' || m.kind === 'push') && typeof m.gen === 'number' && typeof m.view?.at === 'string';
+    && (m.kind === 'doc' || m.kind === 'push') && typeof m.gen === 'number' && typeof m.view?.at === 'string'
+    && (!m.superseded || typeof m.messageId === 'number');
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -291,7 +298,7 @@ export class TelegramApprovals implements RoutineInbox {
   private prune(): void {
     const next = new Set(this.messages.filter((m) => !m.done).map((m) => m.resendToken));
     while (this.messages.length > KEPT_MESSAGES) {
-      const at = [(m: SavedApproval) => m.done, (m: SavedApproval) => !m.pendingSend]
+      const at = [(m: SavedApproval) => m.done, (m: SavedApproval) => !m.pendingSend && !m.superseded]
         .map((goes) => this.messages.findIndex((m) => goes(m) && !next.has(m.token))).find((index) => index >= 0);
       if (at === undefined) return;
       for (const { token } of this.messages.splice(at, 1)) this.forget(token);
@@ -395,20 +402,50 @@ export class TelegramApprovals implements RoutineInbox {
     await this.editLast(entry, drawEnd(run, entry, told, this.deps.language()));
   }
 
-  private async check(token: string, retry: boolean): Promise<void> {
+  /** tried: the sending of the message that takes the place of this one has just come to an end. */
+  private async check(token: string, retry: boolean, tried = false): Promise<void> {
     const flow = this.deps.flow();
     if (!flow) return;
     await flow.recovered;
     const entry = this.find(token);
     if (!entry || entry.done) return;
     if (entry.messageId === undefined) {
-      return entry.kind === 'push' ? this.postPush(entry, flow) : this.post(entry, flow, (run) => this.draw(entry, run, flow));
+      try {
+        await (entry.kind === 'push' ? this.postPush(entry, flow) : this.post(entry, flow, (run) => this.draw(entry, run, flow)));
+      } finally {
+        this.checkFormer(entry, retry);
+      }
+      return;
     }
     if (!this.botFor(entry) || (!retry && this.uneditable.has(token))) return;
     const run = flow.readRun(entry.runId);
     if (entry.group) return this.editLast(entry, groupHtml(run, entry.nodeId, this.deps.language()));
+    if (entry.superseded) return this.showSuperseded(entry, run, tried);
     const end = approvalEnd(run, entry);
     if (end) await this.finish(entry, run, end);
+  }
+
+  /**
+   * Has the message that this one takes the place of tell what came of the sending. Only this way round, and never awaited: a check
+   * of the former message that started this one again would go on forever, and two lines that wait for each other would stop both.
+   */
+  private checkFormer({ token, pendingSend }: SavedApproval, retry: boolean): void {
+    const former = this.messages.find((m) => m.resendToken === token && !m.done);
+    if (former) void this.inLine(former.token, () => this.check(former.token, retry || !pendingSend, true));
+  }
+
+  /** That the new message is out matters more than how the approval ended, which that one tells. */
+  private async showSuperseded(entry: SavedApproval, run: FlowRun | null, tried: boolean): Promise<void> {
+    const language = this.deps.language();
+    const next = this.messages.find(({ token }) => token === entry.resendToken);
+    if (next?.messageId !== undefined) return this.editLast(entry, drawResent(run, entry, language));
+    const end = endOf(run, entry);
+    if (end || !run) return this.finish(entry, run, end ?? { state: 'stopped' });
+    if (!next?.pendingSend) return this.editLast(entry, escapeHtml(approvalText(language, 'changed')));
+    if (!tried) return;
+    const { html, keyboard } = drawResendFailed(run, entry, language);
+    if (await this.edit(entry, html, keyboard)) this.uneditable.delete(entry.token);
+    else this.uneditable.add(entry.token);
   }
 
   /** The caller draws the screen from it and saves the entry before anything is awaited, so that seen is always what is shown. */
@@ -464,9 +501,8 @@ export class TelegramApprovals implements RoutineInbox {
   private async reread(entry: SavedApproval, flow: RoutineFlow, reason?: string): Promise<void> {
     const read = await flow.pushPreview(spotOf(entry));
     const run = flow.readRun(entry.runId);
-    if (!run || !isWaiting(run, entry)) {
-      return this.finish(entry, run, approvalEnd(run, entry) ?? { state: 'failed', stopText: 'routine.approve' });
-    }
+    const end = endOf(run, entry);
+    if (end || !run) return this.finish(entry, run, end ?? { state: 'stopped' });
     const bot = this.botFor(entry);
     if (!bot) return;
     if (!read.ok && read.why === 'busy') {
@@ -521,6 +557,7 @@ export class TelegramApprovals implements RoutineInbox {
     if (!flow) return answer('off');
     await flow.recovered;
     if (!this.current(press)) return this.expire(press, entry);
+    if (entry.superseded) return entry.done ? this.expire(press, entry) : this.pressedSuperseded(entry, read, answer);
     const run = flow.readRun(entry.runId);
     const end = approvalEnd(run, entry);
     if (end) {
@@ -562,6 +599,17 @@ export class TelegramApprovals implements RoutineInbox {
       }
     }
     await this.show(entry, run, flow, view, answer);
+  }
+
+  private async pressedSuperseded(
+    entry: SavedApproval, { gen, action }: { gen: number; action: ApprovalAction }, answer: (notice: ApprovalNotice) => Promise<void>,
+  ): Promise<void> {
+    const resends = action === 'resend' && gen === entry.gen;
+    await answer(resends ? 'checking' : 'changed');
+    const next = this.messages.find(({ token }) => token === entry.resendToken);
+    if (resends && next?.pendingSend) void this.inLine(next.token, () => this.check(next.token, true));
+    // Where the button to send again could not be shown, this press brings it.
+    else await this.check(entry.token, true, this.uneditable.has(entry.token));
   }
 
   private async pauseBeforeRetry(): Promise<void> {
@@ -606,25 +654,31 @@ export class TelegramApprovals implements RoutineInbox {
       this.botFor(entry);
       return;
     }
-    const { result, run, end } = sent;
+    const { result, run } = sent;
+    const end = endOf(run, entry);
     if (end) return this.finish(entry, run, end);
     if (result.ok || !run) return;
-    if (result.why === 'changed') return this.outdated(entry, flow);
+    if (result.why === 'changed') return this.supersede(entry);
     await this.redraw(entry, run, flow, result.why === 'busy' ? approvalText(this.deps.language(), 'busy') : result.error);
   }
 
   /**
-   * The engine found something else than the message shows.
-   * TODO: send the new contents as another message once an entry can be superseded by one. Until then they replace the old ones here.
+   * The engine found something else than the message shows, so what stands there now is asked in a new message. One write takes the
+   * approval from the old entry and saves the new one: nothing else brings this wait back if the hub stops before the sending.
    */
-  private async outdated(entry: SavedApproval, flow: RoutineFlow): Promise<void> {
-    // Before the read, which can fail or outlive the hub: what was seen must not be approved again, even if it is true again by then.
-    this.previews.delete(entry.token);
+  private supersede(entry: SavedApproval): void {
+    const { artifactId, artifactVersion, bot, lastTargets, moved } = entry;
+    const token = crypto.randomBytes(8).toString('hex');
+    this.forget(entry.token);
     delete entry.seen;
-    entry.canApprove = false;
-    entry.gen += 1;
+    Object.assign(entry, { superseded: true, canApprove: false, gen: entry.gen + 1, resendToken: token });
+    this.messages.push({
+      ...spotOf(entry), artifactId, artifactVersion, token, bot, kind: 'push', gen: 1, view: { at: 'start' }, canApprove: false, pendingSend: true,
+      ...(lastTargets && { lastTargets: { ...lastTargets } }), ...(moved && { moved: [...moved] }),
+    });
+    this.prune();
     this.save();
-    await this.reread(entry, flow, approvalText(this.deps.language(), 'changed'));
+    void this.inLine(token, () => this.check(token, true));
   }
 
   private async replied(entry: SavedApproval, reply: Received<RoutineReply>): Promise<void> {
@@ -635,6 +689,10 @@ export class TelegramApprovals implements RoutineInbox {
     if (!flow) return this.tell(reply, approvalText(language, 'off'));
     await flow.recovered;
     if (!this.current(reply)) return;
+    if (entry.superseded) {
+      await this.tell(reply, approvalText(language, 'changed'));
+      return this.check(entry.token, true);
+    }
     const run = flow.readRun(entry.runId);
     const end = approvalEnd(run, entry);
     if (end) {
