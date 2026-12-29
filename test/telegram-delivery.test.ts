@@ -155,7 +155,7 @@ function noticesFile(t: any): string {
 test('a reply to a routine notice goes to no session, also after a restart', async (t) => {
   const file = noticesFile(t);
   const { bot, calls, texts } = setup(t, [s('a')], true, new SentMessages(file));
-  await bot.sendRoutineNotice('[SDD] 승인을 기다립니다', 'repo · 계획 <승인> *x*');
+  assert.equal(await bot.sendRoutineNotice('[SDD] 승인을 기다립니다', 'repo · 계획 <승인> *x*'), true);
   assert.deepEqual(sent(calls), ['<b>[SDD] 승인을 기다립니다</b>\nrepo · 계획 &lt;승인&gt; *x*']);
   const later = setup(t, [s('a')], true, new SentMessages(file));
   const reply = { message_id: 2, reply_to_message: { message_id: 7 } };

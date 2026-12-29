@@ -12,7 +12,8 @@ import { readAnswers } from '../shared/questions.js';
 import { rulingText, type RulingKeyboard } from './ruling-message.js';
 import type { SentMessages } from './sent-messages.js';
 import type { RulingBot, TelegramRulings } from './telegram-rulings.js';
-import { escapeHtml, mdToHtml, visibleLength } from './telegram-doc.js';
+import { escapeHtml, isPrivateChatId, mdToHtml, visibleLength } from './telegram-doc.js';
+import type { Keyboard, PhotoResult, RoutineBot, RoutineInbox, RoutinePhoto } from './telegram-doc.js';
 
 export { visibleLength };
 
@@ -68,7 +69,7 @@ interface TelegramPhotoSize {
 
 interface TelegramMessage {
   message_id: number;
-  chat: { id: number };
+  chat: { id: number; type?: string };
   text?: string;
   caption?: string;
   photo?: TelegramPhotoSize[];
@@ -89,12 +90,19 @@ interface TelegramUpdate {
 }
 
 type ReasonKey = 'gone' | 'agyNoMessages' | 'tooLarge' | 'noFile' | 'downloadFailed';
+// filePath is Telegram's: its extension names the type of the photo.
+type FetchedPhoto = { ok: true; bytes: Buffer; filePath: string } | Extract<PhotoResult, { ok: false }>;
+
+interface SentMessage {
+  message_id: number;
+  chat?: { type?: string };
+}
 
 // The part of the token before the colon is the id of the bot, not a secret.
 const botKey = ({ botToken, chatId }: TelegramConfig): string => `${botToken.split(':')[0]}:${chatId}`;
 const sentKey = (config: TelegramConfig, messageId: number): string => `${botKey(config)}:${messageId}`;
 
-export class TelegramBot implements RulingBot {
+export class TelegramBot implements RulingBot, RoutineBot {
   private config: TelegramConfig;
   private offset = 0;
   private polling = false;
@@ -122,6 +130,8 @@ export class TelegramBot implements RulingBot {
   // Callback: get current sessions list
   public getSessions?: () => SessionInfo[];
   public rulings?: Pick<TelegramRulings, 'press' | 'owns' | 'ownsButton'>;
+  public approvals?: RoutineInbox;
+  public chats?: RoutineInbox;
   private latestSelection: string | undefined;
   // Keyed by prompt, not by chat: buttons from an older prompt must still send that prompt's message.
   private selections = new Map<string, PendingSelection>();
@@ -145,23 +155,71 @@ export class TelegramBot implements RulingBot {
     if (result?.message_id) this.rememberSession(result.message_id, sessionId);
   }
 
-  /** Routines are answered in the dashboard only, so the message is remembered to keep a reply to it from a session. */
-  async sendRoutineNotice(title: string, message: string): Promise<void> {
+  /** The message is remembered to keep a reply to it from a session. */
+  async sendRoutineNotice(title: string, message: string): Promise<boolean> {
     const { config } = this;
     const result = await this.sendMessage(this.fit((body) => `<b>${this.escHtml(title)}</b>\n${this.escHtml(body)}`, message));
-    if (result?.message_id) this.routineNotices?.add(sentKey(config, result.message_id));
+    if (!result?.message_id) return false;
+    this.rememberRoutine(config, result.message_id);
+    return true;
   }
 
   get key(): string {
     return botKey(this.config);
   }
 
+  get isPrivate(): boolean {
+    return isPrivateChatId(this.config.chatId);
+  }
+
   async sendRuling(html: string, keyboard: RulingKeyboard): Promise<number | null> {
     const { config } = this;
     const sent = await this.sendMessage(html, undefined, { inline_keyboard: keyboard });
     if (!sent?.message_id) return null;
-    this.routineNotices?.add(sentKey(config, sent.message_id));
+    this.rememberRoutine(config, sent.message_id);
     return sent.message_id;
+  }
+
+  async sendRoutine(html: string, keyboard: Keyboard | null, replyTo?: number): Promise<{ messageId: number; isPrivate: boolean } | null> {
+    const { config } = this;
+    const sent = await this.sendMessage(html, replyTo, keyboard ? { inline_keyboard: keyboard } : undefined);
+    if (!sent?.message_id) return null;
+    this.rememberRoutine(config, sent.message_id);
+    return { messageId: sent.message_id, isPrivate: sent.chat?.type === 'private' };
+  }
+
+  editRoutine(messageId: number, html: string, keyboard: Keyboard | null): Promise<boolean> {
+    return this.editMessageText(this.config.chatId, messageId, html, keyboard ? { inline_keyboard: keyboard } : undefined);
+  }
+
+  async sendDocument(filename: string, content: string, caption?: string, replyTo?: number): Promise<boolean> {
+    const { config } = this;
+    const form = new FormData();
+    form.append('chat_id', String(config.chatId));
+    if (caption) form.append('caption', caption);
+    if (replyTo) form.append('reply_to_message_id', String(replyTo));
+    form.append('document', new Blob([content], { type: 'text/markdown;charset=utf-8' }), filename);
+    try {
+      // fetch writes the Content-Type itself: only it knows the boundary of the form.
+      const res = await fetch(`${this.apiUrl}/sendDocument`, { method: 'POST', body: form });
+      if (!res.ok) {
+        logger.warn(`Telegram sendDocument failed: ${res.status} ${await res.text()}`);
+        return false;
+      }
+      const data = await res.json() as { ok: boolean; result?: SentMessage };
+      if (!data.ok || !data.result) return false;
+      this.rememberRoutine(config, data.result.message_id);
+      return true;
+    } catch (err) {
+      logger.warn(`Telegram sendDocument error: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
+  async downloadPhoto(photo: RoutinePhoto): Promise<PhotoResult> {
+    if (photo.size !== undefined && photo.size > MAX_PHOTO_BYTES) return { ok: false, reason: 'tooLarge' };
+    const fetched = await this.fetchPhoto(photo.fileId);
+    return fetched.ok ? { ok: true, bytes: fetched.bytes } : fetched;
   }
 
   editRuling(messageId: number, html: string, keyboard: RulingKeyboard | null): Promise<boolean> {
@@ -174,6 +232,12 @@ export class TelegramBot implements RulingBot {
 
   expirePress(queryId: string, messageId?: number): Promise<void> {
     return this.expireButtons(queryId, this.config.chatId, messageId);
+  }
+
+  // config is the one the message went out with: it can be replaced while the send is awaited.
+  private rememberRoutine(config: TelegramConfig, messageId: number): void {
+    const key = sentKey(config, messageId);
+    if (!this.routineNotices?.has(key)) this.routineNotices?.add(key);
   }
 
   private rememberSession(messageId: number, sessionId: string): void {
@@ -210,7 +274,7 @@ export class TelegramBot implements RulingBot {
   }
 
   /** Send a text message to the configured chat */
-  private async sendMessage(text: string, replyToMessageId?: number, replyMarkup?: unknown): Promise<{ message_id: number } | null> {
+  private async sendMessage(text: string, replyToMessageId?: number, replyMarkup?: unknown): Promise<SentMessage | null> {
     try {
       const body: Record<string, unknown> = {
         chat_id: this.config.chatId,
@@ -232,7 +296,7 @@ export class TelegramBot implements RulingBot {
         return null;
       }
 
-      const data = await res.json() as { ok: boolean; result: { message_id: number } };
+      const data = await res.json() as { ok: boolean; result: SentMessage };
       return data.ok ? data.result : null;
     } catch (err) {
       logger.warn(`Telegram sendMessage error: ${(err as Error).message}`);
@@ -301,13 +365,31 @@ export class TelegramBot implements RulingBot {
     // Only process messages from the configured chat
     if (String(msg.chat.id) !== String(this.config.chatId)) return;
 
-    // Before the routine notices: a ruling message is one of those too.
+    const hasPhoto = msg.photo && msg.photo.length > 0;
+    const text = (msg.text || msg.caption || '').trim();
+
+    // Before the routine notices: ruling, approval and conversation messages are among those too.
     const reply = msg.reply_to_message;
     if (reply) {
       const buttons = reply.reply_markup?.inline_keyboard?.flat()
-        .flatMap(({ callback_data }) => callback_data?.startsWith('rf:') ? [callback_data] : []) ?? [];
+        .flatMap(({ callback_data }) => callback_data && /^r[fac]:/.test(callback_data) ? [callback_data] : []) ?? [];
       if (this.rulings?.owns(reply.message_id) || buttons.some((data) => this.rulings?.ownsButton(data, this.key))) {
         await this.sendMessage(rulingText(this.language(), 'useButtons'));
+        return;
+      }
+      const inbox = [this.approvals, this.chats].find((each) =>
+        each && (each.owns(reply.message_id, this.key) || buttons.some((data) => each.ownsButton(data, this.key))));
+      if (inbox) {
+        const largest = msg.photo?.[msg.photo.length - 1];
+        await inbox.reply({
+          messageId: reply.message_id,
+          buttons,
+          incomingId: msg.message_id,
+          text,
+          ...(largest && { photo: { fileId: largest.file_id, size: largest.file_size } }),
+          isPrivate: msg.chat.type === 'private',
+          bot: this,
+        });
         return;
       }
       if (buttons.length > 0 || this.routineNotices?.has(sentKey(this.config, reply.message_id))) {
@@ -315,9 +397,6 @@ export class TelegramBot implements RulingBot {
         return;
       }
     }
-
-    const hasPhoto = msg.photo && msg.photo.length > 0;
-    const text = (msg.text || msg.caption || '').trim();
 
     if (!text && !hasPhoto) return;
     if (hasPhoto) {
@@ -427,34 +506,20 @@ export class TelegramBot implements RulingBot {
       this.photoNotDelivered('agyNoMessages');
       return false;
     }
+    const photo = await this.fetchPhoto(fileId);
+    if (!photo.ok) {
+      this.photoNotDelivered(photo.reason);
+      return false;
+    }
     try {
-      const fileRes = await fetch(`${this.apiUrl}/getFile?file_id=${fileId}`);
-      const fileData = fileRes.ok ? ((await fileRes.json()) as { ok: boolean; result?: { file_path: string } }) : undefined;
-      if (!fileData?.ok || !fileData.result) {
-        this.photoNotDelivered('noFile');
-        return false;
-      }
-
-      const downloadUrl = `https://api.telegram.org/file/bot${this.config.botToken}/${fileData.result.file_path}`;
-      const imgRes = await fetch(downloadUrl);
-      if (!imgRes.ok) {
-        this.photoNotDelivered('downloadFailed');
-        return false;
-      }
-      const buffer = Buffer.from(await imgRes.arrayBuffer());
-      if (buffer.length > MAX_PHOTO_BYTES) {
-        this.photoNotDelivered('tooLarge');
-        return false;
-      }
-
-      const ext = fileData.result.file_path.split('.').pop() || 'jpg';
+      const ext = photo.filePath.split('.').pop() || 'jpg';
       const mimeType = ext === 'png' ? 'image/png' : ext === 'gif' ? 'image/gif' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
 
       fs.mkdirSync(UPLOADS_DIR, { recursive: true });
       const filename = `${randomUUID()}.${ext}`;
       const filePath = path.join(UPLOADS_DIR, filename);
-      fs.writeFileSync(filePath, buffer);
-      logger.info(`Telegram photo saved: ${filename} (${buffer.length} bytes)`);
+      fs.writeFileSync(filePath, photo.bytes);
+      logger.info(`Telegram photo saved: ${filename} (${photo.bytes.length} bytes)`);
 
       let accepted = false;
       try {
@@ -474,6 +539,24 @@ export class TelegramBot implements RulingBot {
       logger.warn(`Telegram photo download failed: ${(err as Error).message}`);
       this.photoNotDelivered('downloadFailed');
       return false;
+    }
+  }
+
+  private async fetchPhoto(fileId: string): Promise<FetchedPhoto> {
+    try {
+      const fileRes = await fetch(`${this.apiUrl}/getFile?file_id=${fileId}`);
+      const fileData = fileRes.ok ? ((await fileRes.json()) as { ok: boolean; result?: { file_path: string } }) : undefined;
+      if (!fileData?.ok || !fileData.result) return { ok: false, reason: 'noFile' };
+
+      const filePath = fileData.result.file_path;
+      const imgRes = await fetch(`https://api.telegram.org/file/bot${this.config.botToken}/${filePath}`);
+      if (!imgRes.ok) return { ok: false, reason: 'downloadFailed' };
+      const bytes = Buffer.from(await imgRes.arrayBuffer());
+      if (bytes.length > MAX_PHOTO_BYTES) return { ok: false, reason: 'tooLarge' };
+      return { ok: true, bytes, filePath };
+    } catch (err) {
+      logger.warn(`Telegram photo download failed: ${(err as Error).message}`);
+      return { ok: false, reason: 'downloadFailed' };
     }
   }
 
@@ -789,6 +872,11 @@ export class TelegramBot implements RulingBot {
       return;
     }
 
+    if (query.data.startsWith('ra:') || query.data.startsWith('rc:')) {
+      await this.handleRoutineCallback(query);
+      return;
+    }
+
     if (query.data.startsWith('sel:')) {
       await this.handleSessionSelectCallback(query);
       return;
@@ -831,6 +919,18 @@ export class TelegramBot implements RulingBot {
       const original = this.escHtml(query.message.text || '');
       await this.editMessageText(query.message.chat.id, query.message.message_id, original + `\n\n${mark} <b>${outcome}</b>`);
     }
+  }
+
+  private async handleRoutineCallback(query: TelegramCallbackQuery): Promise<void> {
+    const messageId = query.message?.message_id;
+    // A message whose send answer was lost was never remembered; a reply to it must stay out of sessions once its buttons are gone.
+    if (messageId !== undefined) this.rememberRoutine(this.config, messageId);
+    const inbox = query.data!.startsWith('ra:') ? this.approvals : this.chats;
+    if (!inbox) {
+      await this.answerCallbackQuery(query.id, this.t('routine.answerThere'));
+      return;
+    }
+    await inbox.press({ queryId: query.id, data: query.data!, messageId, isPrivate: query.message?.chat.type === 'private', bot: this });
   }
 
   private async handleSessionSelectCallback(query: TelegramCallbackQuery): Promise<void> {
