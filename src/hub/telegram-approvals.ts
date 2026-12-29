@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { stepName } from '../flow/definition.js';
-import { pushJobAfter } from '../flow/job-rules.js';
+import { pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
+import type { PushPreview } from '../flow/push-preview.js';
 import { runRepos } from '../flow/run-repos.js';
 import { isBlank } from '../flow/text.js';
 import type { FlowRun } from '../flow/types.js';
@@ -9,13 +10,14 @@ import { readJsonObject, writeJsonAtomic } from '../shared/json-file.js';
 import type { Language } from '../shared/language.js';
 import { logger } from '../shared/logger.js';
 import {
-  approvalText, docFile, drawDoc, drawEnd, drawPush, drawReworkConfirm, drawReworkInput, drawReworkPick, readApprovalPress, reworkSteps,
-  type ApprovalAction, type ApprovalEnd, type ApprovalNotice, type ApprovalSheet, type ApprovalStopText, type ApprovalView, type DocView,
+  approvalText, docFile, drawDoc, drawEnd, drawPush, drawPushConfirm, drawRetest, drawReworkConfirm, drawReworkInput, drawReworkPick,
+  readApprovalPress, reworkSteps, type ApprovalAction, type ApprovalEnd, type ApprovalNotice, type ApprovalSheet, type ApprovalStopText,
+  type ApprovalView, type BlockReason, type DocView,
 } from './approval-message.js';
 import { noticeText, type FlowNotice } from './flow-notices.js';
 import {
   escapeHtml, type Keyboard, type RoutineBot, type RoutineFlow, type RoutineInbox, type RoutinePress, type RoutineReply, type RoutineResult,
-  type RoutineSpot,
+  type RoutineSeen, type RoutineSpot,
 } from './telegram-doc.js';
 
 type SavedApproval = RoutineSpot & ApprovalSheet & {
@@ -27,6 +29,13 @@ type SavedApproval = RoutineSpot & ApprovalSheet & {
   resendToken?: string; // The entry whose message takes the place of this one.
   group?: true; // Sent as to a private chat, but the answer named another kind: only the group notice may stay there.
   done?: true;
+  // Of a push only. seen: what the message shows, left out unless every remote and push target in it is known.
+  seen?: RoutineSeen;
+  truncated?: boolean;
+  canApprove?: boolean;
+  blockReason?: BlockReason[];
+  lastTargets?: Record<string, string>; // The last push target known of each repository, as a hash.
+  moved?: string[]; // Repositories whose target has been another one during this wait.
 };
 
 type Draft = { comment: string; photo: boolean };
@@ -86,6 +95,13 @@ function groupHtml(run: FlowRun | null, nodeId: string, language: Language): str
 /** The message under a reply that confirms sending the run back */
 const confirmIdOf = ({ view }: SavedApproval) => (view.at === 'reject_confirm' ? view.confirmMessageId : undefined);
 
+/** The screens of a push that show what is pushed */
+const showsPush = ({ kind }: SavedApproval, { at }: ApprovalView) => kind === 'push' && (at === 'start' || at === 'confirm_push');
+
+/** Whether the message showed all that an approval of the push is about. The drawn button alone does not tell: old data can be sent again. */
+const canPush = ({ kind, canApprove, truncated, seen }: SavedApproval) =>
+  kind === 'push' && canApprove === true && truncated === false && isFullSeen(seen);
+
 const isWriting = ({ view }: SavedApproval) => view.at === 'reject_input' || view.at === 'reject_confirm';
 
 // Told from what is saved, not from a drawn screen: drawing the approval of a push takes a preview, which a restart loses.
@@ -94,18 +110,24 @@ function takes(entry: SavedApproval, pressed: { gen: number; action: ApprovalAct
   const { action } = pressed;
   if (messageId === confirmIdOf(entry)) return action === 'c_fix' || action === 'again' || action === 'cancel';
   switch (entry.view.at) {
-    case 'start': return action === 'fix' || (entry.kind === 'doc' && (action === 'ok' || action === 'full' || action === 'file'));
+    case 'start':
+      if (action === 'ok' || action === 'fix') return true;
+      if (entry.kind === 'doc') return action === 'full' || action === 'file';
+      return action === 'reread' || (action === 'retest' && retestJobBefore(run.definition, entry.nodeId) !== null);
+    case 'confirm_push': return entry.kind === 'push' && (action === 'c_ok' || action === 'back');
+    case 'confirm_retest': return entry.kind === 'push' && (action === 'c_retest' || action === 'back');
     case 'full': return action === 'back' || action === 'nop' || (typeof action === 'object' && 'page' in action);
     case 'reject_pick': return action === 'back' || (typeof action === 'object' && 'step' in action && action.step < reworkSteps(run, entry.nodeId).length);
     case 'reject_input':
     case 'reject_confirm': return action === 'back' || action === 'fix';
-    default: return false;
   }
 }
 
 /** The screen that a button opens */
 function viewAfter({ nodeId, view }: SavedApproval, action: ApprovalAction, run: FlowRun): ApprovalView {
   if (action === 'full') return { at: 'full', page: 0 };
+  if (action === 'ok') return { at: 'confirm_push' };
+  if (action === 'retest') return { at: 'confirm_retest' };
   if (typeof action === 'object' && 'page' in action) return { at: 'full', page: action.page };
   if (action === 'again' && view.at === 'reject_confirm') return { at: 'reject_input', reworkTo: view.reworkTo };
   if (action === 'fix' || typeof action === 'object') {
@@ -123,6 +145,23 @@ function isSaved(value: unknown): value is SavedApproval {
     && (m.kind === 'doc' || m.kind === 'push') && typeof m.gen === 'number' && typeof m.view?.at === 'string';
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function isFullSeen(value: unknown): value is RoutineSeen {
+  if (!isRecord(value)) return false;
+  const all = Object.values(value);
+  return all.length > 0 && all.every((one) => isRecord(one) && [one.head, one.remote, one.targetId].every((part) => typeof part === 'string' && part !== ''));
+}
+
+/** Drops what is not as it was saved. Without it the push cannot be approved until it is read again. */
+function cleaned(entry: SavedApproval): SavedApproval {
+  const { seen, lastTargets, moved } = entry;
+  if (seen !== undefined && !isFullSeen(seen)) delete entry.seen;
+  if (lastTargets !== undefined && !(isRecord(lastTargets) && Object.values(lastTargets).every((id) => typeof id === 'string'))) delete entry.lastTargets;
+  if (moved !== undefined && !(Array.isArray(moved) && moved.every((repoId) => typeof repoId === 'string'))) delete entry.moved;
+  return entry;
+}
+
 export class TelegramApprovals implements RoutineInbox {
   private messages: SavedApproval[] = [];
   private readonly lines = new Map<string, Promise<void>>();
@@ -130,12 +169,15 @@ export class TelegramApprovals implements RoutineInbox {
   private readonly uneditable = new Set<string>();
   // Never saved or logged: what a person wrote is gone with the hub.
   private readonly drafts = new Map<string, Draft>();
+  // What the message of a push was drawn from, null where it could not be read. Changed only together with seen, and never saved or
+  // logged: the errors in it can hold folder paths and addresses.
+  private readonly previews = new Map<string, PushPreview | null>();
 
   constructor(private readonly file: string, private readonly deps: Deps) {
     const read = readJsonObject(file);
     if (!read.ok) logger.warn(`Could not read the approval messages: ${file}`);
     const saved = read.ok ? read.value?.messages : undefined;
-    if (Array.isArray(saved)) this.messages = saved.filter(isSaved);
+    if (Array.isArray(saved)) this.messages = saved.filter(isSaved).map(cleaned);
   }
 
   /** title and message: the notice, which is all that a group gets. */
@@ -151,16 +193,12 @@ export class TelegramApprovals implements RoutineInbox {
       const { runId, nodeId, visit, artifactId, artifactVersion } = approval;
       const run = flow.readRun(runId);
       if (!run) return;
-      // TODO: save an entry of kind 'push' here once its screen exists. Until then it must neither be drawn as a document nor approved.
-      if (pushJobAfter(run.definition, nodeId) !== null) {
-        await bot.sendRoutineNotice(title, message);
-        return;
-      }
       // One wait has one message with working buttons, even if its notice comes twice.
       if (this.messages.some((m) => m.runId === runId && m.nodeId === nodeId && m.visit === visit && m.bot === bot.key && !m.done)) return;
       const token = crypto.randomBytes(8).toString('hex');
+      const kind = pushJobAfter(run.definition, nodeId) === null ? 'doc' : 'push';
       this.messages.push({
-        runId, nodeId, visit, artifactId, artifactVersion, token, bot: bot.key, kind: 'doc', gen: 1, view: { at: 'start' }, pendingSend: true,
+        runId, nodeId, visit, artifactId, artifactVersion, token, bot: bot.key, kind, gen: 1, view: { at: 'start' }, pendingSend: true,
       });
       this.prune();
       // Saved before anything is awaited: the notice is already marked as told, so nothing else brings this wait back after a restart.
@@ -256,7 +294,7 @@ export class TelegramApprovals implements RoutineInbox {
       const at = [(m: SavedApproval) => m.done, (m: SavedApproval) => !m.pendingSend]
         .map((goes) => this.messages.findIndex((m) => goes(m) && !next.has(m.token))).find((index) => index >= 0);
       if (at === undefined) return;
-      for (const { token } of this.messages.splice(at, 1)) this.drafts.delete(token);
+      for (const { token } of this.messages.splice(at, 1)) this.forget(token);
     }
   }
 
@@ -264,10 +302,15 @@ export class TelegramApprovals implements RoutineInbox {
     return bot.key === key && this.deps.bot()?.key === key;
   }
 
+  private forget(token: string): void {
+    this.drafts.delete(token);
+    this.previews.delete(token);
+  }
+
   private close(entry: SavedApproval): void {
     entry.done = true;
     delete entry.pendingSend;
-    this.drafts.delete(entry.token);
+    this.forget(entry.token);
     this.save();
   }
 
@@ -314,6 +357,18 @@ export class TelegramApprovals implements RoutineInbox {
     await this.check(entry.token, true);
   }
 
+  private async postPush(entry: SavedApproval, flow: RoutineFlow): Promise<void> {
+    if (!this.botFor(entry)) return;
+    const read = await flow.pushPreview(spotOf(entry));
+    if (!read.ok && read.why === 'busy') return;
+    await this.post(entry, flow, (run) => {
+      this.remember(entry, read.ok ? read.preview : null);
+      const screen = this.draw(entry, run, flow);
+      this.save();
+      return screen;
+    });
+  }
+
   private async edit(entry: SavedApproval, html: string, keyboard: Keyboard | null, messageId = entry.messageId): Promise<boolean> {
     if (messageId === undefined) return false;
     return await this.botFor(entry)?.editRoutine(messageId, html, keyboard).catch(() => false) ?? false;
@@ -346,7 +401,9 @@ export class TelegramApprovals implements RoutineInbox {
     await flow.recovered;
     const entry = this.find(token);
     if (!entry || entry.done) return;
-    if (entry.messageId === undefined) return this.post(entry, flow, (run) => this.draw(entry, run, flow));
+    if (entry.messageId === undefined) {
+      return entry.kind === 'push' ? this.postPush(entry, flow) : this.post(entry, flow, (run) => this.draw(entry, run, flow));
+    }
     if (!this.botFor(entry) || (!retry && this.uneditable.has(token))) return;
     const run = flow.readRun(entry.runId);
     if (entry.group) return this.editLast(entry, groupHtml(run, entry.nodeId, this.deps.language()));
@@ -354,29 +411,85 @@ export class TelegramApprovals implements RoutineInbox {
     if (end) await this.finish(entry, run, end);
   }
 
-  private draw(entry: SavedApproval, run: FlowRun, flow: RoutineFlow): { html: string; keyboard: Keyboard } {
+  /** The caller draws the screen from it and saves the entry before anything is awaited, so that seen is always what is shown. */
+  private remember(entry: SavedApproval, preview: PushPreview | null): void {
+    this.previews.set(entry.token, preview);
+    delete entry.seen;
+    if (!preview) return;
+    const seen = Object.fromEntries(preview.repos.map(({ repoId, head, remote, targetId }) => [repoId, { head, remote, targetId }]));
+    if (isFullSeen(seen)) entry.seen = seen;
+    const targets = new Map(Object.entries(entry.lastTargets ?? {}));
+    const moved = new Set(entry.moved);
+    for (const { repoId, targetId } of preview.repos) {
+      // One that is not known now is compared once it is known again.
+      if (targetId === null) continue;
+      if (targets.has(repoId) && targets.get(repoId) !== targetId) moved.add(repoId);
+      targets.set(repoId, targetId);
+    }
+    entry.lastTargets = Object.fromEntries(targets);
+    if (moved.size > 0) entry.moved = [...moved];
+  }
+
+  private lacksPreview(entry: SavedApproval, view: ApprovalView): boolean {
+    return showsPush(entry, view) && !this.previews.has(entry.token);
+  }
+
+  /** Of the first screen of a push it also sets whether that can be approved, which the caller has to save. */
+  private draw(entry: SavedApproval, run: FlowRun, flow: RoutineFlow, reason?: string): { html: string; keyboard: Keyboard } {
     const { view } = entry;
     const language = this.deps.language();
     if (view.at === 'reject_pick') return drawReworkPick(run, entry, language);
     if (view.at === 'reject_input' || view.at === 'reject_confirm') return drawReworkInput(run, entry, view.reworkTo, language);
-    // TODO: pass the preview once it is read for an entry. Without one the screen has no button that approves.
-    if (entry.kind === 'push') return drawPush(run, entry, null, language);
+    if (view.at === 'confirm_retest') return drawRetest(run, entry, language);
+    if (entry.kind === 'push') {
+      const preview = this.previews.get(entry.token) ?? null;
+      const options = { moved: entry.moved, reason };
+      if (view.at === 'confirm_push' && preview) return drawPushConfirm(run, entry, preview, language, options);
+      const { html, keyboard, truncated, canApprove, blockReason } = drawPush(run, entry, preview, language, options);
+      Object.assign(entry, { truncated, canApprove, blockReason });
+      return { html, keyboard };
+    }
     return drawDoc(run, entry, flow.readArtifact(entry.runId, entry.artifactId), view as DocView, language);
   }
 
-  private async redraw(entry: SavedApproval, run: FlowRun, flow: RoutineFlow): Promise<void> {
-    const { html, keyboard } = this.draw(entry, run, flow);
+  /** Shows the same screen again, whose buttons keep working even if the edit fails. */
+  private async redraw(entry: SavedApproval, run: FlowRun, flow: RoutineFlow, reason?: string): Promise<void> {
+    if (this.lacksPreview(entry, entry.view)) return this.reread(entry, flow, reason);
+    const { html, keyboard } = this.draw(entry, run, flow, reason);
+    this.save();
     await this.edit(entry, html, keyboard);
   }
 
+  /** Reads anew what would be pushed and starts over from the first screen. Until that is read, nothing of the entry changes. */
+  private async reread(entry: SavedApproval, flow: RoutineFlow, reason?: string): Promise<void> {
+    const read = await flow.pushPreview(spotOf(entry));
+    const run = flow.readRun(entry.runId);
+    if (!run || !isWaiting(run, entry)) {
+      return this.finish(entry, run, approvalEnd(run, entry) ?? { state: 'failed', stopText: 'routine.approve' });
+    }
+    const bot = this.botFor(entry);
+    if (!bot) return;
+    if (!read.ok && read.why === 'busy') {
+      const told = reason ?? approvalText(this.deps.language(), 'busy');
+      if (showsPush(entry, entry.view) && this.previews.has(entry.token)) return this.redraw(entry, run, flow, told);
+      await bot.sendRoutine(escapeHtml(told), null, entry.messageId).catch(() => null);
+      return;
+    }
+    this.remember(entry, read.ok ? read.preview : null);
+    await this.show(entry, run, flow, { at: 'start' }, undefined, reason);
+  }
+
   /** Opens another screen. A comment that waited for its second press can no longer be sent from here on. */
-  private async show(entry: SavedApproval, run: FlowRun, flow: RoutineFlow, view: ApprovalView, answer?: () => Promise<void>): Promise<void> {
+  private async show(
+    entry: SavedApproval, run: FlowRun, flow: RoutineFlow, view: ApprovalView, answer?: () => Promise<void>, reason?: string,
+  ): Promise<void> {
     const { token, view: left } = entry;
     const language = this.deps.language();
     const draft = this.drafts.get(token);
     this.drafts.delete(token);
     entry.view = view;
     entry.gen += 1;
+    const { html: screen, keyboard } = this.draw(entry, run, flow, reason);
     this.save();
     await answer?.();
     if (left.at === 'reject_confirm') {
@@ -385,7 +498,7 @@ export class TelegramApprovals implements RoutineInbox {
         : escapeHtml(approvalText(language, view.at === 'reject_input' ? 'draftLost' : 'screenChanged'));
       await this.edit(entry, html, null, left.confirmMessageId);
     }
-    await this.redraw(entry, run, flow);
+    await this.edit(entry, screen, keyboard);
   }
 
   private async pressed(read: { token: string; gen: number; action: ApprovalAction }, press: Received<RoutinePress>): Promise<void> {
@@ -421,7 +534,10 @@ export class TelegramApprovals implements RoutineInbox {
       return this.redraw(entry, run, flow);
     }
     if (action === 'nop') return answer();
-    if (action === 'ok') {
+    if (entry.kind === 'push' && (action === 'ok' || action === 'c_ok') && !canPush(entry)) return answer('blocked');
+    if (action === 'c_ok') return this.approvePush(entry, flow, press);
+    if (action === 'c_retest') return this.decide(entry, flow, press, () => flow.retest(spotOf(entry)));
+    if (action === 'ok' && entry.kind === 'doc') {
       return this.decide(entry, flow, press, () => flow.approve(spotOf(entry), { artifactVersion: entry.artifactVersion }));
     }
     if (action === 'c_fix' && entry.view.at === 'reject_confirm') {
@@ -432,6 +548,10 @@ export class TelegramApprovals implements RoutineInbox {
       return this.decide(entry, flow, press, () => flow.reject(spotOf(entry), { artifactVersion: entry.artifactVersion, comment, reworkTo }));
     }
     const view = viewAfter(entry, action, run);
+    if (action === 'reread' || this.lacksPreview(entry, view)) {
+      await answer('checking');
+      return this.reread(entry, flow);
+    }
     if (action === 'file' || view.at === 'full') {
       const markdown = flow.readArtifact(entry.runId, entry.artifactId);
       if (markdown === null) return answer('noDocument');
@@ -449,24 +569,62 @@ export class TelegramApprovals implements RoutineInbox {
     await new Promise<void>((resolve) => setTimeout(resolve, RETRY_MS));
   }
 
-  /** Gives the decision of a press to the engine. Unless that settles the approval, the screen stays and can be pressed again. */
-  private async decide(entry: SavedApproval, flow: RoutineFlow, press: Received<RoutinePress>, send: () => Promise<RoutineResult>): Promise<void> {
-    const { bot, queryId } = press;
-    const language = this.deps.language();
+  /** Gives the decision of a press to the engine, again while that is busy. Null once the settings have changed: it is not sent then. */
+  private async trySend(entry: SavedApproval, flow: RoutineFlow, press: Received<RoutinePress>, send: () => Promise<RoutineResult>) {
     for (let attempt = 0; ; attempt++) {
-      if (!this.current(press)) return this.expire(press, entry);
+      if (!this.current(press)) return null;
       const result = await send();
       const run = flow.readRun(entry.runId);
       const end = approvalEnd(run, entry);
-      if (end) {
-        await bot.answerPress(queryId, result.ok ? undefined : approvalText(language, ALREADY[end.state]));
-        return this.finish(entry, run, end);
-      }
-      if (result.ok) return bot.answerPress(queryId);
-      if (result.why !== 'busy') return bot.answerPress(queryId, Array.from(result.error).slice(0, MAX_ANSWER).join(''));
-      if (attempt === RETRIES) return bot.answerPress(queryId, approvalText(language, 'busy'));
+      if (end || result.ok || result.why !== 'busy' || attempt === RETRIES) return { result, run, end };
       await this.pauseBeforeRetry();
     }
+  }
+
+  /** Unless the decision settles the approval, the screen stays and can be pressed again. */
+  private async decide(entry: SavedApproval, flow: RoutineFlow, press: Received<RoutinePress>, send: () => Promise<RoutineResult>): Promise<void> {
+    const { bot, queryId } = press;
+    const language = this.deps.language();
+    const sent = await this.trySend(entry, flow, press, send);
+    if (!sent) return this.expire(press, entry);
+    const { result, run, end } = sent;
+    if (end) {
+      await bot.answerPress(queryId, result.ok ? undefined : approvalText(language, ALREADY[end.state]));
+      return this.finish(entry, run, end);
+    }
+    if (result.ok) return bot.answerPress(queryId);
+    await bot.answerPress(queryId, result.why === 'busy' ? approvalText(language, 'busy') : Array.from(result.error).slice(0, MAX_ANSWER).join(''));
+  }
+
+  /** The second press on a push. It is answered at once, since the remotes can take minutes, so what came of it is told on the screen. */
+  private async approvePush(entry: SavedApproval, flow: RoutineFlow, press: Received<RoutinePress>): Promise<void> {
+    const { artifactVersion, seen } = entry;
+    await press.bot.answerPress(press.queryId, approvalText(this.deps.language(), 'checking'));
+    const sent = await this.trySend(entry, flow, press, () => flow.approve(spotOf(entry), { artifactVersion, seen }));
+    if (!sent) {
+      // Not expire: the press is already answered. This closes the entry if the chat is another one now.
+      this.botFor(entry);
+      return;
+    }
+    const { result, run, end } = sent;
+    if (end) return this.finish(entry, run, end);
+    if (result.ok || !run) return;
+    if (result.why === 'changed') return this.outdated(entry, flow);
+    await this.redraw(entry, run, flow, result.why === 'busy' ? approvalText(this.deps.language(), 'busy') : result.error);
+  }
+
+  /**
+   * The engine found something else than the message shows.
+   * TODO: send the new contents as another message once an entry can be superseded by one. Until then they replace the old ones here.
+   */
+  private async outdated(entry: SavedApproval, flow: RoutineFlow): Promise<void> {
+    // Before the read, which can fail or outlive the hub: what was seen must not be approved again, even if it is true again by then.
+    this.previews.delete(entry.token);
+    delete entry.seen;
+    entry.canApprove = false;
+    entry.gen += 1;
+    this.save();
+    await this.reread(entry, flow, approvalText(this.deps.language(), 'changed'));
   }
 
   private async replied(entry: SavedApproval, reply: Received<RoutineReply>): Promise<void> {

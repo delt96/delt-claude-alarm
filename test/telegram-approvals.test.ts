@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import type { PushPreview } from '../src/flow/push-preview.js';
 import type { FlowRun, Pause, StepNode } from '../src/flow/types.js';
 import { approvalEnd, TelegramApprovals } from '../src/hub/telegram-approvals.js';
-import type { RoutineFlow, RoutineResult, RoutineSpot } from '../src/hub/telegram-doc.js';
+import type { RoutineFailure, RoutineFlow, RoutineResult, RoutineSeen, RoutineSpot } from '../src/hub/telegram-doc.js';
 import { FakeRoutineBot } from './helpers/routine-telegram.js';
 
 const SECRET = '본문에만 있는 계획';
@@ -30,7 +31,20 @@ const NEED_TEXT = '고칠 점을 글로 적어 답장해 주세요.';
 const DRAFT_LOST = '허브가 재시작되어 쓰던 글이 없어졌습니다. 다시 답장해 주세요.';
 const SENT_BACK = /↩️ 텔레그램에서 되돌림 → 계획 작성$/;
 const UNSENT = /텔레그램에서 쓰던 글은 보내지 않았습니다\.$/;
-const BUSY: RoutineResult = { ok: false, error: '다른 요청을 처리하는 중', why: 'busy' };
+const BUSY: RoutineFailure = { ok: false, error: '다른 요청을 처리하는 중', why: 'busy' };
+const PUSH = '✅ 반영 승인';
+const PUSH_SURE = '✅ 반영 승인 확정';
+const BACK = '◀ 돌아가기';
+const REREAD = '🔄 다시 읽기';
+const RETEST = '🔁 최신 main 받아 다시 테스트';
+const RETEST_SURE = '✅ 다시 테스트';
+const CHECKING = '확인하는 중입니다';
+const BLOCKED = /^텔레그램에서는 승인할 수 없습니다\./;
+const SURE = /정말 반영\(푸시\)을 승인할까요\?/;
+const MOVED = /원격 주소가 바뀐 저장소: sample/;
+const APPROVED_HERE = /✅ 텔레그램에서 승인함\.$/;
+const FOLDER = 'C:/secret/worktree';
+const ADDRESS = 'https://example.com/repo.git';
 
 const node = (id: string, kind: StepNode['kind'], label: string, more: Partial<StepNode> = {}): StepNode => ({ id, kind, label, x: 0, y: 0, ...more });
 
@@ -47,6 +61,7 @@ class FakeRun {
     const nodes = [
       ...(withChat ? [node('talk', 'chat', '대화')] : []),
       node('plan', 'write', '계획 작성'), node('ok', 'approve', '계획 승인', { approve: { reworkTo: 'plan' } }), node('build', 'implement', '구현'),
+      node('merge', 'job', '합치기·테스트', { job: { push: false } } as Partial<StepNode>),
       node('ship', 'approve', '반영 승인', { approve: { reworkTo: 'build' } }), node('push', 'job', '반영', { job: { push: true } } as Partial<StepNode>),
     ];
     this.run = {
@@ -93,7 +108,22 @@ class FakeRun {
   }
 }
 
+type Repo = PushPreview['repos'][number];
+
+const repoOf = (over: Partial<Repo> = {}): Repo => ({
+  repoId: 'sample', target: { remote: 'origin', branch: 'main' }, head: 'head1', remote: 'remote1', status: 'not_pushed', targetId: 'target1',
+  commits: [{ hash: '1234567890abcdef', subject: '첫 커밋' }], before: [], newUpstream: [], ...over,
+});
+const seenOf = ({ head, remote, targetId }: Repo) => ({ sample: { head, remote, targetId } });
+
 class FakeFlow implements RoutineFlow {
+  /** What stands in the repository now. An approval of a push has to have seen the same. */
+  repo = repoOf();
+  /** Answers given instead of a preview */
+  readonly unread: RoutineFailure[] = [];
+  previews = 0;
+  readonly retests: RoutineSpot[] = [];
+  private held: { arrive(): void; released: Promise<void> } | undefined;
   recovered: Promise<void> = Promise.resolve();
   document: string | null = SECRET;
   readonly runs: FakeRun[] = [];
@@ -105,8 +135,39 @@ class FakeFlow implements RoutineFlow {
   readRun = (runId: string) => structuredClone(this.runs.find(({ id }) => id === runId)?.run ?? null);
   readArtifact = (_runId: string, artifactId: string) => (artifactId === 'a1' ? this.document : null);
 
-  async approve(spot: RoutineSpot, input: { artifactVersion: number }): Promise<RoutineResult> {
+  /** Keeps the next preview from returning until release is called. It shows what stood there when it was asked for. */
+  holdPreview() {
+    let arrive!: () => void;
+    const reached = new Promise<void>((resolve) => { arrive = resolve; });
+    const { closed, release } = gate();
+    this.held = { arrive, released: closed };
+    return { reached, release };
+  }
+
+  async pushPreview(): Promise<{ ok: true; preview: PushPreview } | RoutineFailure> {
+    this.previews++;
+    const answer = this.unread.shift() ?? { ok: true as const, preview: { pushStep: 'push', retest: 'merge', result: null, repos: [structuredClone(this.repo)] } };
+    const { held } = this;
+    this.held = undefined;
+    held?.arrive();
+    await held?.released;
+    return answer;
+  }
+
+  async retest(spot: RoutineSpot): Promise<RoutineResult> {
+    this.retests.push(spot);
+    return this.settle(spot, 'job_retest', { reworkTo: 'merge' });
+  }
+
+  async approve(spot: RoutineSpot, input: { artifactVersion: number; seen?: RoutineSeen }): Promise<RoutineResult> {
     this.approvals.push({ spot, input });
+    if (spot.nodeId === 'ship' && this.refusals.length === 0) {
+      const saw = input.seen?.sample;
+      const { head, remote, targetId, unfinished } = this.repo;
+      if (saw?.head !== head || saw.remote !== remote || saw.targetId !== targetId || unfinished) {
+        return { ok: false, error: '저장소나 원격이 바뀌어 승인하지 않음', why: 'changed' };
+      }
+    }
     return this.settle(spot, 'approve');
   }
 
@@ -126,11 +187,9 @@ class FakeFlow implements RoutineFlow {
   }
 
   private never(): never {
-    throw new Error('not a part of the approval of a document');
+    throw new Error('not a part of an approval');
   }
   openRuns = () => this.never();
-  pushPreview = () => this.never();
-  retest = () => this.never();
   chatSend = () => this.never();
   chatConfirm = () => this.never();
 }
@@ -727,24 +786,6 @@ test('a confirmation that turns out to be in a group is emptied with the approva
   assert.equal(s.saved()[0].done, true);
 });
 
-test('the approval of a push is sent back the same way, without a screen that approves it', async (t) => {
-  const s = await setup(t);
-  const { visit } = s.newRun().asks('ship');
-  fs.writeFileSync(s.file, JSON.stringify({ messages: [{
-    runId: 'run1', nodeId: 'ship', visit, artifactId: 'a1', artifactVersion: 1, token: 'a'.repeat(16), bot: '1:111', kind: 'push', gen: 1,
-    view: { at: 'start' }, pendingSend: true,
-  }] }));
-  await s.restart();
-  for (const action of ['ok', 'full', 'file']) assert.equal(await s.pressData(`ra:${'a'.repeat(16)}:1:${action}`, 100), CHANGED);
-  assert.ok(!s.labels(100)!.some((label) => label.includes('승인')));
-  await s.tap(100, FIX);
-  await s.tap(100, '구현 (기본)');
-  await s.reply(100);
-  await s.tap(s.confirms()[0], SEND_BACK);
-  assert.deepEqual(s.flow.rejections.map(({ spot, input }) => [spot.nodeId, input.reworkTo]), [['ship', 'build']]);
-  assert.deepEqual(s.flow.approvals, []);
-});
-
 test('an approval the engine refuses says why and can be pressed again', async (t) => {
   const s = await waiting(t);
   s.flow.refusals.push({ ok: false, error: `저장 실패 ${'가'.repeat(300)}` });
@@ -840,13 +881,6 @@ test('buttons and replies from anywhere but a private chat are refused', async (
   assert.deepEqual(s.told(), [GROUP]);
   assert.deepEqual(s.flow.approvals, []);
   assert.ok(s.bot.screen(100)!.keyboard);
-});
-
-test('the approval of a push only gets its notice as long as it has no screen', async (t) => {
-  const s = await setup(t);
-  await s.open(s.newRun().asks('ship'));
-  assert.deepEqual([s.bot.sent, s.bot.notices], [[], [NOTICE]]);
-  assert.equal(fs.existsSync(s.file), false);
 });
 
 test('without a bot or routines an approval is not kept for later', async (t) => {
@@ -1124,4 +1158,477 @@ test('a broken file is left behind and a file that cannot be written stops nothi
   await s.open(s.newRun().asks());
   await s.tap(100, APPROVE);
   assert.match(s.bot.screen(100)!.html, /텔레그램에서 승인함/);
+});
+
+/** Message 100 asks to approve a push. */
+async function pushing(t: TestContext, repo: Partial<Repo> = {}) {
+  const s = await setup(t);
+  s.flow.repo = repoOf(repo);
+  const run = s.newRun();
+  await s.open(run.asks('ship'));
+  assert.deepEqual(s.asked(), [100]);
+  return { ...s, run, restart: () => s.restart(), screen: () => s.bot.screen(100)! };
+}
+
+/** Message 100 asks for the second press. */
+async function sure(t: TestContext) {
+  const s = await pushing(t);
+  assert.equal(await s.tap(100, PUSH), undefined);
+  assert.match(s.screen().html, SURE);
+  return s;
+}
+
+const CUT: Partial<Repo> = { commits: Array.from({ length: 300 }, (_, i) => ({ hash: `${i}`.padStart(16, '0'), subject: `긴 커밋 제목 ${i}` })) };
+
+test('a push is approved with two presses, for what the message shows', async (t) => {
+  const s = await pushing(t);
+  assert.match(s.screen().html, /sample → origin\/main[^]*12345678 첫 커밋/);
+  assert.deepEqual(s.labels(100), [PUSH, FIX, RETEST]);
+  const [saved] = s.saved();
+  assert.deepEqual([saved.kind, saved.seen, saved.truncated, saved.canApprove, saved.blockReason, saved.lastTargets, saved.moved],
+    ['push', seenOf(s.flow.repo), false, true, [], { sample: 'target1' }, undefined]);
+
+  const first = s.bot.button(100, PUSH);
+  await s.tap(100, PUSH);
+  assert.match(s.screen().html, SURE);
+  assert.deepEqual([s.flow.approvals, s.flow.previews], [[], 1]);
+  // The first button cannot stand in for the second one, whatever its generation.
+  assert.equal(await s.pressData(first, 100), CHANGED);
+  const button = s.bot.button(100, PUSH_SURE);
+  assert.equal(await s.pressData(button.replace(/c_ok$/, 'ok'), 100), CHANGED);
+  assert.deepEqual(s.flow.approvals, []);
+
+  assert.deepEqual(await Promise.all([s.pressData(button, 100), s.pressData(button, 100)]), [CHECKING, APPROVED]);
+  assert.deepEqual(s.flow.approvals, [
+    { spot: { runId: 'run1', nodeId: 'ship', visit: 1 }, input: { artifactVersion: 1, seen: seenOf(repoOf()) } },
+  ]);
+  assert.match(s.screen().html, APPROVED_HERE);
+  assert.equal(s.screen().keyboard, null);
+  assert.equal(s.saved()[0].done, true);
+  assert.equal(s.bot.answers.length, 5);
+});
+
+test('the entry of a push is saved before its remotes are read', async (t) => {
+  const s = await setup(t);
+  const held = s.flow.holdPreview();
+  const opened = s.open(s.newRun().asks('ship'));
+  assert.deepEqual([s.saved()[0].pendingSend, s.saved()[0].kind, s.saved()[0].seen], [true, 'push', undefined]);
+  held.release();
+  await opened;
+  assert.equal(s.saved()[0].pendingSend, undefined);
+});
+
+test('a second press that is canceled, or comes from before another read, approves nothing', async (t) => {
+  const s = await sure(t);
+  const old = s.bot.button(100, PUSH_SURE);
+  await s.tap(100, BACK);
+  assert.ok(s.labels(100)!.includes(PUSH));
+  assert.equal(await s.pressData(old, 100), CHANGED);
+  // Made up for the generation of now, but on the first screen
+  assert.equal(await s.pressData(s.bot.button(100, PUSH).replace(/ok$/, 'c_ok'), 100), CHANGED);
+  await s.tap(100, PUSH);
+  const again = s.bot.button(100, PUSH_SURE);
+  await s.pressData(again, 555);
+  assert.deepEqual(s.bot.expired.map(({ messageId }) => messageId), [555]);
+  await s.tap(100, BACK);
+  s.flow.repo = repoOf({ head: 'head2' });
+  assert.equal(await s.pressData(s.bot.button(100, PUSH).replace(/ok$/, 'reread'), 100), CHECKING);
+  assert.deepEqual(s.saved()[0].seen, seenOf(s.flow.repo));
+  await s.pressData(again, 100);
+  assert.deepEqual(s.flow.approvals, []);
+});
+
+for (const [name, repo, code] of [
+  ['is cut', CUT, 'truncated'],
+  ['has a remote that was not read', { remote: null }, 'remoteUnread'],
+  ['has a push target that is not certain', { targetId: null }, 'targetUnknown'],
+  ['has something left to commit', { unfinished: { merging: false, files: ['secret.txt'], fileCount: 1 } }, 'unfinished'],
+] as const) {
+  test(`a push whose message ${name} cannot be approved, but tested again and sent back`, async (t) => {
+    const s = await pushing(t, repo as Partial<Repo>);
+    assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST]);
+    assert.deepEqual([s.saved()[0].canApprove, s.saved()[0].blockReason], [false, [code]]);
+    assert.ok(!s.screen().html.includes('secret.txt'));
+    const press = (action: string) => s.pressData(s.bot.button(100, REREAD).replace(/reread$/, action), 100);
+    assert.match((await press('ok'))!, BLOCKED);
+    assert.equal(await press('c_ok'), CHANGED);
+
+    // Even a second screen that was never earned does not approve.
+    const entries = s.saved();
+    fs.writeFileSync(s.file, JSON.stringify({ messages: entries.map((entry) => ({ ...entry, view: { at: 'confirm_push' } })) }));
+    await s.restart();
+    assert.match((await press('c_ok'))!, BLOCKED);
+    assert.deepEqual(s.flow.approvals, []);
+    await press('back');
+
+    await s.tap(100, FIX);
+    await s.tap(100, '구현 (기본)');
+    await s.reply(100);
+    await s.tap(s.confirms()[0], SEND_BACK);
+    assert.deepEqual(s.flow.rejections.map(({ spot, input }) => [spot.nodeId, input.reworkTo]), [['ship', 'build']]);
+
+    const other = await pushing(t, repo as Partial<Repo>);
+    await other.tap(100, RETEST);
+    await other.tap(100, RETEST_SURE);
+    assert.equal(other.flow.retests.length, 1);
+    assert.match(other.screen().html, /텔레그램에서 다시 테스트를 시킴\.$/);
+  });
+}
+
+test('a remote that can be read again lets the push be approved', async (t) => {
+  const s = await pushing(t, { remote: null });
+  await s.tap(100, REREAD);
+  assert.deepEqual([s.labels(100), s.saved()[0].seen], [[FIX, REREAD, RETEST], undefined]);
+  s.flow.repo = repoOf();
+  const blocked = s.bot.button(100, REREAD);
+  assert.equal(await s.pressData(blocked, 100), CHECKING);
+  assert.deepEqual([s.saved()[0].canApprove, s.saved()[0].blockReason], [true, []]);
+  await s.tap(100, PUSH);
+  await s.tap(100, PUSH_SURE);
+  assert.match(s.screen().html, APPROVED_HERE);
+});
+
+test('testing again takes a second press', async (t) => {
+  const s = await pushing(t);
+  await s.tap(100, RETEST);
+  const old = s.bot.button(100, RETEST_SURE);
+  assert.match(s.screen().html, /합치기·테스트 단계로 되돌아갑니다/);
+  assert.equal(await s.pressData(old.replace(/c_retest$/, 'c_ok'), 100), CHANGED);
+  await s.tap(100, BACK);
+  assert.equal(await s.pressData(old, 100), CHANGED);
+  assert.deepEqual([s.flow.retests, s.flow.previews], [[], 1]);
+  await s.tap(100, RETEST);
+  s.flow.refusals.push({ ok: false, error: '저장 실패' });
+  assert.equal(await s.tap(100, RETEST_SURE), '저장 실패');
+  assert.equal(await s.tap(100, RETEST_SURE), undefined);
+  assert.deepEqual(s.flow.retests.at(-1), { runId: 'run1', nodeId: 'ship', visit: 1 });
+  assert.deepEqual(s.flow.approvals, []);
+});
+
+test('a preview that fails shows neither its reason nor a button that approves', async (t) => {
+  const failed: RoutineFailure = { ok: false, error: `${FOLDER} ${ADDRESS}` };
+  const s = await setup(t);
+  s.flow.unread.push(failed);
+  await s.open(s.newRun().asks('ship'));
+  assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST]);
+  assert.deepEqual([s.saved()[0].blockReason, s.saved()[0].seen], [['previewFailed'], undefined]);
+
+  s.flow.repo = repoOf({ remote: null, error: `${FOLDER} ${ADDRESS}` });
+  await s.tap(100, REREAD);
+  assert.deepEqual(s.saved()[0].blockReason, ['remoteUnread']);
+  s.flow.repo = repoOf();
+  await s.tap(100, REREAD);
+  assert.ok(s.saved()[0].seen);
+  s.flow.unread.push(failed);
+  await s.pressData(s.bot.button(100, PUSH).replace(/ok$/, 'reread'), 100);
+  assert.deepEqual([s.saved()[0].blockReason, s.saved()[0].seen, s.saved()[0].canApprove], [['previewFailed'], undefined, false]);
+  await s.tap(100, RETEST);
+  await s.tap(100, BACK);
+  assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST]);
+
+  const all = JSON.stringify([s.bot.sent, s.bot.edits, s.bot.answers, s.saved()]);
+  for (const word of ['secret', 'example.com', '첫 커밋']) assert.ok(!JSON.stringify(s.saved()).includes(word), word);
+  for (const word of ['secret', 'example.com']) assert.ok(!all.includes(word), word);
+});
+
+test('a push that the hub is too busy to read is sent later', async (t) => {
+  const s = await setup(t);
+  s.flow.unread.push(BUSY);
+  await s.open(s.newRun().asks('ship'));
+  assert.deepEqual([s.bot.sent, s.saved()[0].pendingSend, s.saved()[0].blockReason], [[], true, undefined]);
+  await s.restart();
+  assert.ok(s.labels(100)!.includes(PUSH));
+});
+
+for (const [name, act, shown] of [
+  ['approved', (run: FakeRun) => run.decide('approve'), /대시보드에서 승인함\.$/],
+  ['stopped', (run: FakeRun) => run.cancel(), /실행이 중단되어 승인을 마쳤습니다\.$/],
+  ['given another document', (run: FakeRun) => { Object.assign(run.run.steps.ship.pause!, { artifactVersion: 2 }); }, /진행하지 못했습니다/],
+] as const) {
+  test(`a push ${name} while its remotes are read is not asked for`, async (t) => {
+    const first = await setup(t);
+    const run = first.newRun();
+    const held = first.flow.holdPreview();
+    const opened = first.open(run.asks('ship'));
+    await held.reached;
+    act(run);
+    held.release();
+    await opened;
+    await settle();
+    assert.deepEqual([first.bot.sent, first.saved()[0].done], [[], true]);
+
+    const s = await pushing(t, { remote: null });
+    const again = s.flow.holdPreview();
+    const pressed = s.tap(100, REREAD);
+    await again.reached;
+    act(s.run);
+    again.release();
+    await pressed;
+    await settle();
+    assert.match(s.screen().html, shown);
+    assert.deepEqual([s.screen().keyboard, s.bot.edits.length, s.saved()[0].done], [null, 1, true]);
+  });
+}
+
+for (const next of [undefined, new FakeRoutineBot({ key: '1:222' })]) {
+  const change = next ? 'the chat is changed' : 'Telegram is turned off';
+  test(`nothing goes out when ${change} while the remotes are read at first`, async (t) => {
+    const s = await setup(t);
+    const held = s.flow.holdPreview();
+    const opened = s.open(s.newRun().asks('ship'));
+    await held.reached;
+    s.on.bot = next;
+    held.release();
+    await opened;
+    assert.deepEqual([s.bot.sent, next?.sent ?? [], s.saved()[0].seen], [[], [], undefined]);
+    assert.deepEqual([s.saved()[0].done, s.saved()[0].pendingSend], next ? [true, undefined] : [undefined, true]);
+    s.on.bot = s.bot;
+    await s.approvals.reconcile();
+    assert.equal(s.asked().length, next ? 0 : 1);
+  });
+
+  test(`the screen keeps what it was drawn from when ${change} while it is read again`, async (t) => {
+    const s = await sure(t);
+    const [button, before] = [s.bot.button(100, PUSH_SURE), s.saved()];
+    await s.restart();
+    const held = s.flow.holdPreview();
+    const edits = s.bot.edits.length;
+    const pressed = s.tap(100, BACK);
+    await held.reached;
+    s.on.bot = next;
+    held.release();
+    await pressed;
+    assert.equal(s.bot.edits.length, edits);
+    s.on.bot = s.bot;
+    if (next) {
+      assert.equal(s.saved()[0].done, true);
+    } else {
+      assert.deepEqual(s.saved(), before);
+      assert.equal(await s.pressData(button, 100), CHECKING);
+      assert.deepEqual(s.flow.approvals.map(({ input }) => input.seen), [seenOf(repoOf())]);
+      assert.match(s.screen().html, APPROVED_HERE);
+    }
+  });
+
+  test(`a second press is dropped when ${change} before its turn, its answer or another try`, async (t) => {
+    const turn = await pushing(t);
+    const edit = turn.bot.hold('edit');
+    const first = turn.tap(100, PUSH);
+    await edit.reached;
+    const queued = turn.pressData(turn.bot.button(100, PUSH_SURE), 100);
+    turn.on.bot = next;
+    edit.release();
+    await Promise.all([first, queued]);
+    assert.deepEqual(turn.flow.approvals, []);
+
+    const answering = await sure(t);
+    const answer = answering.bot.hold('answer');
+    const pressed = answering.tap(100, PUSH_SURE);
+    await answer.reached;
+    answering.on.bot = next;
+    answer.release();
+    await pressed;
+    assert.deepEqual([answering.flow.approvals, answering.bot.expired, answering.saved()[0].done], [[], [], next && true]);
+
+    const busy = await sure(t);
+    busy.flow.refusals.push(BUSY);
+    busy.on.wait = async () => { busy.on.bot = next; };
+    const edits = busy.bot.edits.length;
+    await busy.tap(100, PUSH_SURE);
+    assert.deepEqual([busy.flow.approvals.length, busy.bot.edits.length], [1, edits]);
+  });
+}
+
+test('another read that the hub is too busy for changes nothing but says so', async (t) => {
+  const s = await pushing(t, { remote: null });
+  const before = s.saved();
+  s.flow.repo = repoOf();
+  s.flow.unread.push(BUSY);
+  await s.tap(100, REREAD);
+  assert.match(s.screen().html, /잠시 뒤 다시 눌러 주세요$/);
+  assert.deepEqual(s.saved(), before);
+
+  // Without a preview there is no screen to say it on.
+  for (const open of [PUSH, FIX]) {
+    const lost = await pushing(t);
+    await lost.tap(100, open);
+    await lost.restart();
+    const saved = lost.saved();
+    const html = lost.screen().html;
+    lost.flow.unread.push(BUSY);
+    await lost.tap(100, BACK);
+    assert.deepEqual([lost.told(), lost.screen().html], [['잠시 뒤 다시 눌러 주세요'], html]);
+    assert.deepEqual(lost.saved(), saved);
+    await lost.tap(100, BACK);
+    assert.ok(lost.labels(100)!.includes(PUSH));
+  }
+});
+
+for (const [name, press] of [
+  ['going back', (s: Awaited<ReturnType<typeof sure>>) => s.tap(100, BACK)],
+  ['an outdated button', (s: Awaited<ReturnType<typeof sure>>) => s.pressData(s.bot.sent[0].keyboard![0][0].callback_data, 100)],
+] as const) {
+  test(`after a restart ${name} shows the first screen of what stands there now`, async (t) => {
+    const s = await sure(t);
+    const old = s.bot.button(100, PUSH_SURE);
+    s.flow.repo = repoOf({ head: 'head2', commits: [{ hash: 'fedcba9876543210', subject: '둘째 커밋' }] });
+    await s.restart();
+    await press(s);
+    assert.match(s.screen().html, /fedcba98 둘째 커밋/);
+    assert.doesNotMatch(s.screen().html, /첫 커밋/);
+    assert.deepEqual([s.saved()[0].view, s.saved()[0].seen], [{ at: 'start' }, seenOf(s.flow.repo)]);
+    assert.equal(await s.pressData(old, 100), CHANGED);
+    assert.equal(s.flow.approvals.length, 0);
+    await s.tap(100, PUSH);
+    assert.equal(s.flow.approvals.length, 0);
+    await s.tap(100, PUSH_SURE);
+    assert.deepEqual(s.flow.approvals.map(({ input }) => input.seen), [seenOf(s.flow.repo)]);
+  });
+}
+
+test('after a restart the first press reads again, and the second screen takes two more', async (t) => {
+  const s = await pushing(t);
+  await s.restart();
+  assert.equal(await s.tap(100, PUSH), CHECKING);
+  assert.ok(s.labels(100)!.includes(PUSH));
+  await s.tap(100, PUSH);
+  await s.tap(100, PUSH_SURE);
+  assert.match(s.screen().html, APPROVED_HERE);
+});
+
+test('after a restart the second press still counts once, for what was shown', async (t) => {
+  const s = await sure(t);
+  await s.restart();
+  const button = s.bot.button(100, PUSH_SURE);
+  assert.deepEqual(await Promise.all([s.pressData(button, 100), s.pressData(button, 100)]), [CHECKING, APPROVED]);
+  assert.deepEqual(s.flow.approvals.map(({ input }) => input.seen), [seenOf(repoOf())]);
+  assert.equal(s.flow.previews, 1);
+});
+
+test('after a restart a comment that waits is taken back with the way to the first screen', async (t) => {
+  const s = await pushing(t);
+  await s.restart();
+  await s.tap(100, FIX);
+  await s.tap(100, '구현 (기본)');
+  await s.reply(100);
+  const old = s.bot.button(101, SEND_BACK);
+  assert.equal(await s.tap(101, CANCEL), CHECKING);
+  assert.equal(s.bot.screen(101)!.keyboard, null);
+  assert.ok(s.labels(100)!.includes(PUSH));
+  await s.pressData(old, 101);
+  assert.deepEqual(s.flow.rejections, []);
+});
+
+for (const [name, refusals, shown, tries] of [
+  ['could not be saved', [{ ok: false, error: '허브에서 처리하지 못했습니다' }], /허브에서 처리하지 못했습니다$/, 1],
+  ['met a busy run', [BUSY, BUSY, BUSY, BUSY], /잠시 뒤 다시 눌러 주세요$/, 4],
+] as const) {
+  test(`an approval of a push that ${name} says so on the screen and can be pressed again`, async (t) => {
+    const s = await sure(t);
+    const [button, before] = [s.bot.button(100, PUSH_SURE), s.saved()];
+    s.flow.refusals.push(...refusals);
+    assert.equal(await s.pressData(button, 100), CHECKING);
+    assert.equal(s.flow.approvals.length, tries);
+    assert.match(s.screen().html, SURE);
+    assert.match(s.screen().html, shown);
+    assert.deepEqual([s.saved(), s.asked(), s.flow.previews], [before, [100], 1]);
+    await s.pressData(button, 100);
+    assert.match(s.screen().html, APPROVED_HERE);
+
+    const lost = await sure(t);
+    await lost.restart();
+    lost.flow.refusals.push(...refusals);
+    await lost.tap(100, PUSH_SURE);
+    assert.doesNotMatch(lost.screen().html, SURE);
+    assert.match(lost.screen().html, shown);
+    assert.deepEqual([lost.asked(), lost.told()], [[100], []]);
+    await lost.tap(100, PUSH);
+    await lost.tap(100, PUSH_SURE);
+    assert.match(lost.screen().html, APPROVED_HERE);
+  });
+}
+
+test('what has changed since it was shown is not approved, and has to be pressed twice anew', async (t) => {
+  for (const change of [{ head: 'head2' }, { remote: 'remote2' }, { targetId: 'target2' }]) {
+    const s = await sure(t);
+    const old = s.bot.button(100, PUSH_SURE);
+    s.flow.repo = repoOf(change);
+    await s.pressData(old, 100);
+    assert.match(s.screen().html, /저장소나 원격이 바뀌어 승인하지 않았습니다\.$/);
+    assert.equal(MOVED.test(s.screen().html), 'targetId' in change);
+    assert.deepEqual([s.labels(100), s.saved()[0].seen], [[PUSH, FIX, RETEST], seenOf(s.flow.repo)]);
+    assert.equal(await s.pressData(old, 100), CHANGED);
+    assert.equal(s.flow.approvals.length, 1);
+    await s.tap(100, PUSH);
+    await s.tap(100, PUSH_SURE);
+    assert.match(s.screen().html, APPROVED_HERE);
+  }
+});
+
+test('an approval refused for a change never counts later, even if the change is undone', async (t) => {
+  const s = await sure(t);
+  const old = s.bot.button(100, PUSH_SURE);
+  s.flow.repo = repoOf({ head: 'head2' });
+  s.flow.unread.push(BUSY);
+  await s.pressData(old, 100);
+  assert.deepEqual(s.told(), ['저장소나 원격이 바뀌어 승인하지 않았습니다.']);
+  assert.deepEqual([s.saved()[0].seen, s.saved()[0].canApprove], [undefined, false]);
+  s.flow.repo = repoOf();
+  assert.equal(await s.pressData(old, 100), CHANGED);
+  assert.equal(s.flow.approvals.length, 1);
+  assert.ok(s.labels(100)!.includes(PUSH));
+});
+
+test('another push target is warned of, also when it was not known in between', async (t) => {
+  const s = await pushing(t);
+  s.flow.repo = repoOf({ targetId: null });
+  await s.pressData(s.bot.button(100, PUSH).replace(/ok$/, 'reread'), 100);
+  assert.doesNotMatch(s.screen().html, MOVED);
+  assert.deepEqual([s.saved()[0].lastTargets, s.saved()[0].moved], [{ sample: 'target1' }, undefined]);
+  await s.restart();
+  s.flow.repo = repoOf({ targetId: 'target2' });
+  await s.tap(100, REREAD);
+  assert.match(s.screen().html, MOVED);
+  assert.deepEqual([s.saved()[0].lastTargets, s.saved()[0].moved], [{ sample: 'target2' }, ['sample']]);
+  s.flow.repo = repoOf();
+  await s.pressData(s.bot.button(100, PUSH).replace(/ok$/, 'reread'), 100);
+  assert.match(s.screen().html, MOVED);
+  await s.tap(100, PUSH);
+  assert.match(s.screen().html, MOVED);
+});
+
+test('what is saved of a push in another form than it was written cannot be approved', async (t) => {
+  const broken = [
+    { canApprove: undefined }, { canApprove: 'true' }, { truncated: undefined }, { truncated: true }, { seen: undefined }, { seen: [] }, { seen: {} },
+    { seen: { sample: { head: 'head1', remote: null, targetId: 'target1' } } }, { seen: { sample: { head: 'head1', remote: 'remote1' } } },
+  ];
+  for (const more of broken) {
+    const s = await sure(t);
+    fs.writeFileSync(s.file, JSON.stringify({ messages: [{ ...s.saved()[0], lastTargets: [], moved: 'sample', ...more }] }));
+    await s.restart();
+    assert.match((await s.tap(100, PUSH_SURE))!, BLOCKED, JSON.stringify(more));
+    assert.deepEqual(s.flow.approvals, []);
+    await s.tap(100, BACK);
+    assert.deepEqual([s.saved()[0].seen, s.saved()[0].moved], [seenOf(repoOf()), undefined]);
+  }
+});
+
+test('an edit that fails leaves no button that approves something else', async (t) => {
+  const s = await sure(t);
+  s.bot.fail('edit');
+  s.flow.refusals.push({ ok: false, error: '저장 실패' });
+  await s.tap(100, PUSH_SURE);
+  assert.doesNotMatch(s.screen().html, /저장 실패/);
+  await s.tap(100, PUSH_SURE);
+  assert.match(s.screen().html, APPROVED_HERE);
+
+  const other = await sure(t);
+  const old = other.bot.button(100, PUSH_SURE);
+  other.flow.repo = repoOf({ head: 'head2' });
+  other.bot.fail('edit');
+  await other.pressData(old, 100);
+  assert.match(other.screen().html, SURE);
+  assert.equal(await other.pressData(old, 100), CHANGED);
+  assert.ok(other.labels(100)!.includes(PUSH));
+  assert.equal(other.flow.approvals.length, 1);
 });
