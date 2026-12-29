@@ -398,6 +398,7 @@ Two-way messaging with Claude sessions via Telegram — text and images.
 - Reply to a notification → routed to the correct session. A notice of a [routine](#routines) is not passed on to a session: answer it with its buttons, by replying to a talk or to a change request, or in the dashboard
 - [Rule on the findings of a routine](#rule-on-findings-from-telegram) with buttons
 - [Approve and talk with a routine](#approve-and-talk-on-telegram) with buttons, in a private chat only; a group chat gets a notice without content
+- [Allow or deny Claude's permission requests](#permission-relay) with buttons. If the dashboard or the terminal answers first, or the session ends, the buttons disappear and the message shows the result: **Allowed**, **Denied**, **Resolved** (answered in the terminal, without saying which choice), or **Expired**. Buttons from before a hub restart are not changed automatically; pressing one shows **Expired** and removes the buttons. If Claude is still waiting, a new request message arrives
 - Send a new message → auto-delivered if 1 session, or pick from a list
 - Send photos from Telegram → downloaded and forwarded to Claude
 - Photo captions included as text alongside the image
