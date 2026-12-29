@@ -9,7 +9,7 @@ interface Call { api: string; body: any; signal?: AbortSignal }
 interface Shown { text: string; buttons: string[] }
 type Hold = (call: Call) => boolean;
 // A number is the status of a refusal. 'lost' means Telegram did what was asked, but the answer never came.
-type Trouble = number | 'lost' | 'offline' | Response;
+type Trouble = number | 'lost' | 'offline' | Response | Error;
 
 const S = 's1';
 // Not a timer: mocked timers would stop it as well.
@@ -27,6 +27,8 @@ function clock(t: any): (ms: number) => Promise<void> {
 
 const refusal = (status: number, description: string, parameters?: object) =>
   new Response(JSON.stringify({ ok: false, error_code: status, description, parameters }), { status });
+const cutOff = (status: number) =>
+  new Response(new ReadableStream({ start: (body) => body.error(new TypeError('terminated')) }), { status });
 const tooMany = (retryAfter: number) => refusal(429, 'Too Many Requests', { retry_after: retryAfter });
 
 // Stands in for Telegram: `screen` is what the chat shows, and a held call is applied only when it is released.
@@ -61,6 +63,7 @@ function setup(t: any, language: 'ko' | 'en' = 'ko') {
     if (how === undefined) return apply(call);
     if (typeof how === 'number') return new Response('refused', { status: how });
     if (how === 'offline') throw new TypeError('fetch failed');
+    if (how instanceof Error) throw how;
     if (how !== 'lost') return how;
     apply(call);
     throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
@@ -826,6 +829,55 @@ test('a bot started again retries again', async (t) => {
   await tick(2_000);
   await sending;
   assert.equal(count('sendMessage'), 2);
+});
+
+test('a refusal whose explanation cannot be read is still a refusal', async (t) => {
+  const { bot, offer, failNext, count } = setup(t);
+  failNext('sendMessage', cutOff(403));
+  await offer('r1');
+  assert.equal(count('sendMessage'), 1);
+  assert.equal(bot.hasOpenPermission(S, 'r1'), false);
+
+  await offer('r2');
+  await bot.markPermissionSending(S, 'r2');
+  failNext('editMessageText', cutOff(403));
+  await bot.reopenPermissionRequest(S, 'r2', 'timed out');
+  assert.equal(count('editMessageText'), 2);
+  assert.equal(bot.hasOpenPermission(S, 'r2'), false);
+});
+
+test('a sent message whose answer cannot be read is sent again', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, count } = setup(t);
+  failNext('sendMessage', cutOff(200));
+  const sending = offer();
+  await settle();
+  await tick(2_000);
+  await sending;
+  assert.equal(count('sendMessage'), 2);
+  assert.equal(bot.hasOpenPermission(S, 'r1'), true);
+});
+
+test('the bot token does not reach the log', async (t) => {
+  const { bot, failNext } = setup(t);
+  const token = '123456:AbC-d_e';
+  (bot as any).config.botToken = token;
+  const lines: string[] = [];
+  t.mock.method(console, 'error', (...args: unknown[]) => { lines.push(args.join(' ')); });
+  for (const written of [token, encodeURIComponent(token), encodeURIComponent(token).toLowerCase()]) {
+    const text = `no route to https://api.telegram.org/bot${written}/x, bot${written}`;
+    for (const trouble of [() => new Response(text, { status: 502 }), () => refusal(403, text), () => new TypeError(text)]) {
+      failNext('sendMessage', trouble());
+      await bot.sendNotification(S, 'proj', 'T', 'm');
+      failNext('editMessageText', trouble());
+      await bot.editRoutine(100, 'x', null);
+    }
+  }
+  assert.equal(lines.length, 18);
+  for (const line of lines) {
+    assert.match(line, /no route to https:\/\/api\.telegram\.org\/bot<token>\/x, bot<token>$/);
+    assert.doesNotMatch(line, /AbC-d_e/i);
+  }
 });
 
 test('other messages are neither sent again nor edited again', async (t) => {

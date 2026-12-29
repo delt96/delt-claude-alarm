@@ -152,7 +152,8 @@ interface TelegramFailure {
 type SendResult = { ok: true; message: SentMessage } | TelegramFailure;
 
 async function readFailure(res: Response): Promise<TelegramFailure> {
-  const text = await res.text();
+  // The status alone tells a refusal from an outage, also when the connection breaks off before the explanation.
+  const text = await res.text().catch(() => '');
   let body: { description?: unknown; parameters?: { retry_after?: unknown } } | null = null;
   try {
     body = JSON.parse(text);
@@ -174,8 +175,12 @@ const thrownFailure = (err: unknown): TelegramFailure => {
   return { ok: false, description: message, ...(aborted ? { aborted } : { network: true }) };
 };
 
-const failureText = ({ status, description, aborted }: TelegramFailure): string =>
-  status !== undefined ? `failed: ${status} ${description}` : `${aborted ? 'timeout' : 'error'}: ${description}`;
+// A proxy or fetch itself may quote the URL of the request, which has the token in it.
+const failureText = ({ status, description, aborted }: TelegramFailure, botToken: string): string => {
+  const text = status !== undefined ? `failed: ${status} ${description}` : `${aborted ? 'timeout' : 'error'}: ${description}`;
+  const forms = [botToken, encodeURIComponent(botToken)].map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return botToken ? text.replace(new RegExp(forms.join('|'), 'gi'), '<token>') : text;
+};
 
 /** How long to wait before trying again, or undefined when that is of no use or was done often enough. */
 const retryDelay = ({ status, retryAfterSec, network, aborted }: TelegramFailure, retries: number): number | undefined => {
@@ -399,7 +404,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
     } catch (err) {
       failure = thrownFailure(err);
     }
-    logger.warn(`Telegram sendMessage ${failureText(failure)}`);
+    logger.warn(`Telegram sendMessage ${failureText(failure, this.config.botToken)}`);
     return failure;
   }
 
@@ -1398,7 +1403,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
     } catch (err) {
       failure = thrownFailure(err);
     }
-    logger.warn(`Telegram editMessageText ${failureText(failure)}`);
+    logger.warn(`Telegram editMessageText ${failureText(failure, this.config.botToken)}`);
     return failure;
   }
 
