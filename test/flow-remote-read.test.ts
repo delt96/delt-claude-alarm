@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net, { type AddressInfo } from 'node:net';
 import path from 'node:path';
-import { pushOf, readRemote, readTarget } from '../src/flow/remote.js';
+import { pushOf, readRemote, readTarget, targetIdOf } from '../src/flow/remote.js';
 import { snapshotRepo } from '../src/flow/worktree.js';
 import { git } from './helpers/flow-worktree-fixture.js';
 import { refusingServer, setupRemote } from './helpers/flow-remote-fixture.js';
@@ -66,6 +66,64 @@ test('a remote or a branch that is not there is an error, not an exception', asy
   assert.equal((await readRemote(fx.wt, { remote: 'origin', branch: 'gone' })).ok, false, 'ls-remote also lists names that only end the same');
   const missing = await readRemote(fx.wt, { remote: path.join(fx.dir, 'nowhere.git'), branch: 'main' });
   assert.ok(!missing.ok && missing.error);
+});
+
+test('where a push goes has an id only when it is the one place that is read', async (t) => {
+  const fx = await setupRemote(t);
+  const config = (...args: string[]) => git(fx.source, 'config', ...args);
+  const idOf = (url: string) => {
+    config('--replace-all', 'remote.origin.url', url);
+    return targetIdOf(fx.wt, fx.target);
+  };
+  const id = await targetIdOf(fx.wt, fx.target);
+  assert.match(id!, /^[0-9a-f]{64}$/);
+  const other = path.join(fx.dir, 'other.git');
+  config('remote.origin.pushurl', other);
+  assert.equal(await targetIdOf(fx.wt, fx.target), null, 'pushed elsewhere');
+  config('remote.origin.pushurl', fx.bare);
+  assert.equal(await targetIdOf(fx.wt, fx.target), id, 'the same place given twice');
+  config('--add', 'remote.origin.pushurl', other);
+  assert.equal(await targetIdOf(fx.wt, fx.target), null, 'pushed to two places');
+  config('--unset-all', 'remote.origin.pushurl');
+  config('--add', 'remote.origin.url', other);
+  assert.equal(await targetIdOf(fx.wt, fx.target), null, 'two addresses');
+
+  const short = await idOf('short:x.git');
+  config('url.https://example.invalid/.insteadOf', 'short:');
+  assert.notEqual(await targetIdOf(fx.wt, fx.target), short);
+  assert.equal(await targetIdOf(fx.wt, fx.target), await idOf('https://example.invalid/x.git'));
+  config('url.https://push.invalid/.pushInsteadOf', 'https://example.invalid/');
+  assert.equal(await targetIdOf(fx.wt, fx.target), null, 'a rewritten address for pushes');
+
+  config('--unset-all', 'remote.origin.url');
+  assert.equal(await targetIdOf(fx.wt, fx.target), null);
+  assert.equal(await targetIdOf(path.join(fx.dir, 'nowhere'), fx.target), null);
+});
+
+test('the id of a push target holds no password, and tells the users of ssh apart', async (t) => {
+  const fx = await setupRemote(t);
+  const idOf = (url: string) => {
+    git(fx.source, 'config', 'remote.origin.url', url);
+    return targetIdOf(fx.wt, fx.target);
+  };
+  const idsOf = async (urls: string[]) => {
+    const ids: Array<string | null> = [];
+    for (const url of urls) ids.push(await idOf(url));
+    return ids;
+  };
+  const same = async (urls: string[]) => {
+    const ids = await idsOf(urls);
+    assert.ok(ids.every((one) => one !== null && one === ids[0]), urls.join(' '));
+    return ids[0];
+  };
+  const https = await same(['', 'token@', 'user:token@', 'other:p@ss@'].map((login) => `https://${login}example.invalid/x.git`));
+  const ssh = await same(['', ':one', ':t@o'].map((password) => `ssh://me${password}@example.invalid:22/x.git`));
+  const others = await idsOf([
+    'https://example.invalid/y.git', 'ssh://you@example.invalid:22/x.git', 'ssh://you:one@example.invalid:2222/x.git', 'ssh://example.invalid:22/x.git',
+    'me@example.invalid:x.git', 'you@example.invalid:x.git',
+  ]);
+  assert.equal(new Set([https, ssh, ...others]).size, 8);
+  assert.ok(!others.includes(null));
 });
 
 test('a remote that never answers ends as unread', async (t) => {

@@ -28,7 +28,7 @@ import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import { photosOf, photosSection, type PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
-import { confirmSeen, pushPreview, type PushPreview, type Seen } from './push-preview.js';
+import { confirmSeen, pushPreview, type PushPreview, type SeenInput } from './push-preview.js';
 import { remoteOps, type RemoteOps } from './remote.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
 import { RunQuestions, isAsking, isOpenQuestion, type QuestionInput } from './run-questions.js';
@@ -108,8 +108,8 @@ export type DecisionInput = {
   rulings?: Record<string, 'fix' | 'keep'>;
   photos?: string[];
   // Of an approval before a push: what the screen showed of each repository.
-  seen?: Seen;
-  // Set by the hub for a ruling that came over Telegram; the dashboard cannot send it.
+  seen?: SeenInput;
+  // Set by the hub for an answer that came over Telegram; the dashboard cannot send it.
   via?: 'telegram';
 };
 
@@ -240,6 +240,7 @@ const DEFAULT_WORKTREE: WorktreeOps = {
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const bad = (message: string) => new FlowError('bad_request', message);
 const conflict = (message: string) => new FlowError('conflict', message);
+const busy = (message: string) => new FlowError('conflict', message, undefined, 'busy');
 const nodeOf = (def: FlowDefinition, id: string) => def.nodes.find((n) => n.id === id);
 const accessOf = ({ writes, job }: { writes: boolean; job?: unknown }): Access => (!writes ? 'read' : job ? 'job' : 'implement');
 const attemptsOf = (run: FlowRun) => Object.values(run.steps).flatMap((s) => s.attempts);
@@ -907,7 +908,7 @@ export class FlowEngine extends EventEmitter {
     return [this.creating, this.busy, this.loops, this.conductorQueue, this.judgments, this.calls].some((work) => work.size > 0);
   }
 
-  async chatSend(runId: string, nodeId: string, text: string, visit?: number, photoIds?: string[]): Promise<void> {
+  async chatSend(runId: string, nodeId: string, text: string, visit?: number, photoIds?: string[], via?: 'telegram'): Promise<void> {
     const release = this.acquire(runId);
     try {
       const run = this.openRun(runId);
@@ -920,7 +921,7 @@ export class FlowEngine extends EventEmitter {
       this.withCopies(runId, photos, () => this.write(runId, (r) => {
         const s = r.steps[nodeId];
         r.chat.push({
-          nodeId, role: 'user', text: isBlank(text) ? '' : text, at: this.deps.now(), attemptId: '', ...(photos.length > 0 && { photos }),
+          nodeId, role: 'user', text: isBlank(text) ? '' : text, at: this.deps.now(), attemptId: '', ...(photos.length > 0 && { photos }), ...(via && { via }),
         });
         delete s.pause;
         s.status = 'running';
@@ -934,7 +935,7 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  async chatConfirm(runId: string, nodeId: string, visit?: number): Promise<void> {
+  async chatConfirm(runId: string, nodeId: string, visit?: number, via?: 'telegram'): Promise<void> {
     const release = this.acquire(runId);
     try {
       const run = this.openRun(runId);
@@ -948,7 +949,7 @@ export class FlowEngine extends EventEmitter {
         delete s.pause;
         s.status = 'running';
         r.status = 'running';
-        r.decisions.push({ nodeId, visit: pause.visit, action: 'confirm', active: true, at: this.deps.now() });
+        r.decisions.push({ nodeId, visit: pause.visit, action: 'confirm', active: true, at: this.deps.now(), ...(via && { via }) });
       });
       if (problems.length > 0) this.pauseStep(runId, nodeId, { kind: 'failure', error: problems.join('\n'), permission: true });
       else this.wake(runId);
@@ -967,7 +968,7 @@ export class FlowEngine extends EventEmitter {
       }
       // The run stays held until the approval is saved, so that of two at once the other is refused.
       const seen = await confirmSeen({ wt: this.wt, remote: this.remote }, run, d.seen);
-      if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
+      if (this.stopped) throw busy('작업 루틴 엔진이 멈춰 있음');
       this.decideNow(runId, { ...d, seen });
     } finally {
       release();
@@ -1314,6 +1315,7 @@ export class FlowEngine extends EventEmitter {
     const record = withoutUndefined({
       nodeId: d.nodeId, visit: d.visit, action: d.action, artifactVersion: d.artifactVersion, ...sent, by,
     });
+    const via = d.via && { via: d.via };
     const consume = (r: FlowRun, extra: Partial<FlowRun['decisions'][number]> = {}) => {
       if (!by) this.logPersonNext(r, d.nodeId, pause, d.action);
       delete r.steps[d.nodeId].pause;
@@ -1345,7 +1347,7 @@ export class FlowEngine extends EventEmitter {
         if (resumeBlocked()) return;
         const seen = pushJobAfter(run.definition, d.nodeId) === null ? undefined : d.seen;
         this.write(runId, (r) => {
-          consume(r, seen && { seen });
+          consume(r, { ...(seen && { seen }), ...via });
           const s = r.steps[d.nodeId];
           s.status = 'done';
           s.endedAt = this.deps.now();
@@ -1362,7 +1364,7 @@ export class FlowEngine extends EventEmitter {
         const problem = this.reworkTargetProblem(run, d.nodeId, target);
         if (problem) throw bad(problem);
         if (resumeBlocked()) return;
-        const rejection = { ...record, reworkTo: target, artifactId: pause.artifactId, ...(photos.length > 0 && { photos }) };
+        const rejection = { ...record, reworkTo: target, artifactId: pause.artifactId, ...(photos.length > 0 && { photos }), ...via };
         this.withCopies(runId, photos, () => this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target!, rejection)));
         this.deps.photos.dropPending(photos);
         break;
@@ -1435,7 +1437,7 @@ export class FlowEngine extends EventEmitter {
         if (pause.kind !== 'conductor_ask') throw bad('지휘자 질문 정지가 아님');
         const rulings = rulingsOf(d.rulings, pause.findings);
         const { items, fix: fixes, repeats } = settleRulings(pause.findings, pause.rulings, rulings);
-        const answer = { rulings, ...(repeats > 0 && { repeats }), ...(d.via && { via: d.via }) };
+        const answer = { rulings, ...(repeats > 0 && { repeats }), ...via };
         // Read before the write: reworkInPlace puts away the review document that counts the round.
         const round = roundOf(run, d.nodeId, pause.taskId);
         const keepRuling = (r: FlowRun) => saveRulings(r.steps[d.nodeId], { items, by: '사람', round, taskId: pause.taskId });
@@ -1566,7 +1568,7 @@ export class FlowEngine extends EventEmitter {
         const target = retestJobBefore(run.definition, d.nodeId);
         if (target === null) throw bad('이 앞에 합치고 테스트하는 AI 작업 단계가 없음');
         if (resumeBlocked()) return;
-        this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target, { ...record, reworkTo: target, ...askedOf(step.job) }));
+        this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target, { ...record, reworkTo: target, ...askedOf(step.job), ...via }));
         break;
       }
       case 'commit_changes': {
@@ -3562,8 +3564,8 @@ export class FlowEngine extends EventEmitter {
   }
 
   private acquire(runId: string): () => void {
-    if (this.stopped) throw conflict('작업 루틴 엔진이 멈춰 있음');
-    if (this.busy.has(runId)) throw conflict('같은 실행의 다른 요청을 처리하는 중');
+    if (this.stopped) throw busy('작업 루틴 엔진이 멈춰 있음');
+    if (this.busy.has(runId)) throw busy('같은 실행의 다른 요청을 처리하는 중');
     this.busy.add(runId);
     return () => this.busy.delete(runId);
   }

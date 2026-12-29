@@ -2,11 +2,13 @@
 import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import type { FlowError } from '../src/flow/errors.js';
 import { remoteOps } from '../src/flow/remote.js';
 import type { FlowRun } from '../src/flow/types.js';
 import { deferred, linearDef, rejectsWith } from './helpers/flow-engine-fixture.js';
 import {
-  approvalOf, implementNode, jobNode, jobPause, seenIn, setupJob, solve, type JobFixture, type Seen,
+  approvalOf, elsewhere, implementNode, jobNode, jobPause, put, seenIn, setupJob, solve, type JobFixture, type Seen,
 } from './helpers/flow-job-fixture.js';
 import { commitFile, git, restartMulti } from './helpers/flow-multi-fixture.js';
 
@@ -14,8 +16,18 @@ const APPROVE = { id: 'approve', kind: 'approve', approve: { reworkTo: 'implemen
 const NO_MERGE = linearDef('no-merge', [implementNode(), { ...APPROVE }, jobNode('push', true)], [['approve', 'implement']]);
 const NO_PUSH = linearDef('no-push', [implementNode(), jobNode('test', false), { ...APPROVE }], [['approve', 'implement']]);
 
-const approve = (fx: JobFixture, seen?: unknown) =>
-  fx.decide('approve', 'approve', { artifactVersion: approvalOf(fx.run()).artifactVersion, ...(seen !== undefined && { seen: seen as Seen }) });
+const approve = (fx: JobFixture, seen?: unknown, via?: 'telegram') =>
+  fx.decide('approve', 'approve', { artifactVersion: approvalOf(fx.run()).artifactVersion, ...(seen !== undefined && { seen: seen as Seen }), via });
+/** What Telegram sends back with an approval */
+const seenWithTarget = async (fx: JobFixture): Promise<Seen> =>
+  Object.fromEntries((await fx.preview()).repos.map(({ repoId, head, remote, targetId }) => [repoId, { head, remote, targetId: targetId! }]));
+const refusal = async (...args: Parameters<typeof rejectsWith>) => (await rejectsWith(...args) as FlowError).reason;
+/** Another bare remote of be, at the same commits */
+function twinOf(fx: JobFixture): string {
+  const twin = path.join(fx.root, 'remotes', 'twin.git');
+  git(fx.root, 'clone', '-q', '--bare', git(fx.wt('be'), 'remote', 'get-url', 'origin'), twin);
+  return twin;
+}
 const approvals = (run: FlowRun) => run.decisions.filter(({ action }) => action === 'approve');
 const named = (commits: Array<{ subject: string }>) => commits.map(({ subject }) => subject);
 
@@ -25,19 +37,19 @@ describe('a push is approved as it was seen', { concurrency: 4 }, () => {
     const { pause } = (await fx.runTo('test')).steps.approve;
     const seen = seenIn(await fx.preview());
     assert.deepEqual(seen, { be: { head: fx.head('be'), remote: fx.remoteHead('be') }, fe: { head: fx.head('fe'), remote: fx.remoteHead('fe') } });
-    for (const wrong of [undefined, {}, { be: seen.be }, { ...seen, more: seen.be }, { ...seen, be: { head: seen.be.head } }, { ...seen, be: null }, []]) {
-      await rejectsWith(approve(fx, wrong), 'bad_request', /본 내용/);
+    for (const wrong of [undefined, {}, { be: seen.be }, { ...seen, more: seen.be }, { ...seen, be: { head: seen.be.head } }, { ...seen, be: null }, { ...seen, be: { ...seen.be, targetId: null } }, []]) {
+      assert.equal(await refusal(approve(fx, wrong), 'bad_request', /본 내용/), undefined);
     }
     fx.teammate('be');
-    await rejectsWith(approve(fx, seen), 'conflict', /be/);
+    assert.equal(await refusal(approve(fx, seen), 'conflict', /be/), 'changed');
     const now = seenIn(await fx.preview());
     fx.commit('fe', 'later.txt');
-    await rejectsWith(approve(fx, now), 'conflict', /fe/);
+    assert.equal(await refusal(approve(fx, now), 'conflict', /fe/), 'changed');
     assert.deepEqual([fx.run().steps.approve.pause, approvals(fx.run())], [pause, []]);
 
     const last = seenIn(await fx.preview());
     await approve(fx, last);
-    assert.deepEqual(approvals(fx.run()).map((d) => d.seen), [last]);
+    assert.deepEqual(approvals(fx.run()).map((d) => [d.seen, 'via' in d]), [[last, false]]);
   });
 
   test('of two approvals at once one counts', async (t) => {
@@ -47,7 +59,7 @@ describe('a push is approved as it was seen', { concurrency: 4 }, () => {
     const results = await Promise.allSettled([approve(fx, seen), approve(fx, seen)]);
     assert.deepEqual(results.map(({ status }) => status).sort(), ['fulfilled', 'rejected']);
     const refused = results.find((result) => result.status === 'rejected')!;
-    assert.equal(refused.reason.code, 'conflict');
+    assert.deepEqual([refused.reason.code, refused.reason.reason, refused.reason.details], ['conflict', 'busy', undefined]);
     assert.equal(approvals(fx.run()).length, 1);
   });
 
@@ -87,11 +99,12 @@ describe('a push is approved as it was seen', { concurrency: 4 }, () => {
     const { pause } = (await fx.runTo('test')).steps.approve;
     const seen = seenIn(await fx.preview());
     held = true;
-    const answer = rejectsWith(approve(fx, seen), 'conflict');
+    const answer = refusal(approve(fx, seen), 'conflict');
     await reading.promise;
     const stopping = fx.engine.stop();
     go.resolve();
-    await Promise.all([answer, stopping]);
+    assert.deepEqual([await answer, await refusal(approve(fx, seen), 'conflict')], ['busy', 'busy']);
+    await stopping;
     const next = restartMulti(t, fx);
     await next.engine.recover();
     const run = next.get(fx.run().id);
@@ -114,6 +127,117 @@ describe('a push is approved as it was seen', { concurrency: 4 }, () => {
     await approve(fx, seenIn(preview));
     assert.equal(jobPause(await fx.goOn('push'), 'push').why, 'stopped');
     assert.match(fx.jobCalls().at(-1)!.brief, /\| 확인 못 함 \| 커밋 1개 \|/);
+  });
+
+  for (const [what, option] of [['the address of a remote', []], ['only the address for pushes', ['--push']]] as const) {
+    test(`once ${what} is another one, an approval that names the target is refused`, async (t) => {
+      const fx = setupJob(t, { repoIds: ['be'] });
+      const { pause } = (await fx.runTo('test')).steps.approve;
+      const seen = await seenWithTarget(fx);
+      assert.ok(Object.values(seen).every(({ targetId }) => typeof targetId === 'string'));
+      git(fx.wt('be'), 'remote', 'set-url', ...option, 'origin', twinOf(fx));
+      assert.equal(await refusal(approve(fx, seen), 'conflict', /바뀌어 승인하지 않음: be\./), 'changed');
+      assert.deepEqual([fx.run().steps.approve.pause, approvals(fx.run())], [pause, []]);
+
+      // The dashboard names no target.
+      const plain = seenIn(await fx.preview());
+      await approve(fx, plain);
+      assert.deepEqual(approvals(fx.run()).map((d) => d.seen), [plain]);
+    });
+  }
+
+  test('an approval that names the target is recorded without it', async (t) => {
+    const fx = setupJob(t);
+    await fx.runTo('test');
+    await approve(fx, await seenWithTarget(fx));
+    assert.deepEqual(Object.values(approvals(fx.run())[0].seen!).map((one) => Object.keys(one)), [['head', 'remote'], ['head', 'remote']]);
+  });
+
+  test('a remote that is pushed to elsewhere has no target to name', async (t) => {
+    const fx = setupJob(t);
+    await fx.runTo('test');
+    const twin = twinOf(fx);
+    git(fx.wt('be'), 'remote', 'set-url', '--push', 'origin', twin);
+    const targets = async () => (await fx.preview()).repos.map(({ repoId, status, targetId }) => [repoId, status, targetId === null]);
+    assert.deepEqual(await targets(), [['be', 'not_pushed', true], ['fe', 'none', false]]);
+    git(fx.wt('be'), 'remote', 'set-url', '--push', '--add', 'origin', fx.paths.be);
+    assert.deepEqual(await targets(), [['be', 'not_pushed', true], ['fe', 'none', false]], 'two of them');
+    git(fx.wt('be'), 'config', '--unset-all', 'remote.origin.pushurl');
+    git(fx.wt('be'), 'remote', 'set-url', '--push', 'origin', twin);
+
+    const plain = seenIn(await fx.preview());
+    git(fx.wt('be'), 'push', '-q', twin, 'HEAD:refs/heads/main');
+    for (const targetId of ['', 'any', (await seenWithTarget(fx)).fe.targetId!]) {
+      assert.equal(await refusal(approve(fx, { ...plain, be: { ...plain.be, targetId } }), 'conflict', /be/), 'changed');
+    }
+    await approve(fx, plain);
+    assert.deepEqual(approvals(fx.run()).map((d) => d.seen), [plain]);
+  });
+
+  test('an address that changes while the remote is read leaves the preview without a target', async (t) => {
+    let during = () => {};
+    const fx = setupJob(t, { repoIds: ['be'], remote: { readRemote: async (...args) => {
+      const read = await remoteOps.readRemote(...args);
+      during();
+      return read;
+    } } });
+    await fx.runTo('test');
+    const twin = twinOf(fx);
+    during = () => { git(fx.wt('be'), 'remote', 'set-url', 'origin', twin); };
+    const [be] = (await fx.preview()).repos;
+    assert.deepEqual([be.targetId, be.remote], [null, fx.remoteHead('be')]);
+    assert.notEqual((await fx.preview()).repos[0].targetId, null);
+  });
+
+  test('the preview opens without an address to read', async (t) => {
+    const fx = setupJob(t);
+    await fx.runTo('test');
+    git(fx.wt('be'), 'config', '--unset-all', 'remote.origin.url');
+    const { repos: [be, fe] } = await fx.preview();
+    assert.deepEqual([be.targetId, be.remote, be.status, be.commits.length], [null, null, 'unread', 1]);
+    assert.notEqual(fe.targetId, null);
+  });
+
+  test('changes left in the folder and a folder on another branch refuse as changed, the preview gives no reason', async (t) => {
+    const fx = setupJob(t);
+    const { pause } = (await fx.runTo('test')).steps.approve;
+    const seen = seenIn(await fx.preview());
+    put(fx.wt('be'), 'left.txt');
+    assert.equal(await refusal(approve(fx, seen), 'conflict', /커밋하지 않은 변경이 있음: left\.txt/), 'changed');
+    git(fx.wt('be'), 'clean', '-qf');
+    elsewhere(fx.wt('fe'));
+    const refused = await rejectsWith(approve(fx, seen), 'conflict') as FlowError;
+    const unread = await rejectsWith(fx.preview(), 'conflict') as FlowError;
+    assert.deepEqual([refused.reason, refused.details, unread.reason], ['changed', undefined, undefined]);
+    assert.equal(refused.message, unread.message);
+    assert.deepEqual([fx.run().steps.approve.pause, approvals(fx.run())], [pause, []]);
+  });
+
+  test('an approval that cannot be saved gives no reason, and can be given again', async (t) => {
+    const fx = setupJob(t, { repoIds: ['be'] });
+    const { pause } = (await fx.runTo('test')).steps.approve;
+    const seen = await seenWithTarget(fx);
+    const broken = t.mock.method(fx.store, 'update', () => { throw new Error('disk full'); });
+    await assert.rejects(approve(fx, seen), (err: FlowError) => err.message === 'disk full' && err.reason === undefined);
+    broken.mock.restore();
+    assert.deepEqual([fx.run().steps.approve.pause, approvals(fx.run())], [pause, []]);
+    await approve(fx, seen);
+    assert.equal(approvals(fx.run()).length, 1);
+  });
+
+  test('only what came over Telegram is recorded so', async (t) => {
+    const fx = setupJob(t, { repoIds: ['be'] });
+    approvalOf(await fx.runTo('test'));
+    await fx.decide('approve', 'job_retest');
+    const { artifactVersion } = approvalOf(await fx.goOn('test'));
+    await fx.decide('approve', 'reject', { artifactVersion, comment: '고쳐라', via: 'telegram' });
+    approvalOf(await fx.goOn('test'));
+    fx.acts.push = () => ({ status: 'stopped', reason: '물어볼 것' });
+    await approve(fx, await seenWithTarget(fx), 'telegram');
+    jobPause(await fx.goOn('push'), 'push');
+    await fx.decide('push', 'job_retest', { via: 'telegram' });
+    assert.deepEqual(fx.run().decisions.map((d) => [d.action, 'via' in d ? d.via : 'none']),
+      [['job_retest', 'none'], ['reject', 'telegram'], ['approve', 'telegram'], ['job_retest', 'telegram']]);
   });
 
   test('an approval with no push after it needs nothing seen', async (t) => {

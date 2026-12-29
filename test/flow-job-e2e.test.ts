@@ -207,7 +207,8 @@ test('runs saved by 1.25.0, which have no AI task, keep their cards, documents a
     path: STEPS.map(([stepId, label, kind], i) => ({ id: stepId, label, kind, fill: fills[i] })), shown: true, ...rest,
   });
   const done = (run: FlowRun) => cardOf(run, STEPS.map(() => 'done'), { status: 'done', current: null, finishedAt: run.finishedAt, waits: [] });
-  const waits = [{ key: '2', kind: 'approve', nodeId: 'approve', since: 1137 }];
+  const { visit, artifactId, artifactVersion } = saved.find(({ id }) => id === 'old-waiting')!.steps.approve.pause as Extract<Pause, { kind: 'approve' }>;
+  const waits = [{ key: '2', kind: 'approve', nodeId: 'approve', since: 1137, approval: { visit, artifactId, artifactVersion } }];
   const expected: Record<string, object> = Object.fromEntries(saved.map((run) => [run.id, run.id === 'old-waiting'
     ? cardOf(run, ['done', 'done', 'wait', 'todo', 'todo', 'todo'], { status: 'awaiting', current: 'approve', waits }) : done(run)]));
   const cards: FlowCard[] = (await fx.get(RUNS)).json.runs;

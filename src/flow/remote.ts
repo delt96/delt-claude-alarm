@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { processTreeKiller } from './agents.js';
 import type { RepoPush, RepoTarget, RunRepo } from './types.js';
 import { branchCommits, git, gitOnce, isAncestor, listCommits, retryHalfWritten, type CommitLine } from './worktree.js';
@@ -15,6 +16,11 @@ type Merged = Pick<RunRepo, 'baseCommit' | 'mergedUpstream'>;
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 // Git takes only the password out of the URLs it names, and a token often stands in the place of the user.
 const withoutLogins = (text: string) => text.replace(/:\/\/[^\s/]*@/g, '://');
+
+// For telling addresses apart, not for showing them. Over SSH another user can mean another repository, so only the password goes.
+const withoutSecrets = (url: string) => (/^https?:\/\//i.test(url)
+  ? url.replace(/^([^/]*\/\/)[^/?#]*@/, '$1')
+  : url.replace(/^([^/]*:\/\/[^/:]*):[^/]*@/, '$1@'));
 
 // Exit 1 is how these commands say "there is none"; anything else is a failure.
 async function orNull(run: Promise<string>): Promise<string | null> {
@@ -43,6 +49,24 @@ export async function readTarget(repoPath: string): Promise<RepoTarget | null> {
       + 'git remote add로 원격을 등록하고 git branch --set-upstream-to로 그 원격의 브랜치를 따르게 해야 함');
   }
   return { remote, branch: merge.slice(BRANCH_REF.length) };
+}
+
+/**
+ * Tells where a push to the remote goes from any other place, without holding the address. null where that is not known, or where
+ * the commits read from the remote need not be those of the place pushed to.
+ */
+export async function targetIdOf(worktree: string, { remote }: RepoTarget): Promise<string | null> {
+  try {
+    const [read, push] = await Promise.all([[], ['--push']].map(async (which) => {
+      const urls = (await git(worktree, 'remote', 'get-url', ...which, '--all', '--', remote)).split('\n').slice(0, -1);
+      // Git gives the name itself for a remote that has no address.
+      return urls.length === 1 && urls[0] && urls[0] !== remote ? withoutSecrets(urls[0]) : null;
+    }));
+    return read !== null && read === push ? createHash('sha256').update(read).digest('hex') : null;
+  } catch {
+    // Not logged: the error of Git can name the address.
+    return null;
+  }
 }
 
 // GIT_SSH_COMMAND takes the place of what the user has set, so the option that forbids questions is added to that.
@@ -317,6 +341,7 @@ export function aheadOf(worktree: string, commit: string, than: string[]): Promi
 export type RemoteOps = {
   readTarget: typeof readTarget;
   readRemote: typeof readRemote;
+  targetIdOf: typeof targetIdOf;
   runCommits: typeof runCommits;
   changeBase: typeof changeBase;
   nextUpstream: typeof nextUpstream;
@@ -329,5 +354,5 @@ export type RemoteOps = {
 };
 
 export const remoteOps: RemoteOps = {
-  readTarget, readRemote, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf, trackedCommit, remoteChanges, revivedCommits,
+  readTarget, readRemote, targetIdOf, runCommits, changeBase, nextUpstream, pushOf, mergeWork, aheadOf, trackedCommit, remoteChanges, revivedCommits,
 };

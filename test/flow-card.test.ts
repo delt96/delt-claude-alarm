@@ -84,6 +84,12 @@ test('a wait for a ruling says the round and how many are new', () => {
   assert.equal(flowCard(stopped({ visit: 9, kind: 'failure', error: 'x' })).waits[0].ruling, undefined);
 });
 
+test('a wait for an approval names the document it is about', () => {
+  assert.deepEqual(flowCard(stopped({ visit: 9, since: 30, kind: 'approve', artifactId: 'plan1', artifactVersion: 2 })).waits,
+    [{ key: '9', kind: 'approve', nodeId: 'implement', since: 30, approval: { visit: 9, artifactId: 'plan1', artifactVersion: 2 } }]);
+  assert.equal('approval' in flowCard(stopped({ visit: 9, kind: 'failure', error: 'x' })).waits[0], false);
+});
+
 test('a stop of an AI task says why, and nothing the AI wrote', () => {
   const definition = linearDef('flow', [{ id: 'finish', kind: 'job', job: { push: true } }]);
   const waitOf = (pause: Pause) => {
