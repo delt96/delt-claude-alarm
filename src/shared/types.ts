@@ -19,6 +19,9 @@ export type AgentKind = 'claude' | 'codex' | 'agy';
 
 export type MessageSource = 'dashboard' | 'telegram' | 'api';
 
+/** `sending`: the channel has the verdict and its delivery is not confirmed yet. */
+export type PermissionVerdictResult = 'confirmed' | 'sending' | 'rejected';
+
 export interface PermissionChoice {
   id: string;
   label: string;
@@ -65,6 +68,8 @@ export interface SessionInfo {
   contextTokens?: number;
   contextTokensDelta?: number;
   control?: SessionControlState;
+  /** The channel reports each permission verdict's delivery with `permission_delivery`. */
+  permissionDelivery?: boolean;
 }
 
 export interface QuestionOption {
@@ -129,7 +134,9 @@ export type ChannelMessage =
   | { type: 'reply_from_session'; sessionId: string; content: string; timestamp: number }
   /** `restored`: the channel server sent it again after a reconnect. */
   | ({ type: 'permission_request'; restored?: true } & PendingPermission)
-  | { type: 'permission_response'; sessionId: string; requestId: string; behavior?: 'allow' | 'deny'; choiceId?: string }
+  | { type: 'permission_response'; sessionId: string; requestId: string; behavior?: 'allow' | 'deny'; choiceId?: string; attemptId?: string }
+  | { type: 'permission_delivery'; sessionId: string; requestId: string; attemptId?: string; ok: boolean; reason?: string }
+  | { type: 'permission_rejected'; sessionId: string; requestId: string; reason: string }
   | { type: 'permission_resolved'; sessionId: string; requestId: string; state: 'resolved' | 'expired' | 'dismissed' }
   | { type: 'permission_dismiss'; sessionId: string; requestId: string }
   | { type: 'permission_dismissed'; sessionId: string; requestId: string }
