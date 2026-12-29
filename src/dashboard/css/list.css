@@ -8,8 +8,9 @@
 .past:hover { background: var(--raised); color: var(--text); }
 
 .row-name { overflow: hidden; padding: 0; border: 0; background: none; text-align: left; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.row.has-unread .row-name { color: var(--text); font-weight: 650; }
 .row-side { color: var(--muted); font-size: var(--fs-s); line-height: 21px; text-align: right; white-space: nowrap; }
-.row-unread { margin-right: 8px; padding: 0 4px; border: 1px solid var(--control); border-radius: var(--r-ctl); color: var(--text); font-weight: 600; }
+.row-unread { margin-right: 8px; padding: 0 4px; border: 1px solid var(--primary); border-radius: var(--r-ctl); background: var(--primary); color: var(--primary-ink); font-weight: 600; }
 .row.wait .row-state { grid-column: 1 / -1; justify-self: start; max-width: 100%; overflow: hidden; padding: 0 6px; background: var(--wait); color: var(--wait-ink); text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 /* The folder gives way first, so that the note at the end stays readable. */
 .row-sub { display: flex; min-width: 0; overflow: hidden; color: var(--muted); font-size: var(--fs-s); white-space: pre; }

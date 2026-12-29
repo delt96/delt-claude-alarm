@@ -60,6 +60,7 @@ function markRow(row) {
   const count = row.querySelector('.row-unread');
   if (!count) return;
   const unread = state.unread[id] || 0;
+  row.classList.toggle('has-unread', Boolean(unread));
   count.hidden = !unread;
   setText(count, unread ? String(unread) : '');
   count.setAttribute('aria-label', t('row.unread', { n: unread }));
