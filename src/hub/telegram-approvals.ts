@@ -2,18 +2,20 @@ import crypto from 'node:crypto';
 import { stepName } from '../flow/definition.js';
 import { pushJobAfter } from '../flow/job-rules.js';
 import { runRepos } from '../flow/run-repos.js';
+import { isBlank } from '../flow/text.js';
 import type { FlowRun } from '../flow/types.js';
 import { HUB_TEXT, hubText } from '../shared/hub-text.js';
 import { readJsonObject, writeJsonAtomic } from '../shared/json-file.js';
 import type { Language } from '../shared/language.js';
 import { logger } from '../shared/logger.js';
 import {
-  approvalText, docFile, drawDoc, drawEnd, readApprovalPress,
+  approvalText, docFile, drawDoc, drawEnd, drawPush, drawReworkConfirm, drawReworkInput, drawReworkPick, readApprovalPress, reworkSteps,
   type ApprovalAction, type ApprovalEnd, type ApprovalNotice, type ApprovalSheet, type ApprovalStopText, type ApprovalView, type DocView,
 } from './approval-message.js';
 import { noticeText, type FlowNotice } from './flow-notices.js';
 import {
-  escapeHtml, type Keyboard, type RoutineBot, type RoutineFlow, type RoutineInbox, type RoutinePress, type RoutineReply, type RoutineSpot,
+  escapeHtml, type Keyboard, type RoutineBot, type RoutineFlow, type RoutineInbox, type RoutinePress, type RoutineReply, type RoutineResult,
+  type RoutineSpot,
 } from './telegram-doc.js';
 
 type SavedApproval = RoutineSpot & ApprovalSheet & {
@@ -26,6 +28,8 @@ type SavedApproval = RoutineSpot & ApprovalSheet & {
   group?: true; // Sent as to a private chat, but the answer named another kind: only the group notice may stay there.
   done?: true;
 };
+
+type Draft = { comment: string; photo: boolean };
 
 // key: the bot as it was when the input came in. The same object can be given another chat later.
 type Received<T> = T & { key: string };
@@ -79,15 +83,37 @@ function groupHtml(run: FlowRun | null, nodeId: string, language: Language): str
   return `<b>${escapeHtml(title)}</b>\n${escapeHtml(forGroup(message, language))}`;
 }
 
+/** The message under a reply that confirms sending the run back */
+const confirmIdOf = ({ view }: SavedApproval) => (view.at === 'reject_confirm' ? view.confirmMessageId : undefined);
+
+const isWriting = ({ view }: SavedApproval) => view.at === 'reject_input' || view.at === 'reject_confirm';
+
 // Told from what is saved, not from a drawn screen: drawing the approval of a push takes a preview, which a restart loses.
-function takes({ gen, view }: SavedApproval, pressed: { gen: number; action: ApprovalAction }): boolean {
-  if (pressed.gen !== gen) return false;
+function takes(entry: SavedApproval, pressed: { gen: number; action: ApprovalAction }, messageId: number, run: FlowRun): boolean {
+  if (pressed.gen !== entry.gen) return false;
   const { action } = pressed;
-  switch (view.at) {
-    case 'start': return action === 'ok' || action === 'fix' || action === 'full' || action === 'file';
+  if (messageId === confirmIdOf(entry)) return action === 'c_fix' || action === 'again' || action === 'cancel';
+  switch (entry.view.at) {
+    case 'start': return action === 'fix' || (entry.kind === 'doc' && (action === 'ok' || action === 'full' || action === 'file'));
     case 'full': return action === 'back' || action === 'nop' || (typeof action === 'object' && 'page' in action);
+    case 'reject_pick': return action === 'back' || (typeof action === 'object' && 'step' in action && action.step < reworkSteps(run, entry.nodeId).length);
+    case 'reject_input':
+    case 'reject_confirm': return action === 'back' || action === 'fix';
     default: return false;
   }
+}
+
+/** The screen that a button opens */
+function viewAfter({ nodeId, view }: SavedApproval, action: ApprovalAction, run: FlowRun): ApprovalView {
+  if (action === 'full') return { at: 'full', page: 0 };
+  if (typeof action === 'object' && 'page' in action) return { at: 'full', page: action.page };
+  if (action === 'again' && view.at === 'reject_confirm') return { at: 'reject_input', reworkTo: view.reworkTo };
+  if (action === 'fix' || typeof action === 'object') {
+    const steps = reworkSteps(run, nodeId);
+    const step = typeof action === 'object' ? steps[action.step] : steps.length === 1 ? steps[0] : undefined;
+    return step ? { at: 'reject_input', reworkTo: step.id } : { at: 'reject_pick' };
+  }
+  return { at: 'start' };
 }
 
 function isSaved(value: unknown): value is SavedApproval {
@@ -102,6 +128,8 @@ export class TelegramApprovals implements RoutineInbox {
   private readonly lines = new Map<string, Promise<void>>();
   // Not saved: after a restart such a message is worth another try.
   private readonly uneditable = new Set<string>();
+  // Never saved or logged: what a person wrote is gone with the hub.
+  private readonly drafts = new Map<string, Draft>();
 
   constructor(private readonly file: string, private readonly deps: Deps) {
     const read = readJsonObject(file);
@@ -178,7 +206,7 @@ export class TelegramApprovals implements RoutineInbox {
   }
 
   owns(messageId: number, key: string): boolean {
-    return this.messages.some((m) => m.messageId === messageId && m.bot === key);
+    return this.at(messageId, key) !== undefined;
   }
 
   ownsButton(data: string, key: string): boolean {
@@ -188,7 +216,7 @@ export class TelegramApprovals implements RoutineInbox {
   async reply(reply: RoutineReply): Promise<void> {
     try {
       const received = { ...reply, key: reply.bot.key };
-      const entry = this.messages.find((m) => m.messageId === reply.messageId && m.bot === received.key)
+      const entry = this.at(reply.messageId, received.key)
         ?? reply.buttons.map((data) => this.named(data)).find((m) => m?.bot === received.key);
       if (!entry) return await this.tell(received, hubText(this.deps.language(), 'routine.answerThere'));
       await this.inLine(entry.token, () => this.replied(entry, received));
@@ -213,6 +241,10 @@ export class TelegramApprovals implements RoutineInbox {
     return this.messages.find((m) => m.token === token);
   }
 
+  private at(messageId: number, key: string): SavedApproval | undefined {
+    return this.messages.find((m) => m.bot === key && (m.messageId === messageId || confirmIdOf(m) === messageId));
+  }
+
   private named(data: string): SavedApproval | undefined {
     const read = readApprovalPress(data);
     return read ? this.find(read.token) : undefined;
@@ -224,7 +256,7 @@ export class TelegramApprovals implements RoutineInbox {
       const at = [(m: SavedApproval) => m.done, (m: SavedApproval) => !m.pendingSend]
         .map((goes) => this.messages.findIndex((m) => goes(m) && !next.has(m.token))).find((index) => index >= 0);
       if (at === undefined) return;
-      this.messages.splice(at, 1);
+      for (const { token } of this.messages.splice(at, 1)) this.drafts.delete(token);
     }
   }
 
@@ -235,6 +267,7 @@ export class TelegramApprovals implements RoutineInbox {
   private close(entry: SavedApproval): void {
     entry.done = true;
     delete entry.pendingSend;
+    this.drafts.delete(entry.token);
     this.save();
   }
 
@@ -281,14 +314,16 @@ export class TelegramApprovals implements RoutineInbox {
     await this.check(entry.token, true);
   }
 
-  private async edit(entry: SavedApproval, html: string, keyboard: Keyboard | null): Promise<boolean> {
-    if (entry.messageId === undefined) return false;
-    return await this.botFor(entry)?.editRoutine(entry.messageId, html, keyboard).catch(() => false) ?? false;
+  private async edit(entry: SavedApproval, html: string, keyboard: Keyboard | null, messageId = entry.messageId): Promise<boolean> {
+    if (messageId === undefined) return false;
+    return await this.botFor(entry)?.editRoutine(messageId, html, keyboard).catch(() => false) ?? false;
   }
 
   private async editLast(entry: SavedApproval, html: string): Promise<void> {
     if (!this.deps.bot()) return;
-    const edited = await this.edit(entry, html, null);
+    const confirmId = confirmIdOf(entry);
+    let edited = await this.edit(entry, html, null);
+    if (confirmId !== undefined && !(await this.edit(entry, html, null, confirmId))) edited = false;
     if (entry.done) return;
     if (!edited) {
       this.uneditable.add(entry.token);
@@ -299,7 +334,10 @@ export class TelegramApprovals implements RoutineInbox {
   }
 
   private async finish(entry: SavedApproval, run: FlowRun | null, end: ApprovalEnd): Promise<void> {
-    await this.editLast(entry, drawEnd(run, entry, end, this.deps.language()));
+    this.drafts.delete(entry.token);
+    const isOwn = end.state === 'rejected' && end.via === 'telegram';
+    const told: ApprovalEnd = isWriting(entry) && !isOwn ? { ...end, unsent: true } : end;
+    await this.editLast(entry, drawEnd(run, entry, told, this.deps.language()));
   }
 
   private async check(token: string, retry: boolean): Promise<void> {
@@ -317,12 +355,37 @@ export class TelegramApprovals implements RoutineInbox {
   }
 
   private draw(entry: SavedApproval, run: FlowRun, flow: RoutineFlow): { html: string; keyboard: Keyboard } {
-    return drawDoc(run, entry, flow.readArtifact(entry.runId, entry.artifactId), entry.view as DocView, this.deps.language());
+    const { view } = entry;
+    const language = this.deps.language();
+    if (view.at === 'reject_pick') return drawReworkPick(run, entry, language);
+    if (view.at === 'reject_input' || view.at === 'reject_confirm') return drawReworkInput(run, entry, view.reworkTo, language);
+    // TODO: pass the preview once it is read for an entry. Without one the screen has no button that approves.
+    if (entry.kind === 'push') return drawPush(run, entry, null, language);
+    return drawDoc(run, entry, flow.readArtifact(entry.runId, entry.artifactId), view as DocView, language);
   }
 
   private async redraw(entry: SavedApproval, run: FlowRun, flow: RoutineFlow): Promise<void> {
     const { html, keyboard } = this.draw(entry, run, flow);
     await this.edit(entry, html, keyboard);
+  }
+
+  /** Opens another screen. A comment that waited for its second press can no longer be sent from here on. */
+  private async show(entry: SavedApproval, run: FlowRun, flow: RoutineFlow, view: ApprovalView, answer?: () => Promise<void>): Promise<void> {
+    const { token, view: left } = entry;
+    const language = this.deps.language();
+    const draft = this.drafts.get(token);
+    this.drafts.delete(token);
+    entry.view = view;
+    entry.gen += 1;
+    this.save();
+    await answer?.();
+    if (left.at === 'reject_confirm') {
+      // After a restart the text of that message is not known any more, and an edit has to give all of it.
+      const html = draft ? drawReworkConfirm(run, entry, { reworkTo: left.reworkTo, ...draft }, language).html
+        : escapeHtml(approvalText(language, view.at === 'reject_input' ? 'draftLost' : 'screenChanged'));
+      await this.edit(entry, html, null, left.confirmMessageId);
+    }
+    await this.redraw(entry, run, flow);
   }
 
   private async pressed(read: { token: string; gen: number; action: ApprovalAction }, press: Received<RoutinePress>): Promise<void> {
@@ -338,7 +401,9 @@ export class TelegramApprovals implements RoutineInbox {
       return;
     }
     // Also a copy whose answer was lost: only the message with the saved number has working buttons.
-    if (!entry || entry.bot !== key || entry.messageId === undefined || entry.messageId !== messageId) return this.expire(press, entry);
+    if (!entry || entry.bot !== key || messageId === undefined || (messageId !== entry.messageId && messageId !== confirmIdOf(entry))) {
+      return this.expire(press, entry);
+    }
     const flow = this.deps.flow();
     if (!flow) return answer('off');
     await flow.recovered;
@@ -351,16 +416,23 @@ export class TelegramApprovals implements RoutineInbox {
       return;
     }
     if (entry.done || !run) return this.expire(press, entry);
-    if (!takes(entry, read)) {
+    if (!takes(entry, read, messageId, run)) {
       await answer('screenChanged');
       return this.redraw(entry, run, flow);
     }
     if (action === 'nop') return answer();
-    if (action === 'ok') return this.approve(entry, flow, press);
-    // TODO: open the screens that send the run back once they exist.
-    if (action === 'fix') return bot.answerPress(queryId, hubText(language, 'routine.answerThere'));
-    if (action === 'back') entry.view = { at: 'start' };
-    else {
+    if (action === 'ok') {
+      return this.decide(entry, flow, press, () => flow.approve(spotOf(entry), { artifactVersion: entry.artifactVersion }));
+    }
+    if (action === 'c_fix' && entry.view.at === 'reject_confirm') {
+      const { reworkTo } = entry.view;
+      const draft = this.drafts.get(token);
+      if (!draft) return this.show(entry, run, flow, { at: 'reject_input', reworkTo }, () => answer('draftLost'));
+      const { comment } = draft;
+      return this.decide(entry, flow, press, () => flow.reject(spotOf(entry), { artifactVersion: entry.artifactVersion, comment, reworkTo }));
+    }
+    const view = viewAfter(entry, action, run);
+    if (action === 'file' || view.at === 'full') {
       const markdown = flow.readArtifact(entry.runId, entry.artifactId);
       if (markdown === null) return answer('noDocument');
       if (action === 'file') {
@@ -368,12 +440,8 @@ export class TelegramApprovals implements RoutineInbox {
         const sent = await this.botFor(entry)?.sendDocument(name, content, undefined, entry.messageId).catch(() => false);
         return answer(sent ? undefined : 'fileFailed');
       }
-      entry.view = { at: 'full', page: typeof action === 'object' && 'page' in action ? action.page : 0 };
     }
-    entry.gen += 1;
-    this.save();
-    await answer();
-    await this.redraw(entry, run, flow);
+    await this.show(entry, run, flow, view, answer);
   }
 
   private async pauseBeforeRetry(): Promise<void> {
@@ -381,12 +449,13 @@ export class TelegramApprovals implements RoutineInbox {
     await new Promise<void>((resolve) => setTimeout(resolve, RETRY_MS));
   }
 
-  private async approve(entry: SavedApproval, flow: RoutineFlow, press: Received<RoutinePress>): Promise<void> {
+  /** Gives the decision of a press to the engine. Unless that settles the approval, the screen stays and can be pressed again. */
+  private async decide(entry: SavedApproval, flow: RoutineFlow, press: Received<RoutinePress>, send: () => Promise<RoutineResult>): Promise<void> {
     const { bot, queryId } = press;
     const language = this.deps.language();
     for (let attempt = 0; ; attempt++) {
       if (!this.current(press)) return this.expire(press, entry);
-      const result = await flow.approve(spotOf(entry), { artifactVersion: entry.artifactVersion });
+      const result = await send();
       const run = flow.readRun(entry.runId);
       const end = approvalEnd(run, entry);
       if (end) {
@@ -407,6 +476,7 @@ export class TelegramApprovals implements RoutineInbox {
     const flow = this.deps.flow();
     if (!flow) return this.tell(reply, approvalText(language, 'off'));
     await flow.recovered;
+    if (!this.current(reply)) return;
     const run = flow.readRun(entry.runId);
     const end = approvalEnd(run, entry);
     if (end) {
@@ -414,8 +484,40 @@ export class TelegramApprovals implements RoutineInbox {
       if (!entry.done && entry.messageId !== undefined) await this.finish(entry, run, end);
       return;
     }
-    if (entry.done || entry.messageId === undefined) return this.tell(reply, hubText(language, 'routine.answerThere'));
-    await this.tell(reply, approvalText(language, entry.messageId === reply.messageId ? 'useButtons' : 'screenChanged'));
+    if (entry.done || entry.messageId === undefined || !run) return this.tell(reply, hubText(language, 'routine.answerThere'));
+    if (reply.messageId === confirmIdOf(entry)) return this.tell(reply, approvalText(language, 'useButtons'));
+    if (reply.messageId !== entry.messageId) return this.tell(reply, approvalText(language, 'screenChanged'));
+    if (!isWriting(entry)) return this.tell(reply, approvalText(language, 'useButtons'));
+    if (isBlank(reply.text)) return this.tell(reply, approvalText(language, 'needText'));
+    await this.written(entry, run, flow, reply);
+  }
+
+  /** Asks under the reply whether its text is to be sent. */
+  private async written(entry: SavedApproval, run: FlowRun, flow: RoutineFlow, reply: Received<RoutineReply>): Promise<void> {
+    if (entry.view.at === 'reject_confirm') await this.show(entry, run, flow, { at: 'reject_input', reworkTo: entry.view.reworkTo });
+    if (entry.view.at !== 'reject_input') return;
+    const { reworkTo } = entry.view;
+    const draft: Draft = { comment: reply.text, photo: reply.photo !== undefined };
+    const now = flow.readRun(entry.runId);
+    if (!now || !isWaiting(now, entry)) return this.check(entry.token, true);
+    const bot = this.botFor(entry);
+    if (!bot || !this.current(reply)) return;
+    const { html, keyboard } = drawReworkConfirm(now, { ...entry, gen: entry.gen + 1 }, { reworkTo, ...draft }, this.deps.language());
+    const sent = await bot.sendRoutine(html, keyboard, reply.incomingId).catch(() => null);
+    if (!sent) {
+      logger.warn(`Could not ask for the confirmation of a comment on run ${entry.runId}`);
+      return;
+    }
+    // Its buttons only work once its number is saved, so whatever returns before that has dropped the comment.
+    if (!this.botFor(entry) || !this.current(reply)) return;
+    entry.view = { at: 'reject_confirm', reworkTo, confirmMessageId: sent.messageId };
+    entry.gen += 1;
+    if (sent.isPrivate) this.drafts.set(entry.token, draft);
+    else entry.group = true;
+    this.save();
+    const after = flow.readRun(entry.runId);
+    if (entry.group || !after || approvalEnd(after, entry)) return this.check(entry.token, true);
+    await this.redraw(entry, after, flow);
   }
 
   private save(): void {

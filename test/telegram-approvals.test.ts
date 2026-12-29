@@ -20,6 +20,16 @@ const APPROVED = '이미 승인한 항목입니다';
 const APPROVE = '✅ 승인';
 const FULL = '📖 전문 보기';
 const FILE = '📎 파일 받기';
+const FIX = '✏️ 고칠 점 적기';
+const SEND_BACK = '✅ 이대로 되돌리기';
+const REWRITE = '✏️ 다시 쓰기';
+const CANCEL = '취소';
+const PICK = '단계 다시 고르기';
+const WRITE_HERE = /이 메시지에 답장\(Reply\)으로 고칠 점을 적어 보내세요\.$/;
+const NEED_TEXT = '고칠 점을 글로 적어 답장해 주세요.';
+const DRAFT_LOST = '허브가 재시작되어 쓰던 글이 없어졌습니다. 다시 답장해 주세요.';
+const SENT_BACK = /↩️ 텔레그램에서 되돌림 → 계획 작성$/;
+const UNSENT = /텔레그램에서 쓰던 글은 보내지 않았습니다\.$/;
 const BUSY: RoutineResult = { ok: false, error: '다른 요청을 처리하는 중', why: 'busy' };
 
 const node = (id: string, kind: StepNode['kind'], label: string, more: Partial<StepNode> = {}): StepNode => ({ id, kind, label, x: 0, y: 0, ...more });
@@ -32,8 +42,10 @@ class FakeRun {
   private clock = 100;
   readonly run: FlowRun;
 
-  constructor(private readonly changed: (run: FlowRun) => void, readonly id = 'run1') {
+  /** withChat: the approval of the document can go back to two steps instead of one. */
+  constructor(private readonly changed: (run: FlowRun) => void, readonly id = 'run1', withChat = false) {
     const nodes = [
+      ...(withChat ? [node('talk', 'chat', '대화')] : []),
       node('plan', 'write', '계획 작성'), node('ok', 'approve', '계획 승인', { approve: { reworkTo: 'plan' } }), node('build', 'implement', '구현'),
       node('ship', 'approve', '반영 승인', { approve: { reworkTo: 'build' } }), node('push', 'job', '반영', { job: { push: true } } as Partial<StepNode>),
     ];
@@ -86,6 +98,7 @@ class FakeFlow implements RoutineFlow {
   document: string | null = SECRET;
   readonly runs: FakeRun[] = [];
   readonly approvals: Array<{ spot: RoutineSpot; input: { artifactVersion: number; seen?: unknown } }> = [];
+  readonly rejections: Array<{ spot: RoutineSpot; input: { artifactVersion: number; comment: string; reworkTo: string } }> = [];
   /** Answers given instead of what the engine would do */
   readonly refusals: RoutineResult[] = [];
 
@@ -94,12 +107,21 @@ class FakeFlow implements RoutineFlow {
 
   async approve(spot: RoutineSpot, input: { artifactVersion: number }): Promise<RoutineResult> {
     this.approvals.push({ spot, input });
+    return this.settle(spot, 'approve');
+  }
+
+  async reject(spot: RoutineSpot, input: { artifactVersion: number; comment: string; reworkTo: string }): Promise<RoutineResult> {
+    this.rejections.push({ spot, input });
+    return this.settle(spot, 'reject', { comment: input.comment, reworkTo: input.reworkTo });
+  }
+
+  private settle(spot: RoutineSpot, action: string, more = {}): RoutineResult {
     const refusal = this.refusals.shift();
     if (refusal) return refusal;
     const found = this.runs.find(({ id }) => id === spot.runId)!;
     const pause = found.run.steps[spot.nodeId].pause;
     if (pause?.kind !== 'approve' || pause.visit !== spot.visit) return { ok: false, error: '승인을 기다리는 정지가 아님' };
-    found.decide('approve', { via: 'telegram' });
+    found.decide(action, { via: 'telegram', ...more });
     return { ok: true };
   }
 
@@ -108,7 +130,6 @@ class FakeFlow implements RoutineFlow {
   }
   openRuns = () => this.never();
   pushPreview = () => this.never();
-  reject = () => this.never();
   retest = () => this.never();
   chatSend = () => this.never();
   chatConfirm = () => this.never();
@@ -145,8 +166,8 @@ async function setup(t: TestContext, { bot = new FakeRoutineBot() }: { bot?: Fak
   };
   return {
     file, flow, bot, on, waits, pressData,
-    newRun(id?: string) {
-      const run = new FakeRun((changed) => approvals.runChanged(changed), id);
+    newRun(id?: string, withChat?: boolean) {
+      const run = new FakeRun((changed) => approvals.runChanged(changed), id, withChat);
       flow.runs.push(run);
       return run;
     },
@@ -157,6 +178,9 @@ async function setup(t: TestContext, { bot = new FakeRoutineBot() }: { bot?: Fak
     tap: (messageId: number, label: string) => pressData(bot.button(messageId, label), messageId),
     /** What was sent as an answer under a reply */
     told: () => bot.sent.filter((m) => m.replyTo !== undefined).map((m) => m.html),
+    /** The messages that ask to confirm a comment, by number */
+    confirms: () => bot.sent.filter((m) => m.replyTo !== undefined && m.keyboard).map((m) => m.messageId),
+    labels: (messageId: number) => bot.screen(messageId)!.keyboard?.flat().map((b) => b.text),
     /** The approval messages sent, by number */
     asked: (of = bot) => of.sent.filter((m) => m.replyTo === undefined).map((m) => m.messageId),
     get approvals() { return approvals; },
@@ -165,12 +189,27 @@ async function setup(t: TestContext, { bot = new FakeRoutineBot() }: { bot?: Fak
   };
 }
 
-async function waiting(t: TestContext, options?: Parameters<typeof setup>[1]) {
+async function waiting(t: TestContext, { withChat, ...options }: Parameters<typeof setup>[1] & { withChat?: boolean } = {}) {
   const s = await setup(t, options);
-  const run = s.newRun();
+  const run = s.newRun(undefined, withChat);
   const approval = run.asks();
   await s.open(approval);
   return { ...s, run, approval };
+}
+
+/** Message 100 asks for a reply. */
+async function writing(t: TestContext, options?: Parameters<typeof waiting>[1]) {
+  const s = await waiting(t, options);
+  await s.tap(100, FIX);
+  return s;
+}
+
+/** Message 101 asks whether the comment is to be sent. */
+async function written(t: TestContext, over?: Parameters<Awaited<ReturnType<typeof setup>>['reply']>[1]) {
+  const s = await writing(t);
+  await s.reply(100, over);
+  assert.deepEqual(s.confirms(), [101]);
+  return s;
 }
 
 test('a document is approved with one press', async (t) => {
@@ -334,12 +373,376 @@ test('a document that cannot be read leaves the screen as it is', async (t) => {
   assert.equal(s.flow.approvals.length, 1);
 });
 
-test('sending back is left to the dashboard for now', async (t) => {
+test('a comment sends the run back once it is confirmed', async (t) => {
   const s = await waiting(t);
-  assert.equal(await s.tap(100, '✏️ 고칠 점 적기'), DASHBOARD);
   await s.reply(100);
   assert.match(s.told()[0], USE_BUTTONS);
-  assert.deepEqual([s.bot.edits, s.saved()[0].gen], [[], 1]);
+  await s.tap(100, FIX);
+  assert.match(s.bot.screen(100)!.html, WRITE_HERE);
+  assert.deepEqual(s.labels(100), [CANCEL]);
+  await s.reply(100, { text: '제목을 <고친다>' });
+
+  const [confirm] = s.confirms();
+  assert.equal(s.bot.sent.at(-1)!.replyTo, 900);
+  assert.match(s.bot.screen(confirm)!.html, /되돌릴 단계: 계획 작성[^]*제목을 &lt;고친다&gt;$/);
+  assert.deepEqual(s.flow.rejections, []);
+  assert.deepEqual(s.saved()[0].view, { at: 'reject_confirm', reworkTo: 'plan', confirmMessageId: confirm });
+  const button = s.bot.button(confirm, SEND_BACK);
+  assert.deepEqual(await Promise.all([s.pressData(button, confirm), s.pressData(button, confirm)]), [undefined, '이미 되돌린 항목입니다']);
+  assert.deepEqual(s.flow.rejections, [
+    { spot: { runId: 'run1', nodeId: 'ok', visit: 1 }, input: { artifactVersion: 1, comment: '제목을 <고친다>', reworkTo: 'plan' } },
+  ]);
+  for (const id of [100, confirm]) {
+    assert.match(s.bot.screen(id)!.html, SENT_BACK);
+    assert.equal(s.bot.screen(id)!.keyboard, null);
+  }
+  assert.equal(s.saved()[0].done, true);
+  assert.ok(s.approvals.owns(confirm, '1:111'));
+  await s.reply(confirm);
+  assert.equal(s.told().at(-1), '이미 되돌린 항목입니다');
+});
+
+test('with several steps one is picked first and can be picked again', async (t) => {
+  const s = await writing(t, { withChat: true });
+  assert.deepEqual(s.labels(100), ['대화', '계획 작성 (기본)', '◀ 돌아가기']);
+  await s.reply(100);
+  assert.match(s.told()[0], USE_BUTTONS);
+  const plan = s.bot.button(100, '계획 작성 (기본)');
+  assert.equal(await s.pressData(plan.replace(/s:1$/, 's:2'), 100), CHANGED);
+  await s.pressData(plan, 100);
+  assert.match(s.bot.screen(100)!.html, /되돌릴 단계: 계획 작성/);
+  assert.deepEqual(s.labels(100), [PICK, CANCEL]);
+
+  // Picking again also takes back a comment that waits for its confirmation.
+  await s.reply(100);
+  const [first] = s.confirms();
+  const old = s.bot.button(first, SEND_BACK);
+  await s.tap(100, PICK);
+  assert.equal(s.bot.screen(first)!.keyboard, null);
+  await s.pressData(old, first);
+  await s.tap(100, '대화');
+  await s.reply(100, { text: '다시 이야기하자' });
+  await s.tap(s.confirms()[1], SEND_BACK);
+  assert.deepEqual(s.flow.rejections.map(({ input }) => input), [{ artifactVersion: 1, comment: '다시 이야기하자', reworkTo: 'talk' }]);
+});
+
+for (const [name, cancel] of [
+  ['under the comment', (s: Awaited<ReturnType<typeof written>>) => s.tap(101, CANCEL)],
+  ['on the approval', (s: Awaited<ReturnType<typeof written>>) => s.tap(100, CANCEL)],
+] as const) {
+  test(`canceling ${name} goes back to the approval`, async (t) => {
+    const s = await written(t);
+    const old = s.bot.button(101, SEND_BACK);
+    // The button that is left when its removal fails has to be dead as well.
+    s.bot.fail('edit');
+    await cancel(s);
+    assert.ok(s.bot.screen(101)!.keyboard);
+    assert.ok(s.labels(100)!.includes(APPROVE));
+    await s.pressData(old, 101);
+    assert.equal(s.bot.screen(101)!.keyboard, null);
+    await s.reply(100);
+    assert.match(s.told().at(-1)!, USE_BUTTONS);
+    assert.deepEqual(s.flow.rejections, []);
+    await s.tap(100, APPROVE);
+    assert.equal(s.flow.approvals.length, 1);
+    assert.doesNotMatch(s.bot.screen(100)!.html, UNSENT);
+  });
+}
+
+test('canceling before anything is written goes back to the approval', async (t) => {
+  const s = await writing(t);
+  const approval = s.bot.sent[0].html;
+  await s.tap(100, CANCEL);
+  assert.equal(s.bot.screen(100)!.html, approval);
+});
+
+test('a comment can be written again', async (t) => {
+  const s = await written(t, { text: '처음 글' });
+  const old = s.bot.button(101, SEND_BACK);
+  await s.tap(101, REWRITE);
+  assert.match(s.bot.screen(101)!.html, /처음 글/);
+  assert.equal(s.bot.screen(101)!.keyboard, null);
+  assert.match(s.bot.screen(100)!.html, WRITE_HERE);
+  await s.pressData(old, 101);
+  assert.equal(s.flow.rejections.length, 0);
+  await s.reply(100, { text: '새 글' });
+  await s.pressData(old, 101);
+  await s.tap(s.confirms()[1], SEND_BACK);
+  assert.deepEqual(s.flow.rejections.map(({ input }) => input.comment), ['새 글']);
+});
+
+test('of two replies the later one counts', async (t) => {
+  const s = await writing(t);
+  await Promise.all([s.reply(100, { text: '처음 글' }), s.reply(100, { text: '나중 글', incomingId: 901 })]);
+  const [first, second] = s.confirms();
+  assert.equal(s.bot.screen(first)!.keyboard, null);
+  assert.deepEqual(s.bot.sent.filter((m) => m.replyTo !== undefined).map((m) => m.replyTo), [900, 901]);
+  await s.reply(second);
+  assert.match(s.told().at(-1)!, USE_BUTTONS);
+  await s.tap(second, SEND_BACK);
+  assert.deepEqual(s.flow.rejections.map(({ input }) => input.comment), ['나중 글']);
+});
+
+test('a second reply whose confirmation cannot be sent takes back the first one too', async (t) => {
+  const s = await written(t, { text: '처음 글' });
+  const old = s.bot.button(101, SEND_BACK);
+  s.bot.fail('send');
+  await s.reply(100, { text: '나중 글' });
+  assert.deepEqual(s.saved()[0].view, { at: 'reject_input', reworkTo: 'plan' });
+  assert.equal(s.bot.screen(101)!.keyboard, null);
+  await s.pressData(old, 101);
+  assert.deepEqual(s.flow.rejections, []);
+  await s.tap(100, CANCEL);
+  assert.ok(s.labels(100)!.includes(APPROVE));
+});
+
+test('buttons only work on the message they belong to', async (t) => {
+  const s = await written(t);
+  const [send, cancel] = [s.bot.button(101, SEND_BACK), s.bot.button(100, CANCEL)];
+  assert.equal(await s.pressData(send, 100), CHANGED);
+  assert.equal(await s.pressData(cancel, 101), CHANGED);
+  await s.pressData(send, 555);
+  assert.deepEqual(s.bot.expired.map(({ messageId }) => messageId), [555]);
+  assert.equal(await s.pressData(cancel.replace(/back$/, 'ok'), 100), CHANGED);
+  assert.deepEqual([s.flow.rejections, s.flow.approvals, s.saved()[0].view.at], [[], [], 'reject_confirm']);
+  await s.pressData(send, 101);
+  assert.equal(s.flow.rejections.length, 1);
+});
+
+test('a reply without text is asked for in text, and a photo with a caption only gives its caption', async (t) => {
+  const s = await writing(t);
+  await s.reply(100, { text: '', photo: { fileId: 'p' } });
+  await s.reply(100, { text: ' \n ' });
+  assert.deepEqual(s.told(), [NEED_TEXT, NEED_TEXT]);
+  assert.deepEqual(s.confirms(), []);
+  await s.reply(100, { text: '사진처럼 고친다', photo: { fileId: 'p' } });
+  const [confirm] = s.confirms();
+  assert.match(s.bot.screen(confirm)!.html, /사진은 전달하지 않습니다/);
+  assert.deepEqual(s.bot.downloads, []);
+  await s.tap(confirm, SEND_BACK);
+  assert.equal(s.flow.rejections[0].input.comment, '사진처럼 고친다');
+});
+
+test('a long comment is only shortened on the screen', async (t) => {
+  const comment = '가나다라'.repeat(1024);
+  const s = await written(t, { text: comment });
+  assert.ok(!s.bot.screen(101)!.html.includes(comment));
+  assert.match(s.bot.screen(101)!.html, /글이 길어 앞부분만 보였습니다/);
+  await s.tap(101, SEND_BACK);
+  assert.equal(s.flow.rejections[0].input.comment, comment);
+});
+
+test('a rejection the engine refuses says why and can be pressed again', async (t) => {
+  const s = await written(t);
+  const button = s.bot.button(101, SEND_BACK);
+  s.flow.refusals.push({ ok: false, error: '저장 실패' }, BUSY, BUSY, BUSY, BUSY);
+  assert.equal(await s.pressData(button, 101), '저장 실패');
+  assert.equal(await s.pressData(button, 101), '잠시 뒤 다시 눌러 주세요');
+  assert.equal(s.bot.edits.length, 2);
+  await s.pressData(button, 101);
+  assert.equal(s.flow.rejections.length, 6);
+  assert.ok(s.flow.rejections.every(({ input }) => input.comment === '고칠 점'));
+  assert.match(s.bot.screen(101)!.html, SENT_BACK);
+});
+
+test('after a restart the comment has to be written again', async (t) => {
+  const s = await written(t, { text: '사용자가 쓴 글' });
+  assert.ok(!fs.readFileSync(s.file, 'utf8').includes('사용자가 쓴 글'));
+  const button = s.bot.button(101, SEND_BACK);
+  await s.restart();
+  assert.equal(await s.pressData(button, 101), DRAFT_LOST);
+  assert.deepEqual(s.bot.screen(101), { html: DRAFT_LOST, keyboard: null });
+  assert.match(s.bot.screen(100)!.html, WRITE_HERE);
+  await s.pressData(button, 101);
+  assert.equal(s.flow.rejections.length, 0);
+  await s.reply(100, { text: '다시 쓴 글' });
+  await s.tap(s.confirms()[1], SEND_BACK);
+  assert.equal(s.flow.rejections[0].input.comment, '다시 쓴 글');
+});
+
+test('after a restart canceling still works', async (t) => {
+  const s = await written(t);
+  await s.restart();
+  await s.tap(101, CANCEL);
+  assert.deepEqual(s.bot.screen(101), { html: CHANGED, keyboard: null });
+  assert.ok(s.labels(100)!.includes(APPROVE));
+});
+
+test('an approval settled in the dashboard while a comment is written says that it was not sent', async (t) => {
+  const early = await writing(t);
+  early.run.decide('approve');
+  await settle();
+  assert.match(early.bot.screen(100)!.html, /대시보드에서 승인함\.\n/);
+  assert.match(early.bot.screen(100)!.html, UNSENT);
+  await early.reply(100);
+  assert.deepEqual(early.told(), [APPROVED]);
+
+  const late = await written(t);
+  const button = late.bot.button(101, SEND_BACK);
+  late.run.decide('reject', { reworkTo: 'plan' });
+  await settle();
+  for (const id of [100, 101]) {
+    assert.match(late.bot.screen(id)!.html, /대시보드에서 되돌림 → 계획 작성\n/);
+    assert.match(late.bot.screen(id)!.html, UNSENT);
+    assert.equal(late.bot.screen(id)!.keyboard, null);
+  }
+  assert.equal(await late.pressData(button, 101), '이미 되돌린 항목입니다');
+  assert.deepEqual(late.flow.rejections, []);
+});
+
+test('an approval settled while the confirmation is being sent shows the result on both messages', async (t) => {
+  const s = await writing(t);
+  const held = s.bot.hold('send');
+  const replied = s.reply(100);
+  await held.reached;
+  s.run.decide('approve');
+  held.release();
+  await replied;
+  for (const id of [100, 101]) assert.match(s.bot.screen(id)!.html, UNSENT);
+  assert.equal(s.saved()[0].done, true);
+});
+
+test('an approval settled while the former confirmation is closed asks for no other one', async (t) => {
+  const s = await written(t);
+  const held = s.bot.hold('edit');
+  const replied = s.reply(100, { text: '나중 글' });
+  await held.reached;
+  s.run.decide('approve');
+  held.release();
+  await replied;
+  assert.deepEqual(s.confirms(), [101]);
+  assert.match(s.bot.screen(100)!.html, UNSENT);
+});
+
+test('the result is shown again on both messages when one of them could not be edited', async (t) => {
+  for (const failing of [1, 2]) {
+    const s = await written(t);
+    if (failing === 2) {
+      const held = s.bot.hold('edit');
+      const pressed = s.tap(101, SEND_BACK);
+      await held.reached;
+      s.bot.fail('edit');
+      held.release();
+      await pressed;
+    } else {
+      s.bot.fail('edit');
+      await s.tap(101, SEND_BACK);
+    }
+    assert.equal(s.saved()[0].done, undefined);
+    await s.restart();
+    for (const id of [100, 101]) assert.match(s.bot.screen(id)!.html, SENT_BACK);
+    assert.equal(s.saved()[0].done, true);
+    assert.equal(s.flow.rejections.length, 1);
+  }
+});
+
+for (const [name, fault] of [
+  ['did not go out', (s: Awaited<ReturnType<typeof setup>>) => s.bot.fail('send')],
+  ['went out without an answer', (s: Awaited<ReturnType<typeof setup>>) => s.bot.lose('send')],
+] as const) {
+  test(`when the confirmation ${name} the reply is still asked for`, async (t) => {
+    const s = await writing(t);
+    fault(s);
+    const before = s.saved();
+    await s.reply(100, { text: '처음 글' });
+    assert.deepEqual(s.saved(), before);
+    const [lost] = s.confirms();
+    if (lost !== undefined) await s.tap(lost, SEND_BACK);
+    await s.reply(100, { text: '나중 글' });
+    if (lost !== undefined) await s.pressData(s.bot.sent.find((m) => m.messageId === lost)!.keyboard![0][0].callback_data, lost);
+    assert.equal(s.flow.rejections.length, 0);
+    await s.tap(s.confirms().at(-1)!, SEND_BACK);
+    assert.deepEqual(s.flow.rejections.map(({ input }) => input.comment), ['나중 글']);
+  });
+}
+
+test('replies and confirmations of a chat that is no longer set, or of a bot turned off, are dropped', async (t) => {
+  for (const next of [undefined, new FakeRoutineBot({ key: '1:222' })]) {
+    const reply = await writing(t);
+    reply.on.bot = next;
+    await reply.reply(100);
+    assert.deepEqual(reply.told(), []);
+    assert.equal(reply.saved()[0].view.at, 'reject_input');
+
+    const recovering = await written(t);
+    const recovery = gate();
+    recovering.flow.recovered = recovery.closed;
+    const waited = recovering.reply(100, { text: '나중 글' });
+    await settle();
+    recovering.on.bot = next;
+    recovery.release();
+    await waited;
+    // The comment that already waits for its confirmation is not taken back by such a reply.
+    assert.deepEqual([recovering.confirms(), recovering.saved()[0].view.at], [[101], 'reject_confirm']);
+
+    const closing = await written(t);
+    const edit = closing.bot.hold('edit');
+    const second = closing.reply(100, { text: '나중 글' });
+    await edit.reached;
+    closing.on.bot = next;
+    edit.release();
+    await second;
+    assert.deepEqual([closing.confirms(), closing.saved()[0].view.at], [[101], 'reject_input']);
+
+    const sending = await writing(t);
+    const send = sending.bot.hold('send');
+    const replied = sending.reply(100);
+    await send.reached;
+    sending.on.bot = next;
+    send.release();
+    await replied;
+    assert.equal(sending.saved()[0].view.at, 'reject_input');
+    sending.on.bot = sending.bot;
+    await sending.tap(101, SEND_BACK);
+    assert.deepEqual(sending.flow.rejections, []);
+
+    const pressed = await written(t);
+    const button = pressed.bot.button(101, SEND_BACK);
+    const edits = pressed.bot.edits.length;
+    pressed.on.bot = next;
+    await pressed.pressData(button, 101);
+    assert.deepEqual([pressed.flow.rejections, pressed.bot.edits.length], [[], edits]);
+    // Turned off, the message waits for the bot to come back. In another chat it is over.
+    pressed.on.bot = pressed.bot;
+    await pressed.pressData(button, 101);
+    assert.equal(pressed.flow.rejections.length, next ? 0 : 1);
+
+    const busy = await written(t);
+    busy.flow.refusals.push(BUSY);
+    busy.on.wait = async () => { busy.on.bot = next; };
+    await busy.tap(101, SEND_BACK);
+    assert.equal(busy.flow.rejections.length, 1);
+    assert.match(busy.bot.screen(101)!.html, /고칠 점/);
+  }
+});
+
+test('a confirmation that turns out to be in a group is emptied with the approval', async (t) => {
+  const s = await writing(t);
+  s.bot.sentToPrivate = false;
+  await s.reply(100, { text: '사용자가 쓴 글' });
+  for (const id of [100, 101]) {
+    assert.ok(s.bot.screen(id)!.html.endsWith(GROUP));
+    assert.equal(s.bot.screen(id)!.keyboard, null);
+  }
+  assert.equal(s.saved()[0].done, true);
+});
+
+test('the approval of a push is sent back the same way, without a screen that approves it', async (t) => {
+  const s = await setup(t);
+  const { visit } = s.newRun().asks('ship');
+  fs.writeFileSync(s.file, JSON.stringify({ messages: [{
+    runId: 'run1', nodeId: 'ship', visit, artifactId: 'a1', artifactVersion: 1, token: 'a'.repeat(16), bot: '1:111', kind: 'push', gen: 1,
+    view: { at: 'start' }, pendingSend: true,
+  }] }));
+  await s.restart();
+  for (const action of ['ok', 'full', 'file']) assert.equal(await s.pressData(`ra:${'a'.repeat(16)}:1:${action}`, 100), CHANGED);
+  assert.ok(!s.labels(100)!.some((label) => label.includes('승인')));
+  await s.tap(100, FIX);
+  await s.tap(100, '구현 (기본)');
+  await s.reply(100);
+  await s.tap(s.confirms()[0], SEND_BACK);
+  assert.deepEqual(s.flow.rejections.map(({ spot, input }) => [spot.nodeId, input.reworkTo]), [['ship', 'build']]);
+  assert.deepEqual(s.flow.approvals, []);
 });
 
 test('an approval the engine refuses says why and can be pressed again', async (t) => {
