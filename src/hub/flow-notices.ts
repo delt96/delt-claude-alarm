@@ -15,6 +15,8 @@ export interface FlowNotice extends RepoNames {
   why?: FlowWait['why'];
   /** On a conductor_ask only. A task of a parallel step is the taskId above, as for other kinds. */
   ruling?: NonNullable<FlowWait['ruling']> & { runId: string; nodeId: string };
+  /** On an approve only */
+  approval?: NonNullable<FlowWait['approval']> & { runId: string; nodeId: string };
 }
 
 export class FlowNotices {
@@ -51,11 +53,14 @@ export class FlowNotices {
       if (card.status === 'done') notices.push({ kind: 'done', ...about });
     } else {
       const keys = [...(told ?? [])];
-      const add = (key: string, kind: FlowNotice['kind'], { nodeId, taskId, why, ruling }: FlowWait) => {
+      const add = (key: string, kind: FlowNotice['kind'], { nodeId, taskId, why, ruling, approval }: FlowWait) => {
         if (keys.includes(key)) return;
         keys.push(key);
         const step = card.path.find(({ id }) => id === nodeId)?.label ?? nodeId;
-        notices.push({ kind, ...about, step, ...(taskId !== undefined && { taskId }), ...(why && { why }), ...(ruling && { ruling: { runId: card.id, nodeId, ...ruling } }) });
+        notices.push({
+          kind, ...about, step, ...(taskId !== undefined && { taskId }), ...(why && { why }),
+          ...(ruling && { ruling: { runId: card.id, nodeId, ...ruling } }), ...(approval && { approval: { runId: card.id, nodeId, ...approval } }),
+        });
       };
       for (const wait of card.waits) {
         if (wait.kind === 'chat') continue;

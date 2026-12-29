@@ -480,7 +480,7 @@ export type FlowRun = {
   current: string | null;
   steps: Record<string, StepState>;
   artifacts: ArtifactRecord[];
-  chat: Array<{ nodeId: string; role: 'user' | 'ai'; text: string; at: number; attemptId: string; photos?: Photo[] }>;
+  chat: Array<{ nodeId: string; role: 'user' | 'ai'; text: string; at: number; attemptId: string; photos?: Photo[]; via?: 'telegram' }>;
   decisions: Array<{
     nodeId: string;
     visit: number;

@@ -28,6 +28,8 @@ export interface FlowWait {
   autoOff?: true;
   /** On a conductor_ask only. taskId is the task to name in a step done in order; a parallel task is the taskId above. */
   ruling?: { visit: number; round: number; fresh: number; repeats: number; unjudged?: true; taskId?: string };
+  /** On an approve only */
+  approval?: { visit: number; artifactId: string; artifactVersion: number };
 }
 
 export interface FlowCard {
@@ -99,6 +101,7 @@ function waitOf(run: FlowRun, stop: Stop): FlowWait {
     ...(pause.kind === 'failure' && pause.permission && { permission: true as const }),
     ...(pause.kind === 'job' && { why: pause.why }),
     ...(pause.kind === 'conductor_ask' && { ruling: rulingOf(run, stop, pause) }),
+    ...(pause.kind === 'approve' && { approval: { visit: pause.visit, artifactId: pause.artifactId, artifactVersion: pause.artifactVersion } }),
     ...(limit && {
       resetsAt: limit.resetsAt, auto: limit.autoResume === true,
       ...(limit.autoResume === false && spot.limitAuto && outOfChecks(spot.limitAuto) && { autoOff: true as const }),

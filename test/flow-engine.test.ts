@@ -4804,6 +4804,21 @@ test('an answer to a stop that has gone is refused', async (t) => {
   await assert.rejects(fx.engine.chatConfirm(id, 'chat', visit), /정지가 바뀌었음/);
 });
 
+test('what a person said over Telegram is recorded so, and nothing else is', async (t) => {
+  for (const via of [undefined, 'telegram'] as const) {
+    const fx = setup(t);
+    const { id } = await fx.start();
+    await fx.pauseOf(id, 'chat');
+    const { visit } = fx.pause(id);
+    await fx.engine.chatSend(id, 'chat', '첫 말', visit, undefined, via);
+    await fx.until(id, (r) => (r.steps.chat.pause?.visit ?? 0) > visit);
+    await fx.engine.chatConfirm(id, 'chat', fx.pause(id).visit, via);
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.deepEqual(run.chat.filter((entry) => 'via' in entry).map(({ role, text, via: from }) => [role, text, from]), via ? [['user', '첫 말', via]] : []);
+    assert.deepEqual(run.decisions.filter((d) => 'via' in d).map((d) => [d.action, d.via]), via ? [['confirm', via]] : []);
+  }
+});
+
 const png = (id: string) => `${id}.png`;
 const idsOf = (photos?: Photo[]) => photos?.map(({ id }) => id);
 

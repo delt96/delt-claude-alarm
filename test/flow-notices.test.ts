@@ -117,6 +117,22 @@ test('a notice names the situation, the routine, the repository and the step', (
   assert.equal(noticeText({ ...notice, defId: 'sdd', defName: 'SDD' }, 'ko').title, '[SDD] 승인을 기다립니다');
 });
 
+test('a wait for an approval is told with the run, the step and the document it is about', (t) => {
+  const file = tempFile(t);
+  fs.writeFileSync(file, '{}');
+  const approval = { visit: 4, artifactId: 'a1', artifactVersion: 2 };
+  const saved: unknown[] = [];
+  const sent: FlowNotice[] = [];
+  const notices = new FlowNotices(file, (notice) => {
+    saved.push(JSON.parse(fs.readFileSync(file, 'utf8')));
+    sent.push(notice);
+  });
+  notices.observe(card({ waits: [wait('4', 'approve', { approval }), recovery('5')] }));
+  assert.deepEqual(sent.map(({ kind, approval: about }) => [kind, about]), [['approve', { runId: 'run1', nodeId: 'plan', ...approval }], ['recovery', undefined]]);
+  assert.equal('approval' in sent[1], false);
+  assert.deepEqual(saved, Array(2).fill({ run1: ['4', '5'] }), 'saved before it is told');
+});
+
 test('a stop of an AI task is told with its reason', (t) => {
   const words = {
     stopped: ['AI 작업이 멈추고 답을 기다립니다', 'Paused: the AI task needs your answer'],
