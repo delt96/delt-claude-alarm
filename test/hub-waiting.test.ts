@@ -87,8 +87,22 @@ function telegram() {
   const calls: string[] = [];
   const record = (name: string) => async (...args: unknown[]) => { calls.push([name, ...args.filter((a) => typeof a === 'string')].join(' ')); };
   const bot: any = Object.fromEntries(
-    ['sendNotification', 'sendPermissionRequest', 'sendChoiceRequest', 'resolveChoiceRequest', 'sendQuestion', 'resolveQuestion', 'reopenQuestion'].map((name) => [name, record(name)]),
+    [
+      'sendNotification', 'sendPermissionRequest', 'markPermissionSending', 'resolvePermissionRequest', 'reopenPermissionRequest',
+      'sendChoiceRequest', 'resolveChoiceRequest', 'sendQuestion', 'resolveQuestion', 'reopenQuestion',
+    ].map((name) => [name, record(name)]),
   );
+  const open = new Set<string>();
+  const { sendPermissionRequest, resolvePermissionRequest } = bot;
+  bot.sendPermissionRequest = (sessionId: string, label: string, requestId: string, ...rest: unknown[]) => {
+    open.add(`${sessionId} ${requestId}`);
+    return sendPermissionRequest(sessionId, label, requestId, ...rest);
+  };
+  bot.resolvePermissionRequest = (sessionId: string, requestId: string, ...rest: unknown[]) => {
+    open.delete(`${sessionId} ${requestId}`);
+    return resolvePermissionRequest(sessionId, requestId, ...rest);
+  };
+  bot.hasOpenPermission = (sessionId: string, requestId: string) => open.has(`${sessionId} ${requestId}`);
   (hub as any).telegramBot = bot;
   (hub as any).wireTelegram(bot);
   return { bot, calls };
@@ -102,6 +116,9 @@ const questions = [{ id: 'q1', question: 'Which color?', options: [{ label: 'Red
 const ask = (sessionId: string, requestId: string) => ({ type: 'question', sessionId, requestId, questions, timestamp: 1 });
 const answer = (sessionId: string, requestId: string) => ({ type: 'question_answer', sessionId, requestId, answers: { q1: 'Red' } });
 const waiting = (sessionId: string) => ({ type: 'status', sessionId, status: 'waiting_input' });
+
+const ended = (calls: string[]) => calls.filter((c) => c.startsWith('resolve'));
+const allow = (sessionId: string, requestId: string) => ({ type: 'permission_response', sessionId, requestId, behavior: 'allow' });
 
 const listed = async () => (await (await dashboard()).next('permission_pending')).requests.map((r: any) => r.requestId);
 const statusNow = (id: string) => (hub as any).sessions.get(id)?.status;
@@ -150,7 +167,7 @@ test('when two dashboards answer at once, the first answer is the one every dash
   await a.flush();
   b.send({ type: 'permission_response', sessionId: 'two', requestId: 'r1', behavior: 'deny' });
   await settle();
-  assert.deepEqual(claude.rest('permission_response').map((m) => m.behavior), ['allow', 'deny']);
+  assert.deepEqual(claude.rest('permission_response').map((m) => m.behavior), ['allow']);
   for (const dash of [a, b]) assert.deepEqual(dash.rest('permission_response').map((m) => m.behavior), ['allow']);
 });
 
@@ -183,9 +200,129 @@ test('a Claude request answered in the terminal leaves the dashboards, and a lat
   claude.send({ type: 'permission_resolved', sessionId: 'term', requestId: 'r1', state: 'resolved' });
   assert.deepEqual(await dash.next('permission_resolved'), { type: 'permission_resolved', sessionId: 'term', requestId: 'r1', state: 'resolved' });
   assert.deepEqual(await listed(), []);
-  bot.onPermissionVerdict('term', 'r1', 'allow');
+  assert.equal(bot.onPermissionVerdict('term', 'r1', 'allow'), 'rejected');
   await settle();
   assert.deepEqual(dash.rest('permission_response'), []);
+  assert.deepEqual(claude.rest('permission_response'), []);
+});
+
+test('Telegram is told once how each Claude request ended', async () => {
+  const { bot, calls } = telegram();
+  const claude = await channel('ends');
+  const dash = await dashboard();
+  for (const id of ['by-dash', 'by-tg', 'by-term', 'by-dismiss', 'by-close']) claude.send(request('ends', id));
+  await claude.flush();
+  assert.equal(bot.hasOpenPermission('ends', 'by-dash'), true);
+  dash.send(allow('ends', 'by-dash'));
+  await dash.flush();
+  assert.equal(bot.onPermissionVerdict('ends', 'by-tg', 'deny'), 'confirmed');
+  claude.send({ type: 'permission_resolved', sessionId: 'ends', requestId: 'by-term', state: 'resolved' });
+  await claude.flush();
+  dash.send({ type: 'permission_dismiss', sessionId: 'ends', requestId: 'by-dismiss' });
+  await dash.flush();
+  await claude.close();
+  await dash.next('session_disconnected');
+  assert.deepEqual(ended(calls), [
+    'resolvePermissionRequest ends by-dash allow dashboard',
+    'resolvePermissionRequest ends by-tg deny telegram',
+    'resolvePermissionRequest ends by-term resolved',
+    'resolvePermissionRequest ends by-dismiss dismissed',
+    'resolvePermissionRequest ends by-close expired',
+  ]);
+});
+
+test('deleting a session tells Telegram its requests expired, each through the message it was sent as', async () => {
+  const { calls } = telegram();
+  const claude = await channel('del');
+  const codex = await channel('codex:del', { agentKind: 'codex' });
+  claude.send(request('del', 'r1'));
+  codex.send(request('codex:del', 'r2', { choices }));
+  await settle();
+  for (const id of ['del', 'codex:del']) {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/sessions/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${TOKEN}` } });
+    assert.equal(res.status, 200);
+  }
+  assert.deepEqual(ended(calls), ['resolvePermissionRequest del r1 expired', 'resolveChoiceRequest codex:del r2 expired']);
+});
+
+test('a terminal answer whose report was lost with the old connection closes the request when it is reported again', async () => {
+  const { bot, calls } = telegram();
+  const first = await channel('relost');
+  first.send(request('relost', 'r1'));
+  const dash = await dashboard();
+  const second = await channel('relost');
+  assert.deepEqual(await listed(), ['r1']);
+  const report = { type: 'permission_resolved', sessionId: 'relost', requestId: 'r1', state: 'resolved' };
+  second.send(report);
+  second.send(report);
+  await settle();
+  assert.deepEqual(dash.rest('permission_resolved'), [report]);
+  assert.deepEqual(ended(calls), ['resolvePermissionRequest relost r1 resolved']);
+  assert.equal(bot.onPermissionVerdict('relost', 'r1', 'allow'), 'rejected');
+});
+
+test('only the dashboard that pressed is told that its verdict was refused, and why', async () => {
+  const claude = await channel('refuse');
+  const codex = await channel('codex:refuse', { agentKind: 'codex' });
+  claude.send(request('refuse', 'r1'));
+  codex.send(request('codex:refuse', 'r2', { choices }));
+  const a = await dashboard();
+  const b = await dashboard();
+  a.send(allow('refuse', 'r1'));
+  await a.flush();
+  b.send(allow('refuse', 'r1'));
+  b.send(allow('refuse', 'unknown'));
+  b.send(allow('nobody', 'r1'));
+  b.send(allow('codex:refuse', 'r2'));
+  b.send(allow('codex:refuse', 'unknown'));
+  b.send({ type: 'permission_response', sessionId: 'codex:refuse', requestId: 'r2', choiceId: '7' });
+  await settle();
+  assert.deepEqual(b.rest('permission_rejected'), [
+    { type: 'permission_rejected', sessionId: 'refuse', requestId: 'r1', reason: 'the request was already answered' },
+    { type: 'permission_rejected', sessionId: 'refuse', requestId: 'unknown', reason: 'the request is no longer open' },
+    { type: 'permission_rejected', sessionId: 'nobody', requestId: 'r1', reason: 'the session is not connected' },
+  ]);
+  assert.deepEqual(a.rest('permission_rejected'), []);
+  assert.deepEqual(claude.rest('permission_response').map((m) => m.requestId), ['r1']);
+  assert.deepEqual(codex.rest('permission_response'), []);
+});
+
+test('a dismissed request takes one more verdict, also after its session moved to a new connection', async () => {
+  const { bot, calls } = telegram();
+  const first = await channel('dismove');
+  for (const id of ['r1', 'r2', 'ended']) first.send(request('dismove', id));
+  const dash = await dashboard();
+  for (const id of ['r1', 'r2', 'ended']) dash.send({ type: 'permission_dismiss', sessionId: 'dismove', requestId: id });
+  await dash.flush();
+  assert.equal(bot.onPermissionVerdict('dismove', 'r1', 'deny'), 'confirmed');
+  assert.equal(bot.onPermissionVerdict('dismove', 'r1', 'allow'), 'rejected');
+  assert.equal((await first.next('permission_response')).behavior, 'deny');
+  first.send({ type: 'permission_resolved', sessionId: 'dismove', requestId: 'ended', state: 'resolved' });
+  await first.flush();
+
+  const second = await channel('dismove');
+  assert.equal(bot.onPermissionVerdict('dismove', 'ended', 'allow'), 'rejected');
+  dash.send(allow('dismove', 'r2'));
+  dash.send(allow('dismove', 'r2'));
+  await settle();
+  assert.deepEqual(second.rest('permission_response').map((m) => m.requestId), ['r2']);
+  assert.equal(dash.rest('permission_rejected').length, 1);
+  assert.equal(calls.filter((c) => c === 'resolvePermissionRequest dismove r2 allow dashboard').length, 1);
+});
+
+test('a new request with the id of a dismissed one starts over', async () => {
+  const { bot } = telegram();
+  const claude = await channel('reuse');
+  const dash = await dashboard();
+  claude.send(request('reuse', 'r1'));
+  await claude.flush();
+  dash.send({ type: 'permission_dismiss', sessionId: 'reuse', requestId: 'r1' });
+  await dash.flush();
+  claude.send(request('reuse', 'r1'));
+  assert.deepEqual(await listed(), ['r1']);
+  assert.equal((hub as any).dismissedOn((hub as any).channelSockets.get('reuse')).has('r1'), false);
+  assert.equal(bot.onPermissionVerdict('reuse', 'r1', 'allow'), 'confirmed');
+  assert.deepEqual(await listed(), []);
 });
 
 test('dismissing sends the session no answer, tells it the request is gone and keeps the answer usable', async () => {
