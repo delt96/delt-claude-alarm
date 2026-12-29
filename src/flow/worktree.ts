@@ -20,7 +20,9 @@ const HALF_WRITTEN = /unknown error occurred while reading the configuration fil
 const HALF_WRITTEN_RETRIES = 10;
 const HALF_WRITTEN_WAIT_MS = 50;
 const isHalfWritten = (error: unknown) => HALF_WRITTEN.test(String((error as Error).message));
-const LOST_LINK = /not a git repository|invalid gitfile format|must be run in a work tree/;
+// Git 2.56 has the last wording for a .git that leads nowhere.
+const LOST_LINK = /not a git repository|invalid gitfile format|must be run in a work tree|does not point to a valid repository/;
+export const isLostLink = (error: unknown) => LOST_LINK.test(String((error as Error).message));
 const TASK_ID = /^T[0-9]+$/;
 
 /** The empty folder made for one repository of a run over several, with the identity the caller has saved for it */
@@ -505,7 +507,7 @@ export async function checkOwnership(
       cwd: folder, windowsHide: true, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' },
     })).stdout);
   } catch (error) {
-    if (LOST_LINK.test(String((error as Error).message))) return 'disconnected';
+    if (isLostLink(error)) return 'disconnected';
     throw error;
   }
   const [top, common] = found.split('\n');
