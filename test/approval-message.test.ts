@@ -1,0 +1,542 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { PushPreview } from '../src/flow/push-preview.js';
+import type { ArtifactRecord, FlowRun, StepNode } from '../src/flow/types.js';
+import {
+  APPROVAL_TEXT, approvalText, docFile, drawDoc, drawEnd, drawPush, drawPushConfirm, drawResendFailed, drawResent, drawRetest,
+  drawReworkConfirm, drawReworkInput, drawReworkPick, readApprovalPress, reworkSteps,
+  type ApprovalEnd, type ApprovalSheet, type DocView,
+} from '../src/hub/approval-message.js';
+import { visibleLength, type Keyboard } from '../src/hub/telegram-doc.js';
+
+const TOKEN = '0123456789abcdef';
+const START: DocView = { at: 'start' };
+
+const node = (id: string, kind: StepNode['kind'], label: string, more: Partial<StepNode> = {}): StepNode => ({ id, kind, label, x: 0, y: 0, ...more });
+const NODES: StepNode[] = [
+  node('talk', 'chat', '요구 정리'),
+  node('plan', 'write', '계획 작성'),
+  node('check', 'review', '계획 검토'),
+  node('ok', 'approve', '계획 승인', { approve: { reworkTo: 'plan' } }),
+  node('build', 'implement', '구현'),
+  node('merge', 'job', '합치기·테스트', { job: { push: false } } as Partial<StepNode>),
+  node('ship', 'approve', '반영 승인', { approve: { reworkTo: 'build' } }),
+  node('push', 'job', '반영', { job: { push: true } } as Partial<StepNode>),
+];
+
+const doc = (over: Partial<ArtifactRecord>): ArtifactRecord =>
+  ({ id: 'a1', nodeId: 'plan', version: 2, file: 'x.md', kind: 'plan', active: true, createdAt: 100, ...over });
+const reviewDoc = (id: string, version: number, createdAt: number, verdict: 'pass' | 'reject' | 'skipped', findings = 0, active = true) =>
+  doc({ id, nodeId: 'check', kind: 'doc', version, createdAt, active, review: { verdict, findings, by: ['opus high'] } });
+
+type Over = {
+  nodes?: StepNode[]; artifacts?: ArtifactRecord[]; decisions?: Array<Record<string, unknown>>; steps?: Record<string, unknown>;
+  repoIds?: string[]; defName?: string;
+};
+
+function runOf({ nodes = NODES, artifacts = [doc({})], decisions = [], steps = {}, repoIds = ['repo'], defName = '내 작업 방식' }: Over = {}): FlowRun {
+  return {
+    id: 'run1', defId: 'mine', defName, repoId: repoIds[0], artifacts, decisions, steps, chat: [],
+    ...(repoIds.length > 1 && { repos: repoIds.map((repoId) => ({ repoId })) }),
+    definition: { id: 'mine', name: defName, preset: false, nodes, edges: nodes.slice(1).map((to, i) => ({ from: nodes[i].id, to: to.id, kind: 'next' })) },
+  } as unknown as FlowRun;
+}
+
+const sheetOf = (over: Partial<ApprovalSheet> = {}): ApprovalSheet => ({ token: TOKEN, gen: 1, nodeId: 'ok', artifactId: 'a1', artifactVersion: 2, ...over });
+const SHIP = sheetOf({ nodeId: 'ship' });
+
+type Repo = PushPreview['repos'][number];
+const repoOf = (over: Partial<Repo> = {}): Repo => ({
+  repoId: 'repo', target: { remote: 'origin', branch: 'main' }, head: 'h'.repeat(40), remote: 'r'.repeat(40), status: 'not_pushed', targetId: 't1',
+  commits: [{ hash: '1234567890abcdef', subject: '버튼 추가' }], before: [], newUpstream: [], ...over,
+});
+
+type Result = NonNullable<PushPreview['result']>;
+const resultOf = (over: Partial<Result['answer']> = {}, more: Partial<Result> = {}): Result => ({
+  answer: { status: 'done', summary: '', reason: null, tests: [{ repoId: 'repo', name: '단위 테스트', result: 'pass', note: '' }], unchecked: [], documents: [], ...over },
+  push: [], merges: [{ repoId: 'repo', conflicts: 0, merged: true }], review: { verdict: 'none', findings: 0 }, ...more,
+});
+
+const previewOf = (over: Partial<PushPreview> = {}): PushPreview => ({ pushStep: 'push', retest: 'merge', result: resultOf(), repos: [repoOf()], ...over });
+
+const labels = (keyboard: Keyboard) => keyboard.map((row) => row.map(({ text }) => text));
+const actions = (keyboard: Keyboard) => keyboard.map((row) => row.map(({ callback_data }) => readApprovalPress(callback_data)!.action));
+const fits = ({ html, keyboard }: { html: string; keyboard: Keyboard }, what = '') => {
+  assert.ok(visibleLength(html) <= 4000, `${what} ${visibleLength(html)}`);
+  assert.ok(html.isWellFormed(), what);
+  const open: string[] = [];
+  for (const [, slash, tag] of html.matchAll(/<(\/?)([a-z]+)[^>]*>/g)) {
+    if (slash) assert.equal(open.pop(), tag, what);
+    else open.push(tag);
+  }
+  assert.deepEqual(open, [], what);
+  assert.ok(keyboard.flat().every(({ callback_data }) => Buffer.byteLength(callback_data) <= 64 && readApprovalPress(callback_data)), what);
+};
+const inOrder = (html: string, parts: string[]) => {
+  let from = 0;
+  for (const part of parts) {
+    const at = html.indexOf(part, from);
+    assert.ok(at >= 0, `missing or out of order: ${part}\n${html}`);
+    from = at + part.length;
+  }
+};
+
+const DOC_HEAD = '<b>[내 작업 방식] 승인을 기다립니다</b>\nrepo · 계획 승인 · 계획 작성 v2';
+const PUSH_HEAD = '<b>[내 작업 방식] 반영(푸시) 승인을 기다립니다</b>\nrepo · 반영 승인 · 계획 작성 v2';
+
+test('the callback data names the token, the generation and the action', () => {
+  for (const action of ['ok', 'c_ok', 'retest', 'c_retest', 'fix', 'c_fix', 'again', 'cancel', 'back', 'full', 'file', 'nop', 'reread', 'resend']) {
+    assert.deepEqual(readApprovalPress(`ra:${TOKEN}:3:${action}`), { token: TOKEN, gen: 3, action });
+  }
+  assert.deepEqual(readApprovalPress(`ra:${TOKEN}:999999:p:9999`), { token: TOKEN, gen: 999999, action: { page: 9999 } });
+  assert.deepEqual(readApprovalPress(`ra:${TOKEN}:1:s:0`), { token: TOKEN, gen: 1, action: { step: 0 } });
+  for (const data of [
+    `rc:${TOKEN}:1:ok`, `ra:${TOKEN}:0:ok`, `ra:${TOKEN}:01:ok`, `ra:${TOKEN}:1234567:ok`, `ra:${TOKEN}:ok`, `ra:${TOKEN}:1:send`,
+    `ra:${TOKEN}:1:p:`, `ra:${TOKEN}:1:s:1234`, `ra:${TOKEN}:1:ok:x`, `ra:${TOKEN.slice(1)}:1:ok`, `ra:${TOKEN.toUpperCase()}:1:ok`, '',
+  ]) assert.equal(readApprovalPress(data), null, data);
+});
+
+test('a plan shows its reviews and tasks above two rows of buttons', () => {
+  const tasks = [{ id: 'T1', title: '<화면> 만들기', body: '', done: '' }, { id: 'T2', title: '테스트', body: '', done: '' }];
+  const artifacts = [doc({ tasks }), reviewDoc('r1', 1, 110, 'reject', 5), reviewDoc('r2', 2, 120, 'pass')];
+  const screen = drawDoc(runOf({ artifacts }), sheetOf({ gen: 7 }), '# 계획', START, 'ko');
+  assert.equal(screen.html, `${DOC_HEAD}\n\n<b>검토</b>\n· 계획 검토 1회차 반려 · 지적 5건\n· 계획 검토 2회차 통과\n\n<b>작업 2개</b>\nT1 &lt;화면&gt; 만들기\nT2 테스트`);
+  assert.deepEqual(labels(screen.keyboard), [['✅ 승인', '✏️ 고칠 점 적기'], ['📖 전문 보기', '📎 파일 받기']]);
+  assert.deepEqual(actions(screen.keyboard), [['ok', 'fix'], ['full', 'file']]);
+  assert.equal(screen.keyboard[0][0].callback_data, `ra:${TOKEN}:7:ok`);
+  fits(screen);
+});
+
+test('the tasks of a run over several repositories name their repository', () => {
+  const tasks = [{ id: 'T1', title: '응답 추가', body: '', done: '', repoId: 'be' }, { id: 'T2', title: '화면', body: '', done: '', repoId: 'fe' }];
+  const { html } = drawDoc(runOf({ artifacts: [doc({ tasks })], repoIds: ['be', 'fe'] }), sheetOf(), '', START, 'ko');
+  inOrder(html, ['be 외 1개', 'T1 [be] 응답 추가', 'T2 [fe] 화면']);
+});
+
+test('the review history covers what the dashboard shows', () => {
+  const artifacts = [
+    reviewDoc('old', 1, 50, 'reject', 9, false),
+    doc({}),
+    reviewDoc('r1', 2, 110, 'reject', 3, false),
+    reviewDoc('skip', 3, 130, 'skipped'),
+  ];
+  const decisions = [
+    { nodeId: 'ok', action: 'reject', reworkTo: 'talk', at: 60, active: false },
+    { nodeId: 'ok', action: 'reject', reworkTo: 'plan', at: 115, active: false },
+    { nodeId: 'check', action: 'skip', detail: '실패: C:\\work\\sample\\repo 를 열 수 없음', at: 135, active: true },
+  ];
+  const { html } = drawDoc(runOf({ artifacts, decisions }), sheetOf(), null, START, 'ko');
+  inOrder(html, ['· 계획 검토 2회차 반려 · 지적 3건', '· 내가 되돌림 → 계획 작성', '· 계획 검토 건너뜀']);
+  assert.ok(!html.includes('1회차'));
+  assert.ok(!html.includes('3회차'));
+  assert.ok(!html.includes('work'));
+});
+
+test('another document shows its headings, or its start when it has none', () => {
+  const run = runOf({ artifacts: [doc({ kind: 'doc' })] });
+  const outline = drawDoc(run, sheetOf(), '# 개요\n본문\n## **범위** `x`\n```\n# not a heading\n```\n', START, 'ko');
+  assert.equal(outline.html, `${DOC_HEAD}\n\n<b>목차</b>\n· 개요\n  · 범위 x`);
+  const plain = drawDoc(run, sheetOf(), '**짧은** <글>', START, 'ko');
+  assert.equal(plain.html, `${DOC_HEAD}\n\n<b>짧은</b> &lt;글&gt;`);
+});
+
+test('a cut document says so and keeps the button that approves', () => {
+  const long = Array.from({ length: 600 }, (_, i) => `${i + 1}번째 줄 내용입니다 🙂`).join('\n');
+  const tasks = Array.from({ length: 200 }, (_, i) => ({ id: `T${i + 1}`, title: '긴 작업 이름입니다 '.repeat(5), body: '', done: '' }));
+  for (const [artifacts, markdown] of [[[doc({ kind: 'doc' })], long], [[doc({ tasks })], ''], [[doc({ tasks })], null]] as const) {
+    const screen = drawDoc(runOf({ artifacts: [...artifacts] }), sheetOf(), markdown, START, 'ko');
+    assert.ok(screen.html.endsWith('내용이 길어 일부를 생략했습니다. 아래 버튼으로 전문을 확인하세요.'), screen.html.slice(-200));
+    assert.deepEqual(actions(screen.keyboard)[0], ['ok', 'fix']);
+    fits(screen);
+  }
+  const whole = drawDoc(runOf({ artifacts: [doc({ kind: 'doc' })] }), sheetOf(), '짧음', START, 'ko');
+  assert.ok(!whole.html.includes('생략'));
+});
+
+test('a document that could not be read still draws', () => {
+  const run = runOf({ artifacts: [doc({ kind: 'doc' })] });
+  const screen = drawDoc(run, sheetOf(), null, START, 'ko');
+  assert.equal(screen.html, `${DOC_HEAD}\n\n문서를 읽지 못했습니다. 대시보드에서 확인하세요.`);
+  assert.deepEqual(actions(screen.keyboard), [['ok', 'fix'], ['full', 'file']]);
+  const full = drawDoc(run, sheetOf(), null, { at: 'full', page: 0 }, 'ko');
+  assert.ok(full.html.includes('읽지 못했습니다'));
+  assert.deepEqual(actions(full.keyboard), [['back']]);
+});
+
+test('the whole document is read page by page and sent as a file', () => {
+  const long = Array.from({ length: 600 }, (_, i) => `${i + 1}번째 줄 내용입니다`).join('\n');
+  const run = runOf();
+  const first = drawDoc(run, sheetOf(), long, { at: 'full', page: 0 }, 'ko');
+  const total = Number(/^1\/(\d+)$/.exec(first.keyboard[0][0].text)![1]);
+  assert.ok(total > 2);
+  assert.deepEqual(actions(first.keyboard), [['nop', { page: 1 }], ['back']]);
+  const last = drawDoc(run, sheetOf(), long, { at: 'full', page: 999 }, 'ko');
+  assert.deepEqual(labels(last.keyboard), [['◀ 이전', `${total}/${total}`], ['승인 화면으로']]);
+  assert.ok(last.html.startsWith(DOC_HEAD) && last.html.includes('600번째'));
+  fits(first);
+  fits(last);
+  assert.deepEqual(docFile(run, sheetOf(), long), { name: '계획 작성-v2.md', content: long });
+});
+
+test('a push shows its targets, commits and test results with the approval in two presses', () => {
+  const repo = repoOf({
+    before: [{ hash: 'bbbbbbbbbbbb', subject: '시작 전 커밋' }],
+    revived: [{ hash: 'cccccccccccc', subject: '사라졌던 커밋' }],
+    newUpstream: [{ hash: 'dddddddddddd', subject: '남의 커밋' }],
+  });
+  const result = resultOf({
+    tests: [
+      { repoId: 'repo', name: '통과한 것', result: 'pass', note: '' },
+      { repoId: 'repo', name: '못 돌린 것', result: 'not_run', note: '장비 없음' },
+      { repoId: 'repo', name: '깨진 것', result: 'fail', note: '<오류>' },
+    ],
+    unchecked: [{ repoId: 'repo', item: '화면 확인', how: '직접 열기' }],
+  });
+  const screen = drawPush(runOf(), SHIP, previewOf({ repos: [repo], result }), 'ko');
+  assert.ok(screen.html.startsWith(PUSH_HEAD));
+  inOrder(screen.html, [
+    '⚠️ repo에서 사라졌던 커밋 1개', '⚠️ repo: 시작 전부터 푸시하지 않은 커밋 1개', '⚠️ repo의 원격에 새 커밋 1개',
+    '<b>repo → origin/main</b>\n커밋 3개\n· 12345678 버튼 추가', '시작 전부터 푸시하지 않은 커밋:\n· bbbbbbbb 시작 전 커밋',
+    '원격에서 사라졌던 커밋:\n· cccccccc 사라졌던 커밋', '원격의 새 커밋:\n· dddddddd 남의 커밋',
+    '<b>테스트</b>\n❌ 실패 1개\n· 깨진 것 (&lt;오류&gt;)\n❔ 실행하지 못했거나 확인할 항목 2개\n· 못 돌린 것 (장비 없음)\n· 화면 확인 (확인 방법: 직접 열기)\n✅ 통과 1개\n통과한 것',
+    '<b>최신 main</b>\nrepo: 충돌 없음',
+  ]);
+  assert.equal(screen.canApprove, true);
+  assert.equal(screen.truncated, false);
+  assert.deepEqual(screen.blockReason, []);
+  assert.deepEqual(labels(screen.keyboard), [['✅ 반영 승인', '✏️ 고칠 점 적기'], ['🔁 최신 main 받아 다시 테스트']]);
+  assert.deepEqual(actions(screen.keyboard), [['ok', 'fix'], ['retest']]);
+  fits(screen);
+});
+
+test('a repository with nothing to push says so', () => {
+  const repos = [
+    repoOf({ repoId: 'be', status: 'none', commits: [], newUpstream: [{ hash: 'd'.repeat(40), subject: '남의 커밋' }] }),
+    repoOf({ repoId: 'fe', status: 'pushed', commits: [] }),
+  ];
+  const { html } = drawPush(runOf({ repoIds: ['be', 'fe'] }), SHIP, previewOf({ repos }), 'ko');
+  inOrder(html, ['<b>be → origin/main</b>\n푸시 안 함', '<b>fe → origin/main</b>\n이미 올라감']);
+  assert.ok(!html.includes('남의 커밋'));
+});
+
+test('every test names its repository where there are several', () => {
+  const tests = [
+    { repoId: 'be', name: '통합 테스트', result: 'fail' as const, note: '' },
+    { repoId: 'fe', name: '통합 테스트', result: 'not_run' as const, note: '' },
+    { repoId: 'fe', name: '빌드', result: 'pass' as const, note: '' },
+  ];
+  const preview = previewOf({ repos: [repoOf({ repoId: 'be' }), repoOf({ repoId: 'fe' })], result: resultOf({ tests, unchecked: [{ repoId: 'be', item: '배치', how: '' }] }) });
+  const run = runOf({ repoIds: ['be', 'fe'] });
+  inOrder(drawPush(run, SHIP, preview, 'ko').html, ['❌ 실패 1개\n· be: 통합 테스트', '· fe: 통합 테스트', '· be: 배치', '✅ 통과 1개\nfe: 빌드']);
+  inOrder(drawPushConfirm(run, SHIP, preview, 'ko').html, ['❌ 실패 1개\n· be: 통합 테스트', '· fe: 통합 테스트', '· be: 배치']);
+
+  const single = previewOf({ result: resultOf({ tests: [tests[0]] }) });
+  assert.match(drawPush(runOf(), SHIP, single, 'ko').html, /\n· 통합 테스트\n/);
+  assert.match(drawPushConfirm(runOf(), SHIP, single, 'ko').html, /\n· 통합 테스트$/);
+});
+
+test('each reason that blocks the approval has its code and fixed words', () => {
+  const cases: Array<[Partial<Repo>, string, string]> = [
+    [{ remote: null }, 'remoteUnread', '· 원격을 읽지 못한 저장소: repo'],
+    [{ targetId: null }, 'targetUnknown', '· 푸시 대상을 확인하지 못했거나 푸시 주소가 따로 설정된 저장소: repo'],
+    [{ unfinished: { merging: true, files: ['secret-name.txt'], fileCount: 1 } }, 'unfinished', '· 커밋하지 않은 변경이나 끝나지 않은 병합이 있는 저장소: repo'],
+  ];
+  for (const [over, code, line] of cases) {
+    // A repository with nothing to push blocks all the same: the approval is sent with every one of them.
+    for (const status of ['not_pushed', 'none'] as const) {
+      const screen = drawPush(runOf(), SHIP, previewOf({ repos: [repoOf({ ...over, status })] }), 'ko');
+      assert.deepEqual(screen.blockReason, [code]);
+      assert.equal(screen.canApprove, false);
+      assert.equal(screen.truncated, false);
+      assert.ok(screen.html.includes(`${line}`), screen.html);
+      assert.ok(screen.html.includes('대시보드에서 확인하세요'));
+      assert.ok(!screen.html.includes('secret-name'));
+      assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest']]);
+      fits(screen);
+    }
+  }
+});
+
+test('all the reasons are listed, and the text of an error is never shown', () => {
+  const error = 'fatal: C:\\work\\sample\\repo: https://git.example.com/sample/repo.git not reachable';
+  const repos = [repoOf({ remote: null, targetId: null, error, unfinished: { merging: false, files: ['a'], fileCount: 1 }, status: 'unread' })];
+  const screen = drawPush(runOf(), SHIP, previewOf({ repos }), 'ko');
+  assert.deepEqual(screen.blockReason, ['remoteUnread', 'targetUnknown', 'unfinished']);
+  inOrder(screen.html, ['⛔ 텔레그램에서는 승인할 수 없습니다', '원격을 읽지 못한', '푸시 대상', '커밋하지 않은', '커밋 1개 · 원격 확인 못 함']);
+  for (const shown of [screen.html, screen.blockReason.join(' ')]) {
+    assert.ok(!shown.includes('work\\sample'), shown);
+    assert.ok(!shown.includes('example.com'), shown);
+  }
+});
+
+test('a preview that could not be read offers no approval', () => {
+  const screen = drawPush(runOf(), SHIP, null, 'ko');
+  assert.ok(screen.html.startsWith(PUSH_HEAD));
+  assert.ok(screen.html.includes('· 푸시할 내용을 읽지 못했습니다'));
+  assert.deepEqual(screen.blockReason, ['previewFailed']);
+  assert.equal(screen.canApprove, false);
+  assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest']]);
+  const untested = NODES.filter(({ id }) => id !== 'merge');
+  assert.deepEqual(actions(drawPush(runOf({ nodes: untested }), SHIP, null, 'ko').keyboard), [['fix', 'reread']]);
+});
+
+test('what does not fit whole blocks the approval', () => {
+  const commits = Array.from({ length: 400 }, (_, i) => ({ hash: `${i}`.padStart(40, '0'), subject: `커밋 제목 ${i} <태그> & 🙂` }));
+  const tests = Array.from({ length: 5 }, (_, i) => ({ repoId: 'repo', name: `테스트 ${i}`, result: 'fail' as const, note: '긴 설명 '.repeat(300) }));
+  const passed = Array.from({ length: 500 }, (_, i) => ({ repoId: 'repo', name: `통과 테스트 ${i}`, result: 'pass' as const, note: '' }));
+  const previews = [
+    previewOf({ repos: [repoOf({ commits })] }),
+    previewOf({ result: resultOf({ tests }) }),
+    previewOf({ result: resultOf({ tests: passed }) }),
+    previewOf({ repos: [repoOf({ commits: [{ hash: 'a'.repeat(40), subject: '가'.repeat(5000) }] })] }),
+    previewOf({ repos: [repoOf({ commits, remote: null })] }),
+  ];
+  for (const [i, preview] of previews.entries()) {
+    const screen = drawPush(runOf(), SHIP, preview, 'ko', { reason: '이유 '.repeat(500), moved: ['repo'] });
+    assert.equal(screen.truncated, true, String(i));
+    assert.equal(screen.canApprove, false);
+    assert.equal(screen.blockReason[0], 'truncated');
+    inOrder(screen.html, ['원격 주소가 바뀐', '· 내용이 잘림', '…(줄임)', '이유 이유']);
+    assert.ok(!actions(screen.keyboard).flat().includes('ok'));
+    assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest']]);
+    fits(screen, String(i));
+  }
+  // The long notes are shortened, so that every failed test still shows.
+  inOrder(drawPush(runOf(), SHIP, previews[1], 'ko').html, ['· 테스트 0', '· 테스트 4']);
+  assert.deepEqual(drawPush(runOf(), SHIP, previews[4], 'ko').blockReason, ['truncated', 'remoteUnread']);
+});
+
+test('the reason of a failed approval stands at the end and does not change what is cut', () => {
+  const commits = (n: number) => Array.from({ length: n }, (_, i) => ({ hash: `${i}`.padStart(40, '0'), subject: `커밋 ${i}` }));
+  const draw = (n: number, reason?: string) => drawPush(runOf(), SHIP, previewOf({ repos: [repoOf({ commits: commits(n) })] }), 'ko', { reason });
+  let most = 1;
+  while (!draw(most + 1).truncated) most++;
+  const reason = `<저장 실패> ${'가'.repeat(400)}`;
+  const full = draw(most, reason);
+  assert.equal(full.truncated, false);
+  assert.equal(full.canApprove, true);
+  assert.ok(full.html.includes('\n\n&lt;저장 실패&gt; 가가'));
+  assert.ok(full.html.endsWith('가…'));
+  fits(full);
+  assert.equal(draw(most + 1, reason).truncated, true);
+  const confirm = drawPushConfirm(runOf(), SHIP, previewOf(), 'ko', { reason: '잠시 뒤 다시 눌러 주세요' });
+  assert.ok(confirm.html.endsWith('\n\n잠시 뒤 다시 눌러 주세요'));
+});
+
+test('a push that was not merged or tested says so', () => {
+  const none = previewOf({ result: null, retest: null });
+  assert.match(drawPush(runOf(), SHIP, none, 'ko').html, /<b>테스트<\/b>\n합치기·테스트 안 함$/);
+  assert.match(drawPushConfirm(runOf(), SHIP, none, 'ko').html, /합치기·테스트 안 함$/);
+
+  const steps = { merge: { job: { fix: [{ severity: 'important', title: '빠진 처리', detail: '' }] } } };
+  inOrder(drawPush(runOf({ steps }), SHIP, previewOf({ result: null }), 'ko').html, ['AI가 작업하다 멈췄습니다', '고치지 않은 지적 1건', '· [important] 빠진 처리']);
+
+  const empty = previewOf({ result: resultOf({ tests: [] }) });
+  assert.ok(drawPush(runOf(), SHIP, empty, 'ko').html.includes('테스트 결과 없음'));
+  assert.ok(drawPushConfirm(runOf(), SHIP, empty, 'ko').html.includes('테스트 결과 없음'));
+});
+
+test('a push shows what the merge and its review came to', () => {
+  const solved = resultOf({}, { merges: [{ repoId: 'repo', conflicts: 2, merged: true }], review: { verdict: 'left', findings: 3 } });
+  assert.ok(drawPush(runOf(), SHIP, previewOf({ result: solved }), 'ko').html.includes('repo: 충돌한 파일 2개를 AI가 해결, 지적 3건 남긴 채 진행'));
+  const changed = resultOf({}, { review: { verdict: 'pass', findings: 0 } });
+  inOrder(drawPush(runOf(), SHIP, previewOf({ result: changed }), 'ko').html, ['repo: 충돌 없음', '합치면서 더 고친 내용: 검토 통과']);
+});
+
+test('a push tells why it is asked again and what happened since the tests', () => {
+  const decisions = [{ nodeId: 'ship', action: 'approval_lapsed', detail: 'repo: HEAD가 바뀜 · repo: 커밋하지 않은 변경이 있음', at: 1, active: true }];
+  const steps = { push: { unheard: { reason: 'r', comment: '계정은 <test>\n둘째 줄' } } };
+  const result = resultOf({}, { push: [{ repoId: 'repo', status: 'not_pushed', head: 'other', remote: null }] });
+  const run = runOf({ decisions, steps });
+  const { html } = drawPush(run, SHIP, previewOf({ result }), 'ko');
+  inOrder(html, [
+    '<b>승인을 거둔 이유</b>\nrepo: HEAD가 바뀜\nrepo: 커밋하지 않은 변경이 있음', '계정은 &lt;test&gt;\n둘째 줄',
+    '⚠️ 테스트 결과가 나온 뒤 HEAD가 바뀐 저장소: repo', '<b>repo → origin/main</b>',
+  ]);
+  assert.ok(drawPushConfirm(run, SHIP, previewOf({ result }), 'ko').html.includes('HEAD가 바뀐 저장소: repo'));
+  // Only while the hub's own taking back is the last word on this step.
+  const approved = runOf({ decisions: [...decisions, { nodeId: 'ship', action: 'approve', at: 2, active: true }] });
+  assert.ok(!drawPush(approved, SHIP, previewOf(), 'ko').html.includes('승인을 거둔'));
+
+  const long = runOf({ steps: { push: { unheard: { reason: 'r', comment: '긴 답 '.repeat(2000) } } } });
+  assert.equal(drawPush(long, SHIP, previewOf(), 'ko').truncated, true);
+});
+
+test('a changed remote address is warned about at the top, without the address', () => {
+  const run = runOf({ repoIds: ['be', 'fe'] });
+  const preview = previewOf({ repos: [repoOf({ repoId: 'be' }), repoOf({ repoId: 'fe' })] });
+  for (const screen of [drawPush(run, SHIP, preview, 'ko', { moved: ['be', 'fe'] }), drawPushConfirm(run, SHIP, preview, 'ko', { moved: ['be', 'fe'] })]) {
+    assert.ok(screen.html.split('\n\n')[1].startsWith('⚠️ 원격 주소가 바뀐 저장소: be, fe'), screen.html);
+  }
+});
+
+test('a long push target is shown whole, or blocks the approval', () => {
+  const branch = `feature/${'long-name-'.repeat(15)}only-this-end`;
+  const preview = previewOf({ repos: [repoOf({ target: { remote: 'origin', branch } })] });
+  const screen = drawPush(runOf(), SHIP, preview, 'ko');
+  assert.ok(screen.html.includes(`<b>repo → origin/${branch}</b>`), screen.html);
+  assert.equal(screen.truncated, false);
+  assert.equal(screen.canApprove, true);
+  assert.ok(drawPushConfirm(runOf(), SHIP, preview, 'ko').html.includes(`repo → origin/${branch}: 커밋 1개`));
+
+  const endless = previewOf({ repos: [repoOf({ target: { remote: 'origin', branch: 'a'.repeat(5000) } })] });
+  const blocked = drawPush(runOf(), SHIP, endless, 'ko');
+  assert.equal(blocked.truncated, true);
+  assert.equal(blocked.canApprove, false);
+  assert.deepEqual(blocked.blockReason, ['truncated']);
+  assert.ok(!actions(blocked.keyboard).flat().includes('ok'));
+  // The title is shortened too, so that it does not take everything after it along.
+  inOrder(blocked.html, ['repo → origin/aaa', '· 12345678 버튼 추가', '단위 테스트', '…(줄임)']);
+  fits(blocked);
+});
+
+test('a long list of repositories is shown whole, or blocks the approval', () => {
+  const repoIds = Array.from({ length: 20 }, (_, i) => `sample-repository-${i + 10}`);
+  const all = repoIds.join(', ');
+  assert.ok(all.length > 300);
+  const run = runOf({ repoIds });
+  const repos = repoIds.map((repoId) => repoOf({ repoId }));
+  const result = resultOf({}, { push: repoIds.map((repoId) => ({ repoId, status: 'not_pushed', head: 'other', remote: null })), merges: [] });
+
+  const older = drawPush(run, SHIP, previewOf({ repos, result }), 'ko');
+  assert.ok(older.html.includes(`HEAD가 바뀐 저장소: ${all}. `), older.html);
+  assert.equal(older.canApprove, true);
+  assert.ok(drawPushConfirm(run, SHIP, previewOf({ repos, result }), 'ko').html.includes(`HEAD가 바뀐 저장소: ${all}. `));
+
+  const moved = drawPush(run, SHIP, previewOf({ repos }), 'ko', { moved: repoIds });
+  assert.ok(moved.html.includes('원격 주소가 바뀐 저장소: sample-repository-10, '));
+  assert.ok(!moved.html.split('\n\n')[1].includes(repoIds.at(-1)!));
+  assert.equal(moved.truncated, true);
+  assert.equal(moved.canApprove, false);
+  assert.deepEqual(moved.blockReason, ['truncated']);
+  assert.deepEqual(actions(moved.keyboard), [['fix', 'reread'], ['retest']]);
+  fits(moved);
+
+  const few = drawPush(run, SHIP, previewOf({ repos }), 'ko', { moved: repoIds.slice(0, 5) });
+  assert.equal(few.canApprove, true);
+});
+
+test('the second look repeats the targets and what speaks against', () => {
+  const result = resultOf({ tests: [{ repoId: 'repo', name: '깨진 것', result: 'fail', note: '긴 설명' }] });
+  const screen = drawPushConfirm(runOf(), SHIP, previewOf({ result, repos: [repoOf({ before: [{ hash: 'b'.repeat(40), subject: '전' }] })] }), 'ko');
+  inOrder(screen.html, [PUSH_HEAD, '정말 반영(푸시)을 승인할까요?', 'repo → origin/main: 커밋 2개', '시작 전부터 푸시하지 않은 커밋 1개', '❌ 실패 1개\n· 깨진 것']);
+  assert.ok(!screen.html.includes('긴 설명'));
+  assert.ok(!screen.html.includes('버튼 추가'));
+  assert.deepEqual(labels(screen.keyboard), [['✅ 반영 승인 확정', '◀ 돌아가기']]);
+  assert.deepEqual(actions(screen.keyboard), [['c_ok', 'back']]);
+  fits(screen);
+});
+
+test('the second look counts the tests when their names do not fit', () => {
+  const tests = Array.from({ length: 300 }, (_, i) => ({ repoId: 'repo', name: `아주 긴 테스트 이름 ${i}`.repeat(3), result: 'fail' as const, note: '' }));
+  const screen = drawPushConfirm(runOf(), SHIP, previewOf({ result: resultOf({ tests }) }), 'ko');
+  assert.ok(screen.html.includes('❌ 실패 300개'));
+  assert.ok(!screen.html.includes('아주 긴'));
+  fits(screen);
+});
+
+test('testing again is asked once more and names the step', () => {
+  const screen = drawRetest(runOf(), SHIP, 'ko');
+  assert.equal(screen.html, `${PUSH_HEAD}\n\n최신 main을 받아 다시 테스트할까요? (합치기·테스트 단계로 되돌아갑니다)`);
+  assert.deepEqual(actions(screen.keyboard), [['c_retest', 'back']]);
+});
+
+test('the steps to go back to run up to the approval', () => {
+  assert.deepEqual(reworkSteps(runOf(), 'ok'), [
+    { id: 'talk', isDefault: false, again: ['talk', 'plan', 'check', 'ok'] },
+    { id: 'plan', isDefault: true, again: ['plan', 'check', 'ok'] },
+  ]);
+  assert.deepEqual(reworkSteps(runOf(), 'ship').map(({ id }) => id), ['talk', 'plan', 'build', 'merge']);
+  assert.deepEqual(reworkSteps(runOf(), 'nowhere'), []);
+});
+
+test('a rejection picks its step, waits for the text and shows it once more', () => {
+  const run = runOf();
+  const pick = drawReworkPick(run, sheetOf(), 'ko');
+  assert.deepEqual(labels(pick.keyboard), [['요구 정리'], ['계획 작성 (기본)'], ['◀ 돌아가기']]);
+  assert.deepEqual(actions(pick.keyboard), [[{ step: 0 }], [{ step: 1 }], ['back']]);
+
+  const input = drawReworkInput(run, sheetOf(), 'plan', 'ko');
+  inOrder(input.html, ['되돌릴 단계: 계획 작성', '다시 실행할 단계: 계획 작성 → 계획 검토 → 계획 승인', '답장(Reply)']);
+  assert.deepEqual(actions(input.keyboard), [['fix', 'back']]);
+  const one = runOf({ nodes: NODES.slice(1) });
+  assert.deepEqual(actions(drawReworkInput(one, sheetOf(), 'plan', 'ko').keyboard), [['back']]);
+
+  const confirm = drawReworkConfirm(run, sheetOf(), { reworkTo: 'plan', comment: '<범위>를 좁혀 주세요' }, 'ko');
+  inOrder(confirm.html, ['되돌릴 단계: 계획 작성', '적은 글', '&lt;범위&gt;를 좁혀 주세요']);
+  assert.ok(!confirm.html.includes('앞부분만') && !confirm.html.includes('사진'));
+  assert.deepEqual(actions(confirm.keyboard), [['c_fix', 'again'], ['cancel']]);
+
+  const long = drawReworkConfirm(run, sheetOf(), { reworkTo: 'plan', comment: '🙂'.repeat(5000), photo: true }, 'ko');
+  inOrder(long.html, ['🙂…', '글이 길어 앞부분만 보였습니다', '사진은 전달하지 않습니다']);
+  fits(long);
+});
+
+test('the old message says whether the new one went out', () => {
+  const failed = drawResendFailed(runOf(), SHIP, 'ko');
+  assert.ok(failed.html.includes('새 내용을 보내지 못했습니다') && !failed.html.includes('다시 보냈습니다'));
+  assert.deepEqual(actions(failed.keyboard), [['resend']]);
+  assert.ok(drawResent(runOf(), SHIP, 'ko').endsWith('새 내용으로 다시 보냈습니다.'));
+  assert.equal(drawResent(null, SHIP, 'ko'), APPROVAL_TEXT.resent[0]);
+});
+
+const ENDS: Array<[ApprovalEnd, string]> = [
+  [{ state: 'approved', via: 'telegram' }, '✅ 텔레그램에서 승인함.'],
+  [{ state: 'approved', via: 'dashboard' }, '✅ 대시보드에서 승인함.'],
+  [{ state: 'rejected', via: 'telegram', reworkTo: 'plan' }, '↩️ 텔레그램에서 되돌림 → 계획 작성'],
+  [{ state: 'rejected', via: 'dashboard', reworkTo: 'plan', unsent: true }, '↩️ 대시보드에서 되돌림 → 계획 작성\n텔레그램에서 쓰던 글은 보내지 않았습니다.'],
+  [{ state: 'retested', via: 'telegram' }, '🔁 텔레그램에서 다시 테스트를 시킴.'],
+  [{ state: 'retested', via: 'dashboard' }, '🔁 대시보드에서 다시 테스트를 시킴.'],
+  [{ state: 'stopped' }, '실행이 중단되어 승인을 마쳤습니다.'],
+  [{ state: 'failed', stopText: 'routine.failure' }, '진행하지 못했습니다: 실패해서 멈췄습니다'],
+];
+
+test('the end says what happened, also without the run', () => {
+  for (const [end, status] of ENDS) {
+    assert.equal(drawEnd(runOf(), sheetOf(), end, 'ko'), `<b>[내 작업 방식]</b>\nrepo · 계획 승인 · 계획 작성 v2\n\n${status}`);
+    assert.ok(drawEnd(null, sheetOf(), end, 'ko'));
+  }
+  assert.equal(drawEnd(null, sheetOf(), ENDS[2][0], 'ko'), '↩️ 텔레그램에서 되돌림 → plan');
+});
+
+test('every screen fits with very long names', () => {
+  const name = '<이름&🙂>\n'.repeat(300);
+  const repoIds = Array.from({ length: 30 }, (_, i) => `${i}-${name}`);
+  const nodes = NODES.map((one) => ({ ...one, label: name }));
+  const tasks = [{ id: 'T1', title: name, body: '', done: '', repoId: repoIds[0] }];
+  const run = runOf({ nodes, repoIds, defName: name, artifacts: [doc({ tasks }), reviewDoc('r1', 1, 110, 'reject', 2)] });
+  const unfinished = { merging: true, files: [], fileCount: 0 };
+  const repos = repoIds.map((repoId) => repoOf({ repoId, remote: null, targetId: null, unfinished, target: { remote: name, branch: name } }));
+  const preview = previewOf({ repos });
+  const options = { moved: repoIds, reason: name };
+  for (const language of ['ko', 'en'] as const) {
+    const screens = [
+      drawDoc(run, sheetOf({ gen: 999999 }), name, START, language),
+      drawDoc(run, sheetOf(), name, { at: 'full', page: 1 }, language),
+      drawPush(run, SHIP, preview, language, options),
+      drawPush(run, SHIP, null, language, options),
+      drawPushConfirm(run, SHIP, preview, language, options),
+      drawRetest(run, SHIP, language),
+      drawReworkPick(run, SHIP, language),
+      drawReworkInput(run, SHIP, 'build', language),
+      drawReworkConfirm(run, SHIP, { reworkTo: 'build', comment: name, photo: true }, language),
+      drawResendFailed(run, SHIP, language),
+      { html: drawResent(run, SHIP, language), keyboard: [] },
+      ...ENDS.map(([end]) => ({ html: drawEnd(run, SHIP, end, language), keyboard: [] })),
+    ];
+    for (const [i, screen] of screens.entries()) {
+      fits(screen, `${language} ${i}`);
+      assert.ok(!screen.html.includes('<이름'), `${language} ${i}`);
+    }
+  }
+});
+
+test('both languages take the same parameters', () => {
+  const params = (value: string) => (value.match(/\{\w+\}/g) ?? []).sort();
+  for (const [key, [ko, en]] of Object.entries(APPROVAL_TEXT)) {
+    assert.ok(ko && en, key);
+    assert.deepEqual(params(ko), params(en), key);
+  }
+  assert.equal(approvalText('ko', 'checking'), '확인하는 중입니다');
+  assert.equal(approvalText('en', 'off'), 'Routines are turned off');
+});
