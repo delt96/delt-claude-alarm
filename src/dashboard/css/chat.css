@@ -33,8 +33,8 @@
 
 .md { font-size: var(--fs-read); line-height: var(--lh-read); }
 .md > * + * { margin-top: .72em; }
-/* Lines of text stay short enough to read. Code and tables take all the width there is. */
-.ent .md > :not(pre, .tbl) { max-width: var(--line); }
+/* Text and tables share a readable width. Code blocks use the full conversation width. */
+.ent .md > :not(pre) { max-width: var(--line); }
 .md :is(h1, h2, h3, h4, h5, h6) { font-size: inherit; line-height: 1.4; font-weight: 650; letter-spacing: -.01em; }
 .md h1 { font-size: 24px; line-height: 1.35; font-weight: 680; letter-spacing: -.018em; }
 .md h2 { font-size: 19px; }
