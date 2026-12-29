@@ -9,17 +9,18 @@ import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition 
 import { mainPath } from '../flow/definition.js';
 import { FlowEngine, type FlowEngineDeps, type LimitChoice } from '../flow/engine.js';
 import { FlowError } from '../flow/errors.js';
+import { pushJobAfter } from '../flow/job-rules.js';
 import { defaultModelSources, emptyModels, ModelBook, type AiModels, type ModelSources } from '../flow/models.js';
 import { writeContainedDoc } from '../flow/paths.js';
 import { PHOTO_BYTES_MAX, PhotoStore, photosOf } from '../flow/photos.js';
 import { PRESETS } from '../flow/presets.js';
 import { FlowPolicy } from '../flow/policy.js';
-import { isSeen } from '../flow/push-preview.js';
+import { isSeen, type PushPreview } from '../flow/push-preview.js';
 import { isAsking } from '../flow/run-questions.js';
-import { usesRepo } from '../flow/run-repos.js';
+import { runRepos, usesRepo } from '../flow/run-repos.js';
 import { RunStore, unreadableRun } from '../flow/run-store.js';
 import { isBlank } from '../flow/text.js';
-import type { Ai, FlowRun } from '../flow/types.js';
+import type { Ai, FlowRun, Photo } from '../flow/types.js';
 import { readSavedFlow } from '../shared/config.js';
 import { CONFIG_FILE, FLOW_DIR } from '../shared/constants.js';
 import { isSafeId } from '../shared/control-protocol.js';
@@ -29,6 +30,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { isPhotoUpload } from './auth.js';
 import { FlowNotices, type FlowNotice } from './flow-notices.js';
 import type { RulingPicks, RulingSpot } from './ruling-message.js';
+import type { RoutineFailure, RoutineFlow, RoutineResult, RoutineSeen, RoutineSpot } from './telegram-doc.js';
 import type { RulingFlow } from './telegram-rulings.js';
 
 type FlowUpdate = Extract<ChannelMessage, { type: 'flow_run' }>;
@@ -62,6 +64,10 @@ const PREVIEW_ROUTE = /^\/api\/flows\/runs\/([^/]+)\/push-preview$/;
 const DEFINITION_ROUTE = /^\/api\/flows\/definitions\/([^/]+?)(\/delete)?$/;
 const REFRESH_MODELS = '/api/flows/models/refresh';
 const SAVE_FIELDS = ['name', 'nodes', 'edges', 'conductor', 'baseHash'] as const;
+// Words of the engine or of the system can name folders of this PC and remote addresses, which must not go to Telegram.
+const UNREAD_PUSH = '푸시할 내용을 읽지 못함. 자세한 이유는 대시보드에서 확인해야 함';
+const CHANGED_SINCE = '저장소나 원격이 바뀌어 승인하지 않음';
+const HUB_FAILED = '허브에서 처리하지 못함. 자세한 내용은 허브 로그에서 확인해야 함';
 
 const bad = (error: string) => new FlowError('bad_request', error);
 const notFound = () => new FlowError('not_found', 'Not found');
@@ -178,6 +184,14 @@ function publicError(err: unknown): { status: number; error: string; details?: R
   return { status: 500, error: 'Internal server error' };
 }
 
+/** worded: what to say in place of the error's own message */
+function routineFailure(err: unknown, worded?: (why: RoutineFailure['why']) => string | undefined): RoutineFailure {
+  const known = err instanceof FlowError ? err : undefined;
+  if (!known) logger.error('Flow request failed:', err);
+  const why = known?.reason;
+  return { ok: false, error: worded?.(why) ?? known?.message ?? HUB_FAILED, ...(why && { why }) };
+}
+
 function json(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -193,7 +207,7 @@ export function resolveCliScript(baseDir: string): string | undefined {
     .find((file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile());
 }
 
-export class FlowManager implements RulingFlow {
+export class FlowManager implements RulingFlow, RoutineFlow {
   /** Ends with the recovery, also a failed one */
   readonly recovered: Promise<void>;
   private endRecovery!: () => void;
@@ -466,6 +480,90 @@ export class FlowManager implements RulingFlow {
     }
   }
 
+  openRuns(): FlowRun[] {
+    return this.store.list().filter((run) => run.finishedAt === undefined);
+  }
+
+  readArtifact(runId: string, artifactId: string): string | null {
+    return this.engine.readArtifact(runId, artifactId);
+  }
+
+  async pushPreview(spot: RoutineSpot): Promise<{ ok: true; preview: PushPreview } | RoutineFailure> {
+    try {
+      this.requireWritable();
+      this.runAt(spot, 'approve');
+      return { ok: true, preview: await this.engine.pushPreview(spot.runId, spot.nodeId) };
+    } catch (err) {
+      return routineFailure(err, () => UNREAD_PUSH);
+    }
+  }
+
+  async approve(spot: RoutineSpot, { artifactVersion, seen }: { artifactVersion: number; seen?: RoutineSeen }): Promise<RoutineResult> {
+    const { runId, nodeId, visit } = spot;
+    return this.atStop(spot, 'approve', (run) => {
+      const push = pushJobAfter(run.definition, nodeId) !== null;
+      // The engine compares a target only where one is sent, as the dashboard sends none.
+      if (push && !runRepos(run).every(({ repoId }) => seen?.[repoId]?.targetId)) {
+        throw new FlowError('conflict', '푸시 대상을 확인하지 못한 저장소가 있어 승인할 수 없음');
+      }
+      return this.engine.decide(runId, { nodeId, visit, action: 'approve', artifactVersion, ...(push && { seen }), via: 'telegram' });
+    }, (why) => (why === 'changed' ? CHANGED_SINCE : undefined));
+  }
+
+  async reject(spot: RoutineSpot, { artifactVersion, comment, reworkTo }: { artifactVersion: number; comment: string; reworkTo: string }): Promise<RoutineResult> {
+    const { runId, nodeId, visit } = spot;
+    return this.atStop(spot, 'approve',
+      () => this.engine.decide(runId, { nodeId, visit, action: 'reject', artifactVersion, comment, reworkTo, via: 'telegram' }));
+  }
+
+  async retest(spot: RoutineSpot): Promise<RoutineResult> {
+    const { runId, nodeId, visit } = spot;
+    return this.atStop(spot, 'approve', () => this.engine.decide(runId, { nodeId, visit, action: 'job_retest', via: 'telegram' }));
+  }
+
+  async chatSend(spot: RoutineSpot, text: string, photo?: Buffer): Promise<RoutineResult> {
+    const { runId, nodeId, visit } = spot;
+    return this.atStop(spot, 'chat', async () => {
+      let saved: Photo | undefined;
+      if (photo) {
+        this.photos.sweep();
+        saved = this.photos.save(photo);
+      }
+      try {
+        await this.engine.chatSend(runId, nodeId, text, visit, saved && [saved.id], 'telegram');
+      } catch (err) {
+        if (saved) this.photos.dropPending([saved]);
+        throw err;
+      }
+    });
+  }
+
+  async chatConfirm(spot: RoutineSpot): Promise<RoutineResult> {
+    const { runId, nodeId, visit } = spot;
+    return this.atStop(spot, 'chat', () => this.engine.chatConfirm(runId, nodeId, visit, 'telegram'));
+  }
+
+  // Nothing may be awaited between the look at the stop and the call of the engine.
+  private async atStop(spot: RoutineSpot, kind: 'approve' | 'chat', call: (run: FlowRun) => Promise<void>,
+    worded?: (why: RoutineFailure['why']) => string | undefined): Promise<RoutineResult> {
+    try {
+      this.requireWritable();
+      await call(this.runAt(spot, kind));
+      return { ok: true };
+    } catch (err) {
+      return routineFailure(err, worded);
+    }
+  }
+
+  private runAt({ runId, nodeId, visit }: RoutineSpot, kind: 'approve' | 'chat'): FlowRun {
+    const run = this.store.get(runId);
+    const pause = run?.steps[nodeId]?.pause;
+    if (!run || pause?.kind !== kind || pause.visit !== visit) {
+      throw new FlowError('conflict', kind === 'chat' ? '대화를 기다리는 정지가 아님' : '승인을 기다리는 정지가 아님');
+    }
+    return run;
+  }
+
   async decide(value: Body): Promise<FlowDecisionResult> {
     const result = decisionResult(value);
     try {
@@ -631,8 +729,8 @@ export class FlowManager implements RulingFlow {
   }
 
   private requireWritable(): void {
-    if (this.recovering) throw new FlowError('conflict', '복구 중');
-    if (this.stopping) throw new FlowError('conflict', '작업 루틴 엔진이 멈춰 있음');
+    if (this.recovering) throw new FlowError('conflict', '복구 중', undefined, 'busy');
+    if (this.stopping) throw new FlowError('conflict', '작업 루틴 엔진이 멈춰 있음', undefined, 'busy');
   }
 
   private readPolicy(): FlowPolicy {
