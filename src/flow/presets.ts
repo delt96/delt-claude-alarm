@@ -6,7 +6,7 @@ export const PRESETS: FlowDefinition[] = [
     name: '설계 후 바로 구현',
     preset: true,
     nodes: [
-      { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },
+      { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude', chat: { aiStarts: true } },
       { id: 'implement', kind: 'implement', label: 'Implement', x: 240, y: 0, ai: 'codex' },
       { id: 'review', kind: 'review', label: 'Review', x: 480, y: 0, ai: 'codex', review: { reworkTo: 'implement' } },
       { id: 'report', kind: 'report', label: 'Report', x: 720, y: 0 },
@@ -23,7 +23,7 @@ export const PRESETS: FlowDefinition[] = [
     name: 'SDD',
     preset: true,
     nodes: [
-      { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },
+      { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude', chat: { aiStarts: true } },
       { id: 'plan', kind: 'write', label: 'Write plan', x: 240, y: 0, ai: 'claude', write: { plan: true } },
       { id: 'approve', kind: 'approve', label: 'Approve plan', x: 480, y: 0, approve: { reworkTo: 'plan' } },
       { id: 'implement', kind: 'implement', label: 'Implement', x: 720, y: 0, ai: 'codex',
@@ -47,7 +47,7 @@ export const PRESETS: FlowDefinition[] = [
     name: '오케스트레이션',
     preset: true,
     nodes: [
-      { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude' },
+      { id: 'chat', kind: 'chat', label: 'Design', x: 0, y: 0, ai: 'claude', chat: { aiStarts: true } },
       { id: 'plan', kind: 'write', label: 'Write plan', x: 240, y: 0, ai: 'claude', write: { plan: true } },
       { id: 'approve', kind: 'approve', label: 'Approve plan', x: 480, y: 0, approve: { reworkTo: 'plan' } },
       { id: 'implement', kind: 'implement', label: 'Implement', x: 720, y: 0, ai: 'codex',

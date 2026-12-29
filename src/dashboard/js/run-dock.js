@@ -71,10 +71,14 @@ function nameOfDoc(run, pause) {
   return doc ? artifactName(run, doc) : pause.artifactId;
 }
 
+// A step sent back keeps what was said before, so only what came since it began counts.
+const hasSpoken = (run, nodeId) => run.chat.some((said) => said.nodeId === nodeId && said.role === 'ai' && said.at >= (run.steps[nodeId].startedAt ?? 0));
+
 function titleOf(run, { nodeId, taskId, pause }) {
   const name = taskId ?? dotted([stepLabel(run, nodeId), pause.taskId]);
   if (isPushApproval(run, { nodeId, pause })) return t('dock.approvePush');
   if (pause.kind === 'approve') return t('dock.approve', { name: nameOfDoc(run, pause), n: pause.artifactVersion });
+  if (pause.kind === 'chat' && !hasSpoken(run, nodeId)) return t('dock.chatStart', { step: name });
   if (pause.kind === 'failure' && pause.permission) return t('dock.permission', { step: name });
   if (pause.kind === 'job') return t(`dock.job.${pause.why}`, { step: name });
   if (pause.kind === 'repo_changed' && nodeOf(run.definition, nodeId)?.kind === 'job') return t('dock.jobRepoChanged', { step: name });

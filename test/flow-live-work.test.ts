@@ -12,7 +12,7 @@ const CODEX_M = { ai: 'codex', model: 'codex-m', effort: 'high' } as const;
 const idle = (fx: Fixture) => fx.waitFor(() => !fx.engine.hasLiveWork());
 
 async function callInChat(fx: Fixture): Promise<string> {
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   await fx.engine.chatSend(id, 'chat', '안녕');
   await fx.waitFor(() => fx.agent.calls.length === 1);

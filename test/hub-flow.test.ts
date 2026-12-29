@@ -24,7 +24,7 @@ import { WORKTREE_IN_USE, runLocation } from '../src/flow/worktree.js';
 import { CONFIG_FILE } from '../src/shared/constants.js';
 import { logger } from '../src/shared/logger.js';
 import type { FlowConfigInput } from '../src/shared/types.js';
-import { ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, seedRun } from './helpers/flow-engine-fixture.js';
+import { ALL_CAPS, COMBOS, FakeAgent, deferred, emptyStep, seedRun, waitingCopy } from './helpers/flow-engine-fixture.js';
 import { makeRepo } from './helpers/flow-multi-fixture.js';
 
 const PORT = 7980;
@@ -463,8 +463,10 @@ test('stop aborts the active agent and persists its termination before closing',
     await returning.promise;
     return result;
   };
+  const def = waitingCopy('sdd');
+  fs.writeFileSync(path.join(fx.dir, 'definitions.json'), JSON.stringify([def]));
   const hub = await fx.start();
-  const run = await startRun();
+  const run = await startRun({ ...INPUT, defId: def.id });
   try {
     await until(() => detail(run.id), (r) => r.steps.chat.pause?.kind === 'chat');
     assert.equal((await post(`${RUNS}/${run.id}/chat`, { nodeId: 'chat', text: '진행 중에 종료' })).status, 202);

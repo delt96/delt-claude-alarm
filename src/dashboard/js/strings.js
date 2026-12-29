@@ -160,6 +160,7 @@ export const STRINGS = {
   'table.achieved': ['달성', 'reached'],
   'table.notYet': ['남음', 'not yet'],
   'dock.chat': ['{step}에 답해 주세요', '{step} needs your answer'],
+  'dock.chatStart': ['메시지를 보내면 {step} 단계를 시작합니다', 'Send a message to start {step}'],
   'dock.approve': ['승인할까요? {name} v{n}', 'Approve {name} v{n}?'],
   'dock.approvePush': ['반영할까요?', 'Push these changes?'],
   'dock.limit_wait': ['{step}, 사용량 한도에서 멈췄습니다', '{step} is paused at a usage limit'],

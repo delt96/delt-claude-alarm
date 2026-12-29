@@ -9,6 +9,7 @@ import path from 'node:path';
 import type { AgentRequest, AgentResult } from '../src/flow/agents.js';
 import { saveRulings, type RuledItem } from '../src/flow/kept.js';
 import { containedRealPath, writeContainedDoc } from '../src/flow/paths.js';
+import { PRESETS } from '../src/flow/presets.js';
 import { RunStore } from '../src/flow/run-store.js';
 import { TEMP_FILES_RULE } from '../src/flow/temp-files.js';
 import { BRIEF_HEAD, REPORT_MAX, REVIEW_DIFF_LIMIT, clipReport, workBefore } from '../src/flow/steps.js';
@@ -41,7 +42,7 @@ test('chat: a second send during a turn is refused; confirm makes one non-writin
   const fx = setup(t);
   const hold = deferred<Partial<AgentResult>>();
   fx.agent.script = (_req, role) => (role === 'chat' ? hold.promise : undefined);
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   await fx.engine.chatSend(id, 'chat', '첫 메시지');
   await rejectsWith(fx.engine.chatSend(id, 'chat', '둘째'), 'conflict');
@@ -61,7 +62,7 @@ test('chat: a second send during a turn is refused; confirm makes one non-writin
 
 test('chat: a new engine reads the conversation back from the run state and keeps the thread', async (t) => {
   const fx = setup(t);
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   await fx.engine.chatSend(id, 'chat', '첫 메시지');
   await fx.until(id, (r) => r.chat.length === 2 && r.steps.chat.status === 'awaiting');
@@ -80,7 +81,7 @@ test('chat: a new engine reads the conversation back from the run state and keep
 test('chat: after a restart, retry sends the last user message again', async (t) => {
   const fx = setup(t);
   fx.agent.script = (req, role) => (role === 'chat' ? FakeAgent.untilAborted(req, { terminationConfirmed: true }) : undefined);
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   await fx.engine.chatSend(id, 'chat', '끊기기 전 메시지');
   await fx.until(id, (r) => r.steps.chat.attempts.length === 1);
@@ -1410,9 +1411,19 @@ test('chat: after a design review the AI speaks first, with the design and the f
   assert.ok(brief.startsWith(BRIEF_HEAD.chat) && brief.endsWith(OPENING), brief);
 });
 
+test('chat: the design of every built-in routine starts from the request, without a message of the user', async (t) => {
+  for (const { id: defId } of PRESETS) {
+    const fx = setup(t);
+    const { id } = await fx.start({ defId });
+    await fx.pauseOf(id, 'chat');
+    assert.deepEqual(talkOf(fx.get(id), 'chat'), ['ai'], defId);
+    assert.ok(fx.agent.calls[0].brief.includes(fx.get(id).instruction), defId);
+  }
+});
+
 test('chat: the first step of an old flow still waits for the user', async (t) => {
-  const old = setup(t);
-  const { id } = await old.start();
+  const old = setup(t, { defs: [linearDef('old', [{ id: 'chat', kind: 'chat', ai: 'claude' }])] });
+  const { id } = await old.start({ defId: 'old' });
   await old.pauseOf(id, 'chat');
   assert.equal(old.agent.calls.length, 0);
 
