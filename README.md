@@ -16,7 +16,7 @@ Monitor and interact with multiple Claude Code sessions from a web dashboard. Ge
 - **Two-way Messaging** — Text + markdown + image exchange with Claude
 - **Desktop Notifications** — Windows / macOS / Linux toast alerts
 - **Telegram Integration** — Two-way messaging via Telegram bot
-- **Routines** — Hand multi-step work (design, plan, implement, review, and pushing once you approve) to Claude, Codex and Gemini, and answer in the dashboard where it stops
+- **Routines** — Hand multi-step work (design, plan, implement, review, and pushing once you approve) to Claude, Codex and Gemini, and answer where it stops, in the dashboard or on Telegram
 - **Webhook Support** — Slack, Discord, or custom webhook endpoints
 - **Token Auth** — Auto-generated secure access
 - **Dark / Light Mode** — Theme toggle with persistence
@@ -126,7 +126,7 @@ If several tasks of a run wait, their cards stand below each other while the oth
 
 **Long texts open in a large window**: plans, reviews, reports and answers, with a table of contents, the earlier versions and the source. A document that waits for approval can be approved, or sent back, right there; only before a push you approve below the conversation. **Run details** opens the same window with the settings of each step, every AI call, the decisions of the conductor and the history. When a run has ended, its worktree and branch can be cleaned up there with **Clean up**, pressed twice; that also deletes commits you have not merged. There is no CLI command for it: it is done on the dashboard or with `POST /api/flows/runs/<runId>/cleanup`.
 
-**Notices**: when a run waits for you, or finishes, a notice goes to the desktop, to webhooks and to Telegram, once for each wait. It names the situation, the routine, the repository (for several, their group or the first one and how many more) and the step, and never the request or an error text. A wait for a ruling on findings also tells the round (and the task, if it is the review of one) and how many findings are new and how many were already kept; desktop and webhook notices carry no title or reason of a finding, and Telegram gets a [message you can rule from](#rule-on-findings-from-telegram) instead. Everything else is answered in the dashboard: a reply to a notice on Telegram is not passed on to any session, and the bot tells you so. A step where you talk with the AI shows only on the dashboard, and so does a run that you cancel or stop yourself. The answer to a [question about a finished run](#ask-about-a-finished-run) is also told only there: under **Notifications**, and as a number in the row of the run, unless you have its conversation open.
+**Notices**: when a run waits for you, or finishes, a notice goes to the desktop, to webhooks and to Telegram, once for each wait. It names the situation, the routine, the repository (for several, their group or the first one and how many more) and the step, and never the request or an error text. A wait for a ruling on findings also tells the round (and the task, if it is the review of one) and how many findings are new and how many were already kept; desktop and webhook notices carry no title or reason of a finding, and Telegram gets a [message you can rule from](#rule-on-findings-from-telegram) instead. A step where you talk with the AI goes to Telegram only, not to the desktop or webhooks, and you can answer it in the dashboard as well. An approval gets a [message you can act on](#approve-and-talk-on-telegram) on Telegram. Everything else is answered in the dashboard: a reply to another routine notice on Telegram is not passed on to any session, and the bot tells you to answer in the dashboard. A run that you cancel or stop yourself shows only on the dashboard. The answer to a [question about a finished run](#ask-about-a-finished-run) is also told only there: under **Notifications**, and as a number in the row of the run, unless you have its conversation open.
 
 The AIs that a routine calls have no session of their own in the list; the run shows what they do.
 
@@ -147,7 +147,32 @@ With [Telegram](#telegram-bot) set up, a run that waits for a ruling on findings
 - Repeats stay kept. To have one fixed, rule in the dashboard.
 - Only presses in the configured chat count. **If that chat is a group, anyone in it can rule.**
 - Once the findings are ruled on, here or in the dashboard, the message shows the result. The buttons keep working after a hub restart. A run that was already waiting before the update, or a message sent with another bot or chat, is answered in the dashboard.
-- Telegram rules on findings only. **Approvals are given in the dashboard only**, and so are change requests, choices at a usage limit and retries.
+- Choices at a usage limit and retries stay in the dashboard. Approvals and talks with the AI can also be done on Telegram, see [Approve and talk on Telegram](#approve-and-talk-on-telegram).
+
+#### Approve and talk on Telegram
+
+With [Telegram](#telegram-bot) set up, a private chat with the bot also takes the talks and the approvals of a routine. A group chat gets only a notice: it has no content and no buttons, and it says that the dashboard answers it. Rulings on findings are the exception and work in a group too, as above.
+
+**Talks.** The message shows the AI's last answer, with **Confirm**. Reply to it with text, or with one photo, with or without a caption. The reply goes to the AI, and its answer comes as a new message. A long answer is cut: **Read all** shows the rest in pages, and **Get file** sends the whole text as a Markdown file. **Confirm** asks once more before the talk ends and the run goes on to the next step.
+
+**Approvals of a plan or a document.** The message shows a summary of what there is to approve. **Approve** approves it at once. **Request changes** comes first with a choice of the step to go back to, if there are several; the default one is marked. Then reply to that message with what has to change. Your reply comes back with **Send back**, **Rewrite** and **Cancel**; only **Send back** sends it. A photo sent with the reply passes its caption only. **Read all** and **Get file** work as for talks.
+
+**Approvals before a push.** The message shows, for each repository, the target branch, the commits that would go up, and the tests: the failed ones, the ones that did not run, the ones that need your check, and then the ones that passed. **Approve push** asks once more, with **Yes, approve push**. **Request changes** works as for a plan or a document. The approval holds only for what the message showed. If a commit changed after the message was sent, or the address of a remote changed (even when its commits are the same), nothing is approved, and a new message with the new contents is sent. It needs its two taps again. If that new message can't be sent, the old one has **Send the new contents**, which sends it again.
+
+An approval can't be given on Telegram in these cases, and the approve button is left out:
+
+- The message is too long to show all of it.
+- A remote could not be read.
+- The push target is not known. Telegram approves a push only when a repository has one read address and one push address, and they are the same. A separate push address, or several addresses, means approve it in the dashboard.
+- A repository has uncommitted changes or a merge in progress. The dashboard can't approve these either.
+
+When the approval is blocked, the message keeps **Request changes** and adds **Read again**, which reads the repositories again. If the routine has an AI task before the approval, **Merge latest main and test** stays in both cases. The message names each repository it applies to, with a short reason. The error text and the names of uncommitted files are shown in the dashboard only. This holds for why an approval can't be given; a note that an approval was withdrawn can still name a file.
+
+**Merge latest main and test** goes back to the AI task before the approval, after a second confirmation, if the routine has one.
+
+Long texts pass through Telegram's servers, and so do talks, plan summaries, commit titles and test results. A long text is sent only when you press a button for it.
+
+**After a restart or a change.** The buttons keep working after a hub restart. A change request that you had not sent yet is lost, so write it again. A talk or an approval that was waiting before the update, a talk or an approval that started while the bot was off (it is not sent once the bot is back), and a message sent with another bot or another chat are answered in the dashboard. A new token for the same bot keeps the old messages working. If a connection drops or the hub restarts, the same message can arrive twice; then only the newest one's buttons work.
 
 #### Let AI tasks merge, test and push
 
@@ -370,8 +395,9 @@ Two-way messaging with Claude sessions via Telegram — text and images.
 
 **Features:**
 - Notifications forwarded to Telegram with session labels
-- Reply to a notification → routed to the correct session (a notice of a [routine](#routines) is answered in the dashboard)
-- [Rule on the findings of a routine](#rule-on-findings-from-telegram) with buttons; approvals stay in the dashboard
+- Reply to a notification → routed to the correct session. A notice of a [routine](#routines) is not passed on to a session: answer it with its buttons, by replying to a talk or to a change request, or in the dashboard
+- [Rule on the findings of a routine](#rule-on-findings-from-telegram) with buttons
+- [Approve and talk with a routine](#approve-and-talk-on-telegram) with buttons, in a private chat only; a group chat gets a notice without content
 - Send a new message → auto-delivered if 1 session, or pick from a list
 - Send photos from Telegram → downloaded and forwarded to Claude
 - Photo captions included as text alongside the image
@@ -541,6 +567,7 @@ In the dashboard input, type `@<session name>` to have the selected session send
 **Telegram:**
 - Send photos to the bot → forwarded to the Claude or Codex session
 - Photo captions included as text
+- A photo that replies to a routine's talk goes to that routine; in an approval, only its caption is used
 
 > Dashboard images are only available for local sessions (same machine as Hub). Max 10MB, auto-deleted after 5 minutes.
 
