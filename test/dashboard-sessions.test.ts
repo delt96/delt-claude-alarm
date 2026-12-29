@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { openDashboard, session } from './helpers/dashboard.js';
 import { openEditor, rename } from './helpers/editor.js';
 // @ts-expect-error plain browser module without types
-import { formatToolName, openPermissions } from '../src/dashboard/js/permissions.js';
+import { answerPermission, choosePermission, dismissPermission, formatToolName, openPermissions } from '../src/dashboard/js/permissions.js';
 // @ts-expect-error plain browser module without types
 import { openQuestions } from '../src/dashboard/js/questions.js';
 // @ts-expect-error plain browser module without types
@@ -123,6 +123,90 @@ test('the hub decides whether a request is answered', async () => {
   assert.deepEqual([request().resolved, request().outcome], [true, 'dismissed']);
   await page.receive({ type: 'permission_resolved', sessionId: 's9', requestId: 'r1', state: 'expired' });
   assert.equal(waits(page, 's1'), false);
+});
+
+const refused = (over: object = {}) => ({ type: 'permission_rejected', sessionId: 's1', requestId: 'r1', reason: 'the session is gone', ...over });
+const refusals = (page: any) => page.state.notifications.filter((note: any) => note.message === 'the session is gone').length;
+const openIds = () => openPermissions('s1').map((r: any) => r.requestId);
+const allowButton = (page: any) => page.$('#asks [data-req-id="r1"].perm-allow');
+
+test('an answer the hub refuses can be given again on the page that gave it', async () => {
+  const page = await openDashboard({ language: 'en', sessions: [session()] });
+  await page.receive(ask('r1'));
+  answerPermission('s1', 'r1', 'allow');
+  await settle();
+  assert.deepEqual([openIds(), Boolean(allowButton(page))], [[], false]);
+  await page.receive(refused());
+  assert.deepEqual([openIds(), Boolean(allowButton(page)), refusals(page)], [['r1'], true, 1]);
+  assert.match(page.text('#boxError'), /the session is gone/);
+  answerPermission('s1', 'r1', 'deny');
+  await settle();
+  assert.equal(page.$('#boxError').hidden, true, 'the old refusal is not about this answer');
+  assert.deepEqual(page.sent.filter((m: any) => m.type === 'permission_response').map((m: any) => m.behavior), ['allow', 'deny']);
+  assert.deepEqual(openIds(), []);
+  await page.receive(refused());
+  assert.deepEqual([openIds(), refusals(page)], [['r1'], 2]);
+  for (const confirmed of [
+    { type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'allow' },
+    { type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'resolved' },
+  ]) {
+    await page.receive(ask('r1', { restored: true }));
+    answerPermission('s1', 'r1', 'allow');
+    await page.receive(refused());
+    assert.equal(page.$('#boxError').hidden, false);
+    await page.receive(confirmed);
+    assert.equal(page.$('#boxError').hidden, true, confirmed.type);
+  }
+});
+
+test('one refusal opens a request once', async () => {
+  const page = await openDashboard({ language: 'en', sessions: [session()] });
+  await page.receive(ask('r1'));
+  dismissPermission('s1', 'r1');
+  await page.receive(refused());
+  assert.deepEqual([openIds(), refusals(page)], [['r1'], 1]);
+  await page.receive(refused());
+  assert.deepEqual([openIds(), refusals(page)], [['r1'], 1]);
+});
+
+test('a refusal that comes after the hub has said what became of a request changes nothing', async () => {
+  const { type, ...listed } = ask('r1');
+  const said: [string, object, string[]][] = [
+    ['another answer', { type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'deny' }, []],
+    ['already answered', { type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'dismissed' }, []],
+    ['expired', { type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'expired' }, []],
+    ['answered in the terminal', { type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'resolved' }, []],
+    ['not listed as open', { type: 'permission_pending', requests: [] }, []],
+    ['listed as open', { type: 'permission_pending', requests: [listed] }, ['r1']],
+    ['asked again', ask('r1', { restored: true }), ['r1']],
+  ];
+  for (const [why, message, open] of said) {
+    for (const act of [() => answerPermission('s1', 'r1', 'allow'), () => dismissPermission('s1', 'r1')]) {
+      const page = await openDashboard({ language: 'en', sessions: [session()] });
+      await page.receive(ask('r1'));
+      act();
+      await page.receive(message);
+      await page.receive(refused());
+      assert.deepEqual([openIds(), refusals(page)], [open, 0], why);
+    }
+  }
+});
+
+test('a refusal is not for a page that pressed nothing', async () => {
+  const page = await openDashboard({ language: 'en', sessions: [session()] });
+  await page.receive(ask('r1'));
+  await page.receive(refused());
+  assert.deepEqual([openIds(), refusals(page), page.$('#boxError').hidden], [['r1'], 0, true]);
+  await page.receive({ type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'resolved' });
+  await page.receive(refused());
+  await page.receive(refused({ requestId: 'r9' }));
+  await page.receive(refused({ sessionId: 's9' }));
+  assert.deepEqual([openIds(), refusals(page)], [[], 0]);
+
+  await page.receive(ask('r2', { choices }));
+  choosePermission('s1', 'r2', '0');
+  await page.receive(refused({ requestId: 'r2' }));
+  assert.deepEqual([page.state.permissionRequests.s1[1].sent, refusals(page)], ['0', 0]);
 });
 
 test('the list of open requests replaces what the page believed', async () => {
