@@ -43,6 +43,10 @@ const BLOCKED = /^텔레그램에서는 승인할 수 없습니다\./;
 const SURE = /정말 반영\(푸시\)을 승인할까요\?/;
 const MOVED = /원격 주소가 바뀐 저장소: sample/;
 const APPROVED_HERE = /✅ 텔레그램에서 승인함\.$/;
+const REFUSED = '저장소나 원격이 바뀌어 승인하지 않았습니다.';
+const RESENT = /새 내용으로 다시 보냈습니다\.$/;
+const NOT_RESENT = /새 내용을 보내지 못했습니다\./;
+const RESEND = '🔄 새 내용 다시 보내기';
 const FOLDER = 'C:/secret/worktree';
 const ADDRESS = 'https://example.com/repo.git';
 
@@ -245,6 +249,8 @@ async function setup(t: TestContext, { bot = new FakeRoutineBot() }: { bot?: Fak
     get approvals() { return approvals; },
     /** The former object is left behind with whatever it still waits for. */
     restart() { approvals = make(); return approvals.reconcile(); },
+    /** Of the object that is used now */
+    reconcile: () => approvals.reconcile(),
   };
 }
 
@@ -1532,6 +1538,8 @@ for (const [name, refusals, shown, tries] of [
     assert.match(s.screen().html, SURE);
     assert.match(s.screen().html, shown);
     assert.deepEqual([s.saved(), s.asked(), s.flow.previews], [before, [100], 1]);
+    await settle();
+    assert.deepEqual([s.saved().length, s.asked()], [1, [100]]);
     await s.pressData(button, 100);
     assert.match(s.screen().html, APPROVED_HERE);
 
@@ -1547,37 +1555,6 @@ for (const [name, refusals, shown, tries] of [
     assert.match(lost.screen().html, APPROVED_HERE);
   });
 }
-
-test('what has changed since it was shown is not approved, and has to be pressed twice anew', async (t) => {
-  for (const change of [{ head: 'head2' }, { remote: 'remote2' }, { targetId: 'target2' }]) {
-    const s = await sure(t);
-    const old = s.bot.button(100, PUSH_SURE);
-    s.flow.repo = repoOf(change);
-    await s.pressData(old, 100);
-    assert.match(s.screen().html, /저장소나 원격이 바뀌어 승인하지 않았습니다\.$/);
-    assert.equal(MOVED.test(s.screen().html), 'targetId' in change);
-    assert.deepEqual([s.labels(100), s.saved()[0].seen], [[PUSH, FIX, RETEST], seenOf(s.flow.repo)]);
-    assert.equal(await s.pressData(old, 100), CHANGED);
-    assert.equal(s.flow.approvals.length, 1);
-    await s.tap(100, PUSH);
-    await s.tap(100, PUSH_SURE);
-    assert.match(s.screen().html, APPROVED_HERE);
-  }
-});
-
-test('an approval refused for a change never counts later, even if the change is undone', async (t) => {
-  const s = await sure(t);
-  const old = s.bot.button(100, PUSH_SURE);
-  s.flow.repo = repoOf({ head: 'head2' });
-  s.flow.unread.push(BUSY);
-  await s.pressData(old, 100);
-  assert.deepEqual(s.told(), ['저장소나 원격이 바뀌어 승인하지 않았습니다.']);
-  assert.deepEqual([s.saved()[0].seen, s.saved()[0].canApprove], [undefined, false]);
-  s.flow.repo = repoOf();
-  assert.equal(await s.pressData(old, 100), CHANGED);
-  assert.equal(s.flow.approvals.length, 1);
-  assert.ok(s.labels(100)!.includes(PUSH));
-});
 
 test('another push target is warned of, also when it was not known in between', async (t) => {
   const s = await pushing(t);
@@ -1613,7 +1590,7 @@ test('what is saved of a push in another form than it was written cannot be appr
   }
 });
 
-test('an edit that fails leaves no button that approves something else', async (t) => {
+test('an edit that fails leaves the button for another try', async (t) => {
   const s = await sure(t);
   s.bot.fail('edit');
   s.flow.refusals.push({ ok: false, error: '저장 실패' });
@@ -1621,14 +1598,403 @@ test('an edit that fails leaves no button that approves something else', async (
   assert.doesNotMatch(s.screen().html, /저장 실패/);
   await s.tap(100, PUSH_SURE);
   assert.match(s.screen().html, APPROVED_HERE);
+});
 
-  const other = await sure(t);
-  const old = other.bot.button(100, PUSH_SURE);
-  other.flow.repo = repoOf({ head: 'head2' });
-  other.bot.fail('edit');
-  await other.pressData(old, 100);
-  assert.match(other.screen().html, SURE);
-  assert.equal(await other.pressData(old, 100), CHANGED);
-  assert.ok(other.labels(100)!.includes(PUSH));
-  assert.equal(other.flow.approvals.length, 1);
+test('the screen keeps what it was drawn from when Telegram is turned off while the first screen is read again', async (t) => {
+  const s = await pushing(t);
+  const before = s.saved();
+  const button = s.bot.button(100, PUSH);
+  s.flow.repo = repoOf({ head: 'head2' });
+  const held = s.flow.holdPreview();
+  const pressed = s.pressData(button.replace(/ok$/, 'reread'), 100);
+  await held.reached;
+  s.on.bot = undefined;
+  held.release();
+  await pressed;
+  assert.deepEqual([s.bot.edits, s.saved()], [[], before]);
+  s.on.bot = s.bot;
+  s.flow.repo = repoOf();
+  await s.pressData(button, 100);
+  await s.tap(100, PUSH_SURE);
+  assert.deepEqual(s.flow.approvals.map(({ input }) => input.seen), [seenOf(repoOf())]);
+  assert.match(s.screen().html, APPROVED_HERE);
+});
+
+/** Message 100 asks for the second press on what does not stand there any more. */
+async function outdated(t: TestContext, change: Partial<Repo> = { head: 'head2' }) {
+  const s = await sure(t);
+  const old = s.bot.button(100, PUSH_SURE);
+  s.flow.repo = repoOf(change);
+  return { ...s, old, confirm: async () => { const answer = await s.pressData(old, 100); await settle(); return answer; } };
+}
+
+/** As outdated, but the new contents could not be sent. */
+async function unsent(t: TestContext) {
+  const s = await outdated(t);
+  s.bot.fail('send');
+  await s.confirm();
+  assert.deepEqual([s.asked(), s.labels(100)], [[100], [RESEND]]);
+  return s;
+}
+
+const isResent = (s: Awaited<ReturnType<typeof outdated>>) => {
+  assert.match(s.screen().html, RESENT);
+  assert.deepEqual([s.screen().keyboard, s.saved()[0].done], [null, true]);
+};
+
+for (const change of [{ head: 'head2' }, { remote: 'remote2' }, { targetId: 'target2' }]) {
+  test(`another ${Object.keys(change)[0]} than was shown is asked for in a new message, with two presses`, async (t) => {
+    const s = await outdated(t, change);
+    const gen = s.saved()[0].gen;
+    assert.equal(await s.confirm(), CHECKING);
+    assert.deepEqual(s.asked(), [100, 101]);
+    isResent(s);
+    const [former, next] = s.saved();
+    assert.deepEqual([former.superseded, former.canApprove, former.gen, former.seen, former.resendToken], [true, false, gen + 1, undefined, next.token]);
+    assert.deepEqual([next.messageId, next.pendingSend, next.gen, next.view, next.seen, next.canApprove],
+      [101, undefined, 1, { at: 'start' }, seenOf(s.flow.repo), true]);
+    assert.equal(MOVED.test(s.bot.screen(101)!.html), 'targetId' in change);
+    assert.deepEqual(s.labels(101), [PUSH, FIX, RETEST]);
+
+    await s.pressData(s.old, 100);
+    // Even if what the old message showed is true again
+    s.flow.repo = repoOf();
+    await s.pressData(s.old, 100);
+    assert.equal(s.flow.approvals.length, 1);
+    s.flow.repo = repoOf(change);
+    await s.tap(101, PUSH);
+    assert.equal(s.flow.approvals.length, 1);
+    await s.tap(101, PUSH_SURE);
+    await settle();
+    assert.match(s.bot.screen(101)!.html, APPROVED_HERE);
+    assert.match(s.screen().html, RESENT);
+  });
+}
+
+for (const [name, change, unread] of [
+  ['the remote cannot be read', { remote: null }],
+  ['something is left to commit', { unfinished: { merging: false, files: ['secret.txt'], fileCount: 1 } }],
+  ['only the push address is another one', { targetId: null }],
+  ['the new contents do not fit', { head: 'head2', ...CUT }],
+  ['nothing can be read', { head: 'head2' }, { ok: false, error: `${FOLDER} ${ADDRESS}` }],
+] as Array<[string, Partial<Repo>, RoutineFailure?]>) {
+  test(`the new message cannot approve either when ${name}`, async (t) => {
+    const s = await outdated(t, change);
+    if (unread) s.flow.unread.push(unread);
+    await s.confirm();
+    isResent(s);
+    assert.deepEqual([s.asked(), s.labels(101)], [[100, 101], [FIX, REREAD, RETEST]]);
+    assert.match((await s.pressData(s.bot.button(101, REREAD).replace(/reread$/, 'ok'), 101))!, BLOCKED);
+    assert.equal(s.flow.approvals.length, 1);
+    assert.ok(!JSON.stringify([s.bot.sent, s.bot.edits, s.saved()]).includes('secret'));
+
+    s.flow.repo = repoOf({ head: 'head3' });
+    await s.tap(101, REREAD);
+    await s.tap(101, PUSH);
+    await s.tap(101, PUSH_SURE);
+    assert.match(s.bot.screen(101)!.html, APPROVED_HERE);
+  });
+}
+
+test('both entries are saved before the new contents are read', async (t) => {
+  const s = await outdated(t, { targetId: 'target2' });
+  s.flow.holdPreview();
+  const edits = s.bot.edits.length;
+  await s.confirm();
+  const [former, next] = s.saved();
+  assert.deepEqual([former.superseded, former.resendToken, former.done], [true, next.token, undefined]);
+  assert.deepEqual([next.pendingSend, next.canApprove, next.seen, next.lastTargets, next.bot], [true, false, undefined, { sample: 'target1' }, '1:111']);
+  assert.equal(await s.pressData(s.old, 100), REFUSED);
+  s.run.tell();
+  await settle();
+  // Nothing is said of the sending before it has ended.
+  assert.deepEqual([s.bot.edits.length, s.asked(), s.flow.approvals.length], [edits, [100], 1]);
+});
+
+test('a chat changed while the new contents are read gets nothing, and neither does the former one', async (t) => {
+  const s = await outdated(t);
+  const held = s.flow.holdPreview();
+  const edits = s.bot.edits.length;
+  await s.confirm();
+  const other = new FakeRoutineBot({ key: '1:222' });
+  s.on.bot = other;
+  held.release();
+  await settle();
+  assert.deepEqual([s.asked(), other.sent, other.edits, s.bot.edits.length], [[100], [], [], edits]);
+  assert.deepEqual(s.saved().map(({ done, pendingSend }) => [done, pendingSend]), [[true, undefined], [true, undefined]]);
+  s.on.bot = s.bot;
+  await s.reconcile();
+  await settle();
+  assert.deepEqual([s.asked(), s.bot.edits.length], [[100], edits]);
+});
+
+test('Telegram turned off while the new contents are read gets them once it is back', async (t) => {
+  const s = await outdated(t);
+  const held = s.flow.holdPreview();
+  const edits = s.bot.edits.length;
+  await s.confirm();
+  s.on.bot = undefined;
+  held.release();
+  await settle();
+  assert.deepEqual([s.asked(), s.bot.edits.length], [[100], edits]);
+  assert.deepEqual(s.saved().map(({ done, superseded, pendingSend }) => [done, superseded, pendingSend]), [[undefined, true, undefined], [undefined, undefined, true]]);
+  s.on.bot = s.bot;
+  await s.reconcile();
+  await settle();
+  assert.deepEqual(s.asked(), [100, 101]);
+  isResent(s);
+});
+
+for (const [name, act, shown] of [
+  ['approved', (run: FakeRun) => run.decide('approve'), /대시보드에서 승인함\.$/],
+  ['stopped', (run: FakeRun) => run.cancel(), /실행이 중단되어 승인을 마쳤습니다\.$/],
+  ['given another document', (run: FakeRun) => { Object.assign(run.run.steps.ship.pause!, { artifactVersion: 2 }); }, /진행하지 못했습니다/],
+] as const) {
+  test(`a push ${name} before its new contents are sent only shows the result`, async (t) => {
+    for (const restarted of [false, true]) {
+      const s = await outdated(t);
+      const held = s.flow.holdPreview();
+      await s.confirm();
+      act(s.run);
+      if (restarted) await s.restart();
+      else held.release();
+      await settle();
+      assert.deepEqual(s.asked(), [100]);
+      assert.match(s.screen().html, shown);
+      assert.equal(s.screen().keyboard, null);
+      assert.deepEqual(s.saved().map(({ done, pendingSend }) => [done, pendingSend]), [[true, undefined], [true, undefined]]);
+    }
+  });
+}
+
+test('new contents that could not be sent are sent with the button', async (t) => {
+  const s = await unsent(t);
+  assert.match(s.screen().html, NOT_RESENT);
+  assert.doesNotMatch(s.screen().html, RESENT);
+  assert.deepEqual(s.saved().map(({ done, pendingSend }) => [done, pendingSend]), [[undefined, undefined], [undefined, true]]);
+  const button = s.bot.button(100, RESEND);
+
+  // Nothing else is taken from the old message.
+  for (const action of ['ok', 'c_ok', 'reread', 'fix', 'retest', 'back']) assert.equal(await s.pressData(button.replace(/resend$/, action), 100), REFUSED);
+  assert.equal(await s.pressData(s.old.replace(/c_ok$/, 'resend'), 100), REFUSED);
+  await s.reply(100);
+  assert.deepEqual([s.told(), s.confirms(), s.approvals.owns(100, '1:111')], [[REFUSED], [], true]);
+  await settle();
+  assert.deepEqual([s.asked(), s.flow.approvals.length, s.flow.retests, s.labels(100)], [[100], 1, [], [RESEND]]);
+
+  s.bot.fail('send');
+  await s.pressData(button, 100);
+  await settle();
+  assert.deepEqual([s.asked(), s.labels(100)], [[100], [RESEND]]);
+  s.flow.unread.push(BUSY);
+  await s.pressData(button, 100);
+  await settle();
+  assert.deepEqual([s.asked(), s.labels(100)], [[100], [RESEND]]);
+  assert.deepEqual(await Promise.all([s.pressData(button, 100), s.pressData(button, 100)]), [CHECKING, CHECKING]);
+  await settle();
+  assert.equal(s.asked().length, 2);
+  isResent(s);
+});
+
+test('the button to send again works after a restart, and shows the result of an approval settled by then', async (t) => {
+  const s = await unsent(t);
+  s.bot.fail('send');
+  await s.restart();
+  await settle();
+  assert.deepEqual([s.asked(), s.labels(100)], [[100], [RESEND]]);
+  const button = s.bot.button(100, RESEND);
+  s.on.flow = undefined;
+  s.run.decide('approve');
+  await settle();
+  s.on.flow = s.flow;
+  assert.equal(await s.pressData(button, 100), CHECKING);
+  await settle();
+  assert.deepEqual(s.asked(), [100]);
+  assert.match(s.screen().html, /대시보드에서 승인함\.$/);
+  assert.deepEqual(s.saved().map(({ done }) => done), [true, true]);
+});
+
+test('a hub that stopped before the sending sends what stands there after the restart', async (t) => {
+  const s = await outdated(t);
+  s.flow.holdPreview();
+  await s.confirm();
+  s.flow.repo = repoOf({ head: 'head3' });
+  await s.restart();
+  await settle();
+  assert.deepEqual([s.asked(), s.saved()[1].seen], [[100, 101], seenOf(s.flow.repo)]);
+  isResent(s);
+});
+
+test('a hub that stopped right after the sending only finishes the old message', async (t) => {
+  for (const settled of [false, true]) {
+    const s = await outdated(t);
+    s.bot.hold('edit');
+    // Recorded before it is held, so what the message reads is put back to what it was.
+    const before = s.screen();
+    await s.confirm();
+    assert.deepEqual([s.saved()[0].done, s.saved()[1].messageId], [undefined, 101]);
+    Object.assign(s.screen(), before);
+    s.on.flow = undefined;
+    if (settled) s.run.decide('approve');
+    s.on.flow = s.flow;
+    const { previews } = s.flow;
+    await s.restart();
+    await settle();
+    assert.deepEqual([s.asked(), s.flow.previews], [[100, 101], previews]);
+    isResent(s);
+    assert.equal(s.saved()[1].done, settled || undefined);
+  }
+});
+
+test('an old message that could not be edited is finished later, without another new one', async (t) => {
+  for (const later of ['reconcile', 'restart', 'press', 'reply'] as const) {
+    const s = await outdated(t);
+    s.bot.fail('edit');
+    await s.confirm();
+    assert.match(s.screen().html, SURE);
+    assert.equal(s.saved()[0].done, undefined);
+    s.run.tell();
+    await settle();
+    assert.match(s.screen().html, SURE);
+    if (later === 'press') assert.equal(await s.pressData(s.old, 100), REFUSED);
+    else if (later === 'reply') await s.reply(100);
+    else await s[later]();
+    await settle();
+    isResent(s);
+    assert.deepEqual([s.asked(), s.flow.approvals.length], [[100, 101], 1]);
+  }
+});
+
+test('a press brings the button to send again where it could not be shown', async (t) => {
+  const s = await outdated(t);
+  s.bot.fail('send');
+  s.bot.fail('edit');
+  await s.confirm();
+  assert.match(s.screen().html, SURE);
+  assert.equal(await s.pressData(s.old, 100), REFUSED);
+  assert.deepEqual(s.labels(100), [RESEND]);
+  await s.tap(100, RESEND);
+  await settle();
+  isResent(s);
+});
+
+for (const stopped of [false, true]) {
+  test(`only the message whose number is saved has working buttons when ${stopped ? 'the hub stopped before saving it' : 'the answer to the sending was lost'}`, async (t) => {
+    const s = await outdated(t);
+    if (stopped) s.bot.hold('send');
+    else s.bot.lose('send');
+    await s.confirm();
+    assert.deepEqual([s.asked(), s.saved()[1].messageId], [[100, 101], undefined]);
+    const copy = s.bot.button(101, PUSH);
+    const reply = () => s.reply(101, { buttons: [copy] });
+    if (!stopped) {
+      await s.pressData(copy, 101);
+      await reply();
+    }
+    await s.restart();
+    await settle();
+    assert.equal(s.asked().length, 3);
+    const last = s.asked()[2];
+    isResent(s);
+    await s.pressData(copy, 101);
+    await s.pressData(copy.replace(/ok$/, 'c_ok'), 101);
+    await reply();
+    assert.equal(s.bot.screen(101)!.keyboard, null);
+    assert.deepEqual([s.told().at(-1), s.confirms(), s.flow.approvals.length, s.saved()[1].view], [CHANGED, [], 1, { at: 'start' }]);
+    await s.tap(last, PUSH);
+    await s.tap(last, PUSH_SURE);
+    assert.match(s.bot.screen(last)!.html, APPROVED_HERE);
+  });
+}
+
+test('contents that change again are sent again', async (t) => {
+  const s = await outdated(t, { targetId: 'target2' });
+  s.bot.fail('edit');
+  await s.confirm();
+  await s.tap(101, PUSH);
+  s.flow.repo = repoOf({ head: 'head3', targetId: 'target2' });
+  await s.tap(101, PUSH_SURE);
+  await settle();
+  assert.deepEqual(s.asked(), [100, 101, 102]);
+  assert.match(s.bot.screen(101)!.html, RESENT);
+  assert.match(s.bot.screen(102)!.html, MOVED);
+  await s.reconcile();
+  await settle();
+  isResent(s);
+  await s.tap(102, PUSH);
+  await s.tap(102, PUSH_SURE);
+  assert.match(s.bot.screen(102)!.html, APPROVED_HERE);
+  assert.deepEqual([s.flow.approvals.length, s.saved().map(({ done }) => done)], [3, [true, true, true]]);
+});
+
+test('checks that come together send one message, and none starts another', async (t) => {
+  const s = await unsent(t);
+  const { previews } = s.flow;
+  s.bot.fail('send', 2);
+  s.run.tell();
+  await settle();
+  await s.reconcile();
+  await settle();
+  // One try for each, not one that starts the next.
+  assert.equal(s.flow.previews, previews + 2);
+  const pressed = s.tap(100, RESEND);
+  s.run.tell();
+  await Promise.all([pressed, s.reconcile(), s.reconcile()]);
+  await settle();
+  const edits = s.bot.edits.length;
+  s.run.tell();
+  await s.reconcile();
+  await settle();
+  assert.deepEqual([s.asked(), s.bot.edits.length], [[100, 101], edits]);
+  isResent(s);
+});
+
+test('an old message whose new entry is gone does not say that it was sent', async (t) => {
+  const waits = await unsent(t);
+  fs.writeFileSync(waits.file, JSON.stringify({ messages: waits.saved().slice(0, 1) }));
+  await waits.restart();
+  assert.deepEqual([waits.screen(), waits.saved()[0].done, waits.asked()], [{ html: REFUSED, keyboard: null }, true, [100]]);
+
+  const over = await unsent(t);
+  fs.writeFileSync(over.file, JSON.stringify({ messages: over.saved().slice(0, 1) }));
+  over.on.flow = undefined;
+  over.run.decide('approve');
+  over.on.flow = over.flow;
+  await over.restart();
+  assert.match(over.screen().html, /대시보드에서 승인함\.$/);
+});
+
+test('an old message never approves, whatever else is saved of it', async (t) => {
+  const s = await unsent(t);
+  const [former, next] = s.saved();
+  const more = { canApprove: true, truncated: false, seen: seenOf(s.flow.repo), view: { at: 'confirm_push' } };
+  fs.writeFileSync(s.file, JSON.stringify({ messages: [{ ...former, ...more }, next] }));
+  s.bot.fail('send');
+  await s.restart();
+  await settle();
+  assert.equal(await s.pressData(s.bot.button(100, RESEND).replace(/resend$/, 'c_ok'), 100), REFUSED);
+  assert.equal(s.flow.approvals.length, 1);
+
+  // Without the number of its message it is no entry at all, rather than one that would be sent.
+  fs.writeFileSync(s.file, JSON.stringify({ messages: [{ ...former, ...more, messageId: undefined }] }));
+  await s.restart();
+  await settle();
+  assert.deepEqual(s.asked(), [100]);
+});
+
+test('neither of the two entries is dropped to make room', async (t) => {
+  const s = await outdated(t);
+  const [first] = s.saved();
+  const others = Array.from({ length: 99 }, (_, i) => ({ ...first, runId: `r${i}`, token: i.toString(16).padStart(16, '0'), messageId: 1000 + i }));
+  fs.writeFileSync(s.file, JSON.stringify({ messages: [first, ...others] }));
+  for (let i = 0; i < 99; i++) s.newRun(`r${i}`).asks('ship');
+  await s.restart();
+  s.bot.fail('send');
+  await s.confirm();
+  const kept = s.saved();
+  assert.equal(kept.length, 100);
+  assert.deepEqual([kept[0].token, kept[0].resendToken, kept[1].runId], [first.token, kept[99].token, 'r1']);
+  await s.tap(100, RESEND);
+  await settle();
+  isResent(s);
 });
