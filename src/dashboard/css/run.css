@@ -3,7 +3,7 @@
 .row-doing > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-doing > :last-child { flex: none; }
 .row.run.wait .row-state { grid-column: 1; }
-.row.done .row-name { color: var(--muted); font-weight: 450; }
+.row.done:not(.has-unread) .row-name { color: var(--muted); font-weight: 450; }
 .row.done .row-line { grid-column: 1; }
 
 .mini { grid-column: 1 / -1; display: flex; gap: 3px; margin-top: 5px; }
