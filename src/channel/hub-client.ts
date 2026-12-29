@@ -4,9 +4,19 @@ import { currentToken, type TokenSource } from '../shared/config.js';
 import { DEFAULT_HUB_HOST, DEFAULT_HUB_PORT, WS_PATH_CHANNEL } from '../shared/constants.js';
 import type { ChannelMessage, SessionInfo, SessionStatus } from '../shared/types.js';
 
+const MAX_QUEUED = 100;
+
+type MessageType = ChannelMessage['type'];
+
+const PERMISSION_TYPES: ReadonlySet<MessageType> = new Set<MessageType>(['permission_request', 'permission_delivery', 'permission_resolved']);
+
+// Session state that a later report or the next registration replaces.
+const STATE_TYPES: ReadonlySet<MessageType> = new Set<MessageType>(['status', 'context_tokens', 'session_control', 'workflows', 'peer_name']);
+
 export class HubClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchTimer: ReturnType<typeof setInterval> | null = null;
   private messageHandlers: Array<(msg: ChannelMessage) => void> = [];
   private queue: ChannelMessage[] = [];
   private connected = false;
@@ -24,10 +34,12 @@ export class HubClient {
     private token?: TokenSource,
     private getPeerName: () => string | undefined = () => undefined,
     private getRegistration: () => Partial<SessionInfo> = () => ({}),
+    private pingIntervalMs = 30_000,
   ) {}
 
   connect(): void {
     this.closed = false;
+    this.stopWatch();
     const token = currentToken(this.token);
     const tokenQuery = token ? `?token=${encodeURIComponent(token)}` : '';
     const url = `ws://${this.hubHost}:${this.hubPort}${WS_PATH_CHANNEL}${tokenQuery}`;
@@ -41,12 +53,13 @@ export class HubClient {
         if (this.ws !== ws) return;
         logger.info('Connected to hub');
         this.connected = true;
+        this.watch(ws);
 
-        this.ws!.send(JSON.stringify(this.registration()));
+        this.write(ws, this.registration());
 
         // Flush queued messages
         for (const msg of this.queue) {
-          this.ws!.send(JSON.stringify(msg));
+          this.write(ws, msg);
         }
         this.queue = [];
       });
@@ -68,6 +81,7 @@ export class HubClient {
       ws.on('close', () => {
         if (this.ws !== ws) return;
         logger.info('Disconnected from hub');
+        this.stopWatch();
         this.connected = false;
         this.features = null;
         if (!this.closed) this.scheduleReconnect();
@@ -88,10 +102,10 @@ export class HubClient {
     this.followStatus(msg);
     if (this.startsWait(msg)) this.lastAskedAt = Date.now();
     if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
+      this.write(this.ws, msg);
       return 'sent';
     }
-    if (this.queue.length >= 100) {
+    if (this.queue.length >= MAX_QUEUED && !this.makeRoom(msg)) {
       logger.debug('Hub not connected and the queue is full, message dropped');
       return 'dropped';
     }
@@ -133,6 +147,7 @@ export class HubClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.stopWatch();
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -186,8 +201,54 @@ export class HubClient {
 
   reregister(): void {
     if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(this.registration()));
+      this.write(this.ws, this.registration());
     }
+  }
+
+  // The socket is passed in because a failure can be reported after a new connection has replaced it.
+  private write(ws: WebSocket, msg: ChannelMessage): void {
+    ws.send(JSON.stringify(msg), (err) => {
+      if (!err) return;
+      logger.warn(`Failed to send ${msg.type} to the hub: ${err.message}`);
+      ws.terminate();
+    });
+  }
+
+  // A half-open connection reports no error, so only silence gives it away.
+  private watch(ws: WebSocket): void {
+    this.stopWatch();
+    let heard = true;
+    const hear = () => { heard = true; };
+    ws.on('message', hear);
+    ws.on('ping', hear);
+    ws.on('pong', hear);
+    this.watchTimer = setInterval(() => {
+      if (!heard) {
+        logger.warn('The hub stopped answering, reconnecting');
+        ws.terminate();
+        return;
+      }
+      heard = false;
+      ws.ping();
+    }, this.pingIntervalMs);
+    this.watchTimer.unref();
+  }
+
+  private stopWatch(): void {
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = null;
+  }
+
+  // The remaining messages keep their order: the hub must see a delivery before a new request with the same ID.
+  private makeRoom(msg: ChannelMessage): boolean {
+    if (!PERMISSION_TYPES.has(msg.type)) return false;
+    let index = this.queue.findIndex((m) => STATE_TYPES.has(m.type));
+    // The model was already told that a queued question is waiting for its answer.
+    if (index < 0) index = this.queue.findIndex((m) => !PERMISSION_TYPES.has(m.type) && m.type !== 'question');
+    if (index < 0) return false;
+    const [removed] = this.queue.splice(index, 1);
+    logger.debug(`The queue is full, ${removed.type} dropped for ${msg.type}`);
+    return true;
   }
 
   private registration(): ChannelMessage {

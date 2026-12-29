@@ -2,9 +2,12 @@
 import './isolate-home.js';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import type { AddressInfo } from 'node:net';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { HubServer } from '../src/hub/server.js';
 import { HubClient } from '../src/channel/hub-client.js';
 import { TerminalAnswers } from '../src/channel/terminal-answers.js';
+import type { ChannelMessage } from '../src/shared/types.js';
 import { until } from './helpers/fake-codex-daemon.js';
 
 const PORT = 7993;
@@ -329,5 +332,219 @@ test('after the hub token changes, a client given a token source reconnects with
     await hub.stop();
     hub = new HubServer(config);
     await hub.start();
+  }
+});
+
+interface FakeConnection { ws: WebSocket; openedAt: number; closedAt?: number; pings: number; got: any[] }
+
+// A hub that answers a ping only the way the test says.
+async function fakeHub(onPing: (ws: WebSocket) => void = () => {}) {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0, autoPong: false });
+  await new Promise((resolve) => server.once('listening', resolve));
+  const connections: FakeConnection[] = [];
+  server.on('connection', (ws) => {
+    const connection: FakeConnection = { ws, openedAt: Date.now(), pings: 0, got: [] };
+    connections.push(connection);
+    ws.on('message', (data) => { connection.got.push(JSON.parse(data.toString())); });
+    ws.on('ping', () => { connection.pings++; onPing(ws); });
+    ws.on('close', () => { connection.closedAt = Date.now(); });
+  });
+  return {
+    connections,
+    client: (id: string, pingIntervalMs?: number) =>
+      new HubClient(id, id, '127.0.0.1', (server.address() as AddressInfo).port, undefined, undefined, undefined, pingIntervalMs),
+    async stop() {
+      for (const { ws } of connections) ws.terminate();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+// Keeps messages of one type from being written on the client's current socket; the test reports the failure itself.
+function holdWrites(client: HubClient, type: string): Array<(err: Error) => void> {
+  const ws = (client as any).ws;
+  const send = ws.send.bind(ws);
+  const held: Array<(err: Error) => void> = [];
+  ws.send = (data: string, callback: (err?: Error) => void) => {
+    if (JSON.parse(data).type === type) held.push(callback);
+    else send(data, callback);
+  };
+  return held;
+}
+
+const note = (title: string) => ({ type: 'notify', sessionId: 'w', title, message: '' }) as const;
+
+test('a silent connection and one that fails to write are ended, and opened again after the usual wait', async () => {
+  const silentHub = await fakeHub();
+  const failingHub = await fakeHub();
+  const silent = silentHub.client('silent', 100);
+  const failing = failingHub.client('failing');
+  const reopened = async (connections: FakeConnection[]) => {
+    const again = await until(() => connections[1], 9000);
+    assert.equal(again.openedAt - connections[0].closedAt! > 4000, true);
+    return again;
+  };
+  const endsSilent = async () => {
+    const first = await until(() => silentHub.connections[0]);
+    await until(() => first.closedAt);
+    // The first interval sends the only ping and the second one ends the connection.
+    assert.equal(first.pings, 1);
+    await until(() => (silent as any).watchTimer === null);
+    assert.equal(silent.isConnected(), false);
+    await reopened(silentHub.connections);
+  };
+  const endsFailing = async () => {
+    await until(() => failing.isConnected());
+    const held = holdWrites(failing, 'notify');
+    assert.equal(failing.send(note('lost')), 'sent');
+    assert.equal(failing.send(note('lost too')), 'sent');
+    held[0](new Error('write failed'));
+    assert.equal(failing.send(note('kept')), 'queued');
+    await until(() => failingHub.connections[0].closedAt);
+    const { got } = await reopened(failingHub.connections);
+    await until(() => got.length === 2);
+    assert.deepEqual(got.map((m) => m.title ?? m.type), ['register', 'kept']);
+
+    held[1](new Error('write failed'));
+    assert.equal(failing.isConnected(), true, 'a late failure of the old socket ended the new one');
+  };
+  try {
+    silent.connect();
+    failing.connect();
+    await Promise.all([endsSilent(), endsFailing()]);
+  } finally {
+    silent.disconnect();
+    failing.disconnect();
+    await silentHub.stop();
+    await failingHub.stop();
+  }
+});
+
+test('a failed write of a registration or a queued message ends the connection too', async () => {
+  const cases: Array<[string, string, (client: HubClient) => void]> = [
+    ['register', 'register', () => {}],
+    ['queue', 'notify', () => {}],
+    ['reregister', 'register', (client) => client.reregister()],
+  ];
+  for (const [name, type, act] of cases) {
+    const fake = await fakeHub();
+    const client = fake.client(name);
+    try {
+      if (name === 'queue') client.send(note('queued'));
+      client.connect();
+      if (name === 'reregister') await until(() => client.isConnected());
+      const held = holdWrites(client, type);
+      act(client);
+      await until(() => held.length === 1);
+      assert.equal(client.isConnected(), true, name);
+      held[0](new Error('write failed'));
+      assert.equal(client.isConnected(), false, name);
+      await until(() => fake.connections[0].closedAt);
+    } finally {
+      client.disconnect();
+      await fake.stop();
+    }
+  }
+});
+
+test('a connection stays open while anything arrives on it', async () => {
+  const answers: Array<[string, (ws: WebSocket) => void]> = [
+    ['pong', (ws) => ws.pong()],
+    ['ping', (ws) => ws.ping()],
+    ['message', (ws) => ws.send(JSON.stringify({ type: 'hub_info', features: [] }))],
+  ];
+  await Promise.all(answers.map(async ([name, answer]) => {
+    const fake = await fakeHub(answer);
+    const client = fake.client(name, 250);
+    client.connect();
+    try {
+      await until(() => fake.connections[0]?.pings >= 4, 9000);
+      assert.equal(fake.connections[0].closedAt, undefined, name);
+      assert.equal(client.isConnected(), true, name);
+    } finally {
+      client.disconnect();
+      await fake.stop();
+    }
+  }));
+});
+
+test('the connection watch ends with disconnect and starts over with the next connection', async () => {
+  const fake = await fakeHub((ws) => ws.pong());
+  const client = fake.client('watch', 250);
+  const timer = () => (client as any).watchTimer;
+  client.connect();
+  try {
+    await until(() => client.isConnected());
+    assert.equal(timer().hasRef(), false);
+    client.disconnect();
+    assert.equal(timer(), null);
+
+    client.connect();
+    await until(() => fake.connections[1]?.pings >= 3, 9000);
+    assert.equal(fake.connections[0].pings, 0);
+    assert.equal(client.isConnected(), true);
+    client.disconnect();
+    assert.equal(timer(), null);
+    const { pings } = fake.connections[1];
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(fake.connections[1].pings, pings);
+    assert.equal(fake.connections.length, 2);
+  } finally {
+    client.disconnect();
+    await fake.stop();
+  }
+});
+
+const own = { sessionId: 'w' } as const;
+const verdictMessages = (requestId: string): ChannelMessage[] => [
+  { type: 'permission_request', ...own, requestId, toolName: 'Bash', description: '', inputPreview: '' } as ChannelMessage,
+  { type: 'permission_delivery', ...own, requestId, ok: true },
+  { type: 'permission_resolved', ...own, requestId, state: 'resolved' },
+];
+const question: ChannelMessage = { type: 'question', ...own, requestId: 'q', timestamp: 0, questions: [{ id: 'q1', question: 'Which?', options: null, allowOther: true }] };
+
+test('a full queue gives up other messages for permission ones and keeps the order of the rest', async () => {
+  const fake = await fakeHub();
+  const client = fake.client('w');
+  const states: ChannelMessage[] = [
+    { type: 'workflows', ...own, workflows: [] },
+    { type: 'status', ...own, status: 'working' },
+    { type: 'peer_name', ...own },
+    { type: 'session_control', ...own, control: null },
+    { type: 'context_tokens', ...own, tokens: 1 },
+  ];
+  const delivery: ChannelMessage = { type: 'question_delivery', ...own, requestId: 'q0', ok: true };
+  const reply: ChannelMessage = { type: 'reply', ...own, content: 'r' };
+  const filler = Array.from({ length: 87 }, (_, i) => verdictMessages(`old${i}`)[i % 3]);
+  const kept = [...verdictMessages('first'), question, ...filler];
+  const queued = [delivery, question, ...states, reply, ...kept];
+  assert.equal(queued.length, 99);
+  queued.push(note('last'));
+  try {
+    for (const msg of queued) assert.equal(client.send(msg), 'queued');
+    assert.equal(client.send(reply), 'dropped');
+    assert.equal(client.send(question), 'dropped');
+    assert.equal(client.send(states[1]), 'dropped');
+
+    const queue = () => (client as any).queue as ChannelMessage[];
+    const arrived: ChannelMessage[] = [];
+    const urgent = [...verdictMessages('a'), ...verdictMessages('b'), ...verdictMessages('c')];
+    // The states go first, oldest first, then the rest in their order.
+    const givenUp = [...states, delivery, reply, note('last')];
+    for (const [i, gone] of givenUp.entries()) {
+      assert.equal(client.send(urgent[i]), 'queued', gone.type);
+      arrived.push(urgent[i]);
+      const left = givenUp.slice(i + 1);
+      const expected = [...queued.filter((m) => !givenUp.some((g) => g.type === m.type) || left.some((g) => g.type === m.type)), ...arrived];
+      assert.deepEqual(queue(), expected, gone.type);
+    }
+    assert.equal(client.send(urgent[8]), 'dropped');
+
+    client.connect();
+    const got = await until(() => fake.connections[0]?.got.length === 101 && fake.connections[0].got);
+    assert.deepEqual(got.slice(1), [question, ...kept, ...arrived]);
+  } finally {
+    client.disconnect();
+    await fake.stop();
   }
 });
