@@ -158,7 +158,7 @@ test('a second hub stop settles only when the first one has finished waiting for
   let stops = 0;
   const server: any = {
     codexSupervisor: { stop: () => { stops++; return new Promise<void>((resolve) => { finish = resolve; }); } },
-    channelSockets: new Map(), dashboardSockets: new Map(), codexAdapters: new Map(),
+    channelSockets: new Map(), dashboardSockets: new Map(), codexAdapters: new Map(), permissionAttempts: new Map(),
     wssChannel: { close() {} }, wssDashboard: { close() {} }, wssCodex: { close() {} },
     httpServer: { close(callback: () => void) { callback(); } },
   };

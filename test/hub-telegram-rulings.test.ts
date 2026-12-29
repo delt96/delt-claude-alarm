@@ -206,6 +206,10 @@ test('saving the Telegram settings keeps the messages', async (t) => {
   const before = botOf(s.hub);
   const saved = await s.fx.post('/api/telegram', { telegram: { ...TELEGRAM, botToken: '1:test...' } });
   assert.equal(saved.status, 200, saved.text);
+  assert.equal(botOf(s.hub), before);
+  for (const enabled of [false, true]) {
+    assert.equal((await s.fx.post('/api/telegram', { telegram: { ...TELEGRAM, enabled } })).status, 200);
+  }
   assert.notEqual(botOf(s.hub), before);
   assert.equal(s.stored()[0].done, undefined);
   await press(s.hub, 'go');

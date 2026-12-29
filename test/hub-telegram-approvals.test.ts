@@ -79,7 +79,7 @@ test('a push is approved with two presses, over a save of the settings and a res
   const bot = telegram.botOf(s.hub);
   const saved = await s.fx.post('/api/telegram', { telegram: { ...telegramTo(), botToken: '1:test...' } });
   assert.equal(saved.status, 200, saved.text);
-  assert.notEqual(telegram.botOf(s.hub), bot);
+  assert.equal(telegram.botOf(s.hub), bot);
 
   await telegram.press(s.hub, s.message, 'ok');
   assert.deepEqual((await s.fx.run(s.id)).decisions, []);
@@ -275,14 +275,17 @@ test('a press that arrives after the chat was changed is not applied', async (t)
         assert.equal((await s.fx.post('/api/telegram', { telegram: telegramTo(2) })).status, 200);
         await waitFor(() => telegram.polls.length);
       }
-      answer([{ update_id: 1, callback_query: {
+      const update = { update_id: 1, callback_query: {
         id: 'q', data, from: { id: CHAT }, message: { message_id: s.message, chat: { id: CHAT, type: 'private' } },
-      } }]);
+      } };
+      answer([update]);
 
       if (changed) {
-        await waitFor(() => telegram.bodies('editMessageReplyMarkup'), (list) => list.length > 0);
+        // The stopped bot leaves the update unconfirmed, so Telegram hands it to the new bot as well.
+        telegram.polls.shift()!([update]);
+        await waitFor(() => telegram.polls.length);
         await telegram.idle(s.hub);
-        assert.equal(telegram.bodies('editMessageReplyMarkup')[0].chat_id, String(CHAT));
+        assert.deepEqual(telegram.toasts(), []);
         const run = await s.fx.run(s.id);
         assert.deepEqual([run.decisions, run.steps.approve.pause?.kind], [[], 'approve']);
       } else {
