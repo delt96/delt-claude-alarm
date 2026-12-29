@@ -19,7 +19,7 @@ const CHAT = 1;
 const WEBHOOK = 'http://webhook.invalid/';
 const TELEGRAM = { enabled: true, botToken: '1:test', chatId: String(CHAT) };
 
-type Call = { api: string; body: any };
+type Call = { api: string; body: any; id?: number };
 const calls: Call[] = [];
 const webhook: Array<{ title: string; message: string }> = [];
 let messageId = 100;
@@ -33,8 +33,9 @@ globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {
     return new Response('{}');
   }
   assert.ok(url.startsWith('https://api.telegram.org/'), url);
-  calls.push({ api: url.split('/').pop()!.split('?')[0], body });
-  return new Response(JSON.stringify({ ok: true, result: { message_id: ++messageId } }));
+  const id = ++messageId;
+  calls.push({ api: url.split('/').pop()!.split('?')[0], body, id });
+  return new Response(JSON.stringify({ ok: true, result: { message_id: id, chat: { type: 'private' } } }));
 }) as typeof fetch;
 mock.method(TelegramBot.prototype, 'startPolling', () => {});
 
@@ -50,7 +51,7 @@ async function press(hub: unknown, code: string): Promise<void> {
   const data = buttonsOf(screen.body).find((d) => d.endsWith(`:${code}`));
   assert.ok(data, `no button "${code}"`);
   await (hub as any).telegramBot.handleCallbackQuery({
-    id: 'q', data, from: { id: CHAT }, message: { message_id: screen.body.message_id ?? messageId, chat: { id: CHAT } },
+    id: 'q', data, from: { id: CHAT }, message: { message_id: screen.body.message_id ?? screen.id, chat: { id: CHAT, type: 'private' } },
   });
 }
 

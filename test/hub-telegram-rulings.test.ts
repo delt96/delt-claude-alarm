@@ -20,7 +20,7 @@ const REASON = '저장 순서를 바꾼다';
 const WEBHOOK = 'http://webhook.invalid/';
 const TELEGRAM = { enabled: true, botToken: '1:test', chatId: String(CHAT) };
 
-type Call = { api: string; body: any };
+type Call = { api: string; body: any; id?: number };
 const calls: Call[] = [];
 const webhook: Array<{ title: string; message: string }> = [];
 let messageId = 100;
@@ -36,11 +36,13 @@ globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {
   }
   assert.ok(url.startsWith('https://api.telegram.org/'), url);
   const api = url.split('/').pop()!.split('?')[0];
-  calls.push({ api, body });
+  const call: Call = { api, body };
+  calls.push(call);
   if (api === 'editMessageText' && editError) {
     return new Response(JSON.stringify({ ok: false, error_code: 400, description: editError }), { status: 400 });
   }
-  return new Response(JSON.stringify({ ok: true, result: { message_id: ++messageId } }));
+  call.id = ++messageId;
+  return new Response(JSON.stringify({ ok: true, result: { message_id: call.id, chat: { type: 'private' } } }));
 }) as typeof fetch;
 mock.method(TelegramBot.prototype, 'startPolling', () => {});
 
@@ -60,7 +62,8 @@ async function press(hub: unknown, code: string, chat = CHAT): Promise<void> {
   const message = messages.at(-1)!;
   const data = message.reply_markup.inline_keyboard.flat().map((b: any) => b.callback_data).find((d: string) => d.endsWith(`:${code}`));
   assert.ok(data, `no button "${code}"`);
-  await botOf(hub).handleCallbackQuery({ id: 'q', data, from: { id: chat }, message: { message_id: messageId, chat: { id: chat } } });
+  const { id } = calls.find((c) => c.body === message)!;
+  await botOf(hub).handleCallbackQuery({ id: 'q', data, from: { id: chat }, message: { message_id: id, chat: { id: chat, type: 'private' } } });
 }
 
 const reply = (hub: unknown, to: number, text: string) =>
