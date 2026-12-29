@@ -191,7 +191,7 @@ test('sdd preset runs end to end over HTTP with a cookie-only approval, per-task
   const done = await until(() => detail(id), (r) => !['running', 'awaiting'].includes(r.status) || (r.status === 'awaiting' && r.current !== 'approve'), 'run end');
   assert.equal(done.status, 'done', JSON.stringify(Object.values(done.steps).map((s) => [s.nodeId, s.status, s.pause])));
 
-  assert.deepEqual(agent.roles(), ['summary', 'plan', 'implement', 'review', 'implement', 'review', 'review']);
+  assert.deepEqual(agent.roles(), ['chat', 'summary', 'plan', 'implement', 'review', 'implement', 'review', 'review']);
   assert.deepEqual(reviews, [
     { kind: 'task T1', problems: [] },
     { kind: 'task T2', problems: [] },

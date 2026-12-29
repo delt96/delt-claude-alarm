@@ -65,7 +65,7 @@
 .usage p { margin-top: 6px; font-size: var(--fs-s); }
 
 #notesButton { display: none; }
-#notesCount { margin-left: 2px; padding: 0 4px; border: 1px solid var(--control); border-radius: var(--r-ctl); color: var(--text); font-weight: 600; }
+#notesCount { margin-left: 2px; padding: 0 4px; border: 1px solid var(--primary); border-radius: var(--r-ctl); background: var(--primary); color: var(--primary-ink); font-weight: 600; }
 
 @media (hover: hover) and (min-width: 721px) {
   .note:not(:hover, :focus-within) .note-dismiss { opacity: 0; }

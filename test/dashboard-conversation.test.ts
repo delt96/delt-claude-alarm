@@ -51,6 +51,10 @@ test('a reply that comes while Settings is open counts as unread until the conve
   assert.equal(page.state.unread.s1, 0);
   await page.receive(reply('elsewhere', { sessionId: 's2' }));
   assert.deepEqual(page.state.unread, { s1: 0, s2: 1 });
+  assert.equal(page.$('[data-id="s2"]').classList.contains('has-unread'), true);
+  await page.click('[data-id="s2"]');
+  assert.equal(page.$('[data-id="s2"]').classList.contains('has-unread'), false);
+  assert.equal(page.$('[data-id="s2"] .row-unread').hidden, true);
 });
 
 test('the opened right column hides the conversation it covers', async () => {

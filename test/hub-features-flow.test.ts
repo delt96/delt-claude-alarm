@@ -13,7 +13,7 @@ import { FeatureSettings } from '../src/hub/features.js';
 import { FlowManager } from '../src/hub/flows.js';
 import { CONFIG_DIR } from '../src/shared/constants.js';
 import { logger } from '../src/shared/logger.js';
-import { FakeAgent, deferred, emptyStep, linearDef, seedRun, ticketOf } from './helpers/flow-engine-fixture.js';
+import { FakeAgent, deferred, emptyStep, linearDef, seedRun, ticketOf, waitingCopy } from './helpers/flow-engine-fixture.js';
 import { AUTH, COOKIE, FEATURES, REMOTE, TOKEN, featureHub, gitRepo, until } from './helpers/hub-features-fixture.js';
 
 const PORT = 7941;
@@ -30,6 +30,13 @@ type Reply = Partial<AgentResult>;
 async function chatPause(fx: Fixture, id: string) {
   const run = await until(() => fx.run(id), (r) => r.steps.chat.pause?.kind === 'chat');
   return run.steps.chat.pause;
+}
+
+/** Starts a run whose first step waits for the user, with no call made yet. */
+async function startWaiting(fx: Fixture) {
+  const def = waitingCopy('sdd');
+  fs.writeFileSync(path.join(fx.dir, 'definitions.json'), JSON.stringify([def]));
+  return fx.startRun(def.id);
 }
 
 function seedInterrupted(dir: string): void {
@@ -180,7 +187,7 @@ test('Flow stays on while a run is in progress', async (t) => {
   fx.agent.script = () => answer.promise;
   await fx.start({ config: { flow: fx.flowConfig } });
   try {
-    const { id } = await fx.startRun();
+    const { id } = await startWaiting(fx);
     await chatPause(fx, id);
     assert.equal((await fx.post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: '안녕' })).status, 202);
     const call = await until(() => fx.agent.calls[0]);
@@ -261,7 +268,7 @@ test('a run waiting for a person survives off and on', async (t) => {
   const fx = featureHub(t, PORT);
   gitRepo(fx.repo);
   await fx.start({ config: { flow: fx.flowConfig } });
-  const { id } = await fx.startRun();
+  const { id } = await startWaiting(fx);
   const pause = await chatPause(fx, id);
 
   await until(() => fx.setFlow(false), (res) => res.status === 200);
@@ -439,7 +446,7 @@ test('an AI that is off keeps that reason alone, and a run already going is not 
   let installed = true;
   await fx.start({ config: { flow: fx.flowConfig }, features: { aiInstalled: () => installed } });
   for (const reasons of Object.values(await preflights(fx))) assert.deepEqual(reasons, []);
-  const { id } = await fx.startRun();
+  const { id } = await startWaiting(fx);
   await chatPause(fx, id);
   installed = false;
   assert.equal((await fx.post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: '안녕' })).status, 202);
@@ -522,7 +529,7 @@ test('a hub that waits for its last call refuses every change', async (t) => {
   fx.agent.script = () => answer.promise;
   const hub = await fx.start({ config: { flow: fx.flowConfig } });
   try {
-    const { id } = await fx.startRun();
+    const { id } = await startWaiting(fx);
     await chatPause(fx, id);
     assert.equal((await fx.post(`${RUNS}/${id}/chat`, { nodeId: 'chat', text: '안녕' })).status, 202);
     await until(() => fx.agent.calls[0]);

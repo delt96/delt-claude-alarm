@@ -83,6 +83,7 @@ test('(a) design-then-implement runs chat, implement, review and report with the
   assert.deepEqual(run.definition, resolved.def);
   const node = (id: string) => resolved.def.nodes.find((n) => n.id === id)!;
   assert.deepEqual(fx.agent.calls.map((c) => [roleOf(c), c.ai, c.model, c.effort, c.writes]), [
+    ['chat', 'claude', node('chat').roles![0].model, node('chat').roles![0].effort, false],
     ['summary', 'claude', node('chat').roles![0].model, node('chat').roles![0].effort, false],
     ['implement', 'codex', node('implement').roles![0].model, node('implement').roles![0].effort, true],
     ['review', 'codex', node('review').roles![0].model, node('review').roles![0].effort, false],
@@ -195,7 +196,7 @@ test('(c) onFail retry 2 tries three times and then stops at a failure', async (
 test('(d) a blocked limit waits without calling the agent and recheck goes on once the window allows it', async (t) => {
   const fx = setup(t);
   fx.limitValues.codex = BUSY_CODEX;
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.confirmChat(id);
   let run = await fx.pauseOf(id, 'limit_wait');
   assert.equal(run.status, 'awaiting');
@@ -261,7 +262,7 @@ test('(d) limits are read for each attempt, retry and per-task review with that 
     }
     return undefined;
   };
-  const { id } = await fx.start({ defId: 'sdd' });
+  const { id } = await fx.startWaiting({ defId: 'sdd' });
   await fx.confirmChat(id);
   await fx.approve(id);
   await fx.pauseOf(id, 'failure');
@@ -333,7 +334,7 @@ test('(f) cancel aborts the running call and a late success leaves no artifact, 
     signal = req.signal;
     return late.promise;
   };
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   await fx.engine.chatSend(id, 'chat', '안녕');
   await fx.waitFor(() => signal !== undefined);
@@ -380,7 +381,7 @@ test('(h) startKind: implement after an approval is refused, write skips the cha
 test('(i) removing a combination during a pause turns the resume into a permission failure that cannot be skipped', async (t) => {
   const fx = setup(t);
   fx.limitValues.codex = BUSY_CODEX;
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.confirmChat(id);
   await fx.pauseOf(id, 'limit_wait');
   fx.setPolicy({ combos: [{ ...COMBOS[0] }, { ...COMBOS[2] }] });
@@ -446,7 +447,7 @@ test('(i) a step start rechecks the policy, and preflight reports combinations a
   const fx2 = setup(t);
   const hold = deferred<Partial<AgentResult>>();
   fx2.agent.script = (_req, role) => (role === 'summary' ? hold.promise : undefined);
-  const { id } = await fx2.start();
+  const { id } = await fx2.startWaiting();
   await fx2.confirmChat(id);
   await fx2.waitFor(() => fx2.agent.calls.length === 1);
   fx2.setPolicy({ allowFullAccessImplement: false });
@@ -496,7 +497,7 @@ test('an answer that a permission check stopped is refused, and what was said in
 
 test('a run stops with the reason when its AI was turned off meanwhile', async (t) => {
   const fx = setup(t);
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   fx.setPolicy({ disabledAis: ['codex'] });
   await fx.engine.chatConfirm(id, 'chat');
@@ -524,7 +525,7 @@ test('a permission turned off while the call is being prepared stops it', async 
       if (ai === 'codex') fx.wt.headGate = gate.promise;
       return null;
     } });
-    const { id } = await fx.start();
+    const { id } = await fx.startWaiting();
     await fx.confirmChat(id);
     await fx.waitFor(() => fx.wt.headWaiting);
     fx.setPolicy(change);
@@ -544,7 +545,7 @@ test('a run cancelled while the call is being prepared stays cancelled when its 
     if (ai === 'codex') fx.wt.headGate = gate.promise;
     return null;
   } });
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.confirmChat(id);
   await fx.waitFor(() => fx.wt.headWaiting);
   await fx.engine.cancel(id);
@@ -755,7 +756,7 @@ test('(k) chatSend and chatConfirm at once: one of them is a conflict', async (t
   const fx = setup(t);
   const hold = deferred<Partial<AgentResult>>();
   fx.agent.script = (_req, role) => (role === 'chat' ? hold.promise : undefined);
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   const results = await Promise.allSettled([fx.engine.chatSend(id, 'chat', '안녕'), fx.engine.chatConfirm(id, 'chat')]);
   assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
@@ -928,7 +929,7 @@ test('(n) a run waiting in chat when the hub died accepts chatSend after a resta
 test('(n) stop() first saves what markInterrupted() would, then records the runner result', async (t) => {
   const fx = setup(t);
   fx.agent.script = (req, role) => (role === 'chat' ? FakeAgent.untilAborted(req, { terminationConfirmed: true }) : undefined);
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   await fx.engine.chatSend(id, 'chat', '안녕');
   await fx.until(id, (r) => r.steps.chat.attempts.length === 1);
@@ -986,7 +987,7 @@ test('(o) chatSend returns before the AI turn, a second send during the turn is 
   const fx = setup(t);
   const hold = deferred<Partial<AgentResult>>();
   fx.agent.script = (_req, role) => (role === 'chat' ? hold.promise : undefined);
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   await fx.engine.chatSend(id, 'chat', '첫 메시지');
   assert.equal(fx.get(id).steps.chat.status, 'running');
@@ -1371,7 +1372,7 @@ test('a withdrawn reviewer or retry combination is checked immediately before di
 
 test('reassigned repo and docs ids refuse resume and cleanup uses the recorded repository', async (t) => {
   const fx = setup(t);
-  const { id } = await fx.start();
+  const { id } = await fx.startWaiting();
   await fx.pauseOf(id, 'chat');
   const other = fs.mkdtempSync(path.join(path.dirname(fx.repo), 'other-'));
   fx.policyBox.current = new FlowPolicy({
@@ -1969,7 +1970,7 @@ test('a conductor over its limit falls back on a new thread and keeps it while t
 
 test('without a conductor nothing calls one', async (t) => {
   const fx = setup(t);
-  const { id } = await fx.start({ defId: 'sdd' });
+  const { id } = await fx.startWaiting({ defId: 'sdd' });
   await fx.confirmChat(id);
   await fx.approve(id);
   const run = await fx.until(id, (r) => r.status === 'done');
@@ -5075,7 +5076,7 @@ function hidden(fx: ReturnType<typeof setup>, runId: string, photo: string) {
 test('photos: a conversation that goes on is given those of the new message only, and a new one all of them', async (t) => {
   const fx = setup(t);
   const [first, second] = [fx.attach('first'), fx.attach('second')];
-  const { id } = await fx.start({ photos: [first] });
+  const { id } = await fx.startWaiting({ photos: [first] });
   const say = async (text: string, photos?: string[]) => {
     await fx.pauseOf(id, 'chat');
     const { visit } = fx.pause(id);

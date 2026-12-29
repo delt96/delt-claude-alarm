@@ -9,6 +9,7 @@ import { writeContainedDoc } from '../../src/flow/paths.js';
 import { PhotoStore } from '../../src/flow/photos.js';
 import { FlowPolicy } from '../../src/flow/policy.js';
 import { remoteOps, type RemoteOps } from '../../src/flow/remote.js';
+import { PRESETS } from '../../src/flow/presets.js';
 import { RunStore } from '../../src/flow/run-store.js';
 import { BRIEF_HEAD } from '../../src/flow/steps.js';
 import type { Ai, FlowDefinition, FlowRun, JobAnswer, LimitSnapshot, Pause } from '../../src/flow/types.js';
@@ -442,6 +443,12 @@ export function setup(t: TestContext, opts: SetupOptions = {}) {
     start(over: Partial<Parameters<FlowEngine['start']>[0]> = {}) {
       return engine.start({ defId: 'design-then-implement', instruction: '할 일', repoId: 'repo', docDirId: 'docs', ...over });
     },
+    /** Starts a copy of a built-in routine whose design waits for the user, so that no call is made before the test says something. */
+    startWaiting({ defId = 'design-then-implement', ...over }: Partial<Parameters<FlowEngine['start']>[0]> = {}) {
+      const def = waitingCopy(defId);
+      fs.writeFileSync(defsFile, JSON.stringify([...(opts.defs ?? []), def]));
+      return fx.start({ ...over, defId: def.id });
+    },
     /** Uploads a PNG as the dashboard does and gives its id; it waits in pending. */
     attach(body = 'photo'): string {
       return photos.save(Buffer.concat([Buffer.from(PNG_HEAD), Buffer.from(body)])).id;
@@ -531,6 +538,13 @@ export async function rejectsWith(promise: Promise<unknown>, code: string, patte
     return e;
   }
   throw new Error(`expected rejection with ${code}`);
+}
+
+/** A built-in routine in which the AI does not speak first */
+export function waitingCopy(presetId: string): FlowDefinition {
+  const def = structuredClone(PRESETS.find(({ id }) => id === presetId)!);
+  for (const node of def.nodes) if (node.kind === 'chat') node.chat = { aiStarts: false };
+  return { ...def, id: `waiting-${presetId}`, preset: false };
 }
 
 // Template definitions for the catalog file; model and effort come from the policy defaults.

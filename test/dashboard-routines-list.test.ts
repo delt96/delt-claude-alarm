@@ -468,8 +468,10 @@ test('an answer that comes while another run is looked at is counted and told on
   assert.equal(page.state.notifications.filter(({ runId }: any) => runId === 'r1').length, 1);
   assert.deepEqual([titles(page)[0], notes(page)[0].dataset.level], ['질문의 답 도착', 'info']);
   assert.equal(page.text('[data-id="run:r1"] .row-unread'), '1');
-  assert.equal(page.$('[data-id="run:r1"]').classList.contains('wait'), false);
+  assert.equal(row(page, 'run:r1').classList.contains('has-unread'), true);
+  assert.equal(row(page, 'run:r1').classList.contains('wait'), false);
   await page.click('[data-id="run:r1"]');
+  assert.equal(row(page, 'run:r1').classList.contains('has-unread'), false);
   assert.equal(page.$('[data-id="run:r1"] .row-unread').hidden, true);
   assert.equal(page.state.notifications.some(({ runId }: any) => runId === 'r1'), false);
 });

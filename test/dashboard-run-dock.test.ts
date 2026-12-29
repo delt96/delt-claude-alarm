@@ -196,6 +196,16 @@ test('a chat answer goes with Enter, not while a syllable is composed or the key
   assert.equal(total(page), 1, 'the answer has only just come');
 });
 
+test('a talk in which the AI has said nothing yet asks for the message that starts it', async () => {
+  const run = talkingRun('An answer of the visit before');
+  run.steps.chat.startedAt = run.chat[0].at + 1;
+  const page = await openRun(run);
+  assert.equal(page.text('#runWaitTitle'), 'Send a message to start Design');
+  run.chat.push({ nodeId: 'chat', role: 'ai', text: 'Which one?', at: run.chat[0].at + 2, attemptId: 'a1' });
+  await page.push(later(run));
+  assert.equal(page.text('#runWaitTitle'), 'Design needs your answer');
+});
+
 test('a talk is not confirmed over an answer that was not sent', async () => {
   const page = await openRun(talkingRun('Done?'));
   const confirm = () => [page.$('#sayConfirm').disabled, page.text('#sayNext')];
