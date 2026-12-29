@@ -896,33 +896,50 @@ export class HubServer {
         const key = permissionKey(msg.sessionId, msg.requestId);
         const restored = msg.restored === true;
         const answered = this.answeredOn(ws);
-        if (restored && (this.permissions.has(key) || answered.has(msg.requestId))) break;
+        const about = `Permission request [${msg.requestId}] from ${msg.sessionId}: ${msg.toolName}`;
+        if (restored && answered.has(msg.requestId)) {
+          logger.info(`${about} (sent again, skipped: already answered)`);
+          break;
+        }
+        if (restored && this.dismissedOn(ws).has(msg.requestId)) {
+          logger.info(`${about} (sent again, skipped: dismissed)`);
+          // The session missed the first notice; the record stays because a later verdict is still delivered.
+          this.sendToSocket(ws, { type: 'permission_dismissed', sessionId: msg.sessionId, requestId: msg.requestId });
+          break;
+        }
         answered.delete(msg.requestId);
         if (!restored) {
           this.dismissedOn(ws).delete(msg.requestId);
           this.forgetPermissionAttempts(key);
         }
-        this.sessions.updateActivity(msg.sessionId);
         const choices = validChoices(msg.choices);
-        logger.info(`Permission request [${msg.requestId}] from ${msg.sessionId}: ${msg.toolName}${restored ? ' (sent again)' : ''}`);
-        const request: PendingPermission = {
-          sessionId: msg.sessionId,
-          requestId: msg.requestId,
-          toolName: msg.toolName,
-          description: msg.description,
-          inputPreview: msg.inputPreview,
-          timestamp: msg.timestamp,
-          ...(choices ? { choices } : {}),
-        };
-        this.permissions.set(key, request);
-        this.broadcastToDashboards({ type: 'permission_request', ...request, ...(restored ? { restored } : {}) });
-        // Forward to Telegram
-        if (this.telegramBot && !restored) {
+        const listed = restored && this.permissions.has(key);
+        // A request the dashboards still list can be missing in Telegram, when the bot gave up sending it or was replaced.
+        const toTelegram = this.telegramBot !== undefined
+          && (!restored || (!choices && !this.telegramBot.hasOpenPermission(msg.sessionId, msg.requestId)));
+        if (!restored) logger.info(`${about} (new)`);
+        else if (!listed) logger.info(`${about} (sent again, restored${toTelegram ? ', also to Telegram' : ''})`);
+        else logger.info(`${about} (sent again, ${toTelegram ? 'restored to Telegram only' : 'skipped: already open'})`);
+        if (!listed) {
+          this.sessions.updateActivity(msg.sessionId);
+          const request: PendingPermission = {
+            sessionId: msg.sessionId,
+            requestId: msg.requestId,
+            toolName: msg.toolName,
+            description: msg.description,
+            inputPreview: msg.inputPreview,
+            timestamp: msg.timestamp,
+            ...(choices ? { choices } : {}),
+          };
+          this.permissions.set(key, request);
+          this.broadcastToDashboards({ type: 'permission_request', ...request, ...(restored ? { restored } : {}) });
+        }
+        if (this.telegramBot && toTelegram) {
           const label = this.getSessionLabel(this.sessions.get(msg.sessionId));
           if (choices) {
             void this.telegramBot.sendChoiceRequest(msg.sessionId, label, msg.requestId, msg.toolName, msg.description, msg.inputPreview, choices);
           } else {
-            this.telegramBot.sendPermissionRequest(msg.sessionId, label, msg.requestId, msg.toolName, msg.description, msg.inputPreview);
+            void this.telegramBot.sendPermissionRequest(msg.sessionId, label, msg.requestId, msg.toolName, msg.description, msg.inputPreview);
           }
         }
         break;
