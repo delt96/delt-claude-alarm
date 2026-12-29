@@ -93,6 +93,16 @@ function longest(ends: number[], fits: (end: number) => boolean): number {
   return ends[lo] ?? 0;
 }
 
+/** The start of text in at most max UTF-16 units, cut between characters as a reader sees them. */
+export function startOf(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, graphemes.segment(text).containing(max)!.index);
+}
+
+/** text, or as much of its start as leaves room for the ellipsis that says it was cut. */
+export function cutText(text: string, max: number): string {
+  return text.length <= max ? text : `${startOf(text, max - 1)}…`;
+}
+
 const fences = (s: string): number => s.split(FENCE).length - 1;
 
 /** The start of markdown that shows at most max characters. No note about the cut is added. */

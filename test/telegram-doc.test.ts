@@ -2,7 +2,7 @@
 import './isolate-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cutMarkdown, documentName, isPrivateChatId, mdToHtml, pagesOf, safeHtml, visibleLength } from '../src/hub/telegram-doc.js';
+import { cutMarkdown, cutText, documentName, isPrivateChatId, mdToHtml, pagesOf, safeHtml, startOf, visibleLength } from '../src/hub/telegram-doc.js';
 
 const NUL = String.fromCharCode(0);
 const LONE_SURROGATE = /\p{Surrogate}/u;
@@ -150,4 +150,13 @@ test('a long label is shortened and the suffix kept', () => {
 test('only a positive chat id is a private chat', () => {
   for (const id of ['1', '123456', 42]) assert.equal(isPrivateChatId(id), true, String(id));
   for (const id of ['', '0', '012', '-100123', '@channel', '12a', ' 12']) assert.equal(isPrivateChatId(id), false, id);
+});
+
+test('text is cut between characters, and the ellipsis counts', () => {
+  assert.equal(cutText('abcd', 4), 'abcd');
+  assert.equal(cutText('abcde', 4), 'abc…');
+  assert.equal(cutText('a👨‍👩‍👧b', 4), 'a…');
+  assert.equal(startOf('a👨‍👩‍👧b', 8), 'a');
+  assert.equal(startOf('a👨‍👩‍👧b', 9), 'a👨‍👩‍👧');
+  assert.equal(startOf('ab', 0), '');
 });
