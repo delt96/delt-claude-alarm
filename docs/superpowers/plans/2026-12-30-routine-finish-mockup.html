@@ -1,0 +1,36 @@
+<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>마무리 화면 목업</title><style>
+*{box-sizing:border-box;margin:0}body{background:#dfe0e1;color:#111213;font:14px/1.6 "Pretendard","Malgun Gothic",sans-serif;padding:32px}
+h1{font-size:22px}h2{font-size:17px;margin:36px 0 10px}.lead{color:#565a5e;margin-top:4px}
+.row{display:grid;grid-template-columns:minmax(0,640px) minmax(0,1fr);gap:28px;align-items:start;max-width:1160px}
+.win{background:#f8f8f8;border:1px solid #c9cbcc;border-radius:8px;overflow:hidden}
+.band{background:#f1b63a;color:#1d1400;font-weight:650;padding:7px 18px;display:flex;justify-content:space-between}.band.ok{background:#e2e3e3;color:#111213}
+.sec{padding:14px 18px;border-top:1px solid #d9dadb}.sec:first-of-type{border-top:0}.sec h3{font-size:14px;margin-bottom:8px}
+.muted{color:#565a5e}.item{padding:10px 0;border-top:1px solid #d9dadb}.item:first-of-type{border-top:0;padding-top:0}.item b{display:block}
+.opts{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}.o{border:1px solid #a9adaf;border-radius:5px;padding:4px 12px;background:#fff}.o.on{border:2px solid #1f66b8;padding:3px 11px;font-weight:600}
+.steps{display:grid;grid-template-columns:repeat(5,1fr);gap:3px}.s{background:#dfe0e1;color:#565a5e;padding:7px 9px;font-size:13px}.s b{display:block;font-size:13px}.s.d{background:#a7adb2;color:#14171a}.s.n{background:#f1b63a;color:#1d1400}
+.fold{color:#1b5ca8;padding:9px 18px;border-top:1px solid #d9dadb}.acts{padding:12px 18px;border-top:1px solid #c9cbcc;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.btn{border:1px solid #a9adaf;border-radius:5px;padding:6px 14px;background:#fff}.go{background:#111213;color:#fff;border-color:#111213}
+.no{display:inline-flex;width:20px;height:20px;border-radius:50%;background:#c62828;color:#fff;font:700 12px/20px sans-serif;justify-content:center;margin-right:6px;flex:none}
+.tag{font-size:12px;border:1px solid #c62828;color:#c62828;border-radius:4px;padding:0 5px;margin-left:6px;font-weight:400}
+ol{list-style:none;padding:0}ol li{display:flex;margin-bottom:12px}ol li div b{display:block}
+@media(max-width:900px){.row{grid-template-columns:1fr}.steps{grid-template-columns:1fr}}
+</style></head><body>
+<h1>마무리 화면 목업</h1><p class="lead">어제 텔레그램 버튼 실행의 실제 내용입니다. <span class="tag" style="margin:0">새로 생김</span> <span class="tag" style="margin:0">바뀜</span> 표시가 이번에 달라지는 곳입니다.</p>
+<h2>화면 1. 원격에 반영하기 전 (반영 승인)</h2><div class="row"><div class="win">
+<div class="band"><span>반영하기 전에 정할 것 2건</span><span>4분째 기다림</span></div>
+<div class="sec"><h3><span class="no">1</span>지금 정할 것<span class="tag">새로 생김</span></h3>
+<div class="item"><b>다른 권한 요청이 허용될 수 있습니다</b><span class="muted">화면이 갱신되기 직전에 허용을 누르면, 방금 새로 온 요청이 허용될 수 있습니다. 드물지만 의도하지 않은 명령이 실행될 수 있습니다.</span><div class="opts"><span class="o on">고친 뒤 반영 (추천)</span><span class="o">그대로 반영</span></div></div>
+<div class="item"><b>채팅을 바꾸면 이전 채팅에 버튼이 남습니다</b><span class="muted">텔레그램이 버튼 제거를 거절한 사이에 채팅을 바꿀 때만 생깁니다. 남은 버튼은 눌러도 동작하지 않습니다.</span><div class="opts"><span class="o">고친 뒤 반영</span><span class="o on">그대로 반영 (추천)</span></div></div></div>
+<div class="sec"><h3><span class="no">2</span>확인한 것<span class="tag">바뀜</span></h3>전체 테스트 통과 4,519개, 실패 0 · 충돌 없음 · 커밋 33개<br><span class="muted">실제 텔레그램 봇으로는 확인하지 못함 (배포 뒤 확인)</span></div>
+<div class="fold"><span class="no">3</span>▸ 자세한 기록: 커밋, 테스트별 결과, 검토 원문, 문서<span class="tag">바뀜</span></div>
+<div class="acts"><span class="btn go">1건 고치고 다시 확인</span><span class="btn">다른 단계로 되돌리기</span></div></div>
+<ol><li><span class="no">1</span><div><b>정할 일이 맨 위에 옵니다</b>문제마다 겪는 일과 추천을 적고 바로 고릅니다. F1 같은 번호는 쓰지 않습니다. 정할 것이 없으면 이 칸은 나오지 않습니다.</div></li><li><span class="no">2</span><div><b>확인 결과는 두 줄로 줄입니다</b>실패했거나 확인하지 못한 것은 접지 않고 항상 보여 줍니다.</div></li><li><span class="no">3</span><div><b>기록은 접어 둡니다</b>지금 카드에 펼쳐져 있는 커밋 목록과 테스트 상세가 여기로 들어갑니다.</div></li></ol></div>
+<h2>화면 2. 실행이 끝난 뒤</h2><div class="row"><div class="win">
+<div class="band ok"><span>원격 push까지 완료, npm 배포와 허브 재시작은 아직</span><span class="muted">방금</span></div>
+<div class="sec"><h3><span class="no">4</span>어디까지 됐나<span class="tag">새로 생김</span></h3><div class="steps"><div class="s d"><b>합치기</b>충돌 없음</div><div class="s d"><b>테스트</b>실패 0</div><div class="s d"><b>원격 push</b>main c3d863d</div><div class="s n"><b>npm 배포</b>직접 하실 일</div><div class="s n"><b>허브 재시작</b>직접 하실 일</div></div></div>
+<div class="sec"><h3><span class="no">5</span>남은 일<span class="tag">새로 생김</span></h3><div class="item"><b>npm에 배포하고 설치합니다</b><span class="muted">지금 설치된 1.29.1에는 이번 변경이 없습니다.</span></div><div class="item"><b>허브를 재시작합니다</b><span class="muted">재시작해야 새 버전이 적용됩니다.</span></div><div class="item"><b>실제 텔레그램 봇으로 확인합니다 (8가지)</b><span class="muted">재시작한 뒤에 할 수 있습니다.</span></div><div class="item"><b>고치지 않고 둔 문제 1건</b><span class="muted">채팅을 바꾸면 이전 채팅에 버튼이 남습니다.</span></div></div>
+<div class="acts"><span class="no">6</span><span class="btn go">마무리 문서 열기</span><span class="btn">물어보기</span><span class="tag">바뀜</span></div></div>
+<ol><li><span class="no">4</span><div><b>"끝남" 대신 도달한 곳을 적습니다</b>루틴은 지금처럼 push에서 끝나고, 배포와 재시작은 직접 하실 일로 표시합니다. 허브가 확인한 것과 AI가 보고한 것은 구분해서 표시합니다.</div></li><li><span class="no">5</span><div><b>남은 일은 한곳에만 적습니다</b>누가, 언제 할 수 있는지를 함께 적습니다.</div></li><li><span class="no">6</span><div><b>문서도 하나로 합칩니다</b>남은 지적과 테스트 문서를 나누지 않고, 정할 것, 남은 일, 확인 방법, 기록 순으로 한 문서에 적습니다. 검토 원문은 그 안에서 링크합니다.</div></li></ol></div>
+<h2>화면 3. 텔레그램 (반영 승인)</h2><div class="row"><div class="win" style="max-width:420px"><div class="sec"><b>반영하기 전에 정할 것 2건</b><br><br><b>1. 다른 권한 요청이 허용될 수 있습니다</b><br>드물지만 의도하지 않은 명령이 실행될 수 있습니다. 추천: 고친 뒤 반영<br><br><b>2. 채팅을 바꾸면 이전 채팅에 버튼이 남습니다</b><br>남은 버튼은 동작하지 않습니다. 추천: 그대로 반영<br><br>전체 테스트 실패 0 · 실제 봇 확인 못 함</div><div class="acts"><span class="btn">추천대로 진행</span><span class="btn">하나씩 고르기</span><span class="btn">자세히 보기</span></div></div>
+<ol><li><span class="no">7</span><div><b>텔레그램에서도 같은 순서로 보입니다</b>어제는 텔레그램에서 승인하셨습니다. 그대로 반영할 때는 지금처럼 확인 메시지에서 한 번 더 묻습니다.</div></li></ol></div>
+</body></html>
