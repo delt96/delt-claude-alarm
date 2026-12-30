@@ -31,16 +31,13 @@ const reject = (fx: JobFixture, choices?: Choices, over: Partial<DecisionInput> 
 const keptIds = (run: FlowRun) => (run.steps.review.ruled ?? []).filter(({ action }) => action === 'keep').map(({ id }) => id);
 const chosenOf = (run: FlowRun) => run.decisions.flatMap(({ action, chosen }) => (chosen ? [[action, chosen.map(({ id, choice }) => [id, choice])]] : []));
 
-/** Has the first final review let a finding be, as saved by a hub that gave it no K number */
-function letBeOnce(fx: JobFixture): void {
+/** Has the final reviews let findings be, those of each round in turn, as saved by a hub that gave them no K number */
+function letBeIn(fx: JobFixture, ...rounds: string[][]): void {
   const work = fx.agent.script;
-  let isDone = false;
-  const entry: RuledFinding = { finding: { severity: 'important', title: '권한이 넓음', detail: '내용' }, action: 'keep', reason: '이번 범위 밖', by: '지휘자' };
   fx.agent.script = (req, role, index) => {
-    if (role === 'review' && !isDone) {
-      isDone = true;
-      fx.store.update(fx.run().id, (r) => { r.steps.review.ruled = [entry, { ...entry, finding: { ...entry.finding, title: '남는 지적' } }]; });
-    }
+    const titles = role === 'review' ? rounds.shift() ?? [] : [];
+    const found = titles.map((title): RuledFinding => ({ finding: { severity: 'important', title, detail: '내용' }, action: 'keep', reason: '이번 범위 밖', by: '지휘자' }));
+    if (found.length > 0) fx.store.update(fx.run().id, (r) => { r.steps.review.ruled = [...(r.steps.review.ruled ?? []), ...found]; });
     return work(req, role, index);
   };
 }
@@ -68,6 +65,8 @@ describe('the choices at the approval of a push', { concurrency: 4 }, () => {
     assert.equal(run.status, 'done', JSON.stringify(run.steps.push.pause));
     assert.deepEqual(chosenOf(run), [['approve', [['D1', 'keep'], ['D2', 'keep']]]]);
     const { brief } = fx.jobCalls().at(-1)!;
+    assert.match(brief, /안 고쳐졌으면 푸시하지 않고 stopped로 멈춘다/);
+    assert.doesNotMatch(brief, /다시 올린다|ref에 P 번호/);
     assert.match(brief, /# 사용자가 이미 정한 것\n[^]*- P1 \[그대로 두기\] 권한이 넓음 \/ 겪는 일: 권한이 넓음 겪는 일\n- P2 \[그대로 두기\] 이름이 어색함/);
   });
 
@@ -125,14 +124,14 @@ describe('the choices at the approval of a push', { concurrency: 4 }, () => {
 
   test('a finding chosen to be fixed is let be no more', async (t) => {
     const fx = setupJob(t, { defs: [REVIEWED] });
-    letBeOnce(fx);
+    letBeIn(fx, ['권한이 넓음', '남는 지적']);
     approvalOf(await fx.runTo('test', { job: () => ({ decisions: [said('권한이 넓음', 'R1')] }) }));
     await reject(fx, { D1: 'fix' });
     assert.deepEqual(keptIds(fx.run()), ['K2']);
     approvalOf(await fx.stopped());
 
     const later = setupJob(t, { defs: [REVIEWED] });
-    letBeOnce(later);
+    letBeIn(later, ['권한이 넓음', '남는 지적']);
     approvalOf(await later.runTo('test', { job: (_req, nth) => ({ decisions: nth === 0 ? [said('권한이 넓음', 'R1'), said('이름이 어색함')] : [said('권한이 여전히 넓음', ' p1 ')] }) }));
     await reject(later, { D1: 'keep', D2: 'fix' });
     assert.equal(later.run().steps.review.ruled!.length, 2);
@@ -147,6 +146,35 @@ describe('the choices at the approval of a push', { concurrency: 4 }, () => {
     await later.stopped();
   });
 
+  for (const ref of ['R1, P1', 'p1 / r 1']) test(`a finding let be again after its fix is named by both numbers (${ref})`, async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED] });
+    letBeIn(fx, ['권한이 넓음'], ['권한이 아직 넓음']);
+    approvalOf(await fx.runTo('test', { job: (_req, nth) => ({ decisions: [nth === 0 ? said('권한이 넓음', 'R1') : said('권한이 아직 넓음', ref)] }) }));
+    await reject(fx, { D1: 'fix' });
+    assert.deepEqual(keptIds(fx.run()), []);
+    const again = await fx.stopped();
+    approvalOf(again);
+    const [item] = decisionsAt(again, 'approve')!.items;
+    assert.deepEqual([item.ref, item.ruled?.keptId, item.ruled?.by], ['R1, P1', 'K2', '지휘자']);
+    assert.match(fx.jobCalls()[1].brief, /두 목록에 모두 있으면 둘 다 "R1, P1"처럼 적는다/);
+    await reject(fx, { D1: 'fix' });
+    assert.deepEqual(keptIds(fx.run()), []);
+    assert.deepEqual(settledChoices(fx.run()).map(({ title, choice, kept }) => [title, choice, kept?.keptId]), [['권한이 아직 넓음', 'fix', 'K2']]);
+    await fx.stopped();
+  });
+
+  test('a problem named only by its R number takes the place of the choice about the same finding', async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED] });
+    letBeIn(fx, ['권한이 넓음']);
+    approvalOf(await fx.runTo('test', { job: (_req, nth) => ({ decisions: nth === 0 ? [said('권한이 넓음', 'R1'), said('이름이 어색함')] : [said('권한이 여전히 넓음', 'R1')] }) }));
+    await reject(fx, { D1: 'keep', D2: 'fix' });
+    approvalOf(await fx.stopped());
+    await reject(fx, { D1: 'fix' });
+    assert.deepEqual(settledChoices(fx.run()).map(({ title, choice }) => [title, choice]), [['이름이 어색함', 'fix'], ['권한이 여전히 넓음', 'fix']]);
+    assert.deepEqual(keptIds(fx.run()), []);
+    await fx.stopped();
+  });
+
   test('the next pass is told what was decided, and a new choice takes the place of the old', async (t) => {
     const fx = setupJob(t);
     approvalOf(await fx.runTo('test', { job: (_req, nth) => (nth === 0 ? twice() : { decisions: [said('이름이 여전히 어색함', 'P2'), said('새 문제', 'P9')] }) }));
@@ -156,6 +184,7 @@ describe('the choices at the approval of a push', { concurrency: 4 }, () => {
     approvalOf(run);
     const { brief } = fx.jobCalls()[1];
     const section = brief.slice(brief.indexOf('# 사용자가 이미 정한 것'), brief.indexOf('# 이 단계의 지시'));
+    assert.match(section, /안 고쳐졌으면 다시 올린다[^]*ref에 그 P 번호를 적는다/);
     assert.match(section, /- P1 \[고치기\] 권한이 넓음 [^]*- P2 \[그대로 두기\] 이름이 어색함 /);
     assert.deepEqual(decisionsAt(run, 'approve')!.items.map(({ ref }) => ref), ['P2', undefined]);
     assert.equal(formerChoices(run, 'approve'), null);

@@ -10,7 +10,7 @@ import { AGENT_CAPS, jsonFromText, refusedError, type AgentResult, type AgentRun
 import type { FlowCatalog } from './catalog.js';
 import { runAllowedCommand } from './commands.js';
 import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseAskAnswer, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
-import { mainPath, reviewTargetOf, stepName } from './definition.js';
+import { WORK_KINDS, mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { countProblems, settleRulings } from './guide.js';
 import {
@@ -183,7 +183,6 @@ const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
   job: 120 * 60_000,
 };
-const REWORK_KINDS: ReadonlySet<StepKind> = new Set<StepKind>(['chat', 'write', 'implement', 'job']);
 const MCP_DIR = path.join(FLOW_DIR, 'job-mcp');
 const STALE: CallResult = { type: 'stale' };
 const ASK_DRAIN_MS = 5_000;
@@ -2163,7 +2162,7 @@ export class FlowEngine extends EventEmitter {
     const at = order.indexOf(target);
     if (at < 0 || at >= order.indexOf(decisionNode)) return `되돌릴 단계는 ${decisionNode}보다 앞이어야 함: ${target}`;
     const { kind } = nodeOf(run.definition, target)!;
-    if (!REWORK_KINDS.has(kind)) return `${kind} 단계로는 되돌릴 수 없음: ${target}`;
+    if (!WORK_KINDS.has(kind)) return `${kind} 단계로는 되돌릴 수 없음: ${target}`;
     return canReworkTo(run.definition, decisionNode, target) ? null : `푸시하는 단계를 지나 되돌릴 수 없음: ${target}`;
   }
 

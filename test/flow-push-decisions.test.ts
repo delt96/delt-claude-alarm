@@ -36,10 +36,11 @@ describe('what the user decides before a push', { concurrency: 4 }, () => {
   test('the hub numbers the decisions and fills in who let the finding be', async (t) => {
     const fx = setupJob(t, { defs: [REVIEWED] });
     ruleInReview(fx, (r) => { r.steps.review.ruled = [ruled('권한이 넓음')]; });
-    approvalOf(await fx.runTo('test', { job: () => ({ decisions: [{ ...ONE, ref: 'R1' }, { ...ONE, ref: 'R9' }, { ...ONE, ref: ' r1 ' }, { ...ONE, ref: 'P1' }] }) }));
+    approvalOf(await fx.runTo('test', { job: () => ({ decisions: [{ ...ONE, ref: 'R1' }, { ...ONE, ref: 'R9' }, { ...ONE, ref: ' r1 ' }, { ...ONE, ref: 'P1' }, { ...ONE, ref: 'P1, R9, R1' }] }) }));
     const { artifactId, items } = decisionsAt(fx.run(), 'approve')!;
     assert.deepEqual(items.map(({ id, ref, ruled: by }) => [id, ref, by?.by, by?.keptId]),
-      [['D1', 'R1', '지휘자', 'K1'], ['D2', undefined, undefined, undefined], ['D3', 'R1', '지휘자', 'K1'], ['D4', undefined, undefined, undefined]]);
+      [['D1', 'R1', '지휘자', 'K1'], ['D2', undefined, undefined, undefined], ['D3', 'R1', '지휘자', 'K1'], ['D4', undefined, undefined, undefined],
+        ['D5', 'R1', '지휘자', 'K1']]);
     assert.deepEqual([items[0].ruled!.nodeId, items[0].ruled!.reason], ['review', '이번 범위 밖']);
     assert.equal(fx.run().artifacts.find(({ id }) => id === artifactId)!.nodeId, 'test');
     assert.match(jobDocOf(fx, fx.run()), /- 앞선 검토에서 두기로 함\(지휘자\): 이번 범위 밖/);
@@ -102,6 +103,14 @@ describe('what the user decides before a push', { concurrency: 4 }, () => {
     assert.deepEqual(JSON.parse(section.slice(section.indexOf('{'))), { remaining, unchecked });
     assert.match(brief, /- decisions: 이 단계에서는 빈 배열로 둔다\.\n- 푸시하면 안 된다고 판단하면 stopped로 멈춘다\.\n- remaining과 unchecked는 "앞 단계가 남긴 것"을 이어받는다\./);
     assert.doesNotMatch(brief, /# 앞선 검토에서 두기로 한 지적/);
+
+    const asked = setupJob(t);
+    await asked.runTo('push', { job: (_req, nth) => (nth === 0 ? { status: 'stopped', reason: '?' } : asked.pushAll()) });
+    await asked.decide('push', 'job_answer', { comment: '계속' });
+    assert.equal((await asked.stopped()).status, 'done');
+    const resumed = asked.jobCalls().at(-1)!.brief;
+    assert.doesNotMatch(resumed, /# 앞 단계가 남긴 것/);
+    assert.match(resumed, /- remaining과 unchecked는 "앞 단계가 남긴 것"을 이어받는다\./);
 
     const untested = setupJob(t, { defs: [NO_TEST] });
     assert.equal((await untested.runTo('push', { job: () => untested.pushAll() })).status, 'done');

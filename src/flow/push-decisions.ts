@@ -5,13 +5,14 @@ import { oneLine } from './job-result.js';
 import { asksDecisions, nodesBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { numberRuled } from './kept.js';
 import { isMultiRepo } from './run-repos.js';
-import { trimBlank } from './text.js';
 import type { ArtifactRecord, FlowRun, JobAnswer, JobDecision, RuledFinding, StepNode } from './types.js';
 
 export type Choices = Record<string, 'fix' | 'keep'>;
 export type Chosen = NonNullable<FlowRun['decisions'][number]['chosen']>[number];
 
 const settledRef = (i: number) => `P${i + 1}`;
+/** The R and P numbers in what the AI has written as ref, which can name one of each */
+const refsIn = (ref = ''): string[] => [...ref.toUpperCase().matchAll(/(?<![A-Z])([RP])\s*(\d+)/g)].map(([, kind, no]) => kind + no);
 
 /** What the reviews of the changes before this step let be. The R numbers hold for as long as those reviews are not made again. */
 export function keptForPush(run: FlowRun, nodeId: string): Array<{ ref: string; nodeId: string; keptId: string; entry: RuledFinding }> {
@@ -27,15 +28,15 @@ export function keptForPush(run: FlowRun, nodeId: string): Array<{ ref: string; 
 export function settleDecisions(run: FlowRun, node: StepNode, answer: JobAnswer): JobAnswer {
   const asks = asksDecisions(run.definition, node.id);
   const kept = asks ? keptForPush(run, node.id) : [];
-  const settled = new Set(asks ? settledChoices(run).map((_, i) => settledRef(i)) : []);
+  const settled = asks ? settledChoices(run).map((_, i) => settledRef(i)) : [];
   const decisions = (answer.decisions ?? []).map(({ ref, ruled: _ruled, ...said }, i): JobDecision => {
-    const decision = { ...said, id: `D${i + 1}` };
-    const known = trimBlank(ref ?? '').toUpperCase();
-    if (settled.has(known)) return { ...decision, ref: known };
-    const named = kept.find((one) => one.ref === known);
+    const refs = refsIn(ref);
+    const named = kept.find((one) => refs.includes(one.ref));
+    const known = [named?.ref, settled.find((one) => refs.includes(one))].filter((one) => one !== undefined);
+    const decision = { ...said, id: `D${i + 1}`, ...(known.length > 0 && { ref: known.join(', ') }) };
     if (!named) return decision;
     const { nodeId, keptId, entry: { by, reason } } = named;
-    return { ...decision, ref: named.ref, ruled: { by, ...(reason !== undefined && { reason }), nodeId, keptId } };
+    return { ...decision, ruled: { by, ...(reason !== undefined && { reason }), nodeId, keptId } };
   });
   return { ...answer, decisions };
 }
@@ -66,8 +67,10 @@ function settledIn(run: FlowRun): { list: Chosen[]; before: Map<string, Chosen[]
     if (chosen.length > 0) {
       const base = before.get(chosen[0].artifactId) ?? list;
       before.set(chosen[0].artifactId, base);
-      const again = new Set(chosen.map(({ ref }) => ref));
-      list = [...base.filter((_, i) => !again.has(settledRef(i))), ...chosen];
+      const again = new Set(chosen.flatMap(({ ref }) => refsIn(ref)));
+      // The AI can name a problem that is in both lists by its R number only.
+      const isSame = ({ kept }: Chosen) => kept !== undefined && chosen.some((one) => one.kept?.nodeId === kept.nodeId && one.kept.keptId === kept.keptId);
+      list = [...base.filter((one, i) => !again.has(settledRef(i)) && !isSame(one)), ...chosen];
     }
     // Another plan makes other changes, as in redoesReviewed of the engine.
     if (reworkTo !== undefined && order.indexOf(reworkTo) < built) {
@@ -96,7 +99,7 @@ export function takeChoices(run: FlowRun, approvalId: string, action: 'approve' 
   const { list, before } = settledIn(run);
   const base = before.get(asked.artifactId) ?? list;
   return items.map(({ id, repoId, title, impact, ref, ruled }) => {
-    const kept = ruled ? { nodeId: ruled.nodeId, keptId: ruled.keptId } : base.find((_, i) => settledRef(i) === ref)?.kept;
+    const kept = ruled ? { nodeId: ruled.nodeId, keptId: ruled.keptId } : base.find((_, i) => refsIn(ref).includes(settledRef(i)))?.kept;
     return { id, artifactId: asked.artifactId, repoId, title, impact, choice: choices[id], ...(ref !== undefined && { ref }), ...(kept && { kept }) };
   });
 }

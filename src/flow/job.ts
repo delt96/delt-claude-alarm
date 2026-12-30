@@ -53,7 +53,7 @@ const jobFormat = (asks: boolean, isPushing: boolean, takesOver: boolean): strin
   ...(asks ? [
     '- decisions: 고친 뒤 푸시할지 그대로 푸시할지 사용자가 골라야 하는 문제만 적는다. 없으면 빈 배열로 둔다. 사소한 것은 올리지 않는다. 고칠지 말지로 답할 수 없는 질문은 stopped로 묻는다.',
     '  - title: 사용자가 겪는 문제를 한 문장으로 적는다. F1 같은 번호나 함수 이름을 쓰지 않는다. impact: 언제 생기고 무엇이 잘못되는지. recommend: 고치기를 권하면 fix, 그대로 두기를 권하면 keep. why: 그렇게 권하는 이유 한 문장.',
-    '  - ref: "앞선 검토에서 두기로 한 지적"이나 "사용자가 이미 정한 것"에 있는 문제면 그 번호(R1, P1), 아니면 null.',
+    '  - ref: "앞선 검토에서 두기로 한 지적"이나 "사용자가 이미 정한 것"에 있는 문제면 그 번호(R1, P1). 두 목록에 모두 있으면 둘 다 "R1, P1"처럼 적는다. 어느 목록에도 없으면 null.',
   ] : ['- decisions: 이 단계에서는 빈 배열로 둔다.']),
   ...(isPushing ? ['- 푸시하면 안 된다고 판단하면 stopped로 멈춘다.'] : []),
   ...(takesOver ? ['- remaining과 unchecked는 "앞 단계가 남긴 것"을 이어받는다. 끝난 것은 빼고 달라진 것은 고쳐 전체를 다시 적는다.'] : []),
@@ -191,13 +191,15 @@ function letBeSection(run: FlowRun, node: StepNode): string {
   ].join('\n');
 }
 
-function settledSection(run: FlowRun): string {
+function settledSection(run: FlowRun, isPushing: boolean): string {
   const settled = settledChoices(run);
   return settled.length === 0 ? '' : [
     '# 사용자가 이미 정한 것',
     '- 그대로 두기로 한 문제는 새로 확인한 사실이 없으면 다시 올리지 않는다.',
-    '- 고치기로 한 문제는 고쳐졌는지 확인하고, 안 고쳐졌으면 다시 올린다.',
-    '- 다시 올릴 때는 ref에 P 번호를 적는다. "앞선 검토에서 두기로 한 지적"에도 있는 문제면 R 번호 대신 P 번호를 적는다.',
+    ...(isPushing ? ['- 고치기로 한 문제는 고쳐졌는지 확인하고, 안 고쳐졌으면 푸시하지 않고 stopped로 멈춘다.'] : [
+      '- 고치기로 한 문제는 고쳐졌는지 확인하고, 안 고쳐졌으면 다시 올린다.',
+      '- 다시 올릴 때는 ref에 그 P 번호를 적는다. "앞선 검토에서 두기로 한 지적"에도 있는 문제면 두 번호를 "R1, P1"처럼 함께 적는다.',
+    ]),
     ...settled.map(({ title, impact, choice }, i) =>
       `- P${i + 1} [${choice === 'fix' ? '고치기' : '그대로 두기'}] ${oneLine(title)}${oneLine(impact) ? ` / 겪는 일: ${oneLine(impact)}` : ''}`),
   ].join('\n');
@@ -225,7 +227,7 @@ export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: Job
   // A conversation that is taken up in a later pass has not heard of the new work, nor has one that a failed call did not reach.
   const told = resumed && job?.told === true;
   const asks = asksDecisions(run.definition, node.id);
-  const left = told ? '' : leftSection(run, node);
+  const left = leftSection(run, node);
   return join([
     BRIEF_HEAD.job,
     told || guides.length === 0 ? '' : `# 먼저 읽을 파일\n원래 폴더와 그 위 폴더에 있는 프로젝트 규칙이다. 작업하기 전에 모두 읽고 따른다. 고치지는 않는다.\n${guides.map((file) => `- ${file}`).join('\n')}`,
@@ -234,12 +236,13 @@ export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: Job
     besideRecords(run, node, repos),
     told ? '' : inputText(ctx, run, false, { instruction: false }),
     told || !asks ? '' : letBeSection(run, node),
-    told || !(asks || isPush(node)) ? '' : settledSection(run),
-    left,
+    told || !(asks || isPush(node)) ? '' : settledSection(run, isPush(node)),
+    told ? '' : left,
     ownInstruction(node),
     told || !job?.answer ? '' : formerAnswer(job.answer),
     // Told anew, the work comes with the photos of every answer.
     push ? resumeSection(run.steps[node.id], push, (at) => (told ? ctx.photos(at) : '')) : unheard ? unheardSection(unheard) : '',
+    // Told also where the section is left out: the answer is asked for anew as a whole each time.
     jobFormat(asks, isPush(node), left !== ''),
     isPush(node) ? '' : '이 단계에서는 푸시하지 않는다.',
   ]);
