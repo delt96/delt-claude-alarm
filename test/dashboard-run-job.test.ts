@@ -267,7 +267,14 @@ test('the cards of AI tasks may take more of a phone, and the others stay as the
   assert.equal(isTall(await openRun(stoppedAt('impl', { kind: 'failure', error: 'x' }, undefined))), false);
   assert.equal(isTall(await openRun(jobRun({ nodes: NODES.filter(({ id }) => id !== 'push') }))), false);
   const css = fs.readFileSync(new URL('../src/dashboard/css/run.css', import.meta.url), 'utf8');
-  assert.match(css, /@media \(max-width: 720px\) \{\s+(?:\/\*[^*]+\*\/\s+)?#runDock:has\(\.tall\) \{ max-height: 75vh; max-height: 75dvh; \}/);
+  assert.match(css, /@media \(max-width: 720px\) \{\s+(?:\/\*[^*]+\*\/\s+)?#runDock:has\(\.tall, \.finish\) \{ max-height: 75vh; max-height: 75dvh; \}/);
+});
+
+test('the names of all parts of an approval stand in one column, however long they are', () => {
+  const css = fs.readFileSync(new URL('../src/dashboard/css/run.css', import.meta.url), 'utf8');
+  // Each part is a grid of its own, so a column that follows its contents is another one in each.
+  assert.match(css, /:where\(\[data-part\]\) > \.facts \{ grid-template-columns: \d+px minmax\(0, 1fr\) auto; \}/);
+  assert.match(css, /\.facts > dt \{[^}]*overflow-wrap: anywhere/);
 });
 
 test('a push without a merge step before it says so', async () => {

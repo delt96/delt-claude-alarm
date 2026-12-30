@@ -93,6 +93,11 @@ test('the default texts keep one work document, from the test to the push', () =
   for (const text of [testKo, testEn]) assert.doesNotMatch(text, /테스트 문서|test document/);
   assert.match(pushKo, /같은 작업 문서를 고친다.*새로 만들지 않는다/);
   assert.match(pushEn, /same work document.*Do not make a new document/);
+  assert.match(pushKo, /'정할 것'은 사용자가 고른 결과로 바꾼다/);
+  assert.match(pushEn, /Put what the user chose in place of what was to be decided/);
+  assert.match(pushKo, /배포할 것이 남았으면 '배포 대기'로 두고/);
+  assert.match(pushEn, /still to be deployed, leave the document marked as waiting for the deployment/);
+  assert.deepEqual([testKo, testEn, pushKo, pushEn].map((text) => text.split('\n').length), [7, 7, 6, 6]);
 });
 
 test('filling over a written text asks first', async () => {

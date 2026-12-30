@@ -93,9 +93,9 @@
 #runCards .lines { white-space: pre-wrap; }
 #runCards code { font: 12px/1.6 var(--mono); }
 .facts { display: grid; grid-template-columns: minmax(92px, max-content) minmax(0, 1fr) auto; gap: 7px 12px; align-items: baseline; }
-/* The parts of an approval are tables of their own, and their names are to stand in one column. */
-:where([data-part]) > .facts { grid-template-columns: minmax(104px, max-content) minmax(0, 1fr) auto; }
-.facts > dt { max-width: 160px; color: var(--muted); font-size: var(--fs-s); }
+/* The parts of an approval are tables of their own, and their names are to stand in one column: a width by the names would differ in each. */
+:where([data-part]) > .facts { grid-template-columns: 136px minmax(0, 1fr) auto; }
+.facts > dt { max-width: 160px; overflow-wrap: anywhere; color: var(--muted); font-size: var(--fs-s); }
 .facts > dd b { font-weight: 600; }
 .facts > dd:nth-child(3n) { justify-self: end; }
 .facts .bad, .sev.critical { color: var(--bad-text); }
