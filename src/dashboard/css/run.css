@@ -93,6 +93,8 @@
 #runCards .lines { white-space: pre-wrap; }
 #runCards code { font: 12px/1.6 var(--mono); }
 .facts { display: grid; grid-template-columns: minmax(92px, max-content) minmax(0, 1fr) auto; gap: 7px 12px; align-items: baseline; }
+/* The parts of an approval are tables of their own, and their names are to stand in one column. */
+:where([data-part]) > .facts { grid-template-columns: minmax(104px, max-content) minmax(0, 1fr) auto; }
 .facts > dt { max-width: 160px; color: var(--muted); font-size: var(--fs-s); }
 .facts > dd b { font-weight: 600; }
 .facts > dd:nth-child(3n) { justify-self: end; }
@@ -133,6 +135,7 @@
 .ended-push .bad { color: var(--bad-text); }
 .ended-push .note { color: var(--note); }
 .ended-acts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-left: auto; }
+.finish { row-gap: 10px; }
 .finish > section { flex-basis: 100%; min-width: 0; }
 .finish > section + section { padding-top: 10px; border-top: 1px solid var(--rule); }
 .finish h3 { margin-bottom: 4px; font-size: var(--fs); font-weight: 600; }
@@ -205,8 +208,8 @@
 @media (max-height: 600px) { #runDock:has(#fixBox:not([hidden])) { max-height: 60vh; max-height: 60dvh; } }
 
 @media (max-width: 720px) {
-  /* Half of a phone would hide the question of an AI, and what speaks against a push, behind the buttons. */
-  #runDock:has(.tall) { max-height: 75vh; max-height: 75dvh; }
+  /* Half of a phone would hide the question of an AI, what speaks against a push, and the tests that failed in a finished run. */
+  #runDock:has(.tall, .finish) { max-height: 75vh; max-height: 75dvh; }
   .facts { grid-template-columns: minmax(0, 1fr) auto; }
   .facts > dt { grid-column: 1 / -1; max-width: none; }
   .facts > dt:empty { display: none; }
