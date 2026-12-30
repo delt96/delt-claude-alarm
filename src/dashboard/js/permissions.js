@@ -94,9 +94,9 @@ export function previewOf(toolName, raw) {
   return { said: isText(input.message) ? writeOut(input.message) : '', code: codeOf(toolName, Object.fromEntries(others)) };
 }
 
-export function permissionHtml(sessionId, { requestId, toolName, description, inputPreview, choices, sent }) {
+export function permissionHtml(sessionId, { requestId, askId, toolName, description, inputPreview, choices, sent }) {
   const { said, code } = previewOf(toolName, inputPreview);
-  const button = (look, act, label, more = '') => `<button class="btn ${look}" type="button" data-act="${esc(act)}" data-session-id="${esc(sessionId)}" data-req-id="${esc(requestId)}"${more}>${label}</button>`;
+  const button = (look, act, label, more = '') => `<button class="btn ${look}" type="button" data-act="${esc(act)}" data-session-id="${esc(sessionId)}" data-req-id="${esc(requestId)}"${askId === undefined ? '' : ` data-ask-id="${esc(askId)}"`}${more}>${label}</button>`;
   const key = (name) => ` <span class="key num" hidden>(${name})</span>`;
   const acts = () => {
     if (!choices) {
@@ -117,9 +117,9 @@ export function permissionHtml(sessionId, { requestId, toolName, description, in
 export const findPermission = ({ sessionId, requestId }) => state.permissionRequests[sessionId]?.find((r) => r.requestId === requestId);
 
 // The hub may send a request again that looked answered here: the answer never arrived, so it waits once more.
-function take({ sessionId, requestId, toolName, description, inputPreview, timestamp, choices }) {
+function take({ sessionId, requestId, askId, toolName, description, inputPreview, timestamp, choices }) {
   const request = {
-    requestId, toolName, description, inputPreview, timestamp, choices: choices ?? null,
+    requestId, askId, toolName, description, inputPreview, timestamp, choices: choices ?? null,
     resolved: false, sent: null, outcome: null, expirySeen: false, asked: false,
   };
   const known = findPermission({ sessionId, requestId });
@@ -127,8 +127,12 @@ function take({ sessionId, requestId, toolName, description, inputPreview, times
   else (state.permissionRequests[sessionId] ??= []).push(request);
 }
 
+// A session can use a request id again. What was shown before is then about another request.
+export const isReplaced = ({ askId, ...at }) => findPermission(at)?.askId !== askId;
+
 // One that nobody answered in time is not over until that was seen: whoever was away learns of it only from its notification.
 function isOver(message) {
+  if (isReplaced(message)) return true;
   const { resolved, outcome, expirySeen } = findPermission(message);
   return resolved && (outcome !== 'expired' || expirySeen);
 }
@@ -158,16 +162,19 @@ function answer(message, taken) {
   redraw();
 }
 
-export function answerPermission(sessionId, requestId, behavior) {
-  answer({ type: 'permission_response', sessionId, requestId, behavior }, (message) => settle(message, null, true));
+const named = (askId) => (askId === undefined ? {} : { askId });
+
+// askId: of the request that the pressed button was drawn for
+export function answerPermission({ sessionId, requestId, askId }, behavior) {
+  answer({ type: 'permission_response', sessionId, requestId, behavior, ...named(askId) }, (message) => settle(message, null, true));
 }
 
-export function choosePermission(sessionId, requestId, choiceId) {
-  answer({ type: 'permission_response', sessionId, requestId, choiceId }, (message) => { findPermission(message).sent = choiceId; });
+export function choosePermission({ sessionId, requestId, askId }, choiceId) {
+  answer({ type: 'permission_response', sessionId, requestId, choiceId, ...named(askId) }, (message) => { findPermission(message).sent = choiceId; });
 }
 
-export function dismissPermission(sessionId, requestId) {
-  answer({ type: 'permission_dismiss', sessionId, requestId }, (message) => settle(message, 'dismissed', true));
+export function dismissPermission({ sessionId, requestId, askId }) {
+  answer({ type: 'permission_dismiss', sessionId, requestId, ...named(askId) }, (message) => settle(message, 'dismissed', true));
 }
 
 const summary = ({ toolName, description }) => writeOut(`${toolName}: ${description}`);
@@ -200,7 +207,7 @@ export function initPermissions() {
     take(message);
     if (!message.restored) {
       tell({
-        sessionId: message.sessionId, title: t('perm.notice'), message: summary(message), time: message.timestamp, permRequestId: message.requestId,
+        sessionId: message.sessionId, title: t('perm.notice'), message: summary(message), time: message.timestamp, permRequestId: message.requestId, permAskId: message.askId,
         isOver: () => isOver(message),
       });
     }
@@ -219,7 +226,7 @@ export function initPermissions() {
   });
   on('permission_rejected', (message) => {
     const request = findPermission(message);
-    if (!request?.asked) return;
+    if (!request?.asked || (message.askId !== undefined && isReplaced(message))) return;
     Object.assign(request, { resolved: false, outcome: null, asked: false });
     redraw();
     showNotDelivered(message.sessionId, t('fail.answer'), message.reason);

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { logger } from '../shared/logger.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   CONFIG_DIR,
   DEFAULT_HUB_HOST,
@@ -99,6 +99,10 @@ interface PermissionAttempts {
   sending?: PermissionAttempt & { timer: ReturnType<typeof setTimeout>; dashboard?: WebSocket };
   failed: PermissionAttempt[];
 }
+
+// The same for a request that the channel sends again after a restart of the hub, so its notification still answers it.
+const askIdOf = ({ toolName, description, inputPreview, timestamp }: PendingPermission): string =>
+  createHash('sha256').update(JSON.stringify([toolName, description, inputPreview, timestamp])).digest('hex').slice(0, 16);
 
 function requestIdsOn(sockets: WeakMap<WebSocket, Set<string>>, ws: WebSocket): Set<string> {
   let ids = sockets.get(ws);
@@ -930,6 +934,7 @@ export class HubServer {
             description: msg.description,
             inputPreview: msg.inputPreview,
             timestamp: msg.timestamp,
+            askId: askIdOf(msg),
             ...(choices ? { choices } : {}),
           };
           this.permissions.set(key, request);
@@ -1191,10 +1196,16 @@ export class HubServer {
         } else if (msg.type === 'permission_dismiss') {
           if (this.permissionAttempts.get(permissionKey(msg.sessionId, msg.requestId))?.sending) {
             this.sendToSocket(ws, { type: 'permission_rejected', sessionId: msg.sessionId, requestId: msg.requestId, reason: ALREADY_ANSWERING });
-          } else {
+          } else if (!this.isReplaced(msg)) {
             this.dismissPermission(msg.sessionId, msg.requestId);
           }
         } else if (msg.type === 'permission_response') {
+          if (this.isReplaced(msg)) {
+            const { sessionId, requestId, askId } = msg;
+            logger.info(`Permission verdict [${requestId}]: dropped, a newer request took the id`);
+            this.sendToSocket(ws, { type: 'permission_rejected', sessionId, requestId, reason: 'a newer request replaced this one', askId });
+            return;
+          }
           const { result, reason } = this.forwardPermissionResponse(msg, 'dashboard', ws);
           if (result !== 'rejected') {
             const verdict = msg.choiceId !== undefined ? `choice ${msg.choiceId}` : msg.behavior;
@@ -1262,6 +1273,12 @@ export class HubServer {
     if (channelWs?.readyState !== WebSocket.OPEN) return reject('the session is not connected');
     channelWs.send(JSON.stringify({ type: 'session_command', sessionId, requestId, kind } satisfies ChannelMessage));
     logger.info(`Session command ${kind} [${requestId}] -> ${sessionId}`);
+  }
+
+  // A page that was open since before an update of the hub sends no askId.
+  private isReplaced({ sessionId, requestId, askId }: { sessionId: string; requestId: string; askId?: string }): boolean {
+    const pending = this.permissions.get(permissionKey(sessionId, requestId));
+    return askId !== undefined && pending !== undefined && pending.askId !== askId;
   }
 
   // Only a refused Claude verdict has a reason: a Codex choice is refused silently.
@@ -1728,7 +1745,7 @@ export class HubServer {
       for (const { sessionId, requestId, choices } of this.permissions.values()) {
         if (!choices) void this.telegramBot.resolvePermissionRequest(sessionId, requestId, 'expired');
       }
-      this.telegramBot.stopPolling();
+      this.telegramBot.stopPolling({ finishEdits: true });
       this.telegramBot = undefined;
       this.notifier.configure({ telegramBot: undefined });
     }

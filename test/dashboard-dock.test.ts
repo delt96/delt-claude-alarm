@@ -1347,3 +1347,23 @@ test('whoever reads the latest message follows when the place to answer grows', 
   await page.receive(ask('r2'));
   assert.equal(stream.scrollTop, 1000, 'the reader is further up');
 });
+
+test('an answer names the very request that was on the screen', async () => {
+  const page = await openDashboard({ sessions: two() });
+  await page.receive(ask('r1', { askId: 'a1' }));
+  await press(page, button(page, 'r1', 'allow'));
+  assert.deepEqual(answers(page), [{ type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'allow', askId: 'a1' }]);
+});
+
+test('the notification of a replaced request does not answer the new one', async () => {
+  const page = await openDashboard({ sessions: two() });
+  page.state.selectedSession = 's2';
+  await page.receive(ask('r1', { askId: 'a1' }));
+  await page.receive(ask('r1', { askId: 'a2' }));
+  const allow = [...page.document.querySelectorAll('.note-perm-allow')] as any[];
+  assert.equal(allow.length, 1);
+  await press(page, allow[0]);
+  assert.deepEqual(answers(page), [{ type: 'permission_response', sessionId: 's1', requestId: 'r1', behavior: 'allow', askId: 'a2' }]);
+  await page.receive({ type: 'permission_rejected', sessionId: 's1', requestId: 'r1', reason: 'x', askId: 'a1' });
+  assert.equal(page.state.permissionRequests.s1[0].resolved, true, 'a refusal about the replaced request does not open this one');
+});

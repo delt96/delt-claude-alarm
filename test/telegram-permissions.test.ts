@@ -1086,3 +1086,20 @@ test('updates that arrive after the bot was stopped are left for the next poll',
   assert.equal(polls[3].offset, '9');
   bot.stopPolling();
 });
+
+test('a replaced bot still takes the buttons off a request that ended', async (t) => {
+  const tick = clock(t);
+  const { bot, offer, failNext, screen } = setup(t);
+  await offer('waiting');
+  await offer('late');
+  failNext('editMessageText', tooMany(30), tooMany(30));
+  const waiting = bot.resolvePermissionRequest(S, 'waiting', 'resolved');
+  await settle();
+  const late = bot.resolvePermissionRequest(S, 'late', 'expired');
+  bot.stopPolling({ finishEdits: true });
+  await settle();
+  assert.equal(screen.get(100)!.buttons.length, 2, 'not tried again before Telegram allows it');
+  await tick(30_000);
+  await Promise.all([waiting, late]);
+  assert.deepEqual([screen.get(100)!.buttons, screen.get(101)!.buttons], [[], []]);
+});

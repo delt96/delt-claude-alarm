@@ -180,7 +180,9 @@ test('pending choice requests carry the full request so a reconnecting dashboard
   const late = await open('/ws/dashboard');
   await settle();
   const pending = late.inbox.find((m) => m.type === 'permission_pending');
-  assert.deepEqual(pending.requests[0], {
+  const { askId, ...restored } = pending.requests[0];
+  assert.equal(typeof askId, 'string');
+  assert.deepEqual(restored, {
     sessionId: 'codex:c8',
     requestId: 'r11',
     toolName: 'Command',

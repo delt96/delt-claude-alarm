@@ -144,7 +144,7 @@ test('Claude and Codex requests share one list, and only Codex ones carry choice
   codex.send(request('codex:mix', 'r2', { choices }));
   const { requests } = await (await dashboard()).next('permission_pending');
   const { type: _type, ...shown } = request('mix-claude', 'r1');
-  assert.deepEqual(requests, [shown, { ...shown, sessionId: 'codex:mix', requestId: 'r2', choices }]);
+  assert.deepEqual(requests.map(({ askId, ...rest }: any) => rest), [shown, { ...shown, sessionId: 'codex:mix', requestId: 'r2', choices }]);
 });
 
 test('an answer from Telegram clears the request everywhere too', async () => {
@@ -367,7 +367,7 @@ test('a request sent again is not announced twice', async () => {
   claude.send(request('again', 'r1', { restored: true }));
   claude.send(request('again', 'r1', { restored: true }));
   await settle();
-  assert.deepEqual(dash.rest('permission_request'), [request('again', 'r1', { restored: true })]);
+  assert.deepEqual(dash.rest('permission_request').map(({ askId, ...rest }) => rest), [request('again', 'r1', { restored: true })]);
   assert.equal(sentFor(calls, 'again'), 1);
   const { requests } = await (await dashboard()).next('permission_pending');
   assert.deepEqual(requests.map((r: any) => [r.requestId, 'restored' in r]), [['r1', false]]);
@@ -729,7 +729,7 @@ for (const [name, chatId, enabled] of [['moved to another chat', '2', true], ['s
   });
 }
 
-test('saving the Telegram settings does not wait for the old chat, which is edited only once', async (t) => {
+test('saving the Telegram settings does not wait for the old chat, where a refused edit is tried again', async (t) => {
   const { save, sent } = telegramApi(t);
   await save('1');
   const claude = await channel('tg-slow');
@@ -742,6 +742,7 @@ test('saving the Telegram settings does not wait for the old chat, which is edit
   t.mock.method(globalThis, 'fetch', (url: any, init?: any) => {
     if (!String(url).endsWith('/editMessageText')) return api(url, init);
     edits++;
+    if (edits > 1) return Promise.resolve(new Response('{"ok":true,"result":true}'));
     return new Promise<Response>((resolve) => { refuse = () => resolve(new Response('{"ok":false}', { status: 500 })); });
   });
   await save('2');
@@ -749,5 +750,8 @@ test('saving the Telegram settings does not wait for the old chat, which is edit
   assert.deepEqual([edits, sent().map((m) => m.chat_id)], [1, ['1', '2']]);
   refuse();
   await settle();
-  assert.deepEqual([edits, old.retryWaits.size], [1, 0]);
+  assert.deepEqual([edits, old.retryWaits.size], [1, 1]);
+  for (const wake of [...old.retryWaits.keys()]) wake();
+  await settle();
+  assert.deepEqual([edits, old.retryWaits.size], [2, 0]);
 });

@@ -34,6 +34,8 @@ export interface PendingPermission {
   description: string;
   inputPreview: string;
   timestamp: number;
+  /** Given by the hub: a session can use a request id again, and an answer must reach only the request that was on the screen. */
+  askId?: string;
   /** Codex only */
   choices?: PermissionChoice[];
 }
@@ -134,11 +136,11 @@ export type ChannelMessage =
   | { type: 'reply_from_session'; sessionId: string; content: string; timestamp: number }
   /** `restored`: the channel server sent it again after a reconnect. */
   | ({ type: 'permission_request'; restored?: true } & PendingPermission)
-  | { type: 'permission_response'; sessionId: string; requestId: string; behavior?: 'allow' | 'deny'; choiceId?: string; attemptId?: string }
+  | { type: 'permission_response'; sessionId: string; requestId: string; behavior?: 'allow' | 'deny'; choiceId?: string; attemptId?: string; askId?: string }
   | { type: 'permission_delivery'; sessionId: string; requestId: string; attemptId?: string; ok: boolean; reason?: string }
-  | { type: 'permission_rejected'; sessionId: string; requestId: string; reason: string }
+  | { type: 'permission_rejected'; sessionId: string; requestId: string; reason: string; askId?: string }
   | { type: 'permission_resolved'; sessionId: string; requestId: string; state: 'resolved' | 'expired' | 'dismissed' }
-  | { type: 'permission_dismiss'; sessionId: string; requestId: string }
+  | { type: 'permission_dismiss'; sessionId: string; requestId: string; askId?: string }
   | { type: 'permission_dismissed'; sessionId: string; requestId: string }
   | { type: 'permission_pending'; requests: PendingPermission[] }
   | { type: 'codex_adapters'; adapters: CodexAdapterInfo[] }

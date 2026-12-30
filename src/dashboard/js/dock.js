@@ -148,14 +148,15 @@ function drawDock() {
 function press(target) {
   const button = target.closest('button');
   if (!button) return;
-  const { act, sessionId, reqId: requestId, choiceId, q: questionId, i } = button.dataset;
+  const { act, sessionId, reqId: requestId, askId, choiceId, q: questionId, i } = button.dataset;
   const at = { sessionId, requestId, questionId };
-  if (choiceId !== undefined) choosePermission(sessionId, requestId, choiceId);
+  const asked = { sessionId, requestId, askId };
+  if (choiceId !== undefined) choosePermission(asked, choiceId);
   else if (i !== undefined) pickOption(at, i);
   else if (act === 'send') sendAnswers(at);
   else if (act === 'dismiss question') dismissQuestion(at);
-  else if (act === 'dismiss request') dismissPermission(sessionId, requestId);
-  else if (act === 'allow' || act === 'deny') answerPermission(sessionId, requestId, act);
+  else if (act === 'dismiss request') dismissPermission(asked);
+  else if (act === 'allow' || act === 'deny') answerPermission(asked, act);
 }
 
 export function initDock() {
@@ -181,7 +182,7 @@ export function initDock() {
     if (!request) return restKeys();
     event.preventDefault();
     event.stopPropagation();
-    answerPermission(state.selectedSession, request.requestId, event.key === 'Enter' ? 'allow' : 'deny');
+    answerPermission({ ...request, sessionId: state.selectedSession }, event.key === 'Enter' ? 'allow' : 'deny');
   }, true);
 
   guardClicks('dock', asks, press);

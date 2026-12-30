@@ -1,7 +1,7 @@
 import { $, keyed, setText } from './dom.js';
 import { t } from './i18n.js';
 import { isRunRow, runRow } from './list.js';
-import { answerPermission, findPermission, sawExpiry } from './permissions.js';
+import { answerPermission, findPermission, isReplaced, sawExpiry } from './permissions.js';
 import { guardClicks, keepFocus, restClicks } from './presses.js';
 import { refresh, register } from './render.js';
 import { selectRun } from './runs.js';
@@ -111,9 +111,10 @@ function aboutHtml({ sessionId, runId, message, source, repos, permRequestId }) 
 }
 
 function noteHtml(note) {
-  const { id, sessionId, runId, title, level, time, permRequestId } = note;
+  const { id, sessionId, runId, title, level, time, permRequestId, permAskId } = note;
   const opens = (runId === undefined ? state.sessions[sessionId] : state.runs[runId]) !== undefined;
-  const request = permRequestId && findPermission({ sessionId, requestId: permRequestId });
+  const asked = { sessionId, requestId: permRequestId, askId: permAskId };
+  const request = permRequestId && !isReplaced(asked) && findPermission(asked);
   const dismiss = esc(t('note.dismiss'));
   return `<li class="note${opens ? ' opens' : ''}" data-key="${id}" data-level="${esc(level)}">
     <p class="note-top">${opens ? `<button class="note-title" type="button" data-act="open">${esc(title)}</button>` : `<b class="note-title">${esc(title)}</b>`}
@@ -163,11 +164,11 @@ function press(target) {
   const key = target.closest('.note')?.dataset.key;
   const note = state.notifications.find(({ id }) => String(id) === key);
   if (!note) return;
-  const { sessionId, runId, permRequestId } = note;
+  const { sessionId, runId, permRequestId, permAskId } = note;
   if (act === 'dismiss') {
     state.notifications = state.notifications.filter((other) => other !== note);
     refresh('notifications');
-  } else if (act === 'allow' || act === 'deny') answerPermission(sessionId, permRequestId, act);
+  } else if (act === 'allow' || act === 'deny') answerPermission({ sessionId, requestId: permRequestId, askId: permAskId }, act);
   else if (state.runs[runId]) selectRun(runId);
   else if (state.sessions[sessionId]) selectSession(sessionId);
 }

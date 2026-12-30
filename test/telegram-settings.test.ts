@@ -55,3 +55,15 @@ test('configuring the notifier with no Telegram bot stops Telegram notifications
   await n.notifyWithSession('s1', 'label', 'after', 'm');
   assert.deepEqual(sent, ['before']);
 });
+
+test('a bot replaced by new settings is left to finish its edits', async () => {
+  const hub = new HubServer({ hub: { host: '127.0.0.1', port: PORT, token: TOKEN } } as any);
+  await hub.start();
+  try {
+    const stops: unknown[] = [];
+    (hub as any).telegramConfig = { botToken: FULL, chatId: '1', enabled: true };
+    (hub as any).telegramBot = { stopPolling: (how: unknown) => { stops.push(how); } };
+    assert.equal((await save({ botToken: FULL, chatId: '1', enabled: false })).status, 200);
+    assert.deepEqual(stops, [{ finishEdits: true }]);
+  } finally { await hub.stop(); }
+});

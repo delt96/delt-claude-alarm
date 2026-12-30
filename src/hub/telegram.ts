@@ -212,9 +212,10 @@ export class TelegramBot implements RulingBot, RoutineBot {
   // Retired tokens stay until their request ends: a press on one must still find the message it belongs to.
   private permissionTokens = new Map<string, { entry: PermissionMessage; sessionId: string; requestId: string; behavior: 'allow' | 'deny' }>();
   // The waits before a retry, also those of requests that ended and are no longer in permissionMessages.
-  private retryWaits = new Set<() => void>();
+  private retryWaits = new Map<() => void, PermissionMessage>();
   // Aborted by stopPolling. `polling` cannot tell: it is also false before the first start.
   private stopped = new AbortController();
+  private finishesEdits = false;
   // Callback: when a Codex approval choice arrives from Telegram
   public onChoiceVerdict?: (sessionId: string, requestId: string, choiceId: string) => void;
   // Telegram caps callback_data at 64 bytes, so buttons carry a short token instead of the ids.
@@ -412,14 +413,16 @@ export class TelegramBot implements RulingBot, RoutineBot {
   startPolling(): void {
     if (this.polling) return;
     this.polling = true;
+    this.finishesEdits = false;
     if (this.stopped.signal.aborted) this.stopped = new AbortController();
     logger.info('Telegram bot polling started');
     this.poll();
   }
 
-  /** Stop polling */
-  stopPolling(): void {
+  /** finishEdits: go on trying to take the buttons off requests that ended, which nobody else can do once the bot is replaced. */
+  stopPolling({ finishEdits = false } = {}): void {
     this.polling = false;
+    this.finishesEdits = finishEdits;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -429,7 +432,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
       // Ended instead of just dropped: one whose send is still under way loses its buttons when it arrives.
       if (entry.messageId === undefined) void this.endPermission(entry, this.permissionOutcome('expired'));
     }
-    for (const wake of [...this.retryWaits]) wake();
+    for (const [wake, entry] of [...this.retryWaits]) if (!this.isFinishing(entry)) wake();
     logger.info('Telegram bot polling stopped');
   }
 
@@ -754,6 +757,10 @@ export class TelegramBot implements RulingBot, RoutineBot {
     return entry.messageId === undefined && this.isTracked(entry);
   }
 
+  private isFinishing(entry: PermissionMessage): boolean {
+    return this.finishesEdits && entry.state === 'done';
+  }
+
   private waitForRetry(entry: PermissionMessage, ms: number): Promise<void> {
     return new Promise((resolve) => {
       const wake = (): void => {
@@ -763,7 +770,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
         resolve();
       };
       const timer = setTimeout(wake, ms);
-      this.retryWaits.add(wake);
+      this.retryWaits.set(wake, entry);
       entry.wake = wake;
     });
   }
@@ -987,7 +994,8 @@ export class TelegramBot implements RulingBot, RoutineBot {
       // The state may have moved on during the request, so this records what the request carried.
       entry.shown = failure ? undefined : screen;
       if (!failure || entry.editQueued) return;
-      const wait = signal.aborted ? undefined : retryDelay(failure, retries);
+      const isCut = (): boolean => signal.aborted && !this.isFinishing(entry);
+      const wait = isCut() ? undefined : retryDelay(failure, retries);
       if (wait === undefined) {
         logger.warn(`Telegram permission edit (${entry.state}) given up after ${retries} retries`);
         // Without its buttons the request cannot be answered here; untracked, it is sent again when the channel restores it.
@@ -998,7 +1006,7 @@ export class TelegramBot implements RulingBot, RoutineBot {
       logger.info(`Telegram permission edit (${entry.state}): retry ${retries} in ${wait / 1000}s`);
       await this.waitForRetry(entry, wait);
       // An open request that is no longer tracked has no tokens left: its buttons must not come back.
-      if (entry.editQueued || signal.aborted || (entry.state !== 'done' && !this.isTracked(entry))) return;
+      if (entry.editQueued || isCut() || (entry.state !== 'done' && !this.isTracked(entry))) return;
     }
   }
 

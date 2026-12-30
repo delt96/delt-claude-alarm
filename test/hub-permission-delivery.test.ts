@@ -410,6 +410,36 @@ test('a channel that does not confirm verdicts gets no attempt id, and its verdi
 });
 
 // Must stay last: it stops the hub the other tests share.
+const REPLACED = 'a newer request replaced this one';
+const askOf = async (dash: Client): Promise<string> => (await dash.next('permission_request')).askId;
+
+test('a verdict pressed on an earlier request is not given to the new one with its id', async () => {
+  const { claude, a } = await open('again');
+  const old = (await a.next('permission_pending')).requests[0].askId;
+  claude.send(request('again', { inputPreview: '{"command":"rm x"}' }));
+  const current = await askOf(a);
+  assert.notEqual(current, old);
+
+  a.send({ ...verdict('again', 'allow'), askId: old });
+  assert.deepEqual(await a.next('permission_rejected'), { ...rejected('again', REPLACED), askId: old });
+  a.send({ ...dismiss('again'), askId: old });
+  await settle();
+  assert.deepEqual(claude.rest('permission_response'), []);
+  assert.deepEqual(await listed(), ['r1']);
+
+  a.send({ ...verdict('again', 'allow'), askId: current });
+  assert.equal((await claude.next('permission_response')).behavior, 'allow');
+});
+
+test('a request the channel sends again keeps its askId', async () => {
+  const { claude, a } = await open('same');
+  const first = (await a.next('permission_pending')).requests[0].askId;
+  await claude.close();
+  const back = await channel('same');
+  back.send(request('same', { restored: true }));
+  assert.equal(await askOf(a), first);
+});
+
 test('stopping the hub leaves no attempt waiting', async () => {
   const { claude, a } = await open('stop');
   await press(a, claude, 'stop', 'allow');

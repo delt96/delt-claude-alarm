@@ -133,13 +133,13 @@ const allowButton = (page: any) => page.$('#asks [data-req-id="r1"].perm-allow')
 test('an answer the hub refuses can be given again on the page that gave it', async () => {
   const page = await openDashboard({ language: 'en', sessions: [session()] });
   await page.receive(ask('r1'));
-  answerPermission('s1', 'r1', 'allow');
+  answerPermission({ sessionId: 's1', requestId: 'r1' }, 'allow');
   await settle();
   assert.deepEqual([openIds(), Boolean(allowButton(page))], [[], false]);
   await page.receive(refused());
   assert.deepEqual([openIds(), Boolean(allowButton(page)), refusals(page)], [['r1'], true, 1]);
   assert.match(page.text('#boxError'), /the session is gone/);
-  answerPermission('s1', 'r1', 'deny');
+  answerPermission({ sessionId: 's1', requestId: 'r1' }, 'deny');
   await settle();
   assert.equal(page.$('#boxError').hidden, true, 'the old refusal is not about this answer');
   assert.deepEqual(page.sent.filter((m: any) => m.type === 'permission_response').map((m: any) => m.behavior), ['allow', 'deny']);
@@ -151,7 +151,7 @@ test('an answer the hub refuses can be given again on the page that gave it', as
     { type: 'permission_resolved', sessionId: 's1', requestId: 'r1', state: 'resolved' },
   ]) {
     await page.receive(ask('r1', { restored: true }));
-    answerPermission('s1', 'r1', 'allow');
+    answerPermission({ sessionId: 's1', requestId: 'r1' }, 'allow');
     await page.receive(refused());
     assert.equal(page.$('#boxError').hidden, false);
     await page.receive(confirmed);
@@ -169,7 +169,7 @@ test('the line about a refused answer stays when a request of another session en
   for (const at of [0, 1]) {
     await page.receive(ask('r1', { restored: true }));
     await page.receive(ask('r1', { sessionId: 's2', restored: true }));
-    answerPermission('s1', 'r1', 'allow');
+    answerPermission({ sessionId: 's1', requestId: 'r1' }, 'allow');
     await page.receive(refused());
     await page.receive(ends('s2')[at]);
     assert.match(page.text('#boxError'), /the session is gone/);
@@ -182,7 +182,7 @@ test('the line about a refused answer stays when a request of another session en
 test('one refusal opens a request once', async () => {
   const page = await openDashboard({ language: 'en', sessions: [session()] });
   await page.receive(ask('r1'));
-  dismissPermission('s1', 'r1');
+  dismissPermission({ sessionId: 's1', requestId: 'r1' });
   await page.receive(refused());
   assert.deepEqual([openIds(), refusals(page)], [['r1'], 1]);
   await page.receive(refused());
@@ -201,7 +201,7 @@ test('a refusal that comes after the hub has said what became of a request chang
     ['asked again', ask('r1', { restored: true }), ['r1']],
   ];
   for (const [why, message, open] of said) {
-    for (const act of [() => answerPermission('s1', 'r1', 'allow'), () => dismissPermission('s1', 'r1')]) {
+    for (const act of [() => answerPermission({ sessionId: 's1', requestId: 'r1' }, 'allow'), () => dismissPermission({ sessionId: 's1', requestId: 'r1' })]) {
       const page = await openDashboard({ language: 'en', sessions: [session()] });
       await page.receive(ask('r1'));
       act();
@@ -224,7 +224,7 @@ test('a refusal is not for a page that pressed nothing', async () => {
   assert.deepEqual([openIds(), refusals(page)], [[], 0]);
 
   await page.receive(ask('r2', { choices }));
-  choosePermission('s1', 'r2', '0');
+  choosePermission({ sessionId: 's1', requestId: 'r2' }, '0');
   await page.receive(refused({ requestId: 'r2' }));
   assert.deepEqual([page.state.permissionRequests.s1[1].sent, refusals(page)], ['0', 0]);
 });
