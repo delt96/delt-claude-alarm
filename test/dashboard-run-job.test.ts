@@ -625,9 +625,8 @@ test('a remote that could not be read is told where the step was skipped or fail
   run.decisions = [{ nodeId: 'push', visit: 5, action: 'skip', active: true, at: run.createdAt + 60 }];
   Object.assign(run, { status: 'done', current: null, finishedAt: run.updatedAt + 5 });
   const page = await openRun(run);
-  for (const place of ['#runEntries', '#runCards .ended', '#stepsList li[data-node="push"]']) {
-    assert.match(page.text(place), /Not pushed: be.*Remote not read: fe/, place);
-  }
+  for (const place of ['#runEntries', '#stepsList li[data-node="push"]']) assert.match(page.text(place), /Not pushed: be.*Remote not read: fe/, place);
+  assert.match(page.text('#runCards .stages'), /be Not there yet.*fe Not known/);
 });
 
 test('a skipped push that nobody has looked at is told as not known', async () => {
@@ -641,7 +640,8 @@ test('a skipped push that nobody has looked at is told as not known', async () =
   const told = /Not known whether anything was pushed/;
   for (const job of [undefined, { startHeads: {} }]) {
     const page = await openRun(ended('push', job));
-    for (const place of ['#runEntries', '#runCards .ended', '#stepsList li[data-node="push"]']) assert.match(page.text(place), told, `${place} ${JSON.stringify(job)}`);
+    for (const place of ['#runEntries', '#stepsList li[data-node="push"]']) assert.match(page.text(place), told, `${place} ${JSON.stringify(job)}`);
+    assert.equal(page.text('#runCards .ended > b'), job ? 'Push not confirmed' : 'Not pushed');
   }
   const early = await openRun(ended('test', { startHeads: {} }));
   assert.match(early.text('#stepsList li[data-node="test"]'), told, 'a call was made that could have pushed');

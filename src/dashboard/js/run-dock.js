@@ -11,10 +11,11 @@ import { refresh, register } from './render.js';
 import { cancelRun, chooseLimit, confirmTalk, decide, isAnswering, isSendingQuestion, resolvePause, say } from './run-answers.js';
 import { drawAsk, initAsk, pressAsk, questionBeingAnswered } from './run-ask.js';
 import { draftOf, drawDraft, fixPlace, initDraft, sendDraft, talkKey, talkPlace, unsent } from './run-drafts.js';
+import { finishHtml, finishKey, finishTitle } from './run-finish.js';
 import { fillPicks, findingHtml, limitHtml, limitOf, picksOf, waitKey } from './run-limits.js';
 import {
   askLeave, branchRow, endedPushHtml, initPush, isLeaving, isPushApproval, jobStopHtml, leaveActions, leaveHtml, mayAskAgain,
-  readPushAgain, remoteRows, togglePushPart, undoneHtml, watchPush,
+  pullHtml, readPushAgain, remoteRows, togglePushPart, undoneHtml, watchPush,
 } from './run-job.js';
 import { pushActions, pushApprovalHtml, pushSum } from './run-push-approval.js';
 import { fillRulings, keptGroupsOf, rulingsHtml, splitRulings } from './run-rulings.js';
@@ -279,16 +280,17 @@ function stopHtml(run, stop, isMixed) {
   return `<div class="ask${isTall ? ' tall' : ''}" data-stop="${esc(waitKey(run.id, stop))}"${isTask ? ` data-task="${esc(taskId)}"` : ''}>${ownerHtml(run, stop, isMixed)}${STOPS[pause.kind](run, stop)}${!isTask && isLeaving(run, stop) ? leaveHtml(run, stop) : ''}${opinion}${again}${blockedHtml(actions)}${acts}</div>`;
 }
 
-function endedHtml(run) {
+// finish is there only of a run that is done and has a push step, and its stages tell what became of the push.
+function endedHtml(run, finish) {
   const result = ['done', 'cancelled'].includes(run.status) ? run.status : 'aborted';
   const release = runActions(run).find(({ id }) => id === 'release');
   const report = run.artifacts.findLast(({ kind }) => kind === 'report');
   const letBe = keptGroupsOf(run).reduce((sum, { items }) => sum + items.length, 0);
-  return `<div class="ended"><b>${esc(t(`dock.ended.${result}`))}</b><span class="muted num">${esc(formatDuration(run.finishedAt - run.createdAt))}</span>`
+  return `<div class="ended${finish ? ' finish' : ''}"${finish ? ` data-stop="${esc(finishKey(run.id))}"` : ''}><b>${esc(finish ? finishTitle(finish.title) : t(`dock.ended.${result}`))}</b><span class="muted num">${esc(formatDuration(run.finishedAt - run.createdAt))}</span>${finish ? finishHtml(run, finish) : ''}`
     + `<span class="ended-acts">${report ? `<button class="txt" type="button" data-doc="${esc(report.id)}">${esc(t('dock.readReport'))}</button>` : ''}`
     + `${letBe ? `<button class="txt" type="button" data-kept>${esc(t('dock.kept', { n: letBe }))}</button>` : ''}`
     + `${state.runs[run.id]?.shown ? `<button class="txt" type="button" data-act="close">${esc(t('dock.closeCard'))}</button>` : ''}`
-    + `${hasLeftovers(run) ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span>${endedPushHtml(run)}</div>`;
+    + `${hasLeftovers(run) ? detailsHtml('dock.toCleanup') : ''}${release ? detailsHtml('dock.toRelease', release) : ''}</span>${finish ? '' : endedPushHtml(run)}${pullHtml(run)}</div>`;
 }
 
 // The chat step that is current: visit is there while it waits for the person, who names the AI that is answering.
@@ -357,7 +359,7 @@ const isPicking = (card) => document.activeElement?.matches('select, textarea') 
 
 function drawCards(run, stops) {
   const isMixed = new Set(stops.map(({ pause }) => pause.judging === true)).size > 1;
-  const items = run?.finishedAt !== undefined ? [['ended', () => endedHtml(run)]]
+  const items = run?.finishedAt !== undefined ? [['ended', () => endedHtml(run, state.fullRuns[run.id].finish)]]
     : stops.filter(({ pause }) => STOPS[pause.kind]).map((stop) => [waitKey(run.id, stop), () => stopHtml(run, stop, isMixed)]);
   keyed($('#runCards'), items, { key: ([key]) => key, html: ([, html]) => html(), busy: isPicking });
   for (const stop of stops) {
@@ -488,7 +490,7 @@ function drawDock() {
   state.runDockShown = shown;
   if (!isSame) restClicks('run');
   if (held && (!held.isConnected || held.closest('[hidden]')) && !state.reader) {
-    const again = sameButton(held, held.closest('.ask'));
+    const again = sameButton(held, held.closest('.ask, .finish'));
     state.lockedFocus = null;
     (again && !again.disabled ? again : dock).focus({ preventScroll: true });
     // It gets the focus with the lock gone, unless the person has gone on.
@@ -557,7 +559,7 @@ export async function pressAnswer(target, runId) {
   const button = target.closest('button');
   if (!button) return;
   const { act, via, doc, details, kept, node, task, visit, version, rule, show, seen, choice, choices, rework } = button.dataset;
-  const card = button.closest('.ask');
+  const card = button.closest('.ask, .finish');
   const page = shownPage();
   const at = [runId, node, Number(visit)];
   const approved = { artifactVersion: Number(version), ...(choices !== undefined && { choices: JSON.parse(choices) }) };

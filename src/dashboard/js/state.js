@@ -54,7 +54,7 @@ function fresh() {
     runProblems: [],
     pauseAt: null,
     selectedRun: null,  // never together with selectedSession
-    fullRuns: {},  // run id -> { run, error, reading }, only for a run that is looked at
+    fullRuns: {},  // run id -> { run, finish, error, reading }, only for a run that is looked at. finish: how far one came that is done
     runLines: { id: null, made: new Map() },  // the lines of the chosen run's conversation: key -> { about, markup }
     docs: new Map(),  // run id/document id -> { text } | { error }, or undefined while it is read
     reader: null,  // the window over the page: { pages, raw }, the last page is the one that is shown. A page: { kind, runId, … }, and top is where it was left
@@ -74,7 +74,7 @@ function fresh() {
     askTimer: null,  // runs only while a question of the chosen run is answered
     askOffered: {},  // run id -> the model that its question box showed last
     pushPreview: null,  // what the push that is asked about would do: { key, runId, nodeId, value, error, reading, readAt }, see watchPush()
-    pushOpen: {},  // run id and the key of the wait -> { more, commits, moved, revived }: the records and the lists of commits that are unfolded
+    pushOpen: {},  // run id and the key of the wait -> { more, commits, moved, revived }: the records and the lists of commits that are unfolded. Of a finished run: { how }
     pushPicks: {},  // the same key -> { decision id: 'fix' | 'keep' }, only those that were pressed
     leavingPush: null,  // the key of the stop whose push is about to be left out
     needTexts: {},  // run id and the key of the wait -> what is written for the worker

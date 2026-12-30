@@ -345,7 +345,7 @@ test('only the chosen run is kept whole', async () => {
   page.reply('GET /api/flows/runs/r1', () => ({ status: 500, body: { error: 'broken' } }));
   await page.click('[data-id="run:r1"]');
   assert.equal(chosenRun(), null);
-  assert.deepEqual(page.state.fullRuns.r1, { run: null, error: { text: 'broken' }, reading: false });
+  assert.deepEqual(page.state.fullRuns.r1, { run: null, finish: undefined, error: { text: 'broken' }, reading: false });
   await page.push(later(sddRun()));
   assert.deepEqual([chosenRun().rev, page.state.fullRuns.r1.error], [2, null], 'an update brings what could not be read');
 });

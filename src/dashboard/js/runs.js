@@ -5,6 +5,7 @@ import { placeRuns, runRow } from './list.js';
 import { dropRunNotes, flashTitle, markRunRead, notify } from './notifications.js';
 import { refresh } from './render.js';
 import { request, wordsOf } from './request.js';
+import { finishTitle } from './run-finish.js';
 import { CROSS } from './sessions.js';
 import { on } from './socket.js';
 import { state } from './state.js';
@@ -90,13 +91,13 @@ export function dropUnwantedRuns() {
 }
 
 export async function readRunAgain(id) {
-  const full = { run: state.fullRuns[id]?.run ?? null, error: null, reading: true };
+  const full = { run: state.fullRuns[id]?.run ?? null, finish: state.fullRuns[id]?.finish, error: null, reading: true };
   state.fullRuns[id] = full;
   refresh('run');
-  const { run, error = null } = await request(`/api/flows/runs/${encodeURIComponent(id)}`);
+  const { run, finish, error = null } = await request(`/api/flows/runs/${encodeURIComponent(id)}`);
   if (state.fullRuns[id] !== full) return;
   // An update can have come while it was read.
-  if (run && !(full.run?.rev > run.rev)) full.run = run;
+  if (run && !(full.run?.rev > run.rev)) Object.assign(full, { run, finish });
   Object.assign(full, { error, reading: false });
   refresh('run');
 }
@@ -155,7 +156,10 @@ function tellWaits(card) {
 
 function tellDone(before, card) {
   if (!before || before.finishedAt !== undefined || card.finishedAt === undefined || card.status !== 'done') return;
-  notify({ runId: card.id, title: t('wait.done'), message: card.title, source: sourceOf(card), repos: reposTitle(card), level: 'success', time: card.finishedAt, inChat: true });
+  notify({
+    runId: card.id, title: t('wait.done'), message: card.title, reached: card.finish && finishTitle(card.finish), source: sourceOf(card), repos: reposTitle(card),
+    level: 'success', time: card.finishedAt, inChat: true,
+  });
 }
 
 // Of the last question about an ended run, seen while it was being answered. One that the person stopped has no news.
@@ -184,12 +188,12 @@ function takeRuns({ runs, pauseAt, problems }) {
   refresh('sessions', 'notifications', 'reader', 'new');
 }
 
-function takeRun({ run, card }) {
+function takeRun({ run, card, finish }) {
   if (!state.runsOffered) return;
   const before = state.runs[card.id];
   if (card.rev < before?.rev) return;
   state.runs[card.id] = card;
-  if (isWanted(card.id)) Object.assign(state.fullRuns[card.id] ??= { reading: false }, { run, error: null });
+  if (isWanted(card.id)) Object.assign(state.fullRuns[card.id] ??= { reading: false }, { run, finish, error: null });
   placeRuns();
   tellDone(before, card);
   tellAnswered(before, card);

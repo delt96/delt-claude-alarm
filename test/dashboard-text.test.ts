@@ -61,6 +61,7 @@ const JOINED: Record<string, string[]> = {
   codex: quotedIn(SHARED, /type CodexStatus = [^;]+/),
   dock: pauses, 'dock.job': jobStops, 'push.status': quotedIn(FLOW, /type PushStatus = [^;]+/), pause: pauses, wait: [...pauses, 'auto_off', 'permission'], 'wait.job': jobStops,
   'dock.ended': ['done', 'cancelled', 'aborted'],
+  finish: quotedIn('flow/finish.ts', /type FinishTitle = [^;]+/),
   issue: quotedIn('flow/definition.ts', /type DefErrorCode =[^;]+/),
   kind: quotedIn(FLOW, /type StepKind = [^;]+/),
   lane: ['error', 'warning'],

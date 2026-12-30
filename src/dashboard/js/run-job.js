@@ -19,7 +19,7 @@ export const lines = (rows) => rows.filter(Boolean).join('<br>');
 export const muted = (text) => toneHtml('muted', text);
 export const note = (text) => toneHtml('note', text);
 const reposOf = (run) => run.repos?.map(({ repoId }) => repoId) ?? [run.repoId];
-const shortHtml = (hash) => `<code>${esc(hash.slice(0, COMMIT_SHOWN))}</code>`;
+export const shortHtml = (hash) => `<code>${esc(hash.slice(0, COMMIT_SHOWN))}</code>`;
 export const readableHtml = (artifactId, label) => `<button class="txt" type="button" data-doc="${esc(artifactId)}">${esc(label)}</button>`;
 const namesOf = (push, status) => push.filter((one) => one.status === status).map(({ repoId }) => repoId).join(', ');
 export const withNote = (text, more) => (more ? `${text} (${more})` : text);
@@ -286,14 +286,18 @@ export function askLeave(key) {
   refresh('runDock');
 }
 
-/** Of a run that has ended: what a skipped push, or the AI task it ended at, has left, and where its work has yet to be fetched. */
+/** Where the work of a run that has ended has yet to be fetched */
+export function pullHtml(run) {
+  const folders = run.repos ? run.repos.filter(({ pushed }) => pushed !== undefined).map(({ repoPath }) => repoPath)
+    : run.repoGit?.pushed === undefined ? [] : [run.repoPath ?? run.repoId];
+  return folders.length ? `<p class="ended-push muted">${esc(t('push.pull'))}<br>${lines(folders.map((folder) => `<code>${esc(folder)}</code>`))}</p>` : '';
+}
+
+/** Of a run that has ended: what a skipped push, or the AI task it ended at, has left */
 export function endedPushHtml(run) {
   const isCut = (node) => node.kind === 'job' && CUT.includes(run.steps[node.id]?.status);
   const left = run.definition.nodes.filter((node) => isCut(node) || (isPush(node) && run.steps[node.id]?.status === 'skipped')).flatMap(({ id }) => undoneHtml(run, id));
-  const folders = run.repos ? run.repos.filter(({ pushed }) => pushed !== undefined).map(({ repoPath }) => repoPath)
-    : run.repoGit?.pushed === undefined ? [] : [run.repoPath ?? run.repoId];
-  return (left.length ? `<p class="ended-push">${dotted(left)}</p>` : '')
-    + (folders.length ? `<p class="ended-push muted">${esc(t('push.pull'))}<br>${lines(folders.map((folder) => `<code>${esc(folder)}</code>`))}</p>` : '');
+  return left.length ? `<p class="ended-push">${dotted(left)}</p>` : '';
 }
 
 export function togglePushPart(key, part) {

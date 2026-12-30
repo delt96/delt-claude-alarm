@@ -1,5 +1,6 @@
 import { mock } from 'node:test';
 import { flowCard } from '../../src/flow/card.js';
+import { finishOf } from '../../src/flow/finish.js';
 import { DEFAULT_PAUSE_AT } from '../../src/flow/limits.js';
 import { PRESETS } from '../../src/flow/presets.js';
 import type { Attempt, FlowRun, PauseAt, RunQuestion } from '../../src/flow/types.js';
@@ -67,7 +68,7 @@ export function talkingRun(text: string, over: Partial<FlowRun> = {}): FlowRun {
 export async function openRoutines({ runs = [], pauseAt = DEFAULT_PAUSE_AT, canAsk = true, ...options }: { runs?: FlowRun[]; pauseAt?: PauseAt; canAsk?: boolean } & Parameters<typeof openDashboard>[0] = {}) {
   const known = new Map(runs.map((run) => [run.id, structuredClone(run)]));
   const replies = { ...options.replies };
-  const answerFor = (id: string) => () => ({ body: { run: structuredClone(known.get(id)) } });
+  const answerFor = (id: string) => () => ({ body: { run: structuredClone(known.get(id)), finish: finishOf(known.get(id)!) } });
   for (const id of known.keys()) replies[`GET /api/flows/runs/${id}`] ??= answerFor(id);
   const page = await openDashboard({
     ...options, replies, features: ['flow', 'flow_cards', ...(canAsk ? ['flow_questions'] : []), ...(options.features ?? [])],
@@ -78,7 +79,7 @@ export async function openRoutines({ runs = [], pauseAt = DEFAULT_PAUSE_AT, canA
     async push(run: FlowRun) {
       if (!known.has(run.id)) page.reply(`GET /api/flows/runs/${run.id}`, answerFor(run.id));
       known.set(run.id, structuredClone(run));
-      await page.receive({ type: 'flow_run', run, card: flowCard(run) });
+      await page.receive({ type: 'flow_run', run, card: flowCard(run), finish: finishOf(run) });
     },
   };
 }
