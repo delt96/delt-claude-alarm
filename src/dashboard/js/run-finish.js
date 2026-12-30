@@ -4,10 +4,16 @@ import { dotted } from './run-view.js';
 import { state } from './state.js';
 import { esc } from './text.js';
 
+// Of the stages, and of what is left to do where the AI gave it no name
+const NAMES = {
+  merge: 'finish.merge', test: 'push.tests', push: 'finish.push', deploy: 'finish.deploy', restart: 'finish.restart', other: 'finish.other',
+};
+
 /** The same rule as finishTitleText in src/flow/finish.ts, with the words of HUB_TEXT in src/shared/hub-text.ts */
 export function finishTitle({ push, pushed, total, left }) {
   const said = t(`finish.${push}`, { pushed, total });
-  return left.length === 0 ? said : `${said} · ${t('finish.left', { what: left.join(', ') })}`;
+  const names = new Set(left.map((one) => (typeof one === 'string' ? one : t(NAMES[one.kind]))));
+  return names.size === 0 ? said : `${said} · ${t('finish.left', { what: [...names].join(', ') })}`;
 }
 
 // What is unfolded at the end of a run is kept in state.pushOpen, beside that of its approvals.
@@ -15,7 +21,6 @@ export const finishKey = (runId) => `${runId} finish`;
 
 const nameOf = (run, { repoId }, text) => (run.repos ? `${repoId}: ${text}` : text);
 
-const NAMES = { merge: 'finish.merge', test: 'push.tests', push: 'finish.push' };
 const TONES = { done: 'done', failed: 'fail', todo: 'wait' };
 const PUSH_STATES = { failed: 'finish.partly', skipped: 'step.skipped', unknown: 'push.status.unread', none: 'finish.nothing' };
 
@@ -37,12 +42,12 @@ const STAGES = {
 function stageHtml(run, stage) {
   const { kind, state, label } = stage;
   const own = state === 'todo' ? [esc(t('finish.yours'))] : state === 'skipped' && kind !== 'push' ? [esc(t('step.skipped'))] : STAGES[kind](run, stage);
-  return `<li class="${TONES[state] ?? 'todo'}"><b>${esc(label ?? t(NAMES[kind]))}</b>${own.map((line) => `<span>${line}</span>`).join('')}</li>`;
+  return `<li class="${TONES[state] ?? 'todo'}"><b>${esc(label || t(NAMES[kind]))}</b>${own.map((line) => `<span>${line}</span>`).join('')}</li>`;
 }
 
 // Never folded, as on the card of the approval
 function openTestsHtml(run, stages) {
-  const { failed, unknown } = testLines(run, { tests: stages.find(({ kind }) => kind === 'test').open, unchecked: [] });
+  const { failed, unknown } = testLines(run, { tests: stages.find(({ kind }) => kind === 'test').open, unchecked: [] }, 'finish.notRun');
   const rows = [...failed, ...unknown];
   return rows.length ? `<div class="finish-open">${rows.map((row) => `<div>${row}</div>`).join('')}</div>` : '';
 }
@@ -58,7 +63,7 @@ function checksHtml(run, { items }, isOpen) {
 }
 
 const LEFT = {
-  todo: (run, one) => itemHtml(nameOf(run, one, one.label), one.detail),
+  todo: (run, one) => itemHtml(nameOf(run, one, one.label || t(NAMES[one.todo])), one.detail),
   noticed: (run, one) => itemHtml(t('finish.noticed', { title: nameOf(run, one, one.title) }), one.impact),
   kept: (run, one) => itemHtml(t('finish.kept', { title: nameOf(run, one, one.title) }), one.impact),
   check: checksHtml,

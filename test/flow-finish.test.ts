@@ -102,18 +102,27 @@ test('only deploy and restart are named after it', () => {
     [['be', 'npm 배포', '병합한 뒤'], ['fe', '설정 켜기', ''], ['be', '허브 재시작', '배포한 뒤'], ['fe', 'npm 배포', '병합한 뒤']]);
 });
 
-test('what is left has a name, and a short one in the title', () => {
+test('what is left has a short name in the title, and one of its kind where the AI gave none', () => {
   const emoji = '👨‍👩‍👧';
   const long = `${'가'.repeat(35)}${emoji} 배포`;
   const run = runOf({ push: { answer: { remaining: [
     { ...DEPLOY, label: ' ' }, { ...RESTART, label: '\n' }, { ...OTHER, label: '', detail: '설정을\n켠다' }, { ...OTHER, label: '', detail: '나'.repeat(50) }, { ...DEPLOY, label: long },
+    { ...OTHER, label: ' ', detail: ' ' }, { ...DEPLOY, label: '' },
   ] } } });
   const { title, stages, left } = finishSummary(run)!;
-  assert.deepEqual(title.left, ['배포', '재시작', `${'가'.repeat(35)}…`]);
-  assert.deepEqual(stages.slice(3).map((one) => 'label' in one && one.label), ['배포', '재시작', long]);
-  assert.deepEqual(left.map((one) => one.kind === 'todo' && [one.label, one.detail]), [
-    ['배포', '병합한 뒤'], ['재시작', '배포한 뒤'], ['설정을 켠다', ''], [`${'나'.repeat(39)}…`, '나'.repeat(50)], [long, '병합한 뒤'],
+  const short = `${'가'.repeat(35)}…`;
+  assert.deepEqual(title.left, [{ kind: 'deploy' }, { kind: 'restart' }, short, { kind: 'deploy' }]);
+  assert.equal(finishTitleText('ko', title), `원격 push까지 완료 · 남음: 배포, 재시작, ${short}`);
+  assert.equal(finishTitleText('en', title), `Pushed to the remote · Left to do: deployment, restart, ${short}`);
+  assert.equal(finishTitleText('ko', { ...title, left: ['배포', { kind: 'deploy' }] }), '원격 push까지 완료 · 남음: 배포');
+  assert.deepEqual(stages.slice(3).map((one) => 'label' in one && [one.kind, one.label]), [['deploy', ''], ['restart', ''], ['deploy', long], ['deploy', '']]);
+  assert.deepEqual(left.map((one) => one.kind === 'todo' && [one.todo, one.label, one.detail]), [
+    ['deploy', '', '병합한 뒤'], ['restart', '', '배포한 뒤'], ['other', '설정을 켠다', ''], ['other', `${'나'.repeat(39)}…`, '나'.repeat(50)], ['deploy', long, '병합한 뒤'],
+    ['other', '', ' '], ['deploy', '', '병합한 뒤'],
   ]);
+  const report = buildReport(run, results);
+  assert.match(report, /- 직접 하실 일: 배포\n- 직접 하실 일: 재시작\n/);
+  assert.match(report, /- be: 배포 \(병합한 뒤\)\n- be: 재시작 \(배포한 뒤\)\n[^]*- fe: 내용 없음\n/);
   const exact = '다'.repeat(40);
   assert.deepEqual(finishSummary(runOf({ push: { answer: { remaining: [{ ...DEPLOY, label: exact }] } } }))!.title.left, [exact]);
 });
@@ -159,11 +168,18 @@ test('what the push step could not pass counts too, also when it merged nothing'
   assert.equal(stage(runOf({ test: { status: 'skipped' }, push: { answer: { tests: [FAILED] } } }), 'test').state, 'failed');
 });
 
+test('a test that both steps name counts once', () => {
+  const both = runOf({ test: { answer: { tests: [PASSED, FAILED, NOT_RUN] } }, push: { answer: { tests: [{ ...FAILED, note: '아직' }, NOT_RUN, { ...FAILED, repoId: 'fe' }, { ...FAILED, name: '화면' }] } } });
+  assert.deepEqual(stage(both, 'test'), {
+    kind: 'test', state: 'failed', passed: 1, failed: 3, notRun: 1, open: [FAILED, { ...FAILED, repoId: 'fe' }, { ...FAILED, name: '화면' }, NOT_RUN],
+  });
+});
+
 const UNCHECKED = [{ repoId: 'be', item: '버튼', how: '눌러 본다' }];
 
 test('a skipped push takes what is left from the step before', () => {
   const tested = { answer: { remaining: [DEPLOY], unchecked: UNCHECKED, decisions: [{ id: 'D1', repoId: 'be', title: '정한 것', impact: '', recommend: 'keep', why: '' }] } } satisfies Side;
-  const left: FinishLeft[] = [{ kind: 'todo', repoId: 'be', label: 'npm 배포', detail: '병합한 뒤' }, { kind: 'check', items: UNCHECKED }];
+  const left: FinishLeft[] = [{ kind: 'todo', todo: 'deploy', repoId: 'be', label: 'npm 배포', detail: '병합한 뒤' }, { kind: 'check', items: UNCHECKED }];
   const skipped = { status: 'skipped', push: ['not_pushed'] } satisfies Side;
   assert.deepEqual(finishSummary(runOf({ test: tested, push: { ...skipped, answer: undefined, called: true } }))!.left, left);
   // The answer of a skipped step is of a call whose work was left out.
@@ -178,7 +194,7 @@ test('what is left comes in one order', () => {
     over: { decisions: [{ nodeId: 'approve', visit: 1, action: 'approve', active: true, at: 1, chosen }] },
   });
   assert.deepEqual(finishSummary(run)!.left, [
-    { kind: 'todo', repoId: 'fe', label: '설정 켜기', detail: '' }, { kind: 'noticed', repoId: 'fe', title: '새 문제', impact: '늘' },
+    { kind: 'todo', todo: 'other', repoId: 'fe', label: '설정 켜기', detail: '' }, { kind: 'noticed', repoId: 'fe', title: '새 문제', impact: '늘' },
     { kind: 'check', items: UNCHECKED }, { kind: 'kept', repoId: 'be', title: 'keep 문제', impact: '가끔' },
   ]);
 });

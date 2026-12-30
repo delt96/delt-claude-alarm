@@ -81,6 +81,9 @@ export const HUB_TEXT = {
   'finish.unread': ['push 확인 못 함', 'Push not confirmed'],
   'finish.nothing': ['push할 변경 없음', 'Nothing to push'],
   'finish.left': ['남음: {what}', 'Left to do: {what}'],
+  'finish.deploy': ['배포', 'deployment'],
+  'finish.restart': ['재시작', 'restart'],
+  'finish.other': ['내용 없음', 'no details'],
   'preset.flow': ['오케스트레이션', 'Orchestration'],
   'preset.design-then-implement': ['설계 후 바로 구현', 'Design, then implement'],
 } as const satisfies Record<string, readonly [ko: string, en: string]>;

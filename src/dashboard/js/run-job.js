@@ -62,7 +62,7 @@ function madeHtml({ repoId, made: { commits, count, edited } }) {
 }
 
 // The lines of each kind. Whatever was not run stands with what the AI could not check, so that nothing of it reads as passed.
-export function testLines(run, { tests, unchecked }) {
+export function testLines(run, { tests, unchecked }, unknownText = 'push.unknown') {
   const nameOf = ({ repoId, name }) => (run.repos ? `${repoId}: ${name}` : name);
   const of = (result) => tests.filter((test) => test.result === result);
   const [failed, passed] = [of('fail'), of('pass')];
@@ -73,7 +73,7 @@ export function testLines(run, { tests, unchecked }) {
   return {
     failed: failed.length > 0 ? [toneHtml('bad', t('push.failed', { n: failed.length })), ...failed.map((test) => esc(withNote(nameOf(test), test.note)))] : [],
     passed: passed.length > 0 ? `${esc(t('push.passed', { n: passed.length }))} ${muted(passed.map(nameOf).join(', '))}` : '',
-    unknown: unknown.length > 0 ? [note(t('push.unknown', { n: unknown.length })), ...unknown] : [],
+    unknown: unknown.length > 0 ? [note(t(unknownText, { n: unknown.length })), ...unknown] : [],
   };
 }
 

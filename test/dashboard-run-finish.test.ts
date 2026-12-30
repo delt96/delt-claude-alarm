@@ -54,11 +54,20 @@ test('a finished run says how far it came instead of 끝났습니다', async () 
 });
 
 test('the words of the title are those of the hub', () => {
-  const titles: FinishTitle[] = (['all', 'some', 'skipped', 'unread', 'nothing'] as const).flatMap((push) => [[], ['npm 배포', '{total} $&']].map((what) => ({ push, pushed: 1, total: 3, left: what })));
+  const titles: FinishTitle[] = (['all', 'some', 'skipped', 'unread', 'nothing'] as const).flatMap((push) => [[], ['npm 배포', '{total} $&'], [{ kind: 'deploy' as const }, '재시작', { kind: 'restart' as const }, { kind: 'deploy' as const }]].map((what) => ({ push, pushed: 1, total: 3, left: what })));
   for (const language of ['ko', 'en'] as const) {
     setLanguageSetting(language);
     for (const one of titles) assert.equal(finishTitle(one), finishTitleText(language, one));
   }
+});
+
+test('what the AI gave no name is named after its kind, in the language of the page', async () => {
+  const run = finishedRun({ answer: { remaining: [{ ...DEPLOY, label: ' ' }, { ...RESTART, label: '' }, { repoId: 'fe', kind: 'other', label: '', detail: '' }] } });
+  const named = async (options?: any) => { const page = await openRun(run, options); return [title(page), stages(page).slice(3), left(page)]; };
+  assert.deepEqual(await named(KO), ['원격 push까지 완료 · 남음: 배포, 재시작', [['wait', '배포 직접 하실 일'], ['wait', '재시작 직접 하실 일']],
+    ['be: 배포 지금 설치된 1.29.1에는 없음', 'be: 재시작 배포한 뒤', 'fe: 내용 없음']]);
+  assert.deepEqual(await named(), ['Pushed to the remote · Left to do: deployment, restart', [['wait', 'deployment for you to do'], ['wait', 'restart for you to do']],
+    ['be: deployment 지금 설치된 1.29.1에는 없음', 'be: restart 배포한 뒤', 'fe: no details']]);
 });
 
 test('what is left for me stands beside what is done, in the colour of waiting', async () => {
@@ -83,7 +92,7 @@ test('a stage that failed, was skipped or is not known is not painted as done', 
     ['fail', '원격 push 일부만 올라감 be 올라감 origin main bec3d863 fe 올라가지 않음 origin main'],
   ]);
   // Which tests they are is in sight at once.
-  assert.equal(spaced(some.$('#runCards .finish-open')), '실패 1개 be: e2e (2 of 40) 확인 못 함 1개 be: 화면 (브라우저 없음)');
+  assert.equal(spaced(some.$('#runCards .finish-open')), '실패 1개 be: e2e (2 of 40) 실행 못 함 1개 be: 화면 (브라우저 없음)');
 
   const unread = await openRun(finishedRun({ push: [pushed('be', 'unread')], result: resultOf() }), KO);
   assert.deepEqual(stages(unread).slice(1), [['todo', '테스트 AI 보고: 테스트 결과 없음'], ['todo', '원격 push 확인 못 함 be 확인 못 함 origin main']]);

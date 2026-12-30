@@ -8,15 +8,17 @@ import { findRepo, runRepos } from './run-repos.js';
 import { messageOf, short } from './steps.js';
 import type { ArtifactRecord, FlowRun, JobAnswer, JobRemaining, PushStatus, RepoMerge, StepState } from './types.js';
 
-export type FinishTitle = { push: 'all' | 'some' | 'skipped' | 'unread' | 'nothing'; pushed: number; total: number; left: string[] };
+// left: by its name, or by its kind where the AI gave it none, so that each language has its own word for it.
+export type FinishTitle = { push: 'all' | 'some' | 'skipped' | 'unread' | 'nothing'; pushed: number; total: number; left: Array<string | { kind: 'deploy' | 'restart' }> };
 type OpenTest = { repoId: string; name: string; result: 'fail' | 'not_run'; note: string };
+// label: blank where the AI gave none, here and in what is left.
 export type FinishStage =
   | { kind: 'merge'; state: 'done' | 'none' | 'skipped'; conflicts: number }
   | { kind: 'test'; state: 'done' | 'failed' | 'unknown' | 'skipped'; passed: number; failed: number; notRun: number; open: OpenTest[] }
   | { kind: 'push'; state: 'done' | 'failed' | 'unknown' | 'skipped' | 'none'; repos: Array<{ repoId: string; status: PushStatus; target?: string; commit?: string }> }
   | { kind: 'deploy' | 'restart'; state: 'todo'; label: string };
 export type FinishLeft =
-  | { kind: 'todo'; repoId: string; label: string; detail: string }
+  | { kind: 'todo'; todo: JobRemaining['kind']; repoId: string; label: string; detail: string }
   | { kind: 'noticed' | 'kept'; repoId: string; title: string; impact: string }
   | { kind: 'check'; items: JobAnswer['unchecked'] };
 export type FinishSummary = { title: FinishTitle; stages: FinishStage[]; left: FinishLeft[]; documents: Array<{ title: string; path: string; artifactId?: string }> };
@@ -37,11 +39,13 @@ function testStage(run: FlowRun, pushId: string, tested: string | null): StageOf
   const mergedAgain = (mergesOf(run, pushId) ?? []).some(({ merged }) => merged);
   const source = mergedAgain || tested === null ? pushId : tested;
   const answer = answerOf(run, source);
+  const own = answer?.tests ?? [];
   // What the push step could not pass itself speaks against the tests before it, also where it merged nothing.
-  const tests = [...answer?.tests ?? [], ...(source === pushId ? [] : answerOf(run, pushId)?.tests ?? [])];
+  const isKnown = (test: JobAnswer['tests'][number]) => own.some(({ repoId, name, result }) => repoId === test.repoId && name === test.name && result === test.result);
+  const tests = [...own, ...(source === pushId ? [] : (answerOf(run, pushId)?.tests ?? []).filter((test) => !isKnown(test)))];
   const openOf = (wanted: OpenTest['result']) => tests.flatMap(({ repoId, name, result, note }) => (result === wanted ? [{ repoId, name, result: wanted, note }] : []));
   const [failures, unrun] = [openOf('fail'), openOf('not_run')];
-  const [passed, failed, notRun] = [(answer?.tests ?? []).filter(({ result }) => result === 'pass').length, failures.length, unrun.length];
+  const [passed, failed, notRun] = [own.filter(({ result }) => result === 'pass').length, failures.length, unrun.length];
   const state = failed > 0 ? 'failed' : notRun > 0 ? 'unknown'
     : !answer && !mergedAgain && run.steps[source]?.status === 'skipped' ? 'skipped' : passed === 0 ? 'unknown' : 'done';
   return { kind: 'test', state, passed, failed, notRun, open: [...failures, ...unrun] };
@@ -98,16 +102,16 @@ function clip(text: string): string {
   return `${kept}…`;
 }
 
-const KIND_NAME = { deploy: '배포', restart: '재시작' };
-
-/** The AI can leave the label blank, and a line without a name tells nothing. */
+/** With the start of the detail as its name, where the AI gave none and the kind tells nothing */
 function named(todo: JobRemaining): JobRemaining {
   if (oneLine(todo.label)) return todo;
-  if (todo.kind !== 'other') return { ...todo, label: KIND_NAME[todo.kind] };
   const detail = oneLine(todo.detail);
+  if (todo.kind !== 'other' || !detail) return { ...todo, label: '' };
   const label = clip(detail);
-  return { ...todo, label: label || '내용 없음', detail: label === detail ? '' : todo.detail };
+  return { ...todo, label, detail: label === detail ? '' : todo.detail };
 }
+
+const nameOf = (language: Language, { kind, label }: Pick<JobRemaining, 'kind' | 'label'>) => oneLine(label) || hubText(language, `finish.${kind}`);
 
 /** How far a run came, or null without a push step that has ended. It goes by the steps alone, since the report is written before the run has ended. */
 export function finishSummary(run: FlowRun): FinishSummary | null {
@@ -123,10 +127,10 @@ export function finishSummary(run: FlowRun): FinishSummary | null {
   const outcome = pushOutcome(repos);
   const todo = remaining.flatMap(({ kind, label }) => (kind === 'other' ? [] : [{ kind, state: 'todo' as const, label: oneLine(label) }]));
   return {
-    title: { ...outcome, left: [...new Set(todo.map(({ label }) => clip(label)))] },
+    title: { ...outcome, left: todo.map(({ kind, label }) => (label ? clip(label) : { kind })) },
     stages: [mergeStage(run, node.id, tested), testStage(run, node.id, tested), { kind: 'push', state: PUSH_STATE[outcome.push], repos }, ...todo],
     left: [
-      ...remaining.map(({ repoId, label, detail }) => ({ kind: 'todo' as const, repoId, label, detail })),
+      ...remaining.map(({ repoId, kind, label, detail }) => ({ kind: 'todo' as const, todo: kind, repoId, label, detail })),
       ...(own?.decisions ?? []).map(({ repoId, title, impact }) => ({ kind: 'noticed' as const, repoId, title, impact })),
       ...(unchecked.length > 0 ? [{ kind: 'check' as const, items: unchecked }] : []),
       ...settledChoices(run).filter(({ choice }) => choice === 'keep').map(({ repoId, title, impact }) => ({ kind: 'kept' as const, repoId, title, impact })),
@@ -148,7 +152,8 @@ export function finishOf(run: FlowRun): FinishSummary | undefined {
 
 export function finishTitleText(language: Language, { push, pushed, total, left }: FinishTitle): string {
   const said = hubText(language, `finish.${push}`, { pushed, total });
-  return left.length === 0 ? said : `${said} · ${hubText(language, 'finish.left', { what: left.join(', ') })}`;
+  const names = new Set(left.map((one) => (typeof one === 'string' ? one : hubText(language, `finish.${one.kind}`))));
+  return names.size === 0 ? said : `${said} · ${hubText(language, 'finish.left', { what: [...names].join(', ') })}`;
 }
 
 const MERGE_NAME = { done: '완료', none: '합친 것 없음', skipped: '건너뜀' };
@@ -168,7 +173,7 @@ function stageLines(stage: FinishStage): string[] {
       const where = [target, commit && short(commit)].filter(Boolean).join(', ');
       return `  - ${repoId}: ${PUSH_NAME[status]}${where && ` (${where})`}`;
     })];
-    default: return [`- 직접 하실 일: ${stage.label}`];
+    default: return [`- 직접 하실 일: ${nameOf('ko', stage)}`];
   }
 }
 
@@ -176,7 +181,7 @@ const withMore = (text: string, more: string) => (oneLine(more) ? `${text} (${on
 
 function leftLines(left: FinishLeft): string[] {
   switch (left.kind) {
-    case 'todo': return [withMore(`- ${oneLine(left.repoId)}: ${oneLine(left.label)}`, left.detail)];
+    case 'todo': return [withMore(`- ${oneLine(left.repoId)}: ${nameOf('ko', { kind: left.todo, label: left.label })}`, left.detail)];
     case 'check': return [`- 확인할 것 ${left.items.length}가지`, ...left.items.map(({ repoId, item, how }) =>
       withMore(`  - ${oneLine(repoId)}: ${oneLine(item)}`, oneLine(how) && `확인 방법: ${how}`))];
     default: return [withMore(`- ${left.kind === 'kept' ? '그대로 두기로 한 문제' : 'AI가 알린 문제'}: ${oneLine(left.repoId)}: ${oneLine(left.title)}`, left.impact)];
