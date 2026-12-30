@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { isStoredNode } from '../src/flow/catalog.js';
 import { prepareEntry } from '../src/flow/def-store.js';
 import { validateDefinition } from '../src/flow/definition.js';
-import { asksDecisions, canReworkTo, defaultReworkTo, mergeReviewerBefore, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
+import { asksDecisions, canReworkTo, defaultReworkTo, fixReworkTo, mergeReviewerBefore, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
 import type { FlowDefinition, OnFail, StepKind, StepNode } from '../src/flow/types.js';
 
 type Item = Exclude<StepKind, 'job'> | 'job:test' | 'job:push';
@@ -196,6 +196,25 @@ test('defaultReworkTo is the step named, else the last one that is no AI task, e
   assert.equal(to(['write', 'implement', 'job:test', 'approve', 'job:push']), 'implement');
   assert.equal(to(['implement', 'approve', 'job:push', 'job:test', 'approve'], 'implement'), 'job-test');
   assert.equal(to(['approve', 'implement']), undefined);
+});
+
+test('fixReworkTo never goes to a step after the one that named the problems', () => {
+  const to = (items: Item[], reworkTo?: string) => {
+    const def = defOf(items);
+    const node = def.nodes.findLast(({ kind }) => kind === 'approve')!;
+    if (reworkTo === undefined) delete node.approve;
+    else node.approve = { reworkTo };
+    return [defaultReworkTo(def, node.id), fixReworkTo(def, node.id)];
+  };
+  const WITH_DOC: Item[] = ['write', 'implement', 'review', 'job:test', 'chat', 'approve', 'job:push'];
+  assert.deepEqual(to(WITH_DOC), ['chat', 'implement']);
+  assert.deepEqual(to(WITH_DOC, 'chat'), ['chat', 'implement']);
+  for (const named of ['write', 'implement', 'job-test']) assert.deepEqual(to(WITH_DOC, named), [named, named]);
+  assert.deepEqual(to(['implement', 'implement', 'job:test', 'job:test', 'chat', 'approve', 'job:push']), ['chat', 'implement-2']);
+  // Nothing was built since the last push, so only the step itself can look again.
+  assert.deepEqual(to(['implement', 'approve', 'job:push', 'job:test', 'chat', 'approve']), ['chat', 'job-test']);
+  assert.deepEqual(to(['implement', 'chat', 'approve', 'job:push']), ['chat', 'chat'], 'no step has named any');
+  assert.deepEqual(to(['approve', 'implement']), [undefined, undefined]);
 });
 
 test('canReworkTo stops at a push', () => {

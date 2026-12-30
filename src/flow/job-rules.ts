@@ -65,6 +65,17 @@ export function defaultReworkTo(def: FlowDefinition, nodeId: string): string | u
   return (steps.find(({ id }) => id === named) ?? steps.filter(({ kind }) => kind !== 'job').at(-1) ?? steps.at(-1))?.id;
 }
 
+/** The step an approval sends the run back to with what is to be fixed. The function with the same name in dashboard/js/flow-model.js picks it the same way. */
+export function fixReworkTo(def: FlowDefinition, nodeId: string): string | undefined {
+  const usual = defaultReworkTo(def, nodeId);
+  const named = retestJobBefore(def, nodeId);
+  if (usual === undefined || named === null) return usual;
+  const before = nodesBefore(def, named);
+  // A step after the one that named the problems would leave its result as it is, and the same would be asked again.
+  if (usual === named || before.some(({ id }) => id === usual)) return usual;
+  return before.filter(({ id, kind }) => kind === 'implement' && canReworkTo(def, nodeId, id)).at(-1)?.id ?? named;
+}
+
 export function mergeReviewerBefore(def: FlowDefinition, jobId: string): StepNode | null {
   return nodesBefore(def, jobId).reverse().find((node) => node.kind === 'review' && reviewTargetOf(def, node) === 'diff') ?? null;
 }

@@ -184,6 +184,36 @@ test('the last page sums up the choices', () => {
   for (const screen of [fix, keep, blocked, unread]) fits(screen);
 });
 
+test('decisions that never fit are not read again, but approved in the dashboard', () => {
+  const pageOf = (decisions: JobDecision[], repo: Parameters<typeof repoOf>[0] = {}, answer = {}) => {
+    const { run, preview } = deciding(decisions, answer);
+    const all: Choices = Object.fromEntries(decisions.map(({ id }) => [id, 'keep']));
+    const shown = { ...preview, repos: [repoOf(repo)] };
+    return { first: drawPush(run, SHIP, shown, 'ko', { choices: all }), last: drawPicked(run, SHIP, shown, all, 'ko'), en: drawPicked(run, SHIP, shown, all, 'en') };
+  };
+  const long = Array.from({ length: 12 }, (_, i) => decisionOf(`D${i + 1}`, { impact: '긴 설명 '.repeat(100) }));
+  for (const repo of [{}, { unfinished: UNFINISHED }, { remote: null }]) {
+    const { last, en } = pageOf(long, repo);
+    assert.deepEqual(actions(last.keyboard), [['back']]);
+    inOrder(last.html, ['내용이 잘림', '정할 것이 메시지 하나에 다 들어가지 않습니다. 대시보드에서 승인하세요.', '그대로 두는 문제 12건']);
+    assert.ok(en.html.includes('Approve it in the dashboard.'));
+    fits(last);
+  }
+  // Something else is too long, or the decisions fit once the remote can be read: another look can change that.
+  const other = pageOf(TWO, {}, { unchecked: [{ repoId: 'repo', item: '확인', how: '가'.repeat(5000) }] });
+  assert.deepEqual([other.first.blockReason, actions(other.last.keyboard)], [['truncated'], [['reread', 'back']]]);
+  let edges = 0;
+  for (let n = 300; n < 420; n++) {
+    const items = Array.from({ length: 8 }, (_, i) => decisionOf(`D${i + 1}`, { impact: '가'.repeat(n) }));
+    const [open, blocked] = [pageOf(items), pageOf(items, { remote: null, targetId: null })];
+    const goes = (screen: typeof open.first) => actions(screen.keyboard).flat().includes('go');
+    if (!goes(open.first) || goes(blocked.first)) continue;
+    edges++;
+    assert.deepEqual(actions(blocked.last.keyboard), [['reread', 'back']], String(n));
+  }
+  assert.ok(edges > 0);
+});
+
 test('an emoji is never cut in two', () => {
   const family = '👨‍👩‍👧';
   for (let shift = 0; shift < family.length; shift++) {

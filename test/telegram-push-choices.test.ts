@@ -76,6 +76,24 @@ test('going with the recommendation asks once more and then sends the choices', 
   assert.deepEqual(keep.flow.rejections, []);
 });
 
+test('what is to be fixed goes back to where it can be, not to a document written after the test', async (t) => {
+  const s = await deciding(t, ['fix', 'keep'], {}, ({ run: { definition } }) => {
+    const at = definition.nodes.findIndex(({ id }) => id === 'ship');
+    definition.nodes[at].approve = { reworkTo: 'notes' };
+    definition.nodes.splice(at, 0, { id: 'notes', kind: 'write', label: '문서 작성', x: 0, y: 0 });
+    definition.edges = definition.nodes.slice(1).map((to, i) => ({ from: definition.nodes[i].id, to: to.id, kind: 'next' }));
+  });
+  await s.tap(100, GO);
+  assert.match(s.html(), /되돌릴 단계: 구현\n다시 실행할 단계: 구현 → 합치기·테스트 → 문서 작성 → 반영 승인/);
+  await s.tap(100, BACK);
+  await s.tap(100, FIX);
+  assert.ok(s.labels(100)!.includes('문서 작성 (기본)'));
+  await s.tap(100, BACK);
+  await s.tap(100, GO_CHOSEN);
+  await s.tap(100, FIX_ONE);
+  assert.deepEqual(s.flow.rejections.map(({ input }) => input.reworkTo), ['build']);
+});
+
 test('choosing one by one goes on after a restart of the hub', async (t) => {
   const s = await deciding(t, ['fix', 'fix']);
   await s.tap(100, PICK);

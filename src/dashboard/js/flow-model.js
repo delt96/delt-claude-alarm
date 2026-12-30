@@ -242,6 +242,15 @@ export function defaultReworkTo(run, nodeId) {
   return steps.find((id) => id === nodeOf(run.definition, nodeId)?.approve?.reworkTo) ?? steps.findLast((id) => kindOf(id) !== 'job') ?? steps.at(-1);
 }
 
+// Same rule as fixReworkTo in src/flow/job-rules.ts.
+export function fixReworkTo(run, nodeId) {
+  const usual = defaultReworkTo(run, nodeId);
+  const named = retestJobBefore(run.definition, nodeId);
+  const steps = reworkSteps(run, nodeId);
+  if (named === null || steps.indexOf(usual) <= steps.indexOf(named)) return usual;
+  return steps.slice(0, steps.indexOf(named)).findLast((id) => nodeOf(run.definition, id).kind === 'implement') ?? named;
+}
+
 // Same numbering as numberRuled in src/flow/kept.ts: an older entry gets its K number only when rulings are saved.
 export function numberKept(step, list = []) {
   let seq = step.keptSeq ?? 0;
@@ -252,7 +261,7 @@ const changeReviews = ({ definition }, nodeId) => nodesBefore(definition, nodeId
 
 export const reviewsChanges = (run, nodeId) => changeReviews(run, nodeId).length > 0;
 
-// These three have the rules of the functions with the same names in src/flow/push-decisions.ts.
+// These four have the rules of the functions with the same names in src/flow/push-decisions.ts.
 export function keptForPush(run, nodeId) {
   return changeReviews(run, nodeId).filter(({ id }) => run.steps[id])
     .flatMap(({ id }) => numberKept(run.steps[id], run.steps[id].ruled).map((entry) => ({ nodeId: id, keptId: entry.id, entry })))
@@ -264,6 +273,12 @@ export function decisionsAt(run, approvalId) {
   const artifact = tested === null ? undefined : run.artifacts.findLast(({ active, nodeId, job }) => active && nodeId === tested && job);
   const items = artifact?.job.answer.decisions ?? [];
   return items.length > 0 ? { artifactId: artifact.id, items } : null;
+}
+
+export function skippedDecisions(run, approvalId) {
+  const tested = pushJobAfter(run.definition, approvalId) === null ? null : retestJobBefore(run.definition, approvalId);
+  const hasResult = run.artifacts.some(({ active, nodeId, job }) => active && nodeId === tested && job);
+  return tested === null || hasResult ? [] : run.steps[tested]?.job?.answer?.decisions ?? [];
 }
 
 export function formerChoices(run, approvalId) {

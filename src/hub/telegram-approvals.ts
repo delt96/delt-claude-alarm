@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { stepName } from '../flow/definition.js';
-import { defaultReworkTo, pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
+import { fixReworkTo, pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
 import { formerChoices, type Choices } from '../flow/push-decisions.js';
 import type { PushPreview } from '../flow/push-preview.js';
 import { runRepos } from '../flow/run-repos.js';
@@ -159,7 +159,7 @@ function takes(entry: SavedApproval, pressed: { gen: number; action: ApprovalAct
     }
     case 'picked':
       if (action === 'back') return true;
-      if (hasFix(view.choices)) return action === 'c_pick' && defaultReworkTo(run.definition, entry.nodeId) !== undefined;
+      if (hasFix(view.choices)) return action === 'c_pick' && fixReworkTo(run.definition, entry.nodeId) !== undefined;
       return action === 'c_ok' || action === 'reread';
     case 'confirm_push': return entry.kind === 'push' && (action === 'c_ok' || action === 'back');
     case 'confirm_retest': return entry.kind === 'push' && (action === 'c_retest' || action === 'back');
@@ -661,7 +661,7 @@ export class TelegramApprovals implements RoutineInbox {
     if (action === 'c_ok') return this.approvePush(entry, flow, press);
     if (action === 'c_pick' && entry.view.at === 'picked') {
       const { choices } = entry.view;
-      const reworkTo = defaultReworkTo(run.definition, entry.nodeId)!;
+      const reworkTo = fixReworkTo(run.definition, entry.nodeId)!;
       return this.decide(entry, flow, press, () => flow.reject(spotOf(entry), { artifactVersion: entry.artifactVersion, reworkTo, choices }));
     }
     if (action === 'c_retest') return this.decide(entry, flow, press, () => flow.retest(spotOf(entry)));

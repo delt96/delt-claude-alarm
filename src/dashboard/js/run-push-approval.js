@@ -1,4 +1,4 @@
-import { decisionsAt, defaultReworkTo, formerChoices, keptForPush, pushJobAfter, retestJobBefore, reviewsChanges } from './flow-model.js';
+import { decisionsAt, fixReworkTo, formerChoices, keptForPush, pushJobAfter, retestJobBefore, reviewsChanges, skippedDecisions } from './flow-model.js';
 import { t } from './i18n.js';
 import {
   againHtml, askedHtml, commitsHtml, documentsHtml, documentsOf, goesUp, isLeft, lines, mergeHtml, muted, note, previewOf, readableHtml, sizeOf,
@@ -68,6 +68,13 @@ function untestedRow(step) {
   return factHtml(t('push.main'), lines([
     note(t('push.testCut')), left.length > 0 && note(t('push.testLeft', { n: left.length })), ...left.map(({ severity, title }) => findingHtml({ severity, title })),
   ]));
+}
+
+// Nobody has decided on these, and nothing is chosen here: the step that named them was skipped.
+function noticedRow(run, nodeId) {
+  const rows = skippedDecisions(run, nodeId).map(({ repoId, title, impact }) =>
+    `<li><b>${esc(run.repos ? `${repoId}: ${title}` : title)}</b>${impact.trim() ? `<p class="lines">${esc(impact)}</p>` : ''}</li>`);
+  return rows.length > 0 && factHtml(t('push.noticed'), `<ul class="left">${rows.join('')}</ul>`);
 }
 
 // The result is about the HEAD of its time. Commits can have come since, from a later step or by hand.
@@ -158,7 +165,7 @@ export function pushApprovalHtml(run, stop, { aboutRows }) {
   ]);
   return partHtml('blocked', rowsHtml([value && unfinishedRow(run, value.repos, wayOutHtml(value), againHtml()), isBroken && unreadPreviewHtml(preview)]))
     + partHtml('decide', decideHtml(run, stop))
-    + partHtml('caution', rowsHtml([...againRows(run, stop), ...(value ? remoteNews(value, open) : []), result && olderRow(result.job, value), isMainAgainst && main]))
+    + partHtml('caution', rowsHtml([...againRows(run, stop), ...(value ? remoteNews(value, open) : []), result && olderRow(result.job, value), isMainAgainst && main, noticedRow(run, stop.nodeId)]))
     + partHtml('checked', checkedHtml(run, stop, result, preview))
     + partHtml('more', `<button class="txt" type="button" data-show="more" aria-expanded="${isOpen}">${esc(t('push.more'))}</button>${isOpen ? records() : ''}`);
 }
@@ -173,7 +180,7 @@ export function pushActions(run, stop) {
   const asked = Object.keys(choices).length > 0 && { choices };
   return [
     // Where there is something to decide there is a step to go back to: the AI task that named it.
-    n > 0 ? { id: 'fixChosen', label: t('act.fixChosen', { n }), reworkTo: defaultReworkTo(run, stop.nodeId), ...asked }
+    n > 0 ? { id: 'fixChosen', label: t('act.fixChosen', { n }), reworkTo: fixReworkTo(run, stop.nodeId), ...asked }
       : { id: 'approve', label: t('act.approvePush'), ...(seen ? { seen } : { locked: true }), ...asked },
     ...((preview?.value?.retest ?? null) === null ? [] : [{ id: 'job_retest', label: t('act.job_retest'), via: 'decision' }]),
     { id: 'fix', label: t('fix.open') },

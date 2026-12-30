@@ -261,6 +261,15 @@ test('a push that was not merged or tested says so', () => {
   const steps = { merge: { job: { fix: [{ severity: 'important', title: '빠진 처리', detail: '' }] } } };
   inOrder(drawPush(runOf({ steps }), SHIP, previewOf({ result: null }), 'ko').html, ['AI가 작업하다 멈췄습니다', '고치지 않은 지적 1건', '· [important] 빠진 처리']);
 
+  const problem = { id: 'D1', repoId: 'repo', title: '다른 <권한>이\n허용됨', impact: '갱신 직전에 누르면 생김', recommend: 'fix', why: '' };
+  const answered = runOf({ steps: { merge: { status: 'skipped', job: { answer: { decisions: [problem, { ...problem, id: 'D2', title: '둘째', impact: ' ' }] } } } } });
+  const screen = drawPush(answered, SHIP, previewOf({ result: null }), 'ko');
+  inOrder(screen.html, ['AI가 작업하다 멈췄습니다', '<b>AI가 알린 문제 2건</b>\n· 다른 &lt;권한&gt;이 허용됨\n갱신 직전에 누르면 생김\n· 둘째\n\n', '<b>repo → origin/main</b>']);
+  assert.deepEqual([screen.canApprove, actions(screen.keyboard)], [true, [['ok', 'fix'], ['retest'], ['more']]], 'it locks nothing and offers no choice');
+  inOrder(drawPushConfirm(answered, SHIP, previewOf({ result: null }), 'ko').html, ['AI가 알린 문제 2건\n· 다른 &lt;권한&gt;이 허용됨\n· 둘째']);
+  assert.ok(drawPush(answered, SHIP, null, 'en').html.includes('Problems the AI named: 2'));
+  assert.ok(!drawPush(runOf({ steps }), SHIP, previewOf({ result: null }), 'ko').html.includes('AI가 알린'));
+
   const empty = previewOf({ result: resultOf({ tests: [] }) });
   assert.ok(drawPush(runOf(), SHIP, empty, 'ko').html.includes('테스트 결과 없음'));
   assert.ok(drawPushConfirm(runOf(), SHIP, empty, 'ko').html.includes('테스트 결과 없음'));

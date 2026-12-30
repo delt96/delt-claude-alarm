@@ -1,4 +1,4 @@
-import { defaultReworkTo } from '../flow/job-rules.js';
+import { fixReworkTo } from '../flow/job-rules.js';
 import type { Choices } from '../flow/push-decisions.js';
 import type { PushPreview } from '../flow/push-preview.js';
 import type { FlowRun } from '../flow/types.js';
@@ -58,16 +58,18 @@ export function drawPicked(
   const kept = { lines: problemLines(run, 'keepList', keep, language) };
 
   if (fix.length > 0) {
-    const reworkTo = defaultReworkTo(run.definition, sheet.nodeId);
+    const reworkTo = fixReworkTo(run.definition, sheet.nodeId);
     return screen(
       [escapeHtml(text(language, 'fixQuestion', { n: fix.length })), ...(reworkTo === undefined ? [] : [reworkAbout(run, sheet, reworkTo, language)])],
       [{ lines: problemLines(run, 'fixList', fix, language) }, kept],
       reworkTo === undefined ? [] : [button(`✅ ${text(language, 'fixChosen', { n: fix.length })}`, 'c_pick')],
     );
   }
-  const { canApprove, blocked } = drawPush(run, sheet, preview, language, options);
+  const { canApprove, blocked, neverFits } = drawPush(run, sheet, preview, language, options);
   if (canApprove && preview) return drawPushConfirm(run, sheet, preview, language, { ...options, kept: keep });
-  return screen([...movedWarning(options.moved ?? [], language).lines, ...blocked], [kept], [button(`🔄 ${text(language, 'reread')}`, 'reread')]);
+  const top = [...movedWarning(options.moved ?? [], language).lines, ...blocked];
+  if (neverFits) return screen([...top, escapeHtml(text(language, 'approveThere'))], [kept], []);
+  return screen(top, [kept], [button(`🔄 ${text(language, 'reread')}`, 'reread')]);
 }
 
 const graphemes = new Intl.Segmenter();

@@ -1,6 +1,6 @@
 import { mainPath, reviewTargetOf, stepName } from '../flow/definition.js';
 import { canReworkTo, nodesBefore, pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
-import { decisionsAt, jobArtifact, keptForPush, type Choices } from '../flow/push-decisions.js';
+import { decisionsAt, jobArtifact, keptForPush, skippedDecisions, type Choices } from '../flow/push-decisions.js';
 import type { PushPreview } from '../flow/push-preview.js';
 import { isMultiRepo, runRepos } from '../flow/run-repos.js';
 import type { FlowRun, JobAnswer, JobDecision, RuledFinding, StepKind } from '../flow/types.js';
@@ -104,6 +104,8 @@ export const APPROVAL_TEXT = {
   ruledByConductor: ['지휘자는 두기로 했음', 'The conductor let it be'],
   ruledByReviewer: ['검토자는 두기로 했음', 'The reviewer let it be'],
   decisionCut: ['내용이 길어 일부를 생략했습니다. 전체는 대시보드에서 확인하세요.', 'Part of it is left out. See all of it in the dashboard.'],
+  approveThere: ['정할 것이 메시지 하나에 다 들어가지 않습니다. 대시보드에서 승인하세요.', 'What there is to decide does not fit in one message. Approve it in the dashboard.'],
+  noticed: ['AI가 알린 문제 {n}건', 'Problems the AI named: {n}'],
   fixList: ['고칠 문제 {n}건', 'To be fixed: {n}'],
   keepList: ['그대로 두는 문제 {n}건', 'Left as they are: {n}'],
 
@@ -587,6 +589,12 @@ export function decisionText(run: FlowRun, { repoId, title, impact, recommend, w
   };
 }
 
+/** What the AI named in a step that was skipped. Nobody is asked about it. */
+function noticedBlock(run: FlowRun, nodeId: string, language: Language): Block {
+  const items = skippedDecisions(run, nodeId).map((item) => decisionText(run, item, language));
+  return { title: text(language, 'noticed', { n: items.length }), lines: items.flatMap(({ title, impact }) => [`· ${title}`, ...(impact ? [impact] : [])]) };
+}
+
 /** The titles of problems below their number */
 export const problemLines = (run: FlowRun, key: 'fixList' | 'keepList', items: JobDecision[], language: Language, isNamed = true): string[] =>
   (items.length === 0 ? [] : [
@@ -624,7 +632,8 @@ export const reasonLines = (reason: string | undefined) => (reason ? [escapeHtml
 /**
  * The approval before a push, in the order of the dashboard. preview: null where it could not be read. canApprove is false unless all of
  * it is shown and every remote and push target is known. Then the button that approves is left out, and where something is to be decided
- * and does not fit whole, also the one that goes on without a look at each. blocked: the reasons, as they are shown.
+ * and does not fit whole, also the one that goes on without a look at each. blocked: the reasons, as they are shown. neverFits: what is to
+ * be decided is too long also without the other reasons, so that another look at the repositories does not help.
  */
 export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPreview | null, language: Language, { moved = [], reason, choices = {} }: PushOptions = {}) {
   const button = buttonOf(sheet);
@@ -637,6 +646,7 @@ export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPrevie
     ...againBlocks(run, nodeId, language),
     { lines: preview ? cautionLines(preview, language) : [] },
     mainBlock(run, nodeId, result, language),
+    noticedBlock(run, nodeId, language),
     ...(preview?.repos ?? []).map((repo) => ({ title: repoTitle(repo), lines: [statusText(repo, language)] })),
     checkedBlock(run, nodeId, preview, result, language),
   ];
@@ -650,8 +660,9 @@ export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPrevie
   const whole = decisions.blocks.map(({ title, lines }) => `<b>${escapeHtml(title)}</b>\n${lines.map(escapeHtml).join('\n')}`);
   const cutCodes: typeof blockers = [{ code: 'truncated', repos: [] }, ...blockers];
   // Measured with all that can come above and below, so that it stays the same once something else is cut.
-  const isDecisionsCut = whole.length > 0
-    && [...topOf(cutCodes), ...whole, escapeHtml(hubText(language, 'cut'))].reduce((sum, part) => sum + visibleLength(part) + 2, -2) > room;
+  const isTooLong = (codes: typeof blockers) => whole.length > 0
+    && [...topOf(codes), ...whole, escapeHtml(hubText(language, 'cut'))].reduce((sum, part) => sum + visibleLength(part) + 2, -2) > room;
+  const isDecisionsCut = isTooLong(cutCodes);
   const compose = (codes: typeof blockers) => (isDecisionsCut
     ? fit(topOf(codes), [...decisions.blocks, ...blocks], room, language) : fit([...topOf(codes), ...whole], blocks, room, language));
 
@@ -673,6 +684,7 @@ export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPrevie
     : [canApprove ? [button(`✅ ${text(language, 'approvePush')}`, 'ok'), fix] : [fix, reread], ...retest, [more]];
   return {
     html: [...shown.parts, ...reasonLines(reason)].join('\n\n'), keyboard, truncated, canApprove, blockReason: codes.map(({ code }) => code), blocked: blockedBy(codes),
+    neverFits: isTooLong(cutCodes.slice(0, 1)),
   };
 }
 
@@ -687,6 +699,7 @@ export function drawPushConfirm(
   const blocksOf = (named: boolean): Block[] => {
     const group = (key: TextKey, rows: Array<{ name: string }>) =>
       (rows.length > 0 ? [text(language, key, { n: rows.length }), ...(named ? rows.map(({ name }) => oneLine(name, LINE_CUT)) : [])] : []);
+    const noticed = skippedDecisions(run, sheet.nodeId).map((item) => ({ name: `· ${decisionText(run, item, language).title}` }));
     const against = ({ failed, unknown }: ReturnType<typeof testGroups>) => [...group('failedTests', failed), ...group('unknownTests', unknown)];
     let tests = untestedLines(run, preview.retest, language);
     if (tested) {
@@ -699,6 +712,7 @@ export function drawPushConfirm(
       { lines: cautionLines(preview, language) },
       ...(asked ? [{ title: asked.title, lines: against(asked.tests) }] : []),
       { title: text(language, 'tests'), lines: tests },
+      { lines: group('noticed', noticed) },
     ];
   };
   let shown = fit(top, blocksOf(true), LIMIT - REASON_ROOM, language);

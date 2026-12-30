@@ -1,10 +1,10 @@
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WORK_KINDS } from '../src/flow/definition.js';
-import { canReworkTo, defaultReworkTo, nodesBefore } from '../src/flow/job-rules.js';
-import { decisionsAt, formerChoices, keptForPush } from '../src/flow/push-decisions.js';
+import { canReworkTo, defaultReworkTo, fixReworkTo, nodesBefore } from '../src/flow/job-rules.js';
+import { decisionsAt, formerChoices, keptForPush, skippedDecisions } from '../src/flow/push-decisions.js';
 import type { JobDecision, RuledFinding } from '../src/flow/types.js';
-import { NODES, PREVIEW, act, answers, jobRun, later, openRun, partOf, press, previewOf, repoOf, resultOf, sections, unfold } from './helpers/routines.js';
+import { NODES, PREVIEW, act, answerOf, answers, jobRun, later, openRun, partOf, press, previewOf, repoOf, resultOf, row, sections, unfold } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
 import * as model from '../src/dashboard/js/flow-model.js';
 
@@ -54,6 +54,37 @@ test('the button follows the choice, and sends all of it', async () => {
   await choose(fixing, 'D1:fix');
   await press(fixing, act('fixChosen'));
   assert.deepEqual(answers(fixing), [{ ...DECISION, action: 'reject', reworkTo: 'impl', choices: { D1: 'fix', D2: 'keep' } }]);
+});
+
+const DOC = { id: 'notes', kind: 'write', label: 'Notes', roles: NODES[0].roles };
+/** A document is written between the test and the approval, and the approval names no other step. */
+const withDoc = (approve?: object) => NODES.flatMap((node) => (node.id === 'ok' ? [DOC, { ...node, approve }] : [node]));
+
+test('what is to be fixed goes back to where it can be, and a written comment to the usual step', async () => {
+  const page = await openRun(jobRun({ nodes: withDoc(), result: resultOf({ answer: { decisions: [FIX, KEEP] } }) }), { language: 'ko' });
+  assert.match(page.text('#runCards .next'), /^다시 하는 단계: Implement → /);
+  await press(page, act('fix'));
+  assert.equal(page.$('#fixTo').value, 'notes');
+  await press(page, '#fixBox [data-act="closeFix"]');
+  await press(page, act('fixChosen'));
+  assert.deepEqual(answers(page).map(({ reworkTo }) => reworkTo), ['impl']);
+});
+
+test('what the AI named in a skipped step is a caution that locks nothing', async () => {
+  const skipped = (answer: object) => {
+    const run = jobRun({ result: null });
+    Object.assign(run.steps.test, { status: 'skipped', job: { startHeads: {}, answer: answerOf(answer) } });
+    return run;
+  };
+  const evil = { ...KEEP, title: '<b data-evil>', impact: '<b data-evil>' };
+  const page = await openRun(skipped({ decisions: [FIX, evil] }), { language: 'ko' });
+  assert.deepEqual([title(page), sections(page), mainButton(page)], ['반영할까요?', ['caution', 'checked', 'more'], '반영 승인']);
+  assert.equal(row(page, 'AI가 알린 문제'), 'be: 다른 요청이 허용될 수 있음갱신 직전에 누르면 생김 fe: <b data-evil><b data-evil>');
+  assert.deepEqual([page.$('#runCards [data-choice]'), page.$('[data-evil]')], [null, null]);
+  await press(page, act('approve'));
+  assert.deepEqual(answers(page), [{ ...DECISION, action: 'approve', seen: SEEN }]);
+  for (const answer of [{}, { decisions: [] }]) assert.equal(row(await openRun(skipped(answer), { language: 'ko' }), 'AI가 알린 문제'), '');
+  assert.equal(row(await openRun(askingRun(), { language: 'ko' }), 'AI가 알린 문제'), '', 'they are asked there');
 });
 
 test('choices pressed one right after the other all count, the main button rests', async () => {
@@ -194,8 +225,10 @@ test('the page reads decisions the way the hub does', () => {
   const unnamed = askingRun();
   delete unnamed.definition.nodes.find(({ id }: any) => id === 'ok').approve;
   const shapes = [NODES.filter(({ id }) => id !== 'push'), NODES.filter(({ id }) => id !== 'test'), NODES.filter(({ id }) => id !== 'final'), [NODES[2], NODES[3], NODES[4]],
-    [NODES[0], { ...NODES[1], review: { target: 'artifact' } }, ...NODES.slice(2)]];
-  const runs = [askingRun(), jobRun(), jobRun({ result: null }), kept, taken, dropped, second, unnamed,
+    [NODES[0], { ...NODES[1], review: { target: 'artifact' } }, ...NODES.slice(2)], withDoc(), withDoc({ reworkTo: 'notes' }), withDoc({ reworkTo: 'test' })];
+  const skipped = jobRun({ result: null });
+  Object.assign(skipped.steps.test, { status: 'skipped', job: { startHeads: {}, answer: answerOf({ decisions: [FIX, KEEP] }) } });
+  const runs = [askingRun(), jobRun(), jobRun({ result: null }), skipped, kept, taken, dropped, second, unnamed,
     ...shapes.map((nodes) => jobRun({ nodes, result: resultOf({ answer: { decisions: [FIX, KEEP] } }) }))];
   for (const [at, run] of runs.entries()) {
     const def = run.definition;
@@ -205,12 +238,15 @@ test('the page reads decisions the way the hub does', () => {
       assert.deepEqual(model.formerChoices(run, id), formerChoices(run, id), about);
       assert.deepEqual(model.keptForPush(run, id), keptForPush(run, id), about);
       assert.equal(model.defaultReworkTo(run, id), defaultReworkTo(def, id), about);
+      assert.equal(model.fixReworkTo(run, id), fixReworkTo(def, id), about);
+      assert.deepEqual(model.skippedDecisions(run, id), skippedDecisions(run, id), about);
       assert.deepEqual(model.reworkSteps(run, id), nodesBefore(def, id).filter((node) => WORK_KINDS.has(node.kind) && canReworkTo(def, id, node.id)).map((node) => node.id), about);
     }
   }
   assert.deepEqual(model.keptForPush(kept, 'ok').map(({ ref, keptId }: any) => [ref, keptId]), [['R1', 'K5'], ['R2', 'K2'], ['R3', 'K6']]);
   assert.deepEqual(model.formerChoices(taken, 'ok'), { D1: 'fix' });
   assert.equal(model.decisionsAt(dropped, 'ok'), null);
+  assert.deepEqual([model.skippedDecisions(skipped, 'ok').length, model.skippedDecisions(skipped, 'final').length], [2, 0]);
 });
 
 test('text of a decision is escaped', async () => {

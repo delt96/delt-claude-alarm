@@ -253,6 +253,7 @@ export const STRINGS = {
   'push.noTest': ['합치기·테스트 안 함', 'not merged or tested'],
   'push.testCut': ['건너뜀: AI가 작업하다 멈췄습니다. 이미 합친 것이 있으면 확인과 검토를 마치지 않은 상태입니다', 'Skipped after the AI had begun. Whatever it merged was neither checked nor reviewed to the end'],
   'push.testLeft': ['고치지 않은 지적 {n}건', '{n} {n:finding/findings} not fixed'],
+  'push.noticed': ['AI가 알린 문제', 'Problems the AI named'],
   'push.noConflict': ['충돌 없음', 'no conflicts'],
   'push.nothingMerged': ['새로 합친 것 없음', 'nothing newly merged'],
   'push.solved': ['충돌한 파일 {n}개를 AI가 해결', 'the AI solved conflicts in {n} {n:file/files}'],

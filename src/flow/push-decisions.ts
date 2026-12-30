@@ -53,6 +53,12 @@ export function decisionsAt(run: FlowRun, approvalId: string): { artifactId: str
   return artifact && items.length > 0 ? { artifactId: artifact.id, items } : null;
 }
 
+/** What the AI named in the step before an approval of a push that was skipped after its answer: nobody is asked about it, so it is only told. */
+export function skippedDecisions(run: FlowRun, approvalId: string): JobDecision[] {
+  const tested = pushJobAfter(run.definition, approvalId) === null ? null : retestJobBefore(run.definition, approvalId);
+  return tested === null || jobArtifact(run, tested) ? [] : run.steps[tested]?.job?.answer?.decisions ?? [];
+}
+
 /**
  * What the person has settled so far, and by document what was settled before the first choice about it: the P numbers in an answer are
  * those of the list its step began with, which each choice changes.
