@@ -106,6 +106,8 @@ function groupHtml(run: FlowRun | null, nodeId: string, language: Language): str
 const confirmIdOf = ({ view }: SavedApproval) => (view.at === 'reject_confirm' ? view.confirmMessageId : undefined);
 
 const choicesIn = (view: ApprovalView): Choices | undefined => ('choices' in view ? view.choices : undefined);
+/** The choices of a screen, for the next one to take along */
+const keptIn = (view: ApprovalView): { choices?: Choices } => (choicesIn(view) ? { choices: choicesIn(view) } : {});
 const hasFix = (choices: Choices) => Object.values(choices).includes('fix');
 /** The first screen of a push, with the choices there are */
 const startWith = (choices: Choices | null | undefined): ApprovalView => (choices && Object.keys(choices).length > 0 ? { at: 'start', choices } : { at: 'start' });
@@ -174,7 +176,7 @@ function viewAfter({ nodeId, view }: SavedApproval, action: ApprovalAction, run:
   const choices = choicesIn(view);
   if (action === 'go') return { at: 'picked', choices: Object.fromEntries(toDecide(run, nodeId).map(({ id, recommend }) => [id, choices?.[id] ?? recommend])) };
   if (action === 'pick') return { at: 'pick', index: 0, choices: choices ?? {} };
-  if (action === 'more') return { at: 'more', page: 0, ...(choices && { choices }) };
+  if (action === 'more') return { at: 'more', page: 0, ...keptIn(view) };
   if (typeof action === 'object' && 'choose' in action) {
     const items = toDecide(run, nodeId);
     const chosen = { ...choices, [items[action.choose].id]: action.as };
@@ -183,13 +185,13 @@ function viewAfter({ nodeId, view }: SavedApproval, action: ApprovalAction, run:
   if (typeof action === 'object' && 'decision' in action) return { at: 'pick', index: action.decision, choices: choices ?? {} };
   if (action === 'full') return { at: 'full', page: 0 };
   if (action === 'ok') return { at: 'confirm_push' };
-  if (action === 'retest') return { at: 'confirm_retest' };
+  if (action === 'retest') return { at: 'confirm_retest', ...keptIn(view) };
   if (typeof action === 'object' && 'page' in action) return view.at === 'more' ? { ...view, page: action.page } : { at: 'full', page: action.page };
-  if (action === 'again' && view.at === 'reject_confirm') return { at: 'reject_input', reworkTo: view.reworkTo };
+  if (action === 'again' && view.at === 'reject_confirm') return { at: 'reject_input', reworkTo: view.reworkTo, ...keptIn(view) };
   if (action === 'fix' || typeof action === 'object') {
     const steps = reworkSteps(run, nodeId);
     const step = typeof action === 'object' ? steps[action.step] : steps.length === 1 ? steps[0] : undefined;
-    return step ? { at: 'reject_input', reworkTo: step.id } : { at: 'reject_pick' };
+    return { ...(step ? { at: 'reject_input', reworkTo: step.id } : { at: 'reject_pick' }), ...keptIn(view) };
   }
   return startWith(choices);
 }
@@ -215,7 +217,7 @@ const isChoices = (value: unknown): value is Choices => isRecord(value) && Objec
 /** Drops what is not as it was saved. Without it the push cannot be approved until it is read again. */
 function cleaned(entry: SavedApproval): SavedApproval {
   const { seen, lastTargets, moved, view } = entry;
-  if (!isChoices(choicesIn(view) ?? (view.at === 'pick' || view.at === 'picked' ? undefined : {}))) entry.view = { at: 'start' };
+  if ((view.at === 'pick' || view.at === 'picked' || 'choices' in view) && !isChoices(choicesIn(view))) entry.view = { at: 'start' };
   if (seen !== undefined && !isFullSeen(seen)) delete entry.seen;
   if (lastTargets !== undefined && !(isRecord(lastTargets) && Object.values(lastTargets).every((id) => typeof id === 'string'))) delete entry.lastTargets;
   if (moved !== undefined && !(Array.isArray(moved) && moved.every((repoId) => typeof repoId === 'string'))) delete entry.moved;
@@ -669,7 +671,7 @@ export class TelegramApprovals implements RoutineInbox {
     if (action === 'c_fix' && entry.view.at === 'reject_confirm') {
       const { reworkTo } = entry.view;
       const draft = this.drafts.get(token);
-      if (!draft) return this.show(entry, run, flow, { at: 'reject_input', reworkTo }, () => answer('draftLost'));
+      if (!draft) return this.show(entry, run, flow, { at: 'reject_input', reworkTo, ...keptIn(entry.view) }, () => answer('draftLost'));
       const { comment } = draft;
       return this.decide(entry, flow, press, () => flow.reject(spotOf(entry), { artifactVersion: entry.artifactVersion, comment, reworkTo }));
     }
@@ -800,7 +802,7 @@ export class TelegramApprovals implements RoutineInbox {
 
   /** Asks under the reply whether its text is to be sent. */
   private async written(entry: SavedApproval, run: FlowRun, flow: RoutineFlow, reply: Received<RoutineReply>): Promise<void> {
-    if (entry.view.at === 'reject_confirm') await this.show(entry, run, flow, { at: 'reject_input', reworkTo: entry.view.reworkTo });
+    if (entry.view.at === 'reject_confirm') await this.show(entry, run, flow, { at: 'reject_input', reworkTo: entry.view.reworkTo, ...keptIn(entry.view) });
     if (entry.view.at !== 'reject_input') return;
     const { reworkTo } = entry.view;
     const draft: Draft = { comment: reply.text, photo: reply.photo !== undefined };
@@ -816,7 +818,7 @@ export class TelegramApprovals implements RoutineInbox {
     }
     // Its buttons only work once its number is saved, so whatever returns before that has dropped the comment.
     if (!this.botFor(entry) || !this.current(reply)) return;
-    entry.view = { at: 'reject_confirm', reworkTo, confirmMessageId: sent.messageId };
+    entry.view = { at: 'reject_confirm', reworkTo, confirmMessageId: sent.messageId, ...keptIn(entry.view) };
     entry.gen += 1;
     if (sent.isPrivate) this.drafts.set(entry.token, draft);
     else entry.group = true;

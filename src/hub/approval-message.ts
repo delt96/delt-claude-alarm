@@ -11,17 +11,18 @@ import { cutMarkdown, documentName, escapeHtml, pagesOf, visibleLength, type Key
 
 export type ApprovalSheet = { token: string; gen: number; nodeId: string; artifactId: string; artifactVersion: number };
 export type DocView = { at: 'start'; choices?: Choices } | { at: 'full'; page: number };
-// choices: of a push only, by the id of what there is to decide. Those of pick and start can still lack some.
+// choices: of a push only, by the id of what there is to decide. Only picked has them all. The screens of another answer hold them for the
+// way back, and never send them.
 export type ApprovalView =
   | DocView
   | { at: 'pick'; index: number; choices: Choices }
   | { at: 'picked'; choices: Choices }
   | { at: 'more'; page: number; choices?: Choices }
   | { at: 'confirm_push' }
-  | { at: 'confirm_retest' }
-  | { at: 'reject_pick' }
-  | { at: 'reject_input'; reworkTo: string }
-  | { at: 'reject_confirm'; reworkTo: string; confirmMessageId: number };
+  | { at: 'confirm_retest'; choices?: Choices }
+  | { at: 'reject_pick'; choices?: Choices }
+  | { at: 'reject_input'; reworkTo: string; choices?: Choices }
+  | { at: 'reject_confirm'; reworkTo: string; confirmMessageId: number; choices?: Choices };
 // ok approves a document at once and only opens the confirmation of a push. go does so where there is something to decide, with the
 // choices so far and the recommendation for the rest. The c_ actions are the second presses: c_pick sends back what is to be fixed.
 // cancel and again are on the message that confirms a rejection, the others on the approval message.

@@ -232,6 +232,7 @@ test('choices that were saved in another form, or for other problems, are droppe
   for (const view of [
     { at: 'picked', choices: { D1: 'keep', D2: 'yes' } }, { at: 'picked', choices: ['keep'] }, { at: 'picked', choices: { D1: 'keep' } }, { at: 'picked' },
     { at: 'picked', choices: { D1: 'keep', D9: 'keep' } }, { at: 'pick', index: 1, choices: {} }, { at: 'pick', index: 2, choices: KEEP }, { at: 'pick', index: 0 },
+    { at: 'start', choices: null }, { at: 'picked', choices: null }, { at: 'more', page: 0, choices: null }, { at: 'confirm_retest', choices: 'keep' }, { at: 'reject_pick', choices: { D1: 1 } },
   ]) {
     const s = await deciding(t, ['keep', 'keep']);
     await s.tap(100, GO);
@@ -241,6 +242,61 @@ test('choices that were saved in another form, or for other problems, are droppe
     await s.pressData(button, 100);
     assert.deepEqual([s.view(), s.flow.approvals, s.labels(100)![0]], [{ at: 'start' }, [], GO], JSON.stringify(view));
   }
+});
+
+test('what was chosen outlasts a comment and another test that are called off', async (t) => {
+  const s = await deciding(t, ['fix', 'fix']);
+  const choices = { D1: 'keep' };
+  const start = { at: 'start', choices };
+  await s.tap(100, PICK);
+  await s.tap(100, KEEP_IT);
+  await s.tap(100, TO_START);
+
+  await s.tap(100, RETEST);
+  assert.deepEqual(s.view(), { at: 'confirm_retest', choices });
+  await s.restart();
+  await s.tap(100, BACK);
+  assert.deepEqual([s.view(), s.labels(100)![0]], [start, GO_CHOSEN]);
+
+  await s.tap(100, FIX);
+  assert.deepEqual(s.view(), { at: 'reject_pick', choices });
+  await s.tap(100, BACK);
+  assert.deepEqual(s.view(), start);
+  await s.tap(100, FIX);
+  await s.tap(100, '구현 (기본)');
+  assert.deepEqual(s.view(), { at: 'reject_input', reworkTo: 'build', choices });
+  await s.tap(100, '단계 다시 고르기');
+  await s.tap(100, '구현 (기본)');
+  await s.reply(100);
+  const [first] = s.confirms();
+  assert.deepEqual(s.view(), { at: 'reject_confirm', reworkTo: 'build', confirmMessageId: first, choices });
+  await s.tap(first, '✏️ 다시 쓰기');
+  assert.deepEqual(s.view(), { at: 'reject_input', reworkTo: 'build', choices });
+  await s.reply(100);
+  const second = s.confirms().at(-1)!;
+  // Another reply takes the place of the one before.
+  await s.reply(100, { text: '다른 글' });
+  assert.deepEqual(s.view().choices, choices);
+  await s.tap(s.confirms().at(-1)!, '취소');
+  assert.notEqual(s.confirms().at(-1), second);
+  assert.deepEqual([s.view(), s.labels(100)![0]], [start, GO_CHOSEN]);
+  assert.match(s.html(), /고른 것: 그대로 반영/);
+});
+
+test('a written comment goes without the choices, also where it has to be written again', async (t) => {
+  const s = await deciding(t, ['fix', 'fix']);
+  await s.tap(100, PICK);
+  await s.tap(100, KEEP_IT);
+  await s.tap(100, TO_START);
+  await s.tap(100, FIX);
+  await s.tap(100, '구현 (기본)');
+  await s.reply(100);
+  await s.restart();
+  await s.tap(s.confirms().at(-1)!, '✅ 이대로 되돌리기');
+  assert.deepEqual([s.view(), s.flow.rejections], [{ at: 'reject_input', reworkTo: 'build', choices: { D1: 'keep' } }, []]);
+  await s.reply(100);
+  await s.tap(s.confirms().at(-1)!, '✅ 이대로 되돌리기');
+  assert.deepEqual(s.flow.rejections.map(({ input }) => input), [{ artifactVersion: 1, comment: '고칠 점', reworkTo: 'build' }]);
 });
 
 test('a rejection that is refused says why and can be pressed again', async (t) => {
