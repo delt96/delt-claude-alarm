@@ -568,10 +568,11 @@ export class FlowManager implements RulingFlow, RoutineFlow {
     const result = decisionResult(value);
     try {
       this.requireWritable();
-      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings', 'photos', 'seen']);
-      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings, photos, seen } = value;
+      checkFields(value, ['type', 'runId', 'nodeId', 'visit', 'action', 'artifactVersion', 'comment', 'reworkTo', 'taskId', 'rulings', 'choices', 'photos', 'seen']);
+      const { runId, nodeId, visit, action, artifactVersion, comment, reworkTo, taskId, rulings, choices, photos, seen } = value;
       if (comment !== undefined && typeof comment !== 'string') throw bad('comment 값이 문자열이 아님');
       if (rulings !== undefined && !isRulings(rulings)) throw bad('rulings 값이 올바르지 않음');
+      if (choices !== undefined && !isRulings(choices)) throw bad('choices 값이 올바르지 않음');
       if (seen !== undefined && !isSeen(seen)) throw bad('seen 값이 올바르지 않음');
       await this.engine.decide(id(runId, 'runId'), {
         nodeId: id(nodeId, 'nodeId'), visit: integer(visit, 'visit', 0),
@@ -581,6 +582,7 @@ export class FlowManager implements RulingFlow, RoutineFlow {
         reworkTo: reworkTo === undefined ? undefined : id(reworkTo, 'reworkTo'),
         ...(taskId !== undefined && { taskId: id(taskId, 'taskId') }),
         ...(rulings !== undefined && { rulings }),
+        ...(choices !== undefined && { choices }),
         ...(photos !== undefined && { photos: photoIds(photos) }),
         ...(seen !== undefined && { seen }),
       });

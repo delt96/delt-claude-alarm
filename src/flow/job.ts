@@ -5,7 +5,7 @@ import { asksDecisions, isPush, retestJobBefore, seenAtApproval } from './job-ru
 import { COMMITS_LISTED, PUSH_NAME, copyDocuments, jobDocument, lostNow, oneLine, pushLine, subLines, targetText, unreadLines, unreadNote } from './job-result.js';
 import { NO_REVIEW, fixSection, reviewMerges, takenOver } from './job-review.js';
 import { folderTools, writeMcpFile, type FolderTools } from './job-tools.js';
-import { jobArtifact, keptForPush, settleDecisions } from './push-decisions.js';
+import { jobArtifact, keptForPush, settleDecisions, settledChoices } from './push-decisions.js';
 import { branchState, readFolder, readUnfinished, revivedBy, unfinishedText } from './push-preview.js';
 import type { Made, RemoteChanges, RemoteRead } from './remote.js';
 import { nodeRoles } from './roles.js';
@@ -40,7 +40,7 @@ export const JOB_SCHEMA = {
   },
 };
 
-const jobFormat = (asks: boolean, isPushing: boolean): string => [
+const jobFormat = (asks: boolean, isPushing: boolean, takesOver: boolean): string => [
   '# 답 형식',
   'JSON 객체 하나로만 답한다: {"status":"done"|"stopped","summary":"...","reason":"..." 또는 null,"tests":[{"repoId":"...","name":"...","result":"pass"|"fail"|"not_run","note":"..."}],"unchecked":[{"repoId":"...","item":"...","how":"..."}],"documents":[{"title":"...","path":"..."}],"decisions":[{"repoId":"...","title":"...","impact":"...","recommend":"fix"|"keep","why":"...","ref":"..." 또는 null}],"remaining":[{"repoId":"...","kind":"deploy"|"restart"|"other","label":"...","detail":"..."}]}',
   '- status: 할 일을 모두 끝냈으면 done이다. 끝내지 못했거나 물어볼 것이 있으면 stopped다.',
@@ -55,10 +55,8 @@ const jobFormat = (asks: boolean, isPushing: boolean): string => [
     '  - title: 사용자가 겪는 문제를 한 문장으로 적는다. F1 같은 번호나 함수 이름을 쓰지 않는다. impact: 언제 생기고 무엇이 잘못되는지. recommend: 고치기를 권하면 fix, 그대로 두기를 권하면 keep. why: 그렇게 권하는 이유 한 문장.',
     '  - ref: "앞선 검토에서 두기로 한 지적"이나 "사용자가 이미 정한 것"에 있는 문제면 그 번호(R1, P1), 아니면 null.',
   ] : ['- decisions: 이 단계에서는 빈 배열로 둔다.']),
-  ...(isPushing ? [
-    '- 푸시하면 안 된다고 판단하면 stopped로 멈춘다.',
-    '- remaining과 unchecked는 "앞 단계가 남긴 것"을 이어받는다. 끝난 것은 빼고 달라진 것은 고쳐 전체를 다시 적는다.',
-  ] : []),
+  ...(isPushing ? ['- 푸시하면 안 된다고 판단하면 stopped로 멈춘다.'] : []),
+  ...(takesOver ? ['- remaining과 unchecked는 "앞 단계가 남긴 것"을 이어받는다. 끝난 것은 빼고 달라진 것은 고쳐 전체를 다시 적는다.'] : []),
   '- repoId에는 저장소 표의 저장소 이름을 적는다.',
   'done으로 답하기 전에 저장소마다 실행 브랜치에 있는지, 커밋하지 않은 변경이나 끝나지 않은 병합이 없는지 확인한다. 허브가 작업 폴더와 원격을 직접 다시 확인한다.',
 ].join('\n');
@@ -193,6 +191,18 @@ function letBeSection(run: FlowRun, node: StepNode): string {
   ].join('\n');
 }
 
+function settledSection(run: FlowRun): string {
+  const settled = settledChoices(run);
+  return settled.length === 0 ? '' : [
+    '# 사용자가 이미 정한 것',
+    '- 그대로 두기로 한 문제는 새로 확인한 사실이 없으면 다시 올리지 않는다.',
+    '- 고치기로 한 문제는 고쳐졌는지 확인하고, 안 고쳐졌으면 다시 올린다.',
+    '- 다시 올릴 때는 ref에 P 번호를 적는다. "앞선 검토에서 두기로 한 지적"에도 있는 문제면 R 번호 대신 P 번호를 적는다.',
+    ...settled.map(({ title, impact, choice }, i) =>
+      `- P${i + 1} [${choice === 'fix' ? '고치기' : '그대로 두기'}] ${oneLine(title)}${oneLine(impact) ? ` / 겪는 일: ${oneLine(impact)}` : ''}`),
+  ].join('\n');
+}
+
 function leftSection(run: FlowRun, node: StepNode): string {
   const tested = testedIn(run, node);
   const answer = tested === null ? undefined : jobArtifact(run, tested)?.job?.answer;
@@ -215,6 +225,7 @@ export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: Job
   // A conversation that is taken up in a later pass has not heard of the new work, nor has one that a failed call did not reach.
   const told = resumed && job?.told === true;
   const asks = asksDecisions(run.definition, node.id);
+  const left = told ? '' : leftSection(run, node);
   return join([
     BRIEF_HEAD.job,
     told || guides.length === 0 ? '' : `# 먼저 읽을 파일\n원래 폴더와 그 위 폴더에 있는 프로젝트 규칙이다. 작업하기 전에 모두 읽고 따른다. 고치지는 않는다.\n${guides.map((file) => `- ${file}`).join('\n')}`,
@@ -223,12 +234,13 @@ export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: Job
     besideRecords(run, node, repos),
     told ? '' : inputText(ctx, run, false, { instruction: false }),
     told || !asks ? '' : letBeSection(run, node),
-    told ? '' : leftSection(run, node),
+    told || !(asks || isPush(node)) ? '' : settledSection(run),
+    left,
     ownInstruction(node),
     told || !job?.answer ? '' : formerAnswer(job.answer),
     // Told anew, the work comes with the photos of every answer.
     push ? resumeSection(run.steps[node.id], push, (at) => (told ? ctx.photos(at) : '')) : unheard ? unheardSection(unheard) : '',
-    jobFormat(asks, isPush(node)),
+    jobFormat(asks, isPush(node), left !== ''),
     isPush(node) ? '' : '이 단계에서는 푸시하지 않는다.',
   ]);
 }

@@ -1,4 +1,4 @@
-import { mainPath, reviewTargetOf, type DefinitionError } from './definition.js';
+import { WORK_KINDS, mainPath, reviewTargetOf, type DefinitionError } from './definition.js';
 import type { FlowDefinition, FlowRun, StepNode } from './types.js';
 
 export const isPush = (node: StepNode): boolean => node.kind === 'job' && node.job?.push === true;
@@ -55,6 +55,14 @@ export function canReworkTo(def: FlowDefinition, from: string, target: string): 
   const before = nodesBefore(def, from);
   const at = before.findIndex(({ id }) => id === target);
   return at >= 0 && !before.slice(at).some(isPush);
+}
+
+/** The step an approval sends the run back to where nobody has chosen one. drawFix in dashboard/js/run-dock.js picks it the same way. */
+export function defaultReworkTo(def: FlowDefinition, nodeId: string): string | undefined {
+  const steps = nodesBefore(def, nodeId).filter(({ id, kind }) => WORK_KINDS.has(kind) && canReworkTo(def, nodeId, id));
+  const named = def.nodes.find(({ id }) => id === nodeId)?.approve?.reworkTo;
+  // An AI task is gone back to only where somebody chose it.
+  return (steps.find(({ id }) => id === named) ?? steps.filter(({ kind }) => kind !== 'job').at(-1) ?? steps.at(-1))?.id;
 }
 
 export function mergeReviewerBefore(def: FlowDefinition, jobId: string): StepNode | null {

@@ -956,6 +956,25 @@ test('flow_decision carries rulings and refuses bad values', async (t) => {
   assert.equal('rulings' in decisions[1], false);
 });
 
+test('flow_decision carries choices and refuses bad values', async (t) => {
+  const fx = fixture(t, { clone: true });
+  const decisions: Array<Record<string, unknown>> = [];
+  t.mock.method(FlowEngine.prototype, 'decide', async (_runId: string, d: Record<string, unknown>) => { decisions.push(d); });
+  await fx.start();
+  const cookie = await socket(t);
+  const decision = { runId: 'run1', nodeId: 'approve', visit: 3, action: 'reject' };
+  const result = await decide(cookie, { ...decision, choices: { D1: 'fix', D2: 'keep' } });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(decisions[0].choices, { D1: 'fix', D2: 'keep' });
+  for (const choices of [{ D1: 'later' }, ['fix'], 'fix', null]) {
+    const refused = await decide(cookie, { ...decision, choices });
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /choices 값이 올바르지 않음/);
+  }
+  assert.equal((await decide(cookie, decision)).ok, true);
+  assert.deepEqual([decisions.length, 'choices' in decisions[1]], [2, false]);
+});
+
 test('a decision of the dashboard may not say it came from Telegram', async (t) => {
   const fx = fixture(t, { clone: true });
   const decisions: unknown[] = [];

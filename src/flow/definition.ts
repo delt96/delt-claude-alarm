@@ -121,7 +121,7 @@ const isIntegerIn = (value: unknown, min: number, max: number): boolean =>
 const isTierName = (name: unknown): boolean => typeof name === 'string' && !isBlank(name) && !/[,，]/.test(name);
 const LOOP_REFUSED_KEYS = ['maxParallel', 'taskReview', 'reviewEach', 'tiers', 'fixAll', 'helpers'] as const;
 const ASKABLE_NAME = /^[a-z0-9-]{1,32}$/;
-const WORK_KINDS: ReadonlySet<StepKind> = new Set<StepKind>(['chat', 'write', 'implement', 'job']);
+export const WORK_KINDS: ReadonlySet<StepKind> = new Set<StepKind>(['chat', 'write', 'implement', 'job']);
 
 function isGoodCondition(condition: Condition): boolean {
   if (condition.kind === 'mark') return typeof condition.word === 'string' && isTierName(markWord(condition.word));

@@ -514,6 +514,11 @@ export type FlowRun = {
     lost?: LostCommits[]; // On going on over commits that were gone from a remote. Kept here since it has to outlast the state of the step.
     // On job_answer, job_retest and approval_lapsed: what the AI had said last, which the step has no more after them.
     asked?: { reason: string | null; tests: JobAnswer['tests'] };
+    // On an approval or a rejection before a push: what the person chose for each open problem. Kept whole, since going back drops the
+    // document it was in. kept: the finding of a review that the problem goes back to.
+    chosen?: Array<{
+      id: string; artifactId: string; repoId: string; title: string; impact: string; choice: 'fix' | 'keep'; ref?: string; kept?: { nodeId: string; keptId: string };
+    }>;
   }>;
   conductor?: { threadRef?: ThreadRef; log: ConductorEntry[] };
   questions?: RunQuestion[];

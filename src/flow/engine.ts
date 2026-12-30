@@ -28,6 +28,7 @@ import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import { photosOf, photosSection, type PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
+import { choicesText, dropKept, takeChoices, type Choices } from './push-decisions.js';
 import { confirmSeen, pushPreview, type PushPreview, type SeenInput } from './push-preview.js';
 import { remoteOps, type RemoteOps } from './remote.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
@@ -109,6 +110,8 @@ export type DecisionInput = {
   photos?: string[];
   // Of an approval before a push: what the screen showed of each repository.
   seen?: SeenInput;
+  // Of an approval or a rejection before a push: what to do with each open problem, by its D number.
+  choices?: Choices;
   // Set by the hub for an answer that came over Telegram; the dashboard cannot send it.
   via?: 'telegram';
 };
@@ -966,6 +969,8 @@ export class FlowEngine extends EventEmitter {
         this.decideNow(runId, d);
         return;
       }
+      // Refused before the remotes are read, which can take more than a minute.
+      takeChoices(run, d.nodeId, 'approve', d.choices);
       // The run stays held until the approval is saved, so that of two at once the other is refused.
       const seen = await confirmSeen({ wt: this.wt, remote: this.remote }, run, d.seen);
       if (this.stopped) throw busy('작업 루틴 엔진이 멈춰 있음');
@@ -1296,6 +1301,7 @@ export class FlowEngine extends EventEmitter {
     const run = this.getRun(runId);
     if (!isRecord(d) || !isSafeId(d.nodeId) || !Number.isInteger(d.visit)) throw bad('결정 형식이 올바르지 않음');
     if (d.photos !== undefined && ((d.action !== 'reject' && d.action !== 'job_answer') || d.taskId !== undefined)) throw bad('사진은 고칠 점이나 AI 작업의 물음에 대한 답에만 붙일 수 있음');
+    if (d.choices !== undefined && ((d.action !== 'approve' && d.action !== 'reject') || d.taskId !== undefined)) throw bad('정할 것을 고른 내용은 승인하거나 되돌릴 때만 보낼 수 있음');
     if (d.taskId !== undefined) {
       this.decideTask(runId, run, d, by);
       return;
@@ -1344,10 +1350,11 @@ export class FlowEngine extends EventEmitter {
         if (d.artifactVersion !== pause.artifactVersion || !artifact?.active || artifact.version !== d.artifactVersion) {
           throw conflict('승인하려는 산출물 버전이 지금 보여 주는 것과 다름');
         }
+        const chosen = takeChoices(run, d.nodeId, 'approve', d.choices);
         if (resumeBlocked()) return;
         const seen = pushJobAfter(run.definition, d.nodeId) === null ? undefined : d.seen;
         this.write(runId, (r) => {
-          consume(r, { ...(seen && { seen }), ...via });
+          consume(r, { ...(seen && { seen }), ...(chosen.length > 0 && { chosen }), ...via });
           const s = r.steps[d.nodeId];
           s.status = 'done';
           s.endedAt = this.deps.now();
@@ -1359,13 +1366,21 @@ export class FlowEngine extends EventEmitter {
         const photos = this.unsentPhotos(run, d.photos);
         if (pause.kind !== 'approve') throw bad('승인을 기다리는 단계가 아님');
         if (d.artifactVersion !== undefined && d.artifactVersion !== pause.artifactVersion) throw conflict('반려하려는 산출물 버전이 다름');
-        if (typeof d.comment !== 'string' || isBlank(d.comment)) throw bad('반려 사유가 비어 있음');
+        const chosen = takeChoices(run, d.nodeId, 'reject', d.choices);
+        if (chosen.length > 0 && d.comment !== undefined) throw bad('고른 내용으로 되돌릴 때는 의견을 함께 보낼 수 없음');
+        const comment = chosen.length > 0 ? choicesText(run, chosen) : d.comment;
+        if (typeof comment !== 'string' || isBlank(comment)) throw bad('반려 사유가 비어 있음');
         const target = d.reworkTo ?? node.approve?.reworkTo;
         const problem = this.reworkTargetProblem(run, d.nodeId, target);
         if (problem) throw bad(problem);
         if (resumeBlocked()) return;
-        const rejection = { ...record, reworkTo: target, artifactId: pause.artifactId, ...(photos.length > 0 && { photos }), ...via };
-        this.withCopies(runId, photos, () => this.write(runId, (r) => this.reworkInPlace(r, d.nodeId, target!, rejection)));
+        const rejection = {
+          ...record, comment, reworkTo: target, artifactId: pause.artifactId, ...(chosen.length > 0 && { chosen }), ...(photos.length > 0 && { photos }), ...via,
+        };
+        this.withCopies(runId, photos, () => this.write(runId, (r) => {
+          dropKept(r, chosen);
+          this.reworkInPlace(r, d.nodeId, target!, rejection);
+        }));
         this.deps.photos.dropPending(photos);
         break;
       }

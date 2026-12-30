@@ -8,6 +8,7 @@ import type { AgentRequest, AgentResult } from '../../src/flow/agents.js';
 import { mainPath } from '../../src/flow/definition.js';
 import type { DecisionInput, ResolveAction, StartInput } from '../../src/flow/engine.js';
 import { pushJobAfter } from '../../src/flow/job-rules.js';
+import { decisionsAt } from '../../src/flow/push-decisions.js';
 import type { PushPreview } from '../../src/flow/push-preview.js';
 import { findRepo } from '../../src/flow/run-repos.js';
 import type { FlowDefinition, FlowRun, JobAnswer, JobDecision, Pause, StepNode } from '../../src/flow/types.js';
@@ -101,12 +102,13 @@ export function setupJob(t: TestContext, opts: JobOptions = {}) {
     push,
     pushAll: () => changed.forEach(push),
     preview: (nodeId = 'approve') => base.engine.pushPreview(runId, nodeId),
-    /** Approves a step. Before a push it does so with what is there right now, as the screen does. */
+    /** Approves a step. Before a push it does so with what is there right now, as the screen does, and lets every open problem be. */
     async approve(id: string, nodeId = 'approve'): Promise<void> {
       const { definition, steps } = await base.pauseOf(id, 'approve');
       const pause = steps[nodeId].pause as Extract<Pause, { kind: 'approve' }>;
       const seen = pushJobAfter(definition, nodeId) === null ? undefined : seenIn(await fx.preview(nodeId));
-      await base.engine.decide(id, { nodeId, visit: pause.visit, action: 'approve', artifactVersion: pause.artifactVersion, seen });
+      const choices = Object.fromEntries((decisionsAt(run(), nodeId)?.items ?? []).map((item) => [item.id, 'keep' as const]));
+      await base.engine.decide(id, { nodeId, visit: pause.visit, action: 'approve', artifactVersion: pause.artifactVersion, seen, choices });
     },
     /** Answers the stop of a step, whatever it is. */
     decide(nodeId: string, action: DecisionInput['action'], over: Partial<DecisionInput> = {}): Promise<void> {

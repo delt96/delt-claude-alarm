@@ -12,6 +12,7 @@ import {
 const ONE: SaidDecision = { repoId: 'be', title: '다른 요청이 허용될 수 있음', impact: '갱신 직전에 누르면 생김', recommend: 'fix', why: '의도하지 않은 명령이 실행됨', ref: null };
 const APPROVE = { id: 'approve', kind: 'approve', approve: { reworkTo: 'implement' } } as const;
 const NO_PUSH = linearDef('no-push', [implementNode(), jobNode('test', false), { ...APPROVE }], [['approve', 'implement']]);
+const NO_TEST = linearDef('no-test', [implementNode(), { ...APPROVE }, jobNode('push', true)], [['approve', 'implement']]);
 const TWO_REVIEWS: FlowDefinition = linearDef('two-reviews', [
   implementNode(), { id: 'early', kind: 'review', roles: [{ ...CODEX_M }], review: { target: 'artifact' } }, { id: 'review', kind: 'review', roles: [{ ...CODEX_M }] },
   jobNode('test', false), { ...APPROVE }, jobNode('push', true),
@@ -35,9 +36,10 @@ describe('what the user decides before a push', { concurrency: 4 }, () => {
   test('the hub numbers the decisions and fills in who let the finding be', async (t) => {
     const fx = setupJob(t, { defs: [REVIEWED] });
     ruleInReview(fx, (r) => { r.steps.review.ruled = [ruled('권한이 넓음')]; });
-    approvalOf(await fx.runTo('test', { job: () => ({ decisions: [{ ...ONE, ref: 'R1' }, { ...ONE, ref: 'R9' }] }) }));
+    approvalOf(await fx.runTo('test', { job: () => ({ decisions: [{ ...ONE, ref: 'R1' }, { ...ONE, ref: 'R9' }, { ...ONE, ref: ' r1 ' }, { ...ONE, ref: 'P1' }] }) }));
     const { artifactId, items } = decisionsAt(fx.run(), 'approve')!;
-    assert.deepEqual(items.map(({ id, ref, ruled: by }) => [id, ref, by?.by, by?.keptId]), [['D1', 'R1', '지휘자', 'K1'], ['D2', undefined, undefined, undefined]]);
+    assert.deepEqual(items.map(({ id, ref, ruled: by }) => [id, ref, by?.by, by?.keptId]),
+      [['D1', 'R1', '지휘자', 'K1'], ['D2', undefined, undefined, undefined], ['D3', 'R1', '지휘자', 'K1'], ['D4', undefined, undefined, undefined]]);
     assert.deepEqual([items[0].ruled!.nodeId, items[0].ruled!.reason], ['review', '이번 범위 밖']);
     assert.equal(fx.run().artifacts.find(({ id }) => id === artifactId)!.nodeId, 'test');
     assert.match(jobDocOf(fx, fx.run()), /- 앞선 검토에서 두기로 함\(지휘자\): 이번 범위 밖/);
@@ -100,6 +102,11 @@ describe('what the user decides before a push', { concurrency: 4 }, () => {
     assert.deepEqual(JSON.parse(section.slice(section.indexOf('{'))), { remaining, unchecked });
     assert.match(brief, /- decisions: 이 단계에서는 빈 배열로 둔다\.\n- 푸시하면 안 된다고 판단하면 stopped로 멈춘다\.\n- remaining과 unchecked는 "앞 단계가 남긴 것"을 이어받는다\./);
     assert.doesNotMatch(brief, /# 앞선 검토에서 두기로 한 지적/);
+
+    const untested = setupJob(t, { defs: [NO_TEST] });
+    assert.equal((await untested.runTo('push', { job: () => untested.pushAll() })).status, 'done');
+    assert.match(untested.jobCalls()[0].brief, /- 푸시하면 안 된다고 판단하면 stopped로 멈춘다\./);
+    assert.doesNotMatch(untested.jobCalls()[0].brief, /앞 단계가 남긴 것/);
   });
 
   test('a conversation that knows the work is not told again, and another one gets the answer without what the hub added', async (t) => {

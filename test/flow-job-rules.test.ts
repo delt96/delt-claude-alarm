@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { isStoredNode } from '../src/flow/catalog.js';
 import { prepareEntry } from '../src/flow/def-store.js';
 import { validateDefinition } from '../src/flow/definition.js';
-import { asksDecisions, canReworkTo, mergeReviewerBefore, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
+import { asksDecisions, canReworkTo, defaultReworkTo, mergeReviewerBefore, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
 import type { FlowDefinition, OnFail, StepKind, StepNode } from '../src/flow/types.js';
 
 type Item = Exclude<StepKind, 'job'> | 'job:test' | 'job:push';
@@ -180,6 +180,22 @@ test('asksDecisions is true only of the job that tests before the approval of a 
   assert.deepEqual(asking(['implement', 'job:test', 'approve', 'implement', 'job:push']), []);
   assert.deepEqual(asking(['implement', 'job:test', 'approve']), []);
   assert.deepEqual(asking(['implement', 'approve', 'job:push']), []);
+});
+
+test('defaultReworkTo is the step named, else the last one that is no AI task, else the last', () => {
+  const to = (items: Item[], reworkTo?: string) => {
+    const def = defOf(items);
+    const node = def.nodes.findLast(({ kind }) => kind === 'approve')!;
+    if (reworkTo === undefined) delete node.approve;
+    else node.approve = { reworkTo };
+    return defaultReworkTo(def, node.id);
+  };
+  assert.equal(to(['write', 'implement', 'job:test', 'approve', 'job:push'], 'write'), 'write');
+  assert.equal(to(['write', 'implement', 'job:test', 'approve', 'job:push'], 'job-test'), 'job-test');
+  assert.equal(to(['write', 'implement', 'review', 'job:test', 'approve', 'job:push'], 'review'), 'implement');
+  assert.equal(to(['write', 'implement', 'job:test', 'approve', 'job:push']), 'implement');
+  assert.equal(to(['implement', 'approve', 'job:push', 'job:test', 'approve'], 'implement'), 'job-test');
+  assert.equal(to(['approve', 'implement']), undefined);
 });
 
 test('canReworkTo stops at a push', () => {
