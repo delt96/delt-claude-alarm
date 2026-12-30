@@ -1,21 +1,23 @@
 import { hubText } from '../shared/hub-text.js';
 import type { Language } from '../shared/language.js';
 import { logger } from '../shared/logger.js';
-import { oneLine, PUSH_NAME } from './job-result.js';
+import { clip, nameOf, named, oneLine, pushState, unapprovedCount } from './job-result.js';
 import { isPush, retestJobBefore } from './job-rules.js';
 import { jobArtifact, settledChoices } from './push-decisions.js';
 import { findRepo, runRepos } from './run-repos.js';
 import { messageOf, short } from './steps.js';
 import type { ArtifactRecord, FlowRun, JobAnswer, JobRemaining, PushStatus, RepoMerge, StepState } from './types.js';
 
+// unapproved: commits are on a remote that nobody approved, whatever became of the push itself.
 // left: by its name, or by its kind where the AI gave it none, so that each language has its own word for it.
-export type FinishTitle = { push: 'all' | 'some' | 'skipped' | 'unread' | 'nothing'; pushed: number; total: number; left: Array<string | { kind: 'deploy' | 'restart' }> };
+export type FinishTitle = { push: 'all' | 'some' | 'skipped' | 'unread' | 'nothing'; pushed: number; total: number; unapproved?: true; left: Array<string | { kind: 'deploy' | 'restart' }> };
 type OpenTest = { repoId: string; name: string; result: 'fail' | 'not_run'; note: string };
 // label: blank where the AI gave none, here and in what is left.
 export type FinishStage =
   | { kind: 'merge'; state: 'done' | 'none' | 'skipped'; conflicts: number }
   | { kind: 'test'; state: 'done' | 'failed' | 'unknown' | 'skipped'; passed: number; failed: number; notRun: number; open: OpenTest[] }
-  | { kind: 'push'; state: 'done' | 'failed' | 'unknown' | 'skipped' | 'none'; repos: Array<{ repoId: string; status: PushStatus; target?: string; commit?: string }> }
+  // unapproved: in place of done and none. The other states stay, and the repositories tell of such commits in each.
+  | { kind: 'push'; state: 'done' | 'failed' | 'unknown' | 'skipped' | 'none' | 'unapproved'; repos: Array<{ repoId: string; status: PushStatus; target?: string; commit?: string; unapproved?: number }> }
   | { kind: 'deploy' | 'restart'; state: 'todo'; label: string };
 export type FinishLeft =
   | { kind: 'todo'; todo: JobRemaining['kind']; repoId: string; label: string; detail: string }
@@ -54,13 +56,14 @@ function testStage(run: FlowRun, pushId: string, tested: string | null): StageOf
 /** Empty for a step that was skipped before it could push anything */
 function pushedRepos(run: FlowRun, { job, status }: StepState): StageOf<'push'>['repos'] {
   const repos = runRepos(run);
-  // A pass before an approval was taken back can have pushed, and the state of the step tells nothing of it any more.
-  if (status === 'skipped' && !job && repos.every(({ pushed }) => pushed === undefined)) return [];
+  // A pass before an approval was taken back can have pushed, and the state of the step tells nothing of it any more. The step before can have too.
+  if (status === 'skipped' && !job && repos.every(({ repoId, pushed }) => pushed === undefined && unapprovedCount(run, repoId) === 0)) return [];
   const checked = job?.push ?? repos.map(({ repoId }) => ({ repoId, status: 'unread' as const, head: undefined }));
   return checked.map(({ repoId, status: found, head }) => {
     const { target, pushed } = findRepo(run, repoId) ?? {};
     const commit = found === 'pushed' ? pushed ?? head : undefined;
-    return { repoId, status: found, ...(target && { target: `${target.remote} ${target.branch}` }), ...(commit !== undefined && { commit }) };
+    const unapproved = unapprovedCount(run, repoId);
+    return { repoId, status: found, ...(target && { target: `${target.remote} ${target.branch}` }), ...(commit !== undefined && { commit }), ...(unapproved > 0 && { unapproved }) };
   });
 }
 
@@ -69,10 +72,15 @@ function pushOutcome(repos: StageOf<'push'>['repos']): Omit<FinishTitle, 'left'>
   const [pushed, total] = [changed.filter(({ status }) => status === 'pushed').length, changed.length];
   const push = repos.length === 0 ? 'skipped' : changed.some(({ status }) => status === 'unread') ? 'unread'
     : total === 0 ? 'nothing' : pushed === total ? 'all' : pushed === 0 ? 'skipped' : 'some';
-  return { push, pushed, total };
+  return { push, pushed, total, ...(repos.some(({ unapproved }) => unapproved !== undefined) && { unapproved: true }) };
 }
 
 const PUSH_STATE = { all: 'done', some: 'failed', skipped: 'skipped', unread: 'unknown', nothing: 'none' } as const satisfies Record<FinishTitle['push'], StageOf<'push'>['state']>;
+
+function pushStage(repos: StageOf<'push'>['repos'], { push, unapproved }: Pick<FinishTitle, 'push' | 'unapproved'>): StageOf<'push'> {
+  const state = PUSH_STATE[push];
+  return { kind: 'push', state: unapproved && (state === 'done' || state === 'none') ? 'unapproved' : state, repos };
+}
 
 /** The copy of a document that came with this result. It has the rules of copyOf in dashboard/js/flow-model.js. */
 function copyOf(run: FlowRun, result: ArtifactRecord, file: string): ArtifactRecord | undefined {
@@ -89,30 +97,6 @@ function documentsOf(run: FlowRun, nodeIds: Array<string | null>): FinishSummary
   });
 }
 
-const LABEL_MAX = 40;
-const graphemes = new Intl.Segmenter();
-
-function clip(text: string): string {
-  if (text.length <= LABEL_MAX) return text;
-  let kept = '';
-  for (const { segment } of graphemes.segment(text)) {
-    if (kept.length + segment.length > LABEL_MAX - 1) break;
-    kept += segment;
-  }
-  return `${kept}…`;
-}
-
-/** With the start of the detail as its name, where the AI gave none and the kind tells nothing */
-function named(todo: JobRemaining): JobRemaining {
-  if (oneLine(todo.label)) return todo;
-  const detail = oneLine(todo.detail);
-  if (todo.kind !== 'other' || !detail) return { ...todo, label: '' };
-  const label = clip(detail);
-  return { ...todo, label, detail: label === detail ? '' : todo.detail };
-}
-
-const nameOf = (language: Language, { kind, label }: Pick<JobRemaining, 'kind' | 'label'>) => oneLine(label) || hubText(language, `finish.${kind}`);
-
 /** How far a run came, or null without a push step that has ended. It goes by the steps alone, since the report is written before the run has ended. */
 export function finishSummary(run: FlowRun): FinishSummary | null {
   const { definition, steps } = run;
@@ -128,7 +112,7 @@ export function finishSummary(run: FlowRun): FinishSummary | null {
   const todo = remaining.flatMap(({ kind, label }) => (kind === 'other' ? [] : [{ kind, state: 'todo' as const, label: oneLine(label) }]));
   return {
     title: { ...outcome, left: todo.map(({ kind, label }) => (label ? clip(label) : { kind })) },
-    stages: [mergeStage(run, node.id, tested), testStage(run, node.id, tested), { kind: 'push', state: PUSH_STATE[outcome.push], repos }, ...todo],
+    stages: [mergeStage(run, node.id, tested), testStage(run, node.id, tested), pushStage(repos, outcome), ...todo],
     left: [
       ...remaining.map(({ repoId, kind, label, detail }) => ({ kind: 'todo' as const, todo: kind, repoId, label, detail })),
       ...(own?.decisions ?? []).map(({ repoId, title, impact }) => ({ kind: 'noticed' as const, repoId, title, impact })),
@@ -139,19 +123,22 @@ export function finishSummary(run: FlowRun): FinishSummary | null {
   };
 }
 
-/** The summary to send with a run: only of one that has finished, and none where a saved run is not as it should be. */
-export function finishOf(run: FlowRun): FinishSummary | undefined {
-  if (run.status !== 'done') return undefined;
+/** Of a saved run that is not as it should be nothing is made: neither its card nor its report may fail over it. */
+function tried<T>(run: FlowRun, make: () => T): T | undefined {
   try {
-    return finishSummary(run) ?? undefined;
+    return make();
   } catch (err) {
     logger.warn(`Could not sum up run ${run.id}: ${messageOf(err)}`);
     return undefined;
   }
 }
 
-export function finishTitleText(language: Language, { push, pushed, total, left }: FinishTitle): string {
-  const said = hubText(language, `finish.${push}`, { pushed, total });
+/** The summary to send with a run: only of one that has finished. */
+export const finishOf = (run: FlowRun): FinishSummary | undefined => (run.status === 'done' ? tried(run, () => finishSummary(run)) ?? undefined : undefined);
+
+export function finishTitleText(language: Language, { push, pushed, total, unapproved, left }: FinishTitle): string {
+  const reached = hubText(language, `finish.${push}`, { pushed, total });
+  const said = unapproved ? `${reached} · ${hubText(language, 'finish.unapproved')}` : reached;
   const names = new Set(left.map((one) => (typeof one === 'string' ? one : hubText(language, `finish.${one.kind}`))));
   return names.size === 0 ? said : `${said} · ${hubText(language, 'finish.left', { what: [...names].join(', ') })}`;
 }
@@ -159,7 +146,7 @@ export function finishTitleText(language: Language, { push, pushed, total, left 
 const MERGE_NAME = { done: '완료', none: '합친 것 없음', skipped: '건너뜀' };
 const TEST_NAME = { done: '통과', failed: '실패 있음', unknown: '확인 못 함', skipped: '건너뜀' };
 const OPEN_NAME = { fail: '실패', not_run: '실행 못 함' };
-const PUSH_STATE_NAME = { done: '완료', failed: '일부만 올라감', unknown: '확인 못 함', skipped: '건너뜀', none: '푸시할 변경 없음' };
+const PUSH_STATE_NAME = { done: '완료', failed: '일부만 올라감', unknown: '확인 못 함', skipped: '건너뜀', none: '푸시할 변경 없음', unapproved: '승인하지 않은 커밋이 올라가 있음' };
 
 function stageLines(stage: FinishStage): string[] {
   switch (stage.kind) {
@@ -169,9 +156,9 @@ function stageLines(stage: FinishStage): string[] {
       return [`- 테스트(AI 보고): ${TEST_NAME[state]}${passed + failed + notRun > 0 ? ` (통과 ${passed}개, 실패 ${failed}개, 실행 못 함 ${notRun}개)` : ''}`,
         ...open.map(({ repoId, name, result, note }) => withMore(`  - ${OPEN_NAME[result]}: ${oneLine(repoId)}: ${oneLine(name)}`, note))];
     }
-    case 'push': return [`- 원격 push: ${PUSH_STATE_NAME[stage.state]}`, ...stage.repos.map(({ repoId, status, target, commit }) => {
+    case 'push': return [`- 원격 push: ${PUSH_STATE_NAME[stage.state]}`, ...stage.repos.map(({ repoId, status, target, commit, unapproved = 0 }) => {
       const where = [target, commit && short(commit)].filter(Boolean).join(', ');
-      return `  - ${repoId}: ${PUSH_NAME[status]}${where && ` (${where})`}`;
+      return `  - ${repoId}: ${pushState(status, unapproved)}${where && ` (${where})`}`;
     })];
     default: return [`- 직접 하실 일: ${nameOf('ko', stage)}`];
   }
@@ -189,7 +176,9 @@ function leftLines(left: FinishLeft): string[] {
 }
 
 /** For the top of the report. Empty for a run without a push. */
-export function finishReport(run: FlowRun): string[] {
+export const finishReport = (run: FlowRun): string[] => tried(run, () => reportLines(run)) ?? [];
+
+function reportLines(run: FlowRun): string[] {
   const summary = finishSummary(run);
   if (!summary) return [];
   const { title, stages, left } = summary;

@@ -85,6 +85,42 @@ test('the state of the push says which commit went where, and is done only when 
   assert.deepEqual(states, ['failed', 'unknown', 'skipped', 'none']);
 });
 
+const early = (...hashes: string[]) => hashes.map((hash) => ({ hash, subject: hash }));
+
+test('commits that nobody approved keep the push from being done, in the title and in its stage', () => {
+  const run = runOf({ push: { push: ['pushed', 'none'] } });
+  // Kept at the stop, again with what the hub read, and by the step before: one and the same.
+  Object.assign(run.steps.push.job!, { unapproved: { fe: early('a', 'b') } });
+  run.steps.push.job!.push![1].unapproved = early('a', 'b');
+  Object.assign(run.steps.test.job!, { unapproved: { fe: early('a', 'c') }, push: [{ ...pushOf(['pushed'])[0], unapproved: early('d') }] });
+  assert.deepEqual(stage(run, 'push'), { kind: 'push', state: 'unapproved', repos: [
+    { repoId: 'be', status: 'pushed', target: 'origin main', commit: 'be-head', unapproved: 1 }, { repoId: 'fe', status: 'none', target: 'origin main', unapproved: 3 },
+  ] });
+  const { title } = finishSummary(run)!;
+  assert.deepEqual(title, { push: 'all', pushed: 1, total: 1, unapproved: true, left: [] });
+  assert.equal(finishTitleText('ko', { ...title, left: ['npm 배포'] }), '원격 push까지 완료 · 승인하지 않은 커밋이 올라가 있음 · 남음: npm 배포');
+  assert.equal(finishTitleText('en', title), 'Pushed to the remote · with commits nobody approved');
+  const report = buildReport(run, results);
+  assert.match(report, /\n원격 push까지 완료 · 승인하지 않은 커밋이 올라가 있음\n/);
+  assert.match(report, /- 원격 push: 승인하지 않은 커밋이 올라가 있음\n {2}- be: 올라감, 승인하지 않은 커밋 1개가 올라가 있음 \(origin main, be-head\)\n {2}- fe: 승인하지 않은 커밋 3개가 올라가 있음 \(origin main\)\n/);
+  assert.match(report, /\| fe \| origin main \| 승인하지 않은 커밋 3개가 올라가 있음 \|/, 'the table counts them the same way');
+});
+
+test('commits that nobody approved are told beside whatever else became of the push', () => {
+  const told = (push: Side) => {
+    const run = runOf({ push });
+    Object.assign(run.steps.test.job!, { unapproved: { fe: early('a') } });
+    const { state, repos } = stage(run, 'push');
+    return [finishTitleText('ko', finishSummary(run)!.title), state, repos.find(({ repoId }) => repoId === 'fe')?.unapproved];
+  };
+  const skipped = { status: 'skipped', answer: undefined, called: true } as const;
+  assert.deepEqual(told({ push: ['none', 'none'] }), ['push할 변경 없음 · 승인하지 않은 커밋이 올라가 있음', 'unapproved', 1]);
+  assert.deepEqual(told({ ...skipped, push: ['pushed', 'not_pushed'] }), ['저장소 2개 중 1개만 push됨 · 승인하지 않은 커밋이 올라가 있음', 'failed', 1]);
+  assert.deepEqual(told({ push: ['pushed', 'unread'] }), ['push 확인 못 함 · 승인하지 않은 커밋이 올라가 있음', 'unknown', 1]);
+  // Skipped before its first call, nobody has looked at the remotes since.
+  assert.deepEqual(told({ ...skipped, push: null, called: false }), ['push 확인 못 함 · 승인하지 않은 커밋이 올라가 있음', 'unknown', 1]);
+});
+
 test('a skipped push does not hide that an earlier pass has pushed', () => {
   const run = runOf({ push: { status: 'skipped', answer: undefined, push: null } });
   run.repos![0].pushed = 'before';
@@ -244,6 +280,16 @@ test('a run whose summary cannot be made goes without one', (t) => {
 });
 
 const results = Object.fromEntries(REPOS.map((id) => [id, { commits: [], notes: [], stat: '', sent: [] }]));
+
+test('a report whose summary cannot be made is written without one', (t) => {
+  const warn = t.mock.method(logger, 'warn', () => {});
+  const broken = runOf();
+  broken.artifacts[0].job!.answer.tests = 5 as never;
+  assert.doesNotMatch(buildReport(broken, results), /어디까지 됐나|## 남은 일/);
+  assert.equal(warn.mock.callCount(), 1);
+  const unnamed = runOf({ test: { answer: { tests: [{ ...FAILED, note: undefined as never }] } } });
+  assert.match(buildReport(unnamed, results), /## 작업 지시/);
+});
 
 test('the report begins with how far it came and what is left', async (t) => {
   const fx = setupJob(t);

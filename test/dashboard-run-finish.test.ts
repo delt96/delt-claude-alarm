@@ -54,7 +54,7 @@ test('a finished run says how far it came instead of 끝났습니다', async () 
 });
 
 test('the words of the title are those of the hub', () => {
-  const titles: FinishTitle[] = (['all', 'some', 'skipped', 'unread', 'nothing'] as const).flatMap((push) => [[], ['npm 배포', '{total} $&'], [{ kind: 'deploy' as const }, '재시작', { kind: 'restart' as const }, { kind: 'deploy' as const }]].map((what) => ({ push, pushed: 1, total: 3, left: what })));
+  const titles: FinishTitle[] = (['all', 'some', 'skipped', 'unread', 'nothing'] as const).flatMap((push) => [[], ['npm 배포', '{total} $&'], [{ kind: 'deploy' as const }, '재시작', { kind: 'restart' as const }, { kind: 'deploy' as const }]].flatMap((what) => [{ push, pushed: 1, total: 3, left: what }, { push, pushed: 1, total: 3, unapproved: true as const, left: what }]));
   for (const language of ['ko', 'en'] as const) {
     setLanguageSetting(language);
     for (const one of titles) assert.equal(finishTitle(one), finishTitleText(language, one));
@@ -105,6 +105,17 @@ test('a stage that failed, was skipped or is not known is not painted as done', 
   assert.doesNotMatch(skipped.text('#runCards'), /확인하지 못함/);
   const nothing = await openRun(finishedRun({ push: [pushed('be', 'none')] }), KO);
   assert.deepEqual(stages(nothing)[2], ['todo', '원격 push push할 변경 없음']);
+});
+
+test('a push with commits nobody approved is not painted as done, and says how many there are', async () => {
+  const unapproved = ['a', 'b'].map((hash) => ({ hash, subject: '<b data-evil>' }));
+  const page = await openRun(finishedRun({ push: [pushed('be'), { ...pushed('fe', 'none'), unapproved }] }), KO);
+  assert.equal(title(page), '원격 push까지 완료 · 승인하지 않은 커밋이 올라가 있음');
+  assert.deepEqual(stages(page)[2], ['todo', '원격 push 승인하지 않은 커밋이 올라가 있음 be 올라감 origin main bec3d863 fe 승인하지 않은 커밋 2개 origin main']);
+  const own = finishedRun({ push: [{ ...pushed('be'), unapproved }] });
+  assert.match(stages(await openRun(own, KO))[2].join(' '), /^todo .*be 올라감, 승인하지 않은 커밋 2개 origin main bec3d863$/);
+  const nothing = await openRun(finishedRun({ push: [{ ...pushed('be', 'none'), unapproved }] }), KO);
+  assert.deepEqual(stages(nothing)[2], ['todo', '원격 push 승인하지 않은 커밋이 올라가 있음 be 승인하지 않은 커밋 2개 origin main']);
 });
 
 test('what is left is one list, and the checks unfold with how to check them', async () => {

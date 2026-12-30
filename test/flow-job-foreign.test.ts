@@ -34,6 +34,8 @@ describe('commits that nobody approved on the remote', { concurrency: 4 }, () =>
     assert.match(report, /\| fe \| origin main \| 승인하지 않은 커밋 1개가 올라가 있음 \|/);
     assert.match(report, /### 승인하지 않고 올라간 커밋\n[^#]*- fe: origin main에 1개\n {2}- [0-9a-f]{12} not pushed yet/);
     assert.doesNotMatch(doc + report, /fe[^\n]*푸시 안 함/);
+    assert.match(report, /## 어디까지 됐나\n\n원격 push까지 완료 · 승인하지 않은 커밋이 올라가 있음\n/);
+    assert.match(report, /\n {2}- fe: 승인하지 않은 커밋 1개가 올라가 있음 \(origin main\)\n/);
   });
 
   test('the same in the step that merges, once and in its document', async (t) => {
@@ -52,6 +54,7 @@ describe('commits that nobody approved on the remote', { concurrency: 4 }, () =>
     const done = await fx.goOn('push');
     assert.deepEqual([done.status, pushed(done, 'push')], ['done', [['be', 'pushed'], ['fe', 'none']]]);
     assert.match(reportOf(fx, done), /### 승인하지 않고 올라간 커밋\n[^#]*- fe: origin main에 1개/);
+    assert.match(reportOf(fx, done), /## 어디까지 됐나\n\n원격 push까지 완료 · 승인하지 않은 커밋이 올라가 있음\n/);
   });
 
   test('those shown at the approval, and those that the user pushed before the step, are no stop', async (t) => {

@@ -80,6 +80,7 @@ export const HUB_TEXT = {
   'finish.skipped': ['push 안 함', 'Not pushed'],
   'finish.unread': ['push 확인 못 함', 'Push not confirmed'],
   'finish.nothing': ['push할 변경 없음', 'Nothing to push'],
+  'finish.unapproved': ['승인하지 않은 커밋이 올라가 있음', 'with commits nobody approved'],
   'finish.left': ['남음: {what}', 'Left to do: {what}'],
   'finish.deploy': ['배포', 'deployment'],
   'finish.restart': ['재시작', 'restart'],

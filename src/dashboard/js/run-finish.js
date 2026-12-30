@@ -10,8 +10,9 @@ const NAMES = {
 };
 
 /** The same rule as finishTitleText in src/flow/finish.ts, with the words of HUB_TEXT in src/shared/hub-text.ts */
-export function finishTitle({ push, pushed, total, left }) {
-  const said = t(`finish.${push}`, { pushed, total });
+export function finishTitle({ push, pushed, total, unapproved, left }) {
+  const reached = t(`finish.${push}`, { pushed, total });
+  const said = unapproved ? `${reached} · ${t('finish.unapproved')}` : reached;
   const names = new Set(left.map((one) => (typeof one === 'string' ? one : t(NAMES[one.kind]))));
   return names.size === 0 ? said : `${said} · ${t('finish.left', { what: [...names].join(', ') })}`;
 }
@@ -22,11 +23,13 @@ export const finishKey = (runId) => `${runId} finish`;
 const nameOf = (run, { repoId }, text) => (run.repos ? `${repoId}: ${text}` : text);
 
 const TONES = { done: 'done', failed: 'fail', todo: 'wait' };
-const PUSH_STATES = { failed: 'finish.partly', skipped: 'step.skipped', unknown: 'push.status.unread', none: 'finish.nothing' };
+const PUSH_STATES = { failed: 'finish.partly', skipped: 'step.skipped', unknown: 'push.status.unread', none: 'finish.nothing', unapproved: 'finish.unapproved' };
 
-function pushedHtml(run, state, { repoId, status, target, commit }) {
-  const told = state === 'done' && status === 'pushed' ? '' : t(`push.status.${status}`);
-  return [esc([run.repos && repoId, told, status !== 'none' && target].filter(Boolean).join(' ')), commit && shortHtml(commit)].filter(Boolean).join(' ');
+// Where the run has nothing to push, commits without an approval are all there is to tell, as in pushState in src/flow/job-result.ts.
+function pushedHtml(run, state, { repoId, status, target, commit, unapproved = 0 }) {
+  const isPlain = (state === 'done' && status === 'pushed') || (unapproved > 0 && status === 'none');
+  const told = [!isPlain && t(`push.status.${status}`), unapproved > 0 && t('push.unapproved', { n: unapproved })].filter(Boolean).join(', ');
+  return [esc([run.repos && repoId, told, (status !== 'none' || unapproved > 0) && target].filter(Boolean).join(' ')), commit && shortHtml(commit)].filter(Boolean).join(' ');
 }
 
 // The lines below the name of each stage

@@ -1,20 +1,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { hubText } from '../shared/hub-text.js';
+import type { Language } from '../shared/language.js';
 import { logger } from '../shared/logger.js';
 import { mainPath } from './definition.js';
 import { asksDecisions, isPush } from './job-rules.js';
 import { findRepo, recordedCommits, runRepos } from './run-repos.js';
 import { commitLines, join, messageOf, short, type StepContext } from './steps.js';
-import type { ArtifactRecord, FlowRun, JobAnswer, JobDecision, JobState, LostCommits, MergeReview, PushStatus, RepoMerge, RepoPush, RunRepo, StepNode } from './types.js';
+import type { ArtifactRecord, FlowRun, JobAnswer, JobDecision, JobRemaining, JobState, LostCommits, MergeReview, PushStatus, RepoMerge, RepoPush, RunRepo, StepNode } from './types.js';
 import type { CommitLine } from './worktree.js';
 
 export const PUSH_NAME: Record<PushStatus, string> = { none: '푸시 안 함', unread: '확인 못 함', pushed: '올라감', not_pushed: '올라가지 않음' };
 
 /** The state of a push in words. That the run itself has nothing to push there must not hide what is there without an approval. */
-function pushState(status: PushStatus, unapproved: number): string {
+export function pushState(status: PushStatus, unapproved: number): string {
   if (unapproved === 0) return PUSH_NAME[status];
   const there = `승인하지 않은 커밋 ${unapproved}개가 올라가 있음`;
   return status === 'none' ? there : `${PUSH_NAME[status]}, ${there}`;
+}
+
+/** How many commits are on the remote of a repository without an approval. What a person let be at a stop is in the push state after it again. */
+export function unapprovedCount(run: FlowRun, repoId: string): number {
+  const jobs = run.definition.nodes.flatMap(({ id }) => run.steps[id]?.job ?? []);
+  const found = jobs.flatMap(({ unapproved, push = [] }) => [...(unapproved?.[repoId] ?? []), ...push.flatMap((one) => (one.repoId === repoId ? one.unapproved ?? [] : []))]);
+  return new Set(found.map(({ hash }) => hash)).size;
 }
 
 export function pushLine({ repoId, status, head, remote, error, unapproved = [] }: RepoPush): string {
@@ -23,6 +32,30 @@ export function pushLine({ repoId, status, head, remote, error, unapproved = [] 
 }
 
 export const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+const LABEL_MAX = 40;
+const graphemes = new Intl.Segmenter();
+
+export function clip(text: string): string {
+  if (text.length <= LABEL_MAX) return text;
+  let kept = '';
+  for (const { segment } of graphemes.segment(text)) {
+    if (kept.length + segment.length > LABEL_MAX - 1) break;
+    kept += segment;
+  }
+  return `${kept}…`;
+}
+
+/** With the start of the detail as its name, where the AI gave none and the kind tells nothing */
+export function named(todo: JobRemaining): JobRemaining {
+  if (oneLine(todo.label)) return todo;
+  const detail = oneLine(todo.detail);
+  if (todo.kind !== 'other' || !detail) return { ...todo, label: '' };
+  const label = clip(detail);
+  return { ...todo, label, detail: label === detail ? '' : todo.detail };
+}
+
+export const nameOf = (language: Language, { kind, label }: Pick<JobRemaining, 'kind' | 'label'>) => oneLine(label) || hubText(language, `finish.${kind}`);
 
 export const unreadLines = (push: RepoPush[]) => push.filter(({ status }) => status === 'unread')
   .map(({ repoId, error = '' }) => `- ${repoId}: ${oneLine(error)}`);
@@ -144,7 +177,7 @@ export function jobDocument(run: FlowRun, node: StepNode, lost: LostNow[]): stri
     summary,
     list(asksDecisions(run.definition, node.id) ? '정할 것' : 'AI가 알린 문제', decisions.flatMap(decisionLines)),
     list('사람이 확인할 것', unchecked.map(({ repoId, item, how }) => `- ${oneLine(repoId)}: ${oneLine(item)}${oneLine(how) ? `\n  - 확인 방법: ${oneLine(how)}` : ''}`)),
-    list('남은 일', remaining.map(({ repoId, label, detail }) => `- ${oneLine(repoId)}: ${oneLine(label)}${oneLine(detail) ? ` (${oneLine(detail)})` : ''}`)),
+    list('남은 일', remaining.map(named).map(({ repoId, kind, label, detail }) => `- ${oneLine(repoId)}: ${nameOf('ko', { kind, label })}${oneLine(detail) ? ` (${oneLine(detail)})` : ''}`)),
     list('실행하지 못한 테스트', testLines(answer!, 'not_run')),
     list('통과한 테스트', testLines(answer!, 'pass')),
     list('문서', documents.map(({ title, path: file }) => `- ${oneLine(title)}: ${file.replace(/[\r\n]+/g, ' ')}`)),
@@ -224,7 +257,7 @@ export function pushReport(run: FlowRun, sent: Record<string, CommitLine[]>, los
   const rows = repos.map(({ repoId, target, pushed }) => {
     const { commits, mixed } = own.get(repoId)!;
     const found = checked.find((push) => push.repoId === repoId);
-    const unapproved = all.flatMap((job) => job.unapproved?.[repoId] ?? []).length;
+    const unapproved = unapprovedCount(run, repoId);
     const status = found ? pushState(found.status, unapproved) : isUnchecked || pushed === undefined ? '확인 안 함' : pushState('pushed', unapproved);
     // An approved commit can be behind HEAD, and it can be one of someone else that the run took over.
     const seen = pushed === undefined ? '-' : `${short(pushed)}${found && found.head !== pushed ? ` (확인할 때의 HEAD는 ${short(found.head)})` : ''}`;

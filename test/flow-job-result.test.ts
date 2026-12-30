@@ -36,6 +36,15 @@ describe('the document of an AI task', { concurrency: 4 }, () => {
     }
   });
 
+  test('what is left without a name is named as on the finished screen', async (t) => {
+    const fx = setupJob(t);
+    const remaining = [
+      { repoId: 'be', kind: 'deploy' as const, label: ' ', detail: '병합한 뒤' }, { repoId: 'be', kind: 'other' as const, label: '', detail: '설정을\n켠다' }, { repoId: 'fe', kind: 'other' as const, label: '', detail: '' },
+    ];
+    const doc = jobDocOf(fx, await fx.runTo('test', { job: () => ({ remaining }) }));
+    assert.ok(doc.includes('## 남은 일\n- be: 배포 (병합한 뒤)\n- be: 설정을 켠다\n- fe: 내용 없음'), doc);
+  });
+
   test('a failed test does not fail the step and is first in the document', async (t) => {
     const fx = setupJob(t);
     const run = await fx.runTo('test', { job: () => ({ summary: '합치고 확인했다', ...SAYS }) });
