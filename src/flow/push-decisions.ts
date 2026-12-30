@@ -5,7 +5,7 @@ import { oneLine } from './job-result.js';
 import { asksDecisions, nodesBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { numberRuled } from './kept.js';
 import { isMultiRepo } from './run-repos.js';
-import type { ArtifactRecord, FlowRun, JobAnswer, JobDecision, RuledFinding, StepNode } from './types.js';
+import type { ArtifactRecord, FlowRun, JobAnswer, JobDecision, RuledFinding, SaidAnswer, StepNode } from './types.js';
 
 export type Choices = Record<string, 'fix' | 'keep'>;
 export type Chosen = NonNullable<FlowRun['decisions'][number]['chosen']>[number];
@@ -25,11 +25,11 @@ export function keptForPush(run: FlowRun, nodeId: string): Array<{ ref: string; 
 }
 
 /** The answer with what only the hub can say of its decisions */
-export function settleDecisions(run: FlowRun, node: StepNode, answer: JobAnswer): JobAnswer {
+export function settleDecisions(run: FlowRun, node: StepNode, answer: SaidAnswer): JobAnswer {
   const asks = asksDecisions(run.definition, node.id);
   const kept = asks ? keptForPush(run, node.id) : [];
   const settled = asks ? settledChoices(run).map((_, i) => settledRef(i)) : [];
-  const decisions = (answer.decisions ?? []).map(({ ref, ruled: _ruled, ...said }, i): JobDecision => {
+  const decisions = answer.decisions.map(({ ref, ...said }, i): JobDecision => {
     const refs = refsIn(ref);
     const named = kept.find((one) => refs.includes(one.ref));
     const known = [named?.ref, settled.find((one) => refs.includes(one))].filter((one) => one !== undefined);

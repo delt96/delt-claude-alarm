@@ -295,6 +295,8 @@ export type JobDecision = {
   ref?: string;
   ruled?: { by: RuledFinding['by']; reason?: string; nodeId: string; keptId: string };
 };
+/** As the AI has said it: the hub has not looked at it yet. */
+export type SaidDecision = Omit<JobDecision, 'id' | 'ruled'>;
 export type JobRemaining = { repoId: string; kind: 'deploy' | 'restart' | 'other'; label: string; detail: string };
 
 export type JobAnswer = {
@@ -308,6 +310,7 @@ export type JobAnswer = {
   decisions?: JobDecision[];
   remaining?: JobRemaining[];
 };
+export type SaidAnswer = Omit<JobAnswer, 'decisions'> & { decisions: SaidDecision[] };
 // left: findings of a rejecting review were let be. none: there was nothing to review, or with noReviewer nobody to review it.
 export type MergeReview = { verdict: 'pass' | 'left' | 'none'; findings: number; noReviewer?: true };
 // took: the commits of others, of a step that pushes only. unseen: not there yet at the approval. count and unseen are of all of them,

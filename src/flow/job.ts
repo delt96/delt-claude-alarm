@@ -14,7 +14,9 @@ import {
   BRIEF_HEAD, DONE, STALE, checkFailed, fail, failAttempt, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources,
   repoStop, reposSection, sameThread, save, short, sourceChange, type CallResult, type PauseBody, type SourceStates, type StepContext, type StepOutcome,
 } from './steps.js';
-import type { FlowRun, JobAnswer, JobDecision, JobRemaining, JobState, LostCommits, MergedState, Pause, RepoPush, RunRepo, StepNode, StepState } from './types.js';
+import type {
+  FlowRun, JobAnswer, JobRemaining, JobState, LostCommits, MergedState, Pause, RepoPush, RunRepo, SaidAnswer, SaidDecision, StepNode, StepState,
+} from './types.js';
 import { OWNERSHIP_PROBLEM, type CommitLine, type Ownership } from './worktree.js';
 
 const STRING = { type: 'string' };
@@ -70,16 +72,15 @@ function listIn<K extends string>(value: unknown, ...keys: K[]): Array<Record<K,
   return rows.every((row) => row !== null) ? rows : null;
 }
 
-function parseDecisions(value: unknown): JobDecision[] | null {
+function parseDecisions(value: unknown): SaidDecision[] | null {
   const rows = listIn(value, 'repoId', 'title', 'impact', 'recommend', 'why');
   if (!rows || !rows.every(({ recommend }) => recommend === 'fix' || recommend === 'keep')) return null;
   const refs = (value as Array<Record<string, unknown>>).map(({ ref = null }) => ref);
   if (!refs.every((ref) => ref === null || typeof ref === 'string')) return null;
-  // Without an id until settleDecisions gives it one.
-  return rows.map((row, i) => ({ ...row, ...(refs[i] !== null && { ref: refs[i] }) })) as JobDecision[];
+  return rows.map((row, i) => ({ ...row, ...(refs[i] !== null && { ref: refs[i] }) })) as SaidDecision[];
 }
 
-export function parseJob(value: unknown): JobAnswer | null {
+export function parseJob(value: unknown): SaidAnswer | null {
   if (!isRecord(value)) return null;
   const { status, summary, reason = null } = value;
   if ((status !== 'done' && status !== 'stopped') || typeof summary !== 'string' || (reason !== null && typeof reason !== 'string')) return null;
