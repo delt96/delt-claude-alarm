@@ -30,7 +30,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { isPhotoUpload } from './auth.js';
 import { FlowNotices, type FlowNotice } from './flow-notices.js';
 import type { RulingPicks, RulingSpot } from './ruling-message.js';
-import type { RoutineFailure, RoutineFlow, RoutineResult, RoutineSeen, RoutineSpot } from './telegram-doc.js';
+import type { RoutineFailure, RoutineFlow, RoutineResult, RoutineSpot } from './telegram-doc.js';
 import type { RulingFlow } from './telegram-rulings.js';
 
 type FlowUpdate = Extract<ChannelMessage, { type: 'flow_run' }>;
@@ -498,7 +498,7 @@ export class FlowManager implements RulingFlow, RoutineFlow {
     }
   }
 
-  async approve(spot: RoutineSpot, { artifactVersion, seen }: { artifactVersion: number; seen?: RoutineSeen }): Promise<RoutineResult> {
+  async approve(spot: RoutineSpot, { artifactVersion, seen, choices }: Parameters<RoutineFlow['approve']>[1]): Promise<RoutineResult> {
     const { runId, nodeId, visit } = spot;
     return this.atStop(spot, 'approve', (run) => {
       const push = pushJobAfter(run.definition, nodeId) !== null;
@@ -506,14 +506,14 @@ export class FlowManager implements RulingFlow, RoutineFlow {
       if (push && !runRepos(run).every(({ repoId }) => seen?.[repoId]?.targetId)) {
         throw new FlowError('conflict', '푸시 대상을 확인하지 못한 저장소가 있어 승인할 수 없음');
       }
-      return this.engine.decide(runId, { nodeId, visit, action: 'approve', artifactVersion, ...(push && { seen }), via: 'telegram' });
+      return this.engine.decide(runId, { nodeId, visit, action: 'approve', artifactVersion, ...(push && { seen }), ...(choices && { choices }), via: 'telegram' });
     }, (why) => (why === 'changed' ? CHANGED_SINCE : undefined));
   }
 
-  async reject(spot: RoutineSpot, { artifactVersion, comment, reworkTo }: { artifactVersion: number; comment: string; reworkTo: string }): Promise<RoutineResult> {
+  async reject(spot: RoutineSpot, input: Parameters<RoutineFlow['reject']>[1]): Promise<RoutineResult> {
     const { runId, nodeId, visit } = spot;
     return this.atStop(spot, 'approve',
-      () => this.engine.decide(runId, { nodeId, visit, action: 'reject', artifactVersion, comment, reworkTo, via: 'telegram' }));
+      () => this.engine.decide(runId, { nodeId, visit, action: 'reject', ...input, via: 'telegram' }));
   }
 
   async retest(spot: RoutineSpot): Promise<RoutineResult> {

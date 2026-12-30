@@ -1,26 +1,35 @@
-import { mainPath, stepName } from '../flow/definition.js';
-import { canReworkTo, pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
+import { mainPath, reviewTargetOf, stepName } from '../flow/definition.js';
+import { canReworkTo, nodesBefore, pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
+import { decisionsAt, jobArtifact, keptForPush, type Choices } from '../flow/push-decisions.js';
 import type { PushPreview } from '../flow/push-preview.js';
 import { isMultiRepo, runRepos } from '../flow/run-repos.js';
-import type { FlowRun, JobAnswer, StepKind } from '../flow/types.js';
+import type { FlowRun, JobAnswer, JobDecision, RuledFinding, StepKind } from '../flow/types.js';
 import { hubText, repoLabel, type HubTextKey } from '../shared/hub-text.js';
 import type { Language } from '../shared/language.js';
 import { routineName } from './flow-notices.js';
 import { cutMarkdown, documentName, escapeHtml, pagesOf, visibleLength, type Keyboard } from './telegram-doc.js';
 
 export type ApprovalSheet = { token: string; gen: number; nodeId: string; artifactId: string; artifactVersion: number };
-export type DocView = { at: 'start' } | { at: 'full'; page: number };
+export type DocView = { at: 'start'; choices?: Choices } | { at: 'full'; page: number };
+// choices: of a push only, by the id of what there is to decide. Those of pick and start can still lack some.
 export type ApprovalView =
   | DocView
+  | { at: 'pick'; index: number; choices: Choices }
+  | { at: 'picked'; choices: Choices }
+  | { at: 'more'; page: number; choices?: Choices }
   | { at: 'confirm_push' }
   | { at: 'confirm_retest' }
   | { at: 'reject_pick' }
   | { at: 'reject_input'; reworkTo: string }
   | { at: 'reject_confirm'; reworkTo: string; confirmMessageId: number };
-// ok approves a document at once and only opens the confirmation of a push. The c_ actions are the second presses.
+// ok approves a document at once and only opens the confirmation of a push. go does so where there is something to decide, with the
+// choices so far and the recommendation for the rest. The c_ actions are the second presses: c_pick sends back what is to be fixed.
 // cancel and again are on the message that confirms a rejection, the others on the approval message.
 export type ApprovalAction =
   | 'ok' | 'c_ok' | 'retest' | 'c_retest' | 'fix' | 'c_fix' | 'again' | 'cancel' | 'back' | 'full' | 'file' | 'nop' | 'reread' | 'resend'
+  | 'go' | 'pick' | 'more' | 'c_pick'
+  | { choose: number; as: 'fix' | 'keep' } // the place among what there is to decide, as for decision
+  | { decision: number }
   | { page: number }
   | { step: number }; // the place in reworkSteps
 export type BlockReason = 'truncated' | 'remoteUnread' | 'targetUnknown' | 'unfinished' | 'previewFailed';
@@ -37,6 +46,7 @@ export type ApprovalEnd = { unsent?: true } & (
 
 export const APPROVAL_TEXT = {
   waitingPush: ['반영(푸시) 승인을 기다립니다', 'Waiting for your approval to push'],
+  decidePush: ['반영하기 전에 정할 것 {n}건', 'Decide before pushing: {n}'],
   priorDoc: ['이전 문서', 'Earlier document'],
 
   approve: ['승인', 'Approve'],
@@ -49,6 +59,11 @@ export const APPROVAL_TEXT = {
   approvePush: ['반영 승인', 'Approve push'],
   approvePushSure: ['반영 승인 확정', 'Yes, approve push'],
   reread: ['다시 읽기', 'Read again'],
+  go: ['추천대로 진행', 'Go with the recommendations'],
+  goChosen: ['고른 대로 진행', 'Go with your choices'],
+  pick: ['하나씩 고르기', 'Choose one by one'],
+  more: ['자세히 보기', 'Details'],
+  fixChosen: ['{n}건 고치고 다시 확인', 'Fix {n} and check again'],
   retest: ['최신 main 받아 다시 테스트', 'Merge latest main and test'],
   retestSure: ['다시 테스트', 'Test again'],
   back: ['돌아가기', 'Back'],
@@ -79,6 +94,18 @@ export const APPROVAL_TEXT = {
   'block.unfinished': ['커밋하지 않은 변경이나 끝나지 않은 병합이 있는 저장소: {repos}', 'Uncommitted changes or an unfinished merge: {repos}'],
   'block.previewFailed': ['푸시할 내용을 읽지 못했습니다', 'What would be pushed could not be read'],
 
+  'choice.fix': ['고친 뒤 반영', 'Fix, then push'],
+  'choice.keep': ['그대로 반영', 'Push as it is'],
+  recommended: ['{choice} (추천)', '{choice} (recommended)'],
+  advice: ['추천: {choice}. {why}', 'Recommended: {choice}. {why}'],
+  chosen: ['고른 것: {choice}', 'Your choice: {choice}'],
+  ruledByYou: ['내가 두기로 했음', 'You let it be'],
+  ruledByConductor: ['지휘자는 두기로 했음', 'The conductor let it be'],
+  ruledByReviewer: ['검토자는 두기로 했음', 'The reviewer let it be'],
+  decisionCut: ['내용이 길어 일부를 생략했습니다. 전체는 대시보드에서 확인하세요.', 'Part of it is left out. See all of it in the dashboard.'],
+  fixList: ['고칠 문제 {n}건', 'To be fixed: {n}'],
+  keepList: ['그대로 두는 문제 {n}건', 'Left as they are: {n}'],
+
   lapsed: ['승인을 거둔 이유', 'Approval taken back'],
   asked: ['AI가 멈췄을 때', 'When the AI stopped'],
   askedDone: ['앞 호출의 결과', 'Result of the call before'],
@@ -96,6 +123,10 @@ export const APPROVAL_TEXT = {
   revivedTitle: ['원격에서 사라졌던 커밋', 'Were gone from the remote'],
   newTitle: ['원격의 새 커밋', 'New on the remote'],
 
+  found: ['확인한 것', 'Checked'],
+  tested: ['테스트 {n}개 항목 통과, {failed}개 실패', 'Tests: {n} passed, {failed} failed'],
+  keptFindings: ['최종 검토에서 고치지 않기로 한 지적 {n}건', 'Findings of the final review let be: {n}'],
+  docs: ['문서', 'Documents'],
   tests: ['테스트', 'Tests'],
   failedTests: ['❌ 실패 {n}개', '❌ Failed: {n}'],
   unknownTests: ['❔ 실행하지 못했거나 확인할 항목 {n}개', '❔ Not run or to be checked: {n}'],
@@ -116,6 +147,7 @@ export const APPROVAL_TEXT = {
   reviewLeft: ['지적 {n}건 남긴 채 진행', 'went on with findings left: {n}'],
 
   sureQuestion: ['정말 반영(푸시)을 승인할까요?', 'Really approve the push?'],
+  fixQuestion: ['{n}건 고치고 다시 확인할까요?', 'Fix {n} and check again?'],
   retestQuestion: ['최신 main을 받아 다시 테스트할까요? ({step} 단계로 되돌아갑니다)', 'Merge the latest main and test again? (The run goes back to the {step} step)'],
   pickQuestion: ['어느 단계로 되돌릴까요?', 'Which step should it go back to?'],
   target: ['되돌릴 단계: {step}', 'Back to: {step}'],
@@ -164,7 +196,7 @@ export type ApprovalNotice =
 type TextKey = keyof typeof APPROVAL_TEXT;
 type Params = Record<string, string | number>;
 
-function text(language: Language, key: TextKey, params: Params = {}): string {
+export function text(language: Language, key: TextKey, params: Params = {}): string {
   const template = APPROVAL_TEXT[key][language === 'ko' ? 0 : 1];
   return template.replace(/\{(\w+)\}/g, (whole, name: string) => (Object.hasOwn(params, name) ? String(params[name]) : whole));
 }
@@ -174,20 +206,20 @@ export function approvalText(language: Language, key: ApprovalNotice): string {
 }
 
 // Every limit here counts plain characters, which is what Telegram counts of the escaped text.
-const LIMIT = 4000;
+export const LIMIT = 4000;
 const NAME_CUT = 100;
 const NAMES_CUT = 300;
 const REASON_CUT = 300;
-const REASON_ROOM = REASON_CUT + 2;
+export const REASON_ROOM = REASON_CUT + 2;
 const EXCERPT_CUT = 2000;
 const STEPS_CUT = 1000;
 // What one line may take once not everything fits, so that the lines after it still show.
-const LINE_CUT = 200;
+export const LINE_CUT = 200;
 const HASH_SHOWN = 8;
 
 const graphemes = new Intl.Segmenter();
 
-function clip(value: string, max: number): string {
+export function clip(value: string, max: number): string {
   if (value.length <= max) return value;
   let kept = '';
   for (const { segment } of graphemes.segment(value)) {
@@ -198,7 +230,7 @@ function clip(value: string, max: number): string {
 }
 
 const flat = (value: string) => value.replace(/\s+/g, ' ').trim();
-const oneLine = (value: string, max = NAME_CUT) => clip(flat(value), max);
+export const oneLine = (value: string, max = NAME_CUT) => clip(flat(value), max);
 const listed = (values: string[]) => oneLine(values.join(', '), NAMES_CUT);
 
 const nodeOf = (run: FlowRun, nodeId: string) => run.definition.nodes.find((node) => node.id === nodeId);
@@ -213,9 +245,10 @@ const pushes = (run: FlowRun, nodeId: string) => pushJobAfter(run.definition, no
 
 type Saved = Pick<ApprovalSheet, 'nodeId' | 'artifactId' | 'artifactVersion'>;
 
-function headOf(run: FlowRun, saved: Saved, language: Language, waiting: boolean): string {
+export function headOf(run: FlowRun, saved: Saved, language: Language, waiting: boolean, decisions = 0): string {
   const repo = repoLabel(language, { repoId: run.repoId, repoIds: runRepos(run).map((r) => r.repoId), repoGroupName: run.repoGroupName });
-  const status = pushes(run, saved.nodeId) ? text(language, 'waitingPush') : hubText(language, 'routine.approve');
+  const usual = pushes(run, saved.nodeId) ? text(language, 'waitingPush') : hubText(language, 'routine.approve');
+  const status = decisions > 0 ? text(language, 'decidePush', { n: decisions }) : usual;
   const title = `[${oneLine(routineName(language, run))}]${waiting ? ` ${status}` : ''}`;
   const artifact = artifactOf(run, saved.artifactId);
   const document = artifact && `${artifact.kind === 'prior' ? text(language, 'priorDoc') : oneLine(stepOf(run, artifact.nodeId))} v${saved.artifactVersion}`;
@@ -223,7 +256,7 @@ function headOf(run: FlowRun, saved: Saved, language: Language, waiting: boolean
   return `<b>${escapeHtml(title)}</b>\n${escapeHtml(about)}`;
 }
 
-type Block = { title?: string; lines: string[] };
+export type Block = { title?: string; lines: string[] };
 
 // Whole lines only, so that no tag or escape is ever cut in two.
 function fill(blocks: Block[], room: number, lineCut: number): { parts: string[]; cut: boolean } {
@@ -252,7 +285,7 @@ function fill(blocks: Block[], room: number, lineCut: number): { parts: string[]
 }
 
 /** top is never cut. The rest is shown whole if it fits in room, and line by line from the start otherwise. */
-function fit(top: string[], blocks: Block[], room: number, language: Language): { parts: string[]; cut: boolean } {
+export function fit(top: string[], blocks: Block[], room: number, language: Language): { parts: string[]; cut: boolean } {
   const left = room - top.reduce((sum, part) => sum + visibleLength(part) + 2, -2);
   const whole = fill(blocks, left, Infinity);
   if (!whole.cut) return { parts: [...top, ...whole.parts], cut: false };
@@ -260,10 +293,20 @@ function fit(top: string[], blocks: Block[], room: number, language: Language): 
   return { parts: [...top, ...fill(blocks, left - mark.length - 2, LINE_CUT).parts, escapeHtml(mark)], cut: true };
 }
 
-const buttonOf = (sheet: ApprovalSheet) => (label: string, action: string) => ({ text: label, callback_data: `ra:${sheet.token}:${sheet.gen}:${action}` });
+export const buttonOf = (sheet: ApprovalSheet) => (label: string, action: string) => ({ text: label, callback_data: `ra:${sheet.token}:${sheet.gen}:${action}` });
+
+/** The row that turns pages. to: the action that opens one; without a next page there is no button for it. */
+export function turnRow(sheet: ApprovalSheet, page: number, pages: number, to: 'p' | 'q', language: Language, hasNext = page < pages - 1): Keyboard[number] {
+  const button = buttonOf(sheet);
+  return [
+    ...(page > 0 ? [button(`◀ ${text(language, 'prev')}`, `${to}:${page - 1}`)] : []),
+    button(`${page + 1}/${pages}`, 'nop'),
+    ...(hasNext ? [button(`${text(language, 'next')} ▶`, `${to}:${page + 1}`)] : []),
+  ];
+}
 
 /** What the reviews before this approval came to, over the same range as reviewHistory of the dashboard. */
-function reviewLines(run: FlowRun, sheet: ApprovalSheet, language: Language): string[] {
+export function reviewLines(run: FlowRun, sheet: ApprovalSheet, language: Language): string[] {
   const work = artifactOf(run, sheet.artifactId);
   if (!work) return [];
   const path = mainPath(run.definition);
@@ -312,10 +355,7 @@ export function drawDoc(run: FlowRun, sheet: ApprovalSheet, markdown: string | n
     if (markdown === null) return { html: `${head}\n\n${text(language, 'noDocument')}`, keyboard: [toStart] };
     const pages = pagesOf(markdown);
     const page = Math.min(Math.max(view.page, 0), pages.length - 1);
-    const turn = [button(`${page + 1}/${pages.length}`, 'nop')];
-    if (page > 0) turn.unshift(button(`◀ ${text(language, 'prev')}`, `p:${page - 1}`));
-    if (page < pages.length - 1) turn.push(button(`${text(language, 'next')} ▶`, `p:${page + 1}`));
-    return { html: `${head}\n\n${pages[page]}`, keyboard: [turn, toStart] };
+    return { html: `${head}\n\n${pages[page]}`, keyboard: [turnRow(sheet, page, pages.length, 'p', language), toStart] };
   }
 
   const keyboard: Keyboard = [
@@ -371,7 +411,8 @@ function statusText(repo: Repo, language: Language): string {
 // Not shortened here: a push target that does not fit whole has to reach fit, which then blocks the approval.
 const repoTitle = ({ repoId, target }: Repo) => `${flat(repoId)} → ${flat(`${target.remote}/${target.branch}`)}`;
 
-function repoBlock(repo: Repo, language: Language): Block {
+/** Every commit of a repository. The message itself only counts them. */
+export function commitBlock(repo: Repo, language: Language): Block {
   const part = (title: TextKey, commits: Repo['commits']) => (commits.length > 0 ? [`${text(language, title)}:`, ...commitLines(commits)] : []);
   return {
     title: repoTitle(repo),
@@ -400,8 +441,9 @@ function cautionLines(preview: PushPreview, language: Language): string[] {
 }
 
 type Test = JobAnswer['tests'][number];
+type Row = { name: string; note: string };
 
-function testGroups(run: FlowRun, { tests, unchecked }: Pick<JobAnswer, 'tests' | 'unchecked'>, language: Language) {
+export function testGroups(run: FlowRun, { tests, unchecked }: Pick<JobAnswer, 'tests' | 'unchecked'>, language: Language) {
   const nameOf = (repoId: string, name: string) => `· ${isMultiRepo(run) ? `${repoId}: ` : ''}${name}`;
   const of = (wanted: Test['result']) => tests.filter((test) => test.result === wanted);
   const rowOf = ({ repoId, name, note }: Test) => ({ name: nameOf(repoId, name), note: note.trim() });
@@ -411,17 +453,18 @@ function testGroups(run: FlowRun, { tests, unchecked }: Pick<JobAnswer, 'tests' 
       ...of('not_run').map(rowOf),
       ...unchecked.map(({ repoId, item, how }) => ({ name: nameOf(repoId, item), note: how.trim() && text(language, 'how', { how }) })),
     ],
-    passed: of('pass').map(({ repoId, name }) => nameOf(repoId, name).slice(2)),
+    passed: of('pass').map(rowOf),
   };
 }
 
 const withNote = ({ name, note }: { name: string; note: string }) => (note ? `${name} (${note})` : name);
 
-function testLines({ failed, unknown, passed }: ReturnType<typeof testGroups>, language: Language): string[] {
+/** Those that failed or were not run are named wherever tests are told of. isWhole: those that passed too. */
+export function testLines({ failed, unknown, passed }: Pick<ReturnType<typeof testGroups>, 'failed' | 'unknown'> & { passed: Row[] }, language: Language, isWhole = false): string[] {
   return [
     ...(failed.length > 0 ? [text(language, 'failedTests', { n: failed.length }), ...failed.map(withNote)] : []),
     ...(unknown.length > 0 ? [text(language, 'unknownTests', { n: unknown.length }), ...unknown.map(withNote)] : []),
-    ...(passed.length > 0 ? [text(language, 'passedTests', { n: passed.length }), passed.join(', ')] : []),
+    ...(passed.length > 0 ? [text(language, 'passedTests', { n: passed.length }), ...(isWhole ? passed.map(withNote) : [])] : []),
   ];
 }
 
@@ -442,25 +485,48 @@ function reviewResult({ verdict, findings, noReviewer }: NonNullable<PushPreview
   return text(language, findings > 0 ? 'reviewPassWith' : 'reviewPass', { n: findings });
 }
 
-function resultBlocks(run: FlowRun, preview: PushPreview, language: Language): Block[] {
-  const { result, retest } = preview;
-  if (!result) return [{ title: text(language, 'tests'), lines: untestedLines(run, retest, language) }];
-  const tests = testLines(testGroups(run, result.answer, language), language);
+/** What the step that merges and tests came to. It is in the run too, so it is there where the remotes could not be read. */
+export const resultOf = (run: FlowRun, nodeId: string, preview: PushPreview | null): PushPreview['result'] => {
+  if (preview) return preview.result;
+  const testedIn = retestJobBefore(run.definition, nodeId);
+  return testedIn === null ? null : jobArtifact(run, testedIn)?.job ?? null;
+};
 
+/** What was merged, and what the review of that came to */
+export function mergeLines(run: FlowRun, { merges, review }: NonNullable<PushPreview['result']>, language: Language): string[] {
   // Without merges the hub has not looked at the work yet.
-  const { merges, review } = result;
-  const reviewed = merges && review ? reviewResult(review, language) : '';
-  const rows = !merges ? [] : runRepos(run).map(({ repoId }) => {
+  if (!merges) return [];
+  const reviewed = review ? reviewResult(review, language) : '';
+  const rows = runRepos(run).map(({ repoId }) => {
     const { merged = false, conflicts = 0 } = merges.find((one) => one.repoId === repoId) ?? {};
     const solved = conflicts > 0 ? [text(language, 'solved', { n: conflicts }), reviewed].filter(Boolean).join(', ')
       : text(language, merged ? 'noConflict' : 'nothingMerged');
     return `${oneLine(repoId)}: ${solved}`;
   });
-  if (reviewed && !merges!.some(({ conflicts }) => conflicts > 0)) rows.push(text(language, 'moreChanged', { review: reviewed }));
-  return [
-    { title: text(language, 'tests'), lines: tests.length > 0 ? tests : [text(language, 'noTests')] },
-    { title: text(language, 'main'), lines: rows },
+  if (reviewed && !merges.some(({ conflicts }) => conflicts > 0)) rows.push(text(language, 'moreChanged', { review: reviewed }));
+  return rows;
+}
+
+/** Of what was merged and tested, what speaks against the push */
+function mainBlock(run: FlowRun, nodeId: string, result: PushPreview['result'], language: Language): Block {
+  const isAgainst = result?.review?.verdict === 'left' || result?.review?.noReviewer === true;
+  const lines = !result ? untestedLines(run, retestJobBefore(run.definition, nodeId), language) : isAgainst ? mergeLines(run, result, language) : [];
+  return { title: text(language, 'main'), lines };
+}
+
+/** What failed or was not run, and one line of numbers for the rest */
+function checkedBlock(run: FlowRun, nodeId: string, preview: PushPreview | null, result: PushPreview['result'], language: Language): Block {
+  const groups = testGroups(run, result?.answer ?? { tests: [], unchecked: [] }, language);
+  const [passed, failed] = [groups.passed.length, groups.failed.length];
+  const conflicts = (result?.merges ?? []).reduce((sum, merge) => sum + merge.conflicts, 0);
+  const isReviewed = nodesBefore(run.definition, nodeId).some((node) => node.kind === 'review' && reviewTargetOf(run.definition, node) === 'diff');
+  const numbers = [
+    passed + failed === 0 ? text(language, 'noTests') : text(language, 'tested', { n: passed, failed }),
+    ...(result?.merges?.length ? [conflicts > 0 ? text(language, 'solved', { n: conflicts }) : text(language, 'noConflict')] : []),
+    ...(preview ? [text(language, 'commitCount', { n: preview.repos.filter(goesUp).reduce((sum, repo) => sum + sizeOf(repo), 0) })] : []),
+    ...(isReviewed ? [text(language, 'keptFindings', { n: keptForPush(run, nodeId).length })] : []),
   ];
+  return { title: text(language, 'found'), lines: [...testLines({ ...groups, passed: [] }, language), numbers.join(' · ')] };
 }
 
 /** The hub's own taking back of this approval, while nothing has been decided on the step since */
@@ -470,7 +536,7 @@ function lapseOf(run: FlowRun, nodeId: string): FlowRun['decisions'][number] | u
 }
 
 /** What the AI of the push had said last. The step has it no more, so nothing else tells of a test that failed there. */
-function askedLast(run: FlowRun, nodeId: string, language: Language) {
+export function askedLast(run: FlowRun, nodeId: string, language: Language) {
   const asked = lapseOf(run, nodeId)?.asked;
   if (!asked) return null;
   const { reason, tests } = asked;
@@ -505,57 +571,114 @@ function blockersOf(preview: PushPreview | null): Array<{ code: BlockReason; rep
   ].filter(({ repos }) => repos.length > 0);
 }
 
+const RULED_BY: Record<RuledFinding['by'], TextKey> = { 사람: 'ruledByYou', 지휘자: 'ruledByConductor', 검토자: 'ruledByReviewer' };
+
+export const toDecide = (run: FlowRun, nodeId: string): JobDecision[] => decisionsAt(run, nodeId)?.items ?? [];
+export const choiceText = (language: Language, choice: Choices[string]): string => text(language, `choice.${choice}`);
+
+/** A problem to decide, in the words of the dashboard */
+export function decisionText(run: FlowRun, { repoId, title, impact, recommend, why, ruled }: JobDecision, language: Language) {
+  return {
+    title: flat(isMultiRepo(run) ? `${repoId}: ${title}` : title),
+    impact: impact.trim(),
+    advice: text(language, 'advice', { choice: choiceText(language, recommend), why: flat(why) }).trim(),
+    ruled: ruled ? [text(language, RULED_BY[ruled.by]), flat(ruled.reason ?? '')].filter(Boolean).join(': ') : '',
+  };
+}
+
+/** The titles of problems below their number */
+export const problemLines = (run: FlowRun, key: 'fixList' | 'keepList', items: JobDecision[], language: Language, isNamed = true): string[] =>
+  (items.length === 0 ? [] : [
+    text(language, key, { n: items.length }), ...(isNamed ? items.map((item) => `· ${oneLine(decisionText(run, item, language).title, LINE_CUT)}`) : []),
+  ]);
+
+/** What there is to decide, for the first screen. spare: the room to leave free, so that what was chosen does not change what fits. */
+function decisionBlocks(run: FlowRun, items: JobDecision[], choices: Choices, language: Language): { blocks: Array<Required<Block>>; spare: number } {
+  const chosenText = (choice: Choices[string]) => text(language, 'chosen', { choice: choiceText(language, choice) });
+  const most = Math.max(chosenText('fix').length, chosenText('keep').length) + 1;
+  let spare = 0;
+  const blocks = items.map((item, i) => {
+    const { title, impact, advice, ruled } = decisionText(run, item, language);
+    const chosen = Object.hasOwn(choices, item.id) ? [chosenText(choices[item.id])] : [];
+    spare += most - (chosen.length > 0 ? chosen[0].length + 1 : 0);
+    return { title: `${i + 1}. ${title}`, lines: [...(impact ? [impact] : []), advice, ...(ruled ? [ruled] : []), ...chosen] };
+  });
+  return { blocks, spare };
+}
+
 export type PushOptions = {
   moved?: string[]; // Repositories whose remote has another address than before.
   reason?: string; // Why the last press did not approve, shown at the end.
+  choices?: Choices; // What was chosen so far of what there is to decide.
 };
 
 // It stands where nothing is cut, so its list is shortened here and the caller is told.
-function movedWarning(moved: string[], language: Language): { lines: string[]; cut: boolean } {
+export function movedWarning(moved: string[], language: Language): { lines: string[]; cut: boolean } {
   const all = flat(moved.join(', '));
   const repos = clip(all, NAMES_CUT);
   return { lines: moved.length > 0 ? [escapeHtml(text(language, 'moved', { repos }))] : [], cut: repos !== all };
 }
-const reasonLines = (reason: string | undefined) => (reason ? [escapeHtml(clip(reason, REASON_CUT))] : []);
+export const reasonLines = (reason: string | undefined) => (reason ? [escapeHtml(clip(reason, REASON_CUT))] : []);
 
 /**
- * The approval before a push. preview: null where it could not be read. canApprove is false, and the button that approves is left
- * out, unless all of it is shown and every remote and push target is known.
+ * The approval before a push, in the order of the dashboard. preview: null where it could not be read. canApprove is false unless all of
+ * it is shown and every remote and push target is known. Then the button that approves is left out, and where something is to be decided
+ * and does not fit whole, also the one that goes on without a look at each. blocked: the reasons, as they are shown.
  */
-export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPreview | null, language: Language, { moved = [], reason }: PushOptions = {}) {
+export function drawPush(run: FlowRun, sheet: ApprovalSheet, preview: PushPreview | null, language: Language, { moved = [], reason, choices = {} }: PushOptions = {}) {
   const button = buttonOf(sheet);
+  const { nodeId } = sheet;
+  const items = toDecide(run, nodeId);
   const blockers = blockersOf(preview);
+  const result = resultOf(run, nodeId, preview);
+  const decisions = decisionBlocks(run, items, choices, language);
   const blocks: Block[] = [
-    ...againBlocks(run, sheet.nodeId, language),
-    ...(preview ? [{ lines: cautionLines(preview, language) }, ...preview.repos.map((repo) => repoBlock(repo, language)), ...resultBlocks(run, preview, language)] : []),
+    ...againBlocks(run, nodeId, language),
+    { lines: preview ? cautionLines(preview, language) : [] },
+    mainBlock(run, nodeId, result, language),
+    ...(preview?.repos ?? []).map((repo) => ({ title: repoTitle(repo), lines: [statusText(repo, language)] })),
+    checkedBlock(run, nodeId, preview, result, language),
   ];
   const warning = movedWarning(moved, language);
-  const compose = (codes: typeof blockers) => {
-    const blocked = codes.length === 0 ? [] : [[
-      text(language, 'blockedHead'),
-      ...codes.map(({ code, repos }) => `· ${text(language, `block.${code}`, { repos: listed(repos) })}`),
-    ].map(escapeHtml).join('\n')];
-    return fit([headOf(run, sheet, language, true), ...warning.lines, ...blocked], blocks, LIMIT - REASON_ROOM, language);
-  };
+  const room = LIMIT - REASON_ROOM - decisions.spare;
+  const blockedBy = (codes: typeof blockers) => (codes.length === 0 ? [] : [[
+    text(language, 'blockedHead'),
+    ...codes.map(({ code, repos }) => `· ${text(language, `block.${code}`, { repos: listed(repos) })}`),
+  ].map(escapeHtml).join('\n')]);
+  const topOf = (codes: typeof blockers) => [headOf(run, sheet, language, true, items.length), ...warning.lines, ...blockedBy(codes)];
+  const whole = decisions.blocks.map(({ title, lines }) => `<b>${escapeHtml(title)}</b>\n${lines.map(escapeHtml).join('\n')}`);
+  const cutCodes: typeof blockers = [{ code: 'truncated', repos: [] }, ...blockers];
+  // Measured with all that can come above and below, so that it stays the same once something else is cut.
+  const isDecisionsCut = whole.length > 0
+    && [...topOf(cutCodes), ...whole, escapeHtml(hubText(language, 'cut'))].reduce((sum, part) => sum + visibleLength(part) + 2, -2) > room;
+  const compose = (codes: typeof blockers) => (isDecisionsCut
+    ? fit(topOf(codes), [...decisions.blocks, ...blocks], room, language) : fit([...topOf(codes), ...whole], blocks, room, language));
 
   let codes = blockers;
   let shown = compose(codes);
-  const truncated = shown.cut || warning.cut;
+  const truncated = isDecisionsCut || shown.cut || warning.cut;
   if (truncated) {
-    codes = [{ code: 'truncated', repos: [] }, ...blockers];
+    codes = cutCodes;
     shown = compose(codes);
   }
   const canApprove = codes.length === 0;
   const fix = button(`✏️ ${text(language, 'fix')}`, 'fix');
-  const keyboard: Keyboard = [canApprove
-    ? [button(`✅ ${text(language, 'approvePush')}`, 'ok'), fix]
-    : [fix, button(`🔄 ${text(language, 'reread')}`, 'reread')]];
-  if (retestJobBefore(run.definition, sheet.nodeId) !== null) keyboard.push([button(`🔁 ${text(language, 'retest')}`, 'retest')]);
-  return { html: [...shown.parts, ...reasonLines(reason)].join('\n\n'), keyboard, truncated, canApprove, blockReason: codes.map(({ code }) => code) };
+  const reread = button(`🔄 ${text(language, 'reread')}`, 'reread');
+  const more = button(`📖 ${text(language, 'more')}`, 'more');
+  const retest = retestJobBefore(run.definition, nodeId) === null ? [] : [[button(`🔁 ${text(language, 'retest')}`, 'retest')]];
+  const go = button(`✅ ${text(language, items.some(({ id }) => Object.hasOwn(choices, id)) ? 'goChosen' : 'go')}`, 'go');
+  const keyboard: Keyboard = items.length > 0
+    ? [[...(isDecisionsCut ? [] : [go]), button(`☑️ ${text(language, 'pick')}`, 'pick')], [more, fix], ...retest, ...(canApprove ? [] : [[reread]])]
+    : [canApprove ? [button(`✅ ${text(language, 'approvePush')}`, 'ok'), fix] : [fix, reread], ...retest, [more]];
+  return {
+    html: [...shown.parts, ...reasonLines(reason)].join('\n\n'), keyboard, truncated, canApprove, blockReason: codes.map(({ code }) => code), blocked: blockedBy(codes),
+  };
 }
 
-/** The second look at a push, drawn from the preview of the first one. */
-export function drawPushConfirm(run: FlowRun, sheet: ApprovalSheet, preview: PushPreview, language: Language, { moved = [], reason }: PushOptions = {}) {
+/** The second look at a push, drawn from the preview of the first one. kept: the problems that are pushed as they are. */
+export function drawPushConfirm(
+  run: FlowRun, sheet: ApprovalSheet, preview: PushPreview, language: Language, { moved = [], reason, kept = [] }: PushOptions & { kept?: JobDecision[] } = {},
+) {
   const button = buttonOf(sheet);
   const top = [headOf(run, sheet, language, true), ...movedWarning(moved, language).lines, escapeHtml(text(language, 'sureQuestion'))];
   const tested = preview.result && testGroups(run, preview.result.answer, language);
@@ -570,6 +693,7 @@ export function drawPushConfirm(run: FlowRun, sheet: ApprovalSheet, preview: Pus
       tests = none ? [text(language, 'noTests')] : against(tested);
     }
     return [
+      { lines: problemLines(run, 'keepList', kept, language, named) },
       { lines: preview.repos.map((repo) => `${repoTitle(repo)}: ${statusText(repo, language)}`) },
       { lines: cautionLines(preview, language) },
       ...(asked ? [{ title: asked.title, lines: against(asked.tests) }] : []),
@@ -618,7 +742,7 @@ export function drawReworkPick(run: FlowRun, sheet: ApprovalSheet, language: Lan
   };
 }
 
-function reworkAbout(run: FlowRun, sheet: ApprovalSheet, reworkTo: string, language: Language): string {
+export function reworkAbout(run: FlowRun, sheet: ApprovalSheet, reworkTo: string, language: Language): string {
   const again = reworkSteps(run, sheet.nodeId).find(({ id }) => id === reworkTo)?.again ?? [];
   const steps = oneLine(again.map((id) => oneLine(stepOf(run, id))).join(' → '), STEPS_CUT);
   return escapeHtml([text(language, 'target', { step: oneLine(stepOf(run, reworkTo)) }), text(language, 'again', { steps })].join('\n'));
@@ -682,9 +806,14 @@ export function drawEnd(run: FlowRun | null, saved: Saved, end: ApprovalEnd, lan
 }
 
 export function readApprovalPress(data: string): { token: string; gen: number; action: ApprovalAction } | null {
-  const match = /^ra:([0-9a-f]{16}):([1-9]\d{0,5}):(?:(ok|c_ok|retest|c_retest|fix|c_fix|again|cancel|back|full|file|nop|reread|resend)|p:(\d{1,4})|s:(\d{1,3}))$/.exec(data);
+  const match = /^ra:([0-9a-f]{16}):([1-9]\d{0,5}):(?:(ok|c_ok|retest|c_retest|fix|c_fix|again|cancel|back|full|file|nop|reread|resend|go|pick|more|c_pick)|p:(\d{1,4})|s:(\d{1,3})|d:(\d{1,3}):([fk])|q:(\d{1,3}))$/.exec(data);
   if (!match) return null;
-  const [, token, gen, word, page, step] = match;
-  const action: ApprovalAction = word ? (word as ApprovalAction) : page !== undefined ? { page: Number(page) } : { step: Number(step) };
-  return { token, gen: Number(gen), action };
+  const [, token, gen, word, page, step, choose, as, decision] = match;
+  const actionOf = (): ApprovalAction => {
+    if (word) return word as ApprovalAction;
+    if (page !== undefined) return { page: Number(page) };
+    if (step !== undefined) return { step: Number(step) };
+    return choose !== undefined ? { choose: Number(choose), as: as === 'f' ? 'fix' : 'keep' } : { decision: Number(decision) };
+  };
+  return { token, gen: Number(gen), action: actionOf() };
 }

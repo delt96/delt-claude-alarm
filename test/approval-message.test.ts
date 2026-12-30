@@ -1,98 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { PushPreview } from '../src/flow/push-preview.js';
-import type { ArtifactRecord, FlowRun, StepNode } from '../src/flow/types.js';
 import {
   APPROVAL_TEXT, approvalText, docFile, drawDoc, drawEnd, drawPush, drawPushConfirm, drawResendFailed, drawResent, drawRetest,
   drawReworkConfirm, drawReworkInput, drawReworkPick, readApprovalPress, reworkSteps,
-  type ApprovalEnd, type ApprovalSheet, type DocView,
+  type ApprovalEnd, type DocView,
 } from '../src/hub/approval-message.js';
-import { visibleLength, type Keyboard } from '../src/hub/telegram-doc.js';
+import {
+  NODES, SHIP, TOKEN, actions, doc, fits, inOrder, labels, previewOf, repoOf, resultOf, reviewDoc, runOf, sheetOf, type Over, type Repo,
+} from './helpers/approval-screens.js';
 
-const TOKEN = '0123456789abcdef';
 const START: DocView = { at: 'start' };
-
-const node = (id: string, kind: StepNode['kind'], label: string, more: Partial<StepNode> = {}): StepNode => ({ id, kind, label, x: 0, y: 0, ...more });
-const NODES: StepNode[] = [
-  node('talk', 'chat', '요구 정리'),
-  node('plan', 'write', '계획 작성'),
-  node('check', 'review', '계획 검토'),
-  node('ok', 'approve', '계획 승인', { approve: { reworkTo: 'plan' } }),
-  node('build', 'implement', '구현'),
-  node('merge', 'job', '합치기·테스트', { job: { push: false } } as Partial<StepNode>),
-  node('ship', 'approve', '반영 승인', { approve: { reworkTo: 'build' } }),
-  node('push', 'job', '반영', { job: { push: true } } as Partial<StepNode>),
-];
-
-const doc = (over: Partial<ArtifactRecord>): ArtifactRecord =>
-  ({ id: 'a1', nodeId: 'plan', version: 2, file: 'x.md', kind: 'plan', active: true, createdAt: 100, ...over });
-const reviewDoc = (id: string, version: number, createdAt: number, verdict: 'pass' | 'reject' | 'skipped', findings = 0, active = true) =>
-  doc({ id, nodeId: 'check', kind: 'doc', version, createdAt, active, review: { verdict, findings, by: ['opus high'] } });
-
-type Over = {
-  nodes?: StepNode[]; artifacts?: ArtifactRecord[]; decisions?: Array<Record<string, unknown>>; steps?: Record<string, unknown>;
-  repoIds?: string[]; defName?: string;
-};
-
-function runOf({ nodes = NODES, artifacts = [doc({})], decisions = [], steps = {}, repoIds = ['repo'], defName = '내 작업 방식' }: Over = {}): FlowRun {
-  return {
-    id: 'run1', defId: 'mine', defName, repoId: repoIds[0], artifacts, decisions, steps, chat: [],
-    ...(repoIds.length > 1 && { repos: repoIds.map((repoId) => ({ repoId })) }),
-    definition: { id: 'mine', name: defName, preset: false, nodes, edges: nodes.slice(1).map((to, i) => ({ from: nodes[i].id, to: to.id, kind: 'next' })) },
-  } as unknown as FlowRun;
-}
-
-const sheetOf = (over: Partial<ApprovalSheet> = {}): ApprovalSheet => ({ token: TOKEN, gen: 1, nodeId: 'ok', artifactId: 'a1', artifactVersion: 2, ...over });
-const SHIP = sheetOf({ nodeId: 'ship' });
-
-type Repo = PushPreview['repos'][number];
-const repoOf = (over: Partial<Repo> = {}): Repo => ({
-  repoId: 'repo', target: { remote: 'origin', branch: 'main' }, head: 'h'.repeat(40), remote: 'r'.repeat(40), status: 'not_pushed', targetId: 't1',
-  commits: [{ hash: '1234567890abcdef', subject: '버튼 추가' }], before: [], newUpstream: [], ...over,
-});
-
-type Result = NonNullable<PushPreview['result']>;
-const resultOf = (over: Partial<Result['answer']> = {}, more: Partial<Result> = {}): Result => ({
-  answer: { status: 'done', summary: '', reason: null, tests: [{ repoId: 'repo', name: '단위 테스트', result: 'pass', note: '' }], unchecked: [], documents: [], ...over },
-  push: [], merges: [{ repoId: 'repo', conflicts: 0, merged: true }], review: { verdict: 'none', findings: 0 }, ...more,
-});
-
-const previewOf = (over: Partial<PushPreview> = {}): PushPreview => ({ pushStep: 'push', retest: 'merge', result: resultOf(), repos: [repoOf()], ...over });
-
-const labels = (keyboard: Keyboard) => keyboard.map((row) => row.map(({ text }) => text));
-const actions = (keyboard: Keyboard) => keyboard.map((row) => row.map(({ callback_data }) => readApprovalPress(callback_data)!.action));
-const fits = ({ html, keyboard }: { html: string; keyboard: Keyboard }, what = '') => {
-  assert.ok(visibleLength(html) <= 4000, `${what} ${visibleLength(html)}`);
-  assert.ok(html.isWellFormed(), what);
-  const open: string[] = [];
-  for (const [, slash, tag] of html.matchAll(/<(\/?)([a-z]+)[^>]*>/g)) {
-    if (slash) assert.equal(open.pop(), tag, what);
-    else open.push(tag);
-  }
-  assert.deepEqual(open, [], what);
-  assert.ok(keyboard.flat().every(({ callback_data }) => Buffer.byteLength(callback_data) <= 64 && readApprovalPress(callback_data)), what);
-};
-const inOrder = (html: string, parts: string[]) => {
-  let from = 0;
-  for (const part of parts) {
-    const at = html.indexOf(part, from);
-    assert.ok(at >= 0, `missing or out of order: ${part}\n${html}`);
-    from = at + part.length;
-  }
-};
-
 const DOC_HEAD = '<b>[내 작업 방식] 승인을 기다립니다</b>\nrepo · 계획 승인 · 계획 작성 v2';
 const PUSH_HEAD = '<b>[내 작업 방식] 반영(푸시) 승인을 기다립니다</b>\nrepo · 반영 승인 · 계획 작성 v2';
 
 test('the callback data names the token, the generation and the action', () => {
-  for (const action of ['ok', 'c_ok', 'retest', 'c_retest', 'fix', 'c_fix', 'again', 'cancel', 'back', 'full', 'file', 'nop', 'reread', 'resend']) {
+  for (const action of ['ok', 'c_ok', 'retest', 'c_retest', 'fix', 'c_fix', 'again', 'cancel', 'back', 'full', 'file', 'nop', 'reread', 'resend', 'go', 'pick', 'more', 'c_pick']) {
     assert.deepEqual(readApprovalPress(`ra:${TOKEN}:3:${action}`), { token: TOKEN, gen: 3, action });
   }
   assert.deepEqual(readApprovalPress(`ra:${TOKEN}:999999:p:9999`), { token: TOKEN, gen: 999999, action: { page: 9999 } });
   assert.deepEqual(readApprovalPress(`ra:${TOKEN}:1:s:0`), { token: TOKEN, gen: 1, action: { step: 0 } });
+  assert.deepEqual(readApprovalPress(`ra:${TOKEN}:1:d:0:f`), { token: TOKEN, gen: 1, action: { choose: 0, as: 'fix' } });
+  assert.deepEqual(readApprovalPress(`ra:${TOKEN}:999999:d:999:k`), { token: TOKEN, gen: 999999, action: { choose: 999, as: 'keep' } });
+  assert.deepEqual(readApprovalPress(`ra:${TOKEN}:1:q:12`), { token: TOKEN, gen: 1, action: { decision: 12 } });
   for (const data of [
     `rc:${TOKEN}:1:ok`, `ra:${TOKEN}:0:ok`, `ra:${TOKEN}:01:ok`, `ra:${TOKEN}:1234567:ok`, `ra:${TOKEN}:ok`, `ra:${TOKEN}:1:send`,
-    `ra:${TOKEN}:1:p:`, `ra:${TOKEN}:1:s:1234`, `ra:${TOKEN}:1:ok:x`, `ra:${TOKEN.slice(1)}:1:ok`, `ra:${TOKEN.toUpperCase()}:1:ok`, '',
+    `ra:${TOKEN}:1:p:`, `ra:${TOKEN}:1:s:1234`, `ra:${TOKEN}:1:d:0`, `ra:${TOKEN}:1:d:0:x`, `ra:${TOKEN}:1:q:`, `ra:${TOKEN}:1:ok:x`, `ra:${TOKEN.slice(1)}:1:ok`, `ra:${TOKEN.toUpperCase()}:1:ok`, '',
   ]) assert.equal(readApprovalPress(data), null, data);
 });
 
@@ -178,7 +110,7 @@ test('the whole document is read page by page and sent as a file', () => {
   assert.deepEqual(docFile(run, sheetOf(), long), { name: '계획 작성-v2.md', content: long });
 });
 
-test('a push shows its targets, commits and test results with the approval in two presses', () => {
+test('a push shows its targets, how many commits, and the test results, with the approval in two presses', () => {
   const repo = repoOf({
     before: [{ hash: 'bbbbbbbbbbbb', subject: '시작 전 커밋' }],
     revived: [{ hash: 'cccccccccccc', subject: '사라졌던 커밋' }],
@@ -196,16 +128,15 @@ test('a push shows its targets, commits and test results with the approval in tw
   assert.ok(screen.html.startsWith(PUSH_HEAD));
   inOrder(screen.html, [
     '⚠️ repo에서 사라졌던 커밋 1개', '⚠️ repo: 시작 전부터 푸시하지 않은 커밋 1개', '⚠️ repo의 원격에 새 커밋 1개',
-    '<b>repo → origin/main</b>\n커밋 3개\n· 12345678 버튼 추가', '시작 전부터 푸시하지 않은 커밋:\n· bbbbbbbb 시작 전 커밋',
-    '원격에서 사라졌던 커밋:\n· cccccccc 사라졌던 커밋', '원격의 새 커밋:\n· dddddddd 남의 커밋',
-    '<b>테스트</b>\n❌ 실패 1개\n· 깨진 것 (&lt;오류&gt;)\n❔ 실행하지 못했거나 확인할 항목 2개\n· 못 돌린 것 (장비 없음)\n· 화면 확인 (확인 방법: 직접 열기)\n✅ 통과 1개\n통과한 것',
-    '<b>최신 main</b>\nrepo: 충돌 없음',
+    '<b>repo → origin/main</b>\n커밋 3개\n\n<b>확인한 것</b>\n❌ 실패 1개\n· 깨진 것 (&lt;오류&gt;)\n❔ 실행하지 못했거나 확인할 항목 2개\n· 못 돌린 것 (장비 없음)\n· 화면 확인 (확인 방법: 직접 열기)',
+    '\n테스트 1개 항목 통과, 1개 실패 · 충돌 없음 · 커밋 3개',
   ]);
+  for (const elsewhere of ['버튼 추가', '시작 전 커밋', '사라졌던 커밋:', '남의 커밋', '통과한 것']) assert.ok(!screen.html.includes(elsewhere), elsewhere);
   assert.equal(screen.canApprove, true);
   assert.equal(screen.truncated, false);
   assert.deepEqual(screen.blockReason, []);
-  assert.deepEqual(labels(screen.keyboard), [['✅ 반영 승인', '✏️ 고칠 점 적기'], ['🔁 최신 main 받아 다시 테스트']]);
-  assert.deepEqual(actions(screen.keyboard), [['ok', 'fix'], ['retest']]);
+  assert.deepEqual(labels(screen.keyboard), [['✅ 반영 승인', '✏️ 고칠 점 적기'], ['🔁 최신 main 받아 다시 테스트'], ['📖 자세히 보기']]);
+  assert.deepEqual(actions(screen.keyboard), [['ok', 'fix'], ['retest'], ['more']]);
   fits(screen);
 });
 
@@ -227,7 +158,7 @@ test('every test names its repository where there are several', () => {
   ];
   const preview = previewOf({ repos: [repoOf({ repoId: 'be' }), repoOf({ repoId: 'fe' })], result: resultOf({ tests, unchecked: [{ repoId: 'be', item: '배치', how: '' }] }) });
   const run = runOf({ repoIds: ['be', 'fe'] });
-  inOrder(drawPush(run, SHIP, preview, 'ko').html, ['❌ 실패 1개\n· be: 통합 테스트', '· fe: 통합 테스트', '· be: 배치', '✅ 통과 1개\nfe: 빌드']);
+  inOrder(drawPush(run, SHIP, preview, 'ko').html, ['❌ 실패 1개\n· be: 통합 테스트', '· fe: 통합 테스트', '· be: 배치', '테스트 1개 항목 통과, 1개 실패']);
   inOrder(drawPushConfirm(run, SHIP, preview, 'ko').html, ['❌ 실패 1개\n· be: 통합 테스트', '· fe: 통합 테스트', '· be: 배치']);
 
   const single = previewOf({ result: resultOf({ tests: [tests[0]] }) });
@@ -251,7 +182,7 @@ test('each reason that blocks the approval has its code and fixed words', () => 
       assert.ok(screen.html.includes(`${line}`), screen.html);
       assert.ok(screen.html.includes('대시보드에서 확인하세요'));
       assert.ok(!screen.html.includes('secret-name'));
-      assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest']]);
+      assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest'], ['more']]);
       fits(screen);
     }
   }
@@ -275,21 +206,20 @@ test('a preview that could not be read offers no approval', () => {
   assert.ok(screen.html.includes('· 푸시할 내용을 읽지 못했습니다'));
   assert.deepEqual(screen.blockReason, ['previewFailed']);
   assert.equal(screen.canApprove, false);
-  assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest']]);
+  assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest'], ['more']]);
   const untested = NODES.filter(({ id }) => id !== 'merge');
-  assert.deepEqual(actions(drawPush(runOf({ nodes: untested }), SHIP, null, 'ko').keyboard), [['fix', 'reread']]);
+  assert.deepEqual(actions(drawPush(runOf({ nodes: untested }), SHIP, null, 'ko').keyboard), [['fix', 'reread'], ['more']]);
 });
 
 test('what does not fit whole blocks the approval', () => {
-  const commits = Array.from({ length: 400 }, (_, i) => ({ hash: `${i}`.padStart(40, '0'), subject: `커밋 제목 ${i} <태그> & 🙂` }));
   const tests = Array.from({ length: 5 }, (_, i) => ({ repoId: 'repo', name: `테스트 ${i}`, result: 'fail' as const, note: '긴 설명 '.repeat(300) }));
-  const passed = Array.from({ length: 500 }, (_, i) => ({ repoId: 'repo', name: `통과 테스트 ${i}`, result: 'pass' as const, note: '' }));
+  const many = Array.from({ length: 400 }, (_, i) => ({ repoId: 'repo', name: `깨진 테스트 ${i} <태그> & 🙂`, result: 'fail' as const, note: '' }));
+  const unchecked = [{ repoId: 'repo', item: '화면 확인', how: '가'.repeat(5000) }];
   const previews = [
-    previewOf({ repos: [repoOf({ commits })] }),
+    previewOf({ result: resultOf({ tests: many }) }),
     previewOf({ result: resultOf({ tests }) }),
-    previewOf({ result: resultOf({ tests: passed }) }),
-    previewOf({ repos: [repoOf({ commits: [{ hash: 'a'.repeat(40), subject: '가'.repeat(5000) }] })] }),
-    previewOf({ repos: [repoOf({ commits, remote: null })] }),
+    previewOf({ result: resultOf({ unchecked }) }),
+    previewOf({ repos: [repoOf({ remote: null })], result: resultOf({ tests: many }) }),
   ];
   for (const [i, preview] of previews.entries()) {
     const screen = drawPush(runOf(), SHIP, preview, 'ko', { reason: '이유 '.repeat(500), moved: ['repo'] });
@@ -298,17 +228,17 @@ test('what does not fit whole blocks the approval', () => {
     assert.equal(screen.blockReason[0], 'truncated');
     inOrder(screen.html, ['원격 주소가 바뀐', '· 내용이 잘림', '…(줄임)', '이유 이유']);
     assert.ok(!actions(screen.keyboard).flat().includes('ok'));
-    assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest']]);
+    assert.deepEqual(actions(screen.keyboard), [['fix', 'reread'], ['retest'], ['more']]);
     fits(screen, String(i));
   }
   // The long notes are shortened, so that every failed test still shows.
   inOrder(drawPush(runOf(), SHIP, previews[1], 'ko').html, ['· 테스트 0', '· 테스트 4']);
-  assert.deepEqual(drawPush(runOf(), SHIP, previews[4], 'ko').blockReason, ['truncated', 'remoteUnread']);
+  assert.deepEqual(drawPush(runOf(), SHIP, previews[3], 'ko').blockReason, ['truncated', 'remoteUnread']);
 });
 
 test('the reason of a failed approval stands at the end and does not change what is cut', () => {
-  const commits = (n: number) => Array.from({ length: n }, (_, i) => ({ hash: `${i}`.padStart(40, '0'), subject: `커밋 ${i}` }));
-  const draw = (n: number, reason?: string) => drawPush(runOf(), SHIP, previewOf({ repos: [repoOf({ commits: commits(n) })] }), 'ko', { reason });
+  const failed = (n: number) => Array.from({ length: n }, (_, i) => testOf(`테스트 ${i}`, 'fail'));
+  const draw = (n: number, reason?: string) => drawPush(runOf(), SHIP, previewOf({ result: resultOf({ tests: failed(n) }) }), 'ko', { reason });
   let most = 1;
   while (!draw(most + 1).truncated) most++;
   const reason = `<저장 실패> ${'가'.repeat(400)}`;
@@ -325,7 +255,7 @@ test('the reason of a failed approval stands at the end and does not change what
 
 test('a push that was not merged or tested says so', () => {
   const none = previewOf({ result: null, retest: null });
-  assert.match(drawPush(runOf(), SHIP, none, 'ko').html, /<b>테스트<\/b>\n합치기·테스트 안 함$/);
+  assert.match(drawPush(runOf(), SHIP, none, 'ko').html, /<b>최신 main<\/b>\n합치기·테스트 안 함\n\n[^]*테스트 결과 없음 · 커밋 1개$/);
   assert.match(drawPushConfirm(runOf(), SHIP, none, 'ko').html, /합치기·테스트 안 함$/);
 
   const steps = { merge: { job: { fix: [{ severity: 'important', title: '빠진 처리', detail: '' }] } } };
@@ -338,9 +268,14 @@ test('a push that was not merged or tested says so', () => {
 
 test('a push shows what the merge and its review came to', () => {
   const solved = resultOf({}, { merges: [{ repoId: 'repo', conflicts: 2, merged: true }], review: { verdict: 'left', findings: 3 } });
-  assert.ok(drawPush(runOf(), SHIP, previewOf({ result: solved }), 'ko').html.includes('repo: 충돌한 파일 2개를 AI가 해결, 지적 3건 남긴 채 진행'));
-  const changed = resultOf({}, { review: { verdict: 'pass', findings: 0 } });
-  inOrder(drawPush(runOf(), SHIP, previewOf({ result: changed }), 'ko').html, ['repo: 충돌 없음', '합치면서 더 고친 내용: 검토 통과']);
+  inOrder(drawPush(runOf(), SHIP, previewOf({ result: solved }), 'ko').html, [
+    '<b>최신 main</b>\nrepo: 충돌한 파일 2개를 AI가 해결, 지적 3건 남긴 채 진행', '<b>확인한 것</b>', '충돌한 파일 2개를 AI가 해결 · 커밋 1개',
+  ]);
+  const unseen = resultOf({}, { review: { verdict: 'none', findings: 0, noReviewer: true } });
+  assert.ok(drawPush(runOf(), SHIP, previewOf({ result: unseen }), 'ko').html.includes('합치면서 더 고친 내용: 검토 안 함'));
+  // One that passed is only counted here.
+  const passed = resultOf({}, { review: { verdict: 'pass', findings: 0 } });
+  assert.ok(!drawPush(runOf(), SHIP, previewOf({ result: passed }), 'ko').html.includes('최신 main'));
 });
 
 test('a push tells why it is asked again and what happened since the tests', () => {
@@ -376,14 +311,14 @@ test('what the AI of the push had said last stands apart from the tests of the s
   inOrder(screen.html, [
     '<b>승인을 거둔 이유</b>\nrepo: HEAD가 바뀜\n\n',
     '<b>AI가 멈췄을 때</b>\n테스트가 &lt;실패&gt;했다.\n계속할까요?\n❌ 실패 1개\n· unit (3 of 40)\n',
-    '❔ 실행하지 못했거나 확인할 항목 1개\n· e2e (브라우저 없음)\n✅ 통과 1개\nlint\n\n',
-    '고쳤다', '<b>테스트</b>\n✅ 통과 1개\n단위 테스트',
+    '❔ 실행하지 못했거나 확인할 항목 1개\n· e2e (브라우저 없음)\n✅ 통과 1개\n\n',
+    '고쳤다', '<b>확인한 것</b>\n테스트 1개 항목 통과, 0개 실패',
   ]);
   assert.equal(screen.canApprove, true);
   fits(screen);
 
   const done = drawPush(lapsedWith({ reason: null, tests: asked.tests }), SHIP, previewOf(), 'ko').html;
-  inOrder(done, ['<b>앞 호출의 결과</b>\n❌ 실패 1개\n· unit (3 of 40)', '<b>테스트</b>']);
+  inOrder(done, ['<b>앞 호출의 결과</b>\n❌ 실패 1개\n· unit (3 of 40)', '<b>확인한 것</b>']);
   assert.ok(!done.includes('승인을 거둔 이유'));
   assert.ok(!done.includes('AI가 멈췄을 때'));
 
@@ -398,7 +333,7 @@ test('the last tests of the push name their repository where there are several',
   const run = lapsedWith(asked, { repoIds: ['be', 'fe'] });
   const result = resultOf({ tests: [testOf('build', 'fail', '', 'be')] });
   const preview = previewOf({ result, repos: [repoOf({ repoId: 'be' }), repoOf({ repoId: 'fe' })] });
-  inOrder(drawPush(run, SHIP, preview, 'ko').html, ['앞 호출의 결과', '실패 1개\n· fe: unit', '1개\n· be: unit', '통과 1개\nfe: unit', '<b>테스트</b>\n❌ 실패 1개\n· be: build']);
+  inOrder(drawPush(run, SHIP, preview, 'ko').html, ['앞 호출의 결과', '실패 1개\n· fe: unit', '1개\n· be: unit', '통과 1개', '<b>확인한 것</b>\n❌ 실패 1개\n· be: build']);
   inOrder(drawPushConfirm(run, SHIP, preview, 'ko').html, ['앞 호출의 결과', '실패 1개\n· fe: unit', '1개\n· be: unit', '<b>테스트</b>\n❌ 실패 1개\n· be: build']);
 });
 
@@ -458,7 +393,7 @@ test('a long push target is shown whole, or blocks the approval', () => {
   assert.deepEqual(blocked.blockReason, ['truncated']);
   assert.ok(!actions(blocked.keyboard).flat().includes('ok'));
   // The title is shortened too, so that it does not take everything after it along.
-  inOrder(blocked.html, ['repo → origin/aaa', '· 12345678 버튼 추가', '단위 테스트', '…(줄임)']);
+  inOrder(blocked.html, ['repo → origin/aaa', '커밋 1개', '테스트 1개 항목 통과', '…(줄임)']);
   fits(blocked);
 });
 
@@ -481,7 +416,7 @@ test('a long list of repositories is shown whole, or blocks the approval', () =>
   assert.equal(moved.truncated, true);
   assert.equal(moved.canApprove, false);
   assert.deepEqual(moved.blockReason, ['truncated']);
-  assert.deepEqual(actions(moved.keyboard), [['fix', 'reread'], ['retest']]);
+  assert.deepEqual(actions(moved.keyboard), [['fix', 'reread'], ['retest'], ['more']]);
   fits(moved);
 
   const few = drawPush(run, SHIP, previewOf({ repos }), 'ko', { moved: repoIds.slice(0, 5) });

@@ -1,3 +1,4 @@
+import type { Choices } from '../flow/push-decisions.js';
 import type { PushPreview } from '../flow/push-preview.js';
 import type { FlowRun } from '../flow/types.js';
 import { linkify } from '../shared/links.js';
@@ -208,8 +209,8 @@ export interface RoutineFlow {
   openRuns(): FlowRun[]; // not finished
   readArtifact(runId: string, artifactId: string): string | null;
   pushPreview(spot: RoutineSpot): Promise<{ ok: true; preview: PushPreview } | RoutineFailure>;
-  approve(spot: RoutineSpot, input: { artifactVersion: number; seen?: RoutineSeen }): Promise<RoutineResult>;
-  reject(spot: RoutineSpot, input: { artifactVersion: number; comment: string; reworkTo: string }): Promise<RoutineResult>;
+  approve(spot: RoutineSpot, input: { artifactVersion: number; seen?: RoutineSeen; choices?: Choices }): Promise<RoutineResult>;
+  reject(spot: RoutineSpot, input: { artifactVersion: number; reworkTo: string } & ({ comment: string } | { choices: Choices })): Promise<RoutineResult>;
   retest(spot: RoutineSpot): Promise<RoutineResult>;
   chatSend(spot: RoutineSpot, text: string, photo?: Buffer): Promise<RoutineResult>;
   chatConfirm(spot: RoutineSpot): Promise<RoutineResult>;

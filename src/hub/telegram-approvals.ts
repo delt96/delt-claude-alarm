@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { stepName } from '../flow/definition.js';
-import { pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
+import { defaultReworkTo, pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
+import { formerChoices, type Choices } from '../flow/push-decisions.js';
 import type { PushPreview } from '../flow/push-preview.js';
 import { runRepos } from '../flow/run-repos.js';
 import { isBlank } from '../flow/text.js';
@@ -11,10 +13,11 @@ import type { Language } from '../shared/language.js';
 import { logger } from '../shared/logger.js';
 import {
   approvalText, docFile, drawDoc, drawEnd, drawPush, drawPushConfirm, drawResendFailed, drawResent, drawRetest, drawReworkConfirm,
-  drawReworkInput, drawReworkPick, readApprovalPress, reworkSteps, type ApprovalAction, type ApprovalEnd, type ApprovalNotice,
+  drawReworkInput, drawReworkPick, readApprovalPress, reworkSteps, toDecide, type ApprovalAction, type ApprovalEnd, type ApprovalNotice,
   type ApprovalSheet, type ApprovalStopText, type ApprovalView, type BlockReason, type DocView,
 } from './approval-message.js';
 import { noticeText, type FlowNotice } from './flow-notices.js';
+import { drawMore, drawPick, drawPicked } from './push-choice-message.js';
 import { Resends, type Later } from './resends.js';
 import {
   escapeHtml, type Keyboard, type RoutineBot, type RoutineFlow, type RoutineInbox, type RoutinePress, type RoutineReply, type RoutineResult,
@@ -102,8 +105,25 @@ function groupHtml(run: FlowRun | null, nodeId: string, language: Language): str
 /** The message under a reply that confirms sending the run back */
 const confirmIdOf = ({ view }: SavedApproval) => (view.at === 'reject_confirm' ? view.confirmMessageId : undefined);
 
-/** The screens of a push that show what is pushed */
-const showsPush = ({ kind }: SavedApproval, { at }: ApprovalView) => kind === 'push' && (at === 'start' || at === 'confirm_push');
+const choicesIn = (view: ApprovalView): Choices | undefined => ('choices' in view ? view.choices : undefined);
+const hasFix = (choices: Choices) => Object.values(choices).includes('fix');
+/** The first screen of a push, with the choices there are */
+const startWith = (choices: Choices | null | undefined): ApprovalView => (choices && Object.keys(choices).length > 0 ? { at: 'start', choices } : { at: 'start' });
+
+/** Whether the choices of a screen are about what there is to decide now, with none missing that the screen builds on */
+function fitsRun({ nodeId, view }: SavedApproval, run: FlowRun): boolean {
+  const choices = choicesIn(view);
+  if (!choices) return true;
+  const ids = toDecide(run, nodeId).map(({ id }) => id);
+  if (!Object.keys(choices).every((id) => ids.includes(id))) return false;
+  if (view.at === 'pick' && ids[view.index] === undefined) return false;
+  const needed = view.at === 'picked' ? ids : view.at === 'pick' ? ids.slice(0, view.index) : [];
+  return needed.every((id) => Object.hasOwn(choices, id));
+}
+
+/** The screens of a push that show what is pushed. Going back pushes nothing, so a confirmation with something to fix is none. */
+const showsPush = ({ kind }: SavedApproval, view: ApprovalView) => kind === 'push'
+  && (view.at === 'start' || view.at === 'confirm_push' || view.at === 'more' || (view.at === 'picked' && !hasFix(view.choices)));
 
 /** Whether the message showed all that an approval of the push is about. The drawn button alone does not tell: old data can be sent again. */
 const canPush = ({ kind, superseded, canApprove, truncated, seen }: SavedApproval) =>
@@ -116,13 +136,32 @@ function takes(entry: SavedApproval, pressed: { gen: number; action: ApprovalAct
   if (pressed.gen !== entry.gen) return false;
   const { action } = pressed;
   if (messageId === confirmIdOf(entry)) return action === 'c_fix' || action === 'again' || action === 'cancel';
-  switch (entry.view.at) {
-    case 'start':
-      if (action === 'ok' || action === 'fix') return true;
-      if (entry.kind === 'doc') return action === 'full' || action === 'file';
-      return action === 'reread' || (action === 'retest' && retestJobBefore(run.definition, entry.nodeId) !== null);
+  const { view } = entry;
+  switch (view.at) {
+    case 'start': {
+      if (action === 'fix') return true;
+      if (entry.kind === 'doc') return action === 'ok' || action === 'full' || action === 'file';
+      const isAsking = toDecide(run, entry.nodeId).length > 0;
+      if (action === 'ok') return !isAsking;
+      if (action === 'go' || action === 'pick') return isAsking;
+      return action === 'reread' || action === 'more' || (action === 'retest' && retestJobBefore(run.definition, entry.nodeId) !== null);
+    }
+    case 'pick': {
+      if (action === 'back' || action === 'nop') return true;
+      if (typeof action !== 'object') return false;
+      if ('choose' in action) return action.choose === view.index;
+      if (!('decision' in action)) return false;
+      // Those before it are chosen, so that none is passed over.
+      const items = toDecide(run, entry.nodeId);
+      return action.decision < items.length && items.slice(0, action.decision).every(({ id }) => Object.hasOwn(view.choices, id));
+    }
+    case 'picked':
+      if (action === 'back') return true;
+      if (hasFix(view.choices)) return action === 'c_pick' && defaultReworkTo(run.definition, entry.nodeId) !== undefined;
+      return action === 'c_ok' || action === 'reread';
     case 'confirm_push': return entry.kind === 'push' && (action === 'c_ok' || action === 'back');
     case 'confirm_retest': return entry.kind === 'push' && (action === 'c_retest' || action === 'back');
+    case 'more':
     case 'full': return action === 'back' || action === 'nop' || (typeof action === 'object' && 'page' in action);
     case 'reject_pick': return action === 'back' || (typeof action === 'object' && 'step' in action && action.step < reworkSteps(run, entry.nodeId).length);
     case 'reject_input':
@@ -132,17 +171,27 @@ function takes(entry: SavedApproval, pressed: { gen: number; action: ApprovalAct
 
 /** The screen that a button opens */
 function viewAfter({ nodeId, view }: SavedApproval, action: ApprovalAction, run: FlowRun): ApprovalView {
+  const choices = choicesIn(view);
+  if (action === 'go') return { at: 'picked', choices: Object.fromEntries(toDecide(run, nodeId).map(({ id, recommend }) => [id, choices?.[id] ?? recommend])) };
+  if (action === 'pick') return { at: 'pick', index: 0, choices: choices ?? {} };
+  if (action === 'more') return { at: 'more', page: 0, ...(choices && { choices }) };
+  if (typeof action === 'object' && 'choose' in action) {
+    const items = toDecide(run, nodeId);
+    const chosen = { ...choices, [items[action.choose].id]: action.as };
+    return action.choose === items.length - 1 ? { at: 'picked', choices: chosen } : { at: 'pick', index: action.choose + 1, choices: chosen };
+  }
+  if (typeof action === 'object' && 'decision' in action) return { at: 'pick', index: action.decision, choices: choices ?? {} };
   if (action === 'full') return { at: 'full', page: 0 };
   if (action === 'ok') return { at: 'confirm_push' };
   if (action === 'retest') return { at: 'confirm_retest' };
-  if (typeof action === 'object' && 'page' in action) return { at: 'full', page: action.page };
+  if (typeof action === 'object' && 'page' in action) return view.at === 'more' ? { ...view, page: action.page } : { at: 'full', page: action.page };
   if (action === 'again' && view.at === 'reject_confirm') return { at: 'reject_input', reworkTo: view.reworkTo };
   if (action === 'fix' || typeof action === 'object') {
     const steps = reworkSteps(run, nodeId);
     const step = typeof action === 'object' ? steps[action.step] : steps.length === 1 ? steps[0] : undefined;
     return step ? { at: 'reject_input', reworkTo: step.id } : { at: 'reject_pick' };
   }
-  return { at: 'start' };
+  return startWith(choices);
 }
 
 function isSaved(value: unknown): value is SavedApproval {
@@ -161,9 +210,12 @@ function isFullSeen(value: unknown): value is RoutineSeen {
   return all.length > 0 && all.every((one) => isRecord(one) && [one.head, one.remote, one.targetId].every((part) => typeof part === 'string' && part !== ''));
 }
 
+const isChoices = (value: unknown): value is Choices => isRecord(value) && Object.values(value).every((choice) => choice === 'fix' || choice === 'keep');
+
 /** Drops what is not as it was saved. Without it the push cannot be approved until it is read again. */
 function cleaned(entry: SavedApproval): SavedApproval {
-  const { seen, lastTargets, moved } = entry;
+  const { seen, lastTargets, moved, view } = entry;
+  if (!isChoices(choicesIn(view) ?? (view.at === 'pick' || view.at === 'picked' ? undefined : {}))) entry.view = { at: 'start' };
   if (seen !== undefined && !isFullSeen(seen)) delete entry.seen;
   if (lastTargets !== undefined && !(isRecord(lastTargets) && Object.values(lastTargets).every((id) => typeof id === 'string'))) delete entry.lastTargets;
   if (moved !== undefined && !(Array.isArray(moved) && moved.every((repoId) => typeof repoId === 'string'))) delete entry.moved;
@@ -208,9 +260,9 @@ export class TelegramApprovals implements RoutineInbox {
       if (this.messages.some((m) => m.runId === runId && m.nodeId === nodeId && m.visit === visit && m.bot === bot.key && !m.done)) return;
       const token = crypto.randomBytes(8).toString('hex');
       const kind = pushJobAfter(run.definition, nodeId) === null ? 'doc' : 'push';
-      this.messages.push({
-        runId, nodeId, visit, artifactId, artifactVersion, token, bot: bot.key, kind, gen: 1, view: { at: 'start' }, pendingSend: true,
-      });
+      // An approval that the hub took back is asked for again with what was chosen then.
+      const view = startWith(kind === 'push' ? formerChoices(run, nodeId) : null);
+      this.messages.push({ runId, nodeId, visit, artifactId, artifactVersion, token, bot: bot.key, kind, gen: 1, view, pendingSend: true });
       this.prune();
       // Saved before anything is awaited: the notice is already marked as told, so nothing else brings this wait back after a restart.
       this.save();
@@ -373,7 +425,7 @@ export class TelegramApprovals implements RoutineInbox {
     const read = await flow.pushPreview(spotOf(entry));
     if (!read.ok && read.why === 'busy') return;
     await this.post(entry, flow, (run) => {
-      this.remember(entry, read.ok ? read.preview : null);
+      this.remember(entry, run, read.ok ? read.preview : null);
       const screen = this.draw(entry, run, flow);
       this.save();
       return screen;
@@ -461,10 +513,15 @@ export class TelegramApprovals implements RoutineInbox {
   }
 
   /** The caller draws the screen from it and saves the entry before anything is awaited, so that seen is always what is shown. */
-  private remember(entry: SavedApproval, preview: PushPreview | null): void {
+  private remember(entry: SavedApproval, run: FlowRun, preview: PushPreview | null): void {
     this.previews.set(entry.token, preview);
     delete entry.seen;
-    if (!preview) return;
+    if (preview) this.keepSeen(entry, preview);
+    // Not only with the first screen: the last page of the choices can approve too.
+    this.drawFirst(entry, run);
+  }
+
+  private keepSeen(entry: SavedApproval, preview: PushPreview): void {
     const seen = Object.fromEntries(preview.repos.map(({ repoId, head, remote, targetId }) => [repoId, { head, remote, targetId }]));
     if (isFullSeen(seen)) entry.seen = seen;
     const targets = new Map(Object.entries(entry.lastTargets ?? {}));
@@ -483,7 +540,14 @@ export class TelegramApprovals implements RoutineInbox {
     return showsPush(entry, view) && !this.previews.has(entry.token);
   }
 
-  /** Of the first screen of a push it also sets whether that can be approved, which the caller has to save. */
+  /** The first screen of a push. It also sets whether that can be approved, which the caller has to save. */
+  private drawFirst(entry: SavedApproval, run: FlowRun, reason?: string): { html: string; keyboard: Keyboard } {
+    const options = { moved: entry.moved, reason, choices: choicesIn(entry.view) };
+    const { html, keyboard, truncated, canApprove, blockReason } = drawPush(run, entry, this.previews.get(entry.token) ?? null, this.deps.language(), options);
+    Object.assign(entry, { truncated, canApprove, blockReason });
+    return { html, keyboard };
+  }
+
   private draw(entry: SavedApproval, run: FlowRun, flow: RoutineFlow, reason?: string): { html: string; keyboard: Keyboard } {
     const { view } = entry;
     const language = this.deps.language();
@@ -493,10 +557,11 @@ export class TelegramApprovals implements RoutineInbox {
     if (entry.kind === 'push') {
       const preview = this.previews.get(entry.token) ?? null;
       const options = { moved: entry.moved, reason };
+      if (view.at === 'pick') return drawPick(run, entry, view, language);
+      if (view.at === 'picked') return drawPicked(run, entry, preview, view.choices, language, options);
+      if (view.at === 'more') return drawMore(run, entry, preview, view.page, language);
       if (view.at === 'confirm_push' && preview) return drawPushConfirm(run, entry, preview, language, options);
-      const { html, keyboard, truncated, canApprove, blockReason } = drawPush(run, entry, preview, language, options);
-      Object.assign(entry, { truncated, canApprove, blockReason });
-      return { html, keyboard };
+      return this.drawFirst(entry, run, reason);
     }
     return drawDoc(run, entry, flow.readArtifact(entry.runId, entry.artifactId), view as DocView, language);
   }
@@ -509,8 +574,11 @@ export class TelegramApprovals implements RoutineInbox {
     await this.edit(entry, html, keyboard);
   }
 
-  /** Reads anew what would be pushed and starts over from the first screen. Until that is read, nothing of the entry changes. */
-  private async reread(entry: SavedApproval, flow: RoutineFlow, reason?: string): Promise<void> {
+  /**
+   * Reads anew what would be pushed, for the screen that is wanted. Until that is read, nothing of the entry changes. Where the screen
+   * would approve something else than was shown before, it starts over from the first one, with the choices kept.
+   */
+  private async reread(entry: SavedApproval, flow: RoutineFlow, reason?: string, wanted = entry.view): Promise<void> {
     const read = await flow.pushPreview(spotOf(entry));
     const run = flow.readRun(entry.runId);
     const end = endOf(run, entry);
@@ -523,8 +591,11 @@ export class TelegramApprovals implements RoutineInbox {
       await bot.sendRoutine(escapeHtml(told), null, entry.messageId).catch(() => null);
       return;
     }
-    this.remember(entry, read.ok ? read.preview : null);
-    await this.show(entry, run, flow, { at: 'start' }, undefined, reason);
+    const shown = entry.seen;
+    this.remember(entry, run, read.ok ? read.preview : null);
+    const isSame = shown !== undefined && isDeepStrictEqual(shown, entry.seen);
+    const stays = wanted.at === 'pick' || wanted.at === 'more' || (wanted.at === 'picked' && (hasFix(wanted.choices) || isSame));
+    await this.show(entry, run, flow, stays ? wanted : startWith(choicesIn(wanted)), undefined, reason);
   }
 
   /** Opens another screen. A comment that waited for its second press can no longer be sent from here on. */
@@ -578,6 +649,7 @@ export class TelegramApprovals implements RoutineInbox {
       return;
     }
     if (entry.done || !run) return this.expire(press, entry);
+    if (!fitsRun(entry, run)) entry.view = { at: 'start' };
     if (!takes(entry, read, messageId, run)) {
       await answer('screenChanged');
       return this.redraw(entry, run, flow);
@@ -585,6 +657,11 @@ export class TelegramApprovals implements RoutineInbox {
     if (action === 'nop') return answer();
     if (entry.kind === 'push' && (action === 'ok' || action === 'c_ok') && !canPush(entry)) return answer('blocked');
     if (action === 'c_ok') return this.approvePush(entry, flow, press);
+    if (action === 'c_pick' && entry.view.at === 'picked') {
+      const { choices } = entry.view;
+      const reworkTo = defaultReworkTo(run.definition, entry.nodeId)!;
+      return this.decide(entry, flow, press, () => flow.reject(spotOf(entry), { artifactVersion: entry.artifactVersion, reworkTo, choices }));
+    }
     if (action === 'c_retest') return this.decide(entry, flow, press, () => flow.retest(spotOf(entry)));
     if (action === 'ok' && entry.kind === 'doc') {
       return this.decide(entry, flow, press, () => flow.approve(spotOf(entry), { artifactVersion: entry.artifactVersion }));
@@ -599,7 +676,7 @@ export class TelegramApprovals implements RoutineInbox {
     const view = viewAfter(entry, action, run);
     if (action === 'reread' || this.lacksPreview(entry, view)) {
       await answer('checking');
-      return this.reread(entry, flow);
+      return this.reread(entry, flow, undefined, action === 'reread' ? entry.view : view);
     }
     if (action === 'file' || view.at === 'full') {
       const markdown = flow.readArtifact(entry.runId, entry.artifactId);
@@ -658,9 +735,10 @@ export class TelegramApprovals implements RoutineInbox {
 
   /** The second press on a push. It is answered at once, since the remotes can take minutes, so what came of it is told on the screen. */
   private async approvePush(entry: SavedApproval, flow: RoutineFlow, press: Received<RoutinePress>): Promise<void> {
-    const { artifactVersion, seen } = entry;
+    const { artifactVersion, seen, view } = entry;
+    const input = { artifactVersion, seen, ...(view.at === 'picked' && { choices: view.choices }) };
     await press.bot.answerPress(press.queryId, approvalText(this.deps.language(), 'checking'));
-    const sent = await this.trySend(entry, flow, press, () => flow.approve(spotOf(entry), { artifactVersion, seen }));
+    const sent = await this.trySend(entry, flow, press, () => flow.approve(spotOf(entry), input));
     if (!sent) {
       // Not expire: the press is already answered. This closes the entry if the chat is another one now.
       this.botFor(entry);
@@ -685,7 +763,7 @@ export class TelegramApprovals implements RoutineInbox {
     delete entry.seen;
     Object.assign(entry, { superseded: true, canApprove: false, gen: entry.gen + 1, resendToken: token });
     this.messages.push({
-      ...spotOf(entry), artifactId, artifactVersion, token, bot, kind: 'push', gen: 1, view: { at: 'start' }, canApprove: false, pendingSend: true,
+      ...spotOf(entry), artifactId, artifactVersion, token, bot, kind: 'push', gen: 1, view: startWith(choicesIn(entry.view)), canApprove: false, pendingSend: true,
       ...(lastTargets && { lastTargets: { ...lastTargets } }), ...(moved && { moved: [...moved] }),
     });
     this.prune();

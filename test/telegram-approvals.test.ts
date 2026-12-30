@@ -1,17 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import type { PushPreview } from '../src/flow/push-preview.js';
-import type { FlowRun, Pause, StepNode } from '../src/flow/types.js';
 import { approvalEnd, TelegramApprovals } from '../src/hub/telegram-approvals.js';
-import type { RoutineFailure, RoutineFlow, RoutineResult, RoutineSeen, RoutineSpot } from '../src/hub/telegram-doc.js';
+import type { RoutineFailure } from '../src/hub/telegram-doc.js';
 import { FakeRoutineBot } from './helpers/routine-telegram.js';
+import { FakeRun, NOTICE, SECRET, gate, repoOf, seenOf, settle, setup, type Repo } from './helpers/telegram-approvals.js';
 
-const SECRET = '본문에만 있는 계획';
 const LONG = Array.from({ length: 600 }, (_, i) => `${i + 1}번째 줄 내용입니다`).join('\n');
-const NOTICE = { title: '[내 작업 방식] 승인을 기다립니다', message: 'sample · 계획 승인' };
 const GROUP = '그룹 채팅에서는 텔레그램으로 승인할 수 없습니다. 대시보드에서 처리하세요.';
 const CHANGED = '화면이 바뀌었습니다. 최신 버튼을 눌러 주세요.';
 const DASHBOARD = '작업 루틴에는 대시보드에서 답하세요.';
@@ -37,6 +32,7 @@ const PUSH_SURE = '✅ 반영 승인 확정';
 const BACK = '◀ 돌아가기';
 const REREAD = '🔄 다시 읽기';
 const RETEST = '🔁 최신 main 받아 다시 테스트';
+const MORE = '📖 자세히 보기';
 const RETEST_SURE = '✅ 다시 테스트';
 const CHECKING = '확인하는 중입니다';
 const BLOCKED = /^텔레그램에서는 승인할 수 없습니다\./;
@@ -49,212 +45,6 @@ const NOT_RESENT = /새 내용을 보내지 못했습니다\./;
 const RESEND = '🔄 새 내용 다시 보내기';
 const FOLDER = 'C:/secret/worktree';
 const ADDRESS = 'https://example.com/repo.git';
-
-const node = (id: string, kind: StepNode['kind'], label: string, more: Partial<StepNode> = {}): StepNode => ({ id, kind, label, x: 0, y: 0, ...more });
-
-type Told = Parameters<TelegramApprovals['open']>[0];
-
-/** A run that keeps the rules of the engine for approval steps. */
-class FakeRun {
-  private visit = 0;
-  private clock = 100;
-  readonly run: FlowRun;
-
-  /** withChat: the approval of the document can go back to two steps instead of one. */
-  constructor(private readonly changed: (run: FlowRun) => void, readonly id = 'run1', withChat = false) {
-    const nodes = [
-      ...(withChat ? [node('talk', 'chat', '대화')] : []),
-      node('plan', 'write', '계획 작성'), node('ok', 'approve', '계획 승인', { approve: { reworkTo: 'plan' } }), node('build', 'implement', '구현'),
-      node('merge', 'job', '합치기·테스트', { job: { push: false } } as Partial<StepNode>),
-      node('ship', 'approve', '반영 승인', { approve: { reworkTo: 'build' } }), node('push', 'job', '반영', { job: { push: true } } as Partial<StepNode>),
-    ];
-    this.run = {
-      id, defId: 'mine', defName: '내 작업 방식', repoId: 'sample', repoKey: 'sample', current: 'ok', status: 'running', chat: [], decisions: [],
-      artifacts: [{ id: 'a1', nodeId: 'plan', version: 1, file: 'plan-v1.md', kind: 'doc', active: true, createdAt: 50 }],
-      steps: Object.fromEntries(nodes.map(({ id: nodeId }) => [nodeId, { nodeId, status: 'pending' }])),
-      definition: {
-        id: 'mine', name: '내 작업 방식', preset: false, nodes,
-        edges: nodes.slice(1).map((to, i) => ({ from: nodes[i].id, to: to.id, kind: 'next' })),
-      },
-    } as unknown as FlowRun;
-  }
-
-  tell = () => this.changed(structuredClone(this.run));
-
-  pause(pause: Record<string, unknown>, nodeId = this.run.current!): Pause {
-    this.run.current = nodeId;
-    const step = this.run.steps[nodeId];
-    step.status = 'awaiting';
-    step.pause = { ...pause, visit: ++this.visit } as unknown as Pause;
-    this.tell();
-    return step.pause;
-  }
-
-  /** What the notice of a new wait carries */
-  asks(nodeId = 'ok'): Told {
-    const { visit } = this.pause({ kind: 'approve', artifactId: 'a1', artifactVersion: 1 }, nodeId);
-    return { runId: this.id, nodeId, visit, artifactId: 'a1', artifactVersion: 1 };
-  }
-
-  decide(action: string, more: Partial<FlowRun['decisions'][number]> = {}) {
-    const nodeId = this.run.current!;
-    const step = this.run.steps[nodeId];
-    this.run.decisions.push({ nodeId, visit: step.pause!.visit, action, active: true, at: ++this.clock, ...more });
-    delete step.pause;
-    step.status = 'done';
-    this.tell();
-  }
-
-  cancel() {
-    this.run.finishedAt = ++this.clock;
-    delete this.run.steps[this.run.current!].pause;
-    this.tell();
-  }
-}
-
-type Repo = PushPreview['repos'][number];
-
-const repoOf = (over: Partial<Repo> = {}): Repo => ({
-  repoId: 'sample', target: { remote: 'origin', branch: 'main' }, head: 'head1', remote: 'remote1', status: 'not_pushed', targetId: 'target1',
-  commits: [{ hash: '1234567890abcdef', subject: '첫 커밋' }], before: [], newUpstream: [], ...over,
-});
-const seenOf = ({ head, remote, targetId }: Repo) => ({ sample: { head, remote, targetId } });
-
-class FakeFlow implements RoutineFlow {
-  /** What stands in the repository now. An approval of a push has to have seen the same. */
-  repo = repoOf();
-  /** Answers given instead of a preview */
-  readonly unread: RoutineFailure[] = [];
-  previews = 0;
-  readonly retests: RoutineSpot[] = [];
-  private held: { arrive(): void; released: Promise<void> } | undefined;
-  recovered: Promise<void> = Promise.resolve();
-  document: string | null = SECRET;
-  readonly runs: FakeRun[] = [];
-  readonly approvals: Array<{ spot: RoutineSpot; input: { artifactVersion: number; seen?: unknown } }> = [];
-  readonly rejections: Array<{ spot: RoutineSpot; input: { artifactVersion: number; comment: string; reworkTo: string } }> = [];
-  /** Answers given instead of what the engine would do */
-  readonly refusals: RoutineResult[] = [];
-
-  readRun = (runId: string) => structuredClone(this.runs.find(({ id }) => id === runId)?.run ?? null);
-  readArtifact = (_runId: string, artifactId: string) => (artifactId === 'a1' ? this.document : null);
-
-  /** Keeps the next preview from returning until release is called. It shows what stood there when it was asked for. */
-  holdPreview() {
-    let arrive!: () => void;
-    const reached = new Promise<void>((resolve) => { arrive = resolve; });
-    const { closed, release } = gate();
-    this.held = { arrive, released: closed };
-    return { reached, release };
-  }
-
-  async pushPreview(): Promise<{ ok: true; preview: PushPreview } | RoutineFailure> {
-    this.previews++;
-    const answer = this.unread.shift() ?? { ok: true as const, preview: { pushStep: 'push', retest: 'merge', result: null, repos: [structuredClone(this.repo)] } };
-    const { held } = this;
-    this.held = undefined;
-    held?.arrive();
-    await held?.released;
-    return answer;
-  }
-
-  async retest(spot: RoutineSpot): Promise<RoutineResult> {
-    this.retests.push(spot);
-    return this.settle(spot, 'job_retest', { reworkTo: 'merge' });
-  }
-
-  async approve(spot: RoutineSpot, input: { artifactVersion: number; seen?: RoutineSeen }): Promise<RoutineResult> {
-    this.approvals.push({ spot, input });
-    if (spot.nodeId === 'ship' && this.refusals.length === 0) {
-      const saw = input.seen?.sample;
-      const { head, remote, targetId, unfinished } = this.repo;
-      if (saw?.head !== head || saw.remote !== remote || saw.targetId !== targetId || unfinished) {
-        return { ok: false, error: '저장소나 원격이 바뀌어 승인하지 않음', why: 'changed' };
-      }
-    }
-    return this.settle(spot, 'approve');
-  }
-
-  async reject(spot: RoutineSpot, input: { artifactVersion: number; comment: string; reworkTo: string }): Promise<RoutineResult> {
-    this.rejections.push({ spot, input });
-    return this.settle(spot, 'reject', { comment: input.comment, reworkTo: input.reworkTo });
-  }
-
-  private settle(spot: RoutineSpot, action: string, more = {}): RoutineResult {
-    const refusal = this.refusals.shift();
-    if (refusal) return refusal;
-    const found = this.runs.find(({ id }) => id === spot.runId)!;
-    const pause = found.run.steps[spot.nodeId].pause;
-    if (pause?.kind !== 'approve' || pause.visit !== spot.visit) return { ok: false, error: '승인을 기다리는 정지가 아님' };
-    found.decide(action, { via: 'telegram', ...more });
-    return { ok: true };
-  }
-
-  private never(): never {
-    throw new Error('not a part of an approval');
-  }
-  openRuns = () => this.never();
-  chatSend = () => this.never();
-  chatConfirm = () => this.never();
-}
-
-const settle = async () => {
-  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
-};
-
-function gate() {
-  let release!: () => void;
-  const closed = new Promise<void>((resolve) => { release = resolve; });
-  return { closed, release };
-}
-
-type Saved = Array<Record<string, any>>;
-
-async function setup(t: TestContext, { bot = new FakeRoutineBot() }: { bot?: FakeRoutineBot } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'telegram-approvals-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'telegram-approvals.json');
-  const flow = new FakeFlow();
-  const waits: number[] = [];
-  const timers: Array<{ job: () => void; ms: number }> = [];
-  const on: { bot: FakeRoutineBot | undefined; flow: FakeFlow | undefined; wait: () => Promise<void> } = { bot, flow, wait: async () => {} };
-  const make = () => new TelegramApprovals(file, {
-    bot: () => on.bot, flow: () => on.flow, language: () => 'ko', wait: async (ms) => { waits.push(ms); await on.wait(); },
-    later: (job, ms) => { timers.push({ job, ms }); },
-  });
-  let approvals = make();
-  let query = 0;
-  const pressData = async (data: string, messageId: number | undefined, { from = bot, isPrivate = true } = {}) => {
-    const queryId = `q${++query}`;
-    await approvals.press({ queryId, data, messageId, isPrivate, bot: from });
-    return bot.answers.find((a) => a.queryId === queryId)?.text;
-  };
-  return {
-    file, flow, bot, on, waits, timers, pressData,
-    newRun(id?: string, withChat?: boolean) {
-      const run = new FakeRun((changed) => approvals.runChanged(changed), id, withChat);
-      flow.runs.push(run);
-      return run;
-    },
-    open: (approval: Told) => approvals.open(approval, NOTICE),
-    reply: (messageId: number, over: Partial<Parameters<TelegramApprovals['reply']>[0]> = {}) =>
-      approvals.reply({ messageId, buttons: [], incomingId: 900, text: '고칠 점', isPrivate: true, bot, ...over }),
-    saved: () => JSON.parse(fs.readFileSync(file, 'utf8')).messages as Saved,
-    tap: (messageId: number, label: string) => pressData(bot.button(messageId, label), messageId),
-    /** What was sent as an answer under a reply */
-    told: () => bot.sent.filter((m) => m.replyTo !== undefined).map((m) => m.html),
-    /** The messages that ask to confirm a comment, by number */
-    confirms: () => bot.sent.filter((m) => m.replyTo !== undefined && m.keyboard).map((m) => m.messageId),
-    labels: (messageId: number) => bot.screen(messageId)!.keyboard?.flat().map((b) => b.text),
-    /** The approval messages sent, by number */
-    asked: (of = bot) => of.sent.filter((m) => m.replyTo === undefined).map((m) => m.messageId),
-    get approvals() { return approvals; },
-    /** The former object is left behind with whatever it still waits for. */
-    restart() { approvals = make(); return approvals.reconcile(); },
-    /** Of the object that is used now */
-    reconcile: () => approvals.reconcile(),
-  };
-}
 
 async function waiting(t: TestContext, { withChat, ...options }: Parameters<typeof setup>[1] & { withChat?: boolean } = {}) {
   const s = await setup(t, options);
@@ -1234,12 +1024,12 @@ async function sure(t: TestContext) {
   return s;
 }
 
-const CUT: Partial<Repo> = { commits: Array.from({ length: 300 }, (_, i) => ({ hash: `${i}`.padStart(16, '0'), subject: `긴 커밋 제목 ${i}` })) };
+const CUT: Partial<Repo> = { target: { remote: 'origin', branch: 'long-branch-name-'.repeat(300) } };
 
 test('a push is approved with two presses, for what the message shows', async (t) => {
   const s = await pushing(t);
-  assert.match(s.screen().html, /sample → origin\/main[^]*12345678 첫 커밋/);
-  assert.deepEqual(s.labels(100), [PUSH, FIX, RETEST]);
+  assert.match(s.screen().html, /sample → origin\/main<\/b>\n커밋 1개/);
+  assert.deepEqual(s.labels(100), [PUSH, FIX, RETEST, MORE]);
   const [saved] = s.saved();
   assert.deepEqual([saved.kind, saved.seen, saved.truncated, saved.canApprove, saved.blockReason, saved.lastTargets, saved.moved],
     ['push', seenOf(s.flow.repo), false, true, [], { sample: 'target1' }, undefined]);
@@ -1302,7 +1092,7 @@ for (const [name, repo, code] of [
 ] as const) {
   test(`a push whose message ${name} cannot be approved, but tested again and sent back`, async (t) => {
     const s = await pushing(t, repo as Partial<Repo>);
-    assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST]);
+    assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST, MORE]);
     assert.deepEqual([s.saved()[0].canApprove, s.saved()[0].blockReason], [false, [code]]);
     assert.ok(!s.screen().html.includes('secret.txt'));
     const press = (action: string) => s.pressData(s.bot.button(100, REREAD).replace(/reread$/, action), 100);
@@ -1334,7 +1124,7 @@ for (const [name, repo, code] of [
 test('a remote that can be read again lets the push be approved', async (t) => {
   const s = await pushing(t, { remote: null });
   await s.tap(100, REREAD);
-  assert.deepEqual([s.labels(100), s.saved()[0].seen], [[FIX, REREAD, RETEST], undefined]);
+  assert.deepEqual([s.labels(100), s.saved()[0].seen], [[FIX, REREAD, RETEST, MORE], undefined]);
   s.flow.repo = repoOf();
   const blocked = s.bot.button(100, REREAD);
   assert.equal(await s.pressData(blocked, 100), CHECKING);
@@ -1366,7 +1156,7 @@ test('a preview that fails shows neither its reason nor a button that approves',
   const s = await setup(t);
   s.flow.unread.push(failed);
   await s.open(s.newRun().asks('ship'));
-  assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST]);
+  assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST, MORE]);
   assert.deepEqual([s.saved()[0].blockReason, s.saved()[0].seen], [['previewFailed'], undefined]);
 
   s.flow.repo = repoOf({ remote: null, error: `${FOLDER} ${ADDRESS}` });
@@ -1380,7 +1170,7 @@ test('a preview that fails shows neither its reason nor a button that approves',
   assert.deepEqual([s.saved()[0].blockReason, s.saved()[0].seen, s.saved()[0].canApprove], [['previewFailed'], undefined, false]);
   await s.tap(100, RETEST);
   await s.tap(100, BACK);
-  assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST]);
+  assert.deepEqual(s.labels(100), [FIX, REREAD, RETEST, MORE]);
 
   const all = JSON.stringify([s.bot.sent, s.bot.edits, s.bot.answers, s.saved()]);
   for (const word of ['secret', 'example.com', '첫 커밋']) assert.ok(!JSON.stringify(s.saved()).includes(word), word);
@@ -1527,11 +1317,10 @@ for (const [name, press] of [
   test(`after a restart ${name} shows the first screen of what stands there now`, async (t) => {
     const s = await sure(t);
     const old = s.bot.button(100, PUSH_SURE);
-    s.flow.repo = repoOf({ head: 'head2', commits: [{ hash: 'fedcba9876543210', subject: '둘째 커밋' }] });
+    s.flow.repo = repoOf({ head: 'head2', commits: [...repoOf().commits, { hash: 'fedcba9876543210', subject: '둘째 커밋' }] });
     await s.restart();
     await press(s);
-    assert.match(s.screen().html, /fedcba98 둘째 커밋/);
-    assert.doesNotMatch(s.screen().html, /첫 커밋/);
+    assert.match(s.screen().html, /sample → origin\/main<\/b>\n커밋 2개/);
     assert.deepEqual([s.saved()[0].view, s.saved()[0].seen], [{ at: 'start' }, seenOf(s.flow.repo)]);
     assert.equal(await s.pressData(old, 100), CHANGED);
     assert.equal(s.flow.approvals.length, 0);
@@ -1704,7 +1493,7 @@ for (const change of [{ head: 'head2' }, { remote: 'remote2' }, { targetId: 'tar
     assert.deepEqual([next.messageId, next.pendingSend, next.gen, next.view, next.seen, next.canApprove],
       [101, undefined, 1, { at: 'start' }, seenOf(s.flow.repo), true]);
     assert.equal(MOVED.test(s.bot.screen(101)!.html), 'targetId' in change);
-    assert.deepEqual(s.labels(101), [PUSH, FIX, RETEST]);
+    assert.deepEqual(s.labels(101), [PUSH, FIX, RETEST, MORE]);
 
     await s.pressData(s.old, 100);
     // Even if what the old message showed is true again
@@ -1733,7 +1522,7 @@ for (const [name, change, unread] of [
     if (unread) s.flow.unread.push(unread);
     await s.confirm();
     isResent(s);
-    assert.deepEqual([s.asked(), s.labels(101)], [[100, 101], [FIX, REREAD, RETEST]]);
+    assert.deepEqual([s.asked(), s.labels(101)], [[100, 101], [FIX, REREAD, RETEST, MORE]]);
     assert.match((await s.pressData(s.bot.button(101, REREAD).replace(/reread$/, 'ok'), 101))!, BLOCKED);
     assert.equal(s.flow.approvals.length, 1);
     assert.ok(!JSON.stringify([s.bot.sent, s.bot.edits, s.saved()]).includes('secret'));

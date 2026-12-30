@@ -8,7 +8,7 @@ import { runRepos } from '../src/flow/run-repos.js';
 import type { FlowDefinition, FlowRun } from '../src/flow/types.js';
 import type { HubServer } from '../src/hub/server.js';
 import { TelegramBot } from '../src/hub/telegram.js';
-import { deferred, linearDef } from './helpers/flow-engine-fixture.js';
+import { JOB_DONE, deferred, linearDef } from './helpers/flow-engine-fixture.js';
 import { FINISH, implementNode } from './helpers/flow-job-fixture.js';
 import { commitFile, git } from './helpers/flow-multi-fixture.js';
 
@@ -96,6 +96,35 @@ test('a push is approved with two presses, over a save of the settings and a res
   assert.equal(telegram.screens('ra').length, 1);
 });
 
+test('problems are fixed or let be on Telegram, and the push goes out once none is left to fix', async (t) => {
+  let tested = 0;
+  const problem = (title: string, recommend: 'fix' | 'keep') => ({ repoId: 'repo', title, impact: 'sample', recommend, why: 'sample', ref: null });
+  const s = await waiting(t, FINISH, ({ fx }) => {
+    const work = fx.agent.script;
+    fx.agent.script = (req, role, index) => {
+      if (role !== 'job' || !req.brief.includes('test 단계에서 할 일')) return work(req, role, index);
+      const decisions = tested++ === 0 ? [problem('sample: too wide', 'fix'), problem('sample: odd name', 'keep')] : [problem('sample: slow', 'keep')];
+      return { structured: { ...JOB_DONE, decisions } };
+    };
+  });
+  assert.match(telegram.shown(s.message).text, /Decide before pushing: 2[^]*1\. sample: too wide[^]*2\. sample: odd name/);
+  await telegram.press(s.hub, s.message, 'go');
+  await telegram.press(s.hub, s.message, 'c_pick');
+  await waitFor(() => telegram.shown(s.message).text, (text: string) => /Sent back on Telegram/.test(text));
+
+  const second = await s.sent('approvals', 1);
+  assert.match(telegram.shown(second).text, /Decide before pushing: 1[^]*sample: slow/);
+  await telegram.press(s.hub, second, 'pick');
+  await telegram.press(s.hub, second, 'd:0:k');
+  await telegram.press(s.hub, second, 'c_ok');
+  const run = await s.ended(s.id);
+  assert.deepEqual(run.decisions.map(({ action, via, chosen }) => [action, via, chosen?.map(({ title, choice }) => [title, choice])]), [
+    ['reject', 'telegram', [['sample: too wide', 'fix'], ['sample: odd name', 'keep']]], ['approve', 'telegram', [['sample: slow', 'keep']]],
+  ]);
+  assert.match(run.decisions[0].comment!, /고칠 문제\n- sample: too wide/);
+  assert.equal(mainOf(s.bare), run.decisions[1].seen!.repo.head);
+});
+
 test('an approval on the dashboard changes the message, whose buttons then do nothing', async (t) => {
   const s = await waiting(t, PLANNED);
   const approve = buttonsOf(telegram.shown(s.message)).find((data) => data.endsWith(':ok'))!;
@@ -118,10 +147,12 @@ test('a push is not approved once the remote is another than the message shows',
     await telegram.press(s.hub, s.message, 'c_ok');
 
     const next = await s.sent('approvals', 1);
-    assert.match(telegram.shown(next).text, /sample: a commit of someone else/);
+    assert.match(telegram.shown(next).text, /New commits on the remote of repo: 1/);
     await waitFor(() => telegram.shown(s.message).text, (text: string) => /The new contents were sent/.test(text));
     assert.deepEqual((await s.fx.run(s.id)).decisions, []);
     assert.equal(mainOf(s.bare), moved);
+    await telegram.press(s.hub, next, 'more');
+    assert.match(telegram.shown(next).text, /sample: a commit of someone else/);
   });
 
   await t.test('after only its address has changed', async (t) => {
