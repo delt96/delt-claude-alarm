@@ -6,7 +6,7 @@ import { isPush, retestJobBefore } from './job-rules.js';
 import { jobArtifact, settledChoices } from './push-decisions.js';
 import { findRepo, runRepos } from './run-repos.js';
 import { messageOf, short } from './steps.js';
-import type { ArtifactRecord, FlowRun, JobAnswer, PushStatus, RepoMerge, StepState } from './types.js';
+import type { ArtifactRecord, FlowRun, JobAnswer, JobRemaining, PushStatus, RepoMerge, StepState } from './types.js';
 
 export type FinishTitle = { push: 'all' | 'some' | 'skipped' | 'unread' | 'nothing'; pushed: number; total: number; left: string[] };
 type OpenTest = { repoId: string; name: string; result: 'fail' | 'not_run'; note: string };
@@ -85,6 +85,30 @@ function documentsOf(run: FlowRun, nodeIds: Array<string | null>): FinishSummary
   });
 }
 
+const LABEL_MAX = 40;
+const graphemes = new Intl.Segmenter();
+
+function clip(text: string): string {
+  if (text.length <= LABEL_MAX) return text;
+  let kept = '';
+  for (const { segment } of graphemes.segment(text)) {
+    if (kept.length + segment.length > LABEL_MAX - 1) break;
+    kept += segment;
+  }
+  return `${kept}…`;
+}
+
+const KIND_NAME = { deploy: '배포', restart: '재시작' };
+
+/** The AI can leave the label blank, and a line without a name tells nothing. */
+function named(todo: JobRemaining): JobRemaining {
+  if (oneLine(todo.label)) return todo;
+  if (todo.kind !== 'other') return { ...todo, label: KIND_NAME[todo.kind] };
+  const detail = oneLine(todo.detail);
+  const label = clip(detail);
+  return { ...todo, label: label || '내용 없음', detail: label === detail ? '' : todo.detail };
+}
+
 /** How far a run came, or null without a push step that has ended. It goes by the steps alone, since the report is written before the run has ended. */
 export function finishSummary(run: FlowRun): FinishSummary | null {
   const { definition, steps } = run;
@@ -93,12 +117,13 @@ export function finishSummary(run: FlowRun): FinishSummary | null {
   if (!step || (step.status !== 'done' && step.status !== 'skipped')) return null;
   const tested = retestJobBefore(definition, node.id);
   const own = answerOf(run, node.id);
-  const { remaining = [], unchecked = [] } = own ?? answerOf(run, tested) ?? {};
+  const { remaining: reported = [], unchecked = [] } = own ?? answerOf(run, tested) ?? {};
+  const remaining = reported.map(named);
   const repos = pushedRepos(run, step);
   const outcome = pushOutcome(repos);
   const todo = remaining.flatMap(({ kind, label }) => (kind === 'other' ? [] : [{ kind, state: 'todo' as const, label: oneLine(label) }]));
   return {
-    title: { ...outcome, left: [...new Set(todo.map(({ label }) => label).filter(Boolean))] },
+    title: { ...outcome, left: [...new Set(todo.map(({ label }) => clip(label)))] },
     stages: [mergeStage(run, node.id, tested), testStage(run, node.id, tested), { kind: 'push', state: PUSH_STATE[outcome.push], repos }, ...todo],
     left: [
       ...remaining.map(({ repoId, label, detail }) => ({ kind: 'todo' as const, repoId, label, detail })),

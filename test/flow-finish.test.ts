@@ -102,6 +102,22 @@ test('only deploy and restart are named after it', () => {
     [['be', 'npm 배포', '병합한 뒤'], ['fe', '설정 켜기', ''], ['be', '허브 재시작', '배포한 뒤'], ['fe', 'npm 배포', '병합한 뒤']]);
 });
 
+test('what is left has a name, and a short one in the title', () => {
+  const emoji = '👨‍👩‍👧';
+  const long = `${'가'.repeat(35)}${emoji} 배포`;
+  const run = runOf({ push: { answer: { remaining: [
+    { ...DEPLOY, label: ' ' }, { ...RESTART, label: '\n' }, { ...OTHER, label: '', detail: '설정을\n켠다' }, { ...OTHER, label: '', detail: '나'.repeat(50) }, { ...DEPLOY, label: long },
+  ] } } });
+  const { title, stages, left } = finishSummary(run)!;
+  assert.deepEqual(title.left, ['배포', '재시작', `${'가'.repeat(35)}…`]);
+  assert.deepEqual(stages.slice(3).map((one) => 'label' in one && one.label), ['배포', '재시작', long]);
+  assert.deepEqual(left.map((one) => one.kind === 'todo' && [one.label, one.detail]), [
+    ['배포', '병합한 뒤'], ['재시작', '배포한 뒤'], ['설정을 켠다', ''], [`${'나'.repeat(39)}…`, '나'.repeat(50)], [long, '병합한 뒤'],
+  ]);
+  const exact = '다'.repeat(40);
+  assert.deepEqual(finishSummary(runOf({ push: { answer: { remaining: [{ ...DEPLOY, label: exact }] } } }))!.title.left, [exact]);
+});
+
 test('merges of both steps count, and tests are those of the last merge', () => {
   const tested = { answer: { tests: [PASSED, PASSED] }, merges: [merge(true, 2)] };
   const none = runOf({ test: tested, push: { answer: { tests: [PASSED] }, merges: [merge(false)] } });
