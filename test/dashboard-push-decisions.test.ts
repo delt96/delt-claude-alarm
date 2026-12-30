@@ -56,6 +56,18 @@ test('the button follows the choice, and sends all of it', async () => {
   assert.deepEqual(answers(fixing), [{ ...DECISION, action: 'reject', reworkTo: 'impl', choices: { D1: 'fix', D2: 'keep' } }]);
 });
 
+test('choices pressed one right after the other all count, the main button rests', async () => {
+  const page = await openRun(askingRun(), { language: 'ko' });
+  mock.timers.tick(400);
+  await page.click('#runCards [data-choice="D1:keep"]');
+  await page.click('#runCards [data-choice="D2:fix"]');
+  assert.deepEqual(pressed(page), { D1: 'keep', D2: 'fix' });
+  await page.click(act('fixChosen'));
+  assert.deepEqual(answers(page), [], 'it has only just changed');
+  await press(page, act('fixChosen'));
+  assert.deepEqual(answers(page).map(({ choices }) => choices), [{ D1: 'keep', D2: 'fix' }]);
+});
+
 test('what the person writes instead is sent without the choices', async () => {
   const page = await openRun(askingRun());
   await press(page, act('fix'));

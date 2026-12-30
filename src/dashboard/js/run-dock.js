@@ -696,7 +696,8 @@ function initSay() {
 export function initRunDock() {
   register('runDock', drawDock);
   onView('run', () => restClicks('run'));
-  guardClicks('run', $('#runDock'), (target) => void pressAnswer(target, state.selectedRun));
+  // A choice sends nothing, and the card is drawn anew after each: several are pressed in a row.
+  guardClicks('run', $('#runDock'), (target) => void pressAnswer(target, state.selectedRun), '[data-choice]');
   // What is above the cards, and a window of another size, move their buttons.
   const moved = new ResizeObserver(() => restClicks('run'));
   for (const el of [$('#runView'), $('#runCards')]) moved.observe(el);
