@@ -1,3 +1,4 @@
+import { mock } from 'node:test';
 import { flowCard } from '../../src/flow/card.js';
 import { DEFAULT_PAUSE_AT } from '../../src/flow/limits.js';
 import { PRESETS } from '../../src/flow/presets.js';
@@ -80,4 +81,77 @@ export async function openRoutines({ runs = [], pauseAt = DEFAULT_PAUSE_AT, canA
       await page.receive({ type: 'flow_run', run, card: flowCard(run) });
     },
   };
+}
+
+// Clicks are not taken right after the buttons have changed. For tests that have put the timers in their own hands.
+export const press = (page: any, target: any) => { mock.timers.tick(400); return page.click(target); };
+export const later = (run: any) => Object.assign(run, { rev: run.rev + 1, updatedAt: run.updatedAt + 1 });
+export const answers = (page: any): any[] => page.sent.filter(({ type }: any) => type === 'flow_decision');
+export const act = (id: string) => `#runCards [data-act="${id}"]`;
+const textOf = (el: any): string => {
+  const body = el.cloneNode(true);
+  for (const br of body.querySelectorAll('br')) br.replaceWith(' ');
+  for (const block of body.querySelectorAll('h3, p, li, div, dt, dd')) block.append(' ');
+  return body.textContent.replace(/\s+/g, ' ').trim();
+};
+/** What stands in the row with this name */
+export const row = (page: any, name: string, root = '#runCards'): string => {
+  const dt = [...page.document.querySelectorAll(`${root} dt`)].find((el: any) => el.textContent === name) as any;
+  return dt ? textOf(dt.nextElementSibling) : '';
+};
+/** The parts of an approval before a push, and what stands in one of them */
+export const sections = (page: any): string[] => [...page.document.querySelectorAll('#runCards [data-part]')].map((el: any) => el.dataset.part);
+export const partOf = (page: any, name: string): string => { const el = page.$(`#runCards [data-part="${name}"]`); return el ? textOf(el) : ''; };
+export const unfold = (page: any) => press(page, '#runCards [data-show="more"]');
+
+const CLAUDE = [{ ai: 'claude', model: 'opus', effort: 'high' }];
+export const NODES: any[] = [
+  { id: 'impl', kind: 'implement', label: 'Implement', roles: CLAUDE, implement: { mode: 'sequential' } },
+  { id: 'final', kind: 'review', label: 'Final review', roles: CLAUDE, review: { reworkTo: 'impl' } },
+  { id: 'test', kind: 'job', label: 'Merge and test', roles: CLAUDE, instruction: 'x', job: { push: false } },
+  { id: 'ok', kind: 'approve', label: 'Approve the push', approve: { reworkTo: 'impl' } },
+  { id: 'push', kind: 'job', label: 'Push', roles: CLAUDE, instruction: 'x', job: { push: true } },
+  { id: 'report', kind: 'report', label: 'Report' },
+];
+export const defOf = (nodes: any[]): any => ({
+  id: 'mine', name: 'Mine', preset: false, nodes: nodes.map((node, i) => ({ x: i, y: 0, ...structuredClone(node) })),
+  edges: nodes.slice(1).map(({ id }, i) => ({ from: nodes[i].id, to: id, kind: 'next' })),
+});
+
+export const answerOf = (over: object = {}): any => ({ status: 'done', summary: 'Merged **both**.', reason: null, tests: [], unchecked: [], documents: [], ...over });
+export const resultOf = (over: any = {}): any => ({
+  push: [], merges: [{ repoId: 'be', conflicts: 0, merged: true }, { repoId: 'fe', conflicts: 1, merged: true }], review: { verdict: 'pass', findings: 0 },
+  ...over, answer: answerOf(over.answer),
+});
+/** Waits at the approval before the push. result: null when nothing was merged and tested */
+export function jobRun({ nodes = NODES, result = resultOf() as any, over = {} as any } = {}): any {
+  const run: any = sddRun({ definition: defOf(nodes), current: 'ok', defId: 'mine', defName: 'Mine', repoId: 'be', repoPath: 'C:/src/be', ...over });
+  const at = run.createdAt;
+  run.repos = ['be', 'fe'].map((repoId) => ({
+    repoId, repoKey: repoId, repoPath: `C:/src/${repoId}`, state: 'ready', worktree: `C:/wt/${repoId}`, branch: 'flow/r1', baseCommit: 'b',
+    target: { remote: 'origin', branch: 'main' },
+  }));
+  run.steps = Object.fromEntries(nodes.map(({ id }) => [id, emptyStep(id)]));
+  for (const id of ['impl', 'final', 'test']) if (run.steps[id]) Object.assign(run.steps[id], { status: 'done', startedAt: at, endedAt: at + 1 });
+  run.artifacts = [{ id: 'impl-v1', nodeId: 'impl', version: 1, kind: 'doc', file: 'impl-v1.md', active: true, createdAt: at + 10 }];
+  if (run.steps.test && result) {
+    run.steps.test.attempts = [callOf('t1', { startedAt: at + 11, endedAt: at + 19 })];
+    run.artifacts.push({ id: 'test-v1', nodeId: 'test', version: 1, kind: 'doc', file: 'test-v1.md', active: true, createdAt: at + 20, job: result });
+  }
+  Object.assign(run.steps.ok ?? {}, { status: 'awaiting', startedAt: at + 30, pause: { kind: 'approve', visit: 3, since: at + 30, artifactId: 'impl-v1', artifactVersion: 1 } });
+  return run;
+}
+
+export const line = (hash: string, subject: string) => ({ hash: hash.padEnd(40, '0'), subject });
+export const repoOf = (repoId: string, over: object = {}): any => ({
+  repoId, target: { remote: 'origin', branch: 'main' }, head: `${repoId}-head`, remote: `${repoId}-remote`, status: 'not_pushed',
+  commits: [line('a1', `${repoId} one`)], before: [], newUpstream: [], ...over,
+});
+export const previewOf = (over: object = {}): any => ({ pushStep: 'push', retest: 'test', result: null, repos: [repoOf('be'), repoOf('fe')], ...over });
+export const PREVIEW = 'GET /api/flows/runs/r1/push-preview';
+
+export async function openRun(run: any, { preview = previewOf() as any, ...options }: any = {}) {
+  const page: any = await openRoutines({ language: 'en', runs: [run], replies: { [PREVIEW]: () => ({ body: { preview } }) }, ...options });
+  await page.click('[data-id="run:r1"]');
+  return page;
 }

@@ -34,13 +34,14 @@ test('the page approves a real push with the preview of the engine', async (t) =
   preview = clean;
   await rested();
   await page.click('#runCards [data-act="readPush"]');
-  assert.match(card(), /2 repositories · 4 commits.*Latest main\s*HEAD has changed since this result: fe\..*be no conflicts/);
+  assert.match(card(), /HEAD has changed since this result: fe\..*no conflicts · 4 commits/);
   assert.match(card(), /1 new commit on fe/);
   assert.equal(page.$('#runCards [data-act="job_retest"]') !== null, true);
-  for (const part of ['commits', 'moved']) {
+  for (const part of ['more', 'commits', 'moved']) {
     await rested();
     await page.click(`#runCards [data-show="${part}"]`);
   }
+  assert.match(card(), /2 repositories · 4 commits.*Latest main\s*be no conflicts/);
   for (const { commits } of clean.repos) for (const { hash, subject } of commits) assert.ok(card().includes(`${hash.slice(0, 8)} ${subject}`), subject);
   assert.ok(card().includes(mate.slice(0, 8)));
 

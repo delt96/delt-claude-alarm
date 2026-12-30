@@ -2,6 +2,8 @@ import { t } from './i18n.js';
 import { state } from './state.js';
 
 export const AI_NAMES = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
+// WORK_KINDS in src/flow/definition.ts
+const REWORKABLE = ['chat', 'write', 'implement', 'job'];
 const ROLE_EFFORT = /^(minimal|low|medium|high|xhigh|max)$/;
 
 export function nodeOf(def, id) {
@@ -226,6 +228,48 @@ export function canReworkTo(def, from, target) {
 export function retestJobBefore(def, nodeId) {
   const nearest = nodesBefore(def, nodeId).findLast((node) => changesWork(node) && !isPush(node));
   return nearest?.kind === 'job' && canReworkTo(def, nodeId, nearest.id) ? nearest.id : null;
+}
+
+// The steps that an approval can send the run back to. Same rule as in defaultReworkTo in src/flow/job-rules.ts.
+export function reworkSteps(run, nodeId) {
+  return nodesBefore(run.definition, nodeId).filter(({ id, kind }) => REWORKABLE.includes(kind) && canReworkTo(run.definition, nodeId, id)).map(({ id }) => id);
+}
+
+// Same rule as defaultReworkTo in src/flow/job-rules.ts.
+export function defaultReworkTo(run, nodeId) {
+  const steps = reworkSteps(run, nodeId);
+  const kindOf = (id) => nodeOf(run.definition, id).kind;
+  return steps.find((id) => id === nodeOf(run.definition, nodeId)?.approve?.reworkTo) ?? steps.findLast((id) => kindOf(id) !== 'job') ?? steps.at(-1);
+}
+
+// Same numbering as numberRuled in src/flow/kept.ts: an older entry gets its K number only when rulings are saved.
+export function numberKept(step, list = []) {
+  let seq = step.keptSeq ?? 0;
+  return list.filter(({ action }) => action === 'keep').map((entry) => ({ ...entry, id: entry.id ?? `K${++seq}` }));
+}
+
+const changeReviews = ({ definition }, nodeId) => nodesBefore(definition, nodeId).filter((node) => node.kind === 'review' && reviewTargetOf(definition, node) === 'diff');
+
+export const reviewsChanges = (run, nodeId) => changeReviews(run, nodeId).length > 0;
+
+// These three have the rules of the functions with the same names in src/flow/push-decisions.ts.
+export function keptForPush(run, nodeId) {
+  return changeReviews(run, nodeId).filter(({ id }) => run.steps[id])
+    .flatMap(({ id }) => numberKept(run.steps[id], run.steps[id].ruled).map((entry) => ({ nodeId: id, keptId: entry.id, entry })))
+    .map((kept, i) => ({ ref: `R${i + 1}`, ...kept }));
+}
+
+export function decisionsAt(run, approvalId) {
+  const tested = pushJobAfter(run.definition, approvalId) === null ? null : retestJobBefore(run.definition, approvalId);
+  const artifact = tested === null ? undefined : run.artifacts.findLast(({ active, nodeId, job }) => active && nodeId === tested && job);
+  const items = artifact?.job.answer.decisions ?? [];
+  return items.length > 0 ? { artifactId: artifact.id, items } : null;
+}
+
+export function formerChoices(run, approvalId) {
+  const artifactId = decisionsAt(run, approvalId)?.artifactId;
+  const chosen = artifactId === undefined ? undefined : run.decisions.findLast((decision) => decision.chosen?.[0]?.artifactId === artifactId)?.chosen;
+  return chosen ? Object.fromEntries(chosen.map(({ id, choice }) => [id, choice])) : null;
 }
 
 // The result of an AI task that a copied document was written with: the copies come right after it.

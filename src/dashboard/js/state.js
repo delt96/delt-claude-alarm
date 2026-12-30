@@ -74,7 +74,8 @@ function fresh() {
     askTimer: null,  // runs only while a question of the chosen run is answered
     askOffered: {},  // run id -> the model that its question box showed last
     pushPreview: null,  // what the push that is asked about would do: { key, runId, nodeId, value, error, reading, readAt }, see watchPush()
-    pushOpen: {},  // run id and the key of the wait -> { commits, moved }: which lists of commits are unfolded
+    pushOpen: {},  // run id and the key of the wait -> { more, commits, moved, revived }: the records and the lists of commits that are unfolded
+    pushPicks: {},  // the same key -> { decision id: 'fix' | 'keep' }, only those that were pressed
     leavingPush: null,  // the key of the stop whose push is about to be left out
     needTexts: {},  // run id and the key of the wait -> what is written for the worker
     rulingPicks: {},  // run id and the key of the wait -> { finding id: 'fix' | 'keep' }

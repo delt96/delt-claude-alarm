@@ -57,7 +57,7 @@ export function canReworkTo(def: FlowDefinition, from: string, target: string): 
   return at >= 0 && !before.slice(at).some(isPush);
 }
 
-/** The step an approval sends the run back to where nobody has chosen one. drawFix in dashboard/js/run-dock.js picks it the same way. */
+/** The step an approval sends the run back to where nobody has chosen one. The function with the same name in dashboard/js/flow-model.js picks it the same way. */
 export function defaultReworkTo(def: FlowDefinition, nodeId: string): string | undefined {
   const steps = nodesBefore(def, nodeId).filter(({ id, kind }) => WORK_KINDS.has(kind) && canReworkTo(def, nodeId, id));
   const named = def.nodes.find(({ id }) => id === nodeId)?.approve?.reworkTo;

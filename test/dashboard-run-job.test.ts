@@ -3,68 +3,27 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { canReworkTo, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
 import type { PushStatus, RepoPush } from '../src/flow/types.js';
-import { callOf, openRoutines, sddRun } from './helpers/routines.js';
+import {
+  NODES, PREVIEW, act, answerOf, answers, callOf, defOf, jobRun, later, line, openRoutines, openRun, partOf, press, previewOf, repoOf, resultOf, row, sddRun, sections, unfold,
+} from './helpers/routines.js';
 import { emptyStep } from './helpers/flow-engine-fixture.js';
 // @ts-expect-error plain browser module without types
 import * as model from '../src/dashboard/js/flow-model.js';
 
 const REST = 400;
 mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: new Date(2026, 11, 28, 13, 0).getTime() });
-const press = (page: any, target: any) => { mock.timers.tick(REST); return page.click(target); };
-const later = (run: any) => Object.assign(run, { rev: run.rev + 1, updatedAt: run.updatedAt + 1 });
-const answers = (page: any): any[] => page.sent.filter(({ type }: any) => type === 'flow_decision');
 const posts = (page: any): any[] => page.calls.filter(({ method }: any) => method === 'POST').map(({ url, body }: any) => [url, body]);
 const reads = (page: any): string[] => page.calls.map(({ url }: any) => url).filter((url: string) => url.includes('/push-preview'));
-const act = (id: string) => `#runCards [data-act="${id}"]`;
 const acts = (page: any): string[] => [...page.document.querySelectorAll('#runCards .acts [data-act]')].map((button: any) => button.dataset.act);
-const row = (page: any, name: string, root = '#runCards'): string => {
-  const dt = [...page.document.querySelectorAll(`${root} dt`)].find((el: any) => el.textContent === name) as any;
-  if (!dt) return '';
-  const body = dt.nextElementSibling.cloneNode(true);
-  for (const br of body.querySelectorAll('br')) br.replaceWith(' ');
-  return body.textContent.replace(/\s+/g, ' ').trim();
-};
+/** With the records unfolded */
+async function openAll(run: any, options: any = {}) {
+  const page = await openRun(run, options);
+  await unfold(page);
+  return page;
+}
 const names = (page: any) => [...page.document.querySelectorAll('#runCards dt')].map((el: any) => el.textContent);
 
-const CLAUDE = [{ ai: 'claude', model: 'opus', effort: 'high' }];
-const NODES: any[] = [
-  { id: 'impl', kind: 'implement', label: 'Implement', roles: CLAUDE, implement: { mode: 'sequential' } },
-  { id: 'final', kind: 'review', label: 'Final review', roles: CLAUDE, review: { reworkTo: 'impl' } },
-  { id: 'test', kind: 'job', label: 'Merge and test', roles: CLAUDE, instruction: 'x', job: { push: false } },
-  { id: 'ok', kind: 'approve', label: 'Approve the push', approve: { reworkTo: 'impl' } },
-  { id: 'push', kind: 'job', label: 'Push', roles: CLAUDE, instruction: 'x', job: { push: true } },
-  { id: 'report', kind: 'report', label: 'Report' },
-];
-const defOf = (nodes: any[]): any => ({
-  id: 'mine', name: 'Mine', preset: false, nodes: nodes.map((node, i) => ({ x: i, y: 0, ...structuredClone(node) })),
-  edges: nodes.slice(1).map(({ id }, i) => ({ from: nodes[i].id, to: id, kind: 'next' })),
-});
-
-const answerOf = (over: object = {}): any => ({ status: 'done', summary: 'Merged **both**.', reason: null, tests: [], unchecked: [], documents: [], ...over });
-const resultOf = (over: any = {}): any => ({
-  push: [], merges: [{ repoId: 'be', conflicts: 0, merged: true }, { repoId: 'fe', conflicts: 1, merged: true }], review: { verdict: 'pass', findings: 0 },
-  ...over, answer: answerOf(over.answer),
-});
 const pushOf = (repoId: string, status: PushStatus, over: Partial<RepoPush> = {}): RepoPush => ({ repoId, status, head: `${repoId}head01234`, remote: `${repoId}remote012`, ...over });
-
-/** Waits at the approval before the push. result: null when nothing was merged and tested */
-function jobRun({ nodes = NODES, result = resultOf() as any, over = {} as any } = {}): any {
-  const run: any = sddRun({ definition: defOf(nodes), current: 'ok', defId: 'mine', defName: 'Mine', repoId: 'be', repoPath: 'C:/src/be', ...over });
-  const at = run.createdAt;
-  run.repos = ['be', 'fe'].map((repoId) => ({
-    repoId, repoKey: repoId, repoPath: `C:/src/${repoId}`, state: 'ready', worktree: `C:/wt/${repoId}`, branch: 'flow/r1', baseCommit: 'b',
-    target: { remote: 'origin', branch: 'main' },
-  }));
-  run.steps = Object.fromEntries(nodes.map(({ id }) => [id, emptyStep(id)]));
-  for (const id of ['impl', 'final', 'test']) if (run.steps[id]) Object.assign(run.steps[id], { status: 'done', startedAt: at, endedAt: at + 1 });
-  run.artifacts = [{ id: 'impl-v1', nodeId: 'impl', version: 1, kind: 'doc', file: 'impl-v1.md', active: true, createdAt: at + 10 }];
-  if (run.steps.test && result) {
-    run.steps.test.attempts = [callOf('t1', { startedAt: at + 11, endedAt: at + 19 })];
-    run.artifacts.push({ id: 'test-v1', nodeId: 'test', version: 1, kind: 'doc', file: 'test-v1.md', active: true, createdAt: at + 20, job: result });
-  }
-  Object.assign(run.steps.ok ?? {}, { status: 'awaiting', startedAt: at + 30, pause: { kind: 'approve', visit: 3, since: at + 30, artifactId: 'impl-v1', artifactVersion: 1 } });
-  return run;
-}
 
 /** The step that pushes, or another one, has stopped. */
 function stoppedAt(nodeId: string, pause: object, job: object | undefined, run = jobRun()): any {
@@ -77,19 +36,6 @@ function stoppedAt(nodeId: string, pause: object, job: object | undefined, run =
   return run;
 }
 
-const line = (hash: string, subject: string) => ({ hash: hash.padEnd(40, '0'), subject });
-const repoOf = (repoId: string, over: object = {}): any => ({
-  repoId, target: { remote: 'origin', branch: 'main' }, head: `${repoId}-head`, remote: `${repoId}-remote`, status: 'not_pushed',
-  commits: [line('a1', `${repoId} one`)], before: [], newUpstream: [], ...over,
-});
-const previewOf = (over: object = {}): any => ({ pushStep: 'push', retest: 'test', result: null, repos: [repoOf('be'), repoOf('fe')], ...over });
-const PREVIEW = 'GET /api/flows/runs/r1/push-preview';
-
-async function openRun(run: any, { preview = previewOf() as any, ...options }: any = {}) {
-  const page: any = await openRoutines({ language: 'en', runs: [run], replies: { [PREVIEW]: () => ({ body: { preview } }) }, ...options });
-  await page.click('[data-id="run:r1"]');
-  return page;
-}
 const refused = (error: string) => ({ type: 'flow_decision_result', runId: 'r1', nodeId: 'ok', ok: false, error });
 
 test('the page knows the places of AI tasks the way the hub does', () => {
@@ -110,6 +56,7 @@ test('an approval before a push asks 반영할까요?', async () => {
   assert.equal(page.text('#runWaitTitle'), '반영할까요?');
   assert.deepEqual(reads(page), ['/api/flows/runs/r1/push-preview?node=ok']);
   assert.deepEqual(acts(page), ['approve', 'job_retest', 'fix']);
+  await unfold(page);
   assert.match(row(page, '승인할 것'), /Implement v1 .*저장소 2개 · 커밋 2개/);
 
   const plain = await openRun(jobRun({ nodes: NODES.filter(({ id }) => id !== 'push') }), { language: 'ko' });
@@ -123,6 +70,8 @@ test('the rest is drawn while the remote is read', async () => {
   const page = await openRun(jobRun({ result: resultOf({ answer: { tests: [{ repoId: 'be', name: 'build', result: 'pass', note: '' }] } }) }), {
     replies: { [PREVIEW]: () => new Promise((resolve) => { answer = resolve; }) },
   });
+  assert.match(partOf(page, 'checked'), /1 test passed, 0 failed · the AI solved conflicts in 1 file · reading the commits/);
+  await unfold(page);
   assert.match(row(page, 'Latest main'), /be no conflicts.*fe the AI solved conflicts in 1 file, review passed/);
   assert.match(row(page, 'Tests'), /1 passed/);
   assert.equal(row(page, 'Commits to push'), 'Reading the remotes…');
@@ -130,6 +79,7 @@ test('the rest is drawn while the remote is read', async () => {
   answer({ body: { preview: previewOf() } });
   await page.click('#runTitle');
   assert.match(row(page, 'Commits to push'), /be 1 commit.*fe 1 commit/);
+  assert.match(partOf(page, 'checked'), /· 2 commits ·/);
   assert.equal(page.$(act('approve')).disabled, false);
 });
 
@@ -148,19 +98,20 @@ test('a failed test comes first and unchecked is never shown as passed', async (
     { repoId: 'fe', name: 'e2e', result: 'not_run', note: 'no browser' },
   ];
   const page = await openRun(jobRun({ result: resultOf({ answer: { tests, unchecked: [{ repoId: 'fe', item: 'badge in the list', how: 'open it' }] } }) }));
-  const text = row(page, 'Tests');
-  assert.match(text, /^1 failed fe: unit \(2 of 40\)/);
-  const [failed, passed, unknown] = ['1 failed', '1 passed', '2 not checked'].map((part) => text.indexOf(part));
-  assert.ok(failed === 0 && failed < passed && passed < unknown, text);
-  assert.doesNotMatch(text.slice(passed, unknown), /e2e|badge/);
+  const text = partOf(page, 'checked');
+  assert.match(text, /^Checked 1 test passed, 1 failed .* 1 failed fe: unit \(2 of 40\) 2 not checked/);
+  const unknown = text.indexOf('2 not checked');
+  assert.doesNotMatch(text.slice(0, unknown), /e2e|badge/);
+  await unfold(page);
+  assert.equal(row(page, 'Tests'), '1 passed be: build');
   assert.match(text.slice(unknown), /fe: e2e \(no browser\).*fe: badge in the list How to check: open it/);
   const plain = resultOf({ answer: { unchecked: [{ repoId: 'fe', item: 'badge', how: ' ' }] } });
-  assert.match(row(await openRun(jobRun({ result: plain })), 'Tests'), /fe: badge$/);
-  assert.equal(row(await openRun(jobRun()), 'Tests'), 'no test results');
+  assert.match(partOf(await openRun(jobRun({ result: plain })), 'checked'), /fe: badge$/);
+  assert.match(partOf(await openRun(jobRun()), 'checked'), /^Checked no test results ·/);
 });
 
 test('solved conflicts say passed, left with N findings or not reviewed', async () => {
-  const told = async (review: object, conflicts = 1) => row(await openRun(jobRun({
+  const told = async (review: object, conflicts = 1) => row(await openAll(jobRun({
     result: resultOf({ review, merges: [{ repoId: 'be', conflicts, merged: true }, { repoId: 'fe', conflicts: 0, merged: false }] }),
   })), 'Latest main');
   assert.match(await told({ verdict: 'pass', findings: 0 }), /conflicts in 1 file, review passed/);
@@ -202,8 +153,9 @@ test('what the step that pushes made by itself is told as not reviewed', async (
 
 test('results from before the commits that go up are marked', async () => {
   const result = resultOf({ push: [pushOf('be', 'not_pushed', { head: 'be-tested' }), pushOf('fe', 'not_pushed', { head: 'fe-head' })], answer: { tests: [{ repoId: 'be', name: 'unit', result: 'pass', note: '' }] } });
-  const page = await openRun(jobRun({ result }));
-  for (const name of ['Latest main', 'Tests']) assert.match(row(page, name), /^HEAD has changed since this result: be\. It does not cover what would be pushed now/, name);
+  const page = await openAll(jobRun({ result }));
+  assert.match(row(page, 'Changed since the tests'), /^HEAD has changed since this result: be\. It does not cover what would be pushed now/);
+  assert.deepEqual(sections(page), ['caution', 'checked', 'more'], 'it stands above what the result says');
   assert.match(row(page, 'Tests'), /1 passed be: unit$/);
   assert.equal(page.$(act('approve')).disabled, false);
   result.push[0].head = 'be-head';
@@ -258,7 +210,7 @@ test('what the AI had said when it stopped stays readable', async () => {
 test('why the approval is locked, or asked again, stands first', async () => {
   const run = jobRun();
   run.decisions = [{ nodeId: 'ok', visit: 2, action: 'approval_lapsed', by: 'auto', active: true, detail: 'be: HEAD', asked: { reason: 'x', tests: [] }, at: run.createdAt + 28 }];
-  const page = await openRun(run, { preview: previewOf({ repos: [repoOf('be', { unfinished: { merging: false, files: ['a.txt'], fileCount: 1 } }), repoOf('fe')] }) });
+  const page = await openAll(run, { preview: previewOf({ repos: [repoOf('be', { unfinished: { merging: false, files: ['a.txt'], fileCount: 1 } }), repoOf('fe')] }) });
   assert.deepEqual(names(page).slice(0, 4), ['Left uncommitted', 'Approval taken back', 'When the AI stopped', 'To approve']);
 });
 
@@ -267,26 +219,27 @@ test('what speaks against approving stands before what is approved', async () =>
   const failed = resultOf({ answer: { tests: [{ repoId: 'be', name: 'unit', result: 'fail', note: '' }] } });
   const revived = [line('d1', 'gone <b data-evil>')];
   const repos = [repoOf('be', { revived, newUpstream: [line('c1', 'team')] }), repoOf('fe', { status: 'unread', remote: null, error: 'x' })];
-  const all = await openRun(jobRun({ result: failed }), { preview: previewOf({ repos }) });
-  assert.deepEqual(against(all), ['Comes back to the remote', 'main since then', 'Target branch', 'Tests']);
-  assert.equal(names(all).filter((name) => name === 'Tests').length, 1, 'nothing is told twice');
-  assert.deepEqual(against(await openRun(jobRun())), []);
+  const all = await openAll(jobRun({ result: failed }), { preview: previewOf({ repos }) });
+  assert.deepEqual(against(all), ['Comes back to the remote', 'main since then', 'Target branch']);
+  assert.match(partOf(all, 'checked'), /1 failed be: unit$/);
+  assert.equal(all.text('#runCards').split('be: unit').length, 2, 'nothing is told twice');
+  assert.deepEqual(against(await openAll(jobRun())), []);
 
   const older = resultOf({ push: [pushOf('be', 'not_pushed', { head: 'other' })] });
-  assert.deepEqual(against(await openRun(jobRun({ result: older }))), ['Tests']);
+  assert.deepEqual(against(await openAll(jobRun({ result: older }))), ['Changed since the tests']);
   for (const review of [{ verdict: 'left', findings: 2 }, { verdict: 'none', findings: 0, noReviewer: true }]) {
-    assert.deepEqual(against(await openRun(jobRun({ result: resultOf({ review }) }))), ['Latest main']);
+    assert.deepEqual(against(await openAll(jobRun({ result: resultOf({ review }) }))), ['Latest main']);
   }
   const cut = jobRun({ result: null });
   Object.assign(cut.steps.test, { status: 'skipped', job: { startHeads: {} } });
-  assert.deepEqual(against(await openRun(cut)), ['Latest main']);
-  const broken = await openRun(jobRun(), { replies: { [PREVIEW]: () => ({ status: 409, body: { error: 'gone' } }) } });
+  assert.deepEqual(against(await openAll(cut)), ['Latest main']);
+  const broken = await openAll(jobRun(), { replies: { [PREVIEW]: () => ({ status: 409, body: { error: 'gone' } }) } });
   assert.deepEqual(against(broken), ['Commits to push'], 'it is why the approval is locked');
 });
 
 test('commits that would come back to the remote have a row of their own', async () => {
   const revived = [line('d1', 'gone <b data-evil>'), line('d2', 'gone two')];
-  const page = await openRun(jobRun(), { preview: previewOf({ repos: [repoOf('be', { revived }), repoOf('fe')] }) });
+  const page = await openAll(jobRun(), { preview: previewOf({ repos: [repoOf('be', { revived }), repoOf('fe')] }) });
   assert.equal(row(page, 'Comes back to the remote'), '2 commits that were gone from be go up again with this push');
   assert.match(row(page, 'Commits to push'), /^be 3 commits · 2 of them were gone from the remote ?fe 1 commit$/);
   assert.match(row(page, 'To approve'), /2 repositories · 4 commits/);
@@ -331,7 +284,7 @@ test('commits from before the run and new ones on main have their own lines', as
     repoOf('be', { status: 'none', commits: [], newUpstream: [line('c9', 'not for this run')] }),
     repoOf('fe', { before: [line('b1', 'old <b data-evil>')], newUpstream: [line('c1', 'team one'), line('c2', 'team two')] }),
   ] });
-  const page = await openRun(jobRun(), { preview });
+  const page = await openAll(jobRun(), { preview });
   assert.match(row(page, 'Commits to push'), /^be Nothing to push\s*fe 2 commits · 1 of them not pushed since before the run$/);
   assert.equal(row(page, 'main since then'), '2 new commits on fe');
   assert.match(row(page, 'To approve'), /1 repository · 2 commits/);
@@ -621,7 +574,7 @@ function withDocuments(documents: object[]): any {
 }
 
 test('documents open from their copies, the others show the path', async () => {
-  const page = await openRun(withDocuments(DOCS), { language: 'en' });
+  const page = await openAll(withDocuments(DOCS), { language: 'en' });
   const documents = row(page, 'Documents');
   assert.match(documents, /Checks <i data-evil>.*Plan C:\/vault\/plan\.md/);
   assert.doesNotMatch(documents, /checks\.md/);
@@ -633,7 +586,7 @@ test('documents open from their copies, the others show the path', async () => {
   assert.equal(page.text('#readerTitle'), 'Checks <i data-evil>');
   assert.equal(page.$('#readerVersion').hidden, true, 'nor a version of it');
 
-  const one = await openRun(withDocuments(DOCS.slice(0, 1)));
+  const one = await openAll(withDocuments(DOCS.slice(0, 1)));
   assert.equal(row(one, 'Documents'), '');
   assert.equal(one.text('#runCards [data-doc="test-v2"]'), 'Test document');
 });
@@ -789,6 +742,7 @@ test('a finished run says which source folders need git pull', async () => {
 
 test('the reader does not approve a push, whose commits it does not show', async () => {
   const page = await openRun(jobRun(), { replies: { [PREVIEW]: () => ({ body: { preview: previewOf() } }), '/api/flows/artifacts/r1/impl-v1': () => ({ text: '# Done' }) } });
+  await unfold(page);
   await press(page, '#runCards [data-doc="impl-v1"]');
   assert.equal(page.$('#readerAsk [data-act="approve"]').hidden, true);
   assert.equal(page.$('#readerFixOpen').hidden, false);
@@ -822,7 +776,7 @@ test('text from the AI is escaped', async () => {
   run.artifacts.push({ id: 'test-v2', nodeId: 'test', version: 2, kind: 'doc', file: 'x', active: true, createdAt: run.createdAt + 21, copyOf: EVIL });
   const repos = [repoOf('be', { commits: [line(EVIL, EVIL)], before: [line('b', EVIL)], newUpstream: [line('c', EVIL)] }), repoOf('fe', { status: 'unread', remote: null, error: EVIL })];
   const approving = await openRun(run, { preview: previewOf({ repos }) });
-  for (const name of ['commits', 'moved']) await press(approving, `#runCards [data-show="${name}"]`);
+  for (const name of ['more', 'commits', 'moved']) await press(approving, `#runCards [data-show="${name}"]`);
   assert.equal(approving.document.querySelectorAll('[data-evil]').length, 0);
   for (const why of ['stopped', 'not_pushed', 'pushed_early', 'rewritten']) {
     const page = await openRun(stoppedAt('push', { kind: 'job', why, reason: EVIL, push, lost: [{ repoId: EVIL, commits: [line(EVIL, EVIL)], count: 1 }] }, { answer: answerOf(answer), push }), { preview: previewOf({ repos }) });

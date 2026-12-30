@@ -1,4 +1,4 @@
-import { mainPathOf, stepLabel } from './flow-model.js';
+import { mainPathOf, numberKept, stepLabel } from './flow-model.js';
 import { rulingValue } from './flow-rules.js';
 import { t } from './i18n.js';
 import { findingHtml } from './run-limits.js';
@@ -42,12 +42,7 @@ export function keptByText({ by, at, rounds }) {
   return n === undefined ? t(untold) : t(told, { n });
 }
 
-// Same numbering as numberRuled in src/flow/kept.ts: an older entry gets its K number only when rulings are saved.
-function keptEntries(step, taskId) {
-  let seq = step.keptSeq ?? 0;
-  const list = (taskId === undefined ? step.ruled : step.taskRuled?.[taskId]) ?? [];
-  return new Map(list.filter(({ action }) => action === 'keep').map((entry) => [entry.id ?? `K${++seq}`, entry]));
-}
+const keptEntries = (step, taskId) => new Map(numberKept(step, taskId === undefined ? step.ruled : step.taskRuled?.[taskId]).map((entry) => [entry.id, entry]));
 
 // Same rule as roundOf in src/flow/kept.ts.
 function roundOf(run, nodeId, taskId) {
