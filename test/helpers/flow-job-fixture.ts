@@ -10,7 +10,7 @@ import type { DecisionInput, ResolveAction, StartInput } from '../../src/flow/en
 import { pushJobAfter } from '../../src/flow/job-rules.js';
 import type { PushPreview } from '../../src/flow/push-preview.js';
 import { findRepo } from '../../src/flow/run-repos.js';
-import type { FlowDefinition, FlowRun, JobAnswer, Pause, StepNode } from '../../src/flow/types.js';
+import type { FlowDefinition, FlowRun, JobAnswer, JobDecision, Pause, StepNode } from '../../src/flow/types.js';
 import { FLOW_DIR } from '../../src/shared/constants.js';
 import { FakeAgent, JOB_DONE, deferred, linearDef, roleOf } from './flow-engine-fixture.js';
 import { commitFile, git, restartMulti, setupMulti, type MultiFixture, type MultiOptions } from './flow-multi-fixture.js';
@@ -48,8 +48,11 @@ export function trackRemote(fx: Pick<MultiFixture, 'root' | 'paths'>, repoId: st
   return bare;
 }
 
+/** A decision as the AI sends it, before the hub has numbered it */
+export type SaidDecision = Omit<JobDecision, 'id' | 'ref' | 'ruled'> & { ref: string | null };
+
 /** What the fake Claude answers: fields of a finished answer to change, or the result of the call itself. */
-type JobReply = Partial<JobAnswer> | { result: Partial<AgentResult> } | void;
+type JobReply = Partial<Omit<JobAnswer, 'decisions'>> & { decisions?: SaidDecision[] } | { result: Partial<AgentResult> } | void;
 /** Does the work with real Git. nth counts the calls of its step from 0. */
 export type JobAct = (req: AgentRequest, nth: number) => JobReply | Promise<JobReply>;
 export type JobOptions = MultiOptions & {

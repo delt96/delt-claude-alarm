@@ -97,7 +97,7 @@ export class FakeAgent {
   }
 }
 
-export const JOB_DONE: JobAnswer = { status: 'done', summary: '다 했다', reason: null, tests: [], unchecked: [], documents: [] };
+export const JOB_DONE: JobAnswer = { status: 'done', summary: '다 했다', reason: null, tests: [], unchecked: [], documents: [], decisions: [], remaining: [] };
 
 function defaultResult(req: AgentRequest, role: Role, index: number): AgentResult {
   const text = role === 'plan' ? PLAN_TEXT : role === 'summary' ? '# 설계\n대화 요약' : `${role} answer ${index}`;

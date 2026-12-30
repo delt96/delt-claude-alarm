@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { isStoredNode } from '../src/flow/catalog.js';
 import { prepareEntry } from '../src/flow/def-store.js';
 import { validateDefinition } from '../src/flow/definition.js';
-import { canReworkTo, mergeReviewerBefore, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
+import { asksDecisions, canReworkTo, mergeReviewerBefore, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
 import type { FlowDefinition, OnFail, StepKind, StepNode } from '../src/flow/types.js';
 
 type Item = Exclude<StepKind, 'job'> | 'job:test' | 'job:push';
@@ -167,6 +167,19 @@ test('retestJobBefore finds the nearest job that ran after the last implementati
   const across = defOf(['implement', 'job:test', 'approve', 'job:push', 'job:test']);
   assert.equal(retestJobBefore(across, 'job-test-2'), null);
   assert.equal(retestJobBefore(across, 'job-push'), 'job-test');
+});
+
+test('asksDecisions is true only of the job that tests before the approval of a push', () => {
+  const asking = (items: Item[]) => {
+    const def = defOf(items);
+    return def.nodes.filter(({ id }) => asksDecisions(def, id)).map(({ id }) => id);
+  };
+  assert.deepEqual(asking(GOOD), ['job-test']);
+  assert.deepEqual(asking(['implement', 'job:test', 'job:test', 'approve', 'job:push']), ['job-test-2']);
+  assert.deepEqual(asking(['implement', 'job:test', 'approve', 'approve', 'job:push', 'job:test']), ['job-test']);
+  assert.deepEqual(asking(['implement', 'job:test', 'approve', 'implement', 'job:push']), []);
+  assert.deepEqual(asking(['implement', 'job:test', 'approve']), []);
+  assert.deepEqual(asking(['implement', 'approve', 'job:push']), []);
 });
 
 test('canReworkTo stops at a push', () => {

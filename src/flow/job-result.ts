@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { logger } from '../shared/logger.js';
 import { mainPath } from './definition.js';
-import { isPush } from './job-rules.js';
+import { asksDecisions, isPush } from './job-rules.js';
 import { findRepo, recordedCommits, runRepos } from './run-repos.js';
 import { commitLines, join, messageOf, short, type StepContext } from './steps.js';
-import type { ArtifactRecord, FlowRun, JobAnswer, JobState, LostCommits, MergeReview, PushStatus, RepoMerge, RepoPush, RunRepo, StepNode } from './types.js';
+import type { ArtifactRecord, FlowRun, JobAnswer, JobDecision, JobState, LostCommits, MergeReview, PushStatus, RepoMerge, RepoPush, RunRepo, StepNode } from './types.js';
 import type { CommitLine } from './worktree.js';
 
 export const PUSH_NAME: Record<PushStatus, string> = { none: '푸시 안 함', unread: '확인 못 함', pushed: '올라감', not_pushed: '올라가지 않음' };
@@ -22,7 +22,7 @@ export function pushLine({ repoId, status, head, remote, error, unapproved = [] 
   return `- ${repoId}: ${pushState(status, unapproved.length)} (${facts.join(', ')})`;
 }
 
-const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
+export const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
 
 export const unreadLines = (push: RepoPush[]) => push.filter(({ status }) => status === 'unread')
   .map(({ repoId, error = '' }) => `- ${repoId}: ${oneLine(error)}`);
@@ -34,6 +34,15 @@ const list = (title: string, lines: string[], note = '') => (lines.length === 0 
 function testLines({ tests }: JobAnswer, result: JobAnswer['tests'][number]['result']): string[] {
   return tests.filter((test) => test.result === result)
     .map(({ repoId, name, note }) => `- ${oneLine(repoId)}: ${oneLine(name)}${oneLine(note) ? ` (${oneLine(note)})` : ''}`);
+}
+
+function decisionLines({ repoId, title, impact, recommend, why, ruled }: JobDecision): string[] {
+  return [
+    `- ${oneLine(repoId)}: ${oneLine(title)}`,
+    ...(oneLine(impact) ? [`  - 겪는 일: ${oneLine(impact)}`] : []),
+    `  - 추천: ${recommend === 'fix' ? '고치기' : '그대로 두기'}${oneLine(why) ? ` (${oneLine(why)})` : ''}`,
+    ...(ruled ? [`  - 앞선 검토에서 두기로 함(${ruled.by})${ruled.reason ? `: ${oneLine(ruled.reason)}` : ''}`] : []),
+  ];
 }
 
 export const COMMITS_LISTED = 20;
@@ -128,12 +137,14 @@ function reviewText({ verdict, findings, noReviewer }: MergeReview): string {
 export function jobDocument(run: FlowRun, node: StepNode, lost: LostNow[]): string {
   const job = run.steps[node.id].job!;
   const { answer, push = [], merges = [], review, mcpProblems = [] } = job;
-  const { summary, unchecked, documents } = answer!;
+  const { summary, unchecked, documents, decisions = [], remaining = [] } = answer!;
   return join([
     `# AI 작업 결과: ${node.label}`,
     list('실패한 테스트', testLines(answer!, 'fail')),
     summary,
+    list(asksDecisions(run.definition, node.id) ? '정할 것' : 'AI가 알린 문제', decisions.flatMap(decisionLines)),
     list('사람이 확인할 것', unchecked.map(({ repoId, item, how }) => `- ${oneLine(repoId)}: ${oneLine(item)}${oneLine(how) ? `\n  - 확인 방법: ${oneLine(how)}` : ''}`)),
+    list('남은 일', remaining.map(({ repoId, label, detail }) => `- ${oneLine(repoId)}: ${oneLine(label)}${oneLine(detail) ? ` (${oneLine(detail)})` : ''}`)),
     list('실행하지 못한 테스트', testLines(answer!, 'not_run')),
     list('통과한 테스트', testLines(answer!, 'pass')),
     list('문서', documents.map(({ title, path: file }) => `- ${oneLine(title)}: ${file.replace(/[\r\n]+/g, ' ')}`)),

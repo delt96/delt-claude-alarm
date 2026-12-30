@@ -1,10 +1,11 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError } from './agents.js';
 import { UNCHECKED_PUSH, recordMade, skipNote, stopReason, type MadeWork } from './job-decisions.js';
-import { isPush, retestJobBefore, seenAtApproval } from './job-rules.js';
-import { COMMITS_LISTED, PUSH_NAME, copyDocuments, jobDocument, lostNow, pushLine, subLines, targetText, unreadLines, unreadNote } from './job-result.js';
+import { asksDecisions, isPush, retestJobBefore, seenAtApproval } from './job-rules.js';
+import { COMMITS_LISTED, PUSH_NAME, copyDocuments, jobDocument, lostNow, oneLine, pushLine, subLines, targetText, unreadLines, unreadNote } from './job-result.js';
 import { NO_REVIEW, fixSection, reviewMerges, takenOver } from './job-review.js';
 import { folderTools, writeMcpFile, type FolderTools } from './job-tools.js';
+import { jobArtifact, keptForPush, settleDecisions } from './push-decisions.js';
 import { branchState, readFolder, readUnfinished, revivedBy, unfinishedText } from './push-preview.js';
 import type { Made, RemoteChanges, RemoteRead } from './remote.js';
 import { nodeRoles } from './roles.js';
@@ -13,7 +14,7 @@ import {
   BRIEF_HEAD, DONE, STALE, checkFailed, fail, failAttempt, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources,
   repoStop, reposSection, sameThread, save, short, sourceChange, type CallResult, type PauseBody, type SourceStates, type StepContext, type StepOutcome,
 } from './steps.js';
-import type { FlowRun, JobAnswer, JobState, LostCommits, MergedState, Pause, RepoPush, RunRepo, StepNode, StepState } from './types.js';
+import type { FlowRun, JobAnswer, JobDecision, JobRemaining, JobState, LostCommits, MergedState, Pause, RepoPush, RunRepo, StepNode, StepState } from './types.js';
 import { OWNERSHIP_PROBLEM, type CommitLine, type Ownership } from './worktree.js';
 
 const STRING = { type: 'string' };
@@ -24,7 +25,7 @@ const listOf = (properties: Record<string, object>) => ({
 export const JOB_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['status', 'summary', 'reason', 'tests', 'unchecked', 'documents'],
+  required: ['status', 'summary', 'reason', 'tests', 'unchecked', 'documents', 'decisions', 'remaining'],
   properties: {
     status: { type: 'string', enum: ['done', 'stopped'] },
     summary: STRING,
@@ -32,18 +33,32 @@ export const JOB_SCHEMA = {
     tests: listOf({ repoId: STRING, name: STRING, result: { type: 'string', enum: ['pass', 'fail', 'not_run'] }, note: STRING }),
     unchecked: listOf({ repoId: STRING, item: STRING, how: STRING }),
     documents: listOf({ title: STRING, path: STRING }),
+    decisions: listOf({
+      repoId: STRING, title: STRING, impact: STRING, recommend: { type: 'string', enum: ['fix', 'keep'] }, why: STRING, ref: { type: ['string', 'null'] },
+    }),
+    remaining: listOf({ repoId: STRING, kind: { type: 'string', enum: ['deploy', 'restart', 'other'] }, label: STRING, detail: STRING }),
   },
 };
 
-const JOB_FORMAT = [
+const jobFormat = (asks: boolean, isPushing: boolean): string => [
   '# 답 형식',
-  'JSON 객체 하나로만 답한다: {"status":"done"|"stopped","summary":"...","reason":"..." 또는 null,"tests":[{"repoId":"...","name":"...","result":"pass"|"fail"|"not_run","note":"..."}],"unchecked":[{"repoId":"...","item":"...","how":"..."}],"documents":[{"title":"...","path":"..."}]}',
+  'JSON 객체 하나로만 답한다: {"status":"done"|"stopped","summary":"...","reason":"..." 또는 null,"tests":[{"repoId":"...","name":"...","result":"pass"|"fail"|"not_run","note":"..."}],"unchecked":[{"repoId":"...","item":"...","how":"..."}],"documents":[{"title":"...","path":"..."}],"decisions":[{"repoId":"...","title":"...","impact":"...","recommend":"fix"|"keep","why":"...","ref":"..." 또는 null}],"remaining":[{"repoId":"...","kind":"deploy"|"restart"|"other","label":"...","detail":"..."}]}',
   '- status: 할 일을 모두 끝냈으면 done이다. 끝내지 못했거나 물어볼 것이 있으면 stopped다.',
-  '- summary: 사용자가 읽을 결과를 마크다운으로 적는다.',
+  '- summary: 무엇이 바뀌었는지 5줄 안으로 적는다. 다른 칸의 내용을 되풀이하지 않는다.',
   '- reason: stopped이면 멈춘 이유나 질문을 적고, done이면 null로 둔다.',
   '- tests: 빌드와 테스트의 결과를 적는다. 실행하지 못한 것은 not_run으로 적고 note에 이유를 쓴다.',
-  '- unchecked: 사람이 확인해야 하는 항목과 확인 방법을 적는다.',
+  '- unchecked: 사람이 확인해야 하는 항목과 확인 방법을 적는다. 고를 일이나 할 일은 적지 않는다.',
   '- documents: 이 단계에서 쓰거나 고친 문서의 제목과 절대 경로를 적는다.',
+  '- remaining: 푸시한 뒤 이 변경이 실제로 적용되기까지 누군가 해야 하는 일을 적는다. kind는 배포면 deploy, 재시작이면 restart, 나머지는 other다. label은 "npm 배포"처럼 짧은 이름, detail은 언제 할 수 있고 왜 필요한지다. 없으면 빈 배열로 둔다.',
+  ...(asks ? [
+    '- decisions: 고친 뒤 푸시할지 그대로 푸시할지 사용자가 골라야 하는 문제만 적는다. 없으면 빈 배열로 둔다. 사소한 것은 올리지 않는다. 고칠지 말지로 답할 수 없는 질문은 stopped로 묻는다.',
+    '  - title: 사용자가 겪는 문제를 한 문장으로 적는다. F1 같은 번호나 함수 이름을 쓰지 않는다. impact: 언제 생기고 무엇이 잘못되는지. recommend: 고치기를 권하면 fix, 그대로 두기를 권하면 keep. why: 그렇게 권하는 이유 한 문장.',
+    '  - ref: "앞선 검토에서 두기로 한 지적"이나 "사용자가 이미 정한 것"에 있는 문제면 그 번호(R1, P1), 아니면 null.',
+  ] : ['- decisions: 이 단계에서는 빈 배열로 둔다.']),
+  ...(isPushing ? [
+    '- 푸시하면 안 된다고 판단하면 stopped로 멈춘다.',
+    '- remaining과 unchecked는 "앞 단계가 남긴 것"을 이어받는다. 끝난 것은 빼고 달라진 것은 고쳐 전체를 다시 적는다.',
+  ] : []),
   '- repoId에는 저장소 표의 저장소 이름을 적는다.',
   'done으로 답하기 전에 저장소마다 실행 브랜치에 있는지, 커밋하지 않은 변경이나 끝나지 않은 병합이 없는지 확인한다. 허브가 작업 폴더와 원격을 직접 다시 확인한다.',
 ].join('\n');
@@ -57,6 +72,15 @@ function listIn<K extends string>(value: unknown, ...keys: K[]): Array<Record<K,
   return rows.every((row) => row !== null) ? rows : null;
 }
 
+function parseDecisions(value: unknown): JobDecision[] | null {
+  const rows = listIn(value, 'repoId', 'title', 'impact', 'recommend', 'why');
+  if (!rows || !rows.every(({ recommend }) => recommend === 'fix' || recommend === 'keep')) return null;
+  const refs = (value as Array<Record<string, unknown>>).map(({ ref = null }) => ref);
+  if (!refs.every((ref) => ref === null || typeof ref === 'string')) return null;
+  // Without an id until settleDecisions gives it one.
+  return rows.map((row, i) => ({ ...row, ...(refs[i] !== null && { ref: refs[i] }) })) as JobDecision[];
+}
+
 export function parseJob(value: unknown): JobAnswer | null {
   if (!isRecord(value)) return null;
   const { status, summary, reason = null } = value;
@@ -65,7 +89,11 @@ export function parseJob(value: unknown): JobAnswer | null {
   const unchecked = listIn(value.unchecked, 'repoId', 'item', 'how');
   const documents = listIn(value.documents, 'title', 'path');
   if (!tests || !unchecked || !documents || !tests.every(({ result }) => result === 'pass' || result === 'fail' || result === 'not_run')) return null;
-  return { status, summary, reason, tests: tests as JobAnswer['tests'], unchecked, documents };
+  // Not sent by a conversation that began before these were asked for.
+  const decisions = value.decisions === undefined ? [] : parseDecisions(value.decisions);
+  const remaining = value.remaining === undefined ? [] : listIn(value.remaining, 'repoId', 'kind', 'label', 'detail');
+  if (!decisions || !remaining?.every(({ kind }) => kind === 'deploy' || kind === 'restart' || kind === 'other')) return null;
+  return { status, summary, reason, tests: tests as JobAnswer['tests'], unchecked, documents, decisions, remaining: remaining as JobRemaining[] };
 }
 
 // repo: with mergedUpstream as its HEAD is now, which is saved in the run only once the step ends or this HEAD is pushed. remote: where it could be read.
@@ -155,11 +183,28 @@ function resumeSection({ job, attempts }: StepState, push: RepoPush[], photosAt:
   ]);
 }
 
+function letBeSection(run: FlowRun, node: StepNode): string {
+  const kept = keptForPush(run, node.id);
+  return kept.length === 0 ? '' : [
+    '# 앞선 검토에서 두기로 한 지적',
+    '전체 변경을 본 검토에서 고치지 않기로 한 지적이다. 같은 문제를 decisions에 올릴 때는 ref에 그 번호를 적는다.',
+    ...kept.map(({ ref, entry: { finding, by, reason } }) =>
+      `- ${ref} [${finding.severity}] ${oneLine(finding.title)} / 둔 사람: ${by}${reason ? ` / 이유: ${oneLine(reason)}` : ''}`),
+  ].join('\n');
+}
+
+function leftSection(run: FlowRun, node: StepNode): string {
+  const tested = testedIn(run, node);
+  const answer = tested === null ? undefined : jobArtifact(run, tested)?.job?.answer;
+  return answer ? `# 앞 단계가 남긴 것\n${JSON.stringify({ remaining: answer.remaining ?? [], unchecked: answer.unchecked }, null, 2)}` : '';
+}
+
 function formerAnswer(answer: JobAnswer): string {
+  const decisions = (answer.decisions ?? []).map(({ id: _id, ruled: _ruled, ...said }) => said);
   return [
     '# 앞 호출의 답',
     '이 단계를 맡았던 다른 대화가 마지막으로 남긴 답이다. 새 답이 이 답을 대신하므로, 여기 있는 테스트 결과와 사람이 확인할 항목, 문서를 빠뜨리지 않는다. 다시 확인해 달라진 것은 고쳐 적는다.',
-    JSON.stringify(answer, null, 2),
+    JSON.stringify({ ...answer, decisions }, null, 2),
   ].join('\n');
 }
 
@@ -169,6 +214,7 @@ export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: Job
   const { job, unheard } = run.steps[node.id];
   // A conversation that is taken up in a later pass has not heard of the new work, nor has one that a failed call did not reach.
   const told = resumed && job?.told === true;
+  const asks = asksDecisions(run.definition, node.id);
   return join([
     BRIEF_HEAD.job,
     told || guides.length === 0 ? '' : `# 먼저 읽을 파일\n원래 폴더와 그 위 폴더에 있는 프로젝트 규칙이다. 작업하기 전에 모두 읽고 따른다. 고치지는 않는다.\n${guides.map((file) => `- ${file}`).join('\n')}`,
@@ -176,11 +222,13 @@ export function jobBrief(ctx: StepContext, { resumed, repos, guides, push }: Job
     repoTable(run, node, repos),
     besideRecords(run, node, repos),
     told ? '' : inputText(ctx, run, false, { instruction: false }),
+    told || !asks ? '' : letBeSection(run, node),
+    told ? '' : leftSection(run, node),
     ownInstruction(node),
     told || !job?.answer ? '' : formerAnswer(job.answer),
     // Told anew, the work comes with the photos of every answer.
     push ? resumeSection(run.steps[node.id], push, (at) => (told ? ctx.photos(at) : '')) : unheard ? unheardSection(unheard) : '',
-    JOB_FORMAT,
+    jobFormat(asks, isPush(node)),
     isPush(node) ? '' : '이 단계에서는 푸시하지 않는다.',
   ]);
 }
@@ -306,7 +354,8 @@ async function callJob(
   if (launched && isPush(node) && !(await noteLeft(ctx))) return STALE;
   if (c.type === 'pause') return launched ? afterFailure(ctx, { type: 'pause', pause: c.pause }) : { type: 'pause', pause: c.pause };
   const { attemptId, result } = c;
-  const answer = result.status === 'completed' ? parseJob(result.structured ?? (result.text ? jsonFromText(result.text) : null)) : null;
+  const parsed = result.status === 'completed' ? parseJob(result.structured ?? (result.text ? jsonFromText(result.text) : null)) : null;
+  const answer = parsed && settleDecisions(ctx.run(), node, parsed);
   if (!ctx.progress((s) => {
     const { fix, resume: _resumed, merges: _merges, review: _review, ...job } = s.job!;
     if (answer) {

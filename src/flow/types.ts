@@ -288,6 +288,15 @@ export type RepoPush = { repoId: string; status: PushStatus; head: string; remot
 // Commits that the remote branch had and has no more. commits has the newest of them, count is of all.
 export type LostCommits = { repoId: string; commits: CommitLine[]; count: number };
 
+// What the user is to decide before a push. id: given by the hub, as D1. ref: the finding or choice it takes up again, as R1 or P1, only
+// where the hub knows it. ruled: who let that finding be, with its K number in the step.
+export type JobDecision = {
+  id: string; repoId: string; title: string; impact: string; recommend: 'fix' | 'keep'; why: string;
+  ref?: string;
+  ruled?: { by: RuledFinding['by']; reason?: string; nodeId: string; keptId: string };
+};
+export type JobRemaining = { repoId: string; kind: 'deploy' | 'restart' | 'other'; label: string; detail: string };
+
 export type JobAnswer = {
   status: 'done' | 'stopped';
   summary: string;
@@ -295,6 +304,9 @@ export type JobAnswer = {
   tests: Array<{ repoId: string; name: string; result: 'pass' | 'fail' | 'not_run'; note: string }>;
   unchecked: Array<{ repoId: string; item: string; how: string }>;
   documents: Array<{ title: string; path: string }>;
+  // Absent in runs saved before these were asked for.
+  decisions?: JobDecision[];
+  remaining?: JobRemaining[];
 };
 // left: findings of a rejecting review were let be. none: there was nothing to review, or with noReviewer nobody to review it.
 export type MergeReview = { verdict: 'pass' | 'left' | 'none'; findings: number; noReviewer?: true };

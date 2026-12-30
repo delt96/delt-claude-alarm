@@ -17,6 +17,25 @@ const SAYS: Pick<JobAnswer, 'tests' | 'unchecked'> = {
 };
 
 describe('the document of an AI task', { concurrency: 4 }, () => {
+  test('what to decide is named as such only where a push is approved next, and what is left always', async (t) => {
+    const decisions = [{ repoId: 'be', title: '다른 요청이\n허용됨', impact: '갱신 직전에 누르면 생김', recommend: 'fix' as const, why: '의도하지 않은 명령이 실행됨', ref: null }];
+    const remaining = [{ repoId: 'be', kind: 'deploy' as const, label: 'npm 배포', detail: '병합한 뒤' }, { repoId: 'be', kind: 'other' as const, label: '안내', detail: '' }];
+    const fx = setupJob(t);
+    approvalOf(await fx.runTo('test', { job: () => ({ ...SAYS, decisions, remaining }) }));
+    const pushedRun = await fx.runTo('push', { job: () => {
+      fx.pushAll();
+      return { ...SAYS, decisions, remaining };
+    } });
+    const rows = '- be: 다른 요청이 허용됨\n  - 겪는 일: 갱신 직전에 누르면 생김\n  - 추천: 고치기 (의도하지 않은 명령이 실행됨)\n\n## 사람이 확인할 것\n';
+    const left = '\n\n## 남은 일\n- be: npm 배포 (병합한 뒤)\n- be: 안내\n\n## 실행하지 못한 테스트\n';
+    for (const [nodeId, title, other] of [['test', '정할 것', 'AI가 알린 문제'], ['push', 'AI가 알린 문제', '정할 것']]) {
+      const doc = jobDocOf(fx, pushedRun, nodeId);
+      assert.equal(doc.includes(`## ${title}\n${rows}`), true, doc);
+      assert.equal(doc.includes(left), true, doc);
+      assert.equal(doc.includes(`## ${other}`), false, doc);
+    }
+  });
+
   test('a failed test does not fail the step and is first in the document', async (t) => {
     const fx = setupJob(t);
     const run = await fx.runTo('test', { job: () => ({ summary: '합치고 확인했다', ...SAYS }) });

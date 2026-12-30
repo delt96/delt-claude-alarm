@@ -2,9 +2,27 @@
 import './isolate-home.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { parseJob } from '../src/flow/job.js';
 import { findRepo } from '../src/flow/run-repos.js';
 import { approvalOf, elsewhere, jobPause, pushed, put, setupJob, startMerge } from './helpers/flow-job-fixture.js';
 import { git } from './helpers/flow-multi-fixture.js';
+
+const ONE = { repoId: 'be', title: '다른 요청이 허용될 수 있음', impact: '갱신 직전에 누르면 생김', recommend: 'fix', why: '의도하지 않은 명령이 실행됨', ref: null };
+const OLD = { status: 'done', summary: 's', reason: null, tests: [], unchecked: [], documents: [] };
+
+test('an answer without the new fields has none, and a wrong shape is refused', () => {
+  assert.deepEqual([parseJob(OLD)!.decisions, parseJob(OLD)!.remaining], [[], []]);
+  assert.equal(parseJob({ ...OLD, decisions: [ONE] })!.decisions!.length, 1);
+  for (const wrong of [{ decisions: null }, { decisions: [{ ...ONE, recommend: 'later' }] }, { decisions: [{ ...ONE, ref: 3 }] },
+    { remaining: [{ repoId: 'be', kind: 'publish', label: 'npm', detail: '' }] }]) assert.equal(parseJob({ ...OLD, ...wrong }), null);
+});
+
+test('what only the hub may say of a decision is not taken from the AI', () => {
+  const { ref: _ref, ...said } = ONE;
+  const remaining = [{ repoId: 'be', kind: 'deploy', label: 'npm 배포', detail: '병합한 뒤' }];
+  const answer = parseJob({ ...OLD, decisions: [{ ...ONE, id: 'D7', ruled: { by: '사람' } }, { ...ONE, ref: 'R1' }], remaining })!;
+  assert.deepEqual([answer.decisions, answer.remaining], [[said, { ...said, ref: 'R1' }], remaining]);
+});
 
 describe('what an AI task did is checked after its call', { concurrency: 4 }, () => {
   test('a push is done once every changed repository is on the remote', async (t) => {

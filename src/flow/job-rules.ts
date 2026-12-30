@@ -10,7 +10,7 @@ function pathNodes(def: FlowDefinition): StepNode[] {
   return mainPath(def).map((id) => byId.get(id)!);
 }
 
-function nodesBefore(def: FlowDefinition, nodeId: string): StepNode[] {
+export function nodesBefore(def: FlowDefinition, nodeId: string): StepNode[] {
   const path = pathNodes(def);
   return path.slice(0, Math.max(path.findIndex(({ id }) => id === nodeId), 0));
 }
@@ -43,6 +43,11 @@ export const seenAtApproval = (run: FlowRun, node: StepNode) => approvalOf(run, 
 export function retestJobBefore(def: FlowDefinition, nodeId: string): string | null {
   const nearest = nodesBefore(def, nodeId).reverse().find((node) => changesWork(node) && !isPush(node));
   return nearest?.kind === 'job' && canReworkTo(def, nodeId, nearest.id) ? nearest.id : null;
+}
+
+/** Whether the user decides at an approval of a push on what this step has found */
+export function asksDecisions(def: FlowDefinition, nodeId: string): boolean {
+  return def.nodes.some(({ id }) => pushJobAfter(def, id) !== null && retestJobBefore(def, id) === nodeId);
 }
 
 /** False when going back from one step to an earlier one would pass or repeat a push. */

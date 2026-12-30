@@ -218,6 +218,7 @@ test('an answer is taken only in its whole shape', () => {
   const answer = {
     status: 'stopped', summary: '요약', reason: '왜', tests: [{ repoId: 'be', name: '단위', result: 'not_run', note: '' }],
     unchecked: [{ repoId: 'be', item: '화면', how: '열어 본다' }], documents: [{ title: '노트', path: 'C:/notes/a.md' }],
+    decisions: [], remaining: [],
   };
   assert.deepEqual(parseJob({ ...answer, more: 1 }), answer);
   assert.deepEqual(parseJob(JOB_DONE), JOB_DONE);
