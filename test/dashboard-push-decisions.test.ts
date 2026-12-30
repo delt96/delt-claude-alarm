@@ -153,6 +153,15 @@ test('failed, not run and unchecked are never folded, commits and passed tests a
   assert.match(page.text('#readerBody'), /left as it is/);
 });
 
+test('without a passed test the records have the document alone', async () => {
+  const run = askingRun({ tests: [{ repoId: 'be', name: 'unit', result: 'fail', note: '' }], documents: [{ title: 'Work', path: 'C:/v/work.md' }] });
+  run.artifacts.push({ id: 'copy1', nodeId: 'test', version: 2, kind: 'doc', file: 'copy1.md', active: true, copyOf: 'C:/v/work.md', createdAt: run.createdAt + 21 });
+  const page = await openRun(run, { language: 'ko' });
+  await unfold(page);
+  assert.ok(page.$('#runCards [data-part="more"] [data-doc="copy1"]'));
+  assert.doesNotMatch(partOf(page, 'more'), /통과 \d+개/);
+});
+
 test('the findings let be are counted where a review has seen the changes', async () => {
   const none = await openRun(jobRun());
   assert.match(partOf(none, 'checked'), /0 findings of the final review let be$/);

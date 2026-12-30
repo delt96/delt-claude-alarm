@@ -126,7 +126,7 @@ function passedRow(run, { answer }, testDoc) {
   const passed = answer.tests.filter(({ result }) => result === 'pass');
   if (passed.length === 0 && testDoc === undefined) return '';
   const rows = passed.map(({ repoId, name, note: said }) => muted(withNote(run.repos ? `${repoId}: ${name}` : name, said)));
-  return factHtml(t('push.tests'), lines([esc(t('push.passed', { n: passed.length })), ...rows]), testDoc === undefined ? '' : readableHtml(testDoc, t('push.testDoc')));
+  return factHtml(t('push.tests'), lines([passed.length > 0 && esc(t('push.passed', { n: passed.length })), ...rows]), testDoc === undefined ? '' : readableHtml(testDoc, t('push.testDoc')));
 }
 
 function resultRows(run, result) {
