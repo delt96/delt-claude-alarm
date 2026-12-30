@@ -104,9 +104,9 @@ test('only deploy and restart are named after it', () => {
 
 test('merges of both steps count, and tests are those of the last merge', () => {
   const tested = { answer: { tests: [PASSED, PASSED] }, merges: [merge(true, 2)] };
-  const none = runOf({ test: tested, push: { answer: { tests: [FAILED] }, merges: [merge(false)] } });
+  const none = runOf({ test: tested, push: { answer: { tests: [PASSED] }, merges: [merge(false)] } });
   assert.deepEqual(stage(none, 'merge'), { kind: 'merge', state: 'done', conflicts: 2 });
-  assert.deepEqual(stage(none, 'test'), { kind: 'test', state: 'done', passed: 2, failed: 0, notRun: 0 });
+  assert.deepEqual(stage(none, 'test'), { kind: 'test', state: 'done', passed: 2, failed: 0, notRun: 0, open: [] });
 
   const again = runOf({ test: tested, push: { answer: { tests: [PASSED] }, merges: [merge(true, 1, 'fe')] } });
   assert.deepEqual(stage(again, 'merge'), { kind: 'merge', state: 'done', conflicts: 3 });
@@ -128,6 +128,19 @@ test('failed, missing and unrun tests are never done', () => {
   assert.deepEqual(testsOf([]), ['unknown', 0, 0, 0]);
   assert.deepEqual(testsOf([PASSED, NOT_RUN]), ['unknown', 1, 0, 1]);
   assert.equal(stage(runOf({ test: { status: 'skipped' } }), 'test').state, 'skipped');
+});
+
+test('what the push step could not pass counts too, also when it merged nothing', () => {
+  const tested = { answer: { tests: [PASSED, NOT_RUN] }, merges: [merge(true)] };
+  const own = { ...FAILED, repoId: 'fe', note: '2개' };
+  const none = runOf({ test: tested, push: { answer: { tests: [PASSED, own] }, merges: [merge(false)] } });
+  assert.deepEqual(stage(none, 'test'), { kind: 'test', state: 'failed', passed: 1, failed: 1, notRun: 1, open: [own, NOT_RUN] });
+  const unrun = runOf({ test: { answer: { tests: [PASSED] } }, push: { answer: { tests: [NOT_RUN] } } });
+  assert.deepEqual(stage(unrun, 'test'), { kind: 'test', state: 'unknown', passed: 1, failed: 0, notRun: 1, open: [NOT_RUN] });
+  // Merged anew, the tests before it tell nothing any more.
+  const again = runOf({ test: { answer: { tests: [FAILED] } }, push: { answer: { tests: [PASSED, NOT_RUN] }, merges: [merge(true)] } });
+  assert.deepEqual(stage(again, 'test').open, [NOT_RUN]);
+  assert.equal(stage(runOf({ test: { status: 'skipped' }, push: { answer: { tests: [FAILED] } } }), 'test').state, 'failed');
 });
 
 const UNCHECKED = [{ repoId: 'be', item: '버튼', how: '눌러 본다' }];
@@ -210,12 +223,14 @@ test('the report begins with how far it came and what is left', async (t) => {
   const top = report.slice(report.indexOf('## 어디까지 됐나'), report.indexOf('## 작업 지시'));
   assert.equal(top, [
     '## 어디까지 됐나', '', '원격 push까지 완료 · 남음: npm 배포', '',
-    '- 합치기: 합친 것 없음', '- 테스트(AI 보고): 실패 있음 (통과 1개, 실패 1개, 실행 못 함 0개)',
+    '- 합치기: 합친 것 없음', '- 테스트(AI 보고): 실패 있음 (통과 1개, 실패 1개, 실행 못 함 0개)', '  - 실패: be: 통합',
     `- 원격 push: 완료\n  - be: 올라감 (origin main, ${fx.head('be').slice(0, 12)})\n  - fe: 푸시 안 함 (origin main)`, '- 직접 하실 일: npm 배포', '',
     '## 남은 일', '', '- be: npm 배포 (병합한 뒤)', '- 확인할 것 1가지', '  - be: 버튼 (확인 방법: 눌러 본다)', '', '',
   ].join('\n'));
   assert.ok(report.indexOf('## 어디까지 됐나') > report.indexOf('- 저장소: be, fe'));
 
+  const unrun = buildReport(runOf({ test: { answer: { tests: [{ ...NOT_RUN, note: '브라우저\n없음' }] } } }), results);
+  assert.match(unrun, /실행 못 함 1개\)\n  - 실행 못 함: be: 화면 \(브라우저 없음\)\n- 원격 push/);
   const nothing = buildReport(runOf(), results);
   assert.match(nothing, /## 남은 일\n\n\(AI가 알린 것 없음\)\n\n## 작업 지시/);
   assert.doesNotMatch(buildReport(runOf({ push: { status: 'pending' } }), results), /어디까지 됐나|## 남은 일/);

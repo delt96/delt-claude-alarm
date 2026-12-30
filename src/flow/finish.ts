@@ -9,9 +9,10 @@ import { messageOf, short } from './steps.js';
 import type { ArtifactRecord, FlowRun, JobAnswer, PushStatus, RepoMerge, StepState } from './types.js';
 
 export type FinishTitle = { push: 'all' | 'some' | 'skipped' | 'unread' | 'nothing'; pushed: number; total: number; left: string[] };
+type OpenTest = { repoId: string; name: string; result: 'fail' | 'not_run'; note: string };
 export type FinishStage =
   | { kind: 'merge'; state: 'done' | 'none' | 'skipped'; conflicts: number }
-  | { kind: 'test'; state: 'done' | 'failed' | 'unknown' | 'skipped'; passed: number; failed: number; notRun: number }
+  | { kind: 'test'; state: 'done' | 'failed' | 'unknown' | 'skipped'; passed: number; failed: number; notRun: number; open: OpenTest[] }
   | { kind: 'push'; state: 'done' | 'failed' | 'unknown' | 'skipped' | 'none'; repos: Array<{ repoId: string; status: PushStatus; target?: string; commit?: string }> }
   | { kind: 'deploy' | 'restart'; state: 'todo'; label: string };
 export type FinishLeft =
@@ -36,11 +37,14 @@ function testStage(run: FlowRun, pushId: string, tested: string | null): StageOf
   const mergedAgain = (mergesOf(run, pushId) ?? []).some(({ merged }) => merged);
   const source = mergedAgain || tested === null ? pushId : tested;
   const answer = answerOf(run, source);
-  const count = (result: JobAnswer['tests'][number]['result']) => (answer?.tests ?? []).filter((test) => test.result === result).length;
-  const [passed, failed, notRun] = [count('pass'), count('fail'), count('not_run')];
-  const state = !answer && !mergedAgain && run.steps[source]?.status === 'skipped' ? 'skipped'
-    : failed > 0 ? 'failed' : passed === 0 || notRun > 0 ? 'unknown' : 'done';
-  return { kind: 'test', state, passed, failed, notRun };
+  // What the push step could not pass itself speaks against the tests before it, also where it merged nothing.
+  const tests = [...answer?.tests ?? [], ...(source === pushId ? [] : answerOf(run, pushId)?.tests ?? [])];
+  const openOf = (wanted: OpenTest['result']) => tests.flatMap(({ repoId, name, result, note }) => (result === wanted ? [{ repoId, name, result: wanted, note }] : []));
+  const [failures, unrun] = [openOf('fail'), openOf('not_run')];
+  const [passed, failed, notRun] = [(answer?.tests ?? []).filter(({ result }) => result === 'pass').length, failures.length, unrun.length];
+  const state = failed > 0 ? 'failed' : notRun > 0 ? 'unknown'
+    : !answer && !mergedAgain && run.steps[source]?.status === 'skipped' ? 'skipped' : passed === 0 ? 'unknown' : 'done';
+  return { kind: 'test', state, passed, failed, notRun, open: [...failures, ...unrun] };
 }
 
 /** Empty for a step that was skipped before it could push anything */
@@ -124,14 +128,16 @@ export function finishTitleText(language: Language, { push, pushed, total, left 
 
 const MERGE_NAME = { done: '완료', none: '합친 것 없음', skipped: '건너뜀' };
 const TEST_NAME = { done: '통과', failed: '실패 있음', unknown: '확인 못 함', skipped: '건너뜀' };
+const OPEN_NAME = { fail: '실패', not_run: '실행 못 함' };
 const PUSH_STATE_NAME = { done: '완료', failed: '일부만 올라감', unknown: '확인 못 함', skipped: '건너뜀', none: '푸시할 변경 없음' };
 
 function stageLines(stage: FinishStage): string[] {
   switch (stage.kind) {
     case 'merge': return [`- 합치기: ${MERGE_NAME[stage.state]}${stage.conflicts > 0 ? ` (충돌한 파일 ${stage.conflicts}개를 AI가 해결함)` : ''}`];
     case 'test': {
-      const { state, passed, failed, notRun } = stage;
-      return [`- 테스트(AI 보고): ${TEST_NAME[state]}${passed + failed + notRun > 0 ? ` (통과 ${passed}개, 실패 ${failed}개, 실행 못 함 ${notRun}개)` : ''}`];
+      const { state, passed, failed, notRun, open } = stage;
+      return [`- 테스트(AI 보고): ${TEST_NAME[state]}${passed + failed + notRun > 0 ? ` (통과 ${passed}개, 실패 ${failed}개, 실행 못 함 ${notRun}개)` : ''}`,
+        ...open.map(({ repoId, name, result, note }) => withMore(`  - ${OPEN_NAME[result]}: ${oneLine(repoId)}: ${oneLine(name)}`, note))];
     }
     case 'push': return [`- 원격 push: ${PUSH_STATE_NAME[stage.state]}`, ...stage.repos.map(({ repoId, status, target, commit }) => {
       const where = [target, commit && short(commit)].filter(Boolean).join(', ');
