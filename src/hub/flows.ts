@@ -9,6 +9,7 @@ import { deleteDefinition, InvalidDefinitionError, readEditable, saveDefinition 
 import { mainPath } from '../flow/definition.js';
 import { FlowEngine, type FlowEngineDeps, type LimitChoice } from '../flow/engine.js';
 import { FlowError } from '../flow/errors.js';
+import { finishOf, type FinishSummary } from '../flow/finish.js';
 import { pushJobAfter } from '../flow/job-rules.js';
 import { defaultModelSources, emptyModels, ModelBook, type AiModels, type ModelSources } from '../flow/models.js';
 import { writeContainedDoc } from '../flow/paths.js';
@@ -709,7 +710,7 @@ export class FlowManager implements RulingFlow, RoutineFlow {
     if (runMatch) {
       const run = this.store.get(runMatch[1]);
       if (!run) throw notFound();
-      json(res, 200, { run });
+      json(res, 200, { run, ...withFinish(run) });
       return;
     }
     const photoMatch = /^\/api\/flows\/photos\/([^/]+)\/([^/]+)$/.exec(pathname);
@@ -769,7 +770,7 @@ export class FlowManager implements RulingFlow, RoutineFlow {
       this.pending.delete(run.id);
       const card = this.cardOf(latest.run);
       if (!card) return;
-      this.broadcast({ type: 'flow_run', run: latest.run, card });
+      this.broadcast({ type: 'flow_run', run: latest.run, card, ...withFinish(latest.run) });
       // What stopping cuts off is told by the next start, when the notice can still go out.
       if (!this.stopping) {
         this.notices.observe(card);
@@ -778,6 +779,11 @@ export class FlowManager implements RulingFlow, RoutineFlow {
     }, RUN_EVENT_DELAY_MS);
     this.pending.set(run.id, { run, timer });
   };
+}
+
+function withFinish(run: FlowRun): { finish?: FinishSummary } {
+  const finish = finishOf(run);
+  return finish ? { finish } : {};
 }
 
 export function decisionResult(value: Body, error?: string): FlowDecisionResult {

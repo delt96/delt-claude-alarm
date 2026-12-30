@@ -238,3 +238,18 @@ test('a notice holds no text of the request or of an error', (t) => {
     assert.doesNotMatch(JSON.stringify(sent.map((notice) => noticeText(notice, language))), /비밀/);
   }
 });
+
+test('the finished notice says how far it came', (t) => {
+  const { notices, sent } = open(tempFile(t));
+  notices.start([]);
+  const finish = { push: 'all', pushed: 1, total: 1, left: ['npm 배포'] } as const;
+  for (const [id, over] of [['one', { finish: { ...finish, left: [...finish.left] } }], ['two', {}]] as const) {
+    notices.observe(card({ id }));
+    notices.observe(card({ id, status: 'done', finishedAt: 5, ...over }));
+  }
+  assert.deepEqual(sent.map((notice) => noticeText(notice, 'ko')), [
+    { title: '[내 방식] 끝났습니다', message: 'repo · 원격 push까지 완료 · 남음: npm 배포', level: 'success' },
+    { title: '[내 방식] 끝났습니다', message: 'repo', level: 'success' },
+  ]);
+  assert.equal(noticeText(sent[0], 'en').message, 'repo · Pushed to the remote · Left to do: npm 배포');
+});

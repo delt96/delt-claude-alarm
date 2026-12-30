@@ -3,6 +3,7 @@ import type { Language, LanguageSetting } from './language.js';
 import type { HubWorkflow, WorkflowInfo, WorkflowReportPart } from './workflows.js';
 import type { FlowCard } from '../flow/card.js';
 import type { DecisionInput } from '../flow/engine.js';
+import type { FinishSummary } from '../flow/finish.js';
 import type { RepoGroup, SwitchableAi } from '../flow/policy.js';
 import type { Ai, FlowRun, PauseAt } from '../flow/types.js';
 
@@ -103,7 +104,7 @@ export type QuestionState = 'answered' | 'closed' | 'expired' | 'dismissed';
 export type ChannelMessage =
   /** `problems` names the run files that could not be read. */
   | { type: 'flow_runs'; runs: FlowCard[]; pauseAt: PauseAt; problems: string[] }
-  | { type: 'flow_run'; run: FlowRun; card: FlowCard }
+  | { type: 'flow_run'; run: FlowRun; card: FlowCard; finish?: FinishSummary }
   | ({ type: 'flow_decision'; runId: string } & DecisionInput)
   | { type: 'flow_decision_result'; runId: string; nodeId: string; ok: boolean; error?: string }
   /** `pauseAt` comes when the settings changed. */

@@ -1,4 +1,5 @@
 import type { FlowCard, FlowWait } from '../flow/card.js';
+import { finishTitleText, type FinishTitle } from '../flow/finish.js';
 import { HUB_TEXT, hubText, repoLabel, type HubTextKey, type RepoNames } from '../shared/hub-text.js';
 import { readJsonObject, writeJsonAtomic } from '../shared/json-file.js';
 import type { Language } from '../shared/language.js';
@@ -17,6 +18,8 @@ export interface FlowNotice extends RepoNames {
   ruling?: NonNullable<FlowWait['ruling']> & { runId: string; nodeId: string };
   /** On an approve only */
   approval?: NonNullable<FlowWait['approval']> & { runId: string; nodeId: string };
+  /** On a done only, where the run has a push step */
+  finish?: FinishTitle;
 }
 
 export class FlowNotices {
@@ -50,7 +53,7 @@ export class FlowNotices {
     if (card.finishedAt !== undefined) {
       if (!told) return;
       this.told.delete(card.id);
-      if (card.status === 'done') notices.push({ kind: 'done', ...about });
+      if (card.status === 'done') notices.push({ kind: 'done', ...about, ...(card.finish && { finish: card.finish }) });
     } else {
       const keys = [...(told ?? [])];
       const add = (key: string, kind: FlowNotice['kind'], { nodeId, taskId, why, ruling, approval }: FlowWait) => {
@@ -99,7 +102,7 @@ export function rulingCounts(language: Language, { fresh, repeats, unjudged }: {
 }
 
 export function noticeText(notice: FlowNotice, language: Language): { title: string; message: string; level: NotifyLevel } {
-  const { kind, step, taskId, why, ruling } = notice;
+  const { kind, step, taskId, why, ruling, finish } = notice;
   const situation = kind === 'job' ? `job.${why!}` as const : kind;
   const task = ruling?.taskId ?? taskId;
   const about = ruling
@@ -107,7 +110,7 @@ export function noticeText(notice: FlowNotice, language: Language): { title: str
     : [task];
   return {
     title: `[${routineName(language, notice)}] ${hubText(language, `routine.${situation}`)}`,
-    message: [repoLabel(language, notice), step, ...about].filter((part) => part !== undefined).join(' · '),
+    message: [repoLabel(language, notice), step, ...about, finish && finishTitleText(language, finish)].filter((part) => part !== undefined).join(' · '),
     level: LEVELS[kind] ?? 'warning',
   };
 }

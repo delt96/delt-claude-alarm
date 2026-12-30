@@ -75,6 +75,12 @@ export const HUB_TEXT = {
   'routine.newFindings': ['새 지적 {n}건', 'new findings: {n}'],
   'routine.findings': ['지적 {n}건', 'findings: {n}'],
   'routine.keptFindings': ['이미 두기로 한 지적 {n}건', 'already kept: {n}'],
+  'finish.all': ['원격 push까지 완료', 'Pushed to the remote'],
+  'finish.some': ['저장소 {total}개 중 {pushed}개만 push됨', 'Only {pushed} of {total} repositories pushed'],
+  'finish.skipped': ['push 안 함', 'Not pushed'],
+  'finish.unread': ['push 확인 못 함', 'Push not confirmed'],
+  'finish.nothing': ['push할 변경 없음', 'Nothing to push'],
+  'finish.left': ['남음: {what}', 'Left to do: {what}'],
   'preset.flow': ['오케스트레이션', 'Orchestration'],
   'preset.design-then-implement': ['설계 후 바로 구현', 'Design, then implement'],
 } as const satisfies Record<string, readonly [ko: string, en: string]>;

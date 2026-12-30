@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { Notifier } from '../src/hub/notifier.js';
 import { TelegramBot } from '../src/hub/telegram.js';
-import { FakeAgent, deferred, linearDef } from './helpers/flow-engine-fixture.js';
+import { FakeAgent, JOB_DONE, deferred, emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
 const PORT = 7950;
 // Longer than the hub gathers the changes of a run before it sends them.
@@ -120,5 +120,36 @@ test('an answer to a question goes to no desktop, webhook or Telegram', async (t
     await until(() => dash.inbox.some((m) => m.type === 'flow_run' && m.card.asked?.id === asked.json.id && m.card.asked.status === status));
     await settle();
     assert.deepEqual(told(), [1, 1], status);
+  }
+});
+
+test('a finished run comes with its summary, and without one when that cannot be made', async (t) => {
+  const fx = featureHub(t, PORT);
+  gitRepo(fx.repo);
+  const definition = linearDef('finish', [{ id: 'implement', kind: 'implement' }, { id: 'approve', kind: 'approve' }, { id: 'push', kind: 'job', job: { push: true } }]);
+  const push = [{ repoId: 'repo', status: 'pushed', head: 'h', remote: 'h' }];
+  const save = (id: string, status: string, answer: object) => {
+    const step = (nodeId: string) => emptyStep(nodeId, { status: 'done', ...(nodeId === 'push' && { job: { startHeads: {}, push } as any }) });
+    fs.writeFileSync(path.join(fx.dir, 'runs', `${id}.json`), JSON.stringify({
+      id, rev: 1, defId: 'finish', defName: 'finish', definition, instruction: 'x', repoId: 'repo', repoKey: 'k', docDirId: 'docs', status, current: null, card: 'open',
+      steps: Object.fromEntries(definition.nodes.map((node) => [node.id, step(node.id)])),
+      artifacts: [{ id: 'a1', nodeId: 'push', version: 1, file: 'f', kind: 'doc', active: true, createdAt: 1, job: { answer: { ...JOB_DONE, ...answer }, push, merges: [], review: { verdict: 'none', findings: 0 } } }],
+      chat: [], decisions: [], pauseSeq: 1, createdAt: 1, updatedAt: 2, finishedAt: 2,
+    }));
+  };
+  fs.mkdirSync(path.join(fx.dir, 'runs'));
+  save('good', 'done', { remaining: [{ repoId: 'repo', kind: 'deploy', label: 'npm', detail: '' }] });
+  save('broken', 'done', { tests: 5 });
+  save('cancelled', 'cancelled', {});
+  await fx.start({ config: { flow: fx.flowConfig } });
+  const dash = await fx.socket();
+  const title = { push: 'all', pushed: 1, total: 1, left: ['npm'] };
+
+  for (const id of ['good', 'broken', 'cancelled']) {
+    const { json } = await until(() => fx.get(`/api/flows/runs/${id}`), ({ status }) => status === 200);
+    await until(() => fx.post(`/api/flows/runs/${id}/close`), ({ status }) => status === 200);
+    const sent = await until(() => dash.inbox.find((m) => m.type === 'flow_run' && m.run.id === id));
+    assert.deepEqual([json.run.id, sent.card.finish, sent.finish?.title, json.finish?.title], [id, ...Array(3).fill(id === 'good' ? title : undefined)]);
+    assert.deepEqual(sent.finish, json.finish);
   }
 });

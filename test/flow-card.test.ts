@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { flowCard, titleOf } from '../src/flow/card.js';
 import type { FlowRun, LimitWait, Pause, Ruling, RunQuestion, StepStatus, TaskPause, TaskState, TaskStatus } from '../src/flow/types.js';
-import { emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
+import { JOB_DONE, emptyStep, linearDef } from './helpers/flow-engine-fixture.js';
 
 const task = (status: TaskStatus, pause?: TaskPause, over: Partial<TaskState> = {}): TaskState =>
   ({ status, failures: 0, conflictRounds: 0, keptBranches: [], ...(pause && { pause }), ...over });
@@ -209,4 +209,18 @@ test('the card names every repository of the run', () => {
   const multi = flowCard(plannedRun({ repoId: 'be', repos }));
   assert.deepEqual([multi.repoId, multi.repoIds, 'repoGroupName' in multi], ['be', ['be', 'fe', 'portal'], false]);
   assert.equal(flowCard(plannedRun({ repoId: 'be', repos, repoGroupName: '상원 전체' })).repoGroupName, '상원 전체');
+});
+
+test('the card has the title only', () => {
+  const job = { roles: [{ ai: 'claude', model: 'm', effort: 'low' }], instruction: 'x' } as const;
+  const definition = linearDef('finish', [{ id: 'implement', kind: 'implement' }, { id: 'approve', kind: 'approve' }, { id: 'push', kind: 'job', ...job, roles: [...job.roles], job: { push: true } }]);
+  const push = [{ repoId: 'repo', status: 'pushed' as const, head: 'h', remote: 'h' }];
+  const answer = { ...JOB_DONE, remaining: [{ repoId: 'repo', kind: 'deploy' as const, label: 'npm 배포', detail: '' }] };
+  const run = finishedRun({
+    definition, steps: Object.fromEntries(definition.nodes.map(({ id }) => [id, emptyStep(id, { status: 'done', ...(id === 'push' && { job: { startHeads: {}, answer, push } }) })])),
+    artifacts: [{ id: 'a1', nodeId: 'push', version: 1, file: 'f', kind: 'doc', active: true, createdAt: 1, job: { answer, push, merges: [], review: { verdict: 'none', findings: 0 } } }],
+  });
+  assert.deepEqual(flowCard(run).finish, { push: 'all', pushed: 1, total: 1, left: ['npm 배포'] });
+  for (const status of ['cancelled', 'aborted', 'running'] as const) assert.equal('finish' in flowCard({ ...run, status }), false, status);
+  assert.equal('finish' in flowCard(finishedRun()), false, 'without a push');
 });

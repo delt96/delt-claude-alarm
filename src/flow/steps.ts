@@ -2,6 +2,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError, type AgentRequest, type AgentResult } from './agents.js';
 import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
+import { finishReport } from './finish.js';
 import { GUIDE_MARK, GUIDE_RULE, countProblems, findingsText, settleRulings } from './guide.js';
 import { jobStep } from './job.js';
 import type { MadeWork } from './job-decisions.js';
@@ -1784,6 +1785,7 @@ export function buildReport(run: FlowRun, results: Record<string, RepoResult>, p
       ? [...(run.repoGroupName === undefined ? [] : [`- 저장소 묶음: ${run.repoGroupName}`]), `- 저장소: ${run.repos.map(({ repoId }) => repoId).join(', ')}`]
       : [`- 저장소: ${run.repoId}`, `- 브랜치: ${run.branch ?? '-'}`, `- 기준 커밋: ${run.baseCommit ?? '-'}`, ...results[run.repoId].notes.map((note) => `- ${note}`)]),
     '',
+    ...finishReport(run),
     '## 작업 지시',
     '',
     run.instruction,

@@ -1,4 +1,5 @@
 import { mainPath } from './definition.js';
+import { finishOf, type FinishTitle } from './finish.js';
 import { isUnjudged, repeatCount, roundOf } from './kept.js';
 import { isCopiedWait, outOfChecks } from './limit-wait.js';
 import { runRepos } from './run-repos.js';
@@ -54,6 +55,8 @@ export interface FlowCard {
   tasks?: { done: number; total: number };
   /** The last question about the ended run */
   asked?: { id: string; status: RunQuestion['status'] };
+  /** Only of a finished run with a push step. The rest of the summary comes with the run itself. */
+  finish?: FinishTitle;
   shown: boolean;
 }
 
@@ -135,6 +138,7 @@ export function flowCard(run: FlowRun): FlowCard {
   const waits = stops.filter(({ pause }) => !pause.judging).map((stop) => waitOf(run, stop));
   const tasks = taskCount(run);
   const asked = run.questions?.at(-1);
+  const finish = finishOf(run)?.title;
   const beingMade = status === 'running' && run.worktree === undefined && finishedAt === undefined;
   return {
     id, rev, defId, defName, repoId, repoIds: runRepos(run).map((repo) => repo.repoId), ...(repoGroupName !== undefined && { repoGroupName }),
@@ -148,6 +152,7 @@ export function flowCard(run: FlowRun): FlowCard {
     ...(waits.length === 0 && stops.length > 0 && { judging: true as const }),
     ...(tasks && { tasks }),
     ...(asked && { asked: { id: asked.id, status: asked.status } }),
+    ...(finish && { finish }),
     shown: run.card === 'open' && !beingMade,
   };
 }
