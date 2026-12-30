@@ -79,9 +79,20 @@ test('a default text sets the push with it, in the language of the page', () => 
   setLanguageSetting('en');
   assert.equal(fillJob(node, 'push').instruction, JOB_TEXTS.push[1]);
   for (const [ko, en] of Object.values(JOB_TEXTS) as [string, string][]) {
-    assert.deepEqual([ko, en].map((text) => text.split('\n').map((line) => line[0]).join('')), ['123456', '123456']);
+    const numbers = [ko, en].map((text) => text.split('\n').map((line) => line[0]).join(''));
+    assert.equal(numbers[0], numbers[1]);
+    assert.ok('123456789'.startsWith(numbers[0]), numbers[0]);
     assert.match(ko, /[가-힣]/);
   }
+});
+
+test('the default texts keep one work document, from the test to the push', () => {
+  const [[testKo, testEn], [pushKo, pushEn]] = [JOB_TEXTS.test, JOB_TEXTS.push] as [string, string][];
+  assert.match(testKo, /작업 문서를 하나 쓴다/);
+  assert.match(testEn, /Write one work document/);
+  for (const text of [testKo, testEn]) assert.doesNotMatch(text, /테스트 문서|test document/);
+  assert.match(pushKo, /같은 작업 문서를 고친다.*새로 만들지 않는다/);
+  assert.match(pushEn, /same work document.*Do not make a new document/);
 });
 
 test('filling over a written text asks first', async () => {
