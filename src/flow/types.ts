@@ -133,6 +133,9 @@ export type Attempt = {
   // abandoned: a person released the call without its end being confirmed.
   termination: 'n/a' | 'running' | 'confirmed' | 'unconfirmed' | 'abandoned';
   pendingCommit?: string;
+  // Git refused the commit, so the AI is called again instead of the commit being made again. Gone once a later call's commit has taken in
+  // what this one changed; until then that stands uncommitted in the worktree.
+  refused?: true;
   checkpoint: { headBefore?: string; base?: string; commits: string[]; artifactIds: string[] };
   limitBefore?: LimitSnapshot;
   limitAfter?: LimitSnapshot;
@@ -255,6 +258,7 @@ export type TaskState = {
   empty?: boolean;
   pause?: TaskPause;
   retryBlockedReason?: string;
+  retryNote?: string; // As in StepState.
   threadRef?: ThreadRef;
   stage?: 'implement' | 'review';
   failures: number;
@@ -406,6 +410,7 @@ export type StepState = {
   threadRef?: ThreadRef;
   pause?: Pause;
   retryBlockedReason?: string;
+  retryNote?: string; // Why the conductor chose to try again, until a call has ended well or a person tries again.
   // Implement only: the source repository fingerprint from when the step last started fresh. Kept in the file because
   // the step is re-entered after pauses (limit wait, failure, restart) and must compare against its start, not the re-entry.
   repoSnapshot?: string;

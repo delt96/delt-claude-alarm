@@ -292,10 +292,20 @@ export async function inHead(worktree: string, file: string): Promise<boolean> {
   return (await git(worktree, '--literal-pathspecs', 'ls-tree', '-z', '--name-only', 'HEAD', '--', file)) !== '';
 }
 
+/** git commit itself ended with an error, as it does when a hook of the repository refuses the changes. They stay in the worktree. */
+export class CommitRefused extends Error {}
+
 export async function commitAll(worktree: string, message: string): Promise<string | null> {
   await git(worktree, 'add', '-A');
   if (!(await git(worktree, 'diff', '--cached', '--name-only', '-z'))) return null;
-  await git(worktree, '-c', 'commit.gpgsign=false', 'commit', '-m', message);
+  try {
+    await git(worktree, '-c', 'commit.gpgsign=false', 'commit', '-m', message);
+  } catch (error) {
+    const { code, stderr = '', stdout = '', message: failure } = error as Error & { code?: unknown; stderr?: string; stdout?: string };
+    // Anything else than an exit code is of a process that did not start or was ended from outside.
+    if (typeof code !== 'number') throw error;
+    throw new CommitRefused(stderr.trim() || stdout.trim() || failure);
+  }
   return headOf(worktree);
 }
 

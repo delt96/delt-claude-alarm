@@ -7,7 +7,7 @@ import { PRESETS } from '../src/flow/presets.js';
 import { reviewersOf as reviewersForHub, roleLabel } from '../src/flow/roles.js';
 import { commitsIn, hasLeftovers as isLeftForHub, onlyRootLeft as onlyRootForHub } from '../src/flow/run-repos.js';
 import { isOpenQuestion } from '../src/flow/run-questions.js';
-import type { FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, RunQuestion, StepState } from '../src/flow/types.js';
+import type { Attempt, FlowDefinition, FlowRun, LimitWait, RoleList, RoleOverride, RunQuestion, StepState } from '../src/flow/types.js';
 import { repoLabel as labelForHub, type RepoNames } from '../src/shared/hub-text.js';
 import { questionOf } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
@@ -859,6 +859,10 @@ test('the page refuses a skip for the same reason as the hub', () => {
   const built = runOf(diffReview);
   built.steps.first.status = 'done';
   both(built, 'build', null);
+  for (const left of [{ pendingCommit: 'flow: T1' }, { refused: true }]) {
+    built.steps.build.attempts = [left as Attempt];
+    both(built, 'build', '완료된 AI 작업의 커밋이 남아 있음');
+  }
 
   const approval: ShapedStep[] = [
     ['design', 'write', '설계'], ['check', 'review', '검토', { review: { target: 'artifact' } }], ['draft', 'write', '작성'], ['ok', 'approve', '승인'],

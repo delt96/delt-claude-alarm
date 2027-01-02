@@ -40,7 +40,7 @@ import {
 import type { RunStore } from './run-store.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, stepIdle } from './schedule.js';
 import {
-  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, isWorkDoc, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure, needAnswersSection, neededSection,
+  BRIEF_HEAD, CALL_FAILURE, EXECUTORS, activeBefore, clipReport, findingsText, implementationAttempts, forgetRetryNote, isWorkDoc, join, notCompleted, planTasksOf, reposSection, runsSideBySide, skippedReview, taskRepoSection, unendedFailure, waitOrFailure, needAnswersSection, neededSection,
   type AgentCall, type CallResult, type NewArtifact, type PauseBody, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
 import { TEMP_FILES_RULE, leftFilesOf } from './temp-files.js';
@@ -394,6 +394,12 @@ function endTaskWaits(r: FlowRun, s: StepState, liveSide: ReadonlySet<string>, n
 
 // Finished work whose merge failed: retrying it merges again instead of building the task over.
 const mergeLeft = (t: TaskState) => t.worktree !== undefined && t.stage === undefined && (t.rework === undefined || t.rework.keptBranch !== undefined);
+
+// note: why the conductor tries again. Without one it is the person who does.
+function noteRetry(spot: StepState | TaskState, note: string | undefined): void {
+  if (note === undefined) delete spot.retryNote;
+  else spot.retryNote = note;
+}
 
 // Only noted here. The step carries it out in the turn of the merges, one of which can be under way right now.
 function answerStray(s: StepState, { repos, foundBy, running }: StrayPause, approved: boolean, taskId?: string): void {
@@ -1646,14 +1652,14 @@ export class FlowEngine extends EventEmitter {
     return calls.length > 0;
   }
 
-  private async resolveNow(runId: string, nodeId: string, action: ResolveAction, opts?: ResolveOptions, by?: 'conductor'): Promise<void> {
+  private async resolveNow(runId: string, nodeId: string, action: ResolveAction, opts?: ResolveOptions, by?: 'conductor', note?: string): Promise<void> {
     if (action !== 'retry' && action !== 'skip' && action !== 'abort' && action !== 'recheck') throw bad('알 수 없는 동작');
     const run = this.getRun(runId);
     const step = isSafeId(nodeId) ? run.steps[nodeId] : undefined;
     if (!step) throw bad(`단계가 없음: ${nodeId}`);
     const { taskId, visit } = opts ?? {};
     if (taskId !== undefined) {
-      await this.resolveTask(runId, run, nodeId, action, { taskId, visit }, by);
+      await this.resolveTask(runId, run, nodeId, action, { taskId, visit }, by, note);
       return;
     }
     const pause = step.pause;
@@ -1711,7 +1717,10 @@ export class FlowEngine extends EventEmitter {
     if (action === 'retry' || action === 'recheck') {
       if (!by) this.keepAnswer(runId, { nodeId, visit: pause.visit, action });
       if (this.blockResume(runId, run, nodeId)) return;
-      this.resumeStep(runId, nodeId, by ? undefined : pause, action === 'retry' ? (s) => retryJob(s.job, pause) : undefined);
+      this.resumeStep(runId, nodeId, by ? undefined : pause, action === 'retry' ? (s) => {
+        retryJob(s.job, pause);
+        noteRetry(s, note);
+      } : undefined);
       return;
     }
     const refusal = this.skipRefusal(run, nodeId, pause);
@@ -1977,7 +1986,7 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private async resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, { taskId, visit }: ResolveOptions & { taskId: string }, by?: 'conductor'): Promise<void> {
+  private async resolveTask(runId: string, run: FlowRun, nodeId: string, action: ResolveAction, { taskId, visit }: ResolveOptions & { taskId: string }, by?: 'conductor', note?: string): Promise<void> {
     if (!isSafeId(taskId)) throw bad('작업 id가 올바르지 않음');
     if (action === 'skip') throw bad('동시에 구현의 작업은 건너뛸 수 없음');
     if (run.finishedAt !== undefined) throw conflict('이미 끝난 실행');
@@ -2021,6 +2030,7 @@ export class FlowEngine extends EventEmitter {
     }
     this.changeTask(runId, nodeId, taskId, null, (_s, t, r) => {
       if (!by) this.logPersonNext(r, nodeId, pause, action, taskId);
+      noteRetry(t, note);
       t.failures = 0;
       t.status = mergeLeft(t) ? 'merge_wait' : 'queued';
     });
@@ -2143,7 +2153,7 @@ export class FlowEngine extends EventEmitter {
     if (node?.kind === 'approve') return '사람 확인 단계는 건너뛸 수 없음';
     // Skipping the whole step would leave task-branch commits unmerged, and the run cleanup deletes those branches.
     if (node?.kind === 'implement' && node.implement?.mode === 'parallel') return '동시에 구현 단계는 건너뛸 수 없음';
-    if (run.steps[nodeId]?.attempts.some((a) => a.pendingCommit)) return '완료된 AI 작업의 커밋이 남아 있음';
+    if (run.steps[nodeId]?.attempts.some((a) => a.pendingCommit || a.refused)) return '완료된 AI 작업의 커밋이 남아 있음';
     if (run.steps[nodeId]?.strayAnswers?.length) return '확인한 변경의 처리가 남아 있음';
     if (pause?.kind === 'failure' && pause.permission) return '권한 검사 실패는 건너뛸 수 없음';
     if (pause?.kind === 'limit_wait' && node?.kind !== 'review') return '한도 대기는 건너뛸 수 없음';
@@ -2282,6 +2292,7 @@ export class FlowEngine extends EventEmitter {
           s.status = 'running';
           s.startedAt = this.deps.now();
           delete s.endedAt;
+          forgetRetryNote(s);
         });
       }
       const { outcome, ctx } = await this.execute(runId, nodeId, fresh);
@@ -2575,7 +2586,7 @@ export class FlowEngine extends EventEmitter {
           this.logConductor(runId, { ...entry, applied: 'opinion' }, (s) => showOpinion(s, opinion));
         } else {
           this.write(runId, (r) => showOpinion(r.steps[nodeId], opinion));
-          const reason = await this.applyNext(current, spot, lane, pause.visit, choice);
+          const reason = await this.applyNext(current, spot, lane, pause.visit, choice, opinion.reason);
           this.logConductor(runId, reason === null
             ? { ...entry, applied: 'auto' }
             : { ...entry, reason, applied: 'failed' });
@@ -2594,7 +2605,7 @@ export class FlowEngine extends EventEmitter {
     }
   }
 
-  private async applyNext(run: FlowRun, spot: NextSpot, lane: string | undefined, visit: number, decision: Exclude<NextChoice, 'ask'>): Promise<string | null> {
+  private async applyNext(run: FlowRun, spot: NextSpot, lane: string | undefined, visit: number, decision: Exclude<NextChoice, 'ask'>, why: string): Promise<string | null> {
     const { nodeId, taskId } = spot;
     const tier = decision.startsWith('tier_up:') ? decision.slice('tier_up:'.length) : undefined;
     const retry = tier !== undefined || decision === 'retry';
@@ -2611,8 +2622,8 @@ export class FlowEngine extends EventEmitter {
       let resolving: Promise<void> | undefined;
       if (retry) {
         resolving = lane === undefined
-          ? this.resolveNow(run.id, nodeId, 'retry', undefined, 'conductor')
-          : this.resolveTask(run.id, this.mustGet(run.id), nodeId, 'retry', { taskId: lane, visit }, 'conductor');
+          ? this.resolveNow(run.id, nodeId, 'retry', undefined, 'conductor', why)
+          : this.resolveTask(run.id, this.mustGet(run.id), nodeId, 'retry', { taskId: lane, visit }, 'conductor', why);
       } else if (decision === 'proceed' || decision === 'extra_rework' || decision === 'rework_task' || decision === 'loop_more' || decision === 'loop_next_model') {
         this.decideNow(run.id, { nodeId, visit, action: decision, ...(lane !== undefined && { taskId: lane }) }, 'conductor');
       }
@@ -2729,6 +2740,8 @@ export class FlowEngine extends EventEmitter {
           delete a.error; // Of an earlier try at this commit.
           a.checkpoint.commits.push(...patch.commits);
           delete a.pendingCommit;
+          for (const earlier of r.steps[nodeId].attempts) if (earlier.lane === a.lane) delete earlier.refused;
+          forgetRetryNote(r.steps[nodeId], a.lane);
           const repo = a.repoId === undefined ? undefined : findRepo(r, a.repoId);
           if (repo && patch.confirmedHead !== undefined) repo.confirmedHead = patch.confirmedHead;
           const rework = a.taskId && !isBuildCall(a) ? r.steps[nodeId].taskRework[a.taskId] : undefined;
@@ -2736,6 +2749,9 @@ export class FlowEngine extends EventEmitter {
             rework.recheckOf = rework.pendingFix.findings;
             delete rework.pendingFix;
           }
+        } else if (patch.refused) {
+          a.refused = true;
+          delete a.pendingCommit;
         }
       }),
       progress: (mutate, attemptId) => !!this.tryWrite(
@@ -3118,6 +3134,9 @@ export class FlowEngine extends EventEmitter {
         throw new Error(`작업 폴더 HEAD를 읽지 못함: ${messageOf(err)}`);
       }
     }
+    // This call goes on with what those before it could not get committed, parts of which can be committed already, so its changes begin there.
+    const takenUp = call.commitMessage === undefined ? undefined : run.steps[nodeId].attempts.find((a) => a.refused && a.lane === call.lane);
+    base = takenUp?.checkpoint.base ?? base;
     // A cut that came during the limit lookup launches nothing, so an ask can give its count back.
     if (call.signal?.aborted) return STALE;
     // A person may have chosen for this list while HEAD was read.
@@ -3163,7 +3182,7 @@ export class FlowEngine extends EventEmitter {
       if (call.writes && call.everyRepo) {
         // Not HEAD either, for the same reason.
         attempt.repoWork = Object.fromEntries(runRepos(r).map(({ repoId, confirmedHead }) =>
-          [repoId, { headBefore: confirmedHead!, status: 'pending' as const, commits: [] }]));
+          [repoId, { headBefore: takenUp?.repoWork?.[repoId].headBefore ?? confirmedHead!, status: 'pending' as const, commits: [] }]));
       }
       if (base !== undefined) attempt.checkpoint.base = base;
       const rework = call.taskFix && call.taskId ? s.taskRework[call.taskId] : undefined;

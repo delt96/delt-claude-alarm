@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { FlowError } from '../src/flow/errors.js';
 import {
-  WORKTREE_IN_USE, branchCommits, commitAll, commitParts, commitTree, commitsSince, createRunWorktree, diffRange, diffSince,
+  CommitRefused, WORKTREE_IN_USE, branchCommits, commitAll, commitParts, commitTree, commitsSince, createRunWorktree, diffRange, diffSince,
   diffStatSince, headOf, matchIndex, readChanges, removeRunWorktree, snapshotRepo,
 } from '../src/flow/worktree.js';
 import { fixture, git } from './helpers/flow-worktree-fixture.js';
@@ -46,6 +46,20 @@ test('commits all changes without signing and returns null when the worktree is 
   assert.match(diff, /^\+changed text$/m);
   assert.match(diff, /^\+new text$/m);
   assert.equal(await commitAll(worktree, 'still clean'), null);
+});
+
+test('a commit a hook refuses is told apart', async (t) => {
+  const { repo } = fixture(t);
+  const hook = path.join(repo, '.git', 'hooks', 'pre-commit');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\necho "lint failed" >&2\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(repo, 'new.txt'), 'new text\n');
+  await assert.rejects(commitAll(repo, 'refused'), (err: Error) => err instanceof CommitRefused && err.message === 'lint failed');
+  assert.equal(fs.readFileSync(path.join(repo, 'new.txt'), 'utf8'), 'new text\n');
+  assert.equal(git(repo, 'log', '--format=%s').trim(), 'base');
+
+  fs.writeFileSync(path.join(repo, '.git', 'index.lock'), '');
+  await assert.rejects(commitAll(repo, 'not added'), (err: Error) => !(err instanceof CommitRefused) && /index\.lock/.test(err.message));
 });
 
 test('limits a range to the requested commits and lists commits after the base', async (t) => {

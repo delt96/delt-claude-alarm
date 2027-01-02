@@ -30,7 +30,7 @@ import type {
   ArtifactRecord, Assignee, Attempt, AttemptRole, ConductorEntry, ConductorKind, FlowRun, LimitSnapshot, LimitWait, Pause, PlanTask, ReviewFinding,
   ReviewRound, RoleList, RuledFinding, Ruling, RunRepo, StepKind, StepNode, StepState, TaskReview, TaskStatus, ThreadRef,
 } from './types.js';
-import type { CommitLine, WorktreeOps } from './worktree.js';
+import { CommitRefused, type CommitLine, type WorktreeOps } from './worktree.js';
 
 export { lastCheckpoint };
 
@@ -129,8 +129,9 @@ export interface StepContext {
   logConductor(entry: Omit<ConductorEntry, 'at' | 'nodeId'>, progress?: (step: StepState) => void): boolean;
   pausedTask(taskId: string): void;
   liveSideIds(): ReadonlySet<string>;
-  // commits ends the pending commit. confirmedHead, in a run over several repositories, is the tip they leave in the one of the call.
-  settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[]; confirmedHead?: string }): boolean;
+  // commits ends the pending commit, and so does refused. confirmedHead, in a run over several repositories, is the tip they leave in the
+  // one of the call.
+  settle(attemptId: string, patch: { outcome: 'completed' | 'failed'; error?: string; commits?: string[]; confirmedHead?: string; refused?: true }): boolean;
   progress(mutate: (step: StepState, run: FlowRun) => void, attemptId?: string): boolean;
   // The document of a review or an AI task also takes the place of the step's live ones.
   writeArtifact(attemptId: string | null, artifact: NewArtifact): ArtifactRecord | null;
@@ -652,6 +653,26 @@ export function folderSection(task: PlanTask): string {
 
 export const CALL_FAILURE = { failed: 'AI 호출 실패', interrupted: 'AI 호출이 중단됨', timedOut: 'AI 호출 시간 초과' };
 
+const NOT_WORK: ReadonlySet<AttemptRole | undefined> = new Set<AttemptRole>(['conductor', 'helper', 'review', 'judge']);
+
+/** For a call that is made again: why the last one for the same work in this visit failed. Empty when it did not. */
+export function failedBefore(step: StepState, taskId?: string, lane?: string): string {
+  const last = step.attempts.filter((a) => !a.side && !NOT_WORK.has(a.role) && a.taskId === taskId && a.lane === lane
+    && a.startedAt >= (step.startedAt ?? 0)).at(-1);
+  if (last?.outcome !== 'failed' && last?.outcome !== 'timedOut') return '';
+  const { retryNote } = (lane === undefined ? step : step.tasks?.[lane]) ?? {};
+  return join([
+    `# 앞선 시도가 실패한 이유\n${clipReport(last.error ?? CALL_FAILURE[last.outcome])}`,
+    retryNote === undefined ? '' : `지휘자의 판단: ${retryNote}`,
+    // A call without a role writes a document and leaves nothing in the folder.
+    last.role === undefined ? '' : '그 시도의 변경이 커밋되지 않은 채 폴더에 남아 있을 수 있다. 지우지 말고 확인해 이어서 한다.',
+  ]);
+}
+
+export function forgetRetryNote(step: StepState, lane?: string): void {
+  delete (lane === undefined ? step : step.tasks?.[lane])?.retryNote;
+}
+
 export function notCompleted(c: CallResult): StepOutcome | null {
   if (c.type === 'stale') return STALE;
   if (c.type === 'pause') return { type: 'pause', pause: c.pause };
@@ -799,7 +820,7 @@ async function writeStep(ctx: StepContext): Promise<StepOutcome> {
     format = ['# 계획 형식', ...(words.length ? [markFormatLine(words)] : []), planTaskFormat(repoIds)].join('\n');
   }
   const brief = ({ resumed }: BriefPick) =>
-    join([BRIEF_HEAD.write, resumed ? '' : reposSection(run), inputText(ctx, run, false), resumed ? '' : previousDocument(ctx, run), format]);
+    join([BRIEF_HEAD.write, resumed ? '' : reposSection(run), inputText(ctx, run, false), resumed ? '' : previousDocument(ctx, run), failedBefore(run.steps[node.id]), format]);
   const c = await ctx.callAgent({
     roles: nodeRoles(node), limitKind: 'write', brief, writes: false,
     threadRef: sameThread(run.steps[node.id]), keepThread: true,
@@ -892,8 +913,9 @@ export function commitBase(run: FlowRun, attempt: Attempt | undefined): string |
   return (parallel ? attempt?.checkpoint.base : undefined) ?? lastCheckpoint(run) ?? run.baseCommit;
 }
 
-// unsafe: the repository is not as the hub left it, and the problem names it.
-type RepoCommit = { ok: true; head: string; commits: string[] } | { ok: false; problem: string; unsafe: boolean };
+// unsafe: the repository is not as the hub left it, and the problem names it. refused: as of CommitRefused.
+type CommitProblem = { problem: string; unsafe: boolean; refused?: true };
+type RepoCommit = { ok: true; head: string; commits: string[] } | { ok: false } & CommitProblem;
 
 // Records nothing: that is the caller's, in one save with the new confirmedHead. read checks the worktree, from is the commit before the first one to record.
 async function commitRepo(ctx: StepContext, message: string, worktree: string, from: string, read: () => Promise<HeadRead>): Promise<RepoCommit> {
@@ -908,14 +930,17 @@ async function commitRepo(ctx: StepContext, message: string, worktree: string, f
     const commits = after.head === from ? [] : (await ctx.wt.commitsSince(worktree, from)).map((c) => c.hash);
     return { ok: true, head: after.head, commits };
   } catch (err) {
+    if (err instanceof CommitRefused) return { ok: false, problem: err.message, unsafe: false, refused: true };
     return { ok: false, problem: `커밋하지 못함: ${messageOf(err)}`, unsafe: false };
   }
 }
 
-// Settled without commits, the attempt keeps its pending commit: the next try begins there again instead of calling the AI.
-function stopCommit(ctx: StepContext, attemptId: string, problem: string, unsafe: boolean): StepOutcome {
-  const error = `AI의 변경을 커밋하지 못함: ${problem}\n바로잡고 다시 시도하면 AI를 다시 부르지 않고 커밋부터 이어 간다.`;
-  if (!ctx.settle(attemptId, { outcome: 'failed', error })) return STALE;
+// Settled without commits, the attempt keeps its pending commit: the next try begins there again instead of calling the AI. What Git
+// refused would only be refused again, so then the AI is called.
+function stopCommit(ctx: StepContext, attemptId: string, { problem, unsafe, refused }: CommitProblem): StepOutcome {
+  const next = refused ? '다시 시도하면 AI에게 이 이유를 알리고 고치게 한다.' : '바로잡고 다시 시도하면 AI를 다시 부르지 않고 커밋부터 이어 간다.';
+  const error = `AI의 변경을 커밋하지 못함: ${problem}\n${next}`;
+  if (!ctx.settle(attemptId, { outcome: 'failed', error, ...(refused && { refused }) })) return STALE;
   return unsafe ? repoStop(error) : fail(error);
 }
 
@@ -924,7 +949,8 @@ const commitRunRepo = (ctx: StepContext, message: string, worktree: string, repo
 
 async function commitInRepo(ctx: StepContext, attemptId: string, message: string, worktree: string, repoId: string): Promise<StepOutcome | null> {
   const made = await commitRunRepo(ctx, message, worktree, repoId);
-  if (!made.ok) return made.unsafe ? stopCommit(ctx, attemptId, made.problem, true) : failAttempt(ctx, attemptId, made.problem);
+  if (!made.ok && made.refused) return stopCommit(ctx, attemptId, { ...made, problem: `저장소 ${repoId}: ${made.problem}` });
+  if (!made.ok) return made.unsafe ? stopCommit(ctx, attemptId, made) : failAttempt(ctx, attemptId, made.problem);
   return ctx.settle(attemptId, { outcome: 'completed', commits: made.commits, confirmedHead: made.head }) ? null : STALE;
 }
 
@@ -934,7 +960,7 @@ async function commitInLane(ctx: StepContext, attemptId: string, message: string
   const step = ctx.run().steps[nodeId];
   const from = step.attempts.find((a) => a.id === attemptId)?.checkpoint.base ?? step.tasks![taskId].headBefore!;
   const made = await commitRepo(ctx, message, worktree, from, () => readTaskHead(ctx.wt, ctx.run(), { nodeId, taskId, repoId, from }));
-  if (!made.ok) return stopCommit(ctx, attemptId, made.unsafe ? made.problem : `저장소 ${repoId}: ${made.problem}`, made.unsafe);
+  if (!made.ok) return stopCommit(ctx, attemptId, { ...made, problem: made.unsafe ? made.problem : `저장소 ${repoId}: ${made.problem}` });
   return ctx.settle(attemptId, { outcome: 'completed', commits: made.commits }) ? null : STALE;
 }
 
@@ -943,12 +969,14 @@ async function commitEveryRepo(ctx: StepContext, attemptId: string, message: str
   const workIn = (step: StepState, repoId: string) => step.attempts.find((a) => a.id === attemptId)!.repoWork![repoId];
   const problems: string[] = [];
   let unsafe = false;
+  let refused: true | undefined;
   for (const { repoId, worktree } of ctx.repos) {
     if (workIn(ctx.run().steps[ctx.node.id], repoId).status !== 'pending') continue;
     const made = await commitRunRepo(ctx, message, worktree, repoId);
     if (!made.ok) {
       problems.push(made.unsafe ? made.problem : `저장소 ${repoId}: ${made.problem}`);
       unsafe ||= made.unsafe;
+      refused ??= made.refused;
       continue;
     }
     if (!ctx.progress((s, r) => {
@@ -958,7 +986,7 @@ async function commitEveryRepo(ctx: StepContext, attemptId: string, message: str
       findRepo(r, repoId)!.confirmedHead = made.head;
     }, attemptId)) return STALE;
   }
-  if (problems.length > 0) return stopCommit(ctx, attemptId, problems.join('\n'), unsafe);
+  if (problems.length > 0) return stopCommit(ctx, attemptId, { problem: problems.join('\n'), unsafe, refused });
   return ctx.settle(attemptId, { outcome: 'completed', commits: [] }) ? null : STALE;
 }
 
@@ -1000,6 +1028,7 @@ export async function commitAttempt(ctx: StepContext, attemptId: string, message
       commits = commit ? [commit] : [];
     }
   } catch (err) {
+    if (err instanceof CommitRefused) return stopCommit(ctx, attemptId, { problem: err.message, unsafe: false, refused: true });
     return failAttempt(ctx, attemptId, `커밋하지 못함: ${messageOf(err)}`);
   }
   return ctx.settle(attemptId, { outcome: 'completed', commits }) ? null : STALE;
@@ -1011,8 +1040,10 @@ export async function fixCall(
   ctx: StepContext, brief: AgentCall['brief'], message: string, taskId?: string, place: Place = placeOf(ctx), who?: FixAssignee,
 ): Promise<StepOutcome | null> {
   const node = ctx.node;
+  const failed = failedBefore(ctx.run().steps[node.id], taskId, place.lane);
   const c = await ctx.callAgent({
-    roles: who?.roles ?? (taskId === undefined ? wholeFixRoles(node) : nodeRoles(node)), limitKind: 'implement', brief, writes: true,
+    roles: who?.roles ?? (taskId === undefined ? wholeFixRoles(node) : nodeRoles(node)), limitKind: 'implement', writes: true,
+    brief: (pick) => join([typeof brief === 'string' ? brief : brief(pick), failed]),
     ...(taskId && { taskId, taskFix: true }), repoId: place.repoId, everyRepo: place.everyRepo, cwd: place.worktree, ...(place.lane !== undefined && { lane: place.lane }),
     ...(who ? { threads: who.threads } : { threadRef: sameThread(ctx.run().steps[node.id], place.lane) }), keepThread: who?.keepThread ?? true,
     ...(who?.round !== undefined && { round: who.round }), commitMessage: message, role: 'fix', withAsk: true,
@@ -1200,6 +1231,7 @@ export async function reviewRound(
     return ctx.progress((s) => {
       const round = s.reviewRounds?.[key];
       if (round?.head === head) round.results[i] = result;
+      forgetRetryNote(s, place.lane);
     }, c.attemptId) ? null : STALE;
   }));
   const first = firstStop(outcomes.filter((o): o is StepOutcome => o !== null));
@@ -1405,7 +1437,7 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
     const left = repoId === undefined || ctx.fresh ? leftover : await leftoverNote(ctx, place);
     const c = await ctx.callAgent({
       roles: implementRoles(node, tier), limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([workHead('implement', place), context, left, placeSection(ctx.run(), place, true), taskSection(task), planLeftSection(ctx.run(), node.id, task), note, help]), writes: true,
+      brief: join([workHead('implement', place), context, left, placeSection(ctx.run(), place, true), taskSection(task), planLeftSection(ctx.run(), node.id, task), failedBefore(ctx.run().steps[node.id], task.id), note, help]), writes: true,
       taskId: task.id, repoId, everyRepo: place.everyRepo, cwd: place.worktree,
       ...(typeof headBefore === 'string' && { headBefore }), keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
       // Stopped for something the person had to give, it goes on where it was.

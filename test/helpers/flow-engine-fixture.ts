@@ -130,6 +130,7 @@ export class FakeWorktree {
   snapshot: () => string = () => 'snap';
   createGate: Promise<void> | null = null;
   createError: Error | null = null;
+  commitErrors: Error[] = []; // Each one fails the next commit.
   nothingToCommit = false;
   removed: string[] = [];
   removedFrom: string[] = [];
@@ -219,6 +220,8 @@ export class FakeWorktree {
           this.commitWaiting.add(taskId);
           await this.commitGate;
         }
+        const error = this.commitErrors.shift();
+        if (error) throw error;
         if (this.nothingToCommit || (taskId !== undefined && this.emptyTasks.has(taskId))) return null;
         this.n += 1;
         const hash = `c${this.n}`;

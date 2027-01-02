@@ -9,7 +9,7 @@ import { changeRange } from './remote.js';
 import { nodeRoles } from './roles.js';
 import { findRepo } from './run-repos.js';
 import {
-  BRIEF_HEAD, STALE, commitAttempt, fail, failAttempt, join, messageOf, notCompleted, reworkNotes, short, workBefore,
+  BRIEF_HEAD, STALE, commitAttempt, fail, failAttempt, failedBefore, join, messageOf, notCompleted, reworkNotes, short, workBefore,
   type StepContext, type StepOutcome,
 } from './steps.js';
 import { isBlank } from './text.js';
@@ -165,6 +165,7 @@ async function runRound(ctx: StepContext, goal: string, context: string, file: s
         `# 성공 목표\n${goal}`,
         `# 진행 기록\n${history.trim() || '(첫 바퀴)'}`,
         loop.remaining.length > 0 ? `# 남은 것\n${bullets(loop.remaining)}` : '',
+        failedBefore(step()),
         context,
       ]),
       withAsk: true, round: no, role: 'implement', commitMessage: message,

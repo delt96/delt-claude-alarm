@@ -20,7 +20,7 @@ export function skipRefusal(run, step) {
   const node = nodeOf(def, step.nodeId);
   if (node && node.kind === 'approve') return t('block.approve');
   if (node && node.kind === 'implement' && node.implement && node.implement.mode === 'parallel') return t('block.parallel');
-  if ((step.attempts || []).some((a) => a.pendingCommit)) return t('block.commit');
+  if ((step.attempts || []).some((a) => a.pendingCommit || a.refused)) return t('block.commit');
   if (step.strayAnswers?.length) return t('block.answers');
   if (pause && pause.kind === 'failure' && pause.permission) return t('block.permission');
   if (pause && pause.kind === 'limit_wait' && !(node && node.kind === 'review')) return t('block.limit');

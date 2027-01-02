@@ -5,7 +5,7 @@ import { taskReviewOf } from './roles.js';
 import { findRepo, isMultiRepo, readRunHead, readTaskHead } from './run-repos.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, openAnswers, pickStartable, stepIdle } from './schedule.js';
 import {
-  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, folderSection, implementRoles, join, messageOf, neededCalls, notCompleted, repoStop, reviewTask, sameThread, short,
+  BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, commitAttempt, fail, failedBefore, folderSection, implementRoles, join, messageOf, neededCalls, notCompleted, repoStop, reviewTask, sameThread, short,
   taskBriefNote, taskHelperNotes, taskSection, taskTier, waitOrFailure,
   taskRepoSection, type DistributiveOmit, type PauseBody, type Place, type SaveRulings, type StepContext, type StepOutcome,
 } from './steps.js';
@@ -232,7 +232,7 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
     if (typeof help !== 'string') return help;
     const c = await ctx.callAgent({
       roles, limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskRepoSection(ctx.run(), task.repoId, task.id), taskSection(task), planLeftSection(ctx.run(), node.id, task), rework, note, help]), writes: true,
+      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskRepoSection(ctx.run(), task.repoId, task.id), taskSection(task), planLeftSection(ctx.run(), node.id, task), rework, failedBefore(ctx.run().steps[node.id], task.id, task.id), note, help]), writes: true,
       taskId: task.id, repoId: task.repoId, headBefore, cwd: place.worktree, lane: task.id,
       threadRef: sameThread(ctx.run().steps[node.id], task.id), keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
     });
@@ -484,8 +484,8 @@ async function recoverActive(ctx: StepContext, task: PlanTask): Promise<StepOutc
       if (built) t.stage = 'review';
     }) ? null : STALE;
   }
-  // What a call left that stopped for the person is in no commit yet, so the next call has to find it there.
-  if (state.worktree !== undefined && neededCalls(step, task.id, task.id).length > 0) {
+  // What a call left that stopped for the person, or whose commit was refused, is in no commit yet, so the next call has to find it there.
+  if (state.worktree !== undefined && (neededCalls(step, task.id, task.id).length > 0 || step.attempts.some((a) => a.lane === task.id && a.refused))) {
     return ctx.progress((s) => { s.tasks![task.id].status = 'queued'; }) ? null : STALE;
   }
   // Removed by location, not by the recorded path: a death between making the worktree and recording it leaves one unrecorded.

@@ -11,7 +11,7 @@ import type { Made, RemoteChanges, RemoteRead } from './remote.js';
 import { nodeRoles } from './roles.js';
 import { findRepo, isMultiRepo, recordedCommits, runRepos, setRepoGit } from './run-repos.js';
 import {
-  BRIEF_HEAD, DONE, STALE, checkFailed, fail, failAttempt, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources,
+  BRIEF_HEAD, DONE, STALE, checkFailed, fail, failAttempt, forgetRetryNote, headsAt, inEveryRepo, inputText, join, messageOf, notCompleted, ownInstruction, placeOf, readSources,
   repoStop, reposSection, sameThread, save, short, sourceChange, type CallResult, type PauseBody, type SourceStates, type StepContext, type StepOutcome,
 } from './steps.js';
 import type {
@@ -166,7 +166,7 @@ const unheardSection = (unheard: NonNullable<JobState['resume']>) => join([
   askedAndAnswered(unheard),
 ]);
 
-function resumeSection({ job, attempts }: StepState, push: RepoPush[], photosAt: (at: number) => string): string {
+function resumeSection({ job, attempts, retryNote }: StepState, push: RepoPush[], photosAt: (at: number) => string): string {
   const { resume, fix, fixing } = job!;
   const findings = fix ?? fixing;
   const last = attempts.filter(({ side, role }) => !side && role !== 'review').at(-1);
@@ -176,6 +176,7 @@ function resumeSection({ job, attempts }: StepState, push: RepoPush[], photosAt:
   return join([
     '# 이어서 하기\n이 단계의 앞 호출이 일을 끝내지 못했다. 작업 폴더의 지금 상태를 확인하고, 이미 된 것은 다시 하지 않고 남은 것만 한다.',
     askedAndAnswered({ ...resume, reason }),
+    retryNote === undefined ? '' : `지휘자의 판단: ${retryNote}`,
     resume?.at === undefined ? '' : photosAt(resume.at),
     `## 허브가 확인한 푸시 상태\n${push.map(pushLine).join('\n')}`,
     findings ? fixSection(findings) : '',
@@ -383,6 +384,7 @@ async function callJob(
     const { fix, resume: _resumed, merges: _merges, review: _review, ...job } = s.job!;
     if (answer) {
       s.job = { ...job, ...(fix && { fixing: fix }), told: true, answer, attemptId };
+      forgetRetryNote(s);
       // Also when HEAD is still the same: the reviewers are to say whether a finding stands that was not fixed.
       delete s.reviewRounds;
     } else if (result.threadRef) s.job!.told = true;
