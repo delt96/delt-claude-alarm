@@ -499,6 +499,20 @@ test('what the review of the plan left stands right below the document', async (
   assert.ok(facts(korean)[4].startsWith('고치지 못하고 남은 지적 2건'));
 });
 
+test('the window where a plan is read tells how much its review left', async () => {
+  const run = reviewedRun();
+  const left = { finding: { severity: 'important' as const, title: 'order', detail: 'x' }, action: 'keep' as const, by: '지휘자' as const, left: true as const };
+  for (const [language, none, some] of [['en', 'Approve Write plan v1?', '2 findings left unfixed'], ['ko', '승인할까요? Write plan v1', '고치지 못하고 남은 지적 2건']] as const) {
+    run.steps.check = { ...run.steps.plan, nodeId: 'check', ruled: [] };
+    for (const [ruled, shown] of [[[], none], [[left, { ...left, finding: { ...left.finding, title: 'errors' } }], `${none} · ${some}`]] as const) {
+      run.steps.check.ruled = [...ruled];
+      const page = await openRun(run, { language, replies: PLAN });
+      await press(page, '#runCards [data-doc]');
+      assert.equal(page.text('#readerQuestion'), shown);
+    }
+  }
+});
+
 test('a question the conductor left to the person stands below its finding', async () => {
   const run = reviewedRun();
   const left = (title: string, reason: string) => ({ finding: { severity: 'important' as const, title, detail: 'x' }, action: 'keep' as const, by: '지휘자' as const, reason, left: true as const });

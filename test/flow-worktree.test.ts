@@ -62,6 +62,13 @@ test('a commit a hook refuses is told apart', async (t) => {
   await assert.rejects(commitAll(repo, 'not added'), (err: Error) => !(err instanceof CommitRefused) && /index\.lock/.test(err.message));
 });
 
+test('a commit without an identity is a failure and not a refusal', async (t) => {
+  const { repo } = fixture(t);
+  git(repo, 'config', 'user.name', '');
+  fs.writeFileSync(path.join(repo, 'new.txt'), 'new text\n');
+  await assert.rejects(commitAll(repo, 'nobody'), (err: Error) => !(err instanceof CommitRefused) && /ident/.test(err.message));
+});
+
 test('limits a range to the requested commits and lists commits after the base', async (t) => {
   const { repo, base } = fixture(t);
   fs.writeFileSync(path.join(repo, 'first.txt'), 'first change\n');

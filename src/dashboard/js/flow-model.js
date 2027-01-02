@@ -293,7 +293,7 @@ export function leftDecisions(run, nodeId, named) {
   return keptForPush(run, nodeId)
     .filter(({ nodeId: reviewId, keptId, entry }) => entry.left && !named.some(({ ruled }) => ruled?.nodeId === reviewId && ruled.keptId === keptId))
     .map(({ ref, nodeId: reviewId, keptId, entry: { by, reason, left, finding: { title, detail, file } } }, i) => ({
-      id: `D${named.length + i + 1}`, repoId: repoOfFinding(run, file), title, impact: detail, recommend: 'fix', why: '검토에서 고치지 못하고 남은 문제입니다.',
+      id: `D${named.length + i + 1}`, repoId: repoOfFinding(run, file), title, impact: detail, recommend: 'fix', why: '',
       ref, ruled: { by, ...(reason !== undefined && { reason }), nodeId: reviewId, keptId, left },
     }));
 }

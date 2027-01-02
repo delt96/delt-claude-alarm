@@ -42,12 +42,12 @@ test('what to decide stands first, with the recommendation chosen', async () => 
 });
 
 const LEFT: JobDecision = {
-  id: 'D3', repoId: '', title: '토큰이 남음', impact: '로그아웃해도 남음', recommend: 'fix', why: '검토에서 고치지 못하고 남은 문제입니다.', ref: 'R1',
+  id: 'D3', repoId: '', title: '토큰이 남음', impact: '로그아웃해도 남음', recommend: 'fix', why: '', ref: 'R1',
   ruled: { by: '검토자', nodeId: 'final', keptId: 'K1', left: true },
 };
 
 test('a finding of no known repository has no name before it', async () => {
-  for (const [language, told] of [['ko', '검토에서 고치지 못하고 남음'], ['en', 'Left unfixed by the review']]) {
+  for (const [language, told] of [['ko', '추천: 고친 뒤 반영 ?검토에서 고치지 못하고 남음'], ['en', 'Recommended: Fix, then push ?Left unfixed by the review']]) {
     const page = await openRun(askingRun({ decisions: [LEFT] }), { language });
     assert.equal(page.text('#runCards .decide li > b'), '토큰이 남음');
     assert.equal(page.$('#runCards .decide [role="group"]').getAttribute('aria-label'), '토큰이 남음');

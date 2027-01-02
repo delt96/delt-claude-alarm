@@ -23,7 +23,6 @@ const ruled = (title: string, action: RuledFinding['action'] = 'keep'): RuledFin
 
 const left = (title: string, over: Partial<RuledFinding['finding']> = {}): RuledFinding =>
   ({ finding: { severity: 'important', title, detail: `${title} 내용`, ...over }, action: 'keep', by: '검토자', left: true });
-const WHY = '검토에서 고치지 못하고 남은 문제입니다.';
 
 /** Leaves rulings in the run while its last review is asked, so that the next step starts with them. */
 function ruleInReview(fx: JobFixture, change: (run: FlowRun) => void): void {
@@ -56,12 +55,12 @@ describe('what the user decides before a push', { concurrency: 4 }, () => {
     approvalOf(await fx.runTo('test', { job: () => ({ decisions: [ONE] }) }));
     const { items } = decisionsAt(fx.run(), 'approve')!;
     assert.deepEqual(items.slice(1), [
-      { id: 'D2', repoId: '', title: '토큰이 남음', impact: '토큰이 남음 내용', recommend: 'fix', why: WHY, ref: 'R1', ruled: { by: '검토자', nodeId: 'review', keptId: 'K1', left: true } },
-      { id: 'D3', repoId: 'fe', title: '파일이 지워짐', impact: '파일이 지워짐 내용', recommend: 'fix', why: WHY, ref: 'R3',
+      { id: 'D2', repoId: '', title: '토큰이 남음', impact: '토큰이 남음 내용', recommend: 'fix', why: '', ref: 'R1', ruled: { by: '검토자', nodeId: 'review', keptId: 'K1', left: true } },
+      { id: 'D3', repoId: 'fe', title: '파일이 지워짐', impact: '파일이 지워짐 내용', recommend: 'fix', why: '', ref: 'R3',
         ruled: { by: '지휘자', reason: '되돌릴 수 없음', nodeId: 'review', keptId: 'K3', left: true } },
     ]);
     const shown = jobDocOf(fx, fx.run());
-    assert.match(shown, /\n- 토큰이 남음\n[^]*  - 검토에서 고치지 못하고 남음\n- fe: 파일이 지워짐\n[^]*  - 검토에서 고치지 못하고 남음: 되돌릴 수 없음/);
+    assert.match(shown, /\n- 토큰이 남음\n  - 겪는 일: [^\n]*\n  - 추천: 고치기\n  - 검토에서 고치지 못하고 남음\n- fe: 파일이 지워짐\n[^]*  - 검토에서 고치지 못하고 남음: 되돌릴 수 없음/);
     assert.doesNotMatch(shown, /두기로 함/);
 
     const single = setupJob(t, { defs: [REVIEWED], repoIds: ['be'] });

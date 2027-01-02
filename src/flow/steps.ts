@@ -20,7 +20,7 @@ import type { AllowedCommand } from './policy.js';
 import { changeRange, type ChangeRange, type RemoteOps } from './remote.js';
 import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-files.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
-import { FINDING_WHYS, LATE_REASON, RECHECK_RULES, isLate, isRecheck, lateSection, planLeftSection, settleLate } from './recheck.js';
+import { FINDING_WHYS, LATE_REASON, RECHECK_RULES, isLate, isRecheck, lateSection, planLeftSection, sentBackAgain, settleLate, verdictAgain } from './recheck.js';
 import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, type HeadRead } from './run-repos.js';
 import { parsePlanTasks, planTaskFormat, wholeAsOneTask } from './tasks.js';
 import { setFilesAside } from './temp-files.js';
@@ -431,8 +431,8 @@ export async function ruleReview(
   const letBe = (finding: ReviewFinding) => ({ action: 'keep' as const, reason: LATE_REASON, ...namedBefore(finding) });
   if (!definition.conductor) {
     const late = again ? findings.filter(isLate) : [];
-    const open = findings.filter((finding) => !late.includes(finding));
-    const fix = verdict === 'pass' || (again && open.length === 0) ? null : open;
+    const open = again ? sentBackAgain({ verdict, findings }) : findings;
+    const fix = (again ? open.length === 0 : verdict === 'pass') ? null : open;
     const items = [
       ...(fix ?? []).map((finding): RuledItem => (carry ? { finding, action: 'keep', left: true, ...namedBefore(finding) } : { finding, action: 'fix' })),
       ...late.map((finding): RuledItem => ({ finding, ...letBe(finding) })),
@@ -1845,8 +1845,10 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   if ('outcome' in round) return round.outcome;
   const { results } = round;
   const verdict = roundVerdict(ctx, results);
-  const published = publishReview(ctx, reviewDoc(node, verdict, results), {
-    verdict: verdict.verdict, findings: verdict.findings.length, by: results.map((r) => r.by),
+  // Of the saved round and decisions only, so that a step entered again finds the document it has saved.
+  const shown = again ? { ...verdict, verdict: verdictAgain(verdict) } : verdict;
+  const published = publishReview(ctx, reviewDoc(node, shown, results), {
+    verdict: shown.verdict, findings: shown.findings.length, by: results.map((r) => r.by),
   });
   if (published) return published;
   const reworkTo = node.review?.reworkTo;

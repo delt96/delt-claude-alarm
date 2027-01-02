@@ -1,6 +1,6 @@
 import { readingHtml } from './conversation.js';
 import { $, keyed, setText } from './dom.js';
-import { artifactName, pushJobAfter, roleText, stepLabel } from './flow-model.js';
+import { artifactName, leftAtApproval, pushJobAfter, roleText, stepLabel } from './flow-model.js';
 import { dateText, formatClock, messageTime } from './format.js';
 import { t } from './i18n.js';
 import { unwrapPlanFence } from './markdown.js';
@@ -12,7 +12,7 @@ import { isAnswering } from './run-answers.js';
 import { approvalOfPage, drawFix, isFixing, pressAnswer } from './run-dock.js';
 import { keptListHtml } from './run-rulings.js';
 import { timeline } from './run-timeline.js';
-import { readingItems } from './run-view.js';
+import { dotted, readingItems } from './run-view.js';
 import { dropUnwantedRuns, needRun } from './runs.js';
 import { state } from './state.js';
 import { esc } from './text.js';
@@ -190,7 +190,11 @@ function drawFoot({ title }) {
   // The commits that would go up are not shown here, so they are not approved here either.
   const isPush = approval !== null && pushJobAfter(runOf(topPage()).definition, approval.nodeId) !== null;
   $('#readerAsk [data-act="approve"]').hidden = isPush;
-  if (approval) setText($('#readerQuestion'), isPush ? t('push.readerNote') : t('dock.approve', { name: title, n: approval.artifactVersion }));
+  if (approval) {
+    const left = leftAtApproval(runOf(topPage()), approval.nodeId).length;
+    const question = dotted([t('dock.approve', { name: title, n: approval.artifactVersion }), left > 0 && t('dock.unfixed', { n: left })]);
+    setText($('#readerQuestion'), isPush ? t('push.readerNote') : question);
+  }
   for (const button of $('#readerAsk').querySelectorAll('button')) {
     if (approval) Object.assign(button.dataset, { node: approval.nodeId, visit: approval.visit, version: approval.artifactVersion });
     lock(button, !approval || !state.connected || isAnswering(runId));

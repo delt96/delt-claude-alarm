@@ -315,7 +315,7 @@ export const STRINGS = {
   'push.decide': ['지금 정할 것', 'To decide now'],
   'push.choice.fix': ['고친 뒤 반영', 'Fix, then push'],
   'push.choice.keep': ['그대로 반영', 'Push as it is'],
-  'push.recommend': ['추천: {choice}. {why}', 'Recommended: {choice}. {why}'],
+  'push.recommend': ['추천: {choice}', 'Recommended: {choice}'],
   'push.ruledByYou': ['내가 두기로 했음', 'You let it be'],
   'push.ruledByConductor': ['지휘자는 두기로 했음', 'The conductor let it be'],
   'push.ruledByReviewer': ['검토자는 두기로 했음', 'The reviewer let it be'],

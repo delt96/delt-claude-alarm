@@ -6,7 +6,7 @@ import { isUnjudged } from '../src/flow/kept.js';
 import { LATE_REASON, RECHECK_RULES, isRecheck } from '../src/flow/recheck.js';
 import { RECHECK_SCHEMA, REVIEW_SCHEMA, parseReview } from '../src/flow/steps.js';
 import type { FindingWhy, FlowDefinition, FlowRun, RuledFinding, Ruling } from '../src/flow/types.js';
-import { emptyStep, linearDef, roleOf, setup, type Fixture } from './helpers/flow-engine-fixture.js';
+import { FakeAgent, emptyStep, linearDef, roleOf, setup, type Fixture } from './helpers/flow-engine-fixture.js';
 import { REVIEWED, approvalOf, docOf, playMergeReviews, setupJob, solve } from './helpers/flow-job-fixture.js';
 import { found, rulingsText } from './helpers/repeat-findings.js';
 
@@ -121,6 +121,86 @@ test('only other findings pass, also when the reviewer rejects', async (t) => {
     assert.deepEqual(ruledOf(run), [['작은 것', 'keep', LATE_REASON, '검토자'], ['큰 것', 'keep', LATE_REASON, '검토자']]);
     assert.equal(run.steps.review.ruled![0].finding.why, 'other');
   }
+});
+
+test('a finding of a kind that may be sent back is, also when the reviewer passes', async (t) => {
+  for (const why of ['unfixed', 'caused', 'danger', 'ask'] as const) {
+    const { run } = await play(t, [FIRST, { verdict: 'pass', findings: [kind('위험한 것', why), kind('나중 것', 'other'), kind('종류 없는 것')] }], routine(false));
+    assert.equal(run.steps.review.reworkCount, 2, why);
+    const sent = run.decisions.filter(({ action }) => action === 'review_reject').at(-1)!.comment!;
+    assert.match(sent, /위험한 것/);
+    assert.doesNotMatch(sent, /나중 것|종류 없는 것/);
+  }
+  const { run: unnamed } = await play(t, [FIRST, { verdict: 'pass', findings: [kind('종류 없는 것')] }], routine(false));
+  assert.deepEqual([unnamed.steps.review.reworkCount, unnamed.steps.review.ruled], [1, []]);
+  const { run: first } = await play(t, [{ verdict: 'pass', findings: [kind('위험한 것', 'danger')] }], routine(false));
+  assert.equal(first.steps.review.reworkCount, 0);
+});
+
+test('a whole task is sent back for a danger its second review passes', async (t) => {
+  const def = linearDef('task', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'implement', kind: 'implement', ai: 'codex', implement: { mode: 'sequential', reviewEach: { ai: 'codex' } } },
+  ]);
+  const fx = setup(t, { defs: [def] });
+  const answers = [{ verdict: 'reject', findings: FIRST.findings }, { verdict: 'pass', findings: [kind('위험한 것', 'danger')] }];
+  fx.agent.script = (_req, role) => {
+    const answer = role === 'review' ? answers.shift() : undefined;
+    return answer && { structured: answer };
+  };
+  const { id } = await fx.start({ defId: def.id });
+  const run = await fx.until(id, (r) => r.status === 'done');
+  assert.equal(run.steps.implement.taskRework.T1.count, 2);
+});
+
+test('the document of a second review has the verdict its kinds give, and what each reviewer said', async (t) => {
+  const def = routine(false);
+  def.nodes[1].review = { ...def.nodes[1].review, more: [[{ ai: 'claude' }]] };
+  for (const [findings, verdict] of [[[kind('나중 것', 'other')], 'pass'], [[], 'pass'], [[kind('종류 없는 것')], 'reject']] as const) {
+    const fx = setup(t, { defs: [def] });
+    let reviews = 0;
+    fx.agent.script = (_req, role) => {
+      if (role !== 'review') return undefined;
+      const round = Math.floor(reviews++ / 2);
+      return round > 1 ? undefined : { structured: { verdict: 'reject', findings: round === 0 ? [kind('처음 것', 'other')] : [...findings] } };
+    };
+    const { id } = await fx.start({ defId: def.id });
+    const run = await fx.until(id, settled);
+    const [first, second] = run.artifacts.filter(({ nodeId }) => nodeId === 'review');
+    assert.deepEqual([first.review!.verdict, second.review!.verdict], ['reject', verdict]);
+    const text = fx.engine.readArtifact(id, second.id)!;
+    assert.match(text, verdict === 'pass' ? /\n판정: 통과\n/ : /\n판정: 반려\n/);
+    assert.equal(text.match(/^- .+: 반려$/gm)?.length, 2, text);
+  }
+});
+
+test('a restart while a late finding is ruled on keeps the one document', async (t) => {
+  const def: FlowDefinition = {
+    ...linearDef('doc', [
+      { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+      { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'plan' } },
+      { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+      { id: 'implement', kind: 'implement', ai: 'codex' },
+    ], [['review', 'plan'], ['approve', 'plan']]),
+    conductor: { roles: [{ ai: 'gemini' }] },
+  };
+  const fx = setup(t, { defs: [def] });
+  let reviews = 0;
+  fx.agent.script = (req, role) => {
+    if (role === 'review') return { structured: { verdict: 'reject', findings: ++reviews === 1 ? FIRST.findings : [kind('큰 것', 'other', 'important')] } };
+    if (role !== 'conductor') return undefined;
+    return reviews === 1 ? rulingsText({ id: 'F1', action: 'fix' }) : FakeAgent.untilAborted(req);
+  };
+  const { id } = await fx.start({ defId: def.id });
+  await fx.waitFor(() => questionsOf(fx).length === 2);
+  await fx.engine.stop();
+  const again = fx.restart();
+  again.agent.script = (_req, role) => (role === 'conductor' ? rulingsText({ id: 'F1', action: 'keep' }) : undefined);
+  await again.engine.recover();
+  await again.engine.resolve(id, 'review', 'retry');
+  const run = await again.pauseOf(id, 'approve');
+  assert.deepEqual(again.agent.roles(), ['conductor']);
+  assert.deepEqual(run.artifacts.filter(({ nodeId }) => nodeId === 'review').map(({ version, review }) => [version, review!.verdict]), [[1, 'reject'], [2, 'pass']]);
 });
 
 test('the first review can send back whatever it finds', async (t) => {
@@ -340,6 +420,22 @@ test('the second review of a merge lets late findings be', async (t) => {
     assert.deepEqual(reviews.map(({ brief, outputSchema }) => [brief.includes(RECHECK_RULES), outputSchema === RECHECK_SCHEMA]), [[false, false], [true, true]]);
     assert.deepEqual(docOf(run, 'test').job!.review, review);
   }
+});
+
+test('a danger in a merge is fixed although its second review passes', async (t) => {
+  const fx = setupJob(t, { repoIds: ['be'], defs: [REVIEWED] });
+  fx.teammate('be', 'be.txt', 'theirs\n');
+  const { reviews } = playMergeReviews(fx);
+  const other = fx.agent.script;
+  fx.agent.script = (req, role, index) => {
+    const answer = other(req, role, index);
+    if (role !== 'review' || fx.run().current !== 'test' || reviews.length > 2) return answer;
+    return { structured: reviews.length === 1 ? { verdict: 'reject', findings: FIRST.findings } : { verdict: 'pass', findings: [kind('위험한 것', 'danger')] } };
+  };
+  const run = await fx.runTo('test', { job: (_req, nth) => { if (nth === 0) solve(fx, 'be'); else fx.commit('be', 'be.txt', `fixed ${nth}\n`); } });
+  approvalOf(run);
+  assert.equal(fx.jobCalls().length, 3);
+  assert.match(fx.jobCalls()[2].brief, /위험한 것/);
 });
 
 test('the second review over several repositories is told too', async (t) => {

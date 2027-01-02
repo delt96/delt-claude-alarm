@@ -101,7 +101,7 @@ export const APPROVAL_TEXT = {
   'choice.fix': ['고친 뒤 반영', 'Fix, then push'],
   'choice.keep': ['그대로 반영', 'Push as it is'],
   recommended: ['{choice} (추천)', '{choice} (recommended)'],
-  advice: ['추천: {choice}. {why}', 'Recommended: {choice}. {why}'],
+  advice: ['추천: {choice}', 'Recommended: {choice}'],
   chosen: ['고른 것: {choice}', 'Your choice: {choice}'],
   ruledByYou: ['내가 두기로 했음', 'You let it be'],
   ruledByConductor: ['지휘자는 두기로 했음', 'The conductor let it be'],
@@ -607,7 +607,7 @@ export function decisionText(run: FlowRun, { repoId, title, impact, recommend, w
   return {
     title: flat(isMultiRepo(run) && repoId ? `${repoId}: ${title}` : title),
     impact: impact.trim(),
-    advice: text(language, 'advice', { choice: choiceText(language, recommend), why: flat(why) }).trim(),
+    advice: [text(language, 'advice', { choice: choiceText(language, recommend) }), flat(why)].filter(Boolean).join('. '),
     ruled: ruled ? [text(language, ruled.left ? 'ruledLeft' : RULED_BY[ruled.by]), flat(ruled.reason ?? '')].filter(Boolean).join(': ') : '',
   };
 }

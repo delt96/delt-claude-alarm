@@ -112,7 +112,7 @@ A routine takes one request through several steps (design, plan, implement, revi
 **You answer below the conversation**, whatever the run waits for:
 
 - **A talk**: write and press Enter (Shift+Enter for a new line). **Confirm** ends the talk and goes on to the next step.
-- **An approval**: what there is to approve, with the rounds of its review. **Approve** it, or press **Request changes**, say what has to change and pick the step to go back to. Before a push you first decide [the problems the AI asks you about](#let-ai-tasks-merge-test-and-push).
+- **An approval**: what there is to approve, with the rounds of its review. **Approve** it, or press **Request changes**, say what has to change and pick the step to go back to. When a review has no reworks left and such an approval follows (of the plan, or before the push), the run does not stop at the review but goes on, and the approval shows what was left unfixed. Before a push you first decide [the problems the AI asks you about](#let-ai-tasks-merge-test-and-push).
 - **A usage limit**: wait and let it continue by itself after the reset, or go on at once with another model, past the limit or, for a review step, without that review.
 - **Findings left for you**: choose **Fix** or **Keep** for each new one and send the rulings. The ones kept before are folded under **findings already kept** (see [below](#findings-kept-before)).
 - **Something only you have**, such as an account or a permission: a worker that lacks it stops its task and the card says what is needed and what can't be done without it. **Tell it and go on** lets the worker go on where it was, with what you wrote; **Go on without it** tells every later AI, and the report lists what was not checked. Don't write passwords there: the text stays in the run history. This needs a routine with a conductor.
@@ -137,6 +137,7 @@ A review that can send work back remembers what was kept, and the next round of 
 - A finding comes back as new when the conductor names a new fact about it, which is shown with it. One that was to be fixed and was not is new too.
 - When you rule, the repeats are folded under **findings already kept**. Unfold the list to see who kept each, in which rounds it was found and why; **Fix it instead** has one fixed after all.
 - When a finding is fixed that the conductor suggested to fix, its reason goes to the AI that does the rework, and to the next reviewer, as the way to fix it.
+- A review that has no reworks left goes on to the approval of the plan or before the push, where one follows, and what it could not get fixed is not kept but left for you to decide there.
 - After the run has ended, the button **findings let be** below its conversation lists what was kept, by step and task. A routine with a report step puts the same list in the report.
 
 #### Rule on findings from Telegram

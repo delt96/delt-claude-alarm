@@ -341,9 +341,9 @@ test('what the final review left is to decide, and is not counted as let be', ()
   const over = { nodes, steps, repoIds: ['be', 'fe'] };
   const asking = runOf({ ...over, artifacts: [doc({}), doc({ id: 'm1', nodeId: 'merge', kind: 'doc', createdAt: 200, job: result })] });
   const { html } = drawPush(asking, SHIP, previewOf({ result }), 'ko');
-  inOrder(html, ['<b>1. &lt;남은&gt; 지적</b>', '\n검토에서 고치지 못하고 남음', '최종 검토에서 고치지 않기로 한 지적 1건']);
+  inOrder(html, ['<b>1. &lt;남은&gt; 지적</b>', '\n추천: 고친 뒤 반영\n검토에서 고치지 못하고 남음', '최종 검토에서 고치지 않기로 한 지적 1건']);
   assert.ok(!html.includes('두기로 했음'));
-  inOrder(drawPush(asking, SHIP, previewOf({ result }), 'en').html, ['Left unfixed by the review', 'Findings of the final review let be: 1']);
+  inOrder(drawPush(asking, SHIP, previewOf({ result }), 'en').html, ['\nRecommended: Fix, then push\nLeft unfixed by the review', 'Findings of the final review let be: 1']);
 
   const skipped = drawPush(runOf(over), SHIP, previewOf({ result: null }), 'ko').html;
   inOrder(skipped, ['AI가 알린 문제 1건', '· &lt;남은&gt; 지적\n&lt;남은&gt; 지적 내용']);

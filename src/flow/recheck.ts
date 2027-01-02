@@ -11,7 +11,7 @@ export const FINDING_WHYS: readonly FindingWhy[] = ['unfixed', 'caused', 'danger
 export const RECHECK_RULES = [
   '# 재검토에서 반려할 수 있는 것',
   '전체를 읽되, 지적마다 why를 적는다. 새로 찾은 문제라도 아래 넷에 들지 않으면 other다.',
-  '- unfixed: 고치기로 한 지적이 고쳐지지 않았다',
+  '- unfixed: 고치기로 한 지적이나 사람이 반려하며 고치라고 한 것이 고쳐지지 않았다',
   '- caused: 고치면서 바뀐 부분 때문에 생겼다',
   '- danger: 보안 문제, 데이터 손실, 승인하지 않은 일이 실행되는 문제다',
   '- ask: 작업 지시에서 요청한 것이 되지 않게 한다',
@@ -35,6 +35,14 @@ export function isRecheck(run: FlowRun, nodeId: string, taskId?: string): boolea
 }
 
 export const isLate = (finding: ReviewFinding): boolean => finding.why === 'other';
+
+type Verdict = { verdict: 'pass' | 'reject'; findings: ReviewFinding[] };
+
+/** What a second review sends back: the kinds decide, and the reviewer's verdict only for a finding without one. */
+export const sentBackAgain = ({ verdict, findings }: Verdict): ReviewFinding[] =>
+  findings.filter((finding) => !isLate(finding) && (verdict === 'reject' || finding.why !== undefined));
+
+export const verdictAgain = (found: Verdict): Verdict['verdict'] => (sentBackAgain(found).length > 0 ? 'reject' : 'pass');
 
 /** For the question to the conductor, which alone can say that a late finding may be sent back after all */
 export function lateSection(findings: ReviewFinding[]): string {

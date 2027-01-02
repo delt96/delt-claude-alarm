@@ -34,14 +34,14 @@ function repoOfFinding(run: FlowRun, file: string | null | undefined): string {
 const ruledOf = ({ nodeId, keptId, entry: { by, reason, left } }: ReturnType<typeof keptForPush>[number]): JobDecision['ruled'] =>
   ({ by, ...(reason !== undefined && { reason }), nodeId, keptId, ...(left && { left }) });
 
-/** What the reviews left that none of the named decisions takes up. The first one gets the number D<from + 1>. */
+/** What the reviews left that none of the named decisions takes up. Their D numbers go on from those of the named ones. */
 export function leftDecisions(run: FlowRun, nodeId: string, named: JobDecision[]): JobDecision[] {
   return keptForPush(run, nodeId)
     .filter(({ nodeId: reviewId, keptId, entry }) => entry.left && !named.some(({ ruled }) => ruled?.nodeId === reviewId && ruled.keptId === keptId))
     .map((kept, i) => {
       const { title, detail, file } = kept.entry.finding;
       return {
-        id: `D${named.length + i + 1}`, repoId: repoOfFinding(run, file), title, impact: detail, recommend: 'fix', why: '검토에서 고치지 못하고 남은 문제입니다.',
+        id: `D${named.length + i + 1}`, repoId: repoOfFinding(run, file), title, impact: detail, recommend: 'fix', why: '',
         ref: kept.ref, ruled: ruledOf(kept),
       };
     });

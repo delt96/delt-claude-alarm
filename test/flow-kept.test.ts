@@ -216,6 +216,17 @@ test('one that was left stays so until somebody decides on it', () => {
   assert.deepEqual(titles(leftOf(s)), [['K1', '다르게 적음', 'keep']]);
 });
 
+test('one left stays so beside a let-be twin in the same words, whichever comes first', () => {
+  const twins = [keep('남은 것', 'F1', { reason: '잠근다', left: true }), keep('남은 것', 'F2', { reason: 'F1과 같음' })];
+  for (const items of [twins, [...twins].reverse()]) {
+    const s = emptyStep('review');
+    saveRulings(s, { round: 1, by: '지휘자', items });
+    assert.deepEqual([s.ruled!.length, leftOf(s).map(({ reason }) => reason)], [1, ['잠근다']]);
+    saveRulings(s, { round: 2, by: '지휘자', items: [keep('남은 것', 'F1', { reason: '범위 밖' })] });
+    assert.equal(leftOf(s).length, 0);
+  }
+});
+
 test('a section leaves out the empty lists, and the rejections stand alone', () => {
   const fixed = emptyStep('review', { ruled: [{ finding: f('고칠 것'), action: 'fix', by: '검토자' }] });
   assert.doesNotMatch(judgeSection(fixed), /이미 두기로|가리는 기준/);

@@ -105,7 +105,7 @@ function decideHtml(run, stop) {
   const itemHtml = ({ id, repoId, title, impact, recommend, why, ruled }) => {
     const name = titleOf(run, { repoId, title });
     const buttons = Object.entries(CHOICES).map(([choice, label]) => `<button class="btn" type="button" data-choice="${esc(`${id}:${choice}`)}" aria-pressed="${choices[id] === choice}">${esc(t(label))}</button>`);
-    return `<li><b>${esc(name)}</b><p class="lines">${esc(impact)}</p><p class="muted lines">${esc(t('push.recommend', { choice: t(CHOICES[recommend]), why }).trim())}</p>`
+    return `<li><b>${esc(name)}</b><p class="lines">${esc(impact)}</p><p class="muted lines">${esc([t('push.recommend', { choice: t(CHOICES[recommend]) }), why.trim()].filter(Boolean).join('. '))}</p>`
       + (ruled ? `<p class="muted lines">${esc([t(ruled.left ? 'push.ruledLeft' : RULED_BY[ruled.by]), ruled.reason].filter(Boolean).join(': '))}</p>` : '')
       + `<div class="rule" role="group" aria-label="${esc(name)}">${buttons.join('')}</div></li>`;
   };

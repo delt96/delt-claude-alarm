@@ -171,6 +171,19 @@ test('a question with rounds left still stops', async (t) => {
   assert.equal(run.steps.review.pause?.kind, 'conductor_ask');
 });
 
+test('a danger the last round passes is left all the same', async (t) => {
+  const answers: Answers = { found: danger, verdict: (round) => (round === 3 ? 'pass' : 'reject') };
+  const { run } = await playPlan(t, answers);
+  onlyApproval(run);
+  assert.deepEqual(leftAtApproval(run, 'approve').map(({ finding }) => finding.title), ['문제 3']);
+
+  const fx = setupJob(t, { repoIds: ['be'], defs: [pushDef()] });
+  play(fx, answers);
+  const pushing = await fx.runTo('test');
+  onlyApproval(pushing);
+  assert.deepEqual(decisionsAt(pushing, 'approve')!.items.map(({ title, ruled }) => [title, ruled?.left]), [['문제 3', true]]);
+});
+
 const LATE: Said = { title: '늦은 것', why: 'other', severity: 'critical' };
 
 test('a critical late finding of a passed final review is left', async (t) => {

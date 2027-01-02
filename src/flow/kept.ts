@@ -91,10 +91,13 @@ export function saveRulings(step: StepState, { items, by, round, taskId }: Rulin
   for (const { id, finding } of kept) if (fixedTexts.has(textOf(finding))) dropped.add(id!);
   kept = kept.filter((entry) => !dropped.has(entry.id!));
 
-  for (const [key, group] of groups) {
-    if (group.some((i) => i.action === 'fix')) continue;
-    const { finding, reason, sameAs, changed } = group.find((i) => i.finding.id === key) ?? group[0];
-    const left = group.some((i) => i.left) && { left: true as const };
+  const keeping = [...groups].filter(([, group]) => !group.some((i) => i.action === 'fix')).map(([key, group]) => ({
+    ...(group.find((i) => i.finding.id === key) ?? group[0]), left: group.some((i) => i.left) && { left: true as const },
+  }));
+  const leftTexts = new Set(keeping.filter(({ left }) => left).map(({ finding }) => textOf(finding)));
+  for (const { finding, reason, sameAs, changed, left } of keeping) {
+    // A let-be twin of the same round decides nothing about one that is left.
+    if (!left && leftTexts.has(textOf(finding))) continue;
     // Dropping wins over adding: whatever is to be fixed must not be hidden by a kept twin.
     if ((sameAs !== undefined && dropped.has(sameAs)) || fixedTexts.has(textOf(finding))) continue;
     const named = kept.find((e) => e.id === sameAs);
