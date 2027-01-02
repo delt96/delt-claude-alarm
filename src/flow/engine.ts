@@ -3329,7 +3329,11 @@ export class FlowEngine extends EventEmitter {
     else calls.set(attemptId, context);
     if (calls.size > 0) this.contexts.set(runId, calls);
     else this.contexts.delete(runId);
-    this.emit('tokens');
+    try {
+      this.emit('tokens');
+    } catch (err) {
+      logger.warn(`flow tokens listener failed: ${messageOf(err)}`);
+    }
   }
 
   private recordHandle(runId: string, nodeId: string, attemptId: string, h: AgentHandle): void {

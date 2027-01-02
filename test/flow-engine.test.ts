@@ -5280,3 +5280,17 @@ test('a call that fails or is stopped keeps the tokens it told', async (t) => {
   const run = await fx2.until(stopped, (r) => r.steps.implement.attempts[0]?.endedAt !== undefined);
   assert.deepEqual(run.steps.implement.attempts[0].tokens, { context: 80 });
 });
+
+test('a call keeps its result when telling its tokens fails', async (t) => {
+  const fx = setup(t);
+  fx.engine.on('tokens', () => { throw new Error('closed socket'); });
+  fx.agent.script = (req, role) => {
+    if (role === 'implement') req.onTokens!({ context: 70 });
+    return undefined;
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  const run = await fx.until(id, (r) => r.steps.implement.attempts[0]?.endedAt !== undefined);
+  const [call] = run.steps.implement.attempts;
+  assert.deepEqual([call.outcome, call.tokens], ['completed', { context: 70 }]);
+});

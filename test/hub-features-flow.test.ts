@@ -124,7 +124,7 @@ test('the first turn-on writes the defaults and opens Flow at once', async (t) =
   assert.ok(fs.statSync(docDir).isDirectory());
 
   const news = await until(() => local.inbox.slice(seen), (messages) => messages.some((m) => m.type === 'features_changed'));
-  assert.deepEqual(news.map((m) => m.type), ['hub_info', 'flow_runs', 'features_changed']);
+  assert.deepEqual(news.map((m) => m.type), ['hub_info', 'flow_runs', 'flow_tokens', 'features_changed']);
   assert.ok(news[0].features.includes('flow') && news[0].features.includes('feature_settings'));
   assert.deepEqual(news[1].runs, []);
   assert.equal(remote.features()!.includes('flow'), false);
