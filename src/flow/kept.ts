@@ -2,7 +2,7 @@ import { mainPath } from './definition.js';
 import { isBlank, trimBlank } from './text.js';
 import type { FlowRun, ReviewFinding, RuledFinding, Ruling, StepState } from './types.js';
 
-export type RuledItem = { finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; dupOf?: string; sameAs?: string; changed?: string };
+export type RuledItem = { finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; dupOf?: string; sameAs?: string; changed?: string; left?: true };
 export type RulingRound = { items: RuledItem[]; by: RuledFinding['by']; round: number; taskId?: string };
 export type KeptGroup = { nodeId: string; label: string; taskId?: string; items: RuledFinding[] };
 
@@ -50,6 +50,9 @@ export function numberRuled(step: StepState, taskId?: string): RuledFinding[] {
   return kept;
 }
 
+/** What the review could not get fixed and nobody has decided on */
+export const leftOf = (step: StepState | undefined): RuledFinding[] => (step?.ruled ?? []).filter((r) => r.action === 'keep' && r.left);
+
 const textOf = ({ title, detail, file }: ReviewFinding) => JSON.stringify([title, detail, file ?? null]);
 
 /** The K number of a finding let be before in the same words */
@@ -91,12 +94,13 @@ export function saveRulings(step: StepState, { items, by, round, taskId }: Rulin
   for (const [key, group] of groups) {
     if (group.some((i) => i.action === 'fix')) continue;
     const { finding, reason, sameAs, changed } = group.find((i) => i.finding.id === key) ?? group[0];
+    const left = group.some((i) => i.left) && { left: true as const };
     // Dropping wins over adding: whatever is to be fixed must not be hidden by a kept twin.
     if ((sameAs !== undefined && dropped.has(sameAs)) || fixedTexts.has(textOf(finding))) continue;
     const named = kept.find((e) => e.id === sameAs);
     const entry = named ?? kept.find((e) => textOf(e.finding) === textOf(finding));
     if (!entry) {
-      kept.push({ id: nextNumber(step), finding: bare(finding), action: 'keep', ...reasonOf(reason), by, rounds: [round] });
+      kept.push({ id: nextNumber(step), finding: bare(finding), action: 'keep', ...reasonOf(reason), by, rounds: [round], ...left });
       continue;
     }
     // Entries from before rounds were recorded get none: this round would read as the first.
@@ -104,7 +108,8 @@ export function saveRulings(step: StepState, { items, by, round, taskId }: Rulin
     if (named && isBlank(changed ?? '')) continue;
     delete entry.reason;
     delete entry.at;
-    Object.assign(entry, { finding: bare(finding), ...reasonOf(reason), by, ...(entry.rounds?.[0] !== round && { at: round }) });
+    delete entry.left;
+    Object.assign(entry, { finding: bare(finding), ...reasonOf(reason), by, ...(entry.rounds?.[0] !== round && { at: round }), ...left });
   }
 
   const fixes = fixing.filter((i) => i.action === 'fix').map(({ finding }): RuledFinding => ({ finding: plain(finding), action: 'fix', by }));
@@ -161,12 +166,16 @@ export function earlierSection(step: StepState, kind: keyof typeof FIRST_LINE, t
       const same = finding.same?.length ? ` (같은 문제를 적은 다른 지적: ${finding.same.map((f) => oneLine(lineOf(f))).join('; ')})` : '';
       return `- ${lineOf(finding)}${guide}${same}`;
     });
-    const kept = list.filter((r) => r.action === 'keep').map(({ finding, reason }) =>
-      `- ${lineOf(finding, cut ? clip(finding.detail) : finding.detail)}${reason ? ` (이유: ${oneLine(reason)})` : ''}`);
+    const unfixed = list.filter((r) => r.action === 'keep').map(({ finding, reason, left }) => ({
+      left, line: `- ${lineOf(finding, cut ? clip(finding.detail) : finding.detail)}${reason ? ` (이유: ${oneLine(reason)})` : ''}`,
+    }));
+    const kept = unfixed.filter(({ left }) => !left).map(({ line }) => line);
+    const left = unfixed.filter((r) => r.left).map(({ line }) => line);
     return blocks(
-      fixed.length + kept.length > 0 ? `# 앞선 검토\n${FIRST_LINE[kind]}` : '',
+      fixed.length + unfixed.length > 0 ? `# 앞선 검토\n${FIRST_LINE[kind]}` : '',
       listBlock('## 고치기로 한 지적\n고쳐졌는지, 고치는 방향이 적혀 있으면 그대로 했는지 먼저 확인한다. 방향이 잘못됐다고 보면 이유를 적는다.', fixed),
       listBlock('## 그대로 두기로 한 지적\n새로 확인한 사실이 없으면 다시 적지 않는다. 실행하거나 확인하지 못했다는 지적도 마찬가지다.', kept),
+      listBlock('## 고치지 못하고 남은 지적\n승인 화면에서 사용자가 정한다. 새로 확인한 사실이 없으면 다시 적지 않는다.', left),
       listBlock('# 사람이 반려하며 쓴 의견\n이 의견이 고치라고 한 문제가 고쳐졌는지 확인한다.', rejects),
     );
   };
@@ -176,7 +185,8 @@ export function earlierSection(step: StepState, kind: keyof typeof FIRST_LINE, t
 
 const RULED_BY = { 지휘자: '지휘자가', 사람: '사람이', 검토자: '검토자가' };
 
-function ruledAt({ by, at, rounds }: RuledFinding): string {
+function ruledAt({ by, at, rounds, left }: RuledFinding): string {
+  if (left) return '고치지 못하고 남음';
   const round = at ?? rounds?.[0];
   return `${round === undefined ? '' : `${round}회차에 `}${RULED_BY[by]} 둠`;
 }
@@ -194,7 +204,7 @@ const SAME_RULES = [
 export function judgeSection(step: StepState, taskId?: string): string {
   // Numbered on a copy: saveRulings numbers the step itself in the same order, so the answer's K numbers still match.
   const copy = structuredClone(step);
-  const kept = numberRuled(copy, taskId);
+  const kept = numberRuled(copy, taskId).filter((e) => !e.left);
   const fixed = (listOf(copy, taskId) ?? []).filter((r) => r.action === 'fix');
   const rejects = taskId === undefined ? step.rejects ?? [] : [];
   return blocks(

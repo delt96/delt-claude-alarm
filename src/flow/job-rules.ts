@@ -50,6 +50,22 @@ export function asksDecisions(def: FlowDefinition, nodeId: string): boolean {
   return def.nodes.some(({ id }) => pushJobAfter(def, id) !== null && retestJobBefore(def, id) === nodeId);
 }
 
+/** Where a review that is out of rounds takes what is left without asking: the approval of the plan or that of the push */
+export function carriesTo(def: FlowDefinition, reviewId: string): 'plan' | 'push' | null {
+  const path = pathNodes(def);
+  const at = path.findIndex(({ id }) => id === reviewId);
+  const review = path[at];
+  if (review?.kind !== 'review') return null;
+  const after = path.slice(at + 1);
+  if (reviewTargetOf(def, review) === 'artifact') {
+    const makesDoc = ({ kind }: StepNode) => kind === 'chat' || kind === 'write' || kind === 'implement';
+    const isPlan = path.slice(0, at).reverse().find(makesDoc)?.write?.plan === true;
+    return isPlan && after.find((node) => makesDoc(node) || node.kind === 'approve')?.kind === 'approve' ? 'plan' : null;
+  }
+  const next = after.find(changesWork);
+  return next?.kind === 'job' && !isPush(next) && asksDecisions(def, next.id) ? 'push' : null;
+}
+
 /** False when going back from one step to an earlier one would pass or repeat a push. */
 export function canReworkTo(def: FlowDefinition, from: string, target: string): boolean {
   const before = nodesBefore(def, from);

@@ -2057,7 +2057,7 @@ async function startPlanReview(
   };
   const { id } = await fx.start({ defId: 'plan-rounds' });
   await fx.confirmChat(id);
-  await fx.pauseOf(id, askFirst ? 'conductor_ask' : !conductor && maxRework === 0 ? 'review_exhausted' : 'approve');
+  await fx.pauseOf(id, askFirst ? 'conductor_ask' : 'approve');
   return { fx, id };
 }
 
@@ -2093,21 +2093,19 @@ test('the ruling of a person is handed on too', async (t) => {
   assert.match(reviewBriefs(kept.fx)[1], /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다\n/);
 });
 
-test('findings left over by going on past the limit are handed on as kept', async (t) => {
+test('findings left past the limit are handed on as to be fixed once the person rejects the plan', async (t) => {
   for (const conductor of [true, false]) {
     const { fx, id } = await startPlanReview(t, { conductor, maxRework: 0 });
-    if (!conductor) {
-      await fx.engine.decide(id, { nodeId: 'check', visit: fx.pause(id).visit, action: 'proceed' });
-      await fx.pauseOf(id, 'approve');
-    }
-    const lock = fx.get(id).steps.check.ruled?.find((r) => r.finding.title === '잠금 없음');
-    assert.deepEqual([lock?.action, lock?.by, lock?.reason], conductor ? ['keep', '지휘자', '구현에서 다룸'] : ['keep', '사람', undefined]);
+    const ruled = () => fx.get(id).steps.check.ruled!.map((r) => [r.finding.title, r.action, r.by, r.reason, r.left]);
+    assert.deepEqual(ruled(), conductor
+      ? [['잠금 없음', 'keep', '지휘자', '꼭 필요함', true], ['옛 스크립트', 'keep', '지휘자', '이번 범위 밖', undefined]]
+      : [['잠금 없음', 'keep', '검토자', undefined, true], ['옛 스크립트', 'keep', '검토자', undefined, true]]);
     await fx.engine.decide(id, { nodeId: 'approve', visit: fx.pause(id).visit, action: 'reject', comment: '다시', reworkTo: 'plan' });
     await fx.waitFor(() => reviewBriefs(fx).length === 2);
     const brief = reviewBriefs(fx)[1];
-    assert.doesNotMatch(brief, /## 고치기로 한 지적/);
-    assert.match(brief, conductor ? /- \[critical\] 잠금 없음: 두 창이 함께 쓴다 \(이유: 구현에서 다룸\)\n/ : /- \[critical\] 잠금 없음: 두 창이 함께 쓴다\n/);
-    assert.match(brief, /- \[minor\] 옛 스크립트: /);
+    assert.match(brief, /## 고치기로 한 지적\n.*\n- \[critical\] 잠금 없음: 두 창이 함께 쓴다\n/);
+    assert.match(brief, conductor ? /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: / : /두 창이 함께 쓴다\n- \[minor\] 옛 스크립트: /);
+    assert.doesNotMatch(brief, /## 고치지 못하고 남은 지적/);
   }
 });
 

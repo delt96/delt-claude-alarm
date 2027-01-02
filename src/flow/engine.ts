@@ -9,7 +9,7 @@ import { isRecord } from '../shared/usage-limits.js';
 import { AGENT_CAPS, jsonFromText, refusedError, type AgentResult, type AgentRunner, type confirmEnded, type endHandle } from './agents.js';
 import type { FlowCatalog } from './catalog.js';
 import { runAllowedCommand } from './commands.js';
-import { CONDUCTOR_SCHEMAS, STREAK_MAX, conductorBrief, parseAskAnswer, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
+import { CONDUCTOR_SCHEMAS, MAX_CONDUCTOR_EXTRA, STREAK_MAX, conductorBrief, conductorExtras, parseAskAnswer, parseNext, streakCount, validConductorAnswer, type ConsultResult } from './conductor.js';
 import { WORK_KINDS, mainPath, reviewTargetOf, stepName } from './definition.js';
 import { FlowError } from './errors.js';
 import { countProblems, settleRulings } from './guide.js';
@@ -177,7 +177,6 @@ type LiveContext = StepContext & CallRegistry & {
 const STOP_WAIT_MS = 8_000;
 // A timer set for longer would wake late by however long the PC slept meanwhile.
 const TIMER_MAX_MS = 60_000;
-const MAX_CONDUCTOR_EXTRA = 1;
 const DUE_RETRY_MS = 5_000;
 const TIMEOUT_MS: Record<StepKind, number> = {
   chat: 20 * 60_000, write: 30 * 60_000, implement: 90 * 60_000, review: 30 * 60_000, approve: 60_000, report: 60_000,
@@ -2181,6 +2180,8 @@ export class FlowEngine extends EventEmitter {
         delete s.rejects;
       } else if (decision.action === 'reject') {
         (s.rejects ??= []).push(decision.comment!);
+        // The person saw them at the approval and sent the work back, so the next review checks that they are fixed.
+        if (s.ruled) s.ruled = s.ruled.map((entry) => (entry.left ? { finding: entry.finding, action: 'fix', by: entry.by } : entry));
       }
     }
     for (const id of range) {
@@ -2195,7 +2196,14 @@ export class FlowEngine extends EventEmitter {
       const kind = nodeOf(r.definition, id)?.kind;
       if (kind === 'review' || kind === 'job') delete s.reviewRounds;
       // Redoing an earlier step changes what this implementation was built from, so it starts over.
-      if (id !== target && kind === 'implement') {
+      const startsOver = id !== target && kind === 'implement';
+      if (decision.action === 'reject' && (startsOver || kind === 'review' || kind === 'job')) {
+        // Not set back to 0: the numbers of the rounds go on.
+        s.reworkExtra = s.reworkCount;
+        s.extraFrom = r.conductor?.log.length ?? 0;
+        if (startsOver) s.taskRework = {};
+      }
+      if (startsOver) {
         s.tasksDone = [];
         delete s.tasks;
         delete s.taskTiers;
@@ -2479,9 +2487,7 @@ export class FlowEngine extends EventEmitter {
     switch (pause.kind) {
       case 'failure': return ['retry', ...this.higherTierChoices(run, nodeId, taskId, lane), 'ask'];
       case 'review_exhausted': {
-        const extra = (run.conductor?.log ?? []).filter((e) => e.nodeId === nodeId && e.taskId === taskId
-          && e.kind === 'review_exhausted' && e.decision === 'extra_rework' && e.applied === 'auto').length;
-        return ['proceed', ...(extra < MAX_CONDUCTOR_EXTRA ? ['extra_rework' as const] : []), 'ask'];
+        return ['proceed', ...(conductorExtras(run, nodeId, taskId) < MAX_CONDUCTOR_EXTRA ? ['extra_rework' as const] : []), 'ask'];
       }
       case 'merge_conflict': return ['rework_task', 'ask'];
       case 'loop_max': {

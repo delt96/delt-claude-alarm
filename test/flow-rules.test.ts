@@ -112,6 +112,11 @@ test('the rules of the stops speak the chosen language', () => {
   assert.deepEqual(pauseActions(run.steps.plan, run).map((a: any) => a.label), ['Try again', 'Skip', 'Stop']);
 });
 
+test('a review that the conductor let go on to the approval says so', () => {
+  const run = sddRun({ conductor: { log: [{ at: NOW, nodeId: 'final-review', kind: 'review_exhausted', decision: 'to_approval', reason: '', by: 'opus', applied: 'auto' }] } });
+  assert.equal(conductorRows(run)[0].text, '되돌림 소진: 승인 화면으로 넘김');
+});
+
 test('a role label is read back', () => {
   const roles = [
     { ai: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' }, { ai: 'claude', model: 'opus', effort: 'high' },

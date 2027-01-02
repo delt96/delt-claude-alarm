@@ -1,10 +1,11 @@
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError, type AgentRequest, type AgentResult } from './agents.js';
-import { CONDUCTOR_SCHEMAS, parseBriefAnswer, parseRulings, type ConsultResult } from './conductor.js';
+import { CONDUCTOR_SCHEMAS, MAX_CONDUCTOR_EXTRA, conductorExtras, parseBriefAnswer, parseNext, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
 import { finishReport } from './finish.js';
 import { GUIDE_MARK, GUIDE_RULE, countProblems, findingsText, settleRulings } from './guide.js';
 import { jobStep } from './job.js';
+import { carriesTo } from './job-rules.js';
 import type { MadeWork } from './job-decisions.js';
 import { lostNow, pushReport, type LostNow } from './job-result.js';
 import { earlierSection, judgeSection, keptAs, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
@@ -375,7 +376,7 @@ export async function judgeFindings(
   // A copy of the step: numbering it gives the K numbers judgeSection shows and saveRulings will give.
   const step = ctx.run().steps[ctx.node.id];
   const section = judgeSection(step, taskId);
-  const known = new Set(numberRuled(step, taskId).map((entry) => entry.id!));
+  const known = new Set(numberRuled(step, taskId).flatMap((entry) => (entry.left ? [] : [entry.id!])));
   const question = join([
     '# 물음: 리뷰 지적 판정',
     where,
@@ -409,25 +410,35 @@ export async function judgeFindings(
 
 // What a review's verdict leaves to fix, how many problems it found and what saves its rulings, or the question that stops it for the person.
 // again: of a second review that was told what it may send back, which a look at only the fix is not.
+// carry: the review is out of rounds and takes what it leaves to an approval, so it never stops here. leave: what saves the findings
+// to fix as left, where the conductor may still allow another round instead.
 // null: the step is no longer live.
 export async function ruleReview(
-  ctx: StepContext, { verdict, findings }: ReturnType<typeof mergeVerdicts>, where: string, again: boolean, taskId?: string, lane?: string,
-): Promise<{ stop: StepOutcome } | { fix: ReviewFinding[] | null; problems: number; save: SaveRulings } | null> {
+  ctx: StepContext, { verdict, findings }: ReturnType<typeof mergeVerdicts>, where: string, again: boolean, taskId?: string, lane?: string, carry = false,
+): Promise<{ stop: StepOutcome } | { fix: ReviewFinding[] | null; problems: number; save: SaveRulings; leave?: SaveRulings } | null> {
+  const { definition } = ctx.run();
   const round = roundOf(ctx.run(), ctx.node.id, taskId);
-  const saving = (items: RuledItem[], by: RuledFinding['by']): SaveRulings => (step) => saveRulings(step, { items, by, round, taskId });
+  const toPush = again && carriesTo(definition, ctx.node.id) === 'push';
+  const markLeft = (item: RuledItem): RuledItem =>
+    (toPush && item.action === 'keep' && isLate(item.finding) && item.finding.severity === 'critical' ? { ...item, left: true } : item);
+  const saving = (items: RuledItem[], by: RuledFinding['by']): SaveRulings => (step) => saveRulings(step, { items: items.map(markLeft), by, round, taskId });
   // Named by its K number, one let be before keeps the reason it has.
-  const letBe = (finding: ReviewFinding) => {
+  const namedBefore = (finding: ReviewFinding) => {
     const sameAs = keptAs(ctx.run().steps[ctx.node.id], finding, taskId);
-    return { action: 'keep' as const, reason: LATE_REASON, ...(sameAs !== undefined && { sameAs }) };
+    return sameAs === undefined ? {} : { sameAs };
   };
-  if (!ctx.run().definition.conductor) {
+  const letBe = (finding: ReviewFinding) => ({ action: 'keep' as const, reason: LATE_REASON, ...namedBefore(finding) });
+  if (!definition.conductor) {
     const late = again ? findings.filter(isLate) : [];
     const open = findings.filter((finding) => !late.includes(finding));
     const fix = verdict === 'pass' || (again && open.length === 0) ? null : open;
-    const items = [...(fix ?? []).map((finding): RuledItem => ({ finding, action: 'fix' })), ...late.map((finding): RuledItem => ({ finding, ...letBe(finding) }))];
-    return { fix, problems: findings.length, save: saving(items, '검토자') };
+    const items = [
+      ...(fix ?? []).map((finding): RuledItem => (carry ? { finding, action: 'keep', left: true, ...namedBefore(finding) } : { finding, action: 'fix' })),
+      ...late.map((finding): RuledItem => ({ finding, ...letBe(finding) })),
+    ];
+    return { fix: carry ? null : fix, problems: findings.length, save: saving(items, '검토자') };
   }
-  if (findings.length === 0) return { fix: verdict === 'pass' || again ? null : [], problems: 0, save: saving([], '지휘자') };
+  if (findings.length === 0) return { fix: verdict === 'pass' || again || carry ? null : [], problems: 0, save: saving([], '지휘자') };
   const late = again ? findings.filter((finding) => isLate(finding) && finding.severity === 'minor') : [];
   const open = findings.filter((finding) => !late.includes(finding));
   const judged = open.length === 0 ? null : await judgeFindings(ctx, open, where, again, taskId, lane);
@@ -437,12 +448,25 @@ export async function ruleReview(
   const ids = findings.map(({ id }) => id);
   const rulings = [...late.map((finding): Ruling => ({ id: finding.id!, ...letBe(finding), unasked: true })), ...(judged?.rulings ?? [])]
     .sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+  const leaving = (ids: Set<string>): RuledItem[] =>
+    settleRulings(all, rulings.map((ruling) => ({ ...ruling, action: 'keep' as const }))).items
+      .map((item) => (ids.has(item.finding.id!) ? { ...item, left: true } : item));
+  if (judged?.ask && carry) {
+    // Nobody has ruled where the conductor failed or only gives its opinion.
+    const undecided = judged.failed || definition.conductor.autoProceed === false;
+    const items = leaving(new Set(judged.rulings.filter(({ action }) => undecided || action !== 'keep').map(({ id }) => id)))
+      .map((item) => (judged.failed ? { ...item, ...namedBefore(item.finding) } : item));
+    return { fix: null, problems: countProblems(items), save: saving(items, judged.failed ? '검토자' : '지휘자') };
+  }
   if (judged?.ask) {
     const pause: PauseBody = { kind: 'conductor_ask', findings: all, rulings, summary: judged.summary, ...(taskId !== undefined && { taskId }) };
     return { stop: { type: 'pause', pause, save: (step) => { numberRuled(step, taskId); } } };
   }
   const { items, fix } = settleRulings(all, rulings);
-  return { fix: fix.length > 0 ? fix : null, problems: countProblems(items), save: saving(items, '지휘자') };
+  return {
+    fix: fix.length > 0 ? fix : null, problems: countProblems(items), save: saving(items, '지휘자'),
+    ...(carry && fix.length > 0 && { leave: saving(leaving(new Set(fix.map(({ id }) => id!))), '지휘자') }),
+  };
 }
 
 const positionIn = (order: string[], a: ArtifactRecord) => (a.kind === 'prior' ? -1 : order.indexOf(a.nodeId));
@@ -1755,6 +1779,24 @@ function publishReview(ctx: StepContext, text: string, review: ReviewSummary): S
   return save(ctx, null, { kind: 'doc', text, review });
 }
 
+/** Asks the conductor about a round past the limit. null: the step is no longer live. */
+async function allowsExtraRound(ctx: StepContext, fix: ReviewFinding[]): Promise<boolean | null> {
+  if (conductorExtras(ctx.run(), ctx.node.id) >= MAX_CONDUCTOR_EXTRA) return false;
+  const question = [
+    '# 물음: 다음 수',
+    `단계: ${ctx.node.label}`,
+    '고칠 횟수를 다 썼는데 검토에서 아래 지적이 남았다. 한 번 더 고칠지, 사용자가 승인할 때 정하게 할지 고른다.',
+    findingsText(fix),
+    '- extra_rework: 한 번 더 고침',
+    '- to_approval: 남은 지적을 승인 화면에 올리고 넘어감',
+  ].join('\n');
+  const answer = await ctx.consult('review_exhausted', question, CONDUCTOR_SCHEMAS.next);
+  const read = answer.ok ? parseNext(answer.value, ['extra_rework', 'to_approval']) : null;
+  const { decision, reason } = read ?? { decision: 'to_approval', reason: answer.ok ? '지휘자 응답 형식 오류' : answer.reason };
+  if (!ctx.logConductor({ kind: 'review_exhausted', decision, reason, by: answer.ok ? answer.by : '지휘자', applied: read ? 'auto' : 'failed' })) return null;
+  return decision === 'extra_rework';
+}
+
 async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   const node = ctx.node;
   const definition = ctx.run().definition;
@@ -1779,16 +1821,21 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
     const round = roundOf(ctx.run(), node.id);
     return { type: 'done', save: (step) => saveRulings(step, { items: [], by: '검토자', round }) };
   }
-  const ruled = await ruleReview(ctx, verdict, input.where, again);
+  const { reworkCount, reworkExtra } = ctx.run().steps[node.id];
+  const maxRework = (node.review?.maxRework ?? 2) + reworkExtra;
+  const exhausted = reworkCount >= maxRework;
+  const ruled = await ruleReview(ctx, verdict, input.where, again, undefined, undefined, exhausted && carriesTo(definition, node.id) !== null);
   if (!ruled) return STALE;
   if ('stop' in ruled) return ruled.stop;
-  const { fix, save } = ruled;
+  const { fix, save, leave } = ruled;
   if (fix === null) return { type: 'done', save };
-  const step = ctx.run().steps[node.id];
-  const max = node.review?.maxRework ?? 2;
-  if (step.reworkCount >= max + step.reworkExtra) {
-    return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount: step.reworkCount, maxRework: max + step.reworkExtra }, save };
+  if (leave) {
+    const allowed = await allowsExtraRound(ctx, fix);
+    if (allowed === null) return STALE;
+    if (!allowed) return { type: 'done', save: leave };
+    return { type: 'rework', to: reworkTo, findings: fix, save: (step) => { save(step); step.reworkExtra += 1; } };
   }
+  if (exhausted) return { type: 'pause', pause: { kind: 'review_exhausted', findings: fix, reworkCount, maxRework }, save };
   return { type: 'rework', to: reworkTo, findings: fix, save };
 }
 

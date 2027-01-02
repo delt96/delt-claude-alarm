@@ -161,7 +161,7 @@ const STATUS: Record<StepStatus, string> = {
 };
 
 const ACTION: Record<string, string> = {
-  approve: '승인', reject: '반려', proceed: '남은 지적을 두고 진행', extra_rework: '한 번 더 고침', continue: '계속', release: '해제', confirm: '대화 확정',
+  approve: '승인', reject: '반려', proceed: '남은 지적을 두고 진행', extra_rework: '한 번 더 고침', to_approval: '남은 지적을 승인 화면에 올리고 넘어감', continue: '계속', release: '해제', confirm: '대화 확정',
   abort: '중단', cancel: '취소', retry: '다시 시도', recheck: '다시 확인', skip: '건너뜀', rework_task: 'AI 재작업', rule_findings: '지적 판정',
   loop_more: '더 돌림', loop_next_model: '다음 모델로 더 돌림', use_model: '다른 모델로 진행', ignore_limit: '한도 무시하고 진행', ask: '사람에게 넘김',
   commit_changes: '커밋하고 계속',

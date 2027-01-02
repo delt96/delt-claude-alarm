@@ -112,6 +112,14 @@ export function validConductorAnswer(kind: ConductorKind, value: unknown, text: 
   }
 }
 
+export const MAX_CONDUCTOR_EXTRA = 1;
+
+/** The rounds past the limit that the conductor has allowed since the person last sent the step back */
+export function conductorExtras(run: FlowRun, nodeId: string, taskId?: string): number {
+  return (run.conductor?.log ?? []).slice(run.steps[nodeId]?.extraFrom ?? 0).filter((e) => e.nodeId === nodeId && e.taskId === taskId
+    && e.kind === 'review_exhausted' && e.decision === 'extra_rework' && e.applied === 'auto').length;
+}
+
 export const STREAK_MAX = 3;
 
 export function streakCount(run: FlowRun, spot: { nodeId: string; taskId?: string; kind: ConductorKind }): number {

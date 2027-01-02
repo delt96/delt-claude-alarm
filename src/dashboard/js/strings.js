@@ -832,6 +832,7 @@ export const STRINGS = {
   'action.reject': ['반려', 'Sent back'],
   'action.proceed': ['진행', 'Go on'],
   'action.extra_rework': ['한 번 더', 'One more rework'],
+  'action.to_approval': ['승인 화면으로 넘김', 'Left to the approval'],
   'action.continue': ['계속', 'Go on'],
   'action.release': ['해제', 'Released'],
   'action.confirm': ['대화 확정', 'Confirmed'],

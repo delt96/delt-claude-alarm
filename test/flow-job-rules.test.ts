@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { isStoredNode } from '../src/flow/catalog.js';
 import { prepareEntry } from '../src/flow/def-store.js';
 import { validateDefinition } from '../src/flow/definition.js';
-import { asksDecisions, canReworkTo, defaultReworkTo, fixReworkTo, mergeReviewerBefore, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
+import { asksDecisions, canReworkTo, carriesTo, defaultReworkTo, fixReworkTo, mergeReviewerBefore, pushJobAfter, retestJobBefore } from '../src/flow/job-rules.js';
+import { PRESETS } from '../src/flow/presets.js';
 import type { FlowDefinition, OnFail, StepKind, StepNode } from '../src/flow/types.js';
 
 type Item = Exclude<StepKind, 'job'> | 'job:test' | 'job:push';
@@ -232,4 +233,19 @@ test('mergeReviewerBefore is the last review of the changes', () => {
   def.nodes.find(({ id }) => id === 'review-4')!.review = { target: 'artifact' };
   assert.equal(mergeReviewerBefore(def, 'job-test')?.id, 'review-3');
   assert.equal(mergeReviewerBefore(defOf(['write', 'review', 'implement', 'job:test']), 'job-test'), null);
+});
+
+test('a review out of rounds goes on where an approval shows what it left', () => {
+  const carried = (items: Item[], plan?: string) => {
+    const def = defOf(items);
+    if (plan) def.nodes.find(({ id }) => id === plan)!.write = { plan: true };
+    return def.nodes.filter(({ kind }) => kind === 'review').map(({ id }) => carriesTo(def, id));
+  };
+  assert.deepEqual(carried(['chat', 'review', 'chat', 'write', 'review', 'approve', 'implement', 'review', 'job:test', 'approve', 'job:push'], 'write'), [null, 'plan', 'push']);
+  assert.deepEqual(carried(['write', 'review', 'review', 'approve', 'implement', 'review', 'report'], 'write'), ['plan', 'plan', null]);
+  assert.deepEqual(carried(['write', 'review', 'approve', 'implement']), [null], 'a document that is no plan');
+  assert.deepEqual(carried(['write', 'review', 'implement', 'review', 'approve', 'job:push'], 'write'), [null, null]);
+  assert.deepEqual(carried(['implement', 'review', 'job:test', 'implement', 'job:test', 'approve', 'job:push']), [null]);
+  assert.equal(carriesTo(PRESETS.find(({ id }) => id === 'sdd')!, 'final-review'), null);
+  for (const id of ['implement', 'job-test', 'none']) assert.equal(carriesTo(defOf(GOOD), id), null);
 });

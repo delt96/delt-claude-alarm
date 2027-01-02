@@ -160,6 +160,7 @@ export type RuledFinding = {
   id?: string; // K number; kept findings only.
   rounds?: number[];
   at?: number; // Round that set the present reason and by, when it is not rounds[0].
+  left?: true; // Kept findings only: nobody has decided to let it be, so an approval has to show it.
 };
 export type Opinion = { decision: string; reason: string; by: string };
 
@@ -371,6 +372,7 @@ export type StepState = {
   taskEvents?: TaskEvent[];
   reworkCount: number;
   reworkExtra: number;
+  extraFrom?: number; // Where in the conductor's log the rounds it allowed are counted from: the person sent the step back then.
   taskRework: Record<string, {
     count: number;
     extra: number;

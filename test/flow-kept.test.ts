@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  earlierSection, formatRounds, isRepeat, isUnjudged, judgeSection, keptAs, keptGroups, keptLines, markRepeats, numberRuled,
+  earlierSection, formatRounds, isRepeat, isUnjudged, judgeSection, keptAs, keptGroups, keptLines, leftOf, markRepeats, numberRuled,
   repeatCount, roundOf, saveRulings, type RuledItem,
 } from '../src/flow/kept.js';
 import type { FlowRun, RuledFinding, Ruling, StepState } from '../src/flow/types.js';
@@ -190,6 +190,30 @@ test('the sections say what was fixed and what was let be', () => {
     ].join('\n'),
     '# 사람이 반려하며 쓴 의견\n잠금을 넣을 것\n이 의견이 고치라고 한 문제는 sameAs를 비운다.',
   ].join('\n\n'));
+});
+
+test('what was left is kept apart from what was let be', () => {
+  const s = emptyStep('review');
+  saveRulings(s, { round: 1, by: '지휘자', items: [keep('둔 것', 'F1', { reason: '범위 밖' }), keep('남은 것', 'F2', { reason: '잠근다', left: true }), keep('겹친 것', 'F3', { dupOf: 'F2' })] });
+  assert.deepEqual(titles(leftOf(s)), [['K2', '남은 것', 'keep']]);
+  assert.deepEqual(leftOf(undefined), []);
+  assert.match(earlierSection(s, 'changes'), /## 그대로 두기로 한 지적\n[^\n]*\n- \[minor\] 둔 것: 내용 \(이유: 범위 밖\)\n\n## 고치지 못하고 남은 지적\n[^\n]*\n- \[minor\] 남은 것: 내용 \(이유: 잠근다\)$/);
+  assert.match(judgeSection(s), /K1 \[minor\] 둔 것/);
+  assert.doesNotMatch(judgeSection(s), /남은 것/);
+  assert.ok(keptLines(runWith([emptyStep('check', { ruled: s.ruled })])).includes('  고치지 못하고 남음 · 1회차에 나옴 · 이유: 잠근다'));
+});
+
+test('one that was left stays so until somebody decides on it', () => {
+  const s = emptyStep('review');
+  saveRulings(s, { round: 1, by: '검토자', items: [keep('남은 것', 'F1', { left: true })] });
+  saveRulings(s, { round: 2, by: '지휘자', items: [keep('남은 것', 'F1', { sameAs: 'K1' })] });
+  assert.deepEqual(leftOf(s).map(({ by, rounds }) => [by, rounds]), [['검토자', [1, 2]]]);
+  saveRulings(s, { round: 3, by: '사람', items: [keep('남은 것', 'F1')] });
+  assert.deepEqual([leftOf(s).length, s.ruled!.length, s.ruled![0].by], [0, 1, '사람']);
+  saveRulings(s, { round: 4, by: '지휘자', items: [keep('다르게 적음', 'F1', { sameAs: 'K1', left: true })] });
+  assert.equal(leftOf(s).length, 0, 'a repeat of one let be');
+  saveRulings(s, { round: 5, by: '지휘자', items: [keep('다르게 적음', 'F1', { sameAs: 'K1', changed: '새 사실', left: true })] });
+  assert.deepEqual(titles(leftOf(s)), [['K1', '다르게 적음', 'keep']]);
 });
 
 test('a section leaves out the empty lists, and the rejections stand alone', () => {
