@@ -55,7 +55,7 @@ const decided = quotedIn('flow/engine.ts', /'[a-z_]+'/);
 
 // These are put together from the name of the group and one of its values: t(`wait.${kind}`), nameIn('kind', …).
 const JOINED: Record<string, string[]> = {
-  action: decided, did: decided,
+  action: [...decided, ...quotedIn('flow/steps.ts', /parseNext\(answer\.value, \[[^\]]+/)], did: decided,
   ask: ['sending', ...quotedIn(SHARED, /type QuestionState = [^;]+/)],
   'ask.changes': ['lost', 'cut'], 'ask.read': quotedIn(FLOW, /code: 'worktree'[^;]+/),
   codex: quotedIn(SHARED, /type CodexStatus = [^;]+/),
