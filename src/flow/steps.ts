@@ -20,7 +20,7 @@ import type { AllowedCommand } from './policy.js';
 import { changeRange, type ChangeRange, type RemoteOps } from './remote.js';
 import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-files.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
-import { FINDING_WHYS, LATE_REASON, RECHECK_RULES, isLate, isRecheck, lateSection, planLeftSection, sentBackAgain, settleLate, verdictAgain } from './recheck.js';
+import { FINDING_WHYS, LATE_REASON, RECHECK_RULES, isLate, isRecheck, lateSection, overrules, planLeftSection, sentBackAgain, settleLate, verdictAgain } from './recheck.js';
 import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, type HeadRead } from './run-repos.js';
 import { parsePlanTasks, planTaskFormat, wholeAsOneTask } from './tasks.js';
 import { setFilesAside } from './temp-files.js';
@@ -392,12 +392,20 @@ export async function judgeFindings(
   const failure = read ? null : answer.ok ? '지휘자 응답 형식 오류' : answer.reason;
   const failed = failure !== null;
   const asked = ids.map((id): Ruling => ({ id, action: 'ask', reason: '' }));
-  const { findings, rulings } = read && again ? settleLate(found, read.rulings) : { findings: found, rulings: read?.rulings ?? asked };
+  const opinion = ctx.run().definition.conductor?.autoProceed === false;
+  const { findings, rulings: said } = read && again ? settleLate(found, read.rulings) : { findings: found, rulings: read?.rulings ?? asked };
+  // Repeats go on without the person, which an opinion is not enough for when the finding has become one to send back.
+  const rulings = !opinion ? said : said.map((ruling): Ruling => {
+    const kept = numberRuled(step, taskId).find(({ id }) => id === ruling.sameAs);
+    const isOverruled = kept && findings.some((f) => (f.id === ruling.id || said.find(({ id }) => id === f.id)?.dupOf === ruling.id) && overrules(f, kept));
+    if (!isOverruled || ruling.changed !== undefined) return ruling;
+    const { sameAs: _sameAs, ...rest } = ruling;
+    return rest;
+  });
   const unfiltered = known.size > 0 ? ' · 이미 두기로 한 지적을 가리지 못해 모두 보입니다' : '';
   const summary = read?.summary ?? `지휘자 판정 실패: ${failure}${unfiltered}`;
   const repeats = repeatCount(rulings);
   const fresh = findings.length - repeats;
-  const opinion = ctx.run().definition.conductor?.autoProceed === false;
   const count = (action: Ruling['action']) => rulings.filter((r) => r.action === action).length;
   if (!ctx.logConductor({
     kind: 'findings', ...(taskId !== undefined && { taskId }), decision: `고침 ${count('fix')} · 둠 ${count('keep')} · 사람에게 ${count('ask')}`,
@@ -425,8 +433,10 @@ export async function ruleReview(
   const saving = (items: RuledItem[], by: RuledFinding['by']): SaveRulings => (step) => saveRulings(step, { items: items.map(markLeft), by, round, taskId });
   // Named by its K number, one let be before keeps the reason it has.
   const namedBefore = (finding: ReviewFinding) => {
-    const sameAs = keptAs(ctx.run().steps[ctx.node.id], finding, taskId);
-    return sameAs === undefined ? {} : { sameAs };
+    const step = ctx.run().steps[ctx.node.id];
+    const sameAs = keptAs(step, finding, taskId);
+    const kept = numberRuled(step, taskId).find(({ id }) => id === sameAs);
+    return !kept || overrules(finding, kept) ? {} : { sameAs };
   };
   const letBe = (finding: ReviewFinding) => ({ action: 'keep' as const, reason: LATE_REASON, ...namedBefore(finding) });
   if (!definition.conductor) {

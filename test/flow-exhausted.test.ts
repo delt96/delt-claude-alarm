@@ -214,6 +214,65 @@ test('a critical late finding the person had let be is not left again', async (t
   assert.deepEqual([run.steps.review.ruled!.length, leftOf(run.steps.review).length], [1, 0]);
 });
 
+const TURNED = '종류가 바뀐 것';
+/** Let be in the second round as found late, and called a danger in the same words from the third on */
+const turned = (until: number) => (round: number): Said[] => {
+  if (round > until) return [];
+  if (round === 1) return danger(round);
+  return round === 2 ? [...danger(round), { title: TURNED, why: 'other' }] : [{ title: TURNED, why: 'danger' }];
+};
+
+test('a danger let be before as a late finding is left at the last round and listed at the push', async (t) => {
+  // The conductor cannot be read in the last round.
+  for (const conductor of [undefined, CONDUCTOR]) {
+    const fx = setupJob(t, { repoIds: ['be'], defs: [pushDef(conductor)] });
+    play(fx, { found: turned(3), rule: (round) => (round === 1 ? fixAll() : round === 2 ? [...fixAll(), { id: 'F2', action: 'keep' }] : null) });
+    const run = await fx.runTo('test');
+    onlyApproval(run);
+    assert.deepEqual(run.steps.review.ruled!.map(({ finding, left }) => [finding.title, finding.why, left]), [[TURNED, 'danger', true]]);
+    assert.deepEqual(decisionsAt(run, 'approve')!.items.map(({ title, ruled }) => [title, ruled?.left]), [[TURNED, true]]);
+  }
+});
+
+test('with rounds left it is sent back', async (t) => {
+  const fx = setupJob(t, { repoIds: ['be'], defs: [pushDef(undefined, 3)] });
+  const { rounds } = play(fx, { found: turned(3) });
+  const run = await fx.runTo('test');
+  onlyApproval(run);
+  assert.deepEqual([rounds(), run.steps.review.reworkCount, run.steps.review.ruled], [4, 3, []]);
+});
+
+test('what the person let be stays so whatever it is called later', async (t) => {
+  const fx = setupJob(t, { repoIds: ['be'], defs: [pushDef()] });
+  play(fx, { found: (round) => {
+    if (round === 3) fx.store.update(fx.run().id, (r) => { r.steps.review.ruled!.find(({ finding }) => finding.title === TURNED)!.by = '사람'; });
+    return turned(3)(round);
+  } });
+  const run = await fx.runTo('test');
+  onlyApproval(run);
+  assert.equal(run.steps.review.ruled!.length, 1);
+  assert.equal(leftOf(run.steps.review).length, 0);
+});
+
+test('a conductor that only gives opinions does not let such a danger be either', async (t) => {
+  const fx = setup(t, { defs: [planDef({ ...CONDUCTOR, autoProceed: false })] });
+  // What is shown at a stop is let be by the person, so the earlier one is put in the run.
+  play(fx, { found: (round) => (round < 3 ? danger(round) : turned(3)(round)), rule: (round) => (round < 3 ? fixAll() : [{ id: 'F1', action: 'keep', sameAs: 'K1' }]) });
+  const { id } = await fx.start({ defId: 'plan-out' });
+  for (const visit of [1, 2]) {
+    await fx.until(id, (r) => r.steps.review.pause?.visit === visit);
+    if (visit === 2) {
+      fx.store.update(id, (r) => {
+        r.steps.review.ruled = [{ id: 'K1', finding: { severity: 'important', title: TURNED, detail: `${TURNED} 내용`, why: 'other' }, action: 'keep', reason: LATE_REASON, by: '지휘자', rounds: [1] }];
+        r.steps.review.keptSeq = 1;
+      });
+    }
+    await fx.engine.decide(id, { nodeId: 'review', visit, action: 'rule_findings', rulings: { F1: 'fix' } });
+  }
+  const run = await fx.pauseOf(id, 'approve');
+  assert.deepEqual(leftAtApproval(run, 'approve').map(({ finding }) => [finding.title, finding.why]), [[TURNED, 'danger']]);
+});
+
 test('a final review out of rounds goes on to the merge, and a rejection has what was left checked', async (t) => {
   const fx = setupJob(t, { repoIds: ['be'], defs: [pushDef(undefined, 0)] });
   play(fx, { found: (round) => (round === 1 ? danger(round) : []) });

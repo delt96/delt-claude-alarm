@@ -36,6 +36,10 @@ export function isRecheck(run: FlowRun, nodeId: string, taskId?: string): boolea
 
 export const isLate = (finding: ReviewFinding): boolean => finding.why === 'other';
 
+/** Whether a finding has a kind that may be sent back and the one let be before had none: only a person's word holds against that. */
+export const overrules = (finding: ReviewFinding, kept: RuledFinding): boolean =>
+  finding.why !== undefined && !isLate(finding) && isLate(kept.finding) && kept.by !== '사람';
+
 type Verdict = { verdict: 'pass' | 'reject'; findings: ReviewFinding[] };
 
 /** What a second review sends back: the kinds decide, and the reviewer's verdict only for a finding without one. */
