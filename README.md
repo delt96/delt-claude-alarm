@@ -107,7 +107,7 @@ A routine takes one request through several steps (design, plan, implement, revi
 
 **In the list** a run has its title, the step it is at (or, during an implementation with several tasks, how many of them are done), a strip of all its steps and, when it waits for you, the reason in yellow. The implementation is the wide part of the strip, and with several tasks it fills up as they are done. A finished run stays until you close it with **×**; **Past runs** below the list keeps all of them.
 
-**The conversation of a run** has your request, what the AIs answered, a line for every step that ended (who did it, how the review went, the document it made), what you or the conductor decided, a table of the tasks, and the report at the end. **Steps** in the right column shows how long each step took and which models really did the work.
+**The conversation of a run** has your request, what the AIs answered, a line for every step that ended (who did it, how the review went, the document it made), what you or the conductor decided, a table of the tasks, and the report at the end. **Steps** in the right column shows how long each step took and which models really did the work. Under a step that is running, each AI call has the size of its context, updated every few seconds. Click a step for the table of its calls, where a finished call keeps its last context and the output tokens of the whole call.
 
 **You answer below the conversation**, whatever the run waits for:
 

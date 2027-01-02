@@ -424,6 +424,8 @@ export const STRINGS = {
   'detail.role': ['역할', 'Role'],
   'detail.model': ['모델', 'Model'],
   'detail.outcome': ['결과', 'Outcome'],
+  'detail.context': ['컨텍스트', 'Context'],
+  'detail.output': ['출력', 'Output'],
   'detail.blocked': ['다시 시도가 막힌 이유', 'Why it cannot be tried again'],
   'detail.left': ['종료를 확인하지 못한 호출', 'Calls not confirmed to have ended'],
   'detail.released': ['해제한 호출', 'Released calls'],

@@ -71,6 +71,8 @@
 .tasks td { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--rule); vertical-align: baseline; }
 .tasks tr:last-child td { border-bottom: 0; }
 .tasks .n { color: var(--muted); white-space: nowrap; }
+.tasks .r { text-align: right; }
+.calls { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--control) transparent; }
 .tasks .task-repo { min-width: 84px; color: var(--muted); }
 .task-notes { color: var(--muted); font-size: var(--fs-s); }
 .tag { display: inline-block; padding: 0 7px; border-radius: 3px; background: var(--todo); color: var(--todo-ink); font-size: var(--fs-s); line-height: 20px; white-space: nowrap; }

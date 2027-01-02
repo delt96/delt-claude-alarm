@@ -447,3 +447,24 @@ test('a run that goes on shows its repositories, but nothing of them can be clea
   assert.match(page.text('#detailFolder'), /Can be cleaned up once the run is stopped/);
   assert.deepEqual([ofRepo('api'), ofRepo('web'), WHOLE].map((selector) => page.$(selector).disabled), [true, true, true]);
 });
+
+test('the calls of a step tell their context and output', async () => {
+  const run = sddRun({ status: 'running', current: 'implement' });
+  run.steps.approve = { ...run.steps.approve, status: 'done', pause: undefined };
+  Object.assign(run.steps.implement, { status: 'running', startedAt: Date.now(), attempts: [
+    callOf('a1', { no: 1, taskId: 'T1', role: 'implement', tokens: { context: 241_000, output: 76_000 } }),
+    callOf('a2', { no: 2, taskId: 'T2', role: 'implement' }),
+    callOf('a3', { no: 3, taskId: 'T3', role: 'implement', outcome: undefined, termination: 'running' }),
+  ] });
+  const page = await openRoutines({ language: 'ko', runs: [run] });
+  await page.receive({ type: 'flow_tokens', tokens: { r1: { a3: 198_000 } } });
+  openReader({ kind: 'run', runId: 'r1' });
+  await page.receive({ type: 'sessions_list', sessions: [] });
+  const table = () => page.$('#detailStep .calls table');
+  const ends = () => [...table().querySelectorAll('tr')].map((row: any) => [...row.children].slice(-2).map((cell: any) => cell.textContent));
+  assert.deepEqual(ends(), [['컨텍스트', '출력'], ['241k', '76k'], ['–', '–'], ['198k', '–']]);
+  const before = table();
+  await page.receive({ type: 'flow_tokens', tokens: { r1: { a3: 412_000 } } });
+  assert.deepEqual(ends().at(-1), ['412k', '–']);
+  same(table(), before, 'drawn anew, a table that was scrolled sideways would jump back');
+});

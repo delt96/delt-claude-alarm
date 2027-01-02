@@ -51,6 +51,7 @@ function fresh() {
     runsOffered: false,
     runs: {},  // run id -> its card, as the hub sends it
     runsKnown: false,  // the hub has sent its list of runs
+    callTokens: {},  // run id -> { call id: its context }, only for calls that run now
     runProblems: [],
     pauseAt: null,
     selectedRun: null,  // never together with selectedSession

@@ -1,12 +1,13 @@
 import { $, keyed, setText } from './dom.js';
 import { artifactName, mainPathOf, nodeOf, planTasksOf, rolesOfNode, roleText, writerOf } from './flow-model.js';
 import { stepRoleText } from './flow-text.js';
-import { formatDuration } from './format.js';
+import { formatDuration, formatTokens } from './format.js';
 import { t } from './i18n.js';
 import { openReader } from './reader.js';
 import { register } from './render.js';
 import { undoneNotes } from './run-job.js';
-import { modelsText } from './run-view.js';
+import { dotted, modelsText } from './run-view.js';
+import { contextOf } from './runs.js';
 import { state } from './state.js';
 import { isCurrent } from './strip.js';
 import { esc } from './text.js';
@@ -80,7 +81,7 @@ function stepHtml(run, step) {
   const said = [who.text && `<span class="${who.planned ? 'planned' : 'by'}">${esc(who.text)}</span>`, docsOf(run, id).join(', ')].filter(Boolean).join(' · ');
   const notes = notesOf(run, id).map((note) => `<span class="note">${esc(note)}</span>`).join('');
   return `<li class="${fill} opens" data-node="${esc(id)}"><span class="mk" aria-hidden="true"></span><button class="nm" type="button"${isCurrent({ fill }) ? ' aria-current="step"' : ''}>${esc(node.label || id)}${word ? `<span class="sr">, ${esc(t(word))}</span>` : ''}</button><span class="t num"></span>`
-    + (said || notes ? `<div class="d">${said}${notes}</div>` : '') + '</li>';
+    + (said || notes ? `<div class="d">${said}${notes}</div>` : '') + '<div class="lives"></div></li>';
 }
 
 function timeOf(step, fill, now) {
@@ -89,15 +90,28 @@ function timeOf(step, fill, now) {
   return step?.startedAt === undefined || fill === 'skip' ? '' : formatDuration(end - step.startedAt);
 }
 
+const liveHtml = (call) => `<div class="live"><span>${esc(dotted([call.taskId ?? call.lane, roleText(call)]))}</span><b class="num"></b></div>`;
+
+function drawLive(row, run, step) {
+  const live = callsOf(step).filter((call) => call.endedAt === undefined && call.termination === 'running' && formatTokens(contextOf(run.id, call)));
+  const rows = row.querySelector('.lives');
+  keyed(rows, live, { key: ({ id }) => id, html: liveHtml });
+  live.forEach((call, at) => setText(rows.children[at].querySelector('b'), formatTokens(contextOf(run.id, call))));
+}
+
 function drawSteps() {
   const run = state.view === 'run' ? state.fullRuns[state.selectedRun]?.run : null;
   const fills = new Map(state.runs[run?.id]?.path.map(({ id, fill }) => [id, fill]));
   const path = run ? mainPathOf(run.definition).map((id) => ({ id, fill: fills.get(id) ?? 'todo' })) : [];
   $('#steps').hidden = !path.length;
   keyed($('#stepsList'), path, { key: ({ id }) => id, html: (step) => stepHtml(run, step) });
-  // Set apart from the line, so that a button in it keeps the focus while the time goes on.
+  // Set apart from the line, so that a button in it keeps the focus while the time and the contexts go on.
   const now = Date.now();
-  path.forEach(({ id, fill }, at) => setText($('#stepsList').children[at].querySelector('.t'), timeOf(run.steps[id], fill, now)));
+  path.forEach(({ id, fill }, at) => {
+    const row = $('#stepsList').children[at];
+    setText(row.querySelector('.t'), timeOf(run.steps[id], fill, now));
+    drawLive(row, run, run.steps[id]);
+  });
 }
 
 export function initSteps() {

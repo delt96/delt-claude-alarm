@@ -4,7 +4,7 @@ import {
 } from './flow-model.js';
 import { pauseActions, runActions } from './flow-rules.js';
 import { conductorRows, kindName, outcomeName, roleKindName, runHistory, settingsRows, stepStatusText, terminationText } from './flow-text.js';
-import { formatClock, formatDate, formatDuration, isSameDay } from './format.js';
+import { formatClock, formatDate, formatDuration, formatTokens, isSameDay } from './format.js';
 import { t } from './i18n.js';
 import { guardClicks, lock, restClicks } from './presses.js';
 import { closeReader, openReader } from './reader.js';
@@ -12,7 +12,7 @@ import { refresh } from './render.js';
 import { cancelRun, cleanUp, decide, isAnswering } from './run-answers.js';
 import { cancelKey, drawArmed, isConfirmed } from './run-dock.js';
 import { dotted, readingItems, toneHtml, workTableHtml } from './run-view.js';
-import { doingOf, readRunAgain, reposTitleHtml, routineName, runResult, selectRun } from './runs.js';
+import { contextOf, doingOf, readRunAgain, reposTitleHtml, routineName, runResult, selectRun } from './runs.js';
 import { state } from './state.js';
 import { stripHtml } from './strip.js';
 import { esc } from './text.js';
@@ -80,17 +80,23 @@ function withKeys(rows) {
 }
 
 function callHtml(call, kind) {
-  const { no, ai, taskId, lane, role, outcome, startedAt, endedAt } = call;
+  const { no, ai, taskId, lane, role, outcome, startedAt, endedAt, tokens } = call;
   const what = [taskId ?? lane, role ? roleKindName(role) : kindName(kind)].filter(Boolean).join(' ');
   const told = dotted([outcome ? outcomeName(outcome) : t('log.running'), terminationText(call)]);
-  return `<tr><td class="n num">${esc(no)}</td><td>${esc(what)}</td> <td class="n">${orDash(ai && roleText(call))}</td> <td>${toneHtml(['failed', 'timedOut'].includes(outcome) ? 'bad' : '', told)}</td> <td class="n num">${orDash(endedAt && formatDuration(endedAt - startedAt))}</td></tr>`;
+  return `<tr><td class="n num">${esc(no)}</td><td>${esc(what)}</td> <td class="n">${orDash(ai && roleText(call))}</td> <td>${toneHtml(['failed', 'timedOut'].includes(outcome) ? 'bad' : '', told)}</td> <td class="n num">${orDash(endedAt && formatDuration(endedAt - startedAt))}</td> <td class="n num r" data-context></td> <td class="n num r">${orDash(formatTokens(tokens?.output))}</td></tr>`;
 }
 
 function callsHtml({ attempts }, { kind }) {
   if (!attempts.length) return sectionHtml(t('detail.calls'), `<p class="muted">${esc(t('detail.noCalls'))}</p>`);
   const head = ['detail.call', 'detail.role', 'detail.model', 'detail.outcome', 'past.took']
-    .map((name) => `<th>${esc(t(name))}</th>`).join('');
-  return sectionHtml(t('detail.calls'), `<table class="tasks"><thead><tr>${head}</tr></thead><tbody>${attempts.map((call) => callHtml(call, kind)).join('')}</tbody></table>`);
+    .map((name) => `<th>${esc(t(name))}</th>`).join('') + ['detail.context', 'detail.output'].map((name) => `<th class="r">${esc(t(name))}</th>`).join('');
+  return sectionHtml(t('detail.calls'), `<div class="calls"><table class="tasks"><thead><tr>${head}</tr></thead><tbody>${attempts.map((call) => callHtml(call, kind)).join('')}</tbody></table></div>`);
+}
+
+// Set apart from the table: drawn anew every few seconds, one that was scrolled sideways would jump back.
+function drawContexts(run, nodeId) {
+  const { attempts } = run.steps[nodeId];
+  $('#detailStep').querySelectorAll('[data-context]').forEach((cell, at) => setText(cell, formatTokens(contextOf(run.id, attempts[at])) || '–'));
 }
 
 function leftHtml(calls) {
@@ -204,6 +210,7 @@ const drawItems = (container, items) => keyed(container, items, { key: ([key]) =
 
 function drawRunParts(run, nodeId) {
   drawItems($('#detailStep'), stepItems(run, nodeId));
+  drawContexts(run, nodeId);
   const ruled = conductorRows(run, nodeId);
   if (ruled.length) drawItems($('#detailConductor'), withKeys(ruled).map(([key, row]) => [key, entryHtml(row)]));
   const base = run.repos ? run.repos.filter(({ baseCommit }) => baseCommit).map(({ repoId, baseCommit }) => `${repoId}\n${baseCommit}`).join('\n') : run.baseCommit;

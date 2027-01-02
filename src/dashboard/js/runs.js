@@ -201,12 +201,20 @@ function takeRun({ run, card, finish }) {
   refresh('sessions', 'notifications', 'run', 'new');
 }
 
+function takeTokens({ tokens }) {
+  if (!state.runsOffered) return;
+  state.callTokens = tokens;
+  refresh('steps', 'reader');
+}
+
+export const contextOf = (runId, call) => call.tokens?.context ?? state.callTokens[runId]?.[call.id];
+
 // The saved order keeps the runs: they have their places again once routines are back on.
 export function offerRuns(offered) {
   if (offered === state.runsOffered) return;
   state.runsOffered = offered;
   if (!offered) {
-    Object.assign(state, { runs: {}, runsKnown: false, runProblems: [], pauseAt: null, selectedRun: null, fullRuns: {}, runNotes: new Set(), closeErrors: {} });
+    Object.assign(state, { runs: {}, runsKnown: false, runProblems: [], pauseAt: null, selectedRun: null, fullRuns: {}, callTokens: {}, runNotes: new Set(), closeErrors: {} });
     dropRunNotes();
     leaveRun();
   }
@@ -217,4 +225,5 @@ export function initRuns() {
   onView('run', () => markRunRead(state.selectedRun));
   on('flow_runs', takeRuns);
   on('flow_run', takeRun);
+  on('flow_tokens', takeTokens);
 }

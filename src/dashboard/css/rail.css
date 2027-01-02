@@ -16,6 +16,9 @@
 .sl .todo .nm { font-weight: 400; color: var(--muted); }
 .sl .t { color: var(--muted); }
 .sl .d { grid-column: 2 / -1; color: var(--muted); overflow-wrap: anywhere; }
+.sl .lives { grid-column: 2 / -1; }
+.sl .live { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; }
+.sl .live b { color: var(--text); font-weight: 550; }
 .sl .planned { opacity: .88; }
 .sl .d .note { display: block; color: var(--note); }
 

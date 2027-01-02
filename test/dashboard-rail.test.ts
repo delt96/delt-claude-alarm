@@ -1072,3 +1072,19 @@ test('the steps give way to the context of a session and to the other views', as
   await page.receive({ type: 'hub_info', features: ['flow'] });
   assert.deepEqual(shown(), [false, false]);
 });
+
+test('a running call tells the size of its context, and the focus stays while it changes', async () => {
+  const page = await openRoutines({ language: 'ko', runs: [workedRun()] });
+  await page.click('[data-id="run:r1"]');
+  assert.deepEqual(part(page, 'implement', '.live'), []);
+  const name = stepOf(page, 'implement').querySelector('.nm');
+  name.focus();
+  await page.receive({ type: 'flow_tokens', tokens: { r1: { t7: 198_000, t1: 5_000, c1: 7_000 } } });
+  assert.deepEqual(part(page, 'implement', '.live'), ['T7 · Haiku high198k']);
+  same(focused(page), name, 'the first count');
+  await page.receive({ type: 'flow_tokens', tokens: { r1: { t7: 412_000 } } });
+  assert.deepEqual(part(page, 'implement', '.live'), ['T7 · Haiku high412k']);
+  same(focused(page), name);
+  await page.receive({ type: 'flow_tokens', tokens: {} });
+  assert.deepEqual(part(page, 'implement', '.live'), []);
+});
