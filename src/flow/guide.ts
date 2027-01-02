@@ -6,7 +6,7 @@ export const GUIDE_MARK = ' / 고치는 방향(지휘자): ';
 export const GUIDE_RULE = '고치는 방향이 적힌 지적은 그 방향대로 고친다. 그대로 할 수 없거나 방향이 틀렸다고 보면 다른 방법으로 바꾸지 말고 이유를 보고에 적는다.';
 
 // One finding stays on one line: a loop takes each line of a rejection as one thing left.
-const oneLine = (text: string) => trimBlank(text.replace(/\s*[\r\n]+\s*/g, ' '));
+export const oneLine = (text: string) => trimBlank(text.replace(/\s*[\r\n]+\s*/g, ' '));
 const fileOf = ({ file }: ReviewFinding) => (file ? ` (${file})` : '');
 
 function sameText(f: ReviewFinding): string {

@@ -262,6 +262,9 @@ export function leftAtApproval(run, approvalId) {
     .flatMap(({ id }) => (run.steps[id]?.ruled ?? []).filter(({ action, left }) => action === 'keep' && left));
 }
 
+// Same rule as conductorWords in src/flow/recheck.ts, with its LATE_REASON.
+export const conductorWords = ({ by, reason = '' }) => (by === '지휘자' && reason !== '첫 검토 뒤에 찾은 것' && reason.trim() ? reason : '');
+
 // Same numbering as numberRuled in src/flow/kept.ts: an older entry gets its K number only when rulings are saved.
 export function numberKept(step, list = []) {
   let seq = step.keptSeq ?? 0;

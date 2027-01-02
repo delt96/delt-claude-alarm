@@ -1,7 +1,8 @@
 import { mainPath, reviewTargetOf } from './definition.js';
-import { findingLines } from './guide.js';
+import { findingLines, oneLine } from './guide.js';
 import { nodesBefore, pushJobAfter } from './job-rules.js';
 import { leftOf } from './kept.js';
+import { isBlank } from './text.js';
 import type { FindingWhy, FlowRun, PlanTask, ReviewFinding, RuledFinding, Ruling, StepNode } from './types.js';
 
 export const LATE_REASON = '첫 검토 뒤에 찾은 것';
@@ -86,6 +87,9 @@ export function leftAtApproval(run: FlowRun, approvalId: string): RuledFinding[]
   return docReviews(run, before.slice(before.map(isShown).lastIndexOf(true) + 1)).flatMap(({ id }) => leftOf(run.steps[id]));
 }
 
+/** What the conductor itself said of a finding, such as a question to the person, or ''. flow-model.js has the same function. */
+export const conductorWords = ({ by, reason = '' }: RuledFinding): string => (by === '지휘자' && reason !== LATE_REASON && !isBlank(reason) ? reason : '');
+
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const RANGE_GOES_ON = '\\s*(?:[-~∼〜～–—]|\\.\\.|부터|to\\b)\\s*[A-Za-z]*\\d';
 
@@ -93,24 +97,25 @@ const RANGE_GOES_ON = '\\s*(?:[-~∼〜～–—]|\\.\\.|부터|to\\b)\\s*[A-Za-
 function tasksNamed({ title, detail }: ReviewFinding, ids: string[]): string[] {
   const text = `${title}\n${detail}`;
   const has = (id: string, after: string) => new RegExp(`(?<![\\w-])${escaped(id)}${after}`).test(text);
-  return ids.some((id) => has(id, RANGE_GOES_ON)) ? [] : ids.filter((id) => has(id, '(?![\\w-])'));
+  // "T1에서" also says where something happens, so only another number of the same kind makes it a range.
+  const isRange = (id: string) => has(id, RANGE_GOES_ON) || has(id, `에서\\s*${escaped(id.replace(/\d+$/, ''))}\\d`);
+  return ids.some(isRange) ? [] : ids.filter((id) => has(id, '(?![\\w-])'));
 }
 
 /** For the brief of an implementation: what the plan reviews left or found late. Without a task, all of it. */
 export function planLeftSection(run: FlowRun, nodeId: string, task?: PlanTask): string {
   const before = nodesBefore(run.definition, nodeId);
   const ids = before.flatMap(({ id }) => run.artifacts.filter((a) => a.active && a.kind === 'plan' && a.nodeId === id)).at(-1)?.tasks?.map(({ id }) => id) ?? [];
-  const findings = docReviews(run, before)
+  const entries = docReviews(run, before)
     .flatMap(({ id }) => (run.steps[id].ruled ?? []).filter(({ action, left, finding }) => action === 'keep' && (left || isLate(finding))))
-    .map(({ finding }) => finding)
-    .filter((finding) => {
+    .filter(({ finding }) => {
       const named = task ? tasksNamed(finding, ids) : [];
       return named.length === 0 || named.includes(task!.id);
     });
-  if (findings.length === 0) return '';
+  if (entries.length === 0) return '';
   return [
     '# 계획 검토에서 남은 것',
     '계획을 쓴 뒤 고치지 못한 지적이다. 이 작업에 해당하면 구현하면서 반영하고, 반영하지 않았으면 이유를 보고에 적는다.',
-    findingLines(findings),
+    ...entries.map((entry) => `${findingLines([entry.finding])}${conductorWords(entry) && ` / 지휘자의 판단: ${oneLine(conductorWords(entry))}`}`),
   ].join('\n');
 }

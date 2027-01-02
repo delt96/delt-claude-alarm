@@ -1,5 +1,5 @@
 import { $, keyed, refreshTimes, setText } from './dom.js';
-import { artifactName, decisionsAt, defaultReworkTo, hasLeftovers, isPush, leftAtApproval, mainPathOf, nodeOf, planTasksOf, reworkRange, reworkSteps, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
+import { artifactName, conductorWords, decisionsAt, defaultReworkTo, hasLeftovers, isPush, leftAtApproval, mainPathOf, nodeOf, planTasksOf, reworkRange, reworkSteps, rolesOfNode, roleText, stepLabel, taskList } from './flow-model.js';
 import { isCopiedWait, pauseActions, rulingsReady, rulingValue, runActions, taskPauseActions } from './flow-rules.js';
 import { actionName } from './flow-text.js';
 import { formatDuration } from './format.js';
@@ -136,8 +136,11 @@ function historyRows(run, nodeId) {
 function unfixedRows(run, nodeId) {
   const left = leftAtApproval(run, nodeId);
   if (left.length === 0) return [];
-  const items = left.map(({ finding }) => `<li>${findingHtml(finding)}</li>`).join('');
-  return [factHtml(t('dock.left'), `${esc(t('dock.unfixed', { n: left.length }))}<ul class="left">${items}</ul>`)];
+  const itemHtml = (entry) => {
+    const reason = conductorWords(entry);
+    return `<li>${findingHtml(entry.finding)}${reason && `<p class="lines">${esc(t('rule.why', { reason }))}</p>`}</li>`;
+  };
+  return [factHtml(t('dock.left'), `${esc(t('dock.unfixed', { n: left.length }))}<ul class="left">${left.map(itemHtml).join('')}</ul>`)];
 }
 
 function approveHtml(run, stop) {

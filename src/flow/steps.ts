@@ -538,7 +538,7 @@ export function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean, { 
     const comments = notes.map((d) => d.comment).join('\n\n');
     parts.push(`# 반려 의견\n${comments}${comments.includes(GUIDE_MARK) ? `\n\n${GUIDE_RULE}` : ''}`);
     const left = notes.flatMap((d) => d.left ?? []);
-    if (left.length > 0) parts.push(`# 검토에서 남은 지적\n승인 화면에 함께 보인 지적이다. 반려 의견과 함께 고치고, 둘이 다르면 반려 의견을 따른다.\n${findingLines(left)}`);
+    if (left.length > 0) parts.push(`# 검토에서 남은 지적\n앞선 승인 화면에 보인 지적이다. 반려 의견과 함께 고치고, 둘이 다르면 반려 의견을 따른다.\n${findingLines(left)}`);
   }
   return join(parts);
 }

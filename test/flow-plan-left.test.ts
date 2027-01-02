@@ -4,7 +4,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentRequest } from '../src/flow/agents.js';
 import { leftOf } from '../src/flow/kept.js';
-import { leftAtApproval, planLeftSection } from '../src/flow/recheck.js';
+import { LATE_REASON, conductorWords, leftAtApproval, planLeftSection } from '../src/flow/recheck.js';
 import { planTasksOf } from '../src/flow/steps.js';
 import type { FlowDefinition, FlowRun, ImplementSetup, ReviewFinding, RuledFinding } from '../src/flow/types.js';
 import { linearDef, roleOf, setup } from './helpers/flow-engine-fixture.js';
@@ -65,12 +65,16 @@ test('a finding that names a task goes to that task only', async (t) => {
   const run = await ruledRun(t, [left('T2의 순서가 틀림')]);
   assert.deepEqual(told(run), { T1: [], T2: ['T2의 순서가 틀림'], T20: [] });
   assert.equal(planLeftSection(run, 'implement', planTasksOf(run, 'implement')[0]), '');
+  for (const title of ['T1에서 오류가 남', 'T1에서 3번 실패함']) {
+    run.steps.review.ruled = [left(title)];
+    assert.deepEqual(told(run), { T1: [title], T2: [], T20: [] });
+  }
   run.steps.review.ruled = [left('순서가 틀림', { detail: '(T20)과 T1을 바꾼다. 10-20줄' })];
   assert.deepEqual(told(run), { T1: ['순서가 틀림'], T2: [], T20: ['순서가 틀림'] });
 });
 
 test('a finding of no task or of a range goes to all', async (t) => {
-  for (const title of ['오류 처리 없음', 'T1~T3', 'T1-T2 순서', 'T1 ~ 2', 'T1부터 T20까지', 'XT1과 T9']) {
+  for (const title of ['오류 처리 없음', 'T1~T3', 'T1-T2 순서', 'T1 ~ 2', 'T1부터 T20까지', 'T1에서 T20까지', 'XT1과 T9']) {
     const run = await ruledRun(t, [left(title)]);
     assert.deepEqual(told(run), { T1: [title], T2: [title], T20: [title] }, title);
   }
@@ -79,6 +83,18 @@ test('a finding of no task or of a range goes to all', async (t) => {
 test('without a task all of it is told, each finding on one line', async (t) => {
   const run = await ruledRun(t, [left('T2의 순서가 틀림', { detail: '첫 줄\n둘째 줄', file: 'a.ts' }), letBe('둔 것'), late('늦은 것')]);
   assert.equal(planLeftSection(run, 'implement'), `${HEAD}\n- [important] T2의 순서가 틀림 (a.ts): 첫 줄 둘째 줄\n- [important] 늦은 것: 내용`);
+});
+
+test('what the conductor said of a finding is told on its line, and the words of the hub are not', async (t) => {
+  const said = (title: string, reason: string): RuledFinding => ({ ...left(title), by: '지휘자', reason });
+  const run = await ruledRun(t, [
+    said('물을 것', '어느 쪽인가요?\n하나만 고르세요'), said('빈 것', ' '), said('허브의 말', LATE_REASON), late('늦은 것'), { ...late('범위 밖의 늦은 것'), reason: '범위 밖' },
+  ]);
+  assert.equal(planLeftSection(run, 'implement'), [HEAD,
+    '- [important] 물을 것: 내용 / 지휘자의 판단: 어느 쪽인가요? 하나만 고르세요', '- [important] 빈 것: 내용', '- [important] 허브의 말: 내용',
+    '- [important] 늦은 것: 내용', '- [important] 범위 밖의 늦은 것: 내용 / 지휘자의 판단: 범위 밖',
+  ].join('\n'));
+  for (const entry of run.steps.review.ruled!) assert.equal(model.conductorWords(entry), conductorWords(entry));
 });
 
 test('late findings reach the work also when the plan review passed', async (t) => {

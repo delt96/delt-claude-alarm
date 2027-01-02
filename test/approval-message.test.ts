@@ -39,8 +39,8 @@ test('a plan shows its reviews and tasks above two rows of buttons', () => {
   fits(screen);
 });
 
-const leftBy = (findings: Array<{ title: string; detail: string; file?: string }>) =>
-  ({ check: { ruled: findings.map((said, i) => ({ id: `K${i + 1}`, finding: { severity: 'important', ...said }, action: 'keep', by: '지휘자', left: true })) } });
+const leftBy = (findings: Array<{ title: string; detail: string; file?: string; reason?: string }>) =>
+  ({ check: { ruled: findings.map(({ reason, ...said }, i) => ({ id: `K${i + 1}`, finding: { severity: 'important', ...said }, action: 'keep', by: '지휘자', reason, left: true })) } });
 
 test('what the review of a plan left stands before its reviews and tasks', () => {
   const tasks = [{ id: 'T1', title: '화면', body: '', done: '' }];
@@ -65,6 +65,23 @@ test('the document is cut before what its review left', () => {
   }
   const many = leftBy(Array.from({ length: 60 }, (_, i) => ({ title: `지적 ${i + 1}`, detail })));
   for (const markdown of [long, null]) fits(drawDoc(runOf({ artifacts: [doc({ kind: 'doc' }), reviewDoc('r1', 1, 110, 'reject', 60)], steps: many }), sheetOf(), markdown, START, 'ko'));
+});
+
+test('a question the conductor left stands below its finding, and the document is cut before it', () => {
+  const steps = leftBy([{ title: '순서', detail: '내용', reason: '<b>어느</b>\n쪽인가요?' }, { title: '오류', detail: '없음', reason: ' ' }]);
+  const artifacts = [doc({ kind: 'doc' }), reviewDoc('r1', 1, 110, 'reject', 2)];
+  const draw = (over: object, language: 'ko' | 'en' = 'ko', markdown = '') => drawDoc(runOf({ artifacts, steps: over as typeof steps }), sheetOf(), markdown, START, language);
+  assert.ok(draw(steps).html.includes('· 순서\n  내용\n  지휘자: &lt;b&gt;어느&lt;/b&gt; 쪽인가요?\n· 오류\n  없음\n\n'));
+  assert.ok(draw(steps, 'en').html.includes('\n  Conductor: &lt;b&gt;'));
+
+  const long = Array.from({ length: 600 }, (_, i) => `${i + 1}번째 줄 내용입니다`).join('\n');
+  const reason = '물'.repeat(900);
+  const fitting = draw(leftBy([{ title: '하나', detail: '가'.repeat(900), reason }, { title: '둘', detail: '나'.repeat(600), reason }]), 'ko', long);
+  assert.equal(fitting.html.split(reason).length, 3);
+  const over = draw(leftBy([{ title: '하나', detail: '가'.repeat(2500), reason: '물'.repeat(2500) }]), 'ko', long);
+  assert.ok(!over.html.includes('번째 줄'), 'nothing of the document while a question is cut');
+  assert.ok(over.html.split('물').length > 1000, String(over.html.split('물').length));
+  for (const screen of [fitting, over]) fits(screen);
 });
 
 test('the tasks of a run over several repositories name their repository', () => {

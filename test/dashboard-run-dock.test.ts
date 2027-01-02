@@ -499,6 +499,18 @@ test('what the review of the plan left stands right below the document', async (
   assert.ok(facts(korean)[4].startsWith('고치지 못하고 남은 지적 2건'));
 });
 
+test('a question the conductor left to the person stands below its finding', async () => {
+  const run = reviewedRun();
+  const left = (title: string, reason: string) => ({ finding: { severity: 'important' as const, title, detail: 'x' }, action: 'keep' as const, by: '지휘자' as const, reason, left: true as const });
+  run.steps.check = { ...run.steps.plan, nodeId: 'check', ruled: [left('order', 'Which <b data-evil>one?'), left('blank', ' ')] };
+  for (const [language, name] of [['en', 'Conductor'], ['ko', '지휘자']] as const) {
+    const page = await openRun(run, { language });
+    const items = [...page.document.querySelectorAll('#runCards .left li')];
+    assert.deepEqual(items.map((li: any) => [...li.querySelectorAll('p')].map((el: any) => el.textContent)), [['x', `${name}: Which <b data-evil>one?`], ['x']]);
+    assert.equal(page.document.querySelectorAll('[data-evil]').length, 0);
+  }
+});
+
 test('an approval of an earlier result is titled as one', async () => {
   const run = sddRun();
   Object.assign(run.artifacts[0], { id: 'prior-v1', nodeId: 'prior', kind: 'prior' });
