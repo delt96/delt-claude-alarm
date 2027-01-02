@@ -8,7 +8,7 @@ import type { DecisionInput } from '../src/flow/engine.js';
 import type { FlowRun, RuledFinding } from '../src/flow/types.js';
 import { linearDef, rejectsWith } from './helpers/flow-engine-fixture.js';
 import {
-  CLAUDE_M, REVIEWED, approvalOf, implementNode, jobNode, seenIn, setupJob, type JobFixture, type SaidDecision, type Seen,
+  CLAUDE_M, REVIEWED, approvalOf, implementNode, jobNode, reportOf, seenIn, setupJob, type JobFixture, type SaidDecision, type Seen,
 } from './helpers/flow-job-fixture.js';
 
 const REFUSED = /정할 것을 고르지 않았습니다\. 새로고침한 뒤 골라 주세요/;
@@ -33,10 +33,17 @@ const chosenOf = (run: FlowRun) => run.decisions.flatMap(({ action, chosen }) =>
 
 /** Has the final reviews let findings be, those of each round in turn, as saved by a hub that gave them no K number */
 function letBeIn(fx: JobFixture, ...rounds: string[][]): void {
+  rulingIn(fx, (title) => ({ finding: { severity: 'important', title, detail: '내용' }, action: 'keep', reason: '이번 범위 밖', by: '지휘자' }), rounds);
+}
+/** The same with findings that nobody has decided on */
+function leftIn(fx: JobFixture, ...rounds: string[][]): void {
+  rulingIn(fx, (title) => ({ finding: { severity: 'important', title, detail: '내용' }, action: 'keep', reason: '고쳐야 함', by: '지휘자', left: true }), rounds);
+}
+function rulingIn(fx: JobFixture, entryOf: (title: string) => RuledFinding, rounds: string[][]): void {
   const work = fx.agent.script;
   fx.agent.script = (req, role, index) => {
     const titles = role === 'review' ? rounds.shift() ?? [] : [];
-    const found = titles.map((title): RuledFinding => ({ finding: { severity: 'important', title, detail: '내용' }, action: 'keep', reason: '이번 범위 밖', by: '지휘자' }));
+    const found = titles.map(entryOf);
     if (found.length > 0) fx.store.update(fx.run().id, (r) => { r.steps.review.ruled = [...(r.steps.review.ruled ?? []), ...found]; });
     return work(req, role, index);
   };
@@ -144,6 +151,53 @@ describe('the choices at the approval of a push', { concurrency: 4 }, () => {
     assert.deepEqual(run.decisions.at(-1)!.chosen![0].kept, { nodeId: 'review', keptId: 'K1' });
     assert.deepEqual(keptIds(run), ['K2']);
     await later.stopped();
+  });
+
+  test('a left finding the person keeps is not raised again', async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED] });
+    leftIn(fx, ['토큰이 남음', '파일이 지워짐']);
+    approvalOf(await fx.runTo('test'));
+    await reject(fx, { D1: 'keep', D2: 'fix' });
+    const byPerson = [{ id: 'K1', finding: { severity: 'important', title: '토큰이 남음', detail: '내용' }, action: 'keep', by: '사람' }];
+    assert.deepEqual(fx.run().steps.review.ruled, byPerson);
+    const again = await fx.stopped();
+    approvalOf(again);
+    assert.equal(decisionsAt(again, 'approve'), null);
+    assert.deepEqual(again.steps.review.ruled, byPerson);
+
+    const approved = setupJob(t, { defs: [REVIEWED] });
+    leftIn(approved, ['토큰이 남음']);
+    approvalOf(await approved.runTo('test'));
+    approved.acts.push = () => approved.pushAll();
+    await approve(approved, seenIn(await approved.preview()), { D1: 'keep' });
+    const run = await approved.stopped();
+    assert.equal(run.status, 'done', JSON.stringify(run.steps.push.pause));
+    assert.deepEqual(run.steps.review.ruled, byPerson);
+    assert.match(reportOf(approved, run), /- 그대로 두기로 한 문제: 토큰이 남음 \(내용\)/);
+  });
+
+  test('a left finding comes up again until it is chosen, where only the test is done again', async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED] });
+    leftIn(fx, ['토큰이 남음', '파일이 지워짐']);
+    approvalOf(await fx.runTo('test'));
+    await reject(fx, undefined, { comment: '다시 테스트', reworkTo: 'test' });
+    const again = await fx.stopped();
+    approvalOf(again);
+    assert.deepEqual(decisionsAt(again, 'approve')!.items.map(({ title }) => title), ['토큰이 남음', '파일이 지워짐']);
+    await reject(fx, { D1: 'fix', D2: 'keep' }, { reworkTo: 'test' });
+    const last = await fx.stopped();
+    approvalOf(last);
+    assert.equal(decisionsAt(last, 'approve'), null);
+    assert.deepEqual(keptIds(last), ['K2']);
+  });
+
+  test('a finding of no known repository has no name before it in what the next step is told', async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED] });
+    leftIn(fx, ['토큰이 남음']);
+    approvalOf(await fx.runTo('test'));
+    await reject(fx, { D1: 'fix' });
+    assert.equal(fx.run().decisions.at(-1)!.comment, '## 고칠 문제\n- 토큰이 남음\n  - 겪는 일: 내용');
+    await fx.stopped();
   });
 
   for (const ref of ['R1, P1', 'p1 / r 1']) test(`a finding let be again after its fix is named by both numbers (${ref})`, async (t) => {

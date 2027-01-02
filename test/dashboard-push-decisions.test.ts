@@ -2,7 +2,7 @@ import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WORK_KINDS } from '../src/flow/definition.js';
 import { canReworkTo, defaultReworkTo, fixReworkTo, nodesBefore } from '../src/flow/job-rules.js';
-import { decisionsAt, formerChoices, keptForPush, skippedDecisions } from '../src/flow/push-decisions.js';
+import { decisionsAt, formerChoices, keptForPush, leftDecisions, skippedDecisions } from '../src/flow/push-decisions.js';
 import type { JobDecision, RuledFinding } from '../src/flow/types.js';
 import { NODES, PREVIEW, act, answerOf, answers, jobRun, later, openRun, partOf, press, previewOf, repoOf, resultOf, row, sections, unfold } from './helpers/routines.js';
 // @ts-expect-error plain browser module without types
@@ -39,6 +39,40 @@ test('what to decide stands first, with the recommendation chosen', async () => 
   const single = askingRun();
   delete single.repos;
   assert.doesNotMatch(partOf(await openRun(single), 'decide'), /be: 다른/);
+});
+
+const LEFT: JobDecision = {
+  id: 'D3', repoId: '', title: '토큰이 남음', impact: '로그아웃해도 남음', recommend: 'fix', why: '검토에서 고치지 못하고 남은 문제입니다.', ref: 'R1',
+  ruled: { by: '검토자', nodeId: 'final', keptId: 'K1', left: true },
+};
+
+test('a finding of no known repository has no name before it', async () => {
+  for (const [language, told] of [['ko', '검토에서 고치지 못하고 남음'], ['en', 'Left unfixed by the review']]) {
+    const page = await openRun(askingRun({ decisions: [LEFT] }), { language });
+    assert.equal(page.text('#runCards .decide li > b'), '토큰이 남음');
+    assert.equal(page.$('#runCards .decide [role="group"]').getAttribute('aria-label'), '토큰이 남음');
+    assert.match(partOf(page, 'decide'), new RegExp(told));
+    assert.doesNotMatch(partOf(page, 'decide'), /검토자|reviewer/);
+  }
+});
+
+test('what the review left is not counted as let be, and the list of both tells them apart', async () => {
+  const run = askingRun();
+  run.steps.final.ruled = [ruled('let be'), ruled('left', { left: true, rounds: [3] })];
+  const page = await openRun(run);
+  assert.match(partOf(page, 'checked'), /1 finding of the final review let be/);
+  await press(page, '#runCards [data-kept]');
+  assert.match(page.text('#readerBody'), /let be ?kept by the conductor[^]*left ?Left unfixed by the review/);
+});
+
+test('a skipped test step tells what was left', async () => {
+  const run = jobRun({ result: null });
+  run.steps.test.status = 'skipped';
+  const evil = '<b data-evil>';
+  run.steps.final.ruled = [ruled('let be'), ruled(evil, { left: true }), ruled('of fe', { left: true, finding: { severity: 'critical', title: 'of fe', detail: 'y', file: 'fe/a.ts' } })];
+  const page = await openRun(run);
+  assert.equal(row(page, 'Problems the AI named'), `${evil}x fe: of fey`);
+  assert.equal(page.$('[data-evil]'), null);
 });
 
 test('the button follows the choice, and sends all of it', async () => {
@@ -228,7 +262,14 @@ test('the page reads decisions the way the hub does', () => {
     [NODES[0], { ...NODES[1], review: { target: 'artifact' } }, ...NODES.slice(2)], withDoc(), withDoc({ reworkTo: 'notes' }), withDoc({ reworkTo: 'test' })];
   const skipped = jobRun({ result: null });
   Object.assign(skipped.steps.test, { status: 'skipped', job: { startHeads: {}, answer: answerOf({ decisions: [FIX, KEEP] }) } });
-  const runs = [askingRun(), jobRun(), jobRun({ result: null }), skipped, kept, taken, dropped, second, unnamed,
+  const entries = [ruled('let be'), ruled('left', { left: true, reason: 'why' }), ruled('of fe', { left: true, finding: { severity: 'minor', title: 'of fe', detail: 'y', file: 'fe\\a.ts' } })];
+  const leftIn = (run: any) => { run.steps.final.ruled = entries; return run; };
+  const unanswered = leftIn(jobRun({ result: null }));
+  const named = leftIn(structuredClone(skipped));
+  named.steps.test.job.answer.decisions = [{ ...LEFT, ruled: { ...LEFT.ruled, keptId: 'K2' } }];
+  const single = leftIn(jobRun({ result: null }));
+  delete single.repos;
+  const runs = [askingRun(), jobRun(), jobRun({ result: null }), skipped, unanswered, named, single, kept, taken, dropped, second, unnamed,
     ...shapes.map((nodes) => jobRun({ nodes, result: resultOf({ answer: { decisions: [FIX, KEEP] } }) }))];
   for (const [at, run] of runs.entries()) {
     const def = run.definition;
@@ -247,6 +288,11 @@ test('the page reads decisions the way the hub does', () => {
   assert.deepEqual(model.formerChoices(taken, 'ok'), { D1: 'fix' });
   assert.equal(model.decisionsAt(dropped, 'ok'), null);
   assert.deepEqual([model.skippedDecisions(skipped, 'ok').length, model.skippedDecisions(skipped, 'final').length], [2, 0]);
+  const told = (run: any) => model.skippedDecisions(run, 'ok').map(({ id, repoId, title: what, ruled: by }: any) => [id, repoId, what, by.keptId]);
+  assert.deepEqual(told(unanswered), [['D1', '', 'left', 'K2'], ['D2', 'fe', 'of fe', 'K3']]);
+  assert.deepEqual(told(named), [['D3', '', LEFT.title, 'K2'], ['D2', 'fe', 'of fe', 'K3']]);
+  assert.deepEqual(told(single).map(([, repoId]: string[]) => repoId), ['be', 'be']);
+  for (const run of [unanswered, named, single]) assert.deepEqual(model.leftDecisions(run, 'test', []), leftDecisions(run, 'test', []));
 });
 
 test('text of a decision is escaped', async () => {

@@ -123,10 +123,11 @@ test('what is left is one list, and the checks unfold with how to check them', a
     remaining: [DEPLOY, { repoId: 'fe', kind: 'other', label: '설정 켜기', detail: '' }], unchecked: [{ repoId: 'be', item: '실제 봇', how: '버튼을 눌러 본다' }, { repoId: 'fe', item: '화면', how: '' }],
     decisions: [{ id: 'D1', repoId: 'fe', title: '새 문제', impact: '늘 생김', recommend: 'fix', why: '' }],
   } });
-  run.decisions = [{ nodeId: 'ok', visit: 3, action: 'approve', active: true, at: run.createdAt + 35, chosen: [{ id: 'D1', artifactId: 'test-v1', repoId: 'be', title: '버튼이 남음', impact: '드물게', choice: 'keep' }] }];
+  run.decisions = [{ nodeId: 'ok', visit: 3, action: 'approve', active: true, at: run.createdAt + 35, chosen: [{ id: 'D1', artifactId: 'test-v1', repoId: 'be', title: '버튼이 남음', impact: '드물게', choice: 'keep' },
+    { id: 'D2', artifactId: 'test-v1', repoId: '', title: '토큰이 남음', impact: '', choice: 'keep' }] }];
   const page = await openRun(run, KO);
   const checks = '확인할 것 2가지 확인 방법 보기 be: 실제 봇 fe: 화면';
-  const others = ['be: npm 배포 지금 설치된 1.29.1에는 없음', 'fe: 설정 켜기', 'AI가 알린 문제: fe: 새 문제 늘 생김', checks, '그대로 두기로 한 문제: be: 버튼이 남음 드물게'];
+  const others = ['be: npm 배포 지금 설치된 1.29.1에는 없음', 'fe: 설정 켜기', 'AI가 알린 문제: fe: 새 문제 늘 생김', checks, '그대로 두기로 한 문제: be: 버튼이 남음 드물게', '그대로 두기로 한 문제: 토큰이 남음'];
   assert.deepEqual(left(page), others);
   const how = () => page.$('#runCards [data-show="how"]');
   how().focus();

@@ -71,10 +71,10 @@ function testLines({ tests }: JobAnswer, result: JobAnswer['tests'][number]['res
 
 function decisionLines({ repoId, title, impact, recommend, why, ruled }: JobDecision): string[] {
   return [
-    `- ${oneLine(repoId)}: ${oneLine(title)}`,
+    `- ${repoId ? `${oneLine(repoId)}: ` : ''}${oneLine(title)}`,
     ...(oneLine(impact) ? [`  - 겪는 일: ${oneLine(impact)}`] : []),
     `  - 추천: ${recommend === 'fix' ? '고치기' : '그대로 두기'}${oneLine(why) ? ` (${oneLine(why)})` : ''}`,
-    ...(ruled ? [`  - 앞선 검토에서 두기로 함(${ruled.by})${ruled.reason ? `: ${oneLine(ruled.reason)}` : ''}`] : []),
+    ...(ruled ? [`  - ${ruled.left ? '검토에서 고치지 못하고 남음' : `앞선 검토에서 두기로 함(${ruled.by})`}${ruled.reason ? `: ${oneLine(ruled.reason)}` : ''}`] : []),
   ];
 }
 

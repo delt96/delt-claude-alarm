@@ -261,11 +261,27 @@ const changeReviews = ({ definition }, nodeId) => nodesBefore(definition, nodeId
 
 export const reviewsChanges = (run, nodeId) => changeReviews(run, nodeId).length > 0;
 
-// These four have the rules of the functions with the same names in src/flow/push-decisions.ts.
+// These five have the rules of the functions with the same names in src/flow/push-decisions.ts.
 export function keptForPush(run, nodeId) {
   return changeReviews(run, nodeId).filter(({ id }) => run.steps[id])
     .flatMap(({ id }) => numberKept(run.steps[id], run.steps[id].ruled).map((entry) => ({ nodeId: id, keptId: entry.id, entry })))
     .map((kept, i) => ({ ref: `R${i + 1}`, ...kept }));
+}
+
+function repoOfFinding(run, file) {
+  const ids = (run.repos ?? [run]).map(({ repoId }) => repoId);
+  if (ids.length === 1) return ids[0];
+  const [folder] = (file ?? '').split(/[\\/]/);
+  return ids.includes(folder) ? folder : '';
+}
+
+export function leftDecisions(run, nodeId, named) {
+  return keptForPush(run, nodeId)
+    .filter(({ nodeId: reviewId, keptId, entry }) => entry.left && !named.some(({ ruled }) => ruled?.nodeId === reviewId && ruled.keptId === keptId))
+    .map(({ ref, nodeId: reviewId, keptId, entry: { by, reason, left, finding: { title, detail, file } } }, i) => ({
+      id: `D${named.length + i + 1}`, repoId: repoOfFinding(run, file), title, impact: detail, recommend: 'fix', why: '검토에서 고치지 못하고 남은 문제입니다.',
+      ref, ruled: { by, ...(reason !== undefined && { reason }), nodeId: reviewId, keptId, left },
+    }));
 }
 
 export function decisionsAt(run, approvalId) {
@@ -278,7 +294,9 @@ export function decisionsAt(run, approvalId) {
 export function skippedDecisions(run, approvalId) {
   const tested = pushJobAfter(run.definition, approvalId) === null ? null : retestJobBefore(run.definition, approvalId);
   const hasResult = run.artifacts.some(({ active, nodeId, job }) => active && nodeId === tested && job);
-  return tested === null || hasResult ? [] : run.steps[tested]?.job?.answer?.decisions ?? [];
+  if (tested === null || hasResult) return [];
+  const named = run.steps[tested]?.job?.answer?.decisions ?? [];
+  return [...named, ...leftDecisions(run, tested, named)];
 }
 
 export function formerChoices(run, approvalId) {

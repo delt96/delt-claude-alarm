@@ -21,6 +21,10 @@ const TWO_REVIEWS: FlowDefinition = linearDef('two-reviews', [
 const ruled = (title: string, action: RuledFinding['action'] = 'keep'): RuledFinding =>
   ({ finding: { severity: 'important', title, detail: '내용' }, action, reason: '이번 범위 밖', by: '지휘자' });
 
+const left = (title: string, over: Partial<RuledFinding['finding']> = {}): RuledFinding =>
+  ({ finding: { severity: 'important', title, detail: `${title} 내용`, ...over }, action: 'keep', by: '검토자', left: true });
+const WHY = '검토에서 고치지 못하고 남은 문제입니다.';
+
 /** Leaves rulings in the run while its last review is asked, so that the next step starts with them. */
 function ruleInReview(fx: JobFixture, change: (run: FlowRun) => void): void {
   const work = fx.agent.script;
@@ -44,6 +48,47 @@ describe('what the user decides before a push', { concurrency: 4 }, () => {
     assert.deepEqual([items[0].ruled!.nodeId, items[0].ruled!.reason], ['review', '이번 범위 밖']);
     assert.equal(fx.run().artifacts.find(({ id }) => id === artifactId)!.nodeId, 'test');
     assert.match(jobDocOf(fx, fx.run()), /- 앞선 검토에서 두기로 함\(지휘자\): 이번 범위 밖/);
+  });
+
+  test('what a review left is to decide even when the AI does not name it', async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED] });
+    ruleInReview(fx, (r) => { r.steps.review.ruled = [left('토큰이 남음'), ruled('권한이 넓음'), { ...left('파일이 지워짐', { file: 'fe/src/a.ts:3' }), by: '지휘자', reason: '되돌릴 수 없음' }]; });
+    approvalOf(await fx.runTo('test', { job: () => ({ decisions: [ONE] }) }));
+    const { items } = decisionsAt(fx.run(), 'approve')!;
+    assert.deepEqual(items.slice(1), [
+      { id: 'D2', repoId: '', title: '토큰이 남음', impact: '토큰이 남음 내용', recommend: 'fix', why: WHY, ref: 'R1', ruled: { by: '검토자', nodeId: 'review', keptId: 'K1', left: true } },
+      { id: 'D3', repoId: 'fe', title: '파일이 지워짐', impact: '파일이 지워짐 내용', recommend: 'fix', why: WHY, ref: 'R3',
+        ruled: { by: '지휘자', reason: '되돌릴 수 없음', nodeId: 'review', keptId: 'K3', left: true } },
+    ]);
+    const shown = jobDocOf(fx, fx.run());
+    assert.match(shown, /\n- 토큰이 남음\n[^]*  - 검토에서 고치지 못하고 남음\n- fe: 파일이 지워짐\n[^]*  - 검토에서 고치지 못하고 남음: 되돌릴 수 없음/);
+    assert.doesNotMatch(shown, /두기로 함/);
+
+    const single = setupJob(t, { defs: [REVIEWED], repoIds: ['be'] });
+    ruleInReview(single, (r) => { r.steps.review.ruled = [left('토큰이 남음', { file: 'src/a.ts' })]; });
+    approvalOf(await single.runTo('test'));
+    assert.deepEqual(decisionsAt(single.run(), 'approve')!.items.map(({ id, repoId, ref }) => [id, repoId, ref]), [['D1', 'be', 'R1']]);
+  });
+
+  test('a left finding the AI named is not added again', async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED] });
+    ruleInReview(fx, (r) => { r.steps.review.ruled = [left('토큰이 남음')]; });
+    approvalOf(await fx.runTo('test', { job: () => ({ decisions: [{ ...ONE, ref: 'R1' }] }) }));
+    const { items } = decisionsAt(fx.run(), 'approve')!;
+    assert.deepEqual(items.map(({ title, ref, ruled: by }) => [title, ref, by?.keptId, by?.left]), [[ONE.title, 'R1', 'K1', true]]);
+  });
+
+  test('the brief has what was left apart from what was let be, in one row of numbers', async (t) => {
+    const fx = setupJob(t, { defs: [REVIEWED] });
+    ruleInReview(fx, (r) => { r.steps.review.ruled = [left('토큰이 남음', { file: 'be/a.ts' }), ruled('권한이 넓음')]; });
+    approvalOf(await fx.runTo('test'));
+    const brief = testBrief(fx);
+    assert.match(brief, /# 앞선 검토에서 두기로 한 지적\n.*\n- R2 \[important\] 권한이 넓음 \/ 둔 사람: 지휘자 \/ 이유: 이번 범위 밖\n\n/);
+    assert.ok(brief.includes([
+      '# 고치지 못하고 남은 지적',
+      '모두 decisions에 올린다. 제목과 겪는 일은 사용자가 읽는 말로 다시 쓰고 ref에 번호를 적는다.',
+      '- R1 [important] 토큰이 남음 (be/a.ts) / 내용: 토큰이 남음 내용\n',
+    ].join('\n')), brief);
   });
 
   test('a step without a push approval after it gets no decisions', async (t) => {

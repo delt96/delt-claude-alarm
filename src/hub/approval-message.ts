@@ -103,6 +103,7 @@ export const APPROVAL_TEXT = {
   ruledByYou: ['내가 두기로 했음', 'You let it be'],
   ruledByConductor: ['지휘자는 두기로 했음', 'The conductor let it be'],
   ruledByReviewer: ['검토자는 두기로 했음', 'The reviewer let it be'],
+  ruledLeft: ['검토에서 고치지 못하고 남음', 'Left unfixed by the review'],
   decisionCut: ['내용이 길어 일부를 생략했습니다. 전체는 대시보드에서 확인하세요.', 'Part of it is left out. See all of it in the dashboard.'],
   approveThere: ['정할 것이 메시지 하나에 다 들어가지 않습니다. 대시보드에서 승인하세요.', 'What there is to decide does not fit in one message. Approve it in the dashboard.'],
   noticed: ['AI가 알린 문제 {n}건', 'Problems the AI named: {n}'],
@@ -527,7 +528,7 @@ function checkedBlock(run: FlowRun, nodeId: string, preview: PushPreview | null,
     passed + failed === 0 ? text(language, 'noTests') : text(language, 'tested', { n: passed, failed }),
     ...(result?.merges?.length ? [conflicts > 0 ? text(language, 'solved', { n: conflicts }) : text(language, 'noConflict')] : []),
     ...(preview ? [text(language, 'commitCount', { n: preview.repos.filter(goesUp).reduce((sum, repo) => sum + sizeOf(repo), 0) })] : []),
-    ...(isReviewed ? [text(language, 'keptFindings', { n: keptForPush(run, nodeId).length })] : []),
+    ...(isReviewed ? [text(language, 'keptFindings', { n: keptForPush(run, nodeId).filter(({ entry }) => !entry.left).length })] : []),
   ];
   return { title: text(language, 'found'), lines: [...testLines({ ...groups, passed: [] }, language), numbers.join(' · ')] };
 }
@@ -582,10 +583,10 @@ export const choiceText = (language: Language, choice: Choices[string]): string 
 /** A problem to decide, in the words of the dashboard */
 export function decisionText(run: FlowRun, { repoId, title, impact, recommend, why, ruled }: JobDecision, language: Language) {
   return {
-    title: flat(isMultiRepo(run) ? `${repoId}: ${title}` : title),
+    title: flat(isMultiRepo(run) && repoId ? `${repoId}: ${title}` : title),
     impact: impact.trim(),
     advice: text(language, 'advice', { choice: choiceText(language, recommend), why: flat(why) }).trim(),
-    ruled: ruled ? [text(language, RULED_BY[ruled.by]), flat(ruled.reason ?? '')].filter(Boolean).join(': ') : '',
+    ruled: ruled ? [text(language, ruled.left ? 'ruledLeft' : RULED_BY[ruled.by]), flat(ruled.reason ?? '')].filter(Boolean).join(': ') : '',
   };
 }
 

@@ -20,7 +20,7 @@ export function finishTitle({ push, pushed, total, unapproved, left }) {
 // What is unfolded at the end of a run is kept in state.pushOpen, beside that of its approvals.
 export const finishKey = (runId) => `${runId} finish`;
 
-const nameOf = (run, { repoId }, text) => (run.repos ? `${repoId}: ${text}` : text);
+const nameOf = (run, { repoId }, text) => (run.repos && repoId ? `${repoId}: ${text}` : text);
 
 const TONES = { done: 'done', failed: 'fail', todo: 'wait' };
 const PUSH_STATES = { failed: 'finish.partly', skipped: 'step.skipped', unknown: 'push.status.unread', none: 'finish.nothing', unapproved: 'finish.unapproved' };

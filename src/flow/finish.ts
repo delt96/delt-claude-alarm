@@ -171,7 +171,7 @@ function leftLines(left: FinishLeft): string[] {
     case 'todo': return [withMore(`- ${oneLine(left.repoId)}: ${nameOf('ko', { kind: left.todo, label: left.label })}`, left.detail)];
     case 'check': return [`- 확인할 것 ${left.items.length}가지`, ...left.items.map(({ repoId, item, how }) =>
       withMore(`  - ${oneLine(repoId)}: ${oneLine(item)}`, oneLine(how) && `확인 방법: ${how}`))];
-    default: return [withMore(`- ${left.kind === 'kept' ? '그대로 두기로 한 문제' : 'AI가 알린 문제'}: ${oneLine(left.repoId)}: ${oneLine(left.title)}`, left.impact)];
+    default: return [withMore(`- ${left.kind === 'kept' ? '그대로 두기로 한 문제' : 'AI가 알린 문제'}: ${left.repoId ? `${oneLine(left.repoId)}: ` : ''}${oneLine(left.title)}`, left.impact)];
   }
 }
 

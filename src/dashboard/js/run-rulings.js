@@ -37,7 +37,8 @@ const KEPT_BY = {
   검토자: ['rule.keptByReviewer', 'rule.keptByReviewerBefore'],
 };
 
-export function keptByText({ by, at, rounds }) {
+export function keptByText({ by, at, rounds, left }) {
+  if (left) return t('push.ruledLeft');
   const n = at ?? rounds?.[0];
   const [told, untold] = KEPT_BY[by];
   return n === undefined ? t(untold) : t(told, { n });

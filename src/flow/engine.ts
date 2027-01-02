@@ -28,7 +28,7 @@ import { taskRetryBlock } from './parallel.js';
 import { containedRealPath } from './paths.js';
 import { photosOf, photosSection, type PhotoStore } from './photos.js';
 import { aiMissingReason, aiOffReason, type FlowPolicy, type SwitchableAi } from './policy.js';
-import { choicesText, dropKept, takeChoices, type Choices } from './push-decisions.js';
+import { choicesText, dropKept, keepChosen, takeChoices, type Choices } from './push-decisions.js';
 import { confirmSeen, pushPreview, type PushPreview, type SeenInput } from './push-preview.js';
 import { remoteOps, type RemoteOps } from './remote.js';
 import { nodeRoles, roleLabel, roleLists, taskReviewOf } from './roles.js';
@@ -1355,6 +1355,7 @@ export class FlowEngine extends EventEmitter {
         const seen = pushJobAfter(run.definition, d.nodeId) === null ? undefined : d.seen;
         this.write(runId, (r) => {
           consume(r, { ...(seen && { seen }), ...(chosen.length > 0 && { chosen }), ...via });
+          keepChosen(r, chosen);
           const s = r.steps[d.nodeId];
           s.status = 'done';
           s.endedAt = this.deps.now();
@@ -1379,6 +1380,8 @@ export class FlowEngine extends EventEmitter {
         };
         this.withCopies(runId, photos, () => this.write(runId, (r) => {
           dropKept(r, chosen);
+          // Before reworkInPlace, which has all that is still left fixed.
+          keepChosen(r, chosen);
           this.reworkInPlace(r, d.nodeId, target!, rejection);
         }));
         this.deps.photos.dropPending(photos);

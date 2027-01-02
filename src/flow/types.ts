@@ -301,11 +301,12 @@ export type RepoPush = { repoId: string; status: PushStatus; head: string; remot
 export type LostCommits = { repoId: string; commits: CommitLine[]; count: number };
 
 // What the user is to decide before a push. id: given by the hub, as D1. ref: the finding or choice it takes up again, as R1 or P1, only
-// where the hub knows it. ruled: who let that finding be, with its K number in the step.
+// where the hub knows it. ruled: who let that finding be, with its K number in the step; left: nobody did, the review could not get it fixed.
+// repoId is empty where the hub cannot tell the repository of such a finding.
 export type JobDecision = {
   id: string; repoId: string; title: string; impact: string; recommend: 'fix' | 'keep'; why: string;
   ref?: string;
-  ruled?: { by: RuledFinding['by']; reason?: string; nodeId: string; keptId: string };
+  ruled?: { by: RuledFinding['by']; reason?: string; nodeId: string; keptId: string; left?: true };
 };
 /** As the AI has said it: the hub has not looked at it yet. */
 export type SaidDecision = Omit<JobDecision, 'id' | 'ruled'>;

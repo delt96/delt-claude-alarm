@@ -318,6 +318,7 @@ export const STRINGS = {
   'push.ruledByYou': ['내가 두기로 했음', 'You let it be'],
   'push.ruledByConductor': ['지휘자는 두기로 했음', 'The conductor let it be'],
   'push.ruledByReviewer': ['검토자는 두기로 했음', 'The reviewer let it be'],
+  'push.ruledLeft': ['검토에서 고치지 못하고 남음', 'Left unfixed by the review'],
   'push.found': ['확인한 것', 'Checked'],
   'push.tested': ['테스트 {n}개 항목 통과, {failed}개 실패', '{n} {n:test/tests} passed, {failed} failed'],
   'push.counting': ['커밋 읽는 중', 'reading the commits'],

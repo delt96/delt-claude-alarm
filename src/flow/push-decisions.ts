@@ -4,7 +4,7 @@ import { FlowError } from './errors.js';
 import { oneLine } from './job-result.js';
 import { asksDecisions, nodesBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { numberRuled } from './kept.js';
-import { isMultiRepo } from './run-repos.js';
+import { isMultiRepo, runRepos } from './run-repos.js';
 import type { ArtifactRecord, FlowRun, JobAnswer, JobDecision, RuledFinding, SaidAnswer, StepNode } from './types.js';
 
 export type Choices = Record<string, 'fix' | 'keep'>;
@@ -24,6 +24,29 @@ export function keptForPush(run: FlowRun, nodeId: string): Array<{ ref: string; 
     .map((kept, i) => ({ ref: `R${i + 1}`, ...kept }));
 }
 
+function repoOfFinding(run: FlowRun, file: string | null | undefined): string {
+  const ids = runRepos(run).map(({ repoId }) => repoId);
+  if (ids.length === 1) return ids[0];
+  const [folder] = (file ?? '').split(/[\\/]/);
+  return ids.includes(folder) ? folder : '';
+}
+
+const ruledOf = ({ nodeId, keptId, entry: { by, reason, left } }: ReturnType<typeof keptForPush>[number]): JobDecision['ruled'] =>
+  ({ by, ...(reason !== undefined && { reason }), nodeId, keptId, ...(left && { left }) });
+
+/** What the reviews left that none of the named decisions takes up. The first one gets the number D<from + 1>. */
+export function leftDecisions(run: FlowRun, nodeId: string, named: JobDecision[]): JobDecision[] {
+  return keptForPush(run, nodeId)
+    .filter(({ nodeId: reviewId, keptId, entry }) => entry.left && !named.some(({ ruled }) => ruled?.nodeId === reviewId && ruled.keptId === keptId))
+    .map((kept, i) => {
+      const { title, detail, file } = kept.entry.finding;
+      return {
+        id: `D${named.length + i + 1}`, repoId: repoOfFinding(run, file), title, impact: detail, recommend: 'fix', why: '검토에서 고치지 못하고 남은 문제입니다.',
+        ref: kept.ref, ruled: ruledOf(kept),
+      };
+    });
+}
+
 /** The answer with what only the hub can say of its decisions */
 export function settleDecisions(run: FlowRun, node: StepNode, answer: SaidAnswer): JobAnswer {
   const asks = asksDecisions(run.definition, node.id);
@@ -34,11 +57,9 @@ export function settleDecisions(run: FlowRun, node: StepNode, answer: SaidAnswer
     const named = kept.find((one) => refs.includes(one.ref));
     const known = [named?.ref, settled.find((one) => refs.includes(one))].filter((one) => one !== undefined);
     const decision = { ...said, id: `D${i + 1}`, ...(known.length > 0 && { ref: known.join(', ') }) };
-    if (!named) return decision;
-    const { nodeId, keptId, entry: { by, reason } } = named;
-    return { ...decision, ruled: { by, ...(reason !== undefined && { reason }), nodeId, keptId } };
+    return named ? { ...decision, ruled: ruledOf(named) } : decision;
   });
-  return { ...answer, decisions };
+  return { ...answer, decisions: asks ? [...decisions, ...leftDecisions(run, node.id, decisions)] : decisions };
 }
 
 /** The active document an AI task has left with its answer. A step that was skipped has none, though its answer is still in the run. */
@@ -53,10 +74,15 @@ export function decisionsAt(run: FlowRun, approvalId: string): { artifactId: str
   return artifact && items.length > 0 ? { artifactId: artifact.id, items } : null;
 }
 
-/** What the AI named in the step before an approval of a push that was skipped after its answer: nobody is asked about it, so it is only told. */
+/**
+ * What the AI named in the step before an approval of a push that was skipped after its answer, and what the reviews left: nobody is
+ * asked about it, so it is only told.
+ */
 export function skippedDecisions(run: FlowRun, approvalId: string): JobDecision[] {
   const tested = pushJobAfter(run.definition, approvalId) === null ? null : retestJobBefore(run.definition, approvalId);
-  return tested === null || jobArtifact(run, tested) ? [] : run.steps[tested]?.job?.answer?.decisions ?? [];
+  if (tested === null || jobArtifact(run, tested)) return [];
+  const named = run.steps[tested]?.job?.answer?.decisions ?? [];
+  return [...named, ...leftDecisions(run, tested, named)];
 }
 
 /**
@@ -114,7 +140,7 @@ export function takeChoices(run: FlowRun, approvalId: string, action: 'approve' 
 export function choicesText(run: FlowRun, chosen: Chosen[]): string {
   const part = (title: string, choice: Chosen['choice']) => {
     const lines = chosen.filter((one) => one.choice === choice).flatMap(({ repoId, title: what, impact }) => [
-      `- ${isMultiRepo(run) ? `${oneLine(repoId)}: ` : ''}${oneLine(what)}`, ...(oneLine(impact) ? [`  - 겪는 일: ${oneLine(impact)}`] : []),
+      `- ${isMultiRepo(run) && repoId ? `${oneLine(repoId)}: ` : ''}${oneLine(what)}`, ...(oneLine(impact) ? [`  - 겪는 일: ${oneLine(impact)}`] : []),
     ]);
     return lines.length === 0 ? [] : [[`## ${title}`, ...lines].join('\n')];
   };
@@ -136,5 +162,18 @@ export function dropKept(run: FlowRun, chosen: Chosen[]): void {
     // Entries of old runs get the K numbers here that keptForPush gave them on a copy.
     numberRuled(step);
     step.ruled = step.ruled.filter((entry) => entry.action !== 'keep' || entry.id !== kept!.keptId);
+  }
+}
+
+/** Makes what a review left, and the person has chosen to keep, the person's own ruling. */
+export function keepChosen(run: FlowRun, chosen: Chosen[]): void {
+  for (const { choice, kept } of chosen) {
+    const step = choice === 'keep' && kept ? run.steps[kept.nodeId] : undefined;
+    const entry = step && numberRuled(step).find(({ id, left }) => left && id === kept!.keptId);
+    if (!entry) continue;
+    delete entry.left;
+    // It told why to fix the finding, or was the word of somebody else.
+    delete entry.reason;
+    entry.by = '사람';
   }
 }

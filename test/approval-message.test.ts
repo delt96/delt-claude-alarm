@@ -287,6 +287,23 @@ test('a push shows what the merge and its review came to', () => {
   assert.ok(!drawPush(runOf(), SHIP, previewOf({ result: passed }), 'ko').html.includes('최신 main'));
 });
 
+test('what the final review left is to decide, and is not counted as let be', () => {
+  const nodes = NODES.flatMap((one) => (one.id === 'merge' ? [{ ...one, id: 'final', kind: 'review' as const, label: '최종 검토', job: undefined }, one] : [one]));
+  const entry = (title: string, over: object = {}) => ({ action: 'keep', by: '지휘자', finding: { severity: 'important', title, detail: `${title} 내용` }, ...over });
+  const steps = { final: { ruled: [entry('둔 지적'), entry('<남은> 지적', { left: true })] }, merge: { status: 'skipped' } };
+  const named = { id: 'D1', repoId: '', title: '<남은> 지적', impact: '', recommend: 'fix' as const, why: '', ruled: { by: '지휘자' as const, nodeId: 'final', keptId: 'K2', left: true as const } };
+  const result = resultOf({ decisions: [named] });
+  const over = { nodes, steps, repoIds: ['be', 'fe'] };
+  const asking = runOf({ ...over, artifacts: [doc({}), doc({ id: 'm1', nodeId: 'merge', kind: 'doc', createdAt: 200, job: result })] });
+  const { html } = drawPush(asking, SHIP, previewOf({ result }), 'ko');
+  inOrder(html, ['<b>1. &lt;남은&gt; 지적</b>', '\n검토에서 고치지 못하고 남음', '최종 검토에서 고치지 않기로 한 지적 1건']);
+  assert.ok(!html.includes('두기로 했음'));
+  inOrder(drawPush(asking, SHIP, previewOf({ result }), 'en').html, ['Left unfixed by the review', 'Findings of the final review let be: 1']);
+
+  const skipped = drawPush(runOf(over), SHIP, previewOf({ result: null }), 'ko').html;
+  inOrder(skipped, ['AI가 알린 문제 1건', '· &lt;남은&gt; 지적\n&lt;남은&gt; 지적 내용']);
+});
+
 test('a push tells why it is asked again and what happened since the tests', () => {
   const decisions = [{ nodeId: 'ship', action: 'approval_lapsed', detail: 'repo: HEAD가 바뀜 · repo: 커밋하지 않은 변경이 있음', at: 1, active: true }];
   const steps = { push: { unheard: { reason: 'r', comment: '계정은 <test>\n둘째 줄' } } };

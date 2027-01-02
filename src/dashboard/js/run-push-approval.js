@@ -70,10 +70,12 @@ function untestedRow(step) {
   ]));
 }
 
+const titleOf = (run, { repoId, title }) => (run.repos && repoId ? `${repoId}: ${title}` : title);
+
 // Nobody has decided on these, and nothing is chosen here: the step that named them was skipped.
 function noticedRow(run, nodeId) {
   const rows = skippedDecisions(run, nodeId).map(({ repoId, title, impact }) =>
-    `<li><b>${esc(run.repos ? `${repoId}: ${title}` : title)}</b>${impact.trim() ? `<p class="lines">${esc(impact)}</p>` : ''}</li>`);
+    `<li><b>${esc(titleOf(run, { repoId, title }))}</b>${impact.trim() ? `<p class="lines">${esc(impact)}</p>` : ''}</li>`);
   return rows.length > 0 && factHtml(t('push.noticed'), `<ul class="left">${rows.join('')}</ul>`);
 }
 
@@ -101,10 +103,10 @@ function decideHtml(run, stop) {
   if (items.length === 0) return '';
   const choices = choicesOf(run, stop);
   const itemHtml = ({ id, repoId, title, impact, recommend, why, ruled }) => {
-    const name = run.repos ? `${repoId}: ${title}` : title;
+    const name = titleOf(run, { repoId, title });
     const buttons = Object.entries(CHOICES).map(([choice, label]) => `<button class="btn" type="button" data-choice="${esc(`${id}:${choice}`)}" aria-pressed="${choices[id] === choice}">${esc(t(label))}</button>`);
     return `<li><b>${esc(name)}</b><p class="lines">${esc(impact)}</p><p class="muted lines">${esc(t('push.recommend', { choice: t(CHOICES[recommend]), why }).trim())}</p>`
-      + (ruled ? `<p class="muted lines">${esc([t(RULED_BY[ruled.by]), ruled.reason].filter(Boolean).join(': '))}</p>` : '')
+      + (ruled ? `<p class="muted lines">${esc([t(ruled.left ? 'push.ruledLeft' : RULED_BY[ruled.by]), ruled.reason].filter(Boolean).join(': '))}</p>` : '')
       + `<div class="rule" role="group" aria-label="${esc(name)}">${buttons.join('')}</div></li>`;
   };
   return `<h3>${esc(t('push.decide'))}</h3><ul class="decide">${items.map(itemHtml).join('')}</ul>`;
@@ -117,7 +119,7 @@ function checkedHtml(run, { nodeId }, result, preview) {
   const [passed, failed] = [countOf('pass'), countOf('fail')];
   const tested = t('push.tested', { n: passed, failed });
   const conflicts = merges.reduce((sum, merge) => sum + merge.conflicts, 0);
-  const kept = keptForPush(run, nodeId).length;
+  const kept = keptForPush(run, nodeId).filter(({ entry }) => !entry.left).length;
   const keptText = t('push.kept', { n: kept });
   const told = dotted([
     passed + failed === 0 ? note(t('push.noTests')) : failed > 0 ? toneHtml('bad', tested) : esc(tested),
