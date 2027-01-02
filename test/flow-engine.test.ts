@@ -5229,3 +5229,54 @@ test('photos: a model asked in the middle of a task is told of them, and of a fi
   release.resolve({});
   await fx.until(id, (r) => r.status === 'done');
 });
+
+test('the tokens of a call are live while it runs and are saved once, when it ends', async (t) => {
+  const fx = setup(t);
+  const hold = deferred<Partial<AgentResult>>();
+  fx.agent.script = (_req, role) => (role === 'implement' ? hold.promise : undefined);
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  await fx.waitFor(() => fx.agent.roles().includes('implement'));
+  await settle();
+  const { rev } = fx.get(id);
+  const { onTokens } = fx.agent.calls.at(-1)!;
+  onTokens!({ context: 100 });
+  onTokens!({ context: 250, output: 9 });
+  const call = fx.get(id).steps.implement.attempts[0];
+  assert.deepEqual(fx.engine.liveTokens(), { [id]: { [call.id]: 250 } });
+  assert.equal(call.tokens, undefined);
+  assert.equal(fx.get(id).rev, rev);
+  hold.resolve({ text: '구현 결과' });
+  const run = await fx.until(id, (r) => r.steps.implement.attempts[0].endedAt !== undefined);
+  assert.deepEqual(run.steps.implement.attempts[0].tokens, { context: 250, output: 9 });
+  assert.deepEqual(fx.engine.liveTokens(), {});
+  onTokens!({ context: 300 });
+  assert.deepEqual(fx.engine.liveTokens(), {});
+});
+
+test('a call that fails or is stopped keeps the tokens it told', async (t) => {
+  const fx = setup(t);
+  fx.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    req.onTokens!({ context: 70 });
+    return FAIL('lost');
+  };
+  const { id } = await fx.start();
+  await fx.confirmChat(id);
+  const failed = await fx.until(id, (r) => r.steps.implement.attempts[0]?.endedAt !== undefined);
+  assert.deepEqual(failed.steps.implement.attempts[0].tokens, { context: 70 });
+
+  const fx2 = setup(t);
+  fx2.agent.script = (req, role) => {
+    if (role !== 'implement') return undefined;
+    req.onTokens!({ context: 80 });
+    return FakeAgent.untilAborted(req, { terminationConfirmed: true });
+  };
+  const { id: stopped } = await fx2.start();
+  await fx2.confirmChat(stopped);
+  await fx2.waitFor(() => fx2.agent.roles().includes('implement'));
+  await settle();
+  await fx2.engine.cancel(stopped);
+  const run = await fx2.until(stopped, (r) => r.steps.implement.attempts[0]?.endedAt !== undefined);
+  assert.deepEqual(run.steps.implement.attempts[0].tokens, { context: 80 });
+});

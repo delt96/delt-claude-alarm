@@ -1895,3 +1895,42 @@ test('photos that are not a list of ids never reach the engine, and requests wit
   assert.equal((await decide(sock, { ...decision, photos: ['photo'] })).ok, true);
   assert.deepEqual((calls[1][2] as { photos: string[] }).photos, ['photo']);
 });
+
+const liveOf = ({ inbox }: Awaited<ReturnType<typeof socket>>) => inbox.filter((m) => m.type === 'flow_tokens').map((m) => m.tokens);
+
+async function runningCall(t: TestContext, options: HubFlowOptions) {
+  const fx = fixture(t, { clone: true });
+  const hold = deferred();
+  t.after(() => hold.resolve());
+  fx.agent.script = async () => { await hold.promise; return undefined; };
+  await fx.start(undefined, options);
+  const { id } = await startRun();
+  const call = await until(async () => (await detail(id)).steps.chat.attempts[0], Boolean);
+  await until(() => fx.agent.calls.length, Boolean);
+  return { id, call, tell: fx.agent.calls[0].onTokens! };
+}
+
+test('live tokens go to local dashboards at most once per interval, with the last value', async (t) => {
+  const { id, call, tell } = await runningCall(t, { tokensEveryMs: 50 });
+  const local = await socket(t);
+  const remote = await socket(t, REMOTE);
+  await until(() => liveOf(local).length, Boolean);
+  const before = liveOf(local).length;
+  for (const context of [10, 20, 30]) tell({ context });
+  const told = await until(() => liveOf(local).slice(before), (all) => all.at(-1)?.[id]?.[call.id] === 30);
+  assert.ok(told.length <= 2, JSON.stringify(told));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(liveOf(local).length, before + told.length);
+  assert.deepEqual(liveOf(remote), []);
+});
+
+test('a dashboard that connects during a call gets its tokens at once', async (t) => {
+  const { id, call, tell } = await runningCall(t, { tokensEveryMs: 60_000 });
+  tell({ context: 10 });
+  tell({ context: 20 });
+  const sock = await socket(t);
+  await until(() => liveOf(sock).length, Boolean);
+  assert.deepEqual(liveOf(sock), [{ [id]: { [call.id]: 20 } }]);
+  const types = sock.inbox.map((m) => m.type);
+  assert.equal(types.indexOf('flow_tokens'), types.indexOf('flow_runs') + 1);
+});

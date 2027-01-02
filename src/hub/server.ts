@@ -585,6 +585,7 @@ export class HubServer {
     manager.recover();
     this.resendDashboardInfo();
     this.sendToLocalDashboards(manager.snapshot());
+    this.sendToLocalDashboards(manager.tokensMessage());
   }
 
   private async stopFlow(): Promise<void> {
@@ -1150,7 +1151,10 @@ export class HubServer {
     else ws.send(JSON.stringify({ type: 'usage_limits', limits: this.usageLimits } satisfies ChannelMessage));
     ws.send(JSON.stringify({ type: 'workflows_list', workflows: this.workflows.all(Date.now()) } satisfies ChannelMessage));
     this.sendDashboardInfo(ws);
-    if (isLocal && this.token && this.flowManager) ws.send(JSON.stringify(this.flowManager.snapshot()));
+    if (isLocal && this.token && this.flowManager) {
+      ws.send(JSON.stringify(this.flowManager.snapshot()));
+      ws.send(JSON.stringify(this.flowManager.tokensMessage()));
+    }
 
     ws.on('message', (data) => {
       try {

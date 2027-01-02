@@ -35,6 +35,7 @@ import type { RoutineFailure, RoutineFlow, RoutineResult, RoutineSpot } from './
 import type { RulingFlow } from './telegram-rulings.js';
 
 type FlowUpdate = Extract<ChannelMessage, { type: 'flow_run' }>;
+type FlowTokens = Extract<ChannelMessage, { type: 'flow_tokens' }>;
 type FlowRuns = Extract<ChannelMessage, { type: 'flow_runs' }>;
 type FlowDecisionResult = Extract<ChannelMessage, { type: 'flow_decision_result' }>;
 type Body = Record<string, unknown>;
@@ -42,6 +43,7 @@ type Body = Record<string, unknown>;
 export type FlowManagerOptions = Partial<Pick<FlowEngineDeps, 'agent' | 'limits' | 'caps' | 'aiInstalled' | 'termination' | 'askCommand'>> & {
   dir?: string;
   askKeepaliveMs?: number;
+  tokensEveryMs?: number;
   models?: ModelSources;
   onChange?: () => void;
   onNotice?: (notice: FlowNotice) => void;
@@ -221,6 +223,9 @@ export class FlowManager implements RulingFlow, RoutineFlow {
   private readonly caps: typeof AGENT_CAPS;
   private readonly defFile: string;
   private readonly askKeepaliveMs: number;
+  private readonly tokensEveryMs: number;
+  private tokensTimer?: ReturnType<typeof setTimeout>;
+  private tokensWaiting = false;
   private readonly models: ModelBook;
   private readonly onChange: () => void;
   private readonly notices: FlowNotices;
@@ -234,7 +239,7 @@ export class FlowManager implements RulingFlow, RoutineFlow {
   private stopping = false;
 
   constructor(config: FlowConfigInput | undefined, options: FlowManagerOptions & { limits: FlowEngineDeps['limits'] },
-    private readonly broadcast: (msg: FlowUpdate) => void) {
+    private readonly broadcast: (msg: FlowUpdate | FlowTokens) => void) {
     const dir = options.dir ?? FLOW_DIR;
     // A stand-in agent needs no CLI on this PC.
     const installed = options.aiInstalled ?? (options.agent ? undefined : aiInstalled);
@@ -257,6 +262,7 @@ export class FlowManager implements RulingFlow, RoutineFlow {
     this.defFile = path.join(dir, 'definitions.json');
     this.catalog = new FlowCatalog({ file: this.defFile, policy });
     this.askKeepaliveMs = options.askKeepaliveMs ?? 20_000;
+    this.tokensEveryMs = options.tokensEveryMs ?? 5_000;
     this.caps = options.caps ?? AGENT_CAPS;
     const script = resolveCliScript(path.dirname(fileURLToPath(import.meta.url)));
     this.engine = new FlowEngine({
@@ -272,6 +278,7 @@ export class FlowManager implements RulingFlow, RoutineFlow {
       runDir: path.join(dir, 'loop'),
     });
     this.engine.on('run', this.queueRun);
+    this.engine.on('tokens', this.queueTokens);
     this.models.refreshIfStale();
   }
 
@@ -299,6 +306,8 @@ export class FlowManager implements RulingFlow, RoutineFlow {
     // Nothing else ends it for a hub that stops without having started to recover.
     else this.endRecovery();
     this.engine.off('run', this.queueRun);
+    this.engine.off('tokens', this.queueTokens);
+    clearTimeout(this.tokensTimer);
     for (const { timer } of this.pending.values()) clearTimeout(timer);
     this.pending.clear();
   }
@@ -328,6 +337,10 @@ export class FlowManager implements RulingFlow, RoutineFlow {
   snapshot(): FlowRuns {
     const { cards, problems } = this.readCards();
     return { type: 'flow_runs', runs: cards, pauseAt: this.readPolicy().pauseAt(), problems };
+  }
+
+  tokensMessage(): FlowTokens {
+    return { type: 'flow_tokens', tokens: this.engine.liveTokens() };
   }
 
   private readCards(): { cards: FlowCard[]; problems: string[] } {
@@ -758,6 +771,20 @@ export class FlowManager implements RulingFlow, RoutineFlow {
     }
     return this.policy;
   }
+
+  private readonly queueTokens = (): void => {
+    if (this.tokensTimer) {
+      this.tokensWaiting = true;
+      return;
+    }
+    this.broadcast(this.tokensMessage());
+    this.tokensTimer = setTimeout(() => {
+      this.tokensTimer = undefined;
+      if (!this.tokensWaiting) return;
+      this.tokensWaiting = false;
+      this.queueTokens();
+    }, this.tokensEveryMs);
+  };
 
   private readonly queueRun = (run: FlowRun): void => {
     const queued = this.pending.get(run.id);

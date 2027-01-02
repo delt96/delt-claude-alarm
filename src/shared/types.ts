@@ -107,6 +107,8 @@ export type ChannelMessage =
   | { type: 'flow_run'; run: FlowRun; card: FlowCard; finish?: FinishSummary }
   | ({ type: 'flow_decision'; runId: string } & DecisionInput)
   | { type: 'flow_decision_result'; runId: string; nodeId: string; ok: boolean; error?: string }
+  /** Run id, then attempt id: the contexts of all calls that run now, each time in full. */
+  | { type: 'flow_tokens'; tokens: Record<string, Record<string, number>> }
   /** `pauseAt` comes when the settings changed. */
   | { type: 'flow_config'; pauseAt?: PauseAt }
   | { type: 'language'; setting: LanguageSetting }

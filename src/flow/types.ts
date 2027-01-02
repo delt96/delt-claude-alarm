@@ -136,6 +136,8 @@ export type Attempt = {
   checkpoint: { headBefore?: string; base?: string; commits: string[]; artifactIds: string[] };
   limitBefore?: LimitSnapshot;
   limitAfter?: LimitSnapshot;
+  // Only once the call has ended, and absent when its AI told none.
+  tokens?: CallTokens;
 };
 
 export type ReviewFinding = {

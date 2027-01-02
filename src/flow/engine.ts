@@ -47,7 +47,7 @@ import { TEMP_FILES_RULE, leftFilesOf } from './temp-files.js';
 import { isBlank } from './text.js';
 import { higherTier } from './tiers.js';
 import type {
-  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
+  AgentHandle, Ai, ArtifactRecord, Assignee, Attempt, CallTokens, ConductorEntry, ConductorKind, FlowDefinition, FlowRun, LimitBlock, LimitSnapshot, LimitWait, Opinion,
   Pause, PauseAt, Photo, RepoTarget, ReviewFinding, RoleList, RoleOverride, RunRepo, StepKind, StepNode, StepState, StrayPause, TaskPause, TaskState, ThreadRef, PlanTask, NeedsPause,
 } from './types.js';
 import * as worktreeOps from './worktree.js';
@@ -472,6 +472,8 @@ export class FlowEngine extends EventEmitter {
   // The earliest time a limit wait of each run ends by itself.
   private readonly dueAt = new Map<string, number>();
   private clearTimer: (() => void) | undefined;
+  // Run id, then attempt id. Kept out of the run: a write saves the whole file, and the dashboard takes a new rev for an answer.
+  private readonly contexts = new Map<string, Map<string, number>>();
   private recovering = false;
   private stopped = false;
   private stopping: Promise<void> | null = null;
@@ -3206,6 +3208,8 @@ export class FlowEngine extends EventEmitter {
   ): Promise<CallResult> {
     const { attemptId, used } = sent;
     let result: AgentResult;
+    let tokens: CallTokens | undefined;
+    let ended = false;
     try {
       const photoDir = this.photoDir(this.mustGet(runId));
       result = await this.deps.agent({
@@ -3215,6 +3219,11 @@ export class FlowEngine extends EventEmitter {
         outputSchema: call.outputSchema, timeoutMs: call.timeoutMs ?? TIMEOUT_MS[call.limitKind], signal,
         onProgress: () => {},
         onHandle: (h) => this.recordHandle(runId, nodeId, attemptId, h),
+        onTokens: (told) => {
+          if (ended) return;
+          tokens = told;
+          this.setContext(runId, attemptId, told.context);
+        },
       });
     } catch (err) {
       result = { status: 'failed', text: null, structured: null, error: messageOf(err), threadRef: null, durationMs: 0, terminationConfirmed: false, denied: [] };
@@ -3228,6 +3237,8 @@ export class FlowEngine extends EventEmitter {
     const ranOut = failedPast && after ? limitReached(after, this.deps.now()) : null;
     let counted = false;
     let needs: Attempt['needs'];
+    ended = true;
+    this.setContext(runId, attemptId, undefined);
     // Always written, even for a cancelled or stopped attempt: whether the call ended decides if the run can be cleaned up.
     this.write(runId, (r) => {
       const s = r.steps[nodeId];
@@ -3237,6 +3248,7 @@ export class FlowEngine extends EventEmitter {
       if (a.termination === 'running') a.termination = result.terminationConfirmed ? 'confirmed' : 'unconfirmed';
       if (result.denied.length > 0) a.denied = result.denied;
       if (after) a.limitAfter = after;
+      if (tokens) a.tokens = tokens;
       if (!result.terminationConfirmed) {
         const task = call.lane === undefined ? undefined : s.tasks?.[call.lane];
         (task ?? s).retryBlockedReason = `AI 호출 ${a.no}의 종료를 확인하지 못함`;
@@ -3303,6 +3315,21 @@ export class FlowEngine extends EventEmitter {
   private photosGone(run: FlowRun): PauseBody | null {
     const files = this.deps.photos.missing(run).map((photo) => this.deps.photos.file(run.id, photo));
     return files.length === 0 ? null : { kind: 'failure', error: ['붙인 사진 파일이 없음. 파일을 되돌린 뒤 다시 시도해야 함', ...files].join('\n') };
+  }
+
+  /** Run id, then attempt id: the context of every call that runs now and has told it. */
+  liveTokens(): Record<string, Record<string, number>> {
+    return Object.fromEntries([...this.contexts].map(([runId, calls]) => [runId, Object.fromEntries(calls)]));
+  }
+
+  private setContext(runId: string, attemptId: string, context: number | undefined): void {
+    const calls = this.contexts.get(runId) ?? new Map<string, number>();
+    if (calls.get(attemptId) === context) return;
+    if (context === undefined) calls.delete(attemptId);
+    else calls.set(attemptId, context);
+    if (calls.size > 0) this.contexts.set(runId, calls);
+    else this.contexts.delete(runId);
+    this.emit('tokens');
   }
 
   private recordHandle(runId: string, nodeId: string, attemptId: string, h: AgentHandle): void {
