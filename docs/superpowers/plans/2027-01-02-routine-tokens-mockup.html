@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>작업 루틴 토큰 표시 목업</title>
+<style>
+:root { --ground:#232327; --surface:#1c1c1f; --raised:#2b2b30; --border:#3f3f46; --rule:#323237; --control:#62626b; --text:#f4f4f5; --muted:#a9abb2; --run:#5a97df; --done:#595a62; --todo:#2f2f34; --new:#e3ab35; --new-ink:#1a1200; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--ground); color:var(--text); font:13px/1.5 "Public Sans","Pretendard","Malgun Gothic",sans-serif; padding:28px; }
+main { max-width:1180px; margin:0 auto; }
+h1 { font-size:18px; margin-bottom:4px; }
+.lead { color:var(--muted); margin-bottom:20px; }
+.key { display:inline-block; padding:0 6px; outline:1px dashed var(--new); }
+.cols { display:grid; grid-template-columns:330px minmax(0,1fr); gap:24px; align-items:start; }
+.cols > * { min-width:0; }
+.cap { color:var(--muted); margin-bottom:8px; }
+.panel { background:var(--surface); border:1px solid var(--border); padding:16px 20px; }
+.panel h2 { font-size:14px; font-weight:650; margin-bottom:6px; }
+.num { font-variant-numeric:tabular-nums; }
+.sl { list-style:none; }
+.sl li { display:grid; grid-template-columns:8px minmax(0,1fr) auto; gap:0 10px; padding:7px 0; }
+.sl li + li { border-top:1px solid var(--rule); }
+.mk { width:8px; height:8px; margin-top:6px; background:var(--done); }
+.run .mk { background:var(--run); }
+.todo .mk { background:var(--todo); box-shadow:inset 0 0 0 1px var(--control); }
+.nm { font-weight:550; }
+.todo .nm { font-weight:400; color:var(--muted); }
+.t, .d { color:var(--muted); }
+.d { grid-column:2/-1; }
+.live { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:0 10px; margin-top:4px; padding:2px 4px; outline:1px dashed var(--new); color:var(--muted); }
+.live b { color:var(--text); font-weight:550; }
+.no { display:inline-grid; place-items:center; width:17px; height:17px; border-radius:50%; background:var(--new); color:var(--new-ink); font-size:11px; font-weight:700; vertical-align:middle; }
+table { width:100%; border-collapse:collapse; }
+th { padding:4px 12px 6px 0; border-bottom:1px solid var(--border); color:var(--muted); font-size:12px; font-weight:400; text-align:left; white-space:nowrap; }
+td { padding:7px 12px 7px 0; border-bottom:1px solid var(--rule); white-space:nowrap; }
+td.m { color:var(--muted); }
+.r { text-align:right; }
+th.new, td.new { border-left:1px dashed var(--new); padding-left:10px; }
+th.new + th.new, td.new + td.new { border-left:0; }
+th.new:last-of-type, td.new.end { border-right:1px dashed var(--new); }
+.scroll { overflow-x:auto; }
+.notes { margin-top:24px; }
+.notes li { list-style:none; display:grid; grid-template-columns:17px minmax(0,1fr); gap:10px; padding:8px 0; border-top:1px solid var(--rule); }
+.notes p { color:var(--muted); }
+@media (max-width:860px) { body { padding:16px; } .cols { grid-template-columns:minmax(0,1fr); } }
+</style>
+</head>
+<body>
+<main>
+<h1>작업 루틴 토큰 표시</h1>
+<p class="lead"><span class="key">노란 점선</span>이 새로 생기는 부분입니다. 나머지는 지금 화면 그대로이며, 숫자는 예시입니다.</p>
+<div class="cols">
+  <div>
+    <p class="cap">오른쪽 칸: 루틴을 선택했을 때</p>
+    <div class="panel">
+      <h2>단계</h2>
+      <ol class="sl">
+        <li><span class="mk"></span><span class="nm">설계</span><span class="t num">48분</span><div class="d">opus · 설계 v4</div></li>
+        <li><span class="mk"></span><span class="nm">설계 검토</span><span class="t num">21분</span><div class="d">gpt-6.2-sol</div></li>
+        <li class="run"><span class="mk"></span><span class="nm">구현</span><span class="t num">32분</span>
+          <div class="d">opus 2개 · gpt-6.2-sol 1개
+            <div class="live"><span>T4 · opus <span class="no">1</span></span><b class="num">412k</b></div>
+            <div class="live"><span>T5 · gpt-6.2-sol <span class="no">2</span></span><b class="num">198k</b></div>
+          </div></li>
+        <li class="todo"><span class="mk"></span><span class="nm">구현 검토</span><span></span><div class="d">gpt-6.2-sol</div></li>
+        <li class="todo"><span class="mk"></span><span class="nm">마무리</span><span></span></li>
+      </ol>
+    </div>
+  </div>
+  <div>
+    <p class="cap">단계를 눌렀을 때 열리는 상세 화면의 호출 표</p>
+    <div class="panel">
+      <h2>AI 호출</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>번호</th><th>역할</th><th>모델</th><th>결과</th><th>걸린 시간</th><th class="new r">컨텍스트 <span class="no">3</span></th><th class="new r">출력 <span class="no">4</span></th></tr></thead>
+        <tbody class="num">
+          <tr><td class="m">1</td><td>T1 구현</td><td class="m">opus</td><td>완료</td><td class="m">14분</td><td class="new r">241k</td><td class="new end r">76k</td></tr>
+          <tr><td class="m">2</td><td>T2 구현</td><td class="m">gpt-6.2-sol</td><td>완료</td><td class="m">9분</td><td class="new r">163k</td><td class="new end r">18k</td></tr>
+          <tr><td class="m">3</td><td>T3 구현</td><td class="m">opus</td><td>완료</td><td class="m">11분</td><td class="new r">386k</td><td class="new end r">94k</td></tr>
+          <tr><td class="m">4</td><td>T4 구현</td><td class="m">opus</td><td>진행</td><td class="m">–</td><td class="new r">412k</td><td class="new end r">–</td></tr>
+          <tr><td class="m">5</td><td>T5 구현</td><td class="m">gpt-6.2-sol</td><td>진행</td><td class="m">–</td><td class="new r">198k</td><td class="new end r">–</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+  </div>
+</div>
+<ol class="notes">
+  <li><span class="no">1</span><div>진행 중인 호출의 현재 컨텍스트 크기<p>AI가 응답할 때마다 값을 읽고, 화면은 최대 5초에 한 번 갱신합니다. 호출이 끝나면 이 줄은 사라집니다.</p></div></li>
+  <li><span class="no">2</span><div>동시에 여러 작업을 구현하면 작업마다 한 줄<p>값을 합치지 않습니다. 합친 숫자로는 어느 작업의 컨텍스트가 커졌는지 알 수 없습니다.</p></div></li>
+  <li><span class="no">3</span><div>호출별 컨텍스트 크기<p>진행 중에는 현재 값, 끝난 뒤에는 마지막 값입니다. 세션 목록에 나오는 토큰 수와 같은 기준입니다.</p></div></li>
+  <li><span class="no">4</span><div>호출별 출력 토큰 합계<p>호출이 끝나면 채웁니다. Claude는 실행 중에 정확한 출력 합계를 알려 주지 않습니다.</p></div></li>
+</ol>
+</main>
+</body>
+</html>
