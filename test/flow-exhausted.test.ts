@@ -3,7 +3,8 @@ import './isolate-home.js';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { leftOf } from '../src/flow/kept.js';
-import { LATE_REASON } from '../src/flow/recheck.js';
+import { decisionsAt } from '../src/flow/push-decisions.js';
+import { LATE_REASON, leftAtApproval } from '../src/flow/recheck.js';
 import type { FindingWhy, FlowDefinition, FlowRun, RuledFinding, Ruling } from '../src/flow/types.js';
 import { linearDef, roleOf, setup, type Fixture, type SetupOptions } from './helpers/flow-engine-fixture.js';
 import { implementNode, jobNode, setupJob } from './helpers/flow-job-fixture.js';
@@ -264,4 +265,38 @@ test('a task of an implementation that starts over counts its fixes anew', async
   const run = await fx.until(id, (r) => r.steps.approve.pause !== undefined && r.decisions.length > 1);
   assert.deepEqual(run.steps.implement.taskRework.T1, { count: 2, extra: 1 });
   assert.deepEqual(asked.map((brief) => brief.includes('- extra_rework:')), [true, true]);
+});
+
+// The shape of a routine people use: a conductor, and both reviews before the approval they feed.
+const WHOLE: FlowDefinition = {
+  ...linearDef('whole', [
+    { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+    { id: 'review', kind: 'review', ai: 'codex', review: { reworkTo: 'plan', maxRework: 2 } },
+    { id: 'approve', kind: 'approve', approve: { reworkTo: 'plan' } },
+    implementNode(), { id: 'final', kind: 'review', ai: 'codex', review: { reworkTo: 'implement', maxRework: 2 } }, jobNode('test', false),
+    { id: 'ship', kind: 'approve', approve: { reworkTo: 'implement' } }, jobNode('push', true),
+  ], [['review', 'plan'], ['approve', 'plan'], ['final', 'implement'], ['ship', 'implement']]),
+  conductor: CONDUCTOR,
+};
+
+test('both reviews out of rounds stop the person only at the two approvals, which show what is left', async (t) => {
+  const fx = setupJob(t, { repoIds: ['be'], defs: [WHOLE] });
+  const { asked, rounds } = play(fx, { found: danger });
+  fx.acts.push = () => { fx.pushAll(); };
+  let run = await fx.runTo('review');
+  assert.equal(run.current, 'approve', JSON.stringify(run.steps[run.current!]));
+  assert.equal(run.pauseSeq, 1);
+  assert.deepEqual(leftAtApproval(run, 'approve').map(({ finding }) => finding.title), ['문제 3']);
+
+  await fx.approve(run.id);
+  run = await fx.goOn('test');
+  assert.equal(run.current, 'ship', JSON.stringify(run.steps[run.current!]));
+  assert.equal(run.pauseSeq, 2);
+  assert.deepEqual(decisionsAt(run, 'ship')!.items.map(({ title, ruled }) => [title, ruled?.left]), [['문제 6', true]]);
+
+  await fx.approve(run.id, 'ship');
+  run = await fx.goOn('push');
+  assert.deepEqual([run.status, run.pauseSeq], ['done', 2]);
+  assert.deepEqual([rounds(), asked.length], [6, 2]);
+  assert.deepEqual(logOf(run), [['review', 'to_approval', 'auto'], ['final', 'to_approval', 'auto']]);
 });
