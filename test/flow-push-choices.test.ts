@@ -191,6 +191,20 @@ describe('the choices at the approval of a push', { concurrency: 4 }, () => {
     assert.deepEqual(keptIds(last), ['K2']);
   });
 
+  test('a comment takes along what is left, and choices only themselves', async (t) => {
+    for (const [choices, comment, taken] of [[undefined, '고쳐라', ['토큰이 남음', '파일이 지워짐']], [{ D1: 'fix', D2: 'keep' }, undefined, undefined]] as const) {
+      const fx = setupJob(t, { defs: [REVIEWED] });
+      leftIn(fx, ['토큰이 남음', '파일이 지워짐']);
+      approvalOf(await fx.runTo('test'));
+      await reject(fx, choices, { ...(comment && { comment }), reworkTo: 'implement' });
+      const decision = fx.run().decisions.find(({ action }) => action === 'reject')!;
+      assert.deepEqual(decision.left?.map(({ title }) => title), taken);
+      await fx.stopped();
+      const fix = fx.agent.calls.find((_req, i) => fx.agent.roles()[i] === 'fix')!.brief;
+      assert.equal(fix.includes('# 검토에서 남은 지적'), taken !== undefined);
+    }
+  });
+
   test('a finding of no known repository has no name before it in what the next step is told', async (t) => {
     const fx = setupJob(t, { defs: [REVIEWED] });
     leftIn(fx, ['토큰이 남음']);

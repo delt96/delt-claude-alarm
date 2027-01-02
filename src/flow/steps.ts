@@ -3,7 +3,7 @@ import { jsonFromText, refusedError, type AgentRequest, type AgentResult } from 
 import { CONDUCTOR_SCHEMAS, MAX_CONDUCTOR_EXTRA, conductorExtras, parseBriefAnswer, parseNext, parseRulings, type ConsultResult } from './conductor.js';
 import { mainPath, reviewTargetOf } from './definition.js';
 import { finishReport } from './finish.js';
-import { GUIDE_MARK, GUIDE_RULE, countProblems, findingsText, settleRulings } from './guide.js';
+import { GUIDE_MARK, GUIDE_RULE, countProblems, findingLines, findingsText, settleRulings } from './guide.js';
 import { jobStep } from './job.js';
 import { carriesTo } from './job-rules.js';
 import type { MadeWork } from './job-decisions.js';
@@ -20,7 +20,7 @@ import type { AllowedCommand } from './policy.js';
 import { changeRange, type ChangeRange, type RemoteOps } from './remote.js';
 import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-files.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
-import { FINDING_WHYS, LATE_REASON, RECHECK_RULES, isLate, isRecheck, lateSection, settleLate } from './recheck.js';
+import { FINDING_WHYS, LATE_REASON, RECHECK_RULES, isLate, isRecheck, lateSection, planLeftSection, settleLate } from './recheck.js';
 import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, type HeadRead } from './run-repos.js';
 import { parsePlanTasks, planTaskFormat, wholeAsOneTask } from './tasks.js';
 import { setFilesAside } from './temp-files.js';
@@ -537,6 +537,8 @@ export function inputText(ctx: StepContext, run: FlowRun, allBodies: boolean, { 
   if (notes.length > 0) {
     const comments = notes.map((d) => d.comment).join('\n\n');
     parts.push(`# 반려 의견\n${comments}${comments.includes(GUIDE_MARK) ? `\n\n${GUIDE_RULE}` : ''}`);
+    const left = notes.flatMap((d) => d.left ?? []);
+    if (left.length > 0) parts.push(`# 검토에서 남은 지적\n승인 화면에 함께 보인 지적이다. 반려 의견과 함께 고치고, 둘이 다르면 반려 의견을 따른다.\n${findingLines(left)}`);
   }
   return join(parts);
 }
@@ -1403,7 +1405,7 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
     const left = repoId === undefined || ctx.fresh ? leftover : await leftoverNote(ctx, place);
     const c = await ctx.callAgent({
       roles: implementRoles(node, tier), limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([workHead('implement', place), context, left, placeSection(ctx.run(), place, true), taskSection(task), note, help]), writes: true,
+      brief: join([workHead('implement', place), context, left, placeSection(ctx.run(), place, true), taskSection(task), planLeftSection(ctx.run(), node.id, task), note, help]), writes: true,
       taskId: task.id, repoId, everyRepo: place.everyRepo, cwd: place.worktree,
       ...(typeof headBefore === 'string' && { headBefore }), keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
       // Stopped for something the person had to give, it goes on where it was.
@@ -1635,7 +1637,7 @@ async function implementStep(ctx: StepContext): Promise<StepOutcome> {
   const notes = reworkNotes(run, node.id);
 
   if (loop) {
-    const out = await loopStep(ctx, context);
+    const out = await loopStep(ctx, join([context, planLeftSection(run, node.id)]));
     if (out) return out;
   } else if (wholeFix) {
     const fixedThisPass = run.steps[node.id].attempts.some((a) => !a.side && a.taskId === undefined

@@ -39,6 +39,34 @@ test('a plan shows its reviews and tasks above two rows of buttons', () => {
   fits(screen);
 });
 
+const leftBy = (findings: Array<{ title: string; detail: string; file?: string }>) =>
+  ({ check: { ruled: findings.map((said, i) => ({ id: `K${i + 1}`, finding: { severity: 'important', ...said }, action: 'keep', by: '지휘자', left: true })) } });
+
+test('what the review of a plan left stands before its reviews and tasks', () => {
+  const tasks = [{ id: 'T1', title: '화면', body: '', done: '' }];
+  const artifacts = [doc({ tasks }), reviewDoc('r1', 1, 110, 'reject', 2)];
+  const steps = leftBy([{ title: '<b>순서</b>', detail: '첫 줄\n둘째 줄', file: 'a.ts' }, { title: '오류 처리', detail: '없음' }]);
+  const { html } = drawDoc(runOf({ artifacts, steps }), sheetOf(), '# 계획', START, 'ko');
+  assert.equal(html, `${DOC_HEAD}\n\n<b>고치지 못하고 남은 지적 2건</b>\n· &lt;b&gt;순서&lt;/b&gt; (a.ts)\n  첫 줄 둘째 줄\n· 오류 처리\n  없음\n\n`
+    + '<b>검토</b>\n· 계획 검토 1회차 반려 · 지적 2건\n\n<b>작업 1개</b>\nT1 화면');
+  assert.ok(drawDoc(runOf({ artifacts, steps }), sheetOf(), '', START, 'en').html.includes('<b>Findings left unfixed: 2</b>'));
+});
+
+test('the document is cut before what its review left', () => {
+  const long = Array.from({ length: 600 }, (_, i) => `${i + 1}번째 줄 내용입니다`).join('\n');
+  const tasks = Array.from({ length: 200 }, (_, i) => ({ id: `T${i + 1}`, title: '긴 작업 이름입니다 '.repeat(5), body: '', done: '' }));
+  const detail = '가'.repeat(900);
+  const steps = leftBy([{ title: '하나', detail }, { title: '둘', detail }, { title: '셋', detail }]);
+  for (const work of [doc({ kind: 'doc' }), doc({ tasks })]) {
+    const screen = drawDoc(runOf({ artifacts: [work, reviewDoc('r1', 1, 110, 'reject', 3)], steps }), sheetOf(), long, START, 'ko');
+    assert.equal(screen.html.split(detail).length, 4);
+    assert.ok(screen.html.endsWith('아래 버튼으로 전문을 확인하세요.'));
+    fits(screen);
+  }
+  const many = leftBy(Array.from({ length: 60 }, (_, i) => ({ title: `지적 ${i + 1}`, detail })));
+  for (const markdown of [long, null]) fits(drawDoc(runOf({ artifacts: [doc({ kind: 'doc' }), reviewDoc('r1', 1, 110, 'reject', 60)], steps: many }), sheetOf(), markdown, START, 'ko'));
+});
+
 test('the tasks of a run over several repositories name their repository', () => {
   const tasks = [{ id: 'T1', title: '응답 추가', body: '', done: '', repoId: 'be' }, { id: 'T2', title: '화면', body: '', done: '', repoId: 'fe' }];
   const { html } = drawDoc(runOf({ artifacts: [doc({ tasks })], repoIds: ['be', 'fe'] }), sheetOf(), '', START, 'ko');

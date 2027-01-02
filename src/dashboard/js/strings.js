@@ -215,6 +215,7 @@ export const STRINGS = {
   'dock.jobRepoNote': ['파일이 어떻게 바뀌었는지는 저장되지 않습니다. 폴더를 직접 확인한 뒤 계속하거나 중단하세요', 'How the files changed is not kept. Check the folder yourself, then go on or stop'],
   'dock.repo': ['저장소', 'Repository'],
   'dock.left': ['남은 것', 'Left'],
+  'dock.unfixed': ['고치지 못하고 남은 지적 {n}건', '{n} {n:finding/findings} left unfixed'],
   'dock.leavesAll': ['지휘자가 두기로 한 지적 {kept}건이 더 있습니다. 진행하면 모두 {n}건을 남깁니다', 'The conductor let {kept} more {kept:finding/findings} be. Going on leaves {n} in all'],
   'dock.error': ['오류', 'Error'],
   'dock.reason': ['이유', 'Reason'],

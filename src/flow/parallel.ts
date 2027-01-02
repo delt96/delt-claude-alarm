@@ -1,5 +1,6 @@
 import { logger } from '../shared/logger.js';
 import { openWait, sameRoles, sinceOf } from './limit-wait.js';
+import { planLeftSection } from './recheck.js';
 import { taskReviewOf } from './roles.js';
 import { findRepo, isMultiRepo, readRunHead, readTaskHead } from './run-repos.js';
 import { DEFAULT_MAX_PARALLEL, heldRepos, openAnswers, pickStartable, stepIdle } from './schedule.js';
@@ -231,7 +232,7 @@ async function runTask(ctx: StepContext, tasks: PlanTask[], task: PlanTask, cont
     if (typeof help !== 'string') return help;
     const c = await ctx.callAgent({
       roles, limitKind: 'implement', tier: tier ?? undefined,
-      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskRepoSection(ctx.run(), task.repoId, task.id), taskSection(task), rework, note, help]), writes: true,
+      brief: join([BRIEF_HEAD.implement, context, folderSection(task), taskRepoSection(ctx.run(), task.repoId, task.id), taskSection(task), planLeftSection(ctx.run(), node.id, task), rework, note, help]), writes: true,
       taskId: task.id, repoId: task.repoId, headBefore, cwd: place.worktree, lane: task.id,
       threadRef: sameThread(ctx.run().steps[node.id], task.id), keepThread: true, commitMessage: message, role: 'implement', withAsk: true,
     });

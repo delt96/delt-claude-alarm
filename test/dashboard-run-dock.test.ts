@@ -478,6 +478,27 @@ test('an approval says which review was skipped and why, and opens what the othe
   assert.equal(lastAnswer(page).artifactVersion, 1);
 });
 
+test('what the review of the plan left stands right below the document', async () => {
+  const run = reviewedRun();
+  const facts = (page: any) => [...page.$('#runCards .facts').children].map((el: any) => el.textContent);
+  const before = facts(await openRun(run));
+  const left = (title: string, detail: string) => ({ finding: { severity: 'important' as const, title, detail }, action: 'keep' as const, by: '지휘자' as const, left: true as const });
+  run.steps.check = { ...run.steps.plan, nodeId: 'check', ruled: [
+    left('<b data-evil>order', 'T2 comes <i data-evil>first'), left('no errors', 'x'), { ...left('let be', 'y'), left: undefined },
+  ] };
+  const page = await openRun(run);
+  const shown = facts(page);
+  assert.deepEqual([shown.slice(0, 3), shown.slice(6)], [before.slice(0, 3), before.slice(3)]);
+  assert.deepEqual([shown[3], shown[5]], ['Left', '']);
+  assert.ok(shown[4].startsWith('2 findings left unfixed'), shown[4]);
+  assert.deepEqual([...page.document.querySelectorAll('#runCards .left li')].map((el: any) => el.textContent), [
+    'Important <b data-evil>orderT2 comes <i data-evil>first', 'Important no errorsx',
+  ]);
+  assert.equal(page.document.querySelectorAll('[data-evil]').length, 0);
+  const korean = await openRun(run, { language: 'ko' });
+  assert.ok(facts(korean)[4].startsWith('고치지 못하고 남은 지적 2건'));
+});
+
 test('an approval of an earlier result is titled as one', async () => {
   const run = sddRun();
   Object.assign(run.artifacts[0], { id: 'prior-v1', nodeId: 'prior', kind: 'prior' });

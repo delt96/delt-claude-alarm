@@ -2,6 +2,7 @@ import { mainPath, reviewTargetOf, stepName } from '../flow/definition.js';
 import { canReworkTo, nodesBefore, pushJobAfter, retestJobBefore } from '../flow/job-rules.js';
 import { decisionsAt, jobArtifact, keptForPush, skippedDecisions, type Choices } from '../flow/push-decisions.js';
 import type { PushPreview } from '../flow/push-preview.js';
+import { leftAtApproval } from '../flow/recheck.js';
 import { isMultiRepo, runRepos } from '../flow/run-repos.js';
 import type { FlowRun, JobAnswer, JobDecision, RuledFinding, StepKind } from '../flow/types.js';
 import { hubText, repoLabel, type HubTextKey } from '../shared/hub-text.js';
@@ -82,6 +83,7 @@ export const APPROVAL_TEXT = {
   findings: ['지적 {n}건', 'findings: {n}'],
   reviewSkipped: ['{step} 건너뜀', '{step}: skipped'],
   sentBack: ['내가 되돌림 → {step}', 'You sent it back to {step}'],
+  unfixed: ['고치지 못하고 남은 지적 {n}건', 'Findings left unfixed: {n}'],
   tasks: ['작업 {n}개', 'Tasks: {n}'],
   outline: ['목차', 'Contents'],
   docCut: ['내용이 길어 일부를 생략했습니다. 아래 버튼으로 전문을 확인하세요.', 'Part of it is left out. Use the buttons below to read all of it.'],
@@ -349,6 +351,14 @@ function headings(markdown: string): string[] {
   return found;
 }
 
+function unfixedBlock(run: FlowRun, sheet: ApprovalSheet, language: Language): Block {
+  const left = leftAtApproval(run, sheet.nodeId).map(({ finding }) => finding);
+  const lines = left.flatMap(({ title, detail, file }) => [
+    `· ${flat(title)}${file ? ` (${flat(file)})` : ''}`, ...(flat(detail) ? [`  ${flat(detail)}`] : []),
+  ]);
+  return { title: text(language, 'unfixed', { n: left.length }), lines };
+}
+
 /** The approval of a plan or another document that nothing is pushed after. markdown: null where it could not be read. */
 export function drawDoc(run: FlowRun, sheet: ApprovalSheet, markdown: string | null, view: DocView, language: Language): { html: string; keyboard: Keyboard } {
   const button = buttonOf(sheet);
@@ -380,7 +390,9 @@ export function drawDoc(run: FlowRun, sheet: ApprovalSheet, markdown: string | n
   const note = text(language, 'docCut');
   const unreadable = markdown === null ? text(language, 'noDocument') : undefined;
   const room = LIMIT - note.length - 2 - (unreadable === undefined ? 0 : unreadable.length + 2);
-  const { parts, cut } = fit([head], blocks, room, language);
+  // Before the rest, which is cut first. Room is kept for the mark that says so.
+  const first = fit([head], [unfixedBlock(run, sheet, language)], room - hubText(language, 'cut').length - 2, language);
+  const { parts, cut } = first.cut ? first : fit(first.parts, blocks, room, language);
   let isCut = cut;
   if (markdown !== null && !tasks?.length && outline.length === 0) {
     const used = parts.reduce((sum, part) => sum + visibleLength(part) + 2, 0);

@@ -525,6 +525,7 @@ export type FlowRun = {
     rulings?: Record<string, 'fix' | 'keep'>;
     seen?: Record<string, { head: string; remote: string | null }>;
     photos?: Photo[];
+    left?: ReviewFinding[]; // On a rejection: what the reviews gone back over could not get fixed, which is to be fixed along with the comment.
     artifactId?: string; // On a rejection: the document it is about. Absent in runs saved before it was recorded.
     repeats?: number;
     via?: 'telegram';

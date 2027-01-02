@@ -18,7 +18,7 @@ import {
 } from './job-decisions.js';
 import { approvalBefore, approvalOf, canReworkTo, isPush, mergeReviewerBefore, pushJobAfter, retestJobBefore } from './job-rules.js';
 import { clearMcpFiles } from './job-tools.js';
-import { roundOf, saveRulings } from './kept.js';
+import { leftOf, roundOf, saveRulings } from './kept.js';
 import {
   dropIgnore, dueWaits, isCopiedWait, isSideList, openWait, outOfChecks, overrideFor, putOverride, sameRoles, servingEach, servingRoles, sinceOf, waitLists, type DueWait,
 } from './limit-wait.js';
@@ -1382,7 +1382,9 @@ export class FlowEngine extends EventEmitter {
           dropKept(r, chosen);
           // Before reworkInPlace, which has all that is still left fixed.
           keepChosen(r, chosen);
-          this.reworkInPlace(r, d.nodeId, target!, rejection);
+          const order = mainPath(r.definition);
+          const left = order.slice(order.indexOf(target!), order.indexOf(d.nodeId)).flatMap((id) => leftOf(r.steps[id])).map(({ finding }) => finding);
+          this.reworkInPlace(r, d.nodeId, target!, { ...rejection, ...(left.length > 0 && { left }) });
         }));
         this.deps.photos.dropPending(photos);
         break;

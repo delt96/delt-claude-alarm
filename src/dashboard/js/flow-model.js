@@ -251,6 +251,17 @@ export function fixReworkTo(run, nodeId) {
   return steps.slice(0, steps.indexOf(named)).findLast((id) => nodeOf(run.definition, id).kind === 'implement') ?? named;
 }
 
+// Same rule as leftAtApproval in src/flow/recheck.ts.
+export function leftAtApproval(run, approvalId) {
+  if (pushJobAfter(run.definition, approvalId) !== null) return [];
+  const before = nodesBefore(run.definition, approvalId);
+  const hasActive = (id, test) => run.artifacts.some((a) => a.active && a.nodeId === id && test(a));
+  const work = before.findLastIndex(({ id, kind }) => kind !== 'review' && kind !== 'job' && hasActive(id, (a) => a.kind !== 'prior'));
+  return before.slice(work + 1)
+    .filter((node) => node.kind === 'review' && reviewTargetOf(run.definition, node) === 'artifact' && hasActive(node.id, (a) => a.review?.verdict !== 'skipped'))
+    .flatMap(({ id }) => (run.steps[id]?.ruled ?? []).filter(({ action, left }) => action === 'keep' && left));
+}
+
 // Same numbering as numberRuled in src/flow/kept.ts: an older entry gets its K number only when rulings are saved.
 export function numberKept(step, list = []) {
   let seq = step.keptSeq ?? 0;

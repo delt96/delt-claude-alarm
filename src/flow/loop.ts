@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isRecord } from '../shared/usage-limits.js';
 import { jsonFromText, refusedError } from './agents.js';
 import { stepName } from './definition.js';
+import { findingLines } from './guide.js';
 import type { AllowedCommand } from './policy.js';
 import { changeRange } from './remote.js';
 import { nodeRoles } from './roles.js';
@@ -287,7 +288,7 @@ export async function loopStep(ctx: StepContext, context: string): Promise<StepO
       loop.reworkAt = reworkAt;
       loop.budget = loop.rounds.length + 1;
       // Comments are list text (findingsText) or free text; one line is one thing left.
-      loop.remaining = notes.flatMap((d) => d.comment!.split(/\r?\n/).map((line) => line.replace(/^\s*[-*]\s+/, '').trim()).filter((line) => !isBlank(line)));
+      loop.remaining = notes.flatMap((d) => `${d.comment}\n${findingLines(d.left ?? [])}`.split(/\r?\n/).map((line) => line.replace(/^\s*[-*]\s+/, '').trim()).filter((line) => !isBlank(line)));
       delete loop.done;
     }
   })) return STALE;

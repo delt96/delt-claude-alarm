@@ -1,5 +1,8 @@
 import { mainPath, reviewTargetOf } from './definition.js';
-import type { FindingWhy, FlowRun, ReviewFinding, Ruling } from './types.js';
+import { findingLines } from './guide.js';
+import { nodesBefore, pushJobAfter } from './job-rules.js';
+import { leftOf } from './kept.js';
+import type { FindingWhy, FlowRun, PlanTask, ReviewFinding, RuledFinding, Ruling, StepNode } from './types.js';
 
 export const LATE_REASON = '첫 검토 뒤에 찾은 것';
 export const FINDING_WHYS: readonly FindingWhy[] = ['unfixed', 'caused', 'danger', 'ask', 'other'];
@@ -68,4 +71,46 @@ export function settleLate(findings: ReviewFinding[], rulings: Ruling[]): { find
       return { ...rest, action: 'keep', reason: LATE_REASON };
     }),
   };
+}
+
+// Of a review that was skipped, or whose document was sent back since, what it found is not about what there is now.
+const docReviews = (run: FlowRun, nodes: StepNode[]) => nodes.filter((node) => node.kind === 'review' && reviewTargetOf(run.definition, node) === 'artifact'
+  && run.artifacts.some((a) => a.active && a.nodeId === node.id && a.review?.verdict !== 'skipped'));
+
+/** What the reviews of the document at an approval left. flow-model.js has the same function. */
+export function leftAtApproval(run: FlowRun, approvalId: string): RuledFinding[] {
+  // What is left before a push is among what there is to decide there.
+  if (pushJobAfter(run.definition, approvalId) !== null) return [];
+  const before = nodesBefore(run.definition, approvalId);
+  const isShown = ({ id, kind }: StepNode) => kind !== 'review' && kind !== 'job' && run.artifacts.some((a) => a.active && a.kind !== 'prior' && a.nodeId === id);
+  return docReviews(run, before.slice(before.map(isShown).lastIndexOf(true) + 1)).flatMap(({ id }) => leftOf(run.steps[id]));
+}
+
+const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const RANGE_GOES_ON = '\\s*(?:[-~∼〜～–—]|\\.\\.|부터|to\\b)\\s*[A-Za-z]*\\d';
+
+/** The tasks of the plan a finding names. Empty where it names none, or a range, which can have tasks it does not name. */
+function tasksNamed({ title, detail }: ReviewFinding, ids: string[]): string[] {
+  const text = `${title}\n${detail}`;
+  const has = (id: string, after: string) => new RegExp(`(?<![\\w-])${escaped(id)}${after}`).test(text);
+  return ids.some((id) => has(id, RANGE_GOES_ON)) ? [] : ids.filter((id) => has(id, '(?![\\w-])'));
+}
+
+/** For the brief of an implementation: what the plan reviews left or found late. Without a task, all of it. */
+export function planLeftSection(run: FlowRun, nodeId: string, task?: PlanTask): string {
+  const before = nodesBefore(run.definition, nodeId);
+  const ids = before.flatMap(({ id }) => run.artifacts.filter((a) => a.active && a.kind === 'plan' && a.nodeId === id)).at(-1)?.tasks?.map(({ id }) => id) ?? [];
+  const findings = docReviews(run, before)
+    .flatMap(({ id }) => (run.steps[id].ruled ?? []).filter(({ action, left, finding }) => action === 'keep' && (left || isLate(finding))))
+    .map(({ finding }) => finding)
+    .filter((finding) => {
+      const named = task ? tasksNamed(finding, ids) : [];
+      return named.length === 0 || named.includes(task!.id);
+    });
+  if (findings.length === 0) return '';
+  return [
+    '# 계획 검토에서 남은 것',
+    '계획을 쓴 뒤 고치지 못한 지적이다. 이 작업에 해당하면 구현하면서 반영하고, 반영하지 않았으면 이유를 보고에 적는다.',
+    findingLines(findings),
+  ].join('\n');
 }

@@ -25,6 +25,9 @@ export function findingsText(findings: ReviewFinding[]): string {
   }).join('\n');
 }
 
+/** Without who found them, and each on a line of its own whatever is in it */
+export const findingLines = (findings: ReviewFinding[]): string => findings.map((f) => `- ${sameText(f)}`).join('\n');
+
 /** How many problems the items are about: a duplicate is none of its own, nor is another report of one let be before. */
 export function countProblems(items: RuledItem[]): number {
   return new Set(items.flatMap(({ finding, dupOf, sameAs }) => (dupOf === undefined ? [sameAs ?? finding.id] : []))).size;
