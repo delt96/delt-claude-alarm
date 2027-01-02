@@ -612,3 +612,19 @@ test('abort during a pending thread start ends setup without sending turn/start'
   assert.equal(result.turnEnded, true);
   assert.equal(d.calls('turn/start').length, 0);
 });
+
+const usage = (turnId: string, input: number, output: number, total: number) => ({
+  threadId: THREAD, turnId, tokenUsage: { last: { inputTokens: input, outputTokens: output }, total: { outputTokens: total } },
+});
+
+test('a resumed thread tells the tokens of this turn only', async () => {
+  const seen: unknown[] = [];
+  const d = await startDaemon((dd) => {
+    dd.notify('thread/tokenUsage/updated', usage('turn-0', 16315, 20, 117));
+    dd.notify('thread/tokenUsage/updated', usage('turn-1', 16355, 42, 159));
+    setTimeout(() => dd.notify('thread/tokenUsage/updated', usage('turn-1', 16548, 21, 180)), 10);
+    finishTurn(dd, 'turn-1', 'done', 'completed', null, 30);
+  });
+  await run(d, { threadId: THREAD, onTokens: (t) => seen.push(t) });
+  assert.deepEqual(seen, [{ context: 16355, output: 42 }, { context: 16548, output: 63 }]);
+});

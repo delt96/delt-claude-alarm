@@ -35,6 +35,11 @@ rl.once('line', (line) => {
     step({ state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: {}, output: 'x' } });
     step({ state: 'DONE', step_type: 'agent_response', text_delta: 'done' });
     result({ response: 'done\n' });
+  } else if (scenario === 'tokens') {
+    step({ state: 'ACTIVE', step_type: 'agent_response', text_delta: 'd' });
+    step({ state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 12873, output_tokens: 1153, cache_read_tokens: 0 } });
+    step({ state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 2108, output_tokens: 183, cache_read_tokens: 11941 } });
+    result({ response: 'done' });
   } else if (scenario === 'schema') {
     result({ response: '{"answer":"4"}', structured_output: { answer: '4' } });
   } else if (scenario === 'fail') {

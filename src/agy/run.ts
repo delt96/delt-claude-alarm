@@ -4,6 +4,8 @@ import readline from 'node:readline';
 import { agyCommand } from './command.js';
 import { endProcesses, queryProcesses, treeKiller, type KillTreeFn, type SpawnFn } from '../codex/transport.js';
 import type { RunIo } from '../codex/run.js';
+import { sumTokens } from '../shared/tokens.js';
+import type { CallTokens } from '../flow/types.js';
 
 export interface GeminiRunArgs {
   brief: string;
@@ -123,6 +125,7 @@ export async function runGeminiTask(opts: {
   spawnFn?: (cmd: string, args: string[], o: SpawnOptions) => ChildProcess;
   command?: string;
   progress?: (line: string) => void;
+  onTokens?: (tokens: CallTokens) => void;
   killTree?: KillTreeFn;
   version?: () => Promise<string | null>;
 }): Promise<GeminiRunResult> {
@@ -146,6 +149,7 @@ export async function runGeminiTask(opts: {
   let finalText: string | null = null;
   let structured: unknown = null;
   let usage: unknown = null;
+  let output = 0;
   let sawResult = false;
   let wholeAnswer = false;
   let lastStderr: string | null = null;
@@ -163,6 +167,11 @@ export async function runGeminiTask(opts: {
       conversationId = event.conversation_id ?? conversationId;
     } else if (event?.event === 'step_update') {
       const update = event.step_update ?? {};
+      if (update.step_type === 'agent_response' && update.state === 'DONE') {
+        const context = sumTokens(update.usage?.input_tokens, update.usage?.cache_read_tokens);
+        output += sumTokens(update.usage?.output_tokens) ?? 0;
+        if (context !== undefined) opts.onTokens?.({ context, output });
+      }
       if (update.step_type !== 'tool') return;
       if (update.state === 'ACTIVE') progress(`tool ${update.tool_name}`);
       const denied = deniedStep(update);

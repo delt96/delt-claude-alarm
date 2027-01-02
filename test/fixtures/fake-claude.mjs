@@ -32,6 +32,16 @@ process.stdin.on('end', () => {
       emit({ type: 'assistant', session_id: 'sess-1', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.txt' } }] } });
       result({ permission_denials: [{ tool_name: 'Write', tool_use_id: 'tu-1', tool_input: { file_path: 'x.txt' } }] });
       break;
+    case 'tokens': {
+      const answer = (usage, extra = {}, model = 'claude-opus-5-6') =>
+        emit({ type: 'assistant', session_id: 'sess-1', parent_tool_use_id: null, message: { model, content: [], usage }, ...extra });
+      answer({ input_tokens: 2, cache_creation_input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 20 });
+      answer({ input_tokens: 9000, output_tokens: 1 }, { parent_tool_use_id: 'tu-9' });
+      answer({ input_tokens: 0, output_tokens: 0 }, {}, '<synthetic>');
+      answer({ input_tokens: 2, cache_creation_input_tokens: 10, cache_read_input_tokens: 100, output_tokens: 5 });
+      result({ usage: { output_tokens: 80 } });
+      break;
+    }
     case 'schema':
       result({ structured_output: { verdict: 'pass', findings: [] } });
       break;

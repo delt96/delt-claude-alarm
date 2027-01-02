@@ -4,6 +4,8 @@ import { connectProxy, defaultSpawn, type SpawnFn } from './transport.js';
 import { RpcClient, RpcError, type RpcId } from './rpc.js';
 import { RUN_THREAD_SOURCE, finalAnswer, type AgentMessage } from './mapping.js';
 import { CHANNEL_SERVER_VERSION } from '../shared/constants.js';
+import { sumTokens } from '../shared/tokens.js';
+import type { CallTokens } from '../flow/types.js';
 
 export interface CodexRunOptions {
   brief: string;
@@ -25,6 +27,7 @@ export interface CodexRunOptions {
   spawnFn?: SpawnFn;
   progress?: (line: string) => void;
   onTurn?: (ids: { threadId: string; turnId: string }) => void;
+  onTokens?: (tokens: CallTokens) => void;
 }
 
 export type CodexRunStatus = 'completed' | 'failed' | 'interrupted' | 'timedOut';
@@ -199,6 +202,17 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     // Only the turn/start reply names this turn, so completions seen before it are kept rather than dropped.
     const completions = new Map<string, Turn>();
     let ownTurnId: string | undefined;
+    // A resumed thread repeats the counts of its earlier turns before the reply, so those wait for the turn id as well.
+    const earlyUsage: any[] = [];
+    let outputBefore: number | undefined;
+    const tellTokens = ({ turnId, tokenUsage }: any) => {
+      if (turnId !== ownTurnId) return;
+      const context = sumTokens(tokenUsage?.last?.inputTokens);
+      if (context === undefined) return;
+      const total = sumTokens(tokenUsage.total?.outputTokens);
+      if (total !== undefined) outputBefore ??= total - (sumTokens(tokenUsage.last.outputTokens) ?? 0);
+      opts.onTokens?.({ context, ...(total !== undefined && { output: total - outputBefore! }) });
+    };
     const approvals: ApprovalRecord[] = [];
     const waiting = new Map<RpcId, ApprovalRecord>();
     let finish!: (turn: Turn) => void;
@@ -229,6 +243,9 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
           record.outcome = 'answered-elsewhere';
           progress(`approval answered elsewhere: ${record.kind}`);
         }
+      } else if (method === 'thread/tokenUsage/updated') {
+        if (ownTurnId === undefined) earlyUsage.push(params);
+        else tellTokens(params);
       } else if (method === 'turn/completed') {
         const done = params.turn as Turn | undefined;
         if (!done) return;
@@ -280,6 +297,7 @@ export async function runCodexTask(opts: CodexRunOptions): Promise<CodexRunResul
     }
     const turnId = turn.id;
     ownTurnId = turnId;
+    earlyUsage.forEach(tellTokens);
     const early = completions.get(turnId);
     if (early) finish(early);
     try {

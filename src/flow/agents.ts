@@ -24,8 +24,9 @@ import {
 } from '../codex/transport.js';
 import { CHANNEL_SERVER_VERSION } from '../shared/constants.js';
 import { logger } from '../shared/logger.js';
+import { sumTokens } from '../shared/tokens.js';
 import { FlowPolicy, type SwitchableAi } from './policy.js';
-import type { AgentHandle, Ai } from './types.js';
+import type { AgentHandle, Ai, CallTokens } from './types.js';
 
 export interface AgentRequest {
   ai: Ai;
@@ -44,6 +45,8 @@ export interface AgentRequest {
   signal: AbortSignal;
   onProgress: (line: string) => void;
   onHandle: (h: AgentHandle) => void;
+  /** Told after every answer, each time with all that is known so far. */
+  onTokens?: (tokens: CallTokens) => void;
 }
 
 export interface AgentResult {
@@ -302,6 +305,16 @@ function emitter(req: AgentRequest, handles: AgentHandle[]) {
   };
 }
 
+function tokenTeller(req: AgentRequest) {
+  return (tokens: CallTokens) => {
+    try {
+      req.onTokens?.(tokens);
+    } catch (err) {
+      logger.warn(`flow onTokens failed: ${messageOf(err)}`);
+    }
+  };
+}
+
 async function reportProcess(child: ChildProcess, query: ProcessQueryFn, emit: (h: AgentHandle) => void): Promise<void> {
   const pid = child.pid;
   if (pid === undefined) return;
@@ -333,6 +346,7 @@ async function runCodexAgent(req: AgentRequest, d: Resolved): Promise<AgentResul
       progress: req.onProgress,
       timeoutMs: req.timeoutMs,
       onTurn: (ids) => emit({ kind: 'codex-turn', ...ids }),
+      onTokens: tokenTeller(req),
     });
     return {
       status: r.status,
@@ -387,6 +401,7 @@ async function runGeminiAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
       timeoutMs: req.timeoutMs,
       signal: req.signal,
       progress: req.onProgress,
+      onTokens: tokenTeller(req),
       spawnFn: (cmd, spawnArgs, opts) => {
         const child = spawn(cmd, spawnArgs, opts);
         reports.push(reportProcess(child, d.query, emit));
@@ -498,6 +513,8 @@ async function runClaudeAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
   const report = reportProcess(child, d.query, emit);
   void d.killTree.track?.(child)?.catch(() => {});
 
+  const tellTokens = tokenTeller(req);
+  let context: number | undefined;
   let init: any = null;
   let result: any = null;
   let notJson: string | null = null;
@@ -535,9 +552,18 @@ async function runClaudeAgent(req: AgentRequest, d: Resolved): Promise<AgentResu
         req.onProgress(`session ${event.session_id}`);
       }
     } else if (event?.type === 'assistant') {
+      const { usage, model } = event.message ?? {};
+      // A subagent has a context of its own, and the messages Claude Code makes itself count nothing.
+      const size = event.parent_tool_use_id || model === '<synthetic>'
+        ? undefined
+        : sumTokens(usage?.input_tokens, usage?.cache_read_input_tokens, usage?.cache_creation_input_tokens);
+      if (size !== undefined) tellTokens({ context: (context = size) });
       for (const block of event.message?.content ?? []) if (block?.type === 'tool_use') req.onProgress(`tool ${block.name}`);
     } else if (event?.type === 'result') {
       result = event;
+      // The output counts of the assistant events are taken midway and add up to too little.
+      const output = sumTokens(event.usage?.output_tokens);
+      if (output !== undefined) tellTokens({ ...(context !== undefined && { context }), output });
     }
   });
   readline.createInterface({ input: child.stderr! }).on('line', (line) => {

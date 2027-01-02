@@ -203,3 +203,9 @@ test('geminiRunFromCli exit codes', async () => {
   assert.equal(await geminiRunFromCli(['--brief', '-'], enoent), 2);
   assert.match(enoent.stderr, /gemini run: could not start agy: spawn agy ENOENT/);
 });
+
+test('the tokens of every answer are told while agy runs', async () => {
+  const seen: unknown[] = [];
+  await runGeminiTask({ ...base, spawnFn: fakeSpawn('tokens'), onTokens: (t) => seen.push(t) });
+  assert.deepEqual(seen, [{ context: 12873, output: 1153 }, { context: 14049, output: 1336 }]);
+});

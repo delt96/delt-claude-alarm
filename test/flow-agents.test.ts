@@ -11,7 +11,7 @@ import { agyRunArgs, type GeminiRunResult, type runGeminiTask } from '../src/agy
 import { runCodexTask, type CodexRunOptions, type CodexRunResult } from '../src/codex/run.js';
 import type { KillTreeFn, ProcessIdentity, ProcessSnapshot, treeKiller } from '../src/codex/transport.js';
 import { AGENT_CAPS, codexDaemonStateOf, confirmEnded, endHandle, makeAgentRunner, processTreeKiller, spawnClaudeProcess, type AgentRequest } from '../src/flow/agents.js';
-import type { AgentHandle } from '../src/flow/types.js';
+import type { AgentHandle, CallTokens } from '../src/flow/types.js';
 import { FakeDaemon, until } from './helpers/fake-codex-daemon.js';
 
 const FAKE_CLAUDE = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
@@ -710,4 +710,30 @@ test('endHandle interrupts a Codex turn through the daemon', async () => {
   const requests: Array<[string, unknown]> = [];
   await endHandle({ kind: 'codex-turn', threadId: 'th-1', turnId: 'turn-2' }, { codexRequest: async (method, params) => { requests.push([method, params]); return {}; } });
   assert.deepEqual(requests, [['turn/interrupt', { threadId: 'th-1', turnId: 'turn-2' }]]);
+});
+
+test('a Claude call tells the size of its own context after every answer, and its output at the end', async () => {
+  const { runner } = claudeRunner('tokens');
+  const seen: CallTokens[] = [];
+  const [req] = request({ ai: 'claude', model: 'opus', onTokens: (t) => seen.push(t) });
+  assert.equal((await runner(req)).status, 'completed');
+  assert.deepEqual(seen, [{ context: 102 }, { context: 112 }, { context: 112, output: 80 }]);
+});
+
+test('a call goes on when onTokens throws', async () => {
+  const codex = fakeCodex(async (opts) => {
+    opts.onTokens?.({ context: 1 });
+    return codexResult();
+  });
+  const gemini = fakeGemini(async (opts) => {
+    opts.onTokens?.({ context: 1 });
+    return geminiResult();
+  });
+  const { runner } = claudeRunner('tokens', { runCodex: codex.fn, runGemini: gemini.fn });
+  for (const ai of ['claude', 'codex', 'gemini'] as const) {
+    let told = 0;
+    const [req] = request({ ai, model: 'm', onTokens: () => { told++; throw new Error('x'); } });
+    assert.equal((await runner(req)).status, 'completed', ai);
+    assert.ok(told > 0, ai);
+  }
 });

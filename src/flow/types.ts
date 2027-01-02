@@ -85,6 +85,9 @@ export type LimitAuto = { checks: number; lastAt?: number; off?: true };
 // A person's choice for one role list of a step, kept until the run ends. use stands in only while the list itself is over its limit.
 export type RoleOverride = { roles: RoleList; use?: Assignee; ignoreLimit?: true; by: 'person'; at: number };
 
+/** context: the input of the last answer with what came from the cache. output: of the whole call. */
+export type CallTokens = { context?: number; output?: number };
+
 export type AttemptRole = 'implement' | 'review' | 'fix' | 'conductor' | 'helper' | 'judge';
 
 // commits: what this call left in the repository, kept apart because a hash means nothing in another one.
