@@ -247,6 +247,13 @@ test('a failed judgment says so and suggests nothing', () => {
   assert.deepEqual(labels(failed), [['하나씩 고르기', '모두 둠']]);
 });
 
+test('a failed judgment says so beside a late finding, which stays kept unless it is picked', () => {
+  const failed = rulingSheet(runWith(FINDINGS, FINDINGS.map(({ id }, i): Ruling => (i === 0
+    ? { id: id!, action: 'keep', reason: '첫 검토 뒤에 찾은 것', unasked: true } : { id: id!, action: 'ask', reason: '' }))), SPOT, TOKEN, 'ko')!;
+  assert.match(html(failed), /\n지적 3건\n지휘자가 판정하지 못했습니다\n/);
+  assert.deepEqual(suggested(failed), { F1: 'keep' });
+});
+
 const SAVED = {
   nodeId: 'review', round: 4, items: [{ id: 'F5' }, { id: 'F9', dupOf: 'F5' }, { id: 'F10' }], repeats: REPEATS, picks: {} as RulingPicks,
 };

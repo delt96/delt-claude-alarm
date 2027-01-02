@@ -159,12 +159,12 @@ export async function reviewMerges(ctx: StepContext, repos: RepoAt[]): Promise<S
     return checkFailed(`AI 작업의 변경을 읽지 못함: ${messageOf(err)}`);
   }
   const { head, brief, where, files } = input;
-  const schema = schemaFor(isRecheck(ctx.run(), node.id));
-  const round = await reviewRound(ctx, '', reviewersOf(reviewer), 'full', head, brief, schema, placeOf(ctx), undefined, files && [files.folder])
+  const again = isRecheck(ctx.run(), node.id);
+  const round = await reviewRound(ctx, '', reviewersOf(reviewer), 'full', head, brief, schemaFor(again), placeOf(ctx), undefined, files && [files.folder])
     .finally(() => files?.remove());
   if ('outcome' in round) return round.outcome;
   const found = roundVerdict(ctx, round.results);
-  const ruled = await ruleReview(ctx, found, where);
+  const ruled = await ruleReview(ctx, found, where, again);
   if (!ruled) return STALE;
   if ('stop' in ruled) return ruled.stop;
   const { fix, problems, save } = ruled;

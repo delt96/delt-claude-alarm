@@ -2,9 +2,10 @@
 import './isolate-home.js';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { isUnjudged } from '../src/flow/kept.js';
 import { LATE_REASON, RECHECK_RULES, isRecheck } from '../src/flow/recheck.js';
 import { RECHECK_SCHEMA, REVIEW_SCHEMA, parseReview } from '../src/flow/steps.js';
-import type { FindingWhy, FlowDefinition, FlowRun, Ruling } from '../src/flow/types.js';
+import type { FindingWhy, FlowDefinition, FlowRun, RuledFinding, Ruling } from '../src/flow/types.js';
 import { emptyStep, linearDef, roleOf, setup, type Fixture } from './helpers/flow-engine-fixture.js';
 import { REVIEWED, approvalOf, docOf, playMergeReviews, setupJob, solve } from './helpers/flow-job-fixture.js';
 import { found, rulingsText } from './helpers/repeat-findings.js';
@@ -134,6 +135,28 @@ test('a rejection without findings passes the second time', async (t) => {
   }
 });
 
+test('a look at only the fix that rejects without findings still sends the task back', async (t) => {
+  for (const conducted of [false, true]) {
+    const def: FlowDefinition = {
+      ...linearDef('fix-only', [
+        { id: 'plan', kind: 'write', ai: 'claude', write: { plan: true } },
+        { id: 'implement', kind: 'implement', ai: 'codex', implement: { mode: 'sequential', taskReview: { reviewers: [[{ ai: 'codex' }]], recheck: [{ ai: 'codex' }] } } as never },
+      ]),
+      ...(conducted && { conductor: { roles: [{ ai: 'claude' }] } }),
+    };
+    const fx = setup(t, { defs: [def] });
+    const answers = [FIRST.findings, []];
+    fx.agent.script = (req, role) => {
+      const findings = role === 'review' ? answers.shift() : undefined;
+      if (findings) return { structured: { verdict: 'reject', findings } };
+      return req.brief.includes('리뷰 지적 판정') ? rulingsText({ id: 'F1', action: 'fix' }) : undefined;
+    };
+    const { id } = await fx.start({ defId: def.id });
+    const run = await fx.until(id, (r) => r.status === 'done');
+    assert.equal(run.steps.implement.taskRework.T1.count, 2);
+  }
+});
+
 test('one danger sends it back with the others let be', async (t) => {
   const { fx, run } = await play(t, [FIRST, { findings: [kind('위험한 것', 'danger'), kind('나중 것', 'other', 'important')] }], routine(false));
   assert.equal(run.steps.review.reworkCount, 2);
@@ -204,6 +227,38 @@ test('a conductor that fails leaves an important late one to the person', async 
   const pause = run.steps.review.pause!;
   assert.ok(pause.kind === 'conductor_ask');
   assert.deepEqual(pause.rulings.map(({ action }) => action), ['ask']);
+});
+
+test('a stop over a failed conductor reads as unjudged though a minor late one is let be', async (t) => {
+  const { fx, id, run } = await play(t, [FIRST, { findings: [kind('작은 것', 'other'), kind('고장 난 것', 'caused')] }], routine(true));
+  const pause = run.steps.review.pause!;
+  assert.ok(pause.kind === 'conductor_ask');
+  assert.deepEqual(pause.rulings.map(({ action }) => action), ['keep', 'ask']);
+  assert.equal(isUnjudged(pause.rulings), true);
+  await fx.engine.decide(id, { nodeId: 'review', visit: pause.visit, action: 'rule_findings', rulings: { F1: 'keep', F2: 'keep' } });
+  const done = await fx.until(id, (r) => r.status === 'done');
+  assert.deepEqual(ruledOf(done).map(([title, action]) => [title, action]), [['작은 것', 'keep'], ['고장 난 것', 'keep']]);
+});
+
+test('a late one with a new fact about one let be before leaves who let it be and why', async (t) => {
+  const kept: RuledFinding = { id: 'K1', finding: { severity: 'minor', title: '둔 것', detail: '둔 것 내용' }, action: 'keep', reason: '범위 밖', by: '사람', rounds: [1] };
+  for (const action of ['fix', 'ask'] as const) {
+    const def = routine(true);
+    const fx = setup(t, { defs: [def] });
+    let reviews = 0;
+    fx.agent.script = (req, role) => {
+      if (role === 'review' && ++reviews <= 2) {
+        if (reviews === 2) fx.store.update(fx.store.list()[0].id, (r) => { Object.assign(r.steps.review, { ruled: [structuredClone(kept)], keptSeq: 1 }); });
+        return { structured: { verdict: 'reject', findings: reviews === 1 ? FIRST.findings : [kind('다르게 적은 것', 'other', 'important')] } };
+      }
+      if (!req.brief.includes('리뷰 지적 판정')) return undefined;
+      return rulingsText(reviews === 1 ? { id: 'F1', action: 'fix' } : { id: 'F1', action, sameAs: 'K1', changed: '새 사실' });
+    };
+    const { id } = await fx.start({ defId: def.id });
+    const run = await fx.until(id, settled);
+    assert.equal(run.status, 'done', action);
+    assert.deepEqual(run.steps.review.ruled, [{ ...kept, rounds: [1, 2] }], action);
+  }
 });
 
 test('a late one that stands for one that may be sent back is fixed', async (t) => {

@@ -81,6 +81,7 @@ test('a wait for a ruling says the round and how many are new', () => {
   assert.deepEqual(asked(rulings).ruling, { visit: 7, round: 4, fresh: 2, repeats: 2 });
   assert.deepEqual(asked(findings.map(({ id }) => ({ id, action: 'ask', reason: '' }))).ruling,
     { visit: 7, round: 4, fresh: 4, repeats: 0, unjudged: true });
+  assert.equal(asked(findings.map(({ id }, i) => (i === 0 ? { id, action: 'keep', reason: 'r', unasked: true } : { id, action: 'ask', reason: '' }))).ruling?.unjudged, true);
   assert.equal(flowCard(stopped({ visit: 9, kind: 'failure', error: 'x' })).waits[0].ruling, undefined);
 });
 

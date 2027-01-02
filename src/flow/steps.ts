@@ -408,13 +408,13 @@ export async function judgeFindings(
 }
 
 // What a review's verdict leaves to fix, how many problems it found and what saves its rulings, or the question that stops it for the person.
+// again: of a second review that was told what it may send back, which a look at only the fix is not.
 // null: the step is no longer live.
 export async function ruleReview(
-  ctx: StepContext, { verdict, findings }: ReturnType<typeof mergeVerdicts>, where: string, taskId?: string, lane?: string,
+  ctx: StepContext, { verdict, findings }: ReturnType<typeof mergeVerdicts>, where: string, again: boolean, taskId?: string, lane?: string,
 ): Promise<{ stop: StepOutcome } | { fix: ReviewFinding[] | null; problems: number; save: SaveRulings } | null> {
   const round = roundOf(ctx.run(), ctx.node.id, taskId);
   const saving = (items: RuledItem[], by: RuledFinding['by']): SaveRulings => (step) => saveRulings(step, { items, by, round, taskId });
-  const again = isRecheck(ctx.run(), ctx.node.id, taskId);
   // Named by its K number, one let be before keeps the reason it has.
   const letBe = (finding: ReviewFinding) => {
     const sameAs = keptAs(ctx.run().steps[ctx.node.id], finding, taskId);
@@ -435,7 +435,7 @@ export async function ruleReview(
   const named = new Map(judged?.findings.map((finding) => [finding.id, finding]));
   const all = findings.map((finding) => named.get(finding.id) ?? finding);
   const ids = findings.map(({ id }) => id);
-  const rulings = [...late.map((finding): Ruling => ({ id: finding.id!, ...letBe(finding) })), ...(judged?.rulings ?? [])]
+  const rulings = [...late.map((finding): Ruling => ({ id: finding.id!, ...letBe(finding), unasked: true })), ...(judged?.rulings ?? [])]
     .sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
   if (judged?.ask) {
     const pause: PauseBody = { kind: 'conductor_ask', findings: all, rulings, summary: judged.summary, ...(taskId !== undefined && { taskId }) };
@@ -1254,11 +1254,11 @@ export async function reviewTask(
     const { brief, files } = text;
     // The folder around the repositories, unless the call runs there anyway.
     const readDirs = [...(place.repoId === undefined ? [] : [ctx.worktree]), ...(files ? [files.folder] : [])];
-    const schema = schemaFor(!scoped && isRecheck(ctx.run(), nodeId, task.id));
-    const round = await reviewRound(ctx, task.id, reviewers, scoped ? 'recheck' : 'full', head, brief, schema, place, task.id, readDirs)
+    const again = !scoped && isRecheck(ctx.run(), nodeId, task.id);
+    const round = await reviewRound(ctx, task.id, reviewers, scoped ? 'recheck' : 'full', head, brief, schemaFor(again), place, task.id, readDirs)
       .finally(() => files?.remove());
     if ('outcome' in round) return round.outcome;
-    const ruled = await ruleReview(ctx, mergeVerdicts(round.results), `# 작업 ${task.id}: ${task.title}`, task.id, place.lane);
+    const ruled = await ruleReview(ctx, mergeVerdicts(round.results), `# 작업 ${task.id}: ${task.title}`, again, task.id, place.lane);
     if (!ruled) return STALE;
     // A conductor_ask keeps the round; a fix the person rules clears it when the fix starts (step 1 above).
     if ('stop' in ruled) return ruled.stop;
@@ -1763,8 +1763,8 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   if ('type' in input) return input;
   const reviewers = reviewersOf(node);
   const { files } = input;
-  const schema = schemaFor(isRecheck(ctx.run(), node.id));
-  const round = await reviewRound(ctx, '', reviewers, 'full', input.head, input.brief, schema, { worktree: ctx.worktree }, undefined, files && [files.folder])
+  const again = isRecheck(ctx.run(), node.id);
+  const round = await reviewRound(ctx, '', reviewers, 'full', input.head, input.brief, schemaFor(again), { worktree: ctx.worktree }, undefined, files && [files.folder])
     .finally(() => files?.remove());
   if ('outcome' in round) return round.outcome;
   const { results } = round;
@@ -1779,7 +1779,7 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
     const round = roundOf(ctx.run(), node.id);
     return { type: 'done', save: (step) => saveRulings(step, { items: [], by: '검토자', round }) };
   }
-  const ruled = await ruleReview(ctx, verdict, input.where);
+  const ruled = await ruleReview(ctx, verdict, input.where, again);
   if (!ruled) return STALE;
   if ('stop' in ruled) return ruled.stop;
   const { fix, save } = ruled;

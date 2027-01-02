@@ -37,7 +37,8 @@ export function repeatCount(rulings: Ruling[], picks?: Record<string, 'fix' | 'k
 }
 
 export function isUnjudged(rulings: Ruling[]): boolean {
-  return rulings.length > 0 && rulings.every((r) => r.action === 'ask' && isBlank(r.reason));
+  const asked = rulings.filter((r) => !r.unasked);
+  return asked.length > 0 && asked.every((r) => r.action === 'ask' && isBlank(r.reason));
 }
 
 const listOf = (step: StepState, taskId?: string) => (taskId === undefined ? step.ruled : step.taskRuled?.[taskId]);

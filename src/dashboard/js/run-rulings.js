@@ -16,7 +16,8 @@ function isRepeat(rulings, id) {
 
 export function splitRulings({ findings, rulings }) {
   const repeats = findings.filter(({ id }) => isRepeat(rulings, id));
-  const unjudged = rulings.length > 0 && rulings.every(({ action, reason }) => action === 'ask' && !reason?.trim());
+  const asked = rulings.filter(({ unasked }) => !unasked);
+  const unjudged = asked.length > 0 && asked.every(({ action, reason }) => action === 'ask' && !reason?.trim());
   return { fresh: findings.filter((finding) => !repeats.includes(finding)), repeats, unjudged };
 }
 

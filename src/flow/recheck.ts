@@ -61,6 +61,11 @@ export function settleLate(findings: ReviewFinding[], rulings: Ruling[]): { find
   const late = new Set(settled.filter(isLate).map(({ id }) => id));
   return {
     findings: settled,
-    rulings: rulings.map((ruling) => (late.has(ruling.id) && ruling.action !== 'keep' ? { ...ruling, action: 'keep', reason: LATE_REASON } : ruling)),
+    rulings: rulings.map((ruling): Ruling => {
+      if (!late.has(ruling.id) || ruling.action === 'keep') return ruling;
+      // With changed, saving would replace who let the earlier one be and why.
+      const { changed: _changed, ...rest } = ruling;
+      return { ...rest, action: 'keep', reason: LATE_REASON };
+    }),
   };
 }

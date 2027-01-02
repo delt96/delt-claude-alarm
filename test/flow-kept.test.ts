@@ -57,6 +57,8 @@ test('a repeat is told by its representative and counted as far as it stays kept
   assert.equal(isUnjudged([r('F1'), r('F2', { reason: ' ' })]), true);
   assert.equal(isUnjudged([r('F1', { reason: '무엇으로 할지' })]), false);
   assert.equal(isUnjudged([]), false);
+  const late = r('F2', { action: 'keep', reason: '첫 검토 뒤에 찾은 것', unasked: true });
+  assert.deepEqual([[r('F1'), late], [r('F1', { reason: '무엇으로 할지' }), late], [late]].map(isUnjudged), [true, false, false]);
 });
 
 test('a K entry that one finding repeats and another fixes is dropped', () => {

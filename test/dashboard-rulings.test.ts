@@ -205,6 +205,17 @@ test('a conductor that failed shows everything under the old title', async () =>
   assert.equal(all(page, '.q').length, 0);
 });
 
+test('a conductor that failed is told beside a late finding, which is kept unless the person picks fix', async () => {
+  const late: Ruling = { id: 'F1', action: 'keep', reason: '첫 검토 뒤에 찾은 것', unasked: true };
+  const page = await openRun(ruling(asking([late, { id: 'F2', action: 'ask', reason: '' }], [findingOf('F1'), findingOf('F2')])));
+  assert.equal(page.$('#runWaitTitle').textContent, 'Decide on the findings of Final review');
+  assert.equal(rowOf(page, 'F1').querySelector('[data-rule="keep"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(send(page).disabled, true);
+  await press(page, rowOf(page, 'F2').querySelector('[data-rule="fix"]'));
+  await press(page, send(page));
+  assert.deepEqual(sentRulings(page), [{ F1: 'keep', F2: 'fix' }]);
+});
+
 test('a stop saved before the update looks as before', async () => {
   const rulings: Ruling[] = [{ id: 'F1', action: 'fix', reason: 'It loses text' }, { id: 'F2', action: 'keep', reason: 'A matter of taste', dupOf: 'F1' }];
   const run = ruling(asking(rulings, [findingOf('F1'), findingOf('F2')]));

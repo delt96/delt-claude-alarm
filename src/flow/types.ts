@@ -151,8 +151,10 @@ export type ReviewFinding = {
 };
 // dupOf identifies the representative finding of a duplicate.
 // sameAs: the K number of a finding let be before. changed: what has been learned since.
-// why: the kind the conductor gives a finding in place of the reviewer's.
-export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string; sameAs?: string; changed?: string; why?: 'danger' | 'ask' };
+// why: the kind the conductor gives a finding in place of the reviewer's. unasked: the hub let it be without asking the conductor.
+export type Ruling = {
+  id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string; sameAs?: string; changed?: string; why?: 'danger' | 'ask'; unasked?: true;
+};
 export type RuledFinding = {
   finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; by: '지휘자' | '사람' | '검토자';
   id?: string; // K number; kept findings only.
