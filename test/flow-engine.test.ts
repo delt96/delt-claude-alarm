@@ -2196,7 +2196,7 @@ test('a legacy reviewEach keeps two rounds on the same thread', async (t) => {
   const reviews = callsOfRole(fx, 'review').filter((req) => req.brief.includes('# 작업 T1:'));
   assert.equal(reviews.length, 3);
   for (const req of reviews) {
-    assert.ok(!req.brief.includes('# 재검토'));
+    assert.ok(!req.brief.includes('# 재검토\n'));
     assert.match(req.brief, /# 작업별 리뷰/);
   }
 });

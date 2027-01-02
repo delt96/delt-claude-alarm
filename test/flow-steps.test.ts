@@ -2067,7 +2067,7 @@ test('a document that comes back is reviewed with what was decided about it', as
   assert.equal(rounds.length, 3);
   assert.doesNotMatch(rounds[0], /# 앞선 검토/);
   assert.match(rounds[1], /## 고치기로 한 지적\n고쳐졌는지, 고치는 방향이 적혀 있으면 그대로 했는지 먼저 확인한다\..*\n- \[critical\] 잠금 없음: .* \(고치는 방향: 꼭 필요함\)/);
-  assert.match(rounds[1], /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: .* \(이유: 이번 범위 밖\)\n\n# 답 형식/);
+  assert.match(rounds[1], /## 그대로 두기로 한 지적\n.*\n- \[minor\] 옛 스크립트: .* \(이유: 이번 범위 밖\)\n\n# 재검토에서 반려할 수 있는 것/);
   assert.match(rounds[2], /옛 스크립트/, 'a kept finding stays known in every later round');
   assert.match(rounds[2], /- \[important\] 빠진 필드/);
   assert.doesNotMatch(rounds[2], /잠금 없음/);
@@ -2081,7 +2081,7 @@ test('the ruling of a person is handed on too', async (t) => {
   await fx.pauseOf(id, 'approve');
   const rounds = reviewBriefs(fx);
   // The lock is a duplicate of the script that is to be fixed, so it goes along with it and is not kept.
-  assert.match(rounds[1], /## 고치기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다 \(같은 문제를 적은 다른 지적: \[critical\] 잠금 없음: 두 창이 함께 쓴다\)\n\n# 답 형식/);
+  assert.match(rounds[1], /## 고치기로 한 지적\n.*\n- \[minor\] 옛 스크립트: 아직 옛 경로를 쓴다 \(같은 문제를 적은 다른 지적: \[critical\] 잠금 없음: 두 창이 함께 쓴다\)\n\n# 재검토에서 반려할 수 있는 것/);
   assert.deepEqual(fx.get(id).steps.check.ruled, []);
 
   const kept = await startPlanReview(t, { conductor: true, askFirst: true });
@@ -2333,7 +2333,8 @@ function digests(root: string, runId: string, calls: AgentRequest[]): string[] {
   // Added since cd5ba74 for every run alike.
   const TASK_FOLDER = /\n\n# 바뀐 코드가 있는 폴더\n.*\n(.*)/;
   const asBefore = (brief: string) => brief.replace(`\n\n${TEMP_FILES_RULE}`, '').replace(TASK_FOLDER, '')
-    .replace('판정하기 전에 지적이 가리키는 코드를 읽고 맞는지 확인한다. 읽지 못한 것이 있으면 무엇을 읽지 못했는지 summary에 적는다.\n\n', '');
+    .replace('판정하기 전에 지적이 가리키는 코드를 읽고 맞는지 확인한다. 읽지 못한 것이 있으면 무엇을 읽지 못했는지 summary에 적는다.\n\n', '')
+    .replace(',"why":"danger" 또는 "ask" 또는 빈 문자열', '').replace(/\nwhy에는 물음의 .*/, '');
   const dirsBefore = ({ brief, readDirs }: AgentRequest) => readDirs.filter((dir) => dir !== TASK_FOLDER.exec(brief)?.[1]);
   return calls.map((req) => createHash('sha256').update(JSON.stringify([plain(asBefore(req.brief)), dirsBefore(req).map(plain)])).digest('hex').slice(0, 12));
 }

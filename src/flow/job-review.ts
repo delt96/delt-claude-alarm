@@ -4,12 +4,13 @@ import { isPush, mergeReviewerBefore, seenAtApproval } from './job-rules.js';
 import type { RepoAt } from './job.js';
 import { COMMITS_LISTED } from './job-result.js';
 import { earlierSection } from './kept.js';
+import { isRecheck } from './recheck.js';
 import type { MergeEdit } from './remote.js';
 import { writeReviewTexts, type ReviewFiles } from './review-files.js';
 import { reviewersOf } from './roles.js';
 import {
   BRIEF_HEAD, REVIEW_DIFF_LIMIT, STALE, checkFailed, clipReport, formatFor, inEveryRepo, inputText, join, messageOf, placeOf, reposSection, reviewFolder,
-  reviewRound, roundVerdict, ruleReview, shareLimit, short, type StepContext, type StepOutcome,
+  reviewRound, roundVerdict, ruleReview, schemaFor, shareLimit, short, type StepContext, type StepOutcome,
 } from './steps.js';
 import type { JobState, MergeReview, RepoMerge, ReviewFinding } from './types.js';
 
@@ -82,7 +83,7 @@ async function reviewInput(ctx: StepContext, changed: RepoEdits[]): Promise<{ he
     // What a person rejected is about the work before this step, which this reviewer is not shown.
     earlierSection({ ...step, rejects: undefined }, 'changes'),
     `# 검토할 변경\n${EDITS_NOTE}\n\n${text}`,
-    formatFor(placeOf(ctx)),
+    formatFor(placeOf(ctx), isRecheck(run, node.id)),
   ]);
   const where = [
     `# 단계: ${node.label}`,
@@ -158,7 +159,8 @@ export async function reviewMerges(ctx: StepContext, repos: RepoAt[]): Promise<S
     return checkFailed(`AI 작업의 변경을 읽지 못함: ${messageOf(err)}`);
   }
   const { head, brief, where, files } = input;
-  const round = await reviewRound(ctx, '', reviewersOf(reviewer), 'full', head, brief, placeOf(ctx), undefined, files && [files.folder])
+  const schema = schemaFor(isRecheck(ctx.run(), node.id));
+  const round = await reviewRound(ctx, '', reviewersOf(reviewer), 'full', head, brief, schema, placeOf(ctx), undefined, files && [files.folder])
     .finally(() => files?.remove());
   if ('outcome' in round) return round.outcome;
   const found = roundVerdict(ctx, round.results);
@@ -169,7 +171,7 @@ export async function reviewMerges(ctx: StepContext, repos: RepoAt[]): Promise<S
   if (fix === null) {
     return ctx.progress((s) => {
       save(s);
-      s.job!.review = { verdict: found.verdict === 'pass' ? 'pass' : 'left', findings: problems };
+      s.job!.review = { verdict: found.verdict === 'pass' || problems === 0 ? 'pass' : 'left', findings: problems };
     }) ? null : STALE;
   }
   const { reworkCount, reworkExtra } = ctx.run().steps[node.id];

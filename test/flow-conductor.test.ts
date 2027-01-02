@@ -104,7 +104,7 @@ test('the schemas follow the strict structured output rules', () => {
   }
   assert.deepEqual(Object.keys(CONDUCTOR_SCHEMAS).sort(), ['ask', 'brief', 'findings', 'next']);
   assert.deepEqual(CONDUCTOR_SCHEMAS.findings.properties.rulings.items.properties.action.enum, ['fix', 'keep', 'ask']);
-  assert.deepEqual(CONDUCTOR_SCHEMAS.findings.properties.rulings.items.required, ['id', 'action', 'reason', 'dupOf', 'sameAs', 'changed']);
+  assert.deepEqual(CONDUCTOR_SCHEMAS.findings.properties.rulings.items.required, ['id', 'action', 'reason', 'dupOf', 'sameAs', 'changed', 'why']);
   Object.values(CONDUCTOR_SCHEMAS).forEach(check);
 });
 
@@ -120,7 +120,14 @@ test('a known K number makes a repeat and an unknown one is ignored', () => {
     [{ id: 'F1', action: 'ask', reason: '', sameAs: 'K1', changed: '새 사실' }]);
 });
 
-test('an answer without the two new fields is read as before', () => {
+test('the kind of a finding is read where it is danger or ask', () => {
+  const why = (value: unknown) => parseRulings(answer(item({ why: value })), ['F1'])?.rulings[0];
+  for (const value of ['danger', 'ask']) assert.equal(why(value)?.why, value);
+  for (const value of ['', 'other', undefined]) assert.deepEqual(why(value), { id: 'F1', action: 'ask', reason: '' });
+  assert.equal(why(1), undefined);
+});
+
+test('an answer without the newer fields is read as before', () => {
   const ids = ['F1', 'F2'];
   assert.deepEqual(parseRulings(answer(fix, keep), ids, known), {
     rulings: [{ id: 'F1', action: 'fix', reason: '고친다' }, { id: 'F2', action: 'keep', reason: '둔다' }], summary: '판정 요약',
@@ -164,7 +171,7 @@ test('a new fact that is blank is none', () => {
 
 test('the format asks for a first sentence that can be read without the code', () => {
   const brief = conductorBrief(runWith([]), 'findings', '# 물음', { fresh: false });
-  assert.match(brief, /"dupOf":"[^"]+","sameAs":"[^"]+","changed":"[^"]+"\}/);
+  assert.match(brief, /"dupOf":"[^"]+","sameAs":"[^"]+","changed":"[^"]+","why":/);
   assert.match(brief, /sameAs에는 물음의 "이미 두기로 한 지적"과 같은 문제면 그 K 번호를/);
   assert.match(brief, /changed에는 그 뒤에 새로 확인된 사실을/);
   assert.match(brief, /reason의 첫 문장은 코드를 보지 않은 사람이 읽고 고를 수 있게 쉬운 말로 쓴다/);

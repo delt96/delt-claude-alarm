@@ -51,6 +51,11 @@ export function numberRuled(step: StepState, taskId?: string): RuledFinding[] {
 
 const textOf = ({ title, detail, file }: ReviewFinding) => JSON.stringify([title, detail, file ?? null]);
 
+/** The K number of a finding let be before in the same words */
+export function keptAs(step: StepState, finding: ReviewFinding, taskId?: string): string | undefined {
+  return numberRuled(step, taskId).find((entry) => textOf(entry.finding) === textOf(finding))?.id;
+}
+
 // An F number counts within its own round only, and the next review is told what was found, not who found it.
 function plain({ id: _id, by: _by, ...finding }: ReviewFinding): ReviewFinding {
   return { ...finding, ...(finding.same && { same: finding.same.map(plain) }) };

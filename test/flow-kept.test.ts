@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  earlierSection, formatRounds, isRepeat, isUnjudged, judgeSection, keptGroups, keptLines, markRepeats, numberRuled,
+  earlierSection, formatRounds, isRepeat, isUnjudged, judgeSection, keptAs, keptGroups, keptLines, markRepeats, numberRuled,
   repeatCount, roundOf, saveRulings, type RuledItem,
 } from '../src/flow/kept.js';
 import type { FlowRun, RuledFinding, Ruling, StepState } from '../src/flow/types.js';
@@ -114,6 +114,14 @@ test('what is stored carries no id of its round, and only a fix keeps guide and 
     { id: 'K1', finding: f('둘 것'), action: 'keep', by: '지휘자', rounds: [1] },
     { finding: { ...f('고칠 것'), guide: '이렇게', same: [f('또')] }, action: 'fix', by: '지휘자' },
   ]);
+});
+
+test('the kind of a finding is stored with it, and its K number is found by the same words', () => {
+  const s = emptyStep('review');
+  const late = { ...f('늦은 것', 'F1'), why: 'other' as const };
+  saveRulings(s, { round: 2, by: '지휘자', items: [{ finding: late, action: 'keep' }] });
+  assert.equal(s.ruled![0].finding.why, 'other');
+  assert.deepEqual([keptAs(s, f('늦은 것', 'F7')), keptAs(s, f('다른 것')), keptAs(s, late, 'T1')], ['K1', undefined, undefined]);
 });
 
 test('findings without an id are saved one by one', () => {

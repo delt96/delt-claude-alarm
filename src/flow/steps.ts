@@ -7,7 +7,7 @@ import { GUIDE_MARK, GUIDE_RULE, countProblems, findingsText, settleRulings } fr
 import { jobStep } from './job.js';
 import type { MadeWork } from './job-decisions.js';
 import { lostNow, pushReport, type LostNow } from './job-result.js';
-import { earlierSection, judgeSection, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
+import { earlierSection, judgeSection, keptAs, keptLines, numberRuled, repeatCount, roundOf, saveRulings, type RuledItem } from './kept.js';
 import { mergeWaits } from './limit-wait.js';
 import { loopStep, roundSummaryLine } from './loop.js';
 import { messageText, photosOf } from './photos.js';
@@ -19,6 +19,7 @@ import type { AllowedCommand } from './policy.js';
 import { changeRange, type ChangeRange, type RemoteOps } from './remote.js';
 import { writeReviewFiles, type ReviewChange, type ReviewFiles } from './review-files.js';
 import { fixAssignee, nodeRoles, reviewersOf, roleLabel, taskReviewOf } from './roles.js';
+import { FINDING_WHYS, LATE_REASON, RECHECK_RULES, isLate, isRecheck, lateSection, settleLate } from './recheck.js';
 import { findRepo, isBuildCall, isMultiRepo, lastCheckpoint, readRunHead, readRunHeads, readTaskHead, repoCheckpoint, type HeadRead } from './run-repos.js';
 import { parsePlanTasks, planTaskFormat, wholeAsOneTask } from './tasks.js';
 import { setFilesAside } from './temp-files.js';
@@ -200,13 +201,32 @@ export const REVIEW_SCHEMA = {
   },
 };
 
-const REVIEW_FORMAT = [
+const { items: FINDING_SCHEMA } = REVIEW_SCHEMA.properties.findings;
+export const RECHECK_SCHEMA = {
+  ...REVIEW_SCHEMA,
+  properties: {
+    ...REVIEW_SCHEMA.properties,
+    findings: {
+      type: 'array',
+      items: {
+        ...FINDING_SCHEMA,
+        required: [...FINDING_SCHEMA.required, 'why'],
+        properties: { ...FINDING_SCHEMA.properties, why: { type: 'string', enum: FINDING_WHYS } },
+      },
+    },
+  },
+};
+export const schemaFor = (again: boolean) => (again ? RECHECK_SCHEMA : REVIEW_SCHEMA);
+
+const reviewFormat = (again: boolean) => [
   '# 답 형식',
-  'JSON 객체 하나로만 답한다: {"verdict":"pass"|"reject","findings":[{"severity":"critical"|"important"|"minor","title":"...","detail":"...","file":"경로 또는 null"}]}',
-  '고쳐야 할 것이 있으면 verdict를 reject로 하고 findings에 적는다.',
+  `JSON 객체 하나로만 답한다: {"verdict":"pass"|"reject","findings":[{"severity":"critical"|"important"|"minor","title":"...","detail":"...","file":"경로 또는 null"${
+    again ? `,"why":${FINDING_WHYS.map((why) => `"${why}"`).join('|')}` : ''}}]}`,
+  again ? '반려할 수 있는 지적이 있으면 verdict를 reject로, 없으면 pass로 한다. 찾은 지적은 pass여도 findings에 모두 적는다.'
+    : '고쳐야 할 것이 있으면 verdict를 reject로 하고 findings에 적는다.',
   '도구나 명령이 막혀 확인하지 못했다는 사실만으로 reject하지 않는다. 읽을 수 있는 내용으로 판단하고, 확인하지 못한 것은 minor 지적으로 적는다.',
 ].join('\n');
-// Beside REVIEW_FORMAT where a review covers several repositories.
+// Beside reviewFormat where a review covers several repositories.
 const REPOS_REVIEW = [
   '저장소끼리 맞지 않는 곳(API와 그것을 부르는 코드 등)도 확인한다.',
   'findings의 file은 저장소 id부터 적는다: <저장소 id>/경로',
@@ -321,7 +341,8 @@ export function parseReview(value: unknown): { verdict: 'pass' | 'reject'; findi
   for (const f of value.findings) {
     if (!isRecord(f) || !SEVERITIES.has(f.severity as string) || typeof f.title !== 'string' || typeof f.detail !== 'string') return null;
     if (f.file !== undefined && f.file !== null && typeof f.file !== 'string') return null;
-    findings.push({ severity: f.severity as ReviewFinding['severity'], title: f.title, detail: f.detail, ...(typeof f.file === 'string' && { file: f.file }) });
+    const why = FINDING_WHYS.find((known) => known === f.why);
+    findings.push({ severity: f.severity as ReviewFinding['severity'], title: f.title, detail: f.detail, ...(typeof f.file === 'string' && { file: f.file }), ...(why && { why }) });
   }
   return { verdict: value.verdict, findings };
 }
@@ -343,12 +364,14 @@ export function roundVerdict(ctx: StepContext, results: ReviewResult[]): ReturnT
   return { verdict: results[0].verdict, findings: results[0].findings };
 }
 
-export type Judgment = { ask: boolean; rulings: Ruling[]; summary: string; fix: ReviewFinding[]; repeats: number; failed: boolean };
+export type Judgment = { ask: boolean; findings: ReviewFinding[]; rulings: Ruling[]; summary: string; repeats: number; failed: boolean };
 
 // null: the step is no longer live. ask: the person rules something new (an ask or autoProceed off), or the conductor's
-// answer could not be used. Nothing is saved here.
-export async function judgeFindings(ctx: StepContext, findings: ReviewFinding[], where: string, taskId?: string, lane?: string): Promise<Judgment | null> {
-  const ids = findings.map((f) => f.id!);
+// answer could not be used. Nothing is saved here. again: of a second review, where late findings are let be.
+export async function judgeFindings(
+  ctx: StepContext, found: ReviewFinding[], where: string, again: boolean, taskId?: string, lane?: string,
+): Promise<Judgment | null> {
+  const ids = found.map((f) => f.id!);
   // A copy of the step: numbering it gives the K numbers judgeSection shows and saveRulings will give.
   const step = ctx.run().steps[ctx.node.id];
   const section = judgeSection(step, taskId);
@@ -356,7 +379,8 @@ export async function judgeFindings(ctx: StepContext, findings: ReviewFinding[],
   const question = join([
     '# 물음: 리뷰 지적 판정',
     where,
-    `# 지적\n${findingsText(findings)}`,
+    `# 지적\n${findingsText(found)}`,
+    again ? lateSection(found) : '',
     section,
     '판정하기 전에 지적이 가리키는 코드를 읽고 맞는지 확인한다. 읽지 못한 것이 있으면 무엇을 읽지 못했는지 summary에 적는다.',
     '같은 문제를 다른 검토자가 적었으면 하나를 대표로 판정하고 나머지는 dupOf에 대표 id를 적고 keep으로 둔다.',
@@ -365,7 +389,8 @@ export async function judgeFindings(ctx: StepContext, findings: ReviewFinding[],
   const read = answer.ok ? parseRulings(answer.value, ids, known) : null;
   const failure = read ? null : answer.ok ? '지휘자 응답 형식 오류' : answer.reason;
   const failed = failure !== null;
-  const rulings = read?.rulings ?? ids.map((id): Ruling => ({ id, action: 'ask', reason: '' }));
+  const asked = ids.map((id): Ruling => ({ id, action: 'ask', reason: '' }));
+  const { findings, rulings } = read && again ? settleLate(found, read.rulings) : { findings: found, rulings: read?.rulings ?? asked };
   const unfiltered = known.size > 0 ? ' · 이미 두기로 한 지적을 가리지 못해 모두 보입니다' : '';
   const summary = read?.summary ?? `지휘자 판정 실패: ${failure}${unfiltered}`;
   const repeats = repeatCount(rulings);
@@ -379,7 +404,7 @@ export async function judgeFindings(ctx: StepContext, findings: ReviewFinding[],
     applied: failed ? 'failed' : opinion && fresh > 0 ? 'opinion' : 'auto',
   })) return null;
   const ask = failed || (fresh > 0 && (opinion || count('ask') > 0));
-  return { ask, rulings, summary, fix: settleRulings(findings, rulings).fix, repeats, failed };
+  return { ask, findings, rulings, summary, repeats, failed };
 }
 
 // What a review's verdict leaves to fix, how many problems it found and what saves its rulings, or the question that stops it for the person.
@@ -389,21 +414,35 @@ export async function ruleReview(
 ): Promise<{ stop: StepOutcome } | { fix: ReviewFinding[] | null; problems: number; save: SaveRulings } | null> {
   const round = roundOf(ctx.run(), ctx.node.id, taskId);
   const saving = (items: RuledItem[], by: RuledFinding['by']): SaveRulings => (step) => saveRulings(step, { items, by, round, taskId });
-  const fix = verdict === 'pass' ? null : findings;
+  const again = isRecheck(ctx.run(), ctx.node.id, taskId);
+  // Named by its K number, one let be before keeps the reason it has.
+  const letBe = (finding: ReviewFinding) => {
+    const sameAs = keptAs(ctx.run().steps[ctx.node.id], finding, taskId);
+    return { action: 'keep' as const, reason: LATE_REASON, ...(sameAs !== undefined && { sameAs }) };
+  };
   if (!ctx.run().definition.conductor) {
-    return { fix, problems: findings.length, save: saving((fix ?? []).map((finding) => ({ finding, action: 'fix' })), '검토자') };
+    const late = again ? findings.filter(isLate) : [];
+    const open = findings.filter((finding) => !late.includes(finding));
+    const fix = verdict === 'pass' || (again && open.length === 0) ? null : open;
+    const items = [...(fix ?? []).map((finding): RuledItem => ({ finding, action: 'fix' })), ...late.map((finding): RuledItem => ({ finding, ...letBe(finding) }))];
+    return { fix, problems: findings.length, save: saving(items, '검토자') };
   }
-  if (findings.length === 0) return { fix, problems: 0, save: saving([], '지휘자') };
-  const judged = await judgeFindings(ctx, findings, where, taskId, lane);
-  if (!judged) return null;
-  if (judged.ask) {
-    const pause: PauseBody = {
-      kind: 'conductor_ask', findings, rulings: judged.rulings, summary: judged.summary, ...(taskId !== undefined && { taskId }),
-    };
+  if (findings.length === 0) return { fix: verdict === 'pass' || again ? null : [], problems: 0, save: saving([], '지휘자') };
+  const late = again ? findings.filter((finding) => isLate(finding) && finding.severity === 'minor') : [];
+  const open = findings.filter((finding) => !late.includes(finding));
+  const judged = open.length === 0 ? null : await judgeFindings(ctx, open, where, again, taskId, lane);
+  if (open.length > 0 && !judged) return null;
+  const named = new Map(judged?.findings.map((finding) => [finding.id, finding]));
+  const all = findings.map((finding) => named.get(finding.id) ?? finding);
+  const ids = findings.map(({ id }) => id);
+  const rulings = [...late.map((finding): Ruling => ({ id: finding.id!, ...letBe(finding) })), ...(judged?.rulings ?? [])]
+    .sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+  if (judged?.ask) {
+    const pause: PauseBody = { kind: 'conductor_ask', findings: all, rulings, summary: judged.summary, ...(taskId !== undefined && { taskId }) };
     return { stop: { type: 'pause', pause, save: (step) => { numberRuled(step, taskId); } } };
   }
-  const { items } = settleRulings(findings, judged.rulings);
-  return { fix: judged.fix.length > 0 ? judged.fix : null, problems: countProblems(items), save: saving(items, '지휘자') };
+  const { items, fix } = settleRulings(all, rulings);
+  return { fix: fix.length > 0 ? fix : null, problems: countProblems(items), save: saving(items, '지휘자') };
 }
 
 const positionIn = (order: string[], a: ArtifactRecord) => (a.kind === 'prior' ? -1 : order.indexOf(a.nodeId));
@@ -1050,7 +1089,10 @@ export const reviewFolder = (ctx: StepContext, taskId?: string) => ctx.runFile(`
 
 // With everyRepo each repository has its range under its own heading.
 const rangeOf = ([{ from, to }]: TaskChange[], place: Place) => (place.everyRepo ? '' : ` (${short(from)}..${short(to)})`);
-export const formatFor = (place: Place) => (place.everyRepo ? `${REVIEW_FORMAT}\n${REPOS_REVIEW}` : REVIEW_FORMAT);
+// again: of a second review, which is told what it may send back.
+export const formatFor = (place: Place, again = false) => join([
+  again ? RECHECK_RULES : '', place.everyRepo ? `${reviewFormat(again)}\n${REPOS_REVIEW}` : reviewFormat(again),
+]);
 
 async function taskReviewBrief(ctx: StepContext, task: PlanTask, changes: TaskChange[], place: Place): Promise<ReviewText> {
   const { text, files } = await taskDiff(ctx, task, changes, place);
@@ -1063,7 +1105,7 @@ async function taskReviewBrief(ctx: StepContext, task: PlanTask, changes: TaskCh
     reportSection(ctx.run().steps[ctx.node.id], task.id),
     earlierSection(ctx.run().steps[ctx.node.id], 'task', task.id),
     `# 변경${rangeOf(changes, place)}\n${text || '(변경 없음)'}`,
-    formatFor(place),
+    formatFor(place, isRecheck(ctx.run(), ctx.node.id, task.id)),
   ]);
   return { brief, files };
 }
@@ -1100,8 +1142,8 @@ function firstStop(stopped: StepOutcome[]): StepOutcome | undefined {
 // Results already in the round for this HEAD, scope and reviewer lists are kept, so a retry or a limit recheck calls only the
 // reviewers without one; a recheck's results never stand in for a full review's.
 export async function reviewRound(
-  ctx: StepContext, key: string, reviewers: RoleList[], scope: NonNullable<ReviewRound['scope']>, head: string, brief: string, place: Place, taskId?: string,
-  readDirs?: string[],
+  ctx: StepContext, key: string, reviewers: RoleList[], scope: NonNullable<ReviewRound['scope']>, head: string, brief: string, outputSchema: object, place: Place,
+  taskId?: string, readDirs?: string[],
 ): Promise<{ results: ReviewResult[] } | { outcome: StepOutcome }> {
   const nodeId = ctx.node.id;
   const saved = ctx.run().steps[nodeId].reviewRounds?.[key];
@@ -1121,7 +1163,7 @@ export async function reviewRound(
       roles: reviewers[i], limitKind: 'review', brief, writes: false,
       ...(taskId !== undefined && { taskId }), repoId: place.repoId, cwd: place.worktree, readDirs,
       ...(place.lane !== undefined && { lane: place.lane }), slot: `r${i}`, reviewer: i,
-      outputSchema: REVIEW_SCHEMA, keepThread: false, role: 'review',
+      outputSchema, keepThread: false, role: 'review',
     });
     const bad = notCompleted(c);
     if (c.type === 'ok' && !c.result.terminationConfirmed) unended.add(i);
@@ -1212,7 +1254,8 @@ export async function reviewTask(
     const { brief, files } = text;
     // The folder around the repositories, unless the call runs there anyway.
     const readDirs = [...(place.repoId === undefined ? [] : [ctx.worktree]), ...(files ? [files.folder] : [])];
-    const round = await reviewRound(ctx, task.id, reviewers, scoped ? 'recheck' : 'full', head, brief, place, task.id, readDirs)
+    const schema = schemaFor(!scoped && isRecheck(ctx.run(), nodeId, task.id));
+    const round = await reviewRound(ctx, task.id, reviewers, scoped ? 'recheck' : 'full', head, brief, schema, place, task.id, readDirs)
       .finally(() => files?.remove());
     if ('outcome' in round) return round.outcome;
     const ruled = await ruleReview(ctx, mergeVerdicts(round.results), `# 작업 ${task.id}: ${task.title}`, task.id, place.lane);
@@ -1634,7 +1677,8 @@ function documentInput(ctx: StepContext): ReviewInput | StepOutcome {
   return {
     head: `artifact:${work.id}`,
     brief: join([
-      BRIEF_HEAD.reviewDoc, reposSection(run), inputText(ctx, run, false), earlierSection(run.steps[ctx.node.id], 'document'), formatFor(placeOf(ctx)),
+      BRIEF_HEAD.reviewDoc, reposSection(run), inputText(ctx, run, false), earlierSection(run.steps[ctx.node.id], 'document'),
+      formatFor(placeOf(ctx), isRecheck(run, ctx.node.id)),
       '다음 단계에 필요한 자료를 찾았으면 detail에 내용과 출처를 적는다.',
     ]),
     where: `# 단계: ${ctx.node.label}\n검토 대상: ${work.file}`,
@@ -1664,7 +1708,7 @@ async function reposChangesInput(ctx: StepContext, run: FlowRun): Promise<Review
       inputs,
       earlierSection(run.steps[ctx.node.id], 'changes'),
       `# 전체 변경\n${changes.text}`,
-      formatFor(placeOf(ctx)),
+      formatFor(placeOf(ctx), isRecheck(run, ctx.node.id)),
     ]),
     where: `# 단계: ${ctx.node.label}`,
     files: changes.files,
@@ -1694,7 +1738,7 @@ async function changesInput(ctx: StepContext): Promise<ReviewInput | StepOutcome
       earlierSection(run.steps[ctx.node.id], 'changes'),
       `# 커밋\n${commitLines(work.commits)}`,
       `# 전체 변경\n${diff || '(변경 없음)'}`,
-      REVIEW_FORMAT,
+      formatFor(placeOf(ctx), isRecheck(run, ctx.node.id)),
     ]),
     where: `# 단계: ${ctx.node.label}`,
   };
@@ -1719,7 +1763,8 @@ async function reviewStep(ctx: StepContext): Promise<StepOutcome> {
   if ('type' in input) return input;
   const reviewers = reviewersOf(node);
   const { files } = input;
-  const round = await reviewRound(ctx, '', reviewers, 'full', input.head, input.brief, { worktree: ctx.worktree }, undefined, files && [files.folder])
+  const schema = schemaFor(isRecheck(ctx.run(), node.id));
+  const round = await reviewRound(ctx, '', reviewers, 'full', input.head, input.brief, schema, { worktree: ctx.worktree }, undefined, files && [files.folder])
     .finally(() => files?.remove());
   if ('outcome' in round) return round.outcome;
   const { results } = round;

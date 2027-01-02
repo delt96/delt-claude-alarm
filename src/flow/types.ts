@@ -140,15 +140,19 @@ export type Attempt = {
   tokens?: CallTokens;
 };
 
+// What lets a second review send a finding back; other is what it found too late for that.
+export type FindingWhy = 'unfixed' | 'caused' | 'danger' | 'ask' | 'other';
 export type ReviewFinding = {
   severity: 'critical' | 'important' | 'minor'; title: string; detail: string; file?: string; id?: string; by?: string;
+  why?: FindingWhy; // Absent from a first review and in old runs; it can be sent back then.
   // Only on findings handed on to be fixed and then to the next reviewer: how to fix it, and the others that say the same.
   guide?: string;
   same?: ReviewFinding[];
 };
 // dupOf identifies the representative finding of a duplicate.
 // sameAs: the K number of a finding let be before. changed: what has been learned since.
-export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string; sameAs?: string; changed?: string };
+// why: the kind the conductor gives a finding in place of the reviewer's.
+export type Ruling = { id: string; action: 'fix' | 'keep' | 'ask'; reason: string; dupOf?: string; sameAs?: string; changed?: string; why?: 'danger' | 'ask' };
 export type RuledFinding = {
   finding: ReviewFinding; action: 'fix' | 'keep'; reason?: string; by: '지휘자' | '사람' | '검토자';
   id?: string; // K number; kept findings only.

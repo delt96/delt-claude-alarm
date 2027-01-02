@@ -5,7 +5,7 @@ type RulingAnswer = Partial<Ruling> & { id: string; action: Ruling['action'] };
 
 export const rulingsText = (...rulings: RulingAnswer[]) => ({
   text: JSON.stringify({
-    rulings: rulings.map(({ id, action, reason = `${id} 이유`, dupOf = '', sameAs = '', changed = '' }) => ({ id, action, reason, dupOf, sameAs, changed })),
+    rulings: rulings.map(({ id, action, reason = `${id} 이유`, dupOf = '', sameAs = '', changed = '', why = '' }) => ({ id, action, reason, dupOf, sameAs, changed, why })),
     summary: '판정 요약',
   }),
 });
